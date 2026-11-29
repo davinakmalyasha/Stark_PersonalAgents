@@ -74,10 +74,15 @@ pub struct RunClaim {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClaimError {
     AlreadyRunning,
-    Limit { max: usize },
+    Limit {
+        max: usize,
+    },
     ShuttingDown,
     Replay(Box<AdmissionReceipt>),
     CommandMismatch,
+    /// The command was recorded, but no run ever started. Replaying it would
+    /// point the client at a run that does not exist.
+    CommandAbandoned(Box<AdmissionReceipt>),
     Ledger(String),
 }
 
@@ -94,6 +99,9 @@ impl ClaimError {
             }
             Self::CommandMismatch => {
                 "This command_id was already used with a different payload.".to_string()
+            }
+            Self::CommandAbandoned(_) => {
+                "This command was accepted but its run never started. Send the message again with a new command_id.".to_string()
             }
             Self::Ledger(message) => {
                 format!("The admission ledger is unavailable: {message}")
@@ -176,6 +184,9 @@ impl RunManager {
                 CommandLookup::Replay(receipt) => {
                     return Err(ClaimError::Replay(Box::new(receipt)));
                 }
+                CommandLookup::Abandoned(receipt) => {
+                    return Err(ClaimError::CommandAbandoned(Box::new(receipt)));
+                }
                 CommandLookup::Mismatch => return Err(ClaimError::CommandMismatch),
                 CommandLookup::New => {}
             }
@@ -226,8 +237,31 @@ impl RunManager {
         match self.ledger.lookup(chat_id, command_id, fingerprint) {
             CommandLookup::New => None,
             CommandLookup::Replay(receipt) => Some(Ok(receipt)),
+            CommandLookup::Abandoned(receipt) => {
+                Some(Err(ClaimError::CommandAbandoned(Box::new(receipt))))
+            }
             CommandLookup::Mismatch => Some(Err(ClaimError::CommandMismatch)),
         }
+    }
+
+    /// The run future is live; a retry may now replay this receipt.
+    pub fn admit_command(&self, chat_id: &str, command_id: &str) -> Result<(), ClaimError> {
+        self.ledger
+            .mark_admitted(chat_id, command_id)
+            .map_err(|error| ClaimError::Ledger(error.to_string()))
+    }
+
+    /// No run started. A retry must not receive a live admission.
+    pub fn abandon_command(&self, chat_id: &str, command_id: &str) -> Result<(), ClaimError> {
+        self.ledger
+            .mark_abandoned(chat_id, command_id)
+            .map_err(|error| ClaimError::Ledger(error.to_string()))
+    }
+
+    /// Commands recorded before a restart. The caller checks whether the run
+    /// actually started, then calls `admit_command` or `abandon_command`.
+    pub fn pending_commands(&self) -> Vec<crate::ledger::PendingCommand> {
+        self.ledger.pending()
     }
 
     pub fn finish(&self, chat_id: &str, state: Option<AppState>) {

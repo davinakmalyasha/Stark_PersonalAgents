@@ -13,8 +13,8 @@ pub mod runs;
 pub mod supervisor;
 
 pub use ledger::{
-    AdmissionReceipt, CommandLedger, CommandLookup, FileCommandLedger, LedgerError,
-    MAX_COMMAND_RECORDS, MemoryCommandLedger,
+    AdmissionReceipt, CommandLedger, CommandLookup, CommandState, FileCommandLedger, LedgerError,
+    MAX_COMMAND_RECORDS, MemoryCommandLedger, PendingCommand,
 };
 pub use runs::{
     ClaimError, CommandClaim, DEFAULT_MAX_RUNS, MAX_RUNS_ENV, RunAttachment, RunClaim, RunManager,

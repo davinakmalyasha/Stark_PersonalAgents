@@ -161,7 +161,10 @@ after_seq floor
 Admission registers the live receiver before returning `202`, and a retried
 `command_id` replays the original admission from the durable ledger
 (`.deep_agents/command_ledger.json`). The ledger is written before the `202`;
-a failed write refuses the run. It is bounded to 256 records.
+a failed write refuses the run. It is bounded to 256 records. A command stays
+`pending` until its run future exists; startup recovery admits it when the
+checkpoint manifest is present and abandons it otherwise, so a retry never
+receives a run id that was never live.
 
 ## Backend crates
 

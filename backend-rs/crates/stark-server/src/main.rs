@@ -648,6 +648,7 @@ async fn main() -> anyhow::Result<()> {
         harness_root,
         voice,
     };
+    recover_command_admissions(&state).await;
     let codemode_state = state.clone();
     background.push(tokio::spawn(async move {
         deliver_code_mode_restart_notices(codemode_state).await;
@@ -2486,12 +2487,13 @@ Attached files:
     // A retried command returns before routing, audit, model resolution or
     // attachment work. The claim below repeats this check under the admission
     // lock to close the concurrent-first-send race.
-    if let Some(command_id) = request
+    let command_id = request
         .command_id
         .as_deref()
         .map(str::trim)
         .filter(|id| !id.is_empty())
-    {
+        .map(str::to_string);
+    if let Some(command_id) = command_id.as_deref() {
         match state
             .runs
             .replay_command(&chat_id, command_id, command_fingerprint(&request))
@@ -2503,6 +2505,16 @@ Attached files:
                     json!({
                         "error": "This command_id was already used with a different payload.",
                         "code": "command_conflict",
+                    }),
+                ));
+            }
+            Some(Err(ClaimError::CommandAbandoned(_))) => {
+                return Err(StartRunError::Http(
+                    StatusCode::CONFLICT,
+                    json!({
+                        "error": "This command was accepted but its run never started. Send the message again with a new command_id.",
+                        "code": "command_abandoned",
+                        "retryable": true,
                     }),
                 ));
             }
@@ -2670,16 +2682,11 @@ Attached files:
         agent_hash: agent.definition_hash.clone(),
         agent_changed,
     };
-    let command = request
-        .command_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(|id| CommandClaim {
-            id: id.to_string(),
-            fingerprint: command_fingerprint(&request),
-            receipt: started.clone(),
-        });
+    let command = command_id.clone().map(|id| CommandClaim {
+        id,
+        fingerprint: command_fingerprint(&request),
+        receipt: started.clone(),
+    });
     match state.runs.claim(
         &chat_id,
         RunClaim {
@@ -2715,6 +2722,16 @@ Attached files:
                 }),
             ));
         }
+        Err(ClaimError::CommandAbandoned(_)) => {
+            return Err(StartRunError::Http(
+                StatusCode::CONFLICT,
+                json!({
+                    "error": "This command was accepted but its run never started. Send the message again with a new command_id.",
+                    "code": "command_abandoned",
+                    "retryable": true,
+                }),
+            ));
+        }
         Err(ClaimError::Limit { max }) => {
             let running = state.runs.running_count();
             return Err(StartRunError::Http(
@@ -2735,7 +2752,8 @@ Attached files:
                 ClaimError::ShuttingDown | ClaimError::Ledger(_) => StatusCode::SERVICE_UNAVAILABLE,
                 ClaimError::AlreadyRunning
                 | ClaimError::Replay(_)
-                | ClaimError::CommandMismatch => StatusCode::CONFLICT,
+                | ClaimError::CommandMismatch
+                | ClaimError::CommandAbandoned(_) => StatusCode::CONFLICT,
             };
             return Err(StartRunError::Http(
                 status,
@@ -2842,7 +2860,84 @@ Attached files:
         },
     );
 
+    // The run future is live and its checkpoint exists, so a retry may now
+    // replay this receipt. A crash before this line leaves the command pending
+    // and startup recovery settles it from the checkpoint.
+    if let Some(command_id) = command_id.as_deref()
+        && let Err(error) = state.runs.admit_command(&started.chat_id, command_id)
+    {
+        tracing::warn!("could not mark command admitted: {}", error.message());
+    }
+
     Ok(started)
+}
+
+/// Settle commands recorded before a restart.
+///
+/// The checkpoint manifest is the durable receipt that the run future was
+/// created. A pending command with a manifest is admitted and replays its
+/// original `202`; one without a manifest never started, so it is abandoned
+/// and the chat gets a visible error instead of a dead run id.
+async fn recover_command_admissions(state: &ServerState) {
+    for command in state.runs.pending_commands() {
+        if command_started(state, &command.receipt).await {
+            if let Err(error) = state
+                .runs
+                .admit_command(&command.chat_id, &command.command_id)
+            {
+                tracing::warn!(
+                    chat_id = %command.chat_id,
+                    command_id = %command.command_id,
+                    "could not mark recovered command admitted: {}",
+                    error.message()
+                );
+            }
+            tracing::info!(
+                chat_id = %command.chat_id,
+                run_id = %command.receipt.run_id,
+                "recovered admitted command"
+            );
+            continue;
+        }
+        let _ = state
+            .runs
+            .abandon_command(&command.chat_id, &command.command_id);
+        tracing::warn!(
+            chat_id = %command.chat_id,
+            command_id = %command.command_id,
+            "abandoned a command whose run never started"
+        );
+        let _ = state
+            .store
+            .append_message(
+                &command.chat_id,
+                "error",
+                "A previous message was accepted but its run never started. Send it again.",
+                false,
+            )
+            .await;
+    }
+}
+
+async fn command_started(state: &ServerState, receipt: &AdmissionReceipt) -> bool {
+    let workspace = state
+        .store
+        .chat_workspace_path(&receipt.chat_id)
+        .await
+        .ok()
+        .flatten()
+        .filter(|path| !path.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| state.harness_root.clone());
+    let manifest = |root: &std::path::Path| {
+        root.join(".deep_agents")
+            .join("snapshots")
+            .join(&receipt.chat_id)
+            .join(&receipt.run_id)
+            .join("manifest.json")
+            .is_file()
+    };
+    manifest(&workspace) || manifest(&state.harness_root)
 }
 
 async fn run_command_handler(
@@ -2978,7 +3073,10 @@ fn spawn_follow_up_run_attempt(
                 let _ = state.runs.follow_up(&target.chat_id, &message);
             }
             ClaimError::ShuttingDown => return,
-            ClaimError::Replay(_) | ClaimError::CommandMismatch | ClaimError::Ledger(_) => {}
+            ClaimError::Replay(_)
+            | ClaimError::CommandMismatch
+            | ClaimError::CommandAbandoned(_)
+            | ClaimError::Ledger(_) => {}
             ClaimError::Limit { max } => {
                 const MAX_ADMISSION_RETRIES: u32 = 6;
                 if attempt >= MAX_ADMISSION_RETRIES {
@@ -8835,6 +8933,7 @@ async fn pairing_rotate_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use stark_orchestration::{CommandLedger, MemoryCommandLedger};
 
     #[test]
     fn parses_opencode_usage_meters() {
@@ -10620,6 +10719,97 @@ mod tests {
             );
         }
         assert!(saw_assistant);
+    }
+
+    #[tokio::test]
+    async fn abandoned_command_returns_a_typed_error_instead_of_a_dead_202() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = group_test_state(dir.path(), "http://127.0.0.1:9".to_string()).await;
+        let ledger = Arc::new(MemoryCommandLedger::new());
+        let request = RunRequest {
+            prompt: "abandoned command".to_string(),
+            model: "mock".to_string(),
+            temperature: 0.0,
+            workspace_path: dir.path().to_string_lossy().to_string(),
+            workspace_id: "_general".to_string(),
+            chat_id: "chat-abandoned".to_string(),
+            attachments: Vec::new(),
+            workspace_kind: "general".to_string(),
+            agent: String::new(),
+            command_id: Some("cmd-abandoned".to_string()),
+        };
+        let fingerprint = command_fingerprint(&request);
+        let receipt = AdmissionReceipt {
+            chat_id: "chat-abandoned".to_string(),
+            run_id: "run-abandoned".to_string(),
+            after_seq: 0,
+            route_warning: None,
+            agent_hash: "hash".to_string(),
+            agent_changed: false,
+        };
+        ledger
+            .record("chat-abandoned", "cmd-abandoned", fingerprint, &receipt)
+            .unwrap();
+        ledger
+            .mark_abandoned("chat-abandoned", "cmd-abandoned")
+            .unwrap();
+        state.runs = Arc::new(RunManager::with_limit(10, ledger));
+        let (status, Json(body)) = run_command_handler(
+            State(state),
+            Path("chat-abandoned".to_string()),
+            Json(request),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["code"], "command_abandoned");
+        assert_eq!(body["retryable"], true);
+        assert!(!body["error"].as_str().unwrap_or_default().is_empty());
+    }
+
+    #[tokio::test]
+    async fn startup_recovery_settles_pending_commands_from_checkpoints() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = group_test_state(dir.path(), "http://127.0.0.1:9".to_string()).await;
+        let ledger = Arc::new(MemoryCommandLedger::new());
+        let started = AdmissionReceipt {
+            chat_id: "chat-start".to_string(),
+            run_id: "run-start".to_string(),
+            after_seq: 1,
+            route_warning: None,
+            agent_hash: "hash".to_string(),
+            agent_changed: false,
+        };
+        let never = AdmissionReceipt {
+            chat_id: "chat-never".to_string(),
+            run_id: "run-never".to_string(),
+            after_seq: 2,
+            route_warning: None,
+            agent_hash: "hash".to_string(),
+            agent_changed: false,
+        };
+        ledger
+            .record("chat-start", "cmd-start", 1, &started)
+            .unwrap();
+        ledger.record("chat-never", "cmd-never", 2, &never).unwrap();
+        let snapshot = dir
+            .path()
+            .join(".deep_agents")
+            .join("snapshots")
+            .join("chat-start")
+            .join("run-start");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::write(snapshot.join("manifest.json"), b"{}").unwrap();
+        state.runs = Arc::new(RunManager::with_limit(10, ledger));
+        recover_command_admissions(&state).await;
+        assert!(matches!(
+            state.runs.replay_command("chat-start", "cmd-start", 1),
+            Some(Ok(receipt)) if receipt.run_id == "run-start"
+        ));
+        assert!(matches!(
+            state.runs.replay_command("chat-never", "cmd-never", 2),
+            Some(Err(ClaimError::CommandAbandoned(_)))
+        ));
     }
 
     #[test]

@@ -29,6 +29,10 @@ POST /api/chats/{chat_id}/run
   returns the original `202`; the same id with a changed payload returns
   `409 {"code":"command_conflict"}`. The admission receipt is written to
   `.deep_agents/command_ledger.json` before the `202`, so it survives a restart.
+  A command is `pending` until its run future is live. Startup recovery checks
+  the run's checkpoint manifest: a started command becomes `admitted`, one that
+  never started becomes `abandoned` and a retry gets
+  `409 {"code":"command_abandoned","retryable":true}` instead of a dead run id.
 - `409 already_running` means a different command is live on this chat.
 - `503 draining` / `429 busy` are refusals; nothing was admitted.
 

@@ -191,9 +191,11 @@ mod tests {
     }
 
     fn state_with(node: &str, report: &str) -> AppState {
-        let mut state = AppState::default();
-        state.active_node = node.to_string();
-        state.outputs = json!({"agent_report": report});
+        let mut state = AppState {
+            active_node: node.to_string(),
+            outputs: json!({"agent_report": report}),
+            ..AppState::default()
+        };
         state.token_usage.total_input_tokens = 12;
         state
     }

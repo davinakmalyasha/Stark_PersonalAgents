@@ -22,7 +22,22 @@ use serde::{Deserialize, Serialize};
 /// seconds; the bound keeps a long-lived server from growing forever.
 pub const MAX_COMMAND_RECORDS: usize = 256;
 
-const LEDGER_VERSION: u32 = 1;
+const LEDGER_VERSION: u32 = 2;
+
+/// Delivery state for one admitted command.
+///
+/// A command is written `Pending` before the run is spawned. The server marks
+/// it `Admitted` once the run future is live; startup recovery marks a pending
+/// command `Abandoned` when no checkpoint proves the run started. Only an
+/// admitted receipt is ever replayed as a successful `202`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandState {
+    #[default]
+    Pending,
+    Admitted,
+    Abandoned,
+}
 
 /// The admission response that a retried command must receive unchanged.
 ///
@@ -44,8 +59,19 @@ pub enum CommandLookup {
     New,
     /// Same id and payload: return the original admission.
     Replay(AdmissionReceipt),
+    /// Same id and payload, but the run never started. The caller must not
+    /// return a live admission.
+    Abandoned(AdmissionReceipt),
     /// Same id, different payload.
     Mismatch,
+}
+
+/// A pending command that startup recovery must settle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingCommand {
+    pub chat_id: String,
+    pub command_id: String,
+    pub receipt: AdmissionReceipt,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -68,6 +94,13 @@ pub trait CommandLedger: Send + Sync {
         fingerprint: u64,
         receipt: &AdmissionReceipt,
     ) -> Result<(), LedgerError>;
+    /// Mark a pending command's run live. Unknown or already-settled commands
+    /// are a no-op so a late admission cannot reopen an abandoned receipt.
+    fn mark_admitted(&self, chat_id: &str, command_id: &str) -> Result<(), LedgerError>;
+    /// Mark a pending command abandoned because no run was proven to start.
+    fn mark_abandoned(&self, chat_id: &str, command_id: &str) -> Result<(), LedgerError>;
+    /// Commands still waiting for admission. Used once at startup.
+    fn pending(&self) -> Vec<PendingCommand>;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,6 +109,8 @@ struct LedgerEntry {
     command_id: String,
     fingerprint: u64,
     receipt: AdmissionReceipt,
+    #[serde(default)]
+    state: CommandState,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -103,10 +138,14 @@ fn lookup_in(
         .iter()
         .find(|entry| entry.chat_id == chat_id && entry.command_id == command_id)
         .map_or(CommandLookup::New, |entry| {
-            if entry.fingerprint == fingerprint {
-                CommandLookup::Replay(entry.receipt.clone())
-            } else {
-                CommandLookup::Mismatch
+            if entry.fingerprint != fingerprint {
+                return CommandLookup::Mismatch;
+            }
+            match entry.state {
+                CommandState::Abandoned => CommandLookup::Abandoned(entry.receipt.clone()),
+                CommandState::Pending | CommandState::Admitted => {
+                    CommandLookup::Replay(entry.receipt.clone())
+                }
             }
         })
 }
@@ -124,10 +163,43 @@ fn record_in(
         command_id: command_id.to_string(),
         fingerprint,
         receipt: receipt.clone(),
+        state: CommandState::Pending,
     });
     while entries.len() > MAX_COMMAND_RECORDS {
         entries.pop_front();
     }
+}
+
+/// Settle a pending command. Returns whether the in-memory list changed.
+fn mark_in(
+    entries: &mut VecDeque<LedgerEntry>,
+    chat_id: &str,
+    command_id: &str,
+    state: CommandState,
+) -> bool {
+    let Some(entry) = entries
+        .iter_mut()
+        .find(|entry| entry.chat_id == chat_id && entry.command_id == command_id)
+    else {
+        return false;
+    };
+    if entry.state != CommandState::Pending {
+        return false;
+    }
+    entry.state = state;
+    true
+}
+
+fn pending_in(entries: &VecDeque<LedgerEntry>) -> Vec<PendingCommand> {
+    entries
+        .iter()
+        .filter(|entry| entry.state == CommandState::Pending)
+        .map(|entry| PendingCommand {
+            chat_id: entry.chat_id.clone(),
+            command_id: entry.command_id.clone(),
+            receipt: entry.receipt.clone(),
+        })
+        .collect()
 }
 
 /// Non-durable ledger used by tests and by callers that deliberately run
@@ -164,6 +236,30 @@ impl CommandLedger for MemoryCommandLedger {
         record_in(&mut self.lock(), chat_id, command_id, fingerprint, receipt);
         Ok(())
     }
+
+    fn mark_admitted(&self, chat_id: &str, command_id: &str) -> Result<(), LedgerError> {
+        mark_in(
+            &mut self.lock(),
+            chat_id,
+            command_id,
+            CommandState::Admitted,
+        );
+        Ok(())
+    }
+
+    fn mark_abandoned(&self, chat_id: &str, command_id: &str) -> Result<(), LedgerError> {
+        mark_in(
+            &mut self.lock(),
+            chat_id,
+            command_id,
+            CommandState::Abandoned,
+        );
+        Ok(())
+    }
+
+    fn pending(&self) -> Vec<PendingCommand> {
+        pending_in(&self.lock())
+    }
 }
 
 /// File-backed ledger. A record is written to a sibling temp file, flushed,
@@ -181,10 +277,21 @@ impl FileCommandLedger {
         let entries = match fs::read(&path) {
             Ok(bytes) => {
                 let file: LedgerFile = serde_json::from_slice(&bytes)?;
-                if file.version != LEDGER_VERSION {
-                    return Err(LedgerError::UnsupportedVersion(file.version));
+                match file.version {
+                    // v1 had no delivery state and wrote the record before the
+                    // run. Treat its entries as admitted so an old successful
+                    // retry still replays instead of looking abandoned.
+                    1 => file
+                        .entries
+                        .into_iter()
+                        .map(|entry| LedgerEntry {
+                            state: CommandState::Admitted,
+                            ..entry
+                        })
+                        .collect(),
+                    LEDGER_VERSION => file.entries.into_iter().collect(),
+                    version => return Err(LedgerError::UnsupportedVersion(version)),
                 }
-                file.entries.into_iter().collect()
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => VecDeque::new(),
             Err(error) => return Err(LedgerError::Io(error)),
@@ -282,6 +389,36 @@ impl CommandLedger for FileCommandLedger {
         *guard = next;
         Ok(())
     }
+
+    fn mark_admitted(&self, chat_id: &str, command_id: &str) -> Result<(), LedgerError> {
+        self.settle(chat_id, command_id, CommandState::Admitted)
+    }
+
+    fn mark_abandoned(&self, chat_id: &str, command_id: &str) -> Result<(), LedgerError> {
+        self.settle(chat_id, command_id, CommandState::Abandoned)
+    }
+
+    fn pending(&self) -> Vec<PendingCommand> {
+        pending_in(&self.lock())
+    }
+}
+
+impl FileCommandLedger {
+    fn settle(
+        &self,
+        chat_id: &str,
+        command_id: &str,
+        state: CommandState,
+    ) -> Result<(), LedgerError> {
+        let mut guard = self.lock();
+        let mut next = guard.clone();
+        if !mark_in(&mut next, chat_id, command_id, state) {
+            return Ok(());
+        }
+        self.persist(&next)?;
+        *guard = next;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -350,6 +487,82 @@ mod tests {
             ),
             CommandLookup::Replay(receipt(&format!("r{}", MAX_COMMAND_RECORDS + 4)))
         );
+    }
+
+    #[test]
+    fn admitted_command_survives_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("command_ledger.json");
+        {
+            let ledger = FileCommandLedger::open(&path).unwrap();
+            ledger.record("c1", "cmd-1", 11, &receipt("r1")).unwrap();
+            ledger.mark_admitted("c1", "cmd-1").unwrap();
+        }
+        let reopened = FileCommandLedger::open(&path).unwrap();
+        assert_eq!(
+            reopened.lookup("c1", "cmd-1", 11),
+            CommandLookup::Replay(receipt("r1"))
+        );
+        assert!(reopened.pending().is_empty());
+    }
+
+    #[test]
+    fn abandoned_command_is_not_replayed_as_a_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("command_ledger.json");
+        {
+            let ledger = FileCommandLedger::open(&path).unwrap();
+            ledger.record("c1", "cmd-1", 11, &receipt("r1")).unwrap();
+            ledger.mark_abandoned("c1", "cmd-1").unwrap();
+            ledger.mark_admitted("c1", "cmd-1").unwrap();
+        }
+        let reopened = FileCommandLedger::open(&path).unwrap();
+        assert_eq!(
+            reopened.lookup("c1", "cmd-1", 11),
+            CommandLookup::Abandoned(receipt("r1"))
+        );
+    }
+
+    #[test]
+    fn a_v1_ledger_loads_its_entries_as_admitted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("command_ledger.json");
+        let value = serde_json::json!({
+            "version": 1,
+            "entries": [{
+                "chat_id": "c1",
+                "command_id": "cmd-1",
+                "fingerprint": 11,
+                "receipt": {
+                    "chat_id": "c1",
+                    "run_id": "r1",
+                    "after_seq": 7,
+                    "route_warning": null,
+                    "agent_hash": "hash",
+                    "agent_changed": false
+                }
+            }]
+        });
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let ledger = FileCommandLedger::open(&path).unwrap();
+        assert_eq!(
+            ledger.lookup("c1", "cmd-1", 11),
+            CommandLookup::Replay(receipt("r1"))
+        );
+        assert!(ledger.pending().is_empty());
+    }
+
+    #[test]
+    fn pending_commands_are_reported_until_settled() {
+        let ledger = MemoryCommandLedger::new();
+        ledger.record("c1", "cmd-1", 11, &receipt("r1")).unwrap();
+        ledger.record("c2", "cmd-2", 12, &receipt("r2")).unwrap();
+        ledger.mark_admitted("c1", "cmd-1").unwrap();
+        let pending = ledger.pending();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].command_id, "cmd-2");
+        ledger.mark_abandoned("c2", "cmd-2").unwrap();
+        assert!(ledger.pending().is_empty());
     }
 
     #[test]

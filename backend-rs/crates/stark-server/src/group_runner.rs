@@ -371,6 +371,20 @@ pub(crate) async fn run_group_item(
     item: Value,
 ) {
     let item_id = item["id"].as_str().unwrap_or("").to_string();
+    // The claim is a lease. If the item was released or reassigned after the
+    // loop spawned this task, the stale worker must not run it.
+    if let Ok(current) = groups.item(&project_id, &item_id).await {
+        let claimed_owner = item["lease_owner"].as_str().unwrap_or("");
+        let live_owner = current["lease_owner"].as_str().unwrap_or("");
+        if current["status"] != "doing"
+            || (!claimed_owner.is_empty() && claimed_owner != live_owner)
+        {
+            tracing::debug!(
+                "group {project_id} item {item_id} lease changed; skipping stale worker"
+            );
+            return;
+        }
+    }
     // Pre-run approval gate: a flagged item parks for the owner instead of
     // executing. Approval returns it to todo, so the loop picks it up again.
     let wants_approval = item

@@ -7977,6 +7977,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn group_runner_skips_an_item_released_after_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let groups = group_with_one_ready_item(dir.path()).await;
+        let item = groups.claim_next_ready("mock-run").await.unwrap().unwrap();
+        groups
+            .release_item("mock-run", "i1", "released before dispatch")
+            .await
+            .unwrap();
+        let state = group_test_state(dir.path(), group_provider(false).await).await;
+        run_group_item(state, groups.clone(), "mock-run".to_string(), item).await;
+        let detail = groups.detail("mock-run", 30).await.unwrap();
+        assert_eq!(detail["items"][0]["status"], "pending");
+        assert!(detail["runs"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn group_runner_executes_a_ready_item_in_a_child_chat_with_mock_provider() {
         let dir = tempfile::tempdir().unwrap();
         let groups = group_with_one_ready_item(dir.path()).await;

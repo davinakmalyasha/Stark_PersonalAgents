@@ -125,8 +125,10 @@ execute in the project's explicit **work folder**. A project owns member slots
 planner state, per-run usage, and a durable message/event log. The runner is
 capacity-aware (per-slot and `max_parallel`), retries failed items, blocks the
 project when retries are exhausted, and creates a fresh plan copy for each
-repeat cycle while keeping prior cycles visible. See
-[`group-projects.md`](group-projects.md) for the lifecycle and API.
+repeat cycle while keeping prior cycles visible. Owner/team messages are leased
+to the worker and acknowledged with the item result, so a failed attempt does
+not lose them. See [`group-projects.md`](group-projects.md) for the lifecycle
+and API.
 
 ### Run transport
 
@@ -271,6 +273,13 @@ A child result is delivered the same way: `notify_parent` writes the
 separate in-memory wake, so a result cannot be acknowledged before the parent
 has accepted it. An interrupted agent with unconsumed mail is claimable on the
 next tick, which lets delegation resume after a restart.
+
+### Schedules
+
+A due schedule is claimed by moving it to `queued`; startup puts every
+`queued` row back to `scheduled`, so a crash cannot wedge an occurrence. The
+dispatcher only advances `next_run_at` after admission returns a live run; a
+full run cap releases the claim and retries on the next tick.
 
 ### Code Mode
 

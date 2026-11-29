@@ -2013,24 +2013,75 @@ async fn deliver_code_mode_restart_notices(state: ServerState) {
     }
 }
 
-fn spawn_follow_up_run(state: ServerState, target: RunTarget, message: String) {
-    spawn_follow_up_run_attempt(state, target, message, 0);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FollowUpOutcome {
+    /// A new run was admitted.
+    Admitted,
+    /// A live run on the same chat took the message into its follow-up queue.
+    Attached,
+    /// The slot was full or the ledger was transiently unavailable; retry.
+    Busy,
+    /// Admission is closed for shutdown.
+    Stopped,
+    /// The target no longer exists or the command conflicted; do not retry.
+    Rejected,
+}
+
+fn spawn_follow_up_run(state: ServerState, target: RunTarget, message: String) -> FollowUpOutcome {
+    spawn_follow_up_run_attempt(state, target, message, 0)
 }
 
 /// A follow-up was triggered by a finished run, so a global slot is usually
 /// free immediately. If another chat took it, retry with capped backoff
 /// instead of dropping the message. Per-chat conflicts attach to the existing
-/// run's steering queue.
+/// run's follow-up queue.
 fn spawn_follow_up_run_attempt(
     state: ServerState,
-    mut target: RunTarget,
+    target: RunTarget,
     message: String,
     attempt: u32,
-) {
+) -> FollowUpOutcome {
+    const MAX_ADMISSION_RETRIES: u32 = 6;
+    match admit_follow_up(&state, &target, &message) {
+        FollowUpOutcome::Busy if attempt < MAX_ADMISSION_RETRIES => {
+            let delay = std::time::Duration::from_secs(1 << attempt.min(4));
+            tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                spawn_follow_up_run_attempt(state, target, message, attempt + 1);
+            });
+            FollowUpOutcome::Busy
+        }
+        FollowUpOutcome::Busy => {
+            tracing::warn!(
+                chat_id = %target.chat_id,
+                message_chars = message.chars().count(),
+                "dropping follow-up: admission stayed unavailable"
+            );
+            // Make the drop visible in history instead of losing the message
+            // silently. Same role the turn loop uses for failures.
+            let store = state.store.clone();
+            let chat_id = target.chat_id.clone();
+            tokio::spawn(async move {
+                let _ = store
+                    .append_message(
+                        &chat_id,
+                        "error",
+                        "Follow-up not started: the server stayed at its run limit or the admission ledger was unavailable. Send the message again once a run finishes.",
+                        false,
+                    )
+                    .await;
+            });
+            FollowUpOutcome::Busy
+        }
+        outcome => outcome,
+    }
+}
+
+fn admit_follow_up(state: &ServerState, target: &RunTarget, message: &str) -> FollowUpOutcome {
     // Re-resolve on every follow-up so config edits apply without waiting for
     // a new chat. A deleted custom agent is an explicit error, never a silent
     // fallback to a more privileged built-in.
-    let runtime = match agent_registry(&state).get(&target.scope).cloned() {
+    let runtime = match agent_registry(state).get(&target.scope).cloned() {
         Some(agent) => agent,
         None => {
             let store = state.store.clone();
@@ -2048,11 +2099,13 @@ fn spawn_follow_up_run_attempt(
                     )
                     .await;
             });
-            return;
+            return FollowUpOutcome::Rejected;
         }
     };
+    let mut target = target.clone();
     target.model = runtime.model.clone();
     target.effective = Arc::new(runtime);
+    let message = message.to_string();
     let (tx, _) = broadcast::channel(RUN_EVENT_CAPACITY);
     let cancel = CancellationToken::new();
     let steering = Arc::new(Mutex::new(VecDeque::new()));
@@ -2072,53 +2125,23 @@ fn spawn_follow_up_run_attempt(
             command: None,
         },
     ) {
-        match error {
+        return match error {
             ClaimError::AlreadyRunning => {
-                let _ = state.runs.follow_up(&target.chat_id, &message);
+                if state.runs.follow_up(&target.chat_id, &message) {
+                    FollowUpOutcome::Attached
+                } else {
+                    FollowUpOutcome::Busy
+                }
             }
-            ClaimError::ShuttingDown => return,
+            ClaimError::ShuttingDown => FollowUpOutcome::Stopped,
+            ClaimError::Limit { .. } | ClaimError::Ledger(_) => FollowUpOutcome::Busy,
             ClaimError::Replay(_)
             | ClaimError::CommandMismatch
-            | ClaimError::CommandAbandoned(_)
-            | ClaimError::Ledger(_) => {}
-            ClaimError::Limit { max } => {
-                const MAX_ADMISSION_RETRIES: u32 = 6;
-                if attempt >= MAX_ADMISSION_RETRIES {
-                    tracing::warn!(
-                        chat_id = %target.chat_id,
-                        max,
-                        message_chars = message.chars().count(),
-                        "dropping follow-up: run limit stayed saturated"
-                    );
-                    // Make the drop visible in history instead of losing the
-                    // message silently. Same role the turn loop uses for
-                    // failures, so the UI renders it as an error.
-                    let store = state.store.clone();
-                    let chat_id = target.chat_id.clone();
-                    tokio::spawn(async move {
-                        let _ = store
-                            .append_message(
-                                &chat_id,
-                                "error",
-                                &format!(
-                                    "Follow-up not started: the server stayed at its {max}-run limit. Send the message again once a run finishes."
-                                ),
-                                false,
-                            )
-                            .await;
-                    });
-                    return;
-                }
-                let delay = std::time::Duration::from_secs(1 << attempt.min(4));
-                tokio::spawn(async move {
-                    tokio::time::sleep(delay).await;
-                    spawn_follow_up_run_attempt(state, target, message, attempt + 1);
-                });
-            }
-        }
-        return;
+            | ClaimError::CommandAbandoned(_) => FollowUpOutcome::Rejected,
+        };
     }
 
+    let state = state.clone();
     let checkpoint = Checkpoint::begin_with_run_id(&target.chat_id, &target.workspace, run_id);
     let follow_access =
         agent_access_for(&target.effective, target.depth, target.agent_id.is_some());
@@ -2192,6 +2215,7 @@ fn spawn_follow_up_run_attempt(
         ));
         spawn_canvas_notification(canvas_state, canvas_chat, report, status);
     });
+    FollowUpOutcome::Admitted
 }
 
 async fn ensure_root_agent(state: &ServerState, target: RunTarget, access: &str) -> RunTarget {

@@ -13,6 +13,11 @@ pub(crate) async fn schedule_loop(state: ServerState, shutdown: CancellationToke
             return;
         }
     };
+    if let Ok(count) = store.recover_queued().await
+        && count > 0
+    {
+        tracing::info!("recovered {count} queued schedule(s)");
+    }
     loop {
         if !sleep_or_shutdown(std::time::Duration::from_secs(15), &shutdown).await {
             break;
@@ -73,24 +78,37 @@ pub(crate) async fn schedule_loop(state: ServerState, shutdown: CancellationToke
                 .clone()
                 .or_else(|| Some(effective.display.clone()));
             let effective = Arc::new(effective);
-            spawn_follow_up_run(
-                state.clone(),
-                RunTarget {
-                    chat_id: record.chat_id.clone(),
-                    workspace_id: record.workspace_id.clone(),
-                    workspace,
-                    scope,
-                    role,
-                    model,
-                    temperature: record.temperature,
-                    depth: 0,
-                    agent_id: None,
-                    effective,
-                },
-                record.prompt.clone(),
-            );
-            if let Err(error) = store.mark_after_run(&record).await {
-                tracing::warn!("scheduler mark after run failed: {error}");
+            let target = RunTarget {
+                chat_id: record.chat_id.clone(),
+                workspace_id: record.workspace_id.clone(),
+                workspace,
+                scope,
+                role,
+                model,
+                temperature: record.temperature,
+                depth: 0,
+                agent_id: None,
+                effective,
+            };
+            match admit_follow_up(&state, &target, &record.prompt) {
+                FollowUpOutcome::Admitted | FollowUpOutcome::Attached => {
+                    if let Err(error) = store.mark_after_run(&record).await {
+                        tracing::warn!("scheduler mark after run failed: {error}");
+                    }
+                }
+                // The run was not admitted. Put the schedule back for the next
+                // tick instead of advancing an occurrence that never happened.
+                FollowUpOutcome::Busy | FollowUpOutcome::Stopped => {
+                    if let Err(error) = store.release_queued(&record.id).await {
+                        tracing::warn!("scheduler release queued failed: {error}");
+                    }
+                }
+                FollowUpOutcome::Rejected => {
+                    tracing::warn!("schedule {} could not be admitted; advancing", record.id);
+                    if let Err(error) = store.mark_after_run(&record).await {
+                        tracing::warn!("scheduler mark after run failed: {error}");
+                    }
+                }
             }
         }
     }

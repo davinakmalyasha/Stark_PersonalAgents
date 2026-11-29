@@ -86,6 +86,10 @@ pub struct LivePrefs {
     pub vocabulary: Vec<VocabularyEntry>,
     /// Parakeet's vocabulary-rescoring strength.
     pub vocabulary_boost: VocabularyBoost,
+    /// Preferred input device. Empty means the system default. The next
+    /// capture uses it; a missing device falls back to the default.
+    #[serde(default)]
+    pub input_device: String,
     /// Optional cleanup applied after the transcript arrives.
     #[serde(default)]
     pub post_processing: PostProcessing,
@@ -107,6 +111,7 @@ impl Default for LivePrefs {
             start_with_windows: false,
             vocabulary: default_vocabulary(),
             vocabulary_boost: VocabularyBoost::Normal,
+            input_device: String::new(),
             post_processing: PostProcessing::default(),
         }
     }
@@ -151,6 +156,7 @@ impl LivePrefs {
             entries.push(VocabularyEntry { term, sounds_like });
         }
         self.vocabulary = entries;
+        self.input_device = self.input_device.trim().to_string();
         self
     }
 
@@ -348,6 +354,20 @@ mod tests {
         assert!(!prefs.start_with_windows);
         assert_eq!(prefs.vocabulary[0].term, "Stark");
         assert_eq!(prefs.vocabulary_boost, VocabularyBoost::Normal);
+        assert!(prefs.input_device.is_empty());
+    }
+
+    #[test]
+    fn the_saved_microphone_is_trimmed_and_round_trips() {
+        let prefs = LivePrefs {
+            input_device: "  Microphone (USB)  ".to_string(),
+            ..LivePrefs::default()
+        };
+        let prefs = prefs.sanitized();
+        assert_eq!(prefs.input_device, "Microphone (USB)");
+        let round: LivePrefs =
+            serde_json::from_str(&serde_json::to_string(&prefs).unwrap()).unwrap();
+        assert_eq!(round.input_device, "Microphone (USB)");
     }
 
     #[test]

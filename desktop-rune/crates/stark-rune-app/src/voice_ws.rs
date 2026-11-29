@@ -378,9 +378,7 @@ mod tests {
             ServerEvent::Discarded
         );
         assert_eq!(
-            parse_event(
-                r#"{"type":"session.warning","warning":"a dictation turn took too long"}"#
-            ),
+            parse_event(r#"{"type":"session.warning","warning":"a dictation turn took too long"}"#),
             ServerEvent::Warning("a dictation turn took too long".to_string())
         );
         assert_eq!(

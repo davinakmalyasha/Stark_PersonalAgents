@@ -1834,13 +1834,26 @@ Attached files:
             ));
         }
     }
-    let prompt_id = request
-        .id
-        .as_deref()
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(next_input_id);
+    let prompt_id = if let Some(command_id) = command_id.as_deref() {
+        state
+            .store
+            .input_by_command(&chat_id, command_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|input| input.id)
+    } else {
+        None
+    }
+    .or_else(|| {
+        request
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+    })
+    .unwrap_or_else(next_input_id);
     let input_metadata = json!({
         "workspace_id": &workspace_id,
         "workspace_path": workspace.to_string_lossy(),

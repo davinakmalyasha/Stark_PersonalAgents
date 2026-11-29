@@ -19,13 +19,13 @@ pub(crate) async fn inbox_loop(state: ServerState, shutdown: CancellationToken) 
         tracing::info!("recovered {count} delivering inbox row(s)");
     }
     loop {
-        if !sleep_or_shutdown(Duration::from_secs(1), &shutdown).await {
-            break;
-        }
         let chats = match state.store.pending_input_chats(16).await {
             Ok(chats) => chats,
             Err(error) => {
                 tracing::warn!("inbox pending query failed: {error}");
+                if !sleep_or_shutdown(Duration::from_secs(1), &shutdown).await {
+                    break;
+                }
                 continue;
             }
         };
@@ -92,6 +92,9 @@ pub(crate) async fn inbox_loop(state: ServerState, shutdown: CancellationToken) 
                     tracing::warn!(chat_id = %chat_id, "inbox start failed ({status}): {}", body["error"]);
                 }
             }
+        }
+        if !sleep_or_shutdown(Duration::from_secs(1), &shutdown).await {
+            break;
         }
     }
 }

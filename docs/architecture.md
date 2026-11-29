@@ -181,20 +181,20 @@ becomes `abandoned`.
 
 `chat_inbox` in `chats.db` is the durable unit for every prompt that is not an
 agent-mailbox message. A row has `id`, `chat_id`, `kind` (`prompt`/`notice`),
-`delivery` (`steer`/`queue`), `status` (`queued`/`delivering`/`delivered`/
-`cancelled`), body, metadata, `command_id` and `run_id`.
+`delivery` (`steer`/`queue`), `status` (`queued`/`delivering`/`delivered`/`cancelled`), body, metadata, `command_id` and `run_id`.
 
 The row id becomes the user message id. Delivery inserts the message and marks
 the row delivered in one transaction, so a crash cannot write a prompt twice
 or lose it. A steer is taken at the next model step; a queue item is taken at
-the turn end. A notice (`[GROUP RESULT]`, Code Mode restart, canvas wake) is
-marked delivered without adding a chat message, matching the existing hidden
+the turn end. A notice (`[GROUP RESULT]`, Code Mode restart, canvas wake) is marked
+delivered without adding a chat message, matching the existing hidden
 wake prompts. `inbox_loop` starts a run for any chat with a queued row and no
 live run; a full run cap or a restart only delays it.
 
 Events: `inbox.enqueued` when a live run takes a row, `inbox.delivered` when
 the prompt becomes a message, and `inbox.cancelled` from the delete route.
 The inbox list and the message-by-id route are the client's receipt check.
+Delivered/cancelled rows are pruned after 30 days; the message is the record.
 
 ## Backend crates
 

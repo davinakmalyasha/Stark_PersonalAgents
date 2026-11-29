@@ -63,7 +63,9 @@ it or the inbox loop will start one.
 
 Live events: `inbox.enqueued` (`{chat_id, inbox_id, delivery}`) when a live run
 takes a row, `inbox.delivered` (`{chat_id, inbox_id, delivery}`) when it becomes
-a user message, and `inbox.cancelled` (`{chat_id, inbox_id}`).
+a user message, and `inbox.cancelled` (`{chat_id, inbox_id}`). A delivered row
+is no longer listed; the message-by-id route is the receipt from then on.
+Delivered/cancelled rows are pruned after 30 days.
 
 ## Streams
 

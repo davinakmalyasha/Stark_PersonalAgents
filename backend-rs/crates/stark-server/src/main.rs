@@ -2206,7 +2206,7 @@ async fn enqueue_follow_up(
     delivery: Delivery,
     metadata: Value,
 ) -> FollowUpOutcome {
-    if let Err(error) = state
+    let inserted = match state
         .store
         .admit_input(
             &target.chat_id,
@@ -2219,20 +2219,28 @@ async fn enqueue_follow_up(
         )
         .await
     {
-        tracing::warn!(chat_id = %target.chat_id, "could not admit follow-up: {error}");
-        let store = state.store.clone();
-        let chat_id = target.chat_id.clone();
-        tokio::spawn(async move {
-            let _ = store
-                .append_message(
-                    &chat_id,
-                    "error",
-                    &format!("Could not save input: {error}"),
-                    false,
-                )
-                .await;
-        });
-        return FollowUpOutcome::Rejected;
+        Ok(inserted) => inserted,
+        Err(error) => {
+            tracing::warn!(chat_id = %target.chat_id, "could not admit follow-up: {error}");
+            let store = state.store.clone();
+            let chat_id = target.chat_id.clone();
+            tokio::spawn(async move {
+                let _ = store
+                    .append_message(
+                        &chat_id,
+                        "error",
+                        &format!("Could not save input: {error}"),
+                        false,
+                    )
+                    .await;
+            });
+            return FollowUpOutcome::Rejected;
+        }
+    };
+    if !inserted {
+        // The deterministic row already exists: a retry of the same notice or
+        // schedule occurrence must not attach a second copy.
+        return FollowUpOutcome::Queued;
     }
     if state.runs.is_running(&target.chat_id) {
         let attached = match delivery {

@@ -55,7 +55,7 @@ impl Default for TerminalState {
             starting: false,
             error: None,
             last_poll: 0.0,
-            host: crate::rune_transcript::DEFAULT_API_HOST.to_string(),
+            host: crate::rune_transcript::api_host(),
             port: crate::rune_transcript::api_port(),
             workspace_id: String::new(),
             start_inbox: None,

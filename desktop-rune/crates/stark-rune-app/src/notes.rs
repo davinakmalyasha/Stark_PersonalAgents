@@ -153,8 +153,8 @@ impl Clone for NotesState {
 impl Default for NotesState {
     fn default() -> Self {
         Self {
-            host: "127.0.0.1".to_string(),
-            port: 8124,
+            host: crate::rune_transcript::api_host(),
+            port: crate::rune_transcript::api_port(),
             scope_type: "chat".to_string(),
             scope_id: String::new(),
             notes: Vec::new(),

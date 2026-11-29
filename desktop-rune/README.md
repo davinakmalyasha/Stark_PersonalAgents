@@ -170,6 +170,12 @@ title. Refresh recaptures; the desktop app shows the PNG in the native image
 cache. The web build explains that the screenshot path is desktop-only rather
 than trying to read a server-local file.
 
+**Switch server…** manages saved Stark backends in `servers.json` beside the
+desktop preferences. Choosing one probes `/api/health`, installs the endpoint
+for every client, drops the old chats/tabs/cards/projects/agents/terminal/
+browser state, and refreshes the session list from the new backend. The
+desktop app owns the switch; the web build keeps its build-time origin.
+
 Mermaid fences in markdown render through the vendored `rune-mermaid` parser
 and layout engine using the transcript's own surface, line and text colours.
 Supported flowcharts, sequence/state/class/ER diagrams, charts and the rest

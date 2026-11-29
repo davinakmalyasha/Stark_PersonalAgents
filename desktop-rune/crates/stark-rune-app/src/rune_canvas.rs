@@ -1500,6 +1500,47 @@ impl CanvasState {
         self.sessions.threads.get_mut(&id)
     }
 
+    /// Drop every server-owned surface before opening another backend. The
+    /// rail survives; chats, tabs, threads, cards, projects and agents do not.
+    pub fn reset_for_server(&mut self) {
+        let rail = self.rail;
+        self.cards.clear();
+        self.edges.clear();
+        self.active_id.clear();
+        self.sessions = Sessions::default();
+        self.cam = Default::default();
+        self.cam_live = rune::Live::new([0.0, 0.0]);
+        self.cam_scale_live = rune::Live::new(1.0);
+        self.grid_live = rune::Live::new([0.0, 0.0]);
+        self.hover = crate::motion::HoverSet::default();
+        self.cam_auto = true;
+        self.cam_fitted = false;
+        self.layout_meta.clear();
+        self.projects = Default::default();
+        self.agents = Default::default();
+        self.inputs.clear();
+        self.card_attachments.clear();
+        self.card_attachment_errors.clear();
+        self.card_drop = None;
+        self.agents_open = None;
+        self.kind_open = false;
+        self.add_open = false;
+        self.add_tab = String::new();
+        self.add_search = rune::TextEdit::new("");
+        self.closed.clear();
+        self.chat_rows.clear();
+        self.workspaces.clear();
+        self.open_tabs.clear();
+        self.active_tab.clear();
+        self.known_chats.clear();
+        self.pending_chat_fetches.clear();
+        self.hydrated_chats.clear();
+        self.running_tab = None;
+        self.real = false;
+        self.manual_cards.clear();
+        self.rail = rail;
+    }
+
     /// New session: card (current kind, cascaded) + thread + select.
     /// Returns the card id for the tab bar.
     pub fn new_session(&mut self) -> String {

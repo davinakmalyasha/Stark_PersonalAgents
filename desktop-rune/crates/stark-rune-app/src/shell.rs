@@ -305,6 +305,8 @@ pub struct ShellState {
     pub terminal: crate::terminal::TerminalState,
     /// Browser screenshot pane driven by the agent-browser CLI.
     pub browser: crate::browser_pane::BrowserState,
+    /// Saved Stark backends and the active server.
+    pub servers: crate::servers::ServersState,
     pub pairing: PairingState,
     /// Phone drawer. Desktop ignores it; below `md` it is closed until the
     /// topbar or bottom nav asks for a panel.
@@ -353,6 +355,7 @@ impl Default for ShellState {
             history: crate::session_history::SessionHistoryState::default(),
             terminal: crate::terminal::TerminalState::default(),
             browser: crate::browser_pane::BrowserState::default(),
+            servers: crate::servers::ServersState::default(),
             pairing: PairingState::default(),
             mobile_panel_open: false,
             panel_open: true,
@@ -470,6 +473,7 @@ impl PaletteHost for ShellState {
             || self.history.open
             || self.terminal.open
             || self.browser.open
+            || self.servers.open
             || self.transcript.attachment_preview.is_some()
     }
 
@@ -556,6 +560,15 @@ impl PaletteHost for ShellState {
             )
             .subtitle("Preview the page the agent browser sees")
             .keywords("browser web page screenshot url"),
+            PaletteEntry::new(
+                "command:servers",
+                "Switch server…",
+                "Actions",
+                PaletteIcon::Globe,
+                PaletteAction::SwitchServer,
+            )
+            .subtitle("Choose the Stark backend")
+            .keywords("servers remote endpoint host port connect"),
             PaletteEntry::new(
                 "command:panel",
                 "Toggle chat panel",
@@ -796,6 +809,9 @@ impl PaletteHost for ShellState {
                 let (host, port) = palette_endpoint(self);
                 crate::browser_pane::open_browser(&mut self.browser, &host, port);
             }
+            PaletteAction::SwitchServer => {
+                crate::servers::open_servers(&mut self.servers);
+            }
             PaletteAction::NextSession => cycle_session(self, 1),
             PaletteAction::PreviousSession => cycle_session(self, -1),
             PaletteAction::CloseSession => {
@@ -843,6 +859,16 @@ impl crate::terminal::TerminalHost for ShellState {
     }
 }
 
+impl crate::servers::ServersHost for ShellState {
+    fn servers(&self) -> &crate::servers::ServersState {
+        &self.servers
+    }
+
+    fn servers_mut(&mut self) -> &mut crate::servers::ServersState {
+        &mut self.servers
+    }
+}
+
 impl crate::browser_pane::BrowserHost for ShellState {
     fn browser(&self) -> &crate::browser_pane::BrowserState {
         &self.browser
@@ -887,7 +913,7 @@ fn palette_endpoint(s: &ShellState) -> (String, u16) {
         .map(|t| (t.api_host.clone(), t.api_port))
         .unwrap_or_else(|| {
             (
-                crate::rune_transcript::DEFAULT_API_HOST.to_string(),
+                crate::rune_transcript::api_host(),
                 crate::rune_transcript::api_port(),
             )
         })
@@ -1285,7 +1311,7 @@ fn open_settings(s: &mut ShellState) {
         .map(|t| (t.api_host.clone(), t.api_port))
         .unwrap_or_else(|| {
             (
-                crate::rune_transcript::DEFAULT_API_HOST.to_string(),
+                crate::rune_transcript::api_host(),
                 crate::rune_transcript::api_port(),
             )
         });
@@ -1808,7 +1834,7 @@ pub fn shell_view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
                         .map(|t| (t.api_host.clone(), t.api_port))
                         .unwrap_or_else(|| {
                             (
-                                crate::rune_transcript::DEFAULT_API_HOST.to_string(),
+                                crate::rune_transcript::api_host(),
                                 crate::rune_transcript::api_port(),
                             )
                         });
@@ -2030,6 +2056,9 @@ pub fn shell_view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     }
     if s.browser.open {
         root = root.child(crate::browser_pane::overlay::<ShellState>(s, w, h));
+    }
+    if s.servers.open {
+        root = root.child(crate::servers::overlay::<ShellState>(s, w, h));
     }
     if s.palette.open {
         root = root.child(crate::command_palette::palette_overlay::<ShellState>(
@@ -2467,6 +2496,11 @@ pub fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
     changed |= poll_session_history(s, clock, tx);
     changed |= crate::terminal::poll(&mut s.terminal, clock, tx);
     changed |= crate::browser_pane::poll(&mut s.browser, tx);
+    changed |= crate::servers::poll(&mut s.servers, tx);
+    if let Some(profile) = crate::servers::take_pending_apply(&mut s.servers) {
+        apply_server(s, &profile);
+        changed = true;
+    }
     changed |= crate::notes::poll_notes_state(&mut s.transcript.notes);
     changed |= crate::notes::poll_notes_state(&mut s.personal.notes);
     changed |= crate::rune_transcript::poll_provider_state(&mut s.transcript, clock);
@@ -3244,17 +3278,22 @@ fn resolve_pending_group(s: &mut ShellState) -> bool {
 }
 
 fn init_shell() -> ShellState {
+    // The saved server must be installed before any thread or panel state is
+    // built, so their default endpoints point at the selected backend.
+    let active = crate::servers::active_profile();
+    crate::rune_transcript::set_api_endpoint(&active.host, active.port);
     // The real app entry (native window and browser) loads live chats; unit
     // tests construct `ShellState::default()` and stay offline.
     let mut shell = ShellState::default();
+    shell.servers.refresh_from_disk();
     shell.settings.live = crate::prefs::load();
     #[cfg(windows)]
     {
         shell.settings.live.start_with_windows = crate::startup::enabled();
     }
-    shell.canvas.projects.host = crate::rune_transcript::DEFAULT_API_HOST.to_string();
+    shell.canvas.projects.host = crate::rune_transcript::api_host();
     shell.canvas.projects.port = crate::rune_transcript::api_port();
-    shell.canvas.projects.group.host = crate::rune_transcript::DEFAULT_API_HOST.to_string();
+    shell.canvas.projects.group.host = crate::rune_transcript::api_host();
     shell.canvas.projects.group.port = crate::rune_transcript::api_port();
     shell.chats.auto = true;
     // The dock's provider/model pills load on mount (the reference UI's PromptDock
@@ -3262,6 +3301,53 @@ fn init_shell() -> ShellState {
     shell.transcript.services_auto = true;
     shell.personal.services_auto = true;
     shell
+}
+
+/// Move every default endpoint and server-owned surface onto `profile`.
+/// Chats, open tabs, cards, projects, agents, terminal and browser belong to
+/// the old backend, so they are dropped before the new snapshot lands.
+fn apply_server(s: &mut ShellState, profile: &crate::servers::ServerProfile) {
+    let host = profile.host.clone();
+    let port = profile.port;
+    crate::rune_transcript::set_api_endpoint(&host, port);
+    // Capture workers upload to the old endpoint; stop them before their
+    // state is dropped.
+    s.presence.screen_share.stop();
+    s.presence.live_screen = false;
+    s.transcript.voice.stop_capture();
+    s.personal.voice.stop_capture();
+    s.canvas.voice.stop_capture();
+    s.canvas.reset_for_server();
+    s.chats.reset_for_server();
+    s.transcript = RuneTranscriptState::empty_home();
+    s.transcript.api_host = host.clone();
+    s.transcript.api_port = port;
+    s.transcript.services_auto = true;
+    s.personal = RuneTranscriptState::empty_home();
+    s.personal.api_host = host.clone();
+    s.personal.api_port = port;
+    s.personal.services_auto = true;
+    s.personal.title = "Personal".to_string();
+    s.personal.workspace_id = "_personal".to_string();
+    s.terminal = crate::terminal::TerminalState::default();
+    s.browser = crate::browser_pane::BrowserState::default();
+    s.history = crate::session_history::SessionHistoryState::default();
+    s.settings.open = false;
+    s.settings.host = host.clone();
+    s.settings.port = port;
+    s.cloud = crate::cloud::CloudState::default();
+    s.house = crate::rooms::HouseState::default();
+    s.memory = crate::rooms::MemoryState::default();
+    s.canvas.projects.host = host.clone();
+    s.canvas.projects.port = port;
+    s.canvas.projects.group.host = host.clone();
+    s.canvas.projects.group.port = port;
+    s.canvas.agents.host = host;
+    s.canvas.agents.port = port;
+    s.servers.open = false;
+    s.palette.close();
+    s.find.close();
+    crate::chats::refresh(&mut s.chats);
 }
 
 fn apply_home(s: &mut ShellState) {
@@ -3332,7 +3418,7 @@ fn apply_shell_attachments_lightbox(s: &mut ShellState) {
 
 fn apply_settings(s: &mut ShellState) {
     s.settings.open(
-        crate::rune_transcript::DEFAULT_API_HOST.to_string(),
+        crate::rune_transcript::api_host(),
         crate::rune_transcript::api_port(),
     );
 }
@@ -3492,6 +3578,20 @@ fn apply_document_preview(s: &mut ShellState) {
     };
 }
 
+/// Server switcher fixture with the local backend and a saved VPS.
+fn apply_servers(s: &mut ShellState) {
+    let local = crate::servers::ServerProfile::default();
+    let vps = crate::servers::ServerProfile {
+        id: "srv-vps".to_string(),
+        name: "VPS".to_string(),
+        host: "10.0.0.5".to_string(),
+        port: 8124,
+    };
+    s.servers.profiles = vec![local, vps];
+    s.servers.active = "local".to_string();
+    s.servers.open = true;
+}
+
 /// Terminal fixture: a running shell with a little history.
 fn apply_terminal(s: &mut ShellState) {
     let state = &mut s.terminal;
@@ -3631,6 +3731,7 @@ pub fn shell_spec() -> AppSpec<ShellState> {
         ("queue", apply_queue),
         ("document-preview", apply_document_preview),
         ("terminal", apply_terminal),
+        ("servers", apply_servers),
         ("cloud", apply_panel_cloud),
         ("memory", apply_panel_memory),
         // Compatibility aliases: everything lands on the one page.

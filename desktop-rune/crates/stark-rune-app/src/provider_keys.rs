@@ -259,8 +259,8 @@ impl Clone for ProviderKeysState {
 impl Default for ProviderKeysState {
     fn default() -> Self {
         Self {
-            host: "127.0.0.1".to_string(),
-            port: 8124,
+            host: crate::rune_transcript::api_host(),
+            port: crate::rune_transcript::api_port(),
             open: false,
             loading: false,
             busy: false,

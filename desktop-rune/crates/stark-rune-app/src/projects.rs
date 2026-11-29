@@ -432,8 +432,8 @@ impl Clone for ProjectsState {
 impl Default for ProjectsState {
     fn default() -> Self {
         Self {
-            host: "127.0.0.1".to_string(),
-            port: 8124,
+            host: crate::rune_transcript::api_host(),
+            port: crate::rune_transcript::api_port(),
             workspace_id: String::new(),
             scoped: false,
             projects: Vec::new(),

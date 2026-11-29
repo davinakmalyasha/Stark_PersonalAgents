@@ -691,9 +691,12 @@ pub fn rekey_island_chat(s: &mut ShellState, old_key: &str, workspace: &str, cha
             .is_some_and(|target| target.thread_key == new_key)
     {
         let source = s.presence.screen_share.source_id();
-        let host = crate::rune_transcript::DEFAULT_API_HOST;
+        let host = crate::rune_transcript::api_host();
         let port = crate::rune_transcript::api_port();
-        let _ = s.presence.screen_share.start(host, port, &new_key, &source);
+        let _ = s
+            .presence
+            .screen_share
+            .start(&host, port, &new_key, &source);
     }
 }
 
@@ -1134,12 +1137,12 @@ fn set_screen_share(s: &mut ShellState, target: &IslandTarget, on: bool, source:
         s.presence.live_screen = false;
         return;
     }
-    let host = crate::rune_transcript::DEFAULT_API_HOST;
+    let host = crate::rune_transcript::api_host();
     let port = crate::rune_transcript::api_port();
     match s
         .presence
         .screen_share
-        .start(host, port, &target.thread_key, source)
+        .start(&host, port, &target.thread_key, source)
     {
         Ok(_) => {
             s.presence.live_screen = true;

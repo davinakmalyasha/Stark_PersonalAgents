@@ -35,6 +35,7 @@ pub enum PaletteAction {
     RestoreCheckpoint,
     OpenTerminal,
     OpenBrowser,
+    SwitchServer,
     NextSession,
     PreviousSession,
     CloseSession,

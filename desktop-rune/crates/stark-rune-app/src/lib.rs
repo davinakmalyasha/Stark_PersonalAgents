@@ -87,6 +87,9 @@ pub mod rune_transcript;
 #[path = "screen.rs"]
 pub mod screen;
 #[cfg(feature = "rune-real")]
+#[path = "servers.rs"]
+pub mod servers;
+#[cfg(feature = "rune-real")]
 #[path = "session_history.rs"]
 pub mod session_history;
 #[cfg(feature = "rune-real")]

@@ -76,7 +76,7 @@ impl TtsPlayer {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let host = crate::rune_transcript::DEFAULT_API_HOST.to_string();
+            let host = crate::rune_transcript::api_host();
             let port = crate::rune_transcript::api_port();
             std::thread::spawn(move || {
                 let _ = crate::transport::post_json_status(
@@ -154,7 +154,7 @@ impl TtsPlayer {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn stream(&self, generation: u64, text: &str) -> Result<(), String> {
-        let host = crate::rune_transcript::DEFAULT_API_HOST;
+        let host = crate::rune_transcript::api_host();
         let port = crate::rune_transcript::api_port();
         let url = format!("http://{host}:{port}{TTS_PATH}");
         let agent = ureq::AgentBuilder::new()

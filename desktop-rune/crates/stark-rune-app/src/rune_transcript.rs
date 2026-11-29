@@ -989,12 +989,55 @@ impl Clone for RuneTranscriptState {
 pub const DEFAULT_API_HOST: &str = "127.0.0.1";
 pub const DEFAULT_API_PORT: u16 = 8124;
 
-/// The port every client uses. `STARK_API_PORT` lets a dev build point at a
-/// fixture server without stopping the live one.
+/// The active backend selected by the server switcher. It overrides the env
+/// defaults for every call site that talks to "the server": chats, runs,
+/// presence, voice, terminal and the browser pane.
+static API_ENDPOINT: std::sync::OnceLock<std::sync::RwLock<Option<(String, u16)>>> =
+    std::sync::OnceLock::new();
+
+fn endpoint_override() -> Option<(String, u16)> {
+    API_ENDPOINT
+        .get()
+        .and_then(|lock| lock.read().ok().and_then(|guard| guard.clone()))
+}
+
+/// Switch every default endpoint. Hosts are trimmed; an empty host keeps
+/// loopback. Existing threads are updated by `shell::apply_server`.
+pub fn set_api_endpoint(host: &str, port: u16) {
+    let host = host.trim();
+    let host = if host.is_empty() {
+        DEFAULT_API_HOST.to_string()
+    } else {
+        host.to_string()
+    };
+    let lock = API_ENDPOINT.get_or_init(|| std::sync::RwLock::new(None));
+    if let Ok(mut guard) = lock.write() {
+        *guard = Some((host, port));
+    }
+}
+
+pub fn api_host() -> String {
+    endpoint_override()
+        .map(|(host, _)| host)
+        .or_else(|| {
+            std::env::var("STARK_API_HOST")
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        })
+        .unwrap_or_else(|| DEFAULT_API_HOST.to_string())
+}
+
+/// The port every client uses. The switcher override wins; `STARK_API_PORT`
+/// lets a dev build point at a fixture server without stopping the live one.
 pub fn api_port() -> u16 {
-    std::env::var("STARK_API_PORT")
-        .ok()
-        .and_then(|v| v.parse().ok())
+    endpoint_override()
+        .map(|(_, port)| port)
+        .or_else(|| {
+            std::env::var("STARK_API_PORT")
+                .ok()
+                .and_then(|v| v.parse().ok())
+        })
         .unwrap_or(DEFAULT_API_PORT)
 }
 
@@ -1035,7 +1078,7 @@ impl RuneTranscriptState {
             edit: TextEdit::new(""),
             model: "Automatic Fallback".to_string(),
             live: true,
-            api_host: DEFAULT_API_HOST.to_string(),
+            api_host: api_host(),
             api_port: api_port(),
             chat_id: crate::notes::mint_id("rune"),
             workspace_id: "_general".to_string(),
@@ -1126,7 +1169,7 @@ impl RuneTranscriptState {
             edit: TextEdit::new(""),
             model: "Automatic Fallback".to_string(),
             live: false,
-            api_host: DEFAULT_API_HOST.to_string(),
+            api_host: api_host(),
             api_port: api_port(),
             chat_id: crate::notes::mint_id("rune"),
             workspace_id: "_general".to_string(),

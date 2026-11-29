@@ -35,7 +35,7 @@ impl Default for BrowserState {
             loading: false,
             error: None,
             preview: None,
-            host: crate::rune_transcript::DEFAULT_API_HOST.to_string(),
+            host: crate::rune_transcript::api_host(),
             port: crate::rune_transcript::api_port(),
             inbox: None,
         }

@@ -787,6 +787,7 @@ fn run_cli() {
                 workspace_kind: "general".to_string(),
                 attachments: Vec::new(),
                 command_id: stream::next_command_id(),
+                id: stream::next_message_id(),
             };
             println!("request: {}", req.to_json());
             let mut state = rune_transcript::RuneTranscriptState::screenshot();

@@ -195,8 +195,9 @@ pub fn post_json_status(
 /// reports the chat is already running, so a stale client never drops a
 /// prompt or starts a second run.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn post_steer(host: &str, port: u16, chat_id: &str, message: &str) -> bool {
-    let body = serde_json::json!({"chat_id": chat_id, "message": message});
+pub fn post_steer(host: &str, port: u16, chat_id: &str, id: &str, message: &str) -> bool {
+    let body =
+        serde_json::json!({"chat_id": chat_id, "message": message, "id": id, "delivery": "steer"});
     match post_json_status(host, port, "/api/steer", &body) {
         Ok(response) if response.status == 200 => response
             .body
@@ -1108,8 +1109,9 @@ pub async fn fetch_send_status(
 
 /// Web `POST /api/steer {chat_id, message}`.
 #[cfg(target_arch = "wasm32")]
-pub async fn fetch_steer(chat_id: &str, message: &str) -> bool {
-    let body = serde_json::json!({"chat_id": chat_id, "message": message});
+pub async fn fetch_steer(chat_id: &str, id: &str, message: &str) -> bool {
+    let body =
+        serde_json::json!({"chat_id": chat_id, "message": message, "id": id, "delivery": "steer"});
     match fetch_send_status("POST", "/api/steer", Some(&body)).await {
         Ok(response) if response.status == 200 => response
             .body
@@ -1811,6 +1813,7 @@ mod tests {
             workspace_kind: "general".to_string(),
             attachments: Vec::new(),
             command_id: crate::stream::next_command_id(),
+            id: crate::stream::next_message_id(),
         };
         let command =
             post_json_status("127.0.0.1", port, "/api/chats/c1/run", &req.to_json()).unwrap();
@@ -1876,7 +1879,7 @@ mod tests {
         let response = post_json_status("127.0.0.1", port, "/api/chats/c1/run", &body).unwrap();
         assert_eq!(response.status, 409);
         assert_eq!(response.body["current_seq"], serde_json::json!(9));
-        assert!(post_steer("127.0.0.1", port, "c1", "hello"));
+        assert!(post_steer("127.0.0.1", port, "c1", "msg-1", "hello"));
         server.join().unwrap();
     }
 }

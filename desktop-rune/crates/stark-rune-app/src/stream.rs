@@ -37,6 +37,9 @@ pub struct RunRequest {
     /// Idempotency key. The same value across a retry makes the server replay
     /// the original admission instead of starting a second run.
     pub command_id: String,
+    /// The inbox/user-message id. The server uses it as the durable row id and
+    /// the eventual message id, so a receipt lookup can prove delivery.
+    pub id: String,
 }
 
 impl RunRequest {
@@ -50,6 +53,7 @@ impl RunRequest {
             "attachments": self.attachments.iter().map(ChatAttachment::to_json).collect::<Vec<_>>(),
             "workspace_kind": self.workspace_kind,
             "command_id": self.command_id,
+            "id": self.id,
         })
     }
 }
@@ -60,6 +64,14 @@ pub fn next_command_id() -> String {
     static SEQUENCE: AtomicUsize = AtomicUsize::new(1);
     let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
     format!("cmd_{:x}_{:x}", crate::clock::now_millis(), sequence)
+}
+
+/// The prompt/message id, separate from the idempotency key (OpenCode's inbox
+/// item id is the eventual message id).
+pub fn next_message_id() -> String {
+    static SEQUENCE: AtomicUsize = AtomicUsize::new(1);
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    format!("msg_{:x}_{:x}", crate::clock::now_millis(), sequence)
 }
 
 /// One dispatched SSE frame.
@@ -430,6 +442,7 @@ mod tests {
             workspace_kind: "general".to_string(),
             attachments: Vec::new(),
             command_id: next_command_id(),
+            id: next_message_id(),
         };
         let body = req.to_json();
         for key in [
@@ -441,6 +454,7 @@ mod tests {
             "attachments",
             "workspace_kind",
             "command_id",
+            "id",
         ] {
             assert!(body.get(key).is_some(), "missing {key}");
         }

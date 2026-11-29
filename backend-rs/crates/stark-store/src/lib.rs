@@ -409,8 +409,8 @@ impl ChatStore {
         // Delivered/cancelled rows are evidence for dedupe and receipt checks,
         // not permanent history. Keep a bounded window so the table cannot
         // grow for the life of the harness.
-        let inbox_cutoff = (Utc::now() - chrono::Duration::days(30))
-            .to_rfc3339_opts(SecondsFormat::Millis, true);
+        let inbox_cutoff =
+            (Utc::now() - chrono::Duration::days(30)).to_rfc3339_opts(SecondsFormat::Millis, true);
         let _ = sqlx::query(
             "DELETE FROM chat_inbox WHERE status IN ('delivered', 'cancelled') AND COALESCE(delivered_at, created_at) < ?",
         )

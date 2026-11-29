@@ -760,6 +760,63 @@ impl GroupStore {
         Ok(recovered)
     }
 
+    /// Finished items whose origin notice has not been admitted yet. The
+    /// group runner sweeps this after a finish or restart; `notify_group_origin`
+    /// then marks the row notified once the `chat_inbox` notice exists.
+    pub async fn unnotified_items(&self, limit: usize) -> Result<Vec<Value>, String> {
+        let Ok(mut entries) = tokio::fs::read_dir(&self.root).await else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            if out.len() >= limit {
+                break;
+            }
+            if !entry.path().is_dir() || !project_db(&entry.path()).is_file() {
+                continue;
+            }
+            let Some(project_id) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let pool = open_pool(&entry.path(), false).await?;
+            let remaining = limit.saturating_sub(out.len()) as i64;
+            let rows = sqlx::query(
+                "SELECT id, title, status, result, error FROM items WHERE project_id = ? AND status IN ('done', 'failed') AND notified_at IS NULL AND finished_at IS NOT NULL ORDER BY finished_at ASC, id ASC LIMIT ?",
+            )
+            .bind(&project_id)
+            .bind(remaining)
+            .fetch_all(&pool)
+            .await
+            .map_err(|error| error.to_string())?;
+            for row in rows {
+                let status: String = row.get("status");
+                let result: String = row.try_get("result").unwrap_or_default();
+                let error: String = row.try_get("error").unwrap_or_default();
+                out.push(json!({
+                    "project_id": project_id,
+                    "item_id": row.get::<String, _>("id"),
+                    "title": row.get::<String, _>("title"),
+                    "status": status,
+                    "success": status == "done",
+                    "report": if status == "done" { result } else { error },
+                }));
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn mark_notified(&self, project_id: &str, item_id: &str) -> Result<(), String> {
+        let pool = open_pool(&self.root.join(project_id), false).await?;
+        sqlx::query("UPDATE items SET notified_at = ? WHERE project_id = ? AND id = ?")
+            .bind(now())
+            .bind(project_id)
+            .bind(item_id)
+            .execute(&pool)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
     pub async fn finish_item(
         &self,
         project_id: &str,
@@ -845,7 +902,7 @@ impl GroupStore {
                 .await
                 .map_err(|error| error.to_string())?;
             sqlx::query(
-                "UPDATE items SET status = 'done', result = ?, error = NULL, lease_owner = NULL, lease_expires = NULL, finished_at = ?, run_id = COALESCE(?, run_id), cost_tokens = cost_tokens + ?, cost_usd = cost_usd + ?, next_attempt_at = NULL, updated_at = ? WHERE project_id = ? AND id = ? AND status = 'doing'",
+                "UPDATE items SET status = 'done', result = ?, error = NULL, lease_owner = NULL, lease_expires = NULL, finished_at = ?, run_id = COALESCE(?, run_id), cost_tokens = cost_tokens + ?, cost_usd = cost_usd + ?, next_attempt_at = NULL, notified_at = NULL, updated_at = ? WHERE project_id = ? AND id = ? AND status = 'doing'",
             )
             .bind(&body)
             .bind(timestamp)
@@ -962,7 +1019,7 @@ impl GroupStore {
             .await
             .map_err(|error| error.to_string())?;
         sqlx::query(
-            "UPDATE items SET status = 'failed', result = NULL, error = ?, lease_owner = NULL, lease_expires = NULL, finished_at = ?, run_id = COALESCE(?, run_id), updated_at = ? WHERE project_id = ? AND id = ? AND status = 'doing'",
+            "UPDATE items SET status = 'failed', result = NULL, error = ?, lease_owner = NULL, lease_expires = NULL, finished_at = ?, run_id = COALESCE(?, run_id), notified_at = NULL, updated_at = ? WHERE project_id = ? AND id = ? AND status = 'doing'",
         )
         .bind(&body)
         .bind(timestamp)
@@ -4086,6 +4143,7 @@ async fn ensure_schema(pool: &SqlitePool) -> Result<(), String> {
         ("run_id", "TEXT"),
         ("started_at", "REAL"),
         ("finished_at", "REAL"),
+        ("notified_at", "REAL"),
     ] {
         crate::migrate::ensure_column(pool, "items", column, declaration)
             .await
@@ -4113,6 +4171,26 @@ async fn ensure_schema(pool: &SqlitePool) -> Result<(), String> {
             .await
             .map_err(|error| error.to_string())?;
         sqlx::query("PRAGMA user_version = 2")
+            .execute(pool)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    if version < 3 {
+        // Existing finished items predate the notice marker. Mark them as
+        // already notified so the upgrade does not replay old project results.
+        // Items finished after this version stay NULL until the inbox admits
+        // their result notice.
+        crate::migrate::ensure_column(pool, "items", "notified_at", "REAL")
+            .await
+            .map_err(|error| error.to_string())?;
+        sqlx::query(
+            "UPDATE items SET notified_at = ? WHERE notified_at IS NULL AND status IN ('done', 'failed', 'cancelled')",
+        )
+        .bind(now())
+        .execute(pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        sqlx::query("PRAGMA user_version = 3")
             .execute(pool)
             .await
             .map_err(|error| error.to_string())?;
@@ -5331,6 +5409,40 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn finished_items_are_swept_for_origin_notices() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = GroupStore::new(dir.path().join("projects"));
+        store
+            .create(
+                &json!({
+                    "id": "notice-sweep",
+                    "goal": "Sweep",
+                    "members": [{"agent_key": "developer", "amount": 1}],
+                    "milestones": [{"id": "m1", "title": "One", "items": [{"id": "i1", "title": "Ship it", "max_attempts": 1}]}]
+                }),
+                "ws-1",
+            )
+            .await
+            .unwrap();
+        store
+            .claim_next_ready("notice-sweep")
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .finish_item("notice-sweep", "i1", true, "shipped")
+            .await
+            .unwrap();
+        let pending = store.unnotified_items(10).await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0]["project_id"], "notice-sweep");
+        assert_eq!(pending[0]["item_id"], "i1");
+        assert_eq!(pending[0]["success"], true);
+        store.mark_notified("notice-sweep", "i1").await.unwrap();
+        assert!(store.unnotified_items(10).await.unwrap().is_empty());
     }
 
     #[tokio::test]

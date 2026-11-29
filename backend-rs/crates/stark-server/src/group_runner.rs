@@ -436,7 +436,7 @@ pub(crate) async fn run_group_item(
             let _ = groups
                 .finish_item_with_usage(&project_id, &item_id, false, &error, 0, 0, 0.0, None)
                 .await;
-            notify_group_origin(
+            if notify_group_origin(
                 &state,
                 &groups,
                 &project_id,
@@ -445,7 +445,10 @@ pub(crate) async fn run_group_item(
                 false,
                 &error,
             )
-            .await;
+            .await
+            {
+                let _ = groups.mark_notified(&project_id, &item_id).await;
+            }
             return;
         }
     };
@@ -834,7 +837,7 @@ Rules:
     {
         tracing::warn!("group {project_id} item finish failed: {error}");
     }
-    notify_group_origin(
+    if notify_group_origin(
         &state,
         &groups,
         &project_id,
@@ -843,7 +846,12 @@ Rules:
         success,
         &output,
     )
-    .await;
+    .await
+    {
+        let _ = groups
+            .mark_notified(&project_id, item["id"].as_str().unwrap_or(""))
+            .await;
+    }
 }
 
 async fn notify_group_origin(
@@ -854,9 +862,9 @@ async fn notify_group_origin(
     title: &str,
     success: bool,
     report: &str,
-) {
+) -> bool {
     let Some(chat_id) = groups.origin_chat(project_id).await else {
-        return;
+        return true;
     };
     let status = if success { "completed" } else { "failed" };
     let report: String = report.chars().take(4_000).collect();
@@ -864,13 +872,13 @@ async fn notify_group_origin(
         "[GROUP RESULT] project={project_id} item={item_id} ({title}) status={status}\n\n{report}"
     );
     let Ok(Some(chat)) = state.store.get_chat(&chat_id).await else {
-        return;
+        return true;
     };
     let target = match canvas_target(state, &chat) {
         Ok(target) => target,
         Err(error) => {
             tracing::warn!("group result target invalid: {error}");
-            return;
+            return true;
         }
     };
     // One notice per item outcome. The deterministic id makes a repeated
@@ -890,6 +898,37 @@ async fn notify_group_origin(
     .await;
     if matches!(outcome, FollowUpOutcome::Rejected) {
         tracing::warn!("group {project_id} item {item_id} result could not be admitted");
+        return false;
+    }
+    true
+}
+
+/// Sweep finished items whose origin notice never reached the chat inbox.
+/// This is the crash/failure recovery for the gap between the item result and
+/// the notice row; `notified_at` is the durable marker.
+async fn deliver_pending_notices(state: &ServerState, groups: &GroupStore) {
+    let rows = match groups.unnotified_items(20).await {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!("group notice sweep failed: {error}");
+            return;
+        }
+    };
+    for row in rows {
+        let Some(project_id) = row["project_id"].as_str() else {
+            continue;
+        };
+        let Some(item_id) = row["item_id"].as_str() else {
+            continue;
+        };
+        let title = row["title"].as_str().unwrap_or("item");
+        let success = row["success"].as_bool().unwrap_or(false);
+        let report = row["report"].as_str().unwrap_or("");
+        if notify_group_origin(state, groups, project_id, item_id, title, success, report).await
+            && let Err(error) = groups.mark_notified(project_id, item_id).await
+        {
+            tracing::warn!("group {project_id} item {item_id} notice marker failed: {error}");
+        }
     }
 }
 
@@ -900,9 +939,15 @@ pub(crate) async fn group_loop(state: ServerState, shutdown: CancellationToken) 
         Ok(_) => {}
         Err(error) => tracing::warn!("group runner recovery failed: {error}"),
     }
+    deliver_pending_notices(&state, &groups).await;
+    let mut tick = 0u64;
     loop {
         if !sleep_or_shutdown(std::time::Duration::from_secs(2), &shutdown).await {
             break;
+        }
+        tick = tick.wrapping_add(1);
+        if tick.is_multiple_of(15) {
+            deliver_pending_notices(&state, &groups).await;
         }
         for project in groups.due_projects().await {
             let Some(project_id) = project["id"].as_str() else {

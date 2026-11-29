@@ -2007,9 +2007,19 @@ async fn deliver_code_mode_restart_notices(state: ServerState) {
             stark_tools::acknowledge_code_mode_notice(&state.harness_root, &notice.job_id);
             continue;
         }
-        spawn_follow_up_run(state.clone(), target, notice.message);
-        stark_tools::acknowledge_code_mode_notice(&state.harness_root, &notice.job_id);
-        tracing::info!("delivered Code Mode restart notice for {}", notice.job_id);
+        let outcome = admit_follow_up(&state, &target, &notice.message);
+        match outcome {
+            FollowUpOutcome::Admitted | FollowUpOutcome::Attached | FollowUpOutcome::Rejected => {
+                stark_tools::acknowledge_code_mode_notice(&state.harness_root, &notice.job_id);
+                tracing::info!("delivered Code Mode restart notice for {}", notice.job_id);
+            }
+            // The admit retry is still running, or admission closed. Leave the
+            // durable notice in place so a later boot can deliver it instead of
+            // losing it.
+            FollowUpOutcome::Busy | FollowUpOutcome::Stopped => {
+                tracing::warn!("Code Mode restart notice for {} left queued", notice.job_id);
+            }
+        }
     }
 }
 

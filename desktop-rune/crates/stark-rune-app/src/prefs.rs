@@ -75,6 +75,10 @@ pub struct LivePrefs {
     /// Send a finished voice transcript immediately instead of leaving it in
     /// the active chat's composer as a draft.
     pub auto_send_voice: bool,
+    /// Browser only: speak completed assistant replies with the backend TTS
+    /// voice. Native uses per-chat Live mode instead.
+    #[serde(default)]
+    pub speak_replies: bool,
     /// Hide the island from screen recordings (`WDA_EXCLUDEFROMCAPTURE`).
     pub exclude_from_capture: bool,
     /// Launch the installed app in the background at sign-in.
@@ -107,6 +111,7 @@ impl Default for LivePrefs {
         Self {
             island: true,
             auto_send_voice: false,
+            speak_replies: false,
             exclude_from_capture: false,
             start_with_windows: false,
             vocabulary: default_vocabulary(),
@@ -350,6 +355,7 @@ mod tests {
             !prefs.auto_send_voice,
             "voice defaults to a reviewable draft"
         );
+        assert!(!prefs.speak_replies, "browser speech is opt-in");
         assert!(!prefs.exclude_from_capture);
         assert!(!prefs.start_with_windows);
         assert_eq!(prefs.vocabulary[0].term, "Stark");

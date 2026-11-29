@@ -21,8 +21,7 @@ pub fn mono_mix(input: &[f32], channels: u16) -> Vec<f32> {
         .collect()
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-mod native {
+mod resampler {
     use rubato::audioadapter_buffers::direct::InterleavedSlice;
     use rubato::{Fft, FixedSync, Indexing, Resampler, WindowFunction};
 
@@ -105,8 +104,7 @@ mod native {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub use native::FftResampler;
+pub use resampler::FftResampler;
 
 #[cfg(test)]
 mod tests {

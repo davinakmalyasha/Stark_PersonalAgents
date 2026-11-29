@@ -77,7 +77,6 @@ pub enum ServerEvent {
 
 /// Parse one server text frame. Malformed JSON and unknown types are
 /// ignored rather than fatal: the link stays usable.
-#[cfg(not(target_arch = "wasm32"))]
 pub fn parse_event(json: &str) -> ServerEvent {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
         return ServerEvent::Ignore;
@@ -105,7 +104,6 @@ pub fn parse_event(json: &str) -> ServerEvent {
 /// Convert captured `f32` samples (`-1.0..=1.0`) to interleaved-free mono
 /// `i16` little-endian bytes, which `LiveSession::feed_pcm16` reads back as
 /// `i16` pairs. NaN maps to silence and out-of-range values clamp.
-#[cfg(not(target_arch = "wasm32"))]
 pub fn pcm16le(samples: &[f32]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(samples.len() * 2);
     for &sample in samples {
@@ -122,7 +120,6 @@ pub fn pcm16le(samples: &[f32]) -> Vec<u8> {
 
 /// The `session.start` frame: the vocabulary is read by the bundled server,
 /// which owns Parakeet, and applies to this capture's turns.
-#[cfg(not(target_arch = "wasm32"))]
 pub fn session_start(
     vocabulary: &[crate::prefs::VocabularyEntry],
     boost: crate::prefs::VocabularyBoost,
@@ -309,8 +306,7 @@ fn run_session(
 }
 
 /// Join one received turn into the fallback preview with a single space.
-#[cfg(not(target_arch = "wasm32"))]
-fn remember_turn(preview: &mut String, text: &str) {
+pub fn remember_turn(preview: &mut String, text: &str) {
     let text = text.trim();
     if text.is_empty() {
         return;

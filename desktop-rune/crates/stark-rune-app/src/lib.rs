@@ -110,6 +110,12 @@ pub mod tray;
 #[cfg(all(feature = "rune-real", not(target_arch = "wasm32")))]
 #[path = "tts.rs"]
 pub mod tts;
+#[cfg(all(feature = "rune-real", target_arch = "wasm32"))]
+#[path = "tts_web.rs"]
+pub mod tts;
+#[cfg(feature = "rune-real")]
+#[path = "tts_clean.rs"]
+pub mod tts_clean;
 #[cfg(feature = "rune-real")]
 #[path = "updater.rs"]
 pub mod updater;
@@ -119,6 +125,9 @@ pub mod voice;
 #[cfg(feature = "rune-real")]
 #[path = "voice_audio.rs"]
 pub mod voice_audio;
+#[cfg(all(feature = "rune-real", target_arch = "wasm32"))]
+#[path = "voice_web.rs"]
+pub mod voice_web;
 #[cfg(feature = "rune-real")]
 #[path = "voice_ws.rs"]
 pub mod voice_ws;

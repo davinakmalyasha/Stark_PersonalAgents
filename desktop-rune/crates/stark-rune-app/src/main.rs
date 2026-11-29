@@ -101,6 +101,8 @@ mod tray;
 #[cfg(feature = "rune-real")]
 mod tts;
 #[cfg(feature = "rune-real")]
+mod tts_clean;
+#[cfg(feature = "rune-real")]
 mod updater;
 #[cfg(feature = "rune-real")]
 mod voice;

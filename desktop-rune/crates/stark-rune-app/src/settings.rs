@@ -353,6 +353,12 @@ impl SettingsState {
         crate::prefs::save(&self.live);
     }
 
+    /// Browser only: speak completed replies with the backend voice.
+    pub fn set_speak_replies(&mut self, on: bool) {
+        self.live.speak_replies = on;
+        crate::prefs::save(&self.live);
+    }
+
     /// Toggle screen-capture exclusion for the island.
     pub fn set_island_capture_exclusion(&mut self, on: bool) {
         self.live.exclude_from_capture = on;
@@ -1507,6 +1513,19 @@ pub fn settings_sheet<S: SettingsHost + 'static>(s: &SettingsState, width: f32, 
     #[cfg(not(target_arch = "wasm32"))]
     {
         live = live.child(microphone_card::<S>(s));
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        live = live.child(toggle_row::<S>(
+            "settings-speak-replies",
+            "Speak replies",
+            "Play completed assistant replies with the backend voice.",
+            s.live.speak_replies,
+            |s: &mut S, _tx: &mut rune::Tx| {
+                let next = !s.settings().live.speak_replies;
+                s.settings_mut().set_speak_replies(next);
+            },
+        ));
     }
     live = live
         .child(vocabulary_card::<S>(s))

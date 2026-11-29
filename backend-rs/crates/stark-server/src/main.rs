@@ -9008,6 +9008,23 @@ async fn auth_middleware(
         .get("x-api-token")
         .and_then(|value| value.to_str().ok())
         .unwrap_or("");
+    // Browsers cannot set a header on a WebSocket handshake. The voice socket
+    // accepts the same pairing token as a query parameter; native clients
+    // keep using the header.
+    let token = if token.is_empty() && path == "/api/voice/ws" {
+        request
+            .uri()
+            .query()
+            .and_then(|query| {
+                query.split('&').find_map(|pair| {
+                    let (name, value) = pair.split_once('=')?;
+                    (name == "token" && !value.is_empty()).then_some(value)
+                })
+            })
+            .unwrap_or("")
+    } else {
+        token
+    };
     if state.pairing.authorize(token) {
         return next.run(request).await;
     }

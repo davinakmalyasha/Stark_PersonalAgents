@@ -185,10 +185,24 @@ impl VoiceBus {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            // getUserMedia binds here next; the affordance is live today.
-            self.note = Some("mic capture binds next on web".to_string());
-            self.live = false;
-            return false;
+            // The browser owns capture: getUserMedia -> AudioContext ->
+            // PCM16 over the same voice WebSocket. Permission is async, so
+            // this starts optimistically and reports failure as VoiceMsg.
+            let prefs = crate::prefs::load();
+            self.post = prefs.post_processing.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let stop = Arc::new(AtomicBool::new(false));
+            self.stop = Some(stop.clone());
+            self.rx = Some(rx);
+            self.live = true;
+            if let Err(error) = crate::voice_web::start(tx, stop, prefs) {
+                self.note = Some(format!("microphone unavailable: {error}"));
+                self.live = false;
+                self.rx = None;
+                self.stop = None;
+                return false;
+            }
+            true
         }
         #[cfg(not(target_arch = "wasm32"))]
         {

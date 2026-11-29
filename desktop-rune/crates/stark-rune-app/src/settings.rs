@@ -239,6 +239,8 @@ pub struct SettingsState {
     /// The Settings vocabulary field, edited as `term | spelling, spelling`
     /// lines and saved to `live.vocabulary` on change.
     pub vocabulary_edit: TextEdit,
+    /// Settings field for `from = to` text replacements.
+    pub replacements_edit: TextEdit,
     pub loading: bool,
     generation: u64,
     load_inbox: Option<mpsc::Receiver<LoadResult>>,
@@ -267,6 +269,7 @@ impl Default for SettingsState {
             update: UpdateState::default(),
             live: crate::prefs::LivePrefs::default(),
             vocabulary_edit: TextEdit::new(""),
+            replacements_edit: TextEdit::new(""),
             loading: false,
             generation: 0,
             load_inbox: None,
@@ -294,6 +297,7 @@ impl Clone for SettingsState {
             update: self.update.clone(),
             live: self.live.clone(),
             vocabulary_edit: self.vocabulary_edit.clone(),
+            replacements_edit: self.replacements_edit.clone(),
             loading: self.loading,
             generation: self.generation,
             load_inbox: None,
@@ -365,6 +369,32 @@ impl SettingsState {
         }
     }
 
+    /// Toggle one of Hex's cleanup steps and persist it immediately.
+    pub fn set_filler_words(&mut self, on: bool) {
+        self.live.post_processing.filler_words = on;
+        crate::prefs::save(&self.live);
+    }
+
+    pub fn set_spoken_formatting(&mut self, on: bool) {
+        self.live.post_processing.spoken_formatting = on;
+        crate::prefs::save(&self.live);
+    }
+
+    pub fn set_spoken_symbols(&mut self, on: bool) {
+        self.live.post_processing.spoken_symbols = on;
+        crate::prefs::save(&self.live);
+    }
+
+    /// Save the Settings replacements field; `from = to` per line.
+    pub fn save_replacements_text(&mut self) {
+        if self
+            .live
+            .set_replacements_text(&self.replacements_edit.text)
+        {
+            crate::prefs::save(&self.live);
+        }
+    }
+
     /// Register/unregister the installed launcher for sign-in. A missing
     /// launcher is reported in the settings error line instead of writing a
     /// broken startup command.
@@ -383,6 +413,7 @@ impl SettingsState {
     pub fn open(&mut self, host: String, port: u16) {
         if !self.open {
             self.vocabulary_edit = TextEdit::new(self.live.vocabulary_text());
+            self.replacements_edit = TextEdit::new(self.live.replacements_text());
         }
         self.open = true;
         self.host = host;
@@ -1141,6 +1172,83 @@ fn vocabulary_card<S: SettingsHost + 'static>(s: &SettingsState) -> El {
         )
 }
 
+/// Optional Hex-style cleanup: fillers, spoken formatting/symbols, and
+/// user replacements. All steps default off.
+fn post_processing_card<S: SettingsHost + 'static>(s: &SettingsState) -> El {
+    let post = &s.live.post_processing;
+    col()
+        .key("settings-post-processing")
+        .w_full()
+        .gap(8.0)
+        .px(14.0)
+        .py(12.0)
+        .radius(12.0)
+        .fill(rgba(1.0, 1.0, 1.0, 0.02))
+        .border(1.0, rgba(1.0, 1.0, 1.0, 0.06))
+        .border_layout()
+        .child(heading("Dictation cleanup"))
+        .child(muted_flat(
+            "Optional. The raw transcript is kept unless a step is on.",
+        ))
+        .child(toggle_row::<S>(
+            "settings-filler-words",
+            "Remove filler words",
+            "Drop English um, uh, erm and friends; real words are kept.",
+            post.filler_words,
+            |s: &mut S, _tx: &mut rune::Tx| {
+                let next = !s.settings().live.post_processing.filler_words;
+                s.settings_mut().set_filler_words(next);
+            },
+        ))
+        .child(toggle_row::<S>(
+            "settings-spoken-formatting",
+            "Spoken formatting",
+            "Turn new line, new paragraph and quote commands into layout.",
+            post.spoken_formatting,
+            |s: &mut S, _tx: &mut rune::Tx| {
+                let next = !s.settings().live.post_processing.spoken_formatting;
+                s.settings_mut().set_spoken_formatting(next);
+            },
+        ))
+        .child(toggle_row::<S>(
+            "settings-spoken-symbols",
+            "Spoken symbols",
+            "Turn comma, hashtag, at sign, underscore and friends into symbols.",
+            post.spoken_symbols,
+            |s: &mut S, _tx: &mut rune::Tx| {
+                let next = !s.settings().live.post_processing.spoken_symbols;
+                s.settings_mut().set_spoken_symbols(next);
+            },
+        ))
+        .child(
+            text_input(&s.replacements_edit, text_style(11.0, 400.0))
+                .key("settings-replacements-input")
+                .w_full()
+                .min_h(66.0)
+                .px(8.0)
+                .py(6.0)
+                .radius(6.0)
+                .fill(rgba(0.0, 0.0, 0.0, 0.30))
+                .border(1.0, rgba(1.0, 1.0, 1.0, 0.10))
+                .border_layout()
+                .placeholder(
+                    "open code = OpenCode\nstark rune = Stark Rune",
+                    ink("#52525b"),
+                )
+                .color(ink("#e4e4e7"))
+                .caret(ink("#e4e4e7"), crate::motion::TEXT_SELECTION)
+                .focus_within_ring(
+                    1.0,
+                    -1.0,
+                    rgba(99.0 / 255.0, 102.0 / 255.0, 241.0 / 255.0, 0.60),
+                )
+                .on_edit(|s: &mut S| &mut s.settings_mut().replacements_edit)
+                .on_input_change(|s: &mut S, _tx: &mut rune::Tx| {
+                    s.settings_mut().save_replacements_text();
+                }),
+        )
+}
+
 /// Settings sheet. `width`/`height` are the window (or standalone view)
 /// bounds, so the panel uses the reference UI's viewport-relative min() caps.
 pub fn settings_sheet<S: SettingsHost + 'static>(s: &SettingsState, width: f32, height: f32) -> El {
@@ -1273,6 +1381,7 @@ pub fn settings_sheet<S: SettingsHost + 'static>(s: &SettingsState, width: f32, 
             },
         ))
         .child(vocabulary_card::<S>(s))
+        .child(post_processing_card::<S>(s))
         .child(
             text("Ctrl+Space arms live mode, then toggles listening. Ctrl+Alt+S opens Stark.".to_string())
                 .w_full()

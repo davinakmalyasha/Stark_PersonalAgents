@@ -74,6 +74,8 @@ pub struct VoiceBus {
     /// Turns already finalized in this dictation, joined in order. The
     /// server keeps listening across pauses and sends one `SessionFinal`.
     session_text: String,
+    /// Optional cleanup loaded with the capture.
+    post: crate::prefs::PostProcessing,
     /// A finished utterance waiting for the poll hook to stage it into the
     /// composer draft (`take_final` consumes it once).
     pending_final: Option<String>,
@@ -113,6 +115,7 @@ impl Clone for VoiceBus {
             note: self.note.clone(),
             live_text: self.live_text.clone(),
             session_text: self.session_text.clone(),
+            post: self.post.clone(),
             pending_final: self.pending_final.clone(),
             final_seq: self.final_seq,
             stop: None,
@@ -132,6 +135,7 @@ impl Default for VoiceBus {
             note: None,
             live_text: String::new(),
             session_text: String::new(),
+            post: crate::prefs::PostProcessing::default(),
             pending_final: None,
             final_seq: 0,
             stop: None,
@@ -208,8 +212,9 @@ impl VoiceBus {
             let port = crate::rune_transcript::api_port();
             // The server owns Parakeet, so the saved vocabulary travels with
             // this capture's session start; a saved edit applies to the next
-            // dictation.
+            // dictation. Post-processing stays in the app.
             let prefs = crate::prefs::load();
+            self.post = prefs.post_processing.clone();
             let started = match crate::voice_ws::try_open(
                 host,
                 port,
@@ -289,6 +294,7 @@ impl VoiceBus {
                         // stop capture, and hand the canonical prompt to the
                         // poll hook for draft staging. Models stay warm: the
                         // bus is still armed, back to idle.
+                        let text = crate::dictation_text::process(&text, &self.post);
                         self.pending_final = Some(text);
                         self.live_text.clear();
                         self.session_text.clear();
@@ -308,6 +314,7 @@ impl VoiceBus {
                     if self.live_mode {
                         // Live keeps its old one-utterance-per-capture
                         // behaviour: the turn is the thing to send/speak now.
+                        let text = crate::dictation_text::process(&text, &self.post);
                         let text = text.trim().to_string();
                         if !text.is_empty() {
                             self.pending_final = Some(text);
@@ -328,6 +335,7 @@ impl VoiceBus {
                     changed = true;
                 }
                 VoiceMsg::SessionFinal(text) => {
+                    let text = crate::dictation_text::process(&text, &self.post);
                     let text = text.trim().to_string();
                     if !text.is_empty() {
                         self.pending_final = Some(text);

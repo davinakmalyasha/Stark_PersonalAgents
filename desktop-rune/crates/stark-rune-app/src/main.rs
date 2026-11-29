@@ -36,6 +36,9 @@ mod cloud;
 #[cfg(feature = "rune-real")]
 mod composer;
 #[cfg(feature = "rune-real")]
+#[path = "dictation_text.rs"]
+mod dictation_text;
+#[cfg(feature = "rune-real")]
 #[path = "group/mod.rs"]
 mod group;
 #[cfg(feature = "rune-real")]

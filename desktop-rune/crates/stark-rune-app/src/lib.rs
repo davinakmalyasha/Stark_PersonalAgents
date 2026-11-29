@@ -27,6 +27,9 @@ pub mod cloud;
 #[path = "composer.rs"]
 pub mod composer;
 #[cfg(feature = "rune-real")]
+#[path = "dictation_text.rs"]
+pub mod dictation_text;
+#[cfg(feature = "rune-real")]
 #[path = "group/mod.rs"]
 pub mod group;
 #[cfg(feature = "rune-real")]

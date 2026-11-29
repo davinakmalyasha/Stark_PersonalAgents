@@ -81,7 +81,7 @@ fn remove_fillers(text: &str) -> String {
 
 fn apply_replacements(text: &str, rules: &[TextReplacement]) -> String {
     let mut ordered: Vec<&TextReplacement> = rules.iter().collect();
-    ordered.sort_by(|left, right| right.from.chars().count().cmp(&left.from.chars().count()));
+    ordered.sort_by_key(|left| std::cmp::Reverse(left.from.chars().count()));
     let mut out = text.to_string();
     for rule in ordered {
         if rule.from.is_empty() {

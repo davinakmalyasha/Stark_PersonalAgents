@@ -52,10 +52,10 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(1_500);
 #[cfg(not(target_arch = "wasm32"))]
 const READ_POLL: Duration = Duration::from_millis(120);
 /// How long the app waits for the server's whole-dictation final after the
-/// key comes up. A cold CPU fallback can take a few seconds; a wedged engine
-/// must not leave the mic in "finishing" forever.
+/// key comes up. It is longer than the server's own 10 s session deadline, so
+/// a stalled turn still delivers `session.final` before this fires.
 #[cfg(not(target_arch = "wasm32"))]
-const FINALIZE_TIMEOUT: Duration = Duration::from_secs(8);
+const FINALIZE_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[cfg(not(target_arch = "wasm32"))]
 type Ws = tungstenite::WebSocket<TcpStream>;
@@ -69,6 +69,7 @@ pub enum ServerEvent {
     Final(String),
     SessionFinal(String),
     Discarded,
+    Warning(String),
     Error(String),
     Stopped,
     Ignore,
@@ -94,6 +95,7 @@ pub fn parse_event(json: &str) -> ServerEvent {
         Some("turn_final") => ServerEvent::Final(text_of("text")),
         Some("session.final") => ServerEvent::SessionFinal(text_of("text")),
         Some("turn_discarded") => ServerEvent::Discarded,
+        Some("session.warning") => ServerEvent::Warning(text_of("warning")),
         Some("session.error") => ServerEvent::Error(text_of("error")),
         Some("session.stopped") => ServerEvent::Stopped,
         _ => ServerEvent::Ignore,
@@ -193,6 +195,10 @@ fn run_session(
     let mut pending: Vec<Vec<f32>> = Vec::new();
     let mut stopping = false;
     let mut stop_sent: Option<Instant> = None;
+    // Per-turn finals already received in this dictation. If the socket dies
+    // or the final times out, these are the words worth keeping.
+    let mut preview = String::new();
+    let mut finalized = false;
     'session: loop {
         if stop.load(Ordering::Relaxed) && !stopping {
             if let Err(error) = socket.send(Message::text(r#"{"type":"session.stop"}"#)) {
@@ -229,14 +235,19 @@ fn run_session(
                 // capturing and the whole dictation arrives as `SessionFinal`
                 // after the key comes up.
                 ServerEvent::Final(text) => {
+                    remember_turn(&mut preview, &text);
                     let _ = tx.send(VoiceMsg::TurnFinal(text));
                 }
                 ServerEvent::SessionFinal(text) => {
                     let _ = tx.send(VoiceMsg::SessionFinal(text));
+                    finalized = true;
                     break;
                 }
                 ServerEvent::Discarded => {
                     let _ = tx.send(VoiceMsg::Discarded);
+                }
+                ServerEvent::Warning(message) => {
+                    let _ = tx.send(VoiceMsg::Note(format!("dictation: {message}")));
                 }
                 ServerEvent::Error(message) => {
                     // Honest note (e.g. a server built without Parakeet); the
@@ -288,7 +299,26 @@ fn run_session(
             }
         }
     }
+    // Every exit from a stopped capture must be terminal for the app.
+    // Without this, a dropped link or an early `session.error` leaves the
+    // meter in "finishing" forever. Empty text still clears the state.
+    if stopping && !finalized {
+        let _ = tx.send(VoiceMsg::SessionFinal(std::mem::take(&mut preview)));
+    }
     let _ = socket.close(None);
+}
+
+/// Join one received turn into the fallback preview with a single space.
+#[cfg(not(target_arch = "wasm32"))]
+fn remember_turn(preview: &mut String, text: &str) {
+    let text = text.trim();
+    if text.is_empty() {
+        return;
+    }
+    if !preview.is_empty() && !preview.chars().next_back().is_some_and(char::is_whitespace) {
+        preview.push(' ');
+    }
+    preview.push_str(text);
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -348,6 +378,12 @@ mod tests {
             ServerEvent::Discarded
         );
         assert_eq!(
+            parse_event(
+                r#"{"type":"session.warning","warning":"a dictation turn took too long"}"#
+            ),
+            ServerEvent::Warning("a dictation turn took too long".to_string())
+        );
+        assert_eq!(
             parse_event(r#"{"type":"session.stopped"}"#),
             ServerEvent::Stopped
         );
@@ -356,6 +392,15 @@ mod tests {
             ServerEvent::Ignore
         );
         assert_eq!(parse_event("not json"), ServerEvent::Ignore);
+    }
+
+    #[test]
+    fn the_timeout_preview_joins_turns_like_the_server_does() {
+        let mut preview = String::new();
+        remember_turn(&mut preview, "first.");
+        remember_turn(&mut preview, "  second. ");
+        remember_turn(&mut preview, "");
+        assert_eq!(preview, "first. second.");
     }
 
     /// End-to-end against a real tungstenite server: start handshake, PCM

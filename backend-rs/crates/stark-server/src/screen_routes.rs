@@ -386,6 +386,10 @@ fn live_event_json(event: stark_voice::LiveEvent) -> Value {
             "type": "turn_discarded",
             "turn_id": turn_id,
         }),
+        stark_voice::LiveEvent::Warning { message } => json!({
+            "type": "session.warning",
+            "warning": message,
+        }),
         stark_voice::LiveEvent::SessionFinal { text, duration_ms } => json!({
             "type": "session.final",
             "text": text,
@@ -433,6 +437,15 @@ mod tests {
         });
         assert_eq!(value["type"], "turn_discarded");
         assert_eq!(value["turn_id"], "t1");
+    }
+
+    #[test]
+    fn a_stalled_turn_is_a_warning_not_a_session_error() {
+        let value = live_event_json(stark_voice::LiveEvent::Warning {
+            message: "a dictation turn took too long; continuing without it".to_string(),
+        });
+        assert_eq!(value["type"], "session.warning");
+        assert!(value["warning"].as_str().unwrap().contains("too long"));
     }
 
     #[test]

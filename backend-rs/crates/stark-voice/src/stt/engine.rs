@@ -299,19 +299,17 @@ impl TurnHandle {
         }
     }
 
-    /// Finish with the complete turn PCM and wait for the final event.
+    /// Finish with the complete turn PCM. The join handle is detached:
+    /// Parakeet may be wedged on a GPU, and the session must keep streaming
+    /// and honour its own deadline rather than blocking on one turn.
     pub fn finish(mut self, clip: Vec<f32>) {
         let _ = self.tx.send(TurnCommand::Finish(clip));
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        self.thread.take();
     }
 
     pub fn cancel(mut self) {
         let _ = self.tx.send(TurnCommand::Cancel);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        self.thread.take();
     }
 }
 
@@ -319,7 +317,7 @@ impl Drop for TurnHandle {
     fn drop(&mut self) {
         if let Some(thread) = self.thread.take() {
             let _ = self.tx.send(TurnCommand::Cancel);
-            let _ = thread.join();
+            drop(thread);
         }
     }
 }

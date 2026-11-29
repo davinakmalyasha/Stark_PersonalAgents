@@ -41,6 +41,7 @@ use tokio::sync::{broadcast, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 use tower_http::cors::CorsLayer;
+use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
@@ -1319,6 +1320,19 @@ async fn main() -> anyhow::Result<()> {
             auth_middleware,
         ))
         .layer(middleware::from_fn(origin_guard));
+
+    // The PWA is optional: a server built for the desktop does not ship a
+    // web directory. When one is present, serve it same-origin so `api_url`,
+    // WebSocket URL derivation, service workers and getUserMedia all agree.
+    // Static files are added after the API layers and are intentionally
+    // public; the API keeps its pairing gate.
+    let app = if let Some(web) = static_web_dir() {
+        tracing::info!("serving web shell from {}", web.display());
+        let index = web.join("index.html");
+        app.fallback_service(ServeDir::new(&web).not_found_service(ServeFile::new(index)))
+    } else {
+        app
+    };
 
     let app = app.with_state(state.clone());
 
@@ -8918,6 +8932,35 @@ fn loopback_bind() -> bool {
             || host == "::1"
             || host == "[::1]"
     })
+}
+
+/// Optional browser shell directory. `STARK_WEB_DIR` wins; otherwise the
+/// release layout puts `web/` beside the server binary, so a server rollback
+/// also rolls back its matching shell.
+fn static_web_dir() -> Option<PathBuf> {
+    if let Ok(raw) = std::env::var("STARK_WEB_DIR") {
+        let path = PathBuf::from(raw.trim());
+        if path.is_dir() {
+            return Some(path);
+        }
+        tracing::warn!(
+            "STARK_WEB_DIR is not a directory: {}; web shell disabled",
+            path.display()
+        );
+    }
+    let exe = std::env::current_exe().ok()?;
+    let path = exe.parent()?.join("web");
+    if path.is_dir() {
+        return Some(path);
+    }
+    #[cfg(debug_assertions)]
+    {
+        let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../desktop-rune/web");
+        if dev.join("pkg").is_dir() {
+            return Some(dev);
+        }
+    }
+    None
 }
 
 fn host_allowed(host_header: &str) -> bool {

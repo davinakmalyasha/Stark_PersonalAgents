@@ -28,6 +28,14 @@ printf '%s' "$HEALTH" | jq -e '.code_mode.available == true' >/dev/null
 printf '%s' "$HEALTH" | jq -c '.code_mode'
 test -x /opt/stark/current/codemode-worker
 
+echo "==> web shell"
+test -f /opt/stark/current/web/index.html
+test -f /opt/stark/current/web/pkg/stark_rune_web_bg.wasm
+curl -fsS "$BASE/" | grep -q 'Loading Stark'
+curl -fsS "$BASE/pkg/stark_rune_web_bg.wasm" -o /dev/null
+curl -fsS "$BASE/manifest.webmanifest" | jq -e '.short_name == "Stark"' >/dev/null
+echo "web shell served"
+
 echo "==> provider key (boolean only)"
 curl -fsS "$BASE/api/provider" | jq '{provider, base_url, has_key, legacy_env}'
 

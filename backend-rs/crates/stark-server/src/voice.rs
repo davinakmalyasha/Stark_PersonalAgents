@@ -364,7 +364,10 @@ pub async fn voice_status_handler(State(state): State<ServerState>) -> Json<Valu
         .as_ref()
         .map(|stt| stt.backend_label())
         .unwrap_or("unloaded");
-    let device = stt.as_ref().map(|stt| stt.device()).unwrap_or("unloaded");
+    let device = stt
+        .as_ref()
+        .map(|stt| stt.device())
+        .unwrap_or("unloaded".to_string());
     let loaded = stt.as_ref().is_some_and(|stt| stt.is_loaded());
     let vad = stt.as_ref().is_some_and(|stt| stt.vad_installed());
     Json(json!({

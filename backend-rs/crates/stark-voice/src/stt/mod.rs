@@ -89,8 +89,8 @@ mod stub {
             "unavailable"
         }
 
-        pub fn device(&self) -> &str {
-            "unavailable"
+        pub fn device(&self) -> String {
+            "unavailable".to_string()
         }
 
         pub fn can_stream(&self) -> bool {

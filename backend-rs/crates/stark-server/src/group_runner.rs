@@ -575,8 +575,11 @@ pub(crate) async fn run_group_item(
         config: Some(effective.clone()),
         on_job_done: None,
     };
+    // Lease the member's undelivered messages for this attempt. The item's
+    // terminal write consumes them; a crash leaves the lease to expire so the
+    // next attempt still sees them.
     let pending = groups
-        .pending_messages(&project_id, &member_id)
+        .lease_messages(&project_id, &member_id, &agent_run_id, 20)
         .await
         .unwrap_or_default();
     let message_block = if pending.is_empty() {
@@ -599,7 +602,6 @@ pub(crate) async fn run_group_item(
         .iter()
         .filter_map(|message| message["seq"].as_i64())
         .collect::<Vec<_>>();
-    let _ = groups.mark_delivered(&project_id, &delivered).await;
     let acceptance =
         serde_json::to_string_pretty(&item["acceptance"]).unwrap_or_else(|_| "[]".to_string());
     let team = detail["members"]
@@ -730,6 +732,11 @@ Rules:
         let _ = groups
             .release_item(&project_id, &item_id, "agent run cancelled")
             .await;
+        // The worker was cancelled before completing; keep the owner's
+        // messages available for the next attempt.
+        let _ = groups
+            .release_message_leases(&project_id, &agent_run_id)
+            .await;
         return;
     }
     // Post-run acceptance verification: machine-checkable criteria must hold
@@ -765,6 +772,7 @@ Rules:
             {
                 tracing::warn!("group {project_id} item {item_id} park failed: {error}");
             }
+            let _ = groups.consume_messages(&project_id, &delivered).await;
             return;
         } else {
             (
@@ -797,7 +805,7 @@ Rules:
         canvas_status,
     );
     if let Err(error) = groups
-        .finish_item_with_usage(
+        .finish_item_with_ack(
             &project_id,
             &item_id,
             success,
@@ -806,6 +814,7 @@ Rules:
             output_tokens,
             cost_usd,
             Some(&agent_run_id),
+            &delivered,
         )
         .await
     {

@@ -5,6 +5,10 @@ use serde_json::{Value, json};
 use sqlx::sqlite::SqlitePoolOptions;
 use sqlx::{Row, SqlitePool};
 
+/// A crashed worker must not consume group messages. Leases expire so the next
+/// claim can retry; the terminal item write consumes them explicitly.
+const GROUP_MESSAGE_LEASE_MINUTES: i64 = 120;
+
 /// Group projects are folders, not a separate database.
 ///
 /// Canonical layout: `<project>/.gp/state.db` plus a `PROJECT.md` manifest.
@@ -718,6 +722,11 @@ impl GroupStore {
                 .execute(&pool)
                 .await
                 .map_err(|error| error.to_string())?;
+            sqlx::query("UPDATE group_messages SET leased_at = NULL, lease_owner = NULL WHERE project_id = ? AND delivered_at IS NULL")
+                .bind(&project_id)
+                .execute(&pool)
+                .await
+                .map_err(|error| error.to_string())?;
             let rows = sqlx::query(
                 "SELECT id, milestone_id FROM items WHERE project_id = ? AND status = 'doing'",
             )
@@ -776,6 +785,36 @@ impl GroupStore {
         cost_usd: f64,
         run_id: Option<&str>,
     ) -> Result<(), String> {
+        self.finish_item_with_ack(
+            project_id,
+            item_id,
+            success,
+            output,
+            input_tokens,
+            output_tokens,
+            cost_usd,
+            run_id,
+            &[],
+        )
+        .await
+    }
+
+    /// Terminal item write plus the acknowledgement of the messages this
+    /// attempt leased. The status change and the ack share one transaction, so
+    /// a crash cannot mark the item done while the message is still pending.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn finish_item_with_ack(
+        &self,
+        project_id: &str,
+        item_id: &str,
+        success: bool,
+        output: &str,
+        input_tokens: i64,
+        output_tokens: i64,
+        cost_usd: f64,
+        run_id: Option<&str>,
+        ack_seqs: &[i64],
+    ) -> Result<(), String> {
         let pool = open_pool(&self.root.join(project_id), false).await?;
         let item = sqlx::query(
             "SELECT i.milestone_id, i.owner_member_id, i.attempts, i.max_attempts, i.cycle, COALESCE(m.display, i.owner_member, 'Developer') AS owner_display FROM items i LEFT JOIN members m ON m.id = i.owner_member_id WHERE i.project_id = ? AND i.id = ? AND i.status = 'doing'",
@@ -802,6 +841,9 @@ impl GroupStore {
         let body: String = output.chars().take(8_000).collect();
 
         if success {
+            let mut tx = crate::begin_immediate(&pool)
+                .await
+                .map_err(|error| error.to_string())?;
             sqlx::query(
                 "UPDATE items SET status = 'done', result = ?, error = NULL, lease_owner = NULL, lease_expires = NULL, finished_at = ?, run_id = COALESCE(?, run_id), cost_tokens = cost_tokens + ?, cost_usd = cost_usd + ?, next_attempt_at = NULL, updated_at = ? WHERE project_id = ? AND id = ? AND status = 'doing'",
             )
@@ -813,7 +855,7 @@ impl GroupStore {
             .bind(timestamp)
             .bind(project_id)
             .bind(item_id)
-            .execute(&pool)
+            .execute(&mut *tx)
             .await
             .map_err(|error| error.to_string())?;
             sqlx::query(
@@ -823,9 +865,21 @@ impl GroupStore {
             .bind(input_tokens + output_tokens)
             .bind(timestamp)
             .bind(project_id)
-            .execute(&pool)
+            .execute(&mut *tx)
             .await
             .map_err(|error| error.to_string())?;
+            for seq in ack_seqs {
+                sqlx::query(
+                    "UPDATE group_messages SET delivered_at = ?, leased_at = NULL, lease_owner = NULL WHERE project_id = ? AND seq = ? AND delivered_at IS NULL",
+                )
+                .bind(timestamp)
+                .bind(project_id)
+                .bind(seq)
+                .execute(&mut *tx)
+                .await
+                .map_err(|error| error.to_string())?;
+            }
+            tx.commit().await.map_err(|error| error.to_string())?;
             append_event(
                 &pool,
                 project_id,
@@ -864,6 +918,9 @@ impl GroupStore {
 
         if attempts < max_attempts {
             let backoff = (30.0 * attempts as f64).clamp(30.0, 300.0);
+            let mut tx = crate::begin_immediate(&pool)
+                .await
+                .map_err(|error| error.to_string())?;
             sqlx::query(
                 "UPDATE items SET status = 'todo', error = ?, lease_owner = NULL, lease_expires = NULL, next_attempt_at = ?, updated_at = ? WHERE project_id = ? AND id = ? AND status = 'doing'",
             )
@@ -872,9 +929,21 @@ impl GroupStore {
             .bind(timestamp)
             .bind(project_id)
             .bind(item_id)
-            .execute(&pool)
+            .execute(&mut *tx)
             .await
             .map_err(|error| error.to_string())?;
+            for seq in ack_seqs {
+                sqlx::query(
+                    "UPDATE group_messages SET delivered_at = ?, leased_at = NULL, lease_owner = NULL WHERE project_id = ? AND seq = ? AND delivered_at IS NULL",
+                )
+                .bind(timestamp)
+                .bind(project_id)
+                .bind(seq)
+                .execute(&mut *tx)
+                .await
+                .map_err(|error| error.to_string())?;
+            }
+            tx.commit().await.map_err(|error| error.to_string())?;
             append_event(
                 &pool,
                 project_id,
@@ -888,6 +957,9 @@ impl GroupStore {
             return Ok(());
         }
 
+        let mut tx = crate::begin_immediate(&pool)
+            .await
+            .map_err(|error| error.to_string())?;
         sqlx::query(
             "UPDATE items SET status = 'failed', result = NULL, error = ?, lease_owner = NULL, lease_expires = NULL, finished_at = ?, run_id = COALESCE(?, run_id), updated_at = ? WHERE project_id = ? AND id = ? AND status = 'doing'",
         )
@@ -897,9 +969,21 @@ impl GroupStore {
         .bind(timestamp)
         .bind(project_id)
         .bind(item_id)
-        .execute(&pool)
+        .execute(&mut *tx)
         .await
         .map_err(|error| error.to_string())?;
+        for seq in ack_seqs {
+            sqlx::query(
+                "UPDATE group_messages SET delivered_at = ?, leased_at = NULL, lease_owner = NULL WHERE project_id = ? AND seq = ? AND delivered_at IS NULL",
+            )
+            .bind(timestamp)
+            .bind(project_id)
+            .bind(seq)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| error.to_string())?;
+        }
+        tx.commit().await.map_err(|error| error.to_string())?;
         append_event(
             &pool,
             project_id,
@@ -3264,21 +3348,106 @@ impl GroupStore {
             .collect())
     }
 
-    pub async fn mark_delivered(&self, project_id: &str, seqs: &[i64]) -> Result<(), String> {
+    /// Lease up to `limit` undelivered messages for one worker run. A crashed
+    /// worker leaves the lease to expire; the item terminal write consumes it.
+    pub async fn lease_messages(
+        &self,
+        project_id: &str,
+        member_id: &str,
+        owner: &str,
+        limit: usize,
+    ) -> Result<Vec<Value>, String> {
+        let pool = open_pool(&self.root.join(project_id), false).await?;
+        let cutoff = now() - (GROUP_MESSAGE_LEASE_MINUTES as f64 * 60.0);
+        let mut tx = crate::begin_immediate(&pool)
+            .await
+            .map_err(|error| error.to_string())?;
+        let rows = sqlx::query(
+            "SELECT seq, ts, from_kind, from_label, body, kind, item_id, run_id FROM group_messages WHERE project_id = ? AND deliver = 1 AND delivered_at IS NULL AND (leased_at IS NULL OR leased_at < ?) AND (to_kind = 'all' OR (to_kind = 'member' AND to_member_id = ?)) ORDER BY seq ASC LIMIT ?",
+        )
+        .bind(project_id)
+        .bind(cutoff)
+        .bind(member_id)
+        .bind(limit as i64)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|error| error.to_string())?;
+        let mut messages = Vec::with_capacity(rows.len());
+        for row in rows {
+            let seq: i64 = row.get("seq");
+            let updated = sqlx::query(
+                "UPDATE group_messages SET leased_at = ?, lease_owner = ? WHERE project_id = ? AND seq = ? AND delivered_at IS NULL AND (leased_at IS NULL OR leased_at < ?)",
+            )
+            .bind(now())
+            .bind(owner)
+            .bind(project_id)
+            .bind(seq)
+            .bind(cutoff)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| error.to_string())?;
+            if updated.rows_affected() == 1 {
+                messages.push(json!({
+                    "seq": seq,
+                    "ts": row.get::<f64, _>("ts"),
+                    "from": row.try_get::<String, _>("from_label").unwrap_or_else(|_| "owner".to_string()),
+                    "from_kind": row.try_get::<String, _>("from_kind").unwrap_or_default(),
+                    "body": row.get::<String, _>("body"),
+                    "kind": row.try_get::<String, _>("kind").unwrap_or_default(),
+                    "item_id": row.try_get::<Option<String>, _>("item_id").ok().flatten(),
+                    "run_id": row.try_get::<Option<String>, _>("run_id").ok().flatten(),
+                }));
+            }
+        }
+        tx.commit().await.map_err(|error| error.to_string())?;
+        Ok(messages)
+    }
+
+    /// Acknowledge delivered messages. Called in the same transaction as the
+    /// item's terminal update by `finish_item_with_ack`.
+    pub async fn consume_messages(&self, project_id: &str, seqs: &[i64]) -> Result<(), String> {
         if seqs.is_empty() {
             return Ok(());
         }
         let pool = open_pool(&self.root.join(project_id), false).await?;
+        let mut tx = crate::begin_immediate(&pool)
+            .await
+            .map_err(|error| error.to_string())?;
         for seq in seqs {
-            sqlx::query("UPDATE group_messages SET delivered_at = ? WHERE project_id = ? AND seq = ? AND delivered_at IS NULL")
-                .bind(now())
-                .bind(project_id)
-                .bind(seq)
-                .execute(&pool)
-                .await
-                .map_err(|error| error.to_string())?;
+            sqlx::query(
+                "UPDATE group_messages SET delivered_at = ?, leased_at = NULL, lease_owner = NULL WHERE project_id = ? AND seq = ? AND delivered_at IS NULL",
+            )
+            .bind(now())
+            .bind(project_id)
+            .bind(seq)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| error.to_string())?;
         }
+        tx.commit().await.map_err(|error| error.to_string())?;
         Ok(())
+    }
+
+    /// Release a dead worker's leases without consuming the messages.
+    pub async fn release_message_leases(
+        &self,
+        project_id: &str,
+        owner: &str,
+    ) -> Result<(), String> {
+        let pool = open_pool(&self.root.join(project_id), false).await?;
+        sqlx::query(
+            "UPDATE group_messages SET leased_at = NULL, lease_owner = NULL WHERE project_id = ? AND lease_owner = ? AND delivered_at IS NULL",
+        )
+        .bind(project_id)
+        .bind(owner)
+        .execute(&pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    pub async fn mark_delivered(&self, project_id: &str, seqs: &[i64]) -> Result<(), String> {
+        self.consume_messages(project_id, seqs).await
     }
 
     pub async fn active_chats(&self, project_id: &str) -> Result<Vec<String>, String> {
@@ -3868,7 +4037,7 @@ async fn ensure_schema(pool: &SqlitePool) -> Result<(), String> {
         "CREATE TABLE IF NOT EXISTS group_runs (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, cycle INTEGER NOT NULL DEFAULT 1, item_id TEXT, member_id TEXT, agent_key TEXT, chat_id TEXT, run_id TEXT, kind TEXT NOT NULL DEFAULT 'item', status TEXT NOT NULL DEFAULT 'running', started_at REAL, finished_at REAL, input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, cost_usd REAL NOT NULL DEFAULT 0, report TEXT, error TEXT)",
         "CREATE INDEX IF NOT EXISTS ix_runs_project ON group_runs(project_id, status)",
         "CREATE INDEX IF NOT EXISTS ix_runs_member ON group_runs(member_id, status)",
-        "CREATE TABLE IF NOT EXISTS group_messages (seq INTEGER PRIMARY KEY AUTOINCREMENT, project_id TEXT NOT NULL, ts REAL NOT NULL, from_kind TEXT NOT NULL, from_member_id TEXT, from_label TEXT NOT NULL, to_kind TEXT NOT NULL DEFAULT 'all', to_member_id TEXT, body TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'note', item_id TEXT, run_id TEXT, deliver INTEGER NOT NULL DEFAULT 1, delivered_at REAL, reply_to INTEGER)",
+        "CREATE TABLE IF NOT EXISTS group_messages (seq INTEGER PRIMARY KEY AUTOINCREMENT, project_id TEXT NOT NULL, ts REAL NOT NULL, from_kind TEXT NOT NULL, from_member_id TEXT, from_label TEXT NOT NULL, to_kind TEXT NOT NULL DEFAULT 'all', to_member_id TEXT, body TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'note', item_id TEXT, run_id TEXT, deliver INTEGER NOT NULL DEFAULT 1, delivered_at REAL, leased_at REAL, lease_owner TEXT, reply_to INTEGER)",
         "CREATE INDEX IF NOT EXISTS ix_messages_project ON group_messages(project_id, seq)",
     ] {
         sqlx::query(statement)
@@ -3918,6 +4087,12 @@ async fn ensure_schema(pool: &SqlitePool) -> Result<(), String> {
         ("finished_at", "REAL"),
     ] {
         crate::migrate::ensure_column(pool, "items", column, declaration)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+
+    for (column, declaration) in [("leased_at", "REAL"), ("lease_owner", "TEXT")] {
+        crate::migrate::ensure_column(pool, "group_messages", column, declaration)
             .await
             .map_err(|error| error.to_string())?;
     }
@@ -4991,6 +5166,92 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn group_messages_are_leased_and_acked_with_the_item() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = GroupStore::new(dir.path().join("projects"));
+        store
+            .create(
+                &json!({
+                    "id": "leases",
+                    "goal": "Leases",
+                    "members": [{"agent_key": "developer", "amount": 1}],
+                    "milestones": [{"id": "m1", "title": "One", "items": [{"id": "i1", "title": "Do it"}]}]
+                }),
+                "ws-1",
+            )
+            .await
+            .unwrap();
+        let member = store.detail("leases", 20).await.unwrap()["members"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        store
+            .send_message(
+                "leases",
+                "Use the blue palette",
+                "all",
+                "note",
+                "owner",
+                None,
+                "owner",
+                None,
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        let first = store
+            .lease_messages("leases", &member, "run-1", 10)
+            .await
+            .unwrap();
+        assert_eq!(first.len(), 1);
+        let seq = first[0]["seq"].as_i64().unwrap();
+        // A live lease is invisible to the next worker.
+        assert!(
+            store
+                .lease_messages("leases", &member, "run-2", 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // Releasing a dead worker's lease makes the message available again.
+        store
+            .release_message_leases("leases", "run-1")
+            .await
+            .unwrap();
+        let second = store
+            .lease_messages("leases", &member, "run-2", 10)
+            .await
+            .unwrap();
+        assert_eq!(second.len(), 1);
+        let item = store.claim_next_ready("leases").await.unwrap().unwrap();
+        assert_eq!(item["id"], "i1");
+        store
+            .finish_item_with_ack(
+                "leases",
+                "i1",
+                true,
+                "done",
+                1,
+                2,
+                0.0,
+                Some("run-2"),
+                &[seq],
+            )
+            .await
+            .unwrap();
+        assert!(
+            store
+                .pending_messages("leases", &member)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let detail = store.detail("leases", 20).await.unwrap();
+        assert_eq!(detail["items"][0]["status"], "done");
     }
 
     #[tokio::test]

@@ -158,6 +158,12 @@ files render in a virtualized line view with a language label. Images and
 audio keep their existing lightbox/player; unknown binaries keep the download
 chip.
 
+The palette's **Open terminal** command starts a real PTY in the active
+workspace. The pane polls only new output, keeps the last 240 KB, strips ANSI
+cursor/colour sequences (Rune text has no terminal emulator), and sends input,
+Ctrl+C and stop through the server's `ProcessManager`. It is separate from
+agents' background jobs, and closing the pane kills its shell.
+
 Mermaid fences in markdown render through the vendored `rune-mermaid` parser
 and layout engine using the transcript's own surface, line and text colours.
 Supported flowcharts, sequence/state/class/ER diagrams, charts and the rest

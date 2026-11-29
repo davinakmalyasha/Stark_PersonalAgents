@@ -301,6 +301,8 @@ pub struct ShellState {
     pub find: FindState,
     /// Fork picker + checkpoint restore sheet (`session_history`).
     pub history: crate::session_history::SessionHistoryState,
+    /// Native PTY terminal pane.
+    pub terminal: crate::terminal::TerminalState,
     pub pairing: PairingState,
     /// Phone drawer. Desktop ignores it; below `md` it is closed until the
     /// topbar or bottom nav asks for a panel.
@@ -347,6 +349,7 @@ impl Default for ShellState {
             palette: CommandPaletteState::default(),
             find: FindState::default(),
             history: crate::session_history::SessionHistoryState::default(),
+            terminal: crate::terminal::TerminalState::default(),
             pairing: PairingState::default(),
             mobile_panel_open: false,
             panel_open: true,
@@ -462,6 +465,7 @@ impl PaletteHost for ShellState {
             || self.canvas.agents.selected.is_some()
             || self.pairing.locked
             || self.history.open
+            || self.terminal.open
             || self.transcript.attachment_preview.is_some()
     }
 
@@ -530,6 +534,15 @@ impl PaletteHost for ShellState {
             )
             .subtitle("Restore files captured by a run")
             .keywords("checkpoint snapshot restore files rewind"),
+            PaletteEntry::new(
+                "command:terminal",
+                "Open terminal",
+                "Actions",
+                PaletteIcon::Terminal,
+                PaletteAction::OpenTerminal,
+            )
+            .subtitle("Run shell commands in the active workspace")
+            .keywords("terminal shell bash console command"),
             PaletteEntry::new(
                 "command:panel",
                 "Toggle chat panel",
@@ -756,6 +769,16 @@ impl PaletteHost for ShellState {
                     &chat_id,
                 );
             }
+            PaletteAction::OpenTerminal => {
+                let (host, port) = palette_endpoint(self);
+                let workspace_id = self
+                    .canvas
+                    .sheet_thread()
+                    .unwrap_or(&self.transcript)
+                    .workspace_id
+                    .clone();
+                crate::terminal::open_terminal(&mut self.terminal, &host, port, &workspace_id);
+            }
             PaletteAction::NextSession => cycle_session(self, 1),
             PaletteAction::PreviousSession => cycle_session(self, -1),
             PaletteAction::CloseSession => {
@@ -790,6 +813,16 @@ impl crate::session_history::SessionHistoryHost for ShellState {
 
     fn history_thread_mut(&mut self) -> &mut RuneTranscriptState {
         palette_thread_mut(self)
+    }
+}
+
+impl crate::terminal::TerminalHost for ShellState {
+    fn terminal(&self) -> &crate::terminal::TerminalState {
+        &self.terminal
+    }
+
+    fn terminal_mut(&mut self) -> &mut crate::terminal::TerminalState {
+        &mut self.terminal
     }
 }
 
@@ -1965,6 +1998,9 @@ pub fn shell_view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
             s, w, h,
         ));
     }
+    if s.terminal.open {
+        root = root.child(crate::terminal::overlay::<ShellState>(s, w, h));
+    }
     if s.palette.open {
         root = root.child(crate::command_palette::palette_overlay::<ShellState>(
             s, w, h,
@@ -2399,6 +2435,7 @@ pub fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
     changed |= drain_run_inbox(&mut s.transcript, clock, tx);
     changed |= drain_run_inbox(&mut s.personal, clock, tx);
     changed |= poll_session_history(s, clock, tx);
+    changed |= crate::terminal::poll(&mut s.terminal, clock, tx);
     changed |= crate::notes::poll_notes_state(&mut s.transcript.notes);
     changed |= crate::notes::poll_notes_state(&mut s.personal.notes);
     changed |= crate::rune_transcript::poll_provider_state(&mut s.transcript, clock);
@@ -3424,6 +3461,17 @@ fn apply_document_preview(s: &mut ShellState) {
     };
 }
 
+/// Terminal fixture: a running shell with a little history.
+fn apply_terminal(s: &mut ShellState) {
+    let state = &mut s.terminal;
+    state.open = true;
+    state.running = true;
+    state.name = "exec-demo".to_string();
+    state.pid = 4_242;
+    state.output = "$ git status --short\n M src/shell.rs\n?? src/terminal.rs\n$ cargo test -p stark-rune-app --lib\n    Finished test profile\n$ ".to_string();
+    state.input = rune::TextEdit::new("cargo clippy");
+}
+
 /// Queue fixture: the pullout above the composer while a turn runs.
 fn apply_queue(s: &mut ShellState) {
     let thread = if let Some(thread) = s.canvas.sheet_thread_mut() {
@@ -3551,6 +3599,7 @@ pub fn shell_spec() -> AppSpec<ShellState> {
         ("history-checkpoints", apply_history_checkpoints),
         ("queue", apply_queue),
         ("document-preview", apply_document_preview),
+        ("terminal", apply_terminal),
         ("cloud", apply_panel_cloud),
         ("memory", apply_panel_memory),
         // Compatibility aliases: everything lands on the one page.

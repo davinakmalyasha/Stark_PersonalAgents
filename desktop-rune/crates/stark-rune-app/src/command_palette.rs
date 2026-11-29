@@ -33,6 +33,7 @@ pub enum PaletteAction {
     TogglePanel,
     ForkSession,
     RestoreCheckpoint,
+    OpenTerminal,
     NextSession,
     PreviousSession,
     CloseSession,
@@ -62,6 +63,7 @@ pub enum PaletteIcon {
     Shield,
     Fork,
     History,
+    Terminal,
     Close,
 }
 
@@ -356,6 +358,7 @@ fn icon_shape(icon: PaletteIcon, size: f32, color: rune::Color) -> rune::Shape {
         PaletteIcon::Shield => crate::icons::shield(size, color),
         PaletteIcon::Fork => crate::icons::git_branch(size, color),
         PaletteIcon::History => crate::icons::history(size, color),
+        PaletteIcon::Terminal => crate::icons::terminal(size, color),
         PaletteIcon::Close => crate::icons::x(size, color),
     }
 }

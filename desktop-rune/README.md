@@ -177,6 +177,17 @@ State is plain Rust. `TranscriptHost`, `CanvasHost`, `ProjectsHost`,
 or panel without borrowing the whole app. Handlers capture stable IDs or
 keys, never row indices, because virtual rows and memo reuse can move a row.
 
+### Keyboard
+
+- `Ctrl+K` or `Ctrl+Shift+P` opens the command palette: shell actions, open
+  sessions and recent sessions, filtered as you type. `↑`/`↓` move, `Home`/
+  `End` jump, `Enter` runs and `Esc` closes.
+- `Ctrl+F` opens find over the active transcript. `Enter`/`↓` moves to the
+  next occurrence, `Shift+Enter`/`↑` to the previous one, and the active row
+  paints a temporary inset ring while the bar is open.
+- `Ctrl+Tab` and `Ctrl+Shift+Tab` cycle the open session tabs, scrolling the
+  active tab into view.
+
 `stark-theme` and the Rune layout primitives are the source of truth for
 colors, spacing, radii, type and timing. Where a CSS-like name describes
 behavior Rune does not expose directly, look for a behavior primitive in

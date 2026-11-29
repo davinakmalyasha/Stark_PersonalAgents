@@ -24,8 +24,14 @@ pub mod clock;
 #[path = "cloud.rs"]
 pub mod cloud;
 #[cfg(feature = "rune-real")]
+#[path = "command_palette.rs"]
+pub mod command_palette;
+#[cfg(feature = "rune-real")]
 #[path = "composer.rs"]
 pub mod composer;
+#[cfg(feature = "rune-real")]
+#[path = "find.rs"]
+pub mod find;
 #[cfg(feature = "rune-real")]
 #[path = "group/mod.rs"]
 pub mod group;

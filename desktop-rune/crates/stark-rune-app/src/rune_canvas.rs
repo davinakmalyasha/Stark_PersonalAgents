@@ -4034,7 +4034,7 @@ fn chevron_down(size: f32, color: rune::Color) -> Shape {
 }
 
 /// Search glyph (Lucide `Search`: 8pt lens + angled handle).
-fn search_icon(color: rune::Color) -> Shape {
+pub(crate) fn search_icon(color: rune::Color) -> Shape {
     const K: f32 = 4.418;
     let p = Path::new()
         .move_to([19.0, 11.0])

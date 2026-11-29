@@ -11,6 +11,10 @@ use crate::keys::EnterPress;
 use rune::{col, row, text, text_input, AppSpec, Cx, El, LineCap, Path, Shape};
 
 use crate::cloud::{cloud_view, poll_cloud_state, CloudHost, CloudState};
+use crate::command_palette::{
+    CommandPaletteState, PaletteAction, PaletteEntry, PaletteHost, PaletteIcon,
+};
+use crate::find::{FindHost, FindState};
 use crate::projects::{poll_projects_state, ProjectsHost};
 use crate::rooms::{
     drain_results, house_view, memory_view, poll_memory_detail, refresh_house, refresh_memory,
@@ -74,7 +78,7 @@ fn chevron(size: f32, up: bool, color: rune::Color) -> Shape {
     icon_shape(path, size, color)
 }
 
-fn icon_new_chat(size: f32, color: rune::Color) -> Shape {
+pub(crate) fn icon_new_chat(size: f32, color: rune::Color) -> Shape {
     // SquarePen: rectangle with an open top-right corner + pen.
     let mut p = Path::new()
         .move_to([12.0, 3.0])
@@ -96,7 +100,7 @@ fn icon_new_chat(size: f32, color: rune::Color) -> Shape {
     icon_shape(p, size, color)
 }
 
-fn icon_home(size: f32, color: rune::Color) -> Shape {
+pub(crate) fn icon_home(size: f32, color: rune::Color) -> Shape {
     // Lucide v1.17 `house` (alias `Home`): door + rounded-eave roof.
     let p = Path::new()
         .move_to([15.0, 21.0])
@@ -172,7 +176,7 @@ fn icon_refresh(size: f32, color: rune::Color) -> Shape {
     )
 }
 
-fn icon_settings(size: f32, color: rune::Color) -> Shape {
+pub(crate) fn icon_settings(size: f32, color: rune::Color) -> Shape {
     // Lucide v1.17 `settings`: six-lobed gear outline + centre circle.
     let p = Path::new()
         .move_to([9.67, 4.14])
@@ -291,6 +295,10 @@ pub struct ShellState {
     pub chats: crate::chats::ChatsState,
     /// Global Settings modal; it lives above every chat.
     pub settings: crate::settings::SettingsState,
+    /// Ctrl+K command palette and session switcher.
+    pub palette: CommandPaletteState,
+    /// Ctrl+F find bar over the active transcript.
+    pub find: FindState,
     pub pairing: PairingState,
     /// Phone drawer. Desktop ignores it; below `md` it is closed until the
     /// topbar or bottom nav asks for a panel.
@@ -334,6 +342,8 @@ impl Default for ShellState {
             memory: MemoryState::default(),
             chats: crate::chats::ChatsState::default(),
             settings: crate::settings::SettingsState::default(),
+            palette: CommandPaletteState::default(),
+            find: FindState::default(),
             pairing: PairingState::default(),
             mobile_panel_open: false,
             panel_open: true,
@@ -429,6 +439,354 @@ impl CloudHost for ShellState {
     fn cloud_mut(&mut self) -> &mut CloudState {
         &mut self.cloud
     }
+}
+
+/// The shell's palette rows: actions first, then open and recent sessions.
+/// Sessions keep the sidebar's newest-first order; open tabs lead their group.
+impl PaletteHost for ShellState {
+    fn palette(&self) -> &CommandPaletteState {
+        &self.palette
+    }
+
+    fn palette_mut(&mut self) -> &mut CommandPaletteState {
+        &mut self.palette
+    }
+
+    fn palette_blocked(&self) -> bool {
+        self.settings.open
+            || self.canvas.projects.dialog.open
+            || self.canvas.projects.group.is_open()
+            || self.canvas.agents.selected.is_some()
+            || self.pairing.locked
+            || self.transcript.attachment_preview.is_some()
+    }
+
+    fn palette_entries(&self) -> Vec<PaletteEntry> {
+        let mut entries = vec![
+            PaletteEntry::new(
+                "command:new-chat",
+                "New chat",
+                "Actions",
+                PaletteIcon::Plus,
+                PaletteAction::NewChat,
+            )
+            .subtitle("Start a fresh session in the current mode")
+            .keywords("create session new"),
+            PaletteEntry::new(
+                "command:settings",
+                "Open settings",
+                "Actions",
+                PaletteIcon::Settings,
+                PaletteAction::OpenSettings,
+            )
+            .subtitle("Preferences, providers, and updates")
+            .keywords("preferences config options"),
+            PaletteEntry::new(
+                "command:provider-keys",
+                "Provider keys",
+                "Actions",
+                PaletteIcon::Shield,
+                PaletteAction::OpenProviderKeys,
+            )
+            .subtitle("Manage saved API keys")
+            .keywords("api key credentials providers"),
+            PaletteEntry::new(
+                "command:notes",
+                "Chat notes",
+                "Actions",
+                PaletteIcon::Notes,
+                PaletteAction::OpenNotes,
+            )
+            .subtitle("Open notes for the active chat")
+            .keywords("scratchpad memo"),
+            PaletteEntry::new(
+                "command:usage",
+                "Usage",
+                "Actions",
+                PaletteIcon::Stats,
+                PaletteAction::OpenStats,
+            )
+            .subtitle("Token and cost breakdown")
+            .keywords("tokens cost stats"),
+            PaletteEntry::new(
+                "command:panel",
+                "Toggle chat panel",
+                "Actions",
+                PaletteIcon::Panel,
+                PaletteAction::TogglePanel,
+            )
+            .subtitle("Show or hide the side panel")
+            .keywords("sidebar show hide"),
+            PaletteEntry::new(
+                "command:rail-chats",
+                "Chats",
+                "Actions",
+                PaletteIcon::Chat,
+                PaletteAction::OpenRail(RailTab::Chats),
+            )
+            .subtitle("Switch the side panel to chats")
+            .keywords("sessions home list"),
+            PaletteEntry::new(
+                "command:rail-agents",
+                "Agents",
+                "Actions",
+                PaletteIcon::Users,
+                PaletteAction::OpenRail(RailTab::Agents),
+            )
+            .subtitle("Switch the side panel to agents")
+            .keywords("agent roster roster"),
+            PaletteEntry::new(
+                "command:rail-group",
+                "Group projects",
+                "Actions",
+                PaletteIcon::Users,
+                PaletteAction::OpenRail(RailTab::Group),
+            )
+            .subtitle("Switch the side panel to group projects")
+            .keywords("team board projects"),
+            PaletteEntry::new(
+                "command:rail-cloud",
+                "Cloud",
+                "Actions",
+                PaletteIcon::Cloud,
+                PaletteAction::OpenRail(RailTab::Cloud),
+            )
+            .subtitle("Switch the side panel to cloud handoffs")
+            .keywords("remote handoff"),
+            PaletteEntry::new(
+                "command:rail-memory",
+                "Memory",
+                "Actions",
+                PaletteIcon::Memory,
+                PaletteAction::OpenRail(RailTab::Memory),
+            )
+            .subtitle("Switch the side panel to project memory")
+            .keywords("remember recall"),
+            PaletteEntry::new(
+                "command:rail-house",
+                "House",
+                "Actions",
+                PaletteIcon::House,
+                PaletteAction::OpenRail(RailTab::House),
+            )
+            .subtitle("Switch the side panel to House records")
+            .keywords("home records"),
+            PaletteEntry::new(
+                "command:next-session",
+                "Next session",
+                "Actions",
+                PaletteIcon::Chat,
+                PaletteAction::NextSession,
+            )
+            .subtitle("Switch to the next open tab")
+            .keywords("tab cycle forward")
+            .shortcut("Ctrl+Tab"),
+            PaletteEntry::new(
+                "command:previous-session",
+                "Previous session",
+                "Actions",
+                PaletteIcon::Chat,
+                PaletteAction::PreviousSession,
+            )
+            .subtitle("Switch to the previous open tab")
+            .keywords("tab cycle back")
+            .shortcut("Ctrl+Shift+Tab"),
+            PaletteEntry::new(
+                "command:close-session",
+                "Close session",
+                "Actions",
+                PaletteIcon::Close,
+                PaletteAction::CloseSession,
+            )
+            .subtitle("Close the active tab; history stays")
+            .keywords("tab close hide"),
+        ];
+
+        let mut sessions = Vec::new();
+        for chat in &self.canvas.chat_rows {
+            let key = chat.key();
+            let title = crate::chats::display_title(&chat.title);
+            let spawned = chat.parent_chat_id.is_some();
+            let icon = if spawned {
+                PaletteIcon::Bot
+            } else if chat.workspace_kind == "general" {
+                PaletteIcon::Chat
+            } else {
+                PaletteIcon::Code
+            };
+            let keywords: String = chat.last_message.chars().take(160).collect();
+            sessions.push(
+                PaletteEntry::new(
+                    format!("session:{key}"),
+                    title,
+                    "Sessions",
+                    icon,
+                    PaletteAction::OpenSession {
+                        workspace_id: chat.workspace_id.clone(),
+                        chat_id: chat.id.clone(),
+                    },
+                )
+                .subtitle(chat.workspace_name.clone())
+                .keywords(format!("{} {}", chat.workspace_kind, keywords))
+                .open(self.canvas.open_tabs.iter().any(|open| open == &key))
+                .stamp(crate::chats::relative_time_short(&chat.updated_at)),
+            );
+        }
+
+        // Canvas drafts and fixture cards have no server row yet; keep them
+        // reachable from the same list so the palette works before the first
+        // snapshot arrives.
+        for id in &self.canvas.sessions.order {
+            if self
+                .canvas
+                .chat_rows
+                .iter()
+                .any(|chat| &chat.card_id() == id)
+            {
+                continue;
+            }
+            let Some(card) = self.canvas.card(id) else {
+                continue;
+            };
+            sessions.push(
+                PaletteEntry::new(
+                    format!("card:{id}"),
+                    card.title.clone(),
+                    "Sessions",
+                    if card.kind == "Coding" {
+                        PaletteIcon::Code
+                    } else {
+                        PaletteIcon::Chat
+                    },
+                    PaletteAction::SelectCard(id.clone()),
+                )
+                .subtitle("Draft")
+                .keywords(format!("{} local draft", card.kind))
+                .open(self.canvas.sessions.order.iter().any(|open| open == id)),
+            );
+        }
+
+        // Open tabs lead, then the shell's incoming newest-first order.
+        sessions.sort_by_key(|entry| !entry.open);
+        sessions.truncate(50);
+        entries.extend(sessions);
+        entries
+    }
+
+    fn palette_run(&mut self, action: PaletteAction, _tx: &mut rune::Tx) {
+        self.find.close();
+        match action {
+            PaletteAction::NewChat => {
+                self.canvas.new_session();
+            }
+            PaletteAction::OpenSettings => {
+                let (host, port) = palette_endpoint(self);
+                self.settings.open(host, port);
+            }
+            PaletteAction::OpenProviderKeys => {
+                let (host, port) = palette_endpoint(self);
+                let thread = palette_thread_mut(self);
+                crate::provider_keys::open_provider_keys(&mut thread.provider_keys, host, port);
+            }
+            PaletteAction::OpenNotes => {
+                palette_thread_mut(self).notes.open = true;
+            }
+            PaletteAction::OpenStats => {
+                palette_thread_mut(self).stats_open = true;
+            }
+            PaletteAction::OpenRail(tab) => {
+                self.canvas.rail = tab;
+                self.panel_open = true;
+            }
+            PaletteAction::TogglePanel => {
+                self.panel_open = !self.panel_open;
+            }
+            PaletteAction::NextSession => cycle_session(self, 1),
+            PaletteAction::PreviousSession => cycle_session(self, -1),
+            PaletteAction::CloseSession => {
+                let id = self.canvas.active_id.clone();
+                self.canvas.close_session(&id);
+            }
+            PaletteAction::SelectCard(id) => {
+                self.canvas.select_card(&id);
+            }
+            PaletteAction::OpenSession {
+                workspace_id,
+                chat_id,
+            } => {
+                self.canvas.open_chat_row(&workspace_id, &chat_id);
+            }
+        }
+    }
+}
+
+impl FindHost for ShellState {
+    fn find(&self) -> &FindState {
+        &self.find
+    }
+
+    fn find_mut(&mut self) -> &mut FindState {
+        &mut self.find
+    }
+
+    fn find_rows(&self) -> &[crate::rune_transcript::RowData] {
+        if let Some(thread) = self.canvas.sheet_thread() {
+            &thread.rows
+        } else {
+            &self.transcript.rows
+        }
+    }
+
+    fn find_blocked(&self) -> bool {
+        self.settings.open
+            || self.canvas.projects.dialog.open
+            || self.canvas.projects.group.is_open()
+            || self.canvas.agents.selected.is_some()
+            || self.pairing.locked
+            || self.palette.open
+            || self.transcript.attachment_preview.is_some()
+    }
+}
+
+fn palette_endpoint(s: &ShellState) -> (String, u16) {
+    s.canvas
+        .sheet_thread()
+        .map(|t| (t.api_host.clone(), t.api_port))
+        .unwrap_or_else(|| {
+            (
+                crate::rune_transcript::DEFAULT_API_HOST.to_string(),
+                crate::rune_transcript::api_port(),
+            )
+        })
+}
+
+fn palette_thread_mut(s: &mut ShellState) -> &mut crate::rune_transcript::RuneTranscriptState {
+    if s.canvas.sheet_thread().is_some() {
+        s.canvas
+            .sheet_thread_mut()
+            .expect("the sheet thread was checked above")
+    } else {
+        &mut s.transcript
+    }
+}
+
+fn cycle_session(s: &mut ShellState, delta: isize) {
+    let order = s.canvas.sessions.order.clone();
+    if order.is_empty() {
+        return;
+    }
+    let current = order
+        .iter()
+        .position(|id| id == &s.canvas.active_id)
+        .unwrap_or(0);
+    let next = if delta >= 0 {
+        (current + 1) % order.len()
+    } else if current == 0 {
+        order.len() - 1
+    } else {
+        current - 1
+    };
+    s.canvas.select_card(&order[next]);
 }
 
 /// One session tab: card title + close. Press activates the chat (the reference UI
@@ -620,7 +978,7 @@ fn home_glow() -> rune::Color {
 }
 
 /// Tab glyph: `MessageSquare` at 12pt.
-fn tab_chat_icon(size: f32, color: rune::Color) -> Shape {
+pub(crate) fn tab_chat_icon(size: f32, color: rune::Color) -> Shape {
     // Lucide v1.17 `message-square`.
     let p = Path::new()
         .move_to([22.0, 17.0])
@@ -641,7 +999,7 @@ fn tab_chat_icon(size: f32, color: rune::Color) -> Shape {
 }
 
 /// Tab glyph: `Code2` at 12pt.
-fn tab_code_icon(size: f32, color: rune::Color) -> Shape {
+pub(crate) fn tab_code_icon(size: f32, color: rune::Color) -> Shape {
     let p = Path::new()
         .move_to([18.0, 16.0])
         .line_to([22.0, 12.0])
@@ -1471,6 +1829,16 @@ pub fn shell_view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
                 );
         }
     }
+    if s.find.open {
+        let bar_w = 300.0_f32.min((w - 32.0).max(0.0));
+        let x = (w - bar_w - 16.0).max(16.0);
+        root = root.child(crate::find::find_bar::<ShellState>(
+            s,
+            x,
+            TOPBAR_H + 12.0,
+            w,
+        ));
+    }
     if s.canvas.agents.selected.is_some() {
         root = root.child(crate::agents::agent_sheet::<ShellState>(&s.canvas.agents));
     }
@@ -1508,6 +1876,11 @@ pub fn shell_view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
             &s.canvas.projects.group,
             w,
             h,
+        ));
+    }
+    if s.palette.open {
+        root = root.child(crate::command_palette::palette_overlay::<ShellState>(
+            s, w, h,
         ));
     }
     if s.pairing.locked {
@@ -1901,6 +2274,7 @@ fn icon_arrow_right(size: f32, color: rune::Color) -> Shape {
 /// dock keep streaming on the map. Card `running` flags mirror thread liveness.
 pub fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
     let mut changed = poll_pairing(s);
+    changed |= crate::find::sync(s, tx);
     #[cfg(target_arch = "wasm32")]
     {
         changed |= apply_web_picks(s);
@@ -2763,6 +3137,31 @@ fn apply_settings(s: &mut ShellState) {
     );
 }
 
+/// Palette fixture: open over the seeded home shell so `--scene palette`
+/// captures the real overlay without a live server.
+fn apply_palette(s: &mut ShellState) {
+    s.palette.open_with("");
+}
+
+/// Find fixture: an open bar with one query over the seeded transcript.
+fn apply_find(s: &mut ShellState) {
+    let row = crate::rune_transcript::RowData {
+        key: "find-demo".to_string(),
+        role: "assistant",
+        body: "The login flow now keeps its redirect.".to_string(),
+        ..crate::rune_transcript::RowData::default()
+    };
+    if let Some(thread) = s.canvas.sheet_thread_mut() {
+        thread.rows = vec![row];
+    } else {
+        s.transcript.rows = vec![row];
+    }
+    s.find.open();
+    s.find.query = rune::TextEdit::new("the");
+    s.find.query.focused = true;
+    s.find.dirty = true;
+}
+
 fn apply_group(s: &mut ShellState) {
     // A real navigation: the Group rail loads its list, and the detail modal
     // opens from the card once that list contains the project. This keeps the
@@ -2818,6 +3217,29 @@ fn apply_voice(s: &mut ShellState) {
 /// The built-in static Inter is close but not the same instance.
 const SHELL_FONTS: &[&[u8]] = &[include_bytes!("../assets/InterVariable.ttf")];
 
+/// App-level keys: the palette first (so Ctrl+K works from the composer),
+/// then tab cycling. Rune sends these before the focused field's editor.
+fn shell_key(s: &mut ShellState, key: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
+    let palette_was = s.palette.open;
+    if crate::command_palette::handle_key(s, key, tx) {
+        if !palette_was && s.palette.open {
+            s.find.close();
+        }
+        return true;
+    }
+    if crate::find::handle_key(s, key, tx) {
+        return true;
+    }
+    if !s.palette.open && key.mods.primary() && key.key == rune::Key::Tab {
+        cycle_session(s, if key.mods.shift { -1 } else { 1 });
+        s.find.close();
+        let id = s.canvas.active_id.clone();
+        tx.scroll_into_view(format!("session-{id}"));
+        return true;
+    }
+    false
+}
+
 pub fn shell_spec() -> AppSpec<ShellState> {
     #[cfg(target_arch = "wasm32")]
     crate::transport::init_web_auth();
@@ -2833,6 +3255,8 @@ pub fn shell_spec() -> AppSpec<ShellState> {
         ("group", apply_group),
         ("group-loading", apply_group_loading),
         ("settings", apply_settings),
+        ("palette", apply_palette),
+        ("find", apply_find),
         ("cloud", apply_panel_cloud),
         ("memory", apply_panel_memory),
         // Compatibility aliases: everything lands on the one page.
@@ -2843,6 +3267,7 @@ pub fn shell_spec() -> AppSpec<ShellState> {
         ("design", apply_home),
     ];
     spec.poll = Some(shell_poll);
+    spec.on_key = Some(shell_key);
     spec.setup = Some(crate::image_cache::setup::<ShellState>);
     spec.fonts = SHELL_FONTS;
     // The browser's reference mono stack resolves `ui-monospace` to Consolas on
@@ -2937,7 +3362,7 @@ pub fn run_shell_headless(extra_args: Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rune::{Env, Runtime};
+    use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
     #[test]
     fn provider_pill_opens_without_an_open_chat() {
@@ -3204,6 +3629,164 @@ mod tests {
         // id is listed for the Add menu.
         assert!(rt.state.canvas.sessions.threads.contains_key(&id));
         assert!(rt.state.canvas.closed.iter().any(|(cid, _)| cid == &id));
+    }
+
+    #[test]
+    fn command_palette_opens_from_the_composer_and_starts_a_chat() {
+        let mut state = ShellState::default();
+        state.chats.auto = false;
+        let mut rt = Runtime::new(state, shell_view, (1280.0, 900.0), Env::new(true, 1.0));
+        rt.on_key = Some(shell_key);
+        rt.frame(0.0);
+
+        // Focus the real composer first: Ctrl+K must beat the text field's
+        // editor, not only work from an empty focus.
+        let (x, y) = rt.find("composer-input").expect("composer input");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(!rt.state.palette.open);
+
+        rt.key(KeyEvent {
+            key: Key::Command('k'),
+            mods: Mods {
+                cmd: true,
+                ctrl: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.0);
+        assert!(rt.state.palette.open, "Ctrl+K opens the palette");
+        assert!(rt.find("command-palette").is_some());
+        assert!(rt.state.palette.query.focused, "the query takes focus");
+
+        for ch in "new chat".chars() {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: Mods::default(),
+            });
+        }
+        rt.frame(0.0);
+        assert!(
+            rt.find("command-palette-row-command:new-chat").is_some(),
+            "the typed query filters to New chat"
+        );
+
+        let before = rt.state.canvas.sessions.order.len();
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(!rt.state.palette.open, "choosing a row closes the palette");
+        assert_eq!(
+            rt.state.canvas.sessions.order.len(),
+            before + 1,
+            "New chat adds one session"
+        );
+    }
+
+    #[test]
+    fn command_palette_escape_closes_without_running_a_row() {
+        let mut state = ShellState::default();
+        state.chats.auto = false;
+        let mut rt = Runtime::new(state, shell_view, (1280.0, 900.0), Env::new(true, 1.0));
+        rt.on_key = Some(shell_key);
+        rt.frame(0.0);
+        let before = rt.state.canvas.sessions.order.len();
+
+        rt.key(KeyEvent {
+            key: Key::Command('k'),
+            mods: Mods {
+                cmd: true,
+                ctrl: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.0);
+        assert!(rt.find("command-palette").is_some());
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(!rt.state.palette.open);
+        assert!(rt.find("command-palette").is_none());
+        assert_eq!(rt.state.canvas.sessions.order.len(), before);
+    }
+
+    #[test]
+    fn ctrl_f_opens_the_find_bar_and_escape_closes_it() {
+        let mut state = ShellState::default();
+        state.chats.auto = false;
+        let mut rt = Runtime::new(state, shell_view, (1280.0, 900.0), Env::new(true, 1.0));
+        rt.on_key = Some(shell_key);
+        rt.frame(0.0);
+
+        rt.key(KeyEvent {
+            key: Key::Command('f'),
+            mods: Mods {
+                cmd: true,
+                ctrl: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.0);
+        assert!(rt.state.find.open, "Ctrl+F opens find");
+        assert!(rt.find("find-bar").is_some());
+        assert!(rt.state.find.query.focused, "the query takes focus");
+
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(!rt.state.find.open);
+        assert!(rt.find("find-bar").is_none());
+    }
+
+    #[test]
+    fn ctrl_tab_cycles_open_sessions() {
+        let mut state = ShellState::default();
+        state.chats.auto = false;
+        let mut rt = Runtime::new(state, shell_view, (1280.0, 900.0), Env::new(true, 1.0));
+        rt.on_key = Some(shell_key);
+        rt.frame(0.0);
+
+        let order = rt.state.canvas.sessions.order.clone();
+        assert!(order.len() >= 2, "default shell has more than one session");
+        let first = rt.state.canvas.active_id.clone();
+        let index = order
+            .iter()
+            .position(|id| id == &first)
+            .expect("active tab");
+
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods {
+                cmd: true,
+                ctrl: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.canvas.active_id,
+            order[(index + 1) % order.len()],
+            "Ctrl+Tab moves to the next tab"
+        );
+
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods {
+                cmd: true,
+                ctrl: true,
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.canvas.active_id, first, "Ctrl+Shift+Tab returns");
     }
 
     #[test]

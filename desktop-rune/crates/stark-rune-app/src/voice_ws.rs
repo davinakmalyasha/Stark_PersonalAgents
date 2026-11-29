@@ -21,18 +21,18 @@ use std::io::ErrorKind;
 #[cfg(not(target_arch = "wasm32"))]
 use std::net::{TcpStream, ToSocketAddrs};
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::Arc;
-#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 #[cfg(not(target_arch = "wasm32"))]
+use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, Instant};
 
 #[cfg(not(target_arch = "wasm32"))]
-use tungstenite::Message;
-#[cfg(not(target_arch = "wasm32"))]
 use tungstenite::error::Error as WsError;
+#[cfg(not(target_arch = "wasm32"))]
+use tungstenite::Message;
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::voice::VoiceMsg;

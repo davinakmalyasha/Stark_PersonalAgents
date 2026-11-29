@@ -11,8 +11,8 @@
 //! hardware paths degrade to notes, never panics.
 
 use std::sync::{
-    Arc,
     atomic::{AtomicBool, Ordering},
+    Arc,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -63,6 +63,9 @@ pub struct VoiceBus {
     /// Capture stopped and the server is finishing the whole dictation.
     /// The mic is off, but the WebSocket stays open for `SessionFinal`.
     pub finishing: bool,
+    /// Live mode commits each turn as it ends, as before; Dictate keeps the
+    /// session open across pauses and commits the whole dictation on stop.
+    pub live_mode: bool,
     pub level: f32,
     pub note: Option<String>,
     /// Latest interim dictation (`transcript` events overwrite it in place,
@@ -87,6 +90,7 @@ impl std::fmt::Debug for VoiceBus {
             .field("live", &self.live)
             .field("armed", &self.armed)
             .field("finishing", &self.finishing)
+            .field("live_mode", &self.live_mode)
             .field("level", &self.level)
             .field("note", &self.note)
             .field("live_text", &self.live_text)
@@ -104,6 +108,7 @@ impl Clone for VoiceBus {
             armed: self.armed,
             live: self.live,
             finishing: self.finishing,
+            live_mode: self.live_mode,
             level: self.level,
             note: self.note.clone(),
             live_text: self.live_text.clone(),
@@ -122,6 +127,7 @@ impl Default for VoiceBus {
             armed: false,
             live: false,
             finishing: false,
+            live_mode: false,
             level: 0.0,
             note: None,
             live_text: String::new(),
@@ -148,6 +154,12 @@ impl VoiceBus {
         }
         self.cancel_capture();
         self.armed = false;
+    }
+
+    /// Tell the next capture whether its first turn is the whole utterance
+    /// (Live, as before) or a Dictate session that survives pauses.
+    pub fn set_live_mode(&mut self, live: bool) {
+        self.live_mode = live;
     }
 
     /// Start the microphone. Returns true when a capture attempt started.
@@ -293,8 +305,26 @@ impl VoiceBus {
                     changed = true;
                 }
                 VoiceMsg::TurnFinal(text) => {
-                    append_turn(&mut self.session_text, &text);
-                    self.live_text = self.session_text.clone();
+                    if self.live_mode {
+                        // Live keeps its old one-utterance-per-capture
+                        // behaviour: the turn is the thing to send/speak now.
+                        let text = text.trim().to_string();
+                        if !text.is_empty() {
+                            self.pending_final = Some(text);
+                        }
+                        self.live_text.clear();
+                        self.session_text.clear();
+                        self.live = false;
+                        self.finishing = false;
+                        self.level = 0.0;
+                        if let Some(stop) = self.stop.take() {
+                            stop.store(true, Ordering::Relaxed);
+                        }
+                        self.rx = None;
+                    } else {
+                        append_turn(&mut self.session_text, &text);
+                        self.live_text = self.session_text.clone();
+                    }
                     changed = true;
                 }
                 VoiceMsg::SessionFinal(text) => {
@@ -898,5 +928,20 @@ mod tests {
         assert!(bus.finishing, "the server is still finalizing");
         assert!(bus.rx.is_some(), "the final still needs the socket");
         assert!(!bus.live);
+    }
+
+    #[test]
+    fn live_mode_commits_the_first_turn_and_stops_capture() {
+        let mut bus = VoiceBus::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        bus.rx = Some(rx);
+        bus.live = true;
+        bus.live_mode = true;
+        tx.send(VoiceMsg::TurnFinal("hello".to_string()))
+            .expect("turn");
+        assert!(bus.drain(1.0 / 60.0));
+        assert!(!bus.live, "Live sends one utterance per capture");
+        assert!(bus.rx.is_none());
+        assert_eq!(bus.take_final().as_deref(), Some("hello"));
     }
 }

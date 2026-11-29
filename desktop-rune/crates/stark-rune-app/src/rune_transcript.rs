@@ -8289,7 +8289,6 @@ mod tests {
             "settings-island-toggle",
             "settings-auto-send",
             "settings-capture-exclusion",
-            "settings-start-with-windows",
             "settings-section-updates",
             "settings-section-backup",
             "settings-section-migration",
@@ -8299,6 +8298,12 @@ mod tests {
         ] {
             assert!(rt.find(key).is_some(), "{key} mounted");
         }
+        // Windows-only row: other platforms do not mount it.
+        #[cfg(windows)]
+        assert!(
+            rt.find("settings-start-with-windows").is_some(),
+            "settings-start-with-windows mounted"
+        );
         for stale in [
             "settings-row-model",
             "settings-row-mic",

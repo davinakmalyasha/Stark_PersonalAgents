@@ -559,7 +559,7 @@ impl AgentStore {
         let rows = sqlx::query(
             r#"
             SELECT a.* FROM agents a
-            WHERE a.status IN ('idle', 'queued')
+            WHERE a.status IN ('idle', 'queued', 'interrupted')
               AND EXISTS (
                 SELECT 1 FROM agent_messages m
                 WHERE m.recipient_id = a.id AND m.consumed_at IS NULL AND m.delivery = 'trigger'
@@ -576,7 +576,7 @@ impl AgentStore {
 
     pub async fn claim(&self, id: &str) -> Result<bool, StoreError> {
         let result = sqlx::query(
-            "UPDATE agents SET status = 'running', updated_at = ?, last_active = ? WHERE id = ? AND status IN ('idle', 'queued')",
+            "UPDATE agents SET status = 'running', updated_at = ?, last_active = ? WHERE id = ? AND status IN ('idle', 'queued', 'interrupted')",
         )
         .bind(now())
         .bind(now())
@@ -677,6 +677,14 @@ impl AgentStore {
         Ok(())
     }
 
+    /// Queue a child result in the parent's durable mailbox and make the parent
+    /// runnable in the same transaction.
+    ///
+    /// The mailbox row is the delivery; there is no separate in-memory wake.
+    /// A parent that is live stays `running` and `finish_with_ack` requeues it
+    /// from the unconsumed trigger. A parent that is idle, completed or
+    /// interrupted is queued immediately, so the next supervisor tick picks it
+    /// up even after a restart.
     pub async fn notify_parent(
         &self,
         child: &AgentRecord,
@@ -689,21 +697,46 @@ impl AgentStore {
         let Some(parent) = self.get(parent_id).await? else {
             return Ok(None);
         };
-        let id = self
-            .enqueue(
-                Some(&child.id),
-                &parent.id,
-                "result",
-                report,
-                "trigger",
-                json!({
-                    "childId": child.id,
-                    "childChatId": child.chat_id,
-                    "childPath": child.path,
-                    "status": status,
-                }),
-            )
-            .await?;
+        let body = format!(
+            "[AGENT RESULT] {} · {} · {}\nchat: {}\n{}\nReview the child result and continue.",
+            child.path,
+            child.role,
+            status,
+            child.chat_id,
+            report.chars().take(12_000).collect::<String>()
+        );
+        let id = format!("msg-{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let moment = now();
+        let metadata = json!({
+            "childId": child.id,
+            "childChatId": child.chat_id,
+            "childPath": child.path,
+            "status": status,
+        });
+        let mut tx = crate::begin_immediate(&self.pool).await?;
+        sqlx::query(
+            r#"
+            INSERT INTO agent_messages
+                (id, sender_id, recipient_id, kind, body, metadata_json, delivery, created_at)
+            VALUES (?, ?, ?, 'result', ?, ?, 'trigger', ?)
+            "#,
+        )
+        .bind(&id)
+        .bind(&child.id)
+        .bind(&parent.id)
+        .bind(&body)
+        .bind(metadata.to_string())
+        .bind(&moment)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE agents SET status = 'queued', updated_at = ? WHERE id = ? AND status IN ('idle', 'completed', 'failed', 'interrupted', 'cancelled')",
+        )
+        .bind(&moment)
+        .bind(&parent.id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
         Ok(Some(id))
     }
 
@@ -1006,6 +1039,104 @@ mod tests {
         let remaining = store.messages(&agent.id).await.unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0]["body"], "follow-up");
+    }
+
+    #[tokio::test]
+    async fn notify_parent_queues_the_parent_and_keeps_the_result_unconsumed() {
+        let (_dir, store) = store().await;
+        let parent = store
+            .create_agent(
+                "workspace",
+                "root:parent",
+                None,
+                "chat-parent",
+                "_general",
+                "developer",
+                "Developer",
+                "Parent",
+                "mock",
+                0,
+            )
+            .await
+            .unwrap();
+        let child = store
+            .create_agent(
+                "workspace",
+                "workspace:_general:developer",
+                Some(&parent.id),
+                "chat-child",
+                "_general",
+                "developer",
+                "Developer",
+                "Child",
+                "mock",
+                1,
+            )
+            .await
+            .unwrap();
+        store
+            .set_status(&parent.id, "completed", false)
+            .await
+            .unwrap();
+        let id = store
+            .notify_parent(&child, "Child done", "completed")
+            .await
+            .unwrap()
+            .expect("parent message");
+        assert!(
+            !id.is_empty(),
+            "the result is stored in the parent's durable mailbox"
+        );
+        let queued = store.get(&parent.id).await.unwrap().unwrap();
+        assert_eq!(queued.status, "queued");
+        let messages = store.messages(&parent.id).await.unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["kind"], "result");
+        assert!(
+            messages[0]["body"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("[AGENT RESULT]")
+        );
+        // The lease is the parent run's; nothing consumed it early.
+        let leased = store
+            .lease_messages(&parent.id, "parent-run", 10)
+            .await
+            .unwrap();
+        assert_eq!(leased.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn interrupted_agent_with_mail_is_claimable_after_recovery() {
+        let (_dir, store) = store().await;
+        let agent = store
+            .create_agent(
+                "workspace",
+                "root:interrupted",
+                None,
+                "chat-interrupted",
+                "_general",
+                "developer",
+                "Developer",
+                "Dev",
+                "mock",
+                0,
+            )
+            .await
+            .unwrap();
+        store
+            .enqueue(None, &agent.id, "note", "resume", "trigger", json!({}))
+            .await
+            .unwrap();
+        store.set_status(&agent.id, "running", true).await.unwrap();
+        store.recover_running().await.unwrap();
+        assert_eq!(
+            store.get(&agent.id).await.unwrap().unwrap().status,
+            "interrupted"
+        );
+        let due = store.pending_trigger(8).await.unwrap();
+        assert!(due.iter().any(|candidate| candidate.id == agent.id));
+        assert!(store.claim(&agent.id).await.unwrap());
     }
 
     #[tokio::test]

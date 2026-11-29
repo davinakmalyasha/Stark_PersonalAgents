@@ -263,6 +263,12 @@ crash before that leaves the lease to expire, so the messages are recoverable
 instead of lost. A follow-up delivered during the run still flips the agent
 back to `queued`; a second supervisor cannot take a live lease.
 
+A child result is delivered the same way: `notify_parent` writes the
+`[AGENT RESULT]` row and queues the parent in one transaction. There is no
+separate in-memory wake, so a result cannot be acknowledged before the parent
+has accepted it. An interrupted agent with unconsumed mail is claimable on the
+next tick, which lets delegation resume after a restart.
+
 ### Code Mode
 
 The coding scope (`developer`) defaults to OpenCode's base Code Mode.

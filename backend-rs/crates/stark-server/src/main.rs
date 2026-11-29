@@ -3434,17 +3434,7 @@ async fn spawn_agent_run(state: ServerState, store: AgentStore, agent: AgentReco
             "done",
             json!({"status": status, "error": error}),
         ));
-        if let Ok(Some(message_id)) = store.notify_parent(&agent, &full_report, status).await {
-            wake_parent_agent(
-                &store,
-                &canvas_state,
-                &agent,
-                &full_report,
-                status,
-                message_id,
-            )
-            .await;
-        }
+        let _ = store.notify_parent(&agent, &full_report, status).await;
         if store
             .messages(&agent.id)
             .await
@@ -3456,44 +3446,6 @@ async fn spawn_agent_run(state: ServerState, store: AgentStore, agent: AgentReco
         spawn_canvas_notification(canvas_state, canvas_chat, report, status);
     });
     true
-}
-
-async fn wake_parent_agent(
-    store: &AgentStore,
-    state: &ServerState,
-    child: &AgentRecord,
-    report: &str,
-    status: &str,
-    message_id: String,
-) {
-    let Some(parent_id) = child.parent_id.as_deref() else {
-        return;
-    };
-    let Ok(Some(parent)) = store.get(parent_id).await else {
-        return;
-    };
-    let target = match agent_target(state, &parent).await {
-        Ok(target) => target,
-        Err(error) => {
-            tracing::warn!("parent agent target invalid: {error}");
-            return;
-        }
-    };
-    let text = format!(
-        "[AGENT RESULT] {} · {} · {}\nchat: {}\n{}\nReview the child result and continue.",
-        child.path,
-        child.role,
-        status,
-        child.chat_id,
-        report.chars().take(12_000).collect::<String>()
-    );
-    // The mailbox row is the durable copy. The immediate wake is best-effort;
-    // the parent's next turn also sees the unconsumed message if delivery
-    // has not happened yet.
-    if !state.runs.follow_up(&parent.chat_id, &text) {
-        spawn_follow_up_run(state.clone(), target, text);
-    }
-    let _ = store.consume_message(&message_id).await;
 }
 
 fn spawn_canvas_notification(state: ServerState, chat_id: String, report: String, status: &str) {

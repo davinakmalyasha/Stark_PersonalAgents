@@ -933,10 +933,11 @@ impl GroupStore {
             .await
             .map_err(|error| error.to_string())?;
             for seq in ack_seqs {
+                // The attempt failed but the item will retry. Keep the message
+                // undelivered so the next worker sees the owner's instruction.
                 sqlx::query(
-                    "UPDATE group_messages SET delivered_at = ?, leased_at = NULL, lease_owner = NULL WHERE project_id = ? AND seq = ? AND delivered_at IS NULL",
+                    "UPDATE group_messages SET leased_at = NULL, lease_owner = NULL WHERE project_id = ? AND seq = ? AND delivered_at IS NULL",
                 )
-                .bind(timestamp)
                 .bind(project_id)
                 .bind(seq)
                 .execute(&mut *tx)
@@ -5252,6 +5253,84 @@ mod tests {
         );
         let detail = store.detail("leases", 20).await.unwrap();
         assert_eq!(detail["items"][0]["status"], "done");
+    }
+
+    #[tokio::test]
+    async fn failed_attempt_keeps_messages_for_the_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = GroupStore::new(dir.path().join("projects"));
+        store
+            .create(
+                &json!({
+                    "id": "retry-messages",
+                    "goal": "Retry",
+                    "members": [{"agent_key": "developer", "amount": 1}],
+                    "milestones": [{"id": "m1", "title": "One", "items": [{"id": "i1", "title": "Do it", "max_attempts": 2}]}]
+                }),
+                "ws-1",
+            )
+            .await
+            .unwrap();
+        let member = store.detail("retry-messages", 20).await.unwrap()["members"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        store
+            .send_message(
+                "retry-messages",
+                "Use the blue palette",
+                "all",
+                "note",
+                "owner",
+                None,
+                "owner",
+                None,
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        let leased = store
+            .lease_messages("retry-messages", &member, "run-1", 10)
+            .await
+            .unwrap();
+        let seq = leased[0]["seq"].as_i64().unwrap();
+        store
+            .claim_next_ready("retry-messages")
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .finish_item_with_ack(
+                "retry-messages",
+                "i1",
+                false,
+                "provider failed",
+                0,
+                0,
+                0.0,
+                Some("run-1"),
+                &[seq],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .pending_messages("retry-messages", &member)
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "a retry must still see the owner message"
+        );
+        assert_eq!(
+            store
+                .lease_messages("retry-messages", &member, "run-2", 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[tokio::test]

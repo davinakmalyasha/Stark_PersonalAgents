@@ -58,6 +58,10 @@ scratch/eval_*.log
 scratch/eval_*.err.log
 scratch/eval_pid.txt
 scratch/*.pid
+
+# Shared protocol standalone build artifacts
+shared/stark-protocol/target/
+shared/stark-protocol/Cargo.lock
 scratch/*.png
 scratch/*.txt
 scratch/*.json

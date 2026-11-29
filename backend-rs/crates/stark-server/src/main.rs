@@ -3,7 +3,6 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::{Path as FsPath, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -18,15 +17,18 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use chrono::Utc;
-use dashmap::DashMap;
 use futures_util::{Stream, StreamExt, stream};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use stark_config::{AgentFile, ConfigStore, EffectiveAgent};
-use stark_contract::{AppState, ServerEvent};
+use stark_contract::{AppState, Delivery, RunCommand, RunInput, ServerEvent};
 use stark_core::{
     AgentRegistry, RunContext, agent_access_for, preview_system_prompt, resolve_definition,
     run_agent, validate_definition,
+};
+use stark_orchestration::{
+    AdmissionReceipt, ClaimError, CommandClaim, FileCommandLedger, RunClaim, RunManager,
+    RunSupervisor,
 };
 use stark_providers::{ChatMessage, ImagePart, Provider, ProviderConfig, ProviderSession};
 use stark_store::{
@@ -47,11 +49,19 @@ use uuid::Uuid;
 
 mod cloud;
 mod data_transfer;
+mod durable_agents;
+mod group_runner;
 mod harness_lock;
+mod inbox_loop;
 mod pairing;
+mod schedule_runner;
 mod screen_routes;
 mod voice;
+use durable_agents::agent_loop;
+use group_runner::{GROUP_RUNTIME_NOTICE, group_loop};
+use inbox_loop::inbox_loop;
 use pairing::PairingStore;
+use schedule_runner::schedule_loop;
 
 type SseStream = Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>>;
 
@@ -61,312 +71,6 @@ const SSE_SUBSCRIBER_CAPACITY: usize = 4096;
 /// closed stream instead of silently dropping frames.
 const RUN_EVENT_CAPACITY: usize = 4096;
 const SSE_HEARTBEAT: Duration = Duration::from_secs(15);
-
-struct RunHandle {
-    run_id: String,
-    cancel: CancellationToken,
-    tx: broadcast::Sender<ServerEvent>,
-    steering: Arc<Mutex<VecDeque<String>>>,
-    follow_up: Arc<Mutex<VecDeque<String>>>,
-    started_at: String,
-    workspace_path: String,
-    /// Latest live `AppState` produced by the run. Unlike `last_state`, this is
-    /// available while the run is still active, so reconnecting clients can
-    /// recover the current UI state instead of waiting for the next state event.
-    latest: Arc<Mutex<Option<AppState>>>,
-}
-
-struct RunAttachment {
-    run_id: String,
-    receiver: broadcast::Receiver<ServerEvent>,
-}
-
-struct RunClaim {
-    run_id: String,
-    latest: Arc<Mutex<Option<AppState>>>,
-    cancel: CancellationToken,
-    tx: broadcast::Sender<ServerEvent>,
-    steering: Arc<Mutex<VecDeque<String>>>,
-    follow_up: Arc<Mutex<VecDeque<String>>>,
-    workspace_path: String,
-}
-
-struct RunManager {
-    runs: DashMap<String, RunHandle>,
-    last_state: DashMap<String, Value>,
-    /// FIFO insertion order for `last_state` eviction. DashMap has no
-    /// ordering, so the oldest chat is dropped once the cap is reached.
-    state_order: Mutex<VecDeque<String>>,
-    /// Process-wide admission cap. Codex rejects with `AgentLimitReached`
-    /// instead of over-subscribing the machine; 0 disables the cap.
-    max_runs: usize,
-    /// Serializes the length check and insertion so two chats cannot both
-    /// take the last slot.
-    admission: Mutex<()>,
-    /// Set before the first cancellation during shutdown. Every claim path
-    /// checks it so a delayed follow-up retry cannot start new work while the
-    /// store is being closed.
-    shutting_down: AtomicBool,
-}
-
-impl Default for RunManager {
-    fn default() -> Self {
-        Self {
-            runs: DashMap::new(),
-            last_state: DashMap::new(),
-            state_order: Mutex::new(VecDeque::new()),
-            max_runs: std::env::var("STARK_MAX_CONCURRENT_RUNS")
-                .ok()
-                .and_then(|value| value.trim().parse::<usize>().ok())
-                .unwrap_or(8),
-            admission: Mutex::new(()),
-            shutting_down: AtomicBool::new(false),
-        }
-    }
-}
-
-/// One cached `AppState` JSON per finished chat. 128 entries cover a long
-/// session without growing for the life of the server.
-const MAX_CACHED_STATES: usize = 128;
-
-/// Why `RunManager::claim` refused. `AlreadyRunning` is per chat; `Limit` is
-/// the machine-wide cap.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ClaimError {
-    AlreadyRunning,
-    Limit { max: usize },
-    ShuttingDown,
-}
-
-impl ClaimError {
-    fn message(self) -> String {
-        match self {
-            Self::AlreadyRunning => "This chat already has a running agent.".to_string(),
-            Self::Limit { max } => format!(
-                "Server run limit reached ({max} concurrent runs, STARK_MAX_CONCURRENT_RUNS). Wait for a run to finish and retry."
-            ),
-            Self::ShuttingDown => "The server is shutting down.".to_string(),
-        }
-    }
-}
-
-impl RunManager {
-    fn claim(&self, chat_id: &str, claim: RunClaim) -> Result<(), ClaimError> {
-        let RunClaim {
-            run_id,
-            latest,
-            cancel,
-            tx,
-            steering,
-            follow_up,
-            workspace_path,
-        } = claim;
-        let _admission = self
-            .admission
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        if self.shutting_down.load(Ordering::SeqCst) {
-            return Err(ClaimError::ShuttingDown);
-        }
-        if self.runs.contains_key(chat_id) {
-            return Err(ClaimError::AlreadyRunning);
-        }
-        if self.max_runs > 0 && self.runs.len() >= self.max_runs {
-            return Err(ClaimError::Limit { max: self.max_runs });
-        }
-        self.runs.insert(
-            chat_id.to_string(),
-            RunHandle {
-                run_id,
-                cancel,
-                tx,
-                steering,
-                follow_up,
-                started_at: Utc::now().to_rfc3339(),
-                workspace_path,
-                latest,
-            },
-        );
-        Ok(())
-    }
-
-    fn finish(&self, chat_id: &str, state: Option<AppState>) {
-        self.runs.remove(chat_id);
-        if let Some(state) = state
-            && let Ok(value) = serde_json::to_value(&state)
-        {
-            self.last_state.insert(chat_id.to_string(), value);
-            if let Ok(mut order) = self.state_order.lock() {
-                order.retain(|id| id != chat_id);
-                order.push_back(chat_id.to_string());
-                while order.len() > MAX_CACHED_STATES {
-                    if let Some(oldest) = order.pop_front() {
-                        self.last_state.remove(&oldest);
-                    }
-                }
-            }
-        }
-    }
-
-    fn forget(&self, chat_id: &str) {
-        self.last_state.remove(chat_id);
-        if let Ok(mut order) = self.state_order.lock() {
-            order.retain(|id| id != chat_id);
-        }
-    }
-
-    fn is_running(&self, chat_id: &str) -> bool {
-        self.runs.contains_key(chat_id)
-    }
-
-    fn running_count(&self) -> usize {
-        self.runs.len()
-    }
-
-    fn list_active(&self) -> Vec<Value> {
-        let mut out: Vec<Value> = self
-            .runs
-            .iter()
-            .map(|entry| {
-                json!({
-                    "running": true,
-                    "chat_id": entry.key(),
-                    "run_id": entry.run_id,
-                    "workspace_path": entry.workspace_path,
-                    "started_at": entry.started_at,
-                })
-            })
-            .collect();
-        out.sort_by(|left, right| {
-            left.get("started_at")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .cmp(
-                    right
-                        .get("started_at")
-                        .and_then(Value::as_str)
-                        .unwrap_or(""),
-                )
-        });
-        out
-    }
-
-    fn steer(&self, chat_id: &str, message: &str) -> bool {
-        let Some(handle) = self.runs.get(chat_id) else {
-            return false;
-        };
-        handle
-            .steering
-            .lock()
-            .unwrap()
-            .push_back(message.to_string());
-        true
-    }
-
-    fn follow_up(&self, chat_id: &str, message: &str) -> bool {
-        let Some(handle) = self.runs.get(chat_id) else {
-            return false;
-        };
-        handle
-            .follow_up
-            .lock()
-            .unwrap()
-            .push_back(message.to_string());
-        true
-    }
-
-    fn inbox_counts(&self, chat_id: &str) -> Value {
-        let Some(handle) = self.runs.get(chat_id) else {
-            return json!({"steering": 0, "follow_up": 0});
-        };
-        json!({
-            "steering": handle.steering.lock().unwrap().len(),
-            "follow_up": handle.follow_up.lock().unwrap().len(),
-        })
-    }
-
-    fn cancel(&self, chat_id: &str) -> bool {
-        let Some(handle) = self.runs.get(chat_id) else {
-            return false;
-        };
-        handle.cancel.cancel();
-        true
-    }
-
-    /// Stops new admissions and cancels every claimed run. Returns the number
-    /// signalled so shutdown can log whether it actually interrupted work.
-    fn cancel_all(&self) -> usize {
-        self.shutting_down.store(true, Ordering::SeqCst);
-        let mut cancelled = 0;
-        for handle in self.runs.iter() {
-            handle.cancel.cancel();
-            cancelled += 1;
-        }
-        cancelled
-    }
-
-    fn subscribe(&self, chat_id: &str) -> Option<broadcast::Receiver<ServerEvent>> {
-        self.runs.get(chat_id).map(|handle| handle.tx.subscribe())
-    }
-
-    /// Subscribe and capture the run metadata atomically. The receiver is
-    /// created before the caller reads the rollout watermark, so durable and
-    /// live observation cannot miss an append that lands during setup.
-    fn attach(&self, chat_id: &str) -> Option<RunAttachment> {
-        self.runs.get(chat_id).map(|handle| RunAttachment {
-            run_id: handle.run_id.clone(),
-            receiver: handle.tx.subscribe(),
-        })
-    }
-
-    fn run_id(&self, chat_id: &str) -> Option<String> {
-        self.runs.get(chat_id).map(|handle| handle.run_id.clone())
-    }
-
-    fn state(&self, chat_id: Option<&str>) -> Option<Value> {
-        if let Some(chat_id) = chat_id {
-            if let Some(handle) = self.runs.get(chat_id)
-                && let Some(snapshot) = handle.latest.lock().ok().and_then(|guard| guard.clone())
-                && let Ok(value) = serde_json::to_value(snapshot)
-            {
-                return Some(value);
-            }
-            return self.last_state.get(chat_id).map(|value| value.clone());
-        }
-        self.last_state
-            .iter()
-            .next()
-            .map(|entry| entry.value().clone())
-    }
-
-    fn active(&self, chat_id: Option<&str>) -> Value {
-        if let Some(chat_id) = chat_id {
-            if let Some(handle) = self.runs.get(chat_id) {
-                return json!({
-                    "running": true,
-                    "workspace_path": handle.workspace_path,
-                    "chat_id": chat_id,
-                    "run_id": handle.run_id,
-                    "started_at": handle.started_at,
-                });
-            }
-        } else if let Some(entry) = self.runs.iter().next() {
-            return json!({
-                "running": true,
-                "workspace_path": entry.workspace_path,
-                "chat_id": entry.key(),
-                "started_at": entry.started_at,
-            });
-        }
-
-        json!({
-            "running": false,
-            "workspace_path": "",
-            "chat_id": chat_id.unwrap_or(""),
-            "started_at": "",
-        })
-    }
-}
 
 type RegistryCache = Arc<Mutex<Option<(u64, Arc<AgentRegistry>)>>>;
 
@@ -626,34 +330,6 @@ fn build_provider_map(config: &ConfigStore) -> HashMap<String, Provider> {
         }
     }
     providers
-}
-
-#[derive(Debug, Deserialize)]
-struct RunRequest {
-    #[serde(default)]
-    prompt: String,
-    #[serde(default)]
-    model: String,
-    #[serde(default = "default_temperature")]
-    temperature: f64,
-    #[serde(default)]
-    workspace_path: String,
-    #[serde(default)]
-    workspace_id: String,
-    #[serde(default)]
-    chat_id: String,
-    #[serde(default)]
-    attachments: Vec<Value>,
-    #[serde(default)]
-    workspace_kind: String,
-    /// Explicit agent key (built-in or custom). When empty the registry routes
-    /// by workspace kind/path, preserving old clients.
-    #[serde(default, alias = "agent_key")]
-    agent: String,
-}
-
-fn default_temperature() -> f64 {
-    0.7
 }
 
 #[tokio::main]
@@ -928,6 +604,11 @@ async fn main() -> anyhow::Result<()> {
             }
         }));
     }
+    let command_ledger = FileCommandLedger::open_or_empty(
+        harness_root
+            .join(".deep_agents")
+            .join("command_ledger.json"),
+    );
     let state = ServerState {
         store,
         provider,
@@ -935,7 +616,7 @@ async fn main() -> anyhow::Result<()> {
         providers: providers.clone(),
         provider_health: provider_health.clone(),
         questions: Arc::new(QuestionBroker::new()),
-        runs: Arc::new(RunManager::default()),
+        runs: Arc::new(RunManager::from_env(Arc::new(command_ledger))),
         registry_cache: Arc::new(Mutex::new(None)),
         registry: WorkspaceRegistry::new(&harness_root),
         groups: GroupStore::default_root(),
@@ -944,6 +625,7 @@ async fn main() -> anyhow::Result<()> {
         harness_root,
         voice,
     };
+    recover_command_admissions(&state).await;
     let codemode_state = state.clone();
     background.push(tokio::spawn(async move {
         deliver_code_mode_restart_notices(codemode_state).await;
@@ -958,6 +640,7 @@ async fn main() -> anyhow::Result<()> {
     let group_runner_state = state.clone();
     let canvas_state = state.clone();
     let agent_state = state.clone();
+    let inbox_state = state.clone();
     background.push(tokio::spawn(async move {
         mcp_manager.start_all().await;
     }));
@@ -1134,6 +817,15 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/steer", post(steer_handler))
         .route("/api/followup", post(follow_up_handler))
         .route("/api/inbox", get(inbox_handler))
+        .route("/api/chats/{chat_id}/inbox", get(chat_inbox_handler))
+        .route(
+            "/api/chats/{chat_id}/inbox/{item}",
+            delete(cancel_inbox_handler),
+        )
+        .route(
+            "/api/chats/{chat_id}/messages/{message_id}",
+            get(message_handler),
+        )
         .route("/api/chats/{chat_id}/snapshots", get(snapshots_handler))
         .route(
             "/api/chats/{chat_id}/snapshots/{snap_id}/restore",
@@ -1352,6 +1044,7 @@ async fn main() -> anyhow::Result<()> {
     )));
     background.push(tokio::spawn(canvas_loop(canvas_state, shutdown.clone())));
     background.push(tokio::spawn(agent_loop(agent_state, shutdown.clone())));
+    background.push(tokio::spawn(inbox_loop(inbox_state, shutdown.clone())));
     tracing::info!("stark-server listening on http://{address}");
 
     let signal_state = state.clone();
@@ -1555,15 +1248,6 @@ async fn canvas_loop(state: ServerState, shutdown: CancellationToken) {
                     continue;
                 }
             };
-            if state.runs.is_running(chat_id) {
-                // A wake for a busy chat becomes the next turn, not a second
-                // concurrent run.
-                let queued = state.runs.follow_up(chat_id, &text);
-                let _ = store
-                    .mark_wake(id, if queued { "done" } else { "failed" })
-                    .await;
-                continue;
-            }
             let target = match canvas_target(&state, &chat) {
                 Ok(target) => target,
                 Err(error) => {
@@ -1572,8 +1256,28 @@ async fn canvas_loop(state: ServerState, shutdown: CancellationToken) {
                     continue;
                 }
             };
-            spawn_follow_up_run(state.clone(), target, text);
-            let _ = store.mark_wake(id, "done").await;
+            // The wake is a notice in the durable inbox. A live run takes it
+            // as a queued follow-up; otherwise the inbox loop starts a run.
+            let input = RunInput {
+                id: format!("wake-{id}"),
+                text,
+            };
+            let outcome = enqueue_follow_up(
+                &state,
+                &target,
+                input,
+                "notice",
+                Delivery::Queue,
+                json!({"wake_id": id}),
+            )
+            .await;
+            let accepted = matches!(
+                outcome,
+                FollowUpOutcome::Admitted | FollowUpOutcome::Attached | FollowUpOutcome::Queued
+            );
+            let _ = store
+                .mark_wake(id, if accepted { "done" } else { "failed" })
+                .await;
         }
     }
 }
@@ -1659,1013 +1363,41 @@ fn canvas_target(state: &ServerState, chat: &Value) -> Result<RunTarget, String>
     })
 }
 
-async fn schedule_loop(state: ServerState, shutdown: CancellationToken) {
-    let store = match ScheduleStore::open(&state.harness_root).await {
-        Ok(store) => store,
-        Err(error) => {
-            tracing::warn!("scheduler disabled: {error}");
-            return;
-        }
-    };
-    loop {
-        if !sleep_or_shutdown(std::time::Duration::from_secs(15), &shutdown).await {
-            break;
-        }
-        let due = match store.due(20).await {
-            Ok(due) => due,
-            Err(error) => {
-                tracing::warn!("scheduler due query failed: {error}");
-                continue;
-            }
-        };
-        for record in due {
-            if let Err(error) = store.mark_queued(&record.id).await {
-                tracing::warn!("scheduler mark queued failed: {error}");
-                continue;
-            }
-            let workspace = if record.workspace_path.trim().is_empty() {
-                state.harness_root.clone()
-            } else {
-                PathBuf::from(&record.workspace_path)
-            };
-            let registry = agent_registry(&state);
-            let mut effective = match registry.get(&record.scope).cloned() {
-                Some(agent) => agent,
-                None => {
-                    tracing::warn!(
-                        "schedule {} references missing agent '{}'; skipped",
-                        record.id,
-                        record.scope
-                    );
-                    let _ = state
-                        .store
-                        .append_message(
-                            &record.chat_id,
-                            "error",
-                            &format!(
-                                "Scheduled run skipped: agent '{}' no longer exists.",
-                                record.scope
-                            ),
-                            false,
-                        )
-                        .await;
-                    if let Err(error) = store.mark_after_run(&record).await {
-                        tracing::warn!("scheduler mark after run failed: {error}");
-                    }
-                    continue;
-                }
-            };
-            let scope = effective.key.clone();
-            let model = state
-                .config
-                .resolve_model(&effective.provider, &record.model)
-                .map(|(_, model)| model)
-                .unwrap_or_else(|_| effective.model.clone());
-            effective.model = model.clone();
-            let role = record
-                .role
-                .clone()
-                .or_else(|| Some(effective.display.clone()));
-            let effective = Arc::new(effective);
-            spawn_follow_up_run(
-                state.clone(),
-                RunTarget {
-                    chat_id: record.chat_id.clone(),
-                    workspace_id: record.workspace_id.clone(),
-                    workspace,
-                    scope,
-                    role,
-                    model,
-                    temperature: record.temperature,
-                    depth: 0,
-                    agent_id: None,
-                    effective,
-                },
-                record.prompt.clone(),
-            );
-            if let Err(error) = store.mark_after_run(&record).await {
-                tracing::warn!("scheduler mark after run failed: {error}");
-            }
-        }
-    }
-}
-
-async fn group_loop(state: ServerState, shutdown: CancellationToken) {
-    let groups = state.groups.clone();
-    match groups.recover_doing_items().await {
-        Ok(count) if count > 0 => tracing::info!("recovered {count} interrupted group item(s)"),
-        Ok(_) => {}
-        Err(error) => tracing::warn!("group runner recovery failed: {error}"),
-    }
-    loop {
-        if !sleep_or_shutdown(std::time::Duration::from_secs(2), &shutdown).await {
-            break;
-        }
-        for project in groups.due_projects().await {
-            let Some(project_id) = project["id"].as_str() else {
-                continue;
-            };
-            if let Err(error) = groups.start_due(project_id).await {
-                tracing::warn!("group {project_id} scheduled start failed: {error}");
-            }
-        }
-        for project in groups
-            .list()
-            .await
-            .into_iter()
-            .filter(|project| project["status"] == "running" || project["status"] == "planning")
-        {
-            let Some(project_id) = project["id"].as_str().map(str::to_string) else {
-                continue;
-            };
-            if (project["status"] == "planning" || project["plan_status"] == "queued")
-                && groups.claim_planning(&project_id).await.unwrap_or(false)
-            {
-                let state = state.clone();
-                let groups = groups.clone();
-                tokio::spawn(async move {
-                    run_group_planner(state, groups, project_id).await;
-                });
-                continue;
-            }
-            if project["status"] != "running" {
-                continue;
-            }
-            // Fill the project's available worker slots. claim_next_ready is
-            // atomic and capacity-aware, so an over-claim is impossible.
-            for _ in 0..8 {
-                match groups.claim_next_ready(&project_id).await {
-                    Ok(Some(item)) => {
-                        let state = state.clone();
-                        let groups = groups.clone();
-                        let project_id = project_id.clone();
-                        tokio::spawn(async move {
-                            run_group_item(state, groups, project_id, item).await;
-                        });
-                    }
-                    Ok(None) => break,
-                    Err(error) => {
-                        tracing::warn!("group runner could not claim an item: {error}");
-                        break;
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn extract_json_object(text: &str) -> Option<Value> {
-    let trimmed = text.trim();
-    let candidate = if let Some(start) = trimmed.find("```json") {
-        let rest = &trimmed[start + 7..];
-        rest.split("```").next().unwrap_or(rest).trim()
-    } else if let Some(start) = trimmed.find("```") {
-        let rest = &trimmed[start + 3..];
-        rest.split("```").next().unwrap_or(rest).trim()
-    } else {
-        trimmed
-    };
-    if let Ok(value) = serde_json::from_str::<Value>(candidate) {
-        return Some(value);
-    }
-    let start = trimmed.find('{')?;
-    let end = trimmed.rfind('}')?;
-    serde_json::from_str::<Value>(trimmed.get(start..=end)?).ok()
-}
-
-fn group_plan_prompt(detail: &Value) -> String {
-    let members = detail["members"]
-        .as_array()
-        .map(|members| {
-            members
-                .iter()
-                .map(|member| {
-                    format!(
-                        "- {} (agent {}, {} items assigned)",
-                        member["display"].as_str().unwrap_or("Agent"),
-                        member["agent_key"].as_str().unwrap_or("developer"),
-                        member["assigned"].as_i64().unwrap_or(0)
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .unwrap_or_default();
-    let workspace = detail["workspace_path"]
-        .as_str()
-        .filter(|value| !value.is_empty())
-        .or_else(|| detail["project"]["workspace_path"].as_str())
-        .unwrap_or("");
-    format!(
-        r#"You are the planning lead for a group project. You do not do the work; you produce a precise, executable plan.
-
-Project title: {title}
-Goal:
-{goal}
-
-Work folder: {workspace}
-
-Team:
-{members}
-
-Return ONE JSON object only, with no prose outside the code fence:
-```json
-{{
-  "summary": "one short sentence",
-  "milestones": [
-    {{
-      "title": "phase title",
-      "detail": "what this phase delivers",
-      "depends_on": ["id of an earlier milestone"],
-      "items": [
-        {{
-          "title": "one concrete deliverable",
-          "detail": "exactly what to do and where",
-          "acceptance": ["a machine-checkable condition or a clearly manual check"],
-          "owner": "exact team member display name or null",
-          "priority": 0,
-          "requires_approval": false
-        }}
-      ]
-    }}
-  ]
-}}
-```
-
-Rules:
-- 2-8 milestones, 1-8 items per milestone, ordered by dependency.
-- Every item needs at least one acceptance criterion. Prefer concrete, verifiable checks.
-- Assign each item to one member display name from the team. Balance the work.
-- Coding items should name the files or directories they touch. If two items would edit the same files, put them in different milestones or sequence them with depends_on.
-- Do not create a separate "make a plan" item. The plan is the output.
-- Do not invent credentials, external access, or files that are not in the work folder.
-- Mark `requires_approval: true` for anything destructive, external, paid, or publish/send-related.
-- If the goal is ambiguous, make the smallest safe plan that produces a reviewable result."#,
-        title = detail["project"]["title"].as_str().unwrap_or("Project"),
-        goal = detail["project"]["goal"].as_str().unwrap_or(""),
-        members = members,
-        workspace = workspace,
-    )
-}
-
-async fn run_group_planner(state: ServerState, groups: GroupStore, project_id: String) {
-    let detail = match groups.detail(&project_id, 0).await {
-        Ok(detail) => detail,
-        Err(error) => {
-            tracing::warn!("group {project_id} planner detail failed: {error}");
-            let _ = groups.plan_failed(&project_id, &error).await;
-            return;
-        }
-    };
-    let cycle = detail["current_cycle"].as_i64().unwrap_or(1);
-    let planner_key = detail["project"]["planner_agent"]
-        .as_str()
-        .unwrap_or("orchestrator");
-    let registry = agent_registry(&state);
-    let agent = registry
-        .get(planner_key)
-        .cloned()
-        .or_else(|| registry.get("orchestrator").cloned());
-    let Some(agent) = agent else {
-        let _ = groups
-            .plan_failed(&project_id, "no planner agent is configured")
-            .await;
-        return;
-    };
-    let provider = state.provider_for(&agent);
-    let run_id = match groups
-        .start_run(
-            &project_id,
-            cycle,
-            None,
-            None,
-            &agent.key,
-            None,
-            None,
-            "planning",
-        )
-        .await
-    {
-        Ok(id) => id,
-        Err(error) => {
-            tracing::warn!("group {project_id} planner run row failed: {error}");
-            let _ = groups.plan_failed(&project_id, &error).await;
-            return;
-        }
-    };
-    let prompt = group_plan_prompt(&detail);
-    let session_key = format!("group-plan-{}", project_id.replace([':', '/', '\\'], "-"));
-    let session = ProviderSession {
-        session_id: &session_key,
-        affinity: &session_key,
-        reasoning_effort: agent.thinking.as_deref(),
-    };
-    let messages = vec![
-        ChatMessage::system(
-            "You are a meticulous project planner. Return only the requested JSON. Never claim work was performed.",
-        ),
-        ChatMessage::user(prompt),
-    ];
-    let result = tokio::time::timeout(
-        Duration::from_secs(180),
-        provider.complete_text_for_session(&messages, 0.2, session),
-    )
-    .await;
-    match result {
-        Ok(Ok(completion)) => {
-            let usage = completion.usage;
-            let parsed = extract_json_object(&completion.text);
-            let applied = match parsed {
-                Some(plan) => groups.apply_plan(&project_id, &plan).await,
-                None => Err("planner did not return valid JSON".to_string()),
-            };
-            match applied {
-                Ok(()) => {
-                    let _ = groups
-                        .finish_run(
-                            &project_id,
-                            &run_id,
-                            "complete",
-                            usage.input_tokens as i64,
-                            usage.output_tokens as i64,
-                            usage.cost,
-                            Some(&completion.text),
-                            None,
-                        )
-                        .await;
-                }
-                Err(error) => {
-                    let _ = groups
-                        .finish_run(
-                            &project_id,
-                            &run_id,
-                            "failed",
-                            usage.input_tokens as i64,
-                            usage.output_tokens as i64,
-                            usage.cost,
-                            Some(&completion.text),
-                            Some(&error),
-                        )
-                        .await;
-                    let _ = groups.plan_failed(&project_id, &error).await;
-                }
-            }
-        }
-        Ok(Err(error)) => {
-            let message = format!("planner provider failed: {error}");
-            let _ = groups
-                .finish_run(
-                    &project_id,
-                    &run_id,
-                    "failed",
-                    0,
-                    0,
-                    0.0,
-                    None,
-                    Some(&message),
-                )
-                .await;
-            let _ = groups.plan_failed(&project_id, &message).await;
-        }
-        Err(_) => {
-            let message = "planner timed out after 180 seconds".to_string();
-            let _ = groups
-                .finish_run(
-                    &project_id,
-                    &run_id,
-                    "failed",
-                    0,
-                    0,
-                    0.0,
-                    None,
-                    Some(&message),
-                )
-                .await;
-            let _ = groups.plan_failed(&project_id, &message).await;
-        }
-    }
-}
-
-async fn group_workspace(
-    state: &ServerState,
-    groups: &GroupStore,
-    detail: &Value,
-) -> Result<PathBuf, String> {
-    let stored = detail["workspace_path"]
-        .as_str()
-        .filter(|value| !value.trim().is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            detail["project"]["workspace_path"]
-                .as_str()
-                .filter(|value| !value.trim().is_empty())
-                .map(PathBuf::from)
-        });
-    if let Some(path) = stored.filter(|path| path.is_dir()) {
-        return Ok(path);
-    }
-    let origin = detail["project"]["origin_workspace_id"]
-        .as_str()
-        .filter(|value| !value.is_empty());
-    if let Some(origin) = origin
-        && let Some(record) = state.registry.get(origin)
-        && FsPath::new(&record.path).is_dir()
-    {
-        let _ = groups
-            .set_workspace_path(detail["id"].as_str().unwrap_or(""), &record.path)
-            .await;
-        return Ok(PathBuf::from(record.path));
-    }
-    // Legacy projects created before workspace_path existed have no origin
-    // folder to resolve. They may run in their state folder until the owner
-    // relinks them; new projects always need a real workspace.
-    if let Some(path) = detail["path"]
-        .as_str()
-        .filter(|path| FsPath::new(path).is_dir())
-    {
-        return Ok(PathBuf::from(path));
-    }
-    Err("project workspace is missing; relink the work folder in settings".to_string())
-}
-
-fn group_member_runtime(
-    registry: &AgentRegistry,
-    owner: &str,
-    detail: &Value,
-) -> Option<EffectiveAgent> {
-    let owner = owner.trim();
-    if owner.is_empty() {
-        return None;
-    }
-    // Agent names and aliases live in one registry, so custom agents resolve
-    // here exactly like built-ins.
-    if let Some(agent) = registry.get(owner) {
-        return Some(agent.clone());
-    }
-    let members = detail.get("members").and_then(Value::as_array)?;
-    for member in members {
-        let matches = ["name", "display", "kind", "derived_from"]
-            .iter()
-            .filter_map(|key| member.get(*key).and_then(Value::as_str))
-            .any(|value| value.eq_ignore_ascii_case(owner));
-        if !matches {
-            continue;
-        }
-        for key in ["kind", "derived_from", "name", "display"] {
-            if let Some(candidate) = member.get(key).and_then(Value::as_str)
-                && let Some(agent) = registry.get(candidate)
-            {
-                return Some(agent.clone());
-            }
-        }
-    }
-    None
-}
-
-fn group_item_runtime(
-    registry: &AgentRegistry,
-    item: &Value,
-    detail: &Value,
-) -> Result<EffectiveAgent, String> {
-    if let Some(member) = item.get("member") {
-        for key in ["agent_key", "id", "display", "name"] {
-            if let Some(candidate) = member.get(key).and_then(Value::as_str)
-                && let Some(agent) = registry.get(candidate)
-            {
-                return Ok(agent.clone());
-            }
-        }
-    }
-    let owner_member_id = item
-        .get("owner_member_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
-    if !owner_member_id.is_empty()
-        && let Some(members) = detail.get("members").and_then(Value::as_array)
-    {
-        for member in members {
-            if member.get("id").and_then(Value::as_str) == Some(owner_member_id) {
-                for key in ["agent_key", "display", "id"] {
-                    if let Some(candidate) = member.get(key).and_then(Value::as_str)
-                        && let Some(agent) = registry.get(candidate)
-                    {
-                        return Ok(agent.clone());
-                    }
-                }
-            }
-        }
-    }
-    let owner = item
-        .get("owner_member")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
-    if owner.is_empty() {
-        return registry
-            .get("developer")
-            .cloned()
-            .ok_or_else(|| "the developer agent is unavailable".to_string());
-    }
-    group_member_runtime(registry, owner, detail)
-        .ok_or_else(|| format!("owner_member '{owner}' does not match an agent"))
-}
-
-const GROUP_RUNTIME_NOTICE: &str = "Group projects run in their project folder. owner_member selects the agent; items tagged needs-approval (or flagged requires_approval) park for approval.";
-
-async fn run_group_item(state: ServerState, groups: GroupStore, project_id: String, item: Value) {
-    let item_id = item["id"].as_str().unwrap_or("").to_string();
-    // Pre-run approval gate: a flagged item parks for the owner instead of
-    // executing. Approval returns it to todo, so the loop picks it up again.
-    let wants_approval = item
-        .get("requires_approval")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-        || item
-            .get("tags")
-            .and_then(Value::as_array)
-            .is_some_and(|tags| {
-                tags.iter().any(|tag| {
-                    tag.as_str().is_some_and(|tag| {
-                        tag.eq_ignore_ascii_case("needs-approval")
-                            || tag.eq_ignore_ascii_case("needs_approval")
-                    })
-                })
-            });
-    if wants_approval {
-        if let Err(error) = groups
-            .park_for_approval(
-                &project_id,
-                &item_id,
-                "owner approval required before work starts",
-            )
-            .await
-        {
-            tracing::warn!("group {project_id} item {item_id} park failed: {error}");
-        }
-        return;
-    }
-    let detail = match groups.detail(&project_id, 0).await {
-        Ok(detail) => detail,
-        Err(error) => {
-            tracing::warn!("group {project_id} item lookup failed: {error}");
-            return;
-        }
-    };
-    let origin_workspace_id = detail["project"]["origin_workspace_id"]
-        .as_str()
-        .unwrap_or("");
-    let workspace_id = if origin_workspace_id.is_empty() {
-        "_general".to_string()
-    } else {
-        origin_workspace_id.to_string()
-    };
-    let workspace = match group_workspace(&state, &groups, &detail).await {
-        Ok(workspace) => workspace,
-        Err(error) => {
-            let _ = groups
-                .finish_item_with_usage(&project_id, &item_id, false, &error, 0, 0, 0.0, None)
-                .await;
-            notify_group_origin(
-                &state,
-                &groups,
-                &project_id,
-                &item_id,
-                item["title"].as_str().unwrap_or("item"),
-                false,
-                &error,
-            )
-            .await;
-            return;
-        }
-    };
-    let registry = agent_registry(&state);
-    let agent = match group_item_runtime(&registry, &item, &detail) {
-        Ok(agent) => agent,
-        Err(error) => {
-            let _ = groups
-                .finish_item_with_usage(&project_id, &item_id, false, &error, 0, 0, 0.0, None)
-                .await;
-            return;
-        }
-    };
-    let member = item.get("member").cloned().unwrap_or_else(|| json!({}));
-    let member_id = member
-        .get("id")
-        .and_then(Value::as_str)
-        .or_else(|| item.get("owner_member_id").and_then(Value::as_str))
-        .unwrap_or("")
-        .to_string();
-    let member_display = member
-        .get("display")
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-        .unwrap_or(&agent.display)
-        .to_string();
-    let cycle = item["cycle"].as_i64().unwrap_or(1);
-    let effective = Arc::new(agent.clone());
-    let model = effective.model.clone();
-    let provider = state.provider_for(&effective);
-    let title = format!(
-        "Group: {} · {} ({})",
-        item["title"].as_str().unwrap_or("Task"),
-        item["title_project"]
-            .as_str()
-            .or_else(|| detail["project"]["title"].as_str())
-            .unwrap_or("Project"),
-        member_display
-    );
-    let chat = match state
-        .store
-        .create_chat(
-            &workspace_id,
-            workspace.to_string_lossy().as_ref(),
-            &title,
-            &model,
-        )
-        .await
-    {
-        Ok(chat) => chat,
-        Err(error) => {
-            let message = format!("Could not create the worker chat: {error}");
-            let _ = groups
-                .finish_item_with_usage(&project_id, &item_id, false, &message, 0, 0, 0.0, None)
-                .await;
-            return;
-        }
-    };
-    let chat_id = chat["id"].as_str().unwrap_or_default().to_string();
-    let _ = state
-        .store
-        .set_chat_agent_with_hash(&chat_id, &agent.key, Some(&agent.definition_hash))
-        .await;
-    let (tx, _) = broadcast::channel(RUN_EVENT_CAPACITY);
-    let cancel = CancellationToken::new();
-    let steering = Arc::new(Mutex::new(VecDeque::new()));
-    let follow_up = Arc::new(Mutex::new(VecDeque::new()));
-    let agent_run_id = Checkpoint::next_run_id();
-    let latest = Arc::new(Mutex::new(None));
-    if let Err(error) = state.runs.claim(
-        &chat_id,
-        RunClaim {
-            run_id: agent_run_id.clone(),
-            latest: latest.clone(),
-            cancel: cancel.clone(),
-            tx: tx.clone(),
-            steering: steering.clone(),
-            follow_up: follow_up.clone(),
-            workspace_path: workspace.to_string_lossy().to_string(),
-        },
-    ) {
-        if error == ClaimError::ShuttingDown {
-            let _ = groups
-                .release_item(&project_id, &item_id, "server shutting down")
-                .await;
-            return;
-        }
-        let message = error.message();
-        let _ = groups.release_item(&project_id, &item_id, &message).await;
-        return;
+/// the same key can detect a changed payload.
+///
+/// Uses FNV-1a over length-prefixed fields instead of `DefaultHasher`: the
+/// ledger survives restarts and upgrades, so the fingerprint must not depend on
+/// the process or the Rust version.
+fn command_fingerprint(request: &RunCommand) -> u64 {
+    fn push(bytes: &mut Vec<u8>, value: &[u8]) {
+        bytes.extend_from_slice(&(value.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(value);
     }
 
-    let group_run_id = match groups
-        .start_run(
-            &project_id,
-            cycle,
-            Some(&item_id),
-            Some(&member_id),
-            &agent.key,
-            Some(&chat_id),
-            Some(&agent_run_id),
-            "item",
-        )
-        .await
-    {
-        Ok(id) => id,
-        Err(error) => {
-            tracing::warn!("group {project_id} run row failed: {error}");
-            state.runs.finish(&chat_id, None);
-            let _ = groups.release_item(&project_id, &item_id, &error).await;
-            return;
-        }
-    };
-
-    let checkpoint = Checkpoint::begin_with_run_id(&chat_id, &workspace, agent_run_id.clone());
-    if workspace != state.harness_root {
-        let snapshot = checkpoint.clone();
-        let _ = tokio::task::spawn_blocking(move || snapshot.snapshot_all()).await;
+    let mut bytes = Vec::new();
+    push(&mut bytes, request.prompt.as_bytes());
+    push(&mut bytes, request.model.as_bytes());
+    bytes.extend_from_slice(&request.temperature.to_bits().to_le_bytes());
+    push(&mut bytes, request.workspace_path.as_bytes());
+    push(&mut bytes, request.workspace_id.as_bytes());
+    push(&mut bytes, request.chat_id.as_bytes());
+    push(&mut bytes, request.workspace_kind.as_bytes());
+    push(&mut bytes, request.agent.as_bytes());
+    // `id` is identity, not payload: a retry may reuse the same command key
+    // with the same prompt id. `delivery` changes behaviour, so it counts.
+    if let Some(delivery) = request.delivery {
+        push(&mut bytes, delivery.as_str().as_bytes());
     }
-    let ctx = RunContext {
-        chat_id: chat_id.clone(),
-        workspace_id,
-        workspace: workspace.clone(),
-        role: Some(member_display.clone()),
-        scope: agent.key.to_string(),
-        depth: 0,
-        file_access: agent_access_for(&agent, 0, false),
-        model,
-        temperature: 0.2,
-        images: Vec::new(),
-        provider,
-        store: state.store.clone(),
-        questions: state.questions.clone(),
-        tx,
-        latest: latest.clone(),
-        steering,
-        follow_up,
-        checkpoint: Some(checkpoint.clone()),
-        cancel,
-        config: Some(effective.clone()),
-        on_job_done: None,
-    };
-    let pending = groups
-        .pending_messages(&project_id, &member_id)
-        .await
-        .unwrap_or_default();
-    let message_block = if pending.is_empty() {
-        "No new messages.".to_string()
-    } else {
-        pending
-            .iter()
-            .map(|message| {
-                format!(
-                    "- {} ({}): {}",
-                    message["from"].as_str().unwrap_or("owner"),
-                    message["kind"].as_str().unwrap_or("note"),
-                    message["body"].as_str().unwrap_or("")
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    let delivered = pending
-        .iter()
-        .filter_map(|message| message["seq"].as_i64())
-        .collect::<Vec<_>>();
-    let _ = groups.mark_delivered(&project_id, &delivered).await;
-    let acceptance =
-        serde_json::to_string_pretty(&item["acceptance"]).unwrap_or_else(|_| "[]".to_string());
-    let team = detail["members"]
-        .as_array()
-        .map(|members| {
-            members
-                .iter()
-                .map(|member| {
-                    format!(
-                        "- {} ({})",
-                        member["display"].as_str().unwrap_or("Agent"),
-                        member["agent_key"].as_str().unwrap_or("developer")
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .unwrap_or_default();
-    let prompt = format!(
-        r#"You are {display}, one member of a group project. Work only on this item.
-
-Project: {project}
-Goal:
-{goal}
-
-Cycle: {cycle}
-Milestone: {milestone}
-Item: {item}
-Details:
-{detail}
-
-Acceptance criteria (all must be met):
-{acceptance}
-
-Team:
-{team}
-
-Messages from the owner/team since your last turn:
-{messages}
-
-Rules:
-- Work inside the project workspace: {workspace}
-- Do not edit or read the project's metadata folder (.deep_agents/groups).
-- Inspect before editing. Report the exact files changed and evidence for each acceptance criterion.
-- If you cannot complete the item, say exactly what blocked you; do not claim success.
-- Work only on this item. Do not start other team members' items."#,
-        display = member_display,
-        project = item["title_project"]
-            .as_str()
-            .or_else(|| detail["project"]["title"].as_str())
-            .unwrap_or("Project"),
-        goal = detail["project"]["goal"].as_str().unwrap_or(""),
-        cycle = cycle,
-        milestone = item["milestone_title"].as_str().unwrap_or(""),
-        item = item["title"].as_str().unwrap_or(""),
-        detail = item["detail"].as_str().unwrap_or(""),
-        acceptance = acceptance,
-        team = team,
-        messages = message_block,
-        workspace = workspace.display(),
-    );
-    let result = run_agent(ctx, prompt).await;
-    checkpoint.finalize();
-    let state_snapshot = latest.lock().ok().and_then(|guard| guard.clone());
-    let aborted = state_snapshot
-        .as_ref()
-        .is_some_and(|snapshot| snapshot.active_node == "aborted");
-    let usage = state_snapshot
-        .as_ref()
-        .map(|snapshot| snapshot.token_usage.clone())
-        .unwrap_or_default();
-    let input_tokens = usage.total_input_tokens as i64;
-    let output_tokens = usage.total_output_tokens as i64;
-    let cost_usd = usage.total_cost;
-    let transcript_report = state
-        .store
-        .history(&chat_id, 12)
-        .await
-        .ok()
-        .and_then(|history| {
-            history
-                .iter()
-                .rev()
-                .find(|message| message.role == "assistant" && !message.content.trim().is_empty())
-                .map(|message| message.content.chars().take(12_000).collect::<String>())
-        });
-    let report = transcript_report
-        .or_else(|| {
-            state_snapshot
-                .as_ref()
-                .map(|snapshot| {
-                    let output = snapshot.outputs.to_string();
-                    if output == "null" || output == "{}" {
-                        snapshot.live_terminal_log.clone()
-                    } else {
-                        output
-                    }
-                })
-                .filter(|text| !text.trim().is_empty())
-        })
-        .unwrap_or_else(|| {
-            if result.is_ok() {
-                "Agent completed the item.".to_string()
-            } else {
-                String::new()
-            }
-        });
-    let success = result.is_ok() && !aborted;
-    let output = match result {
-        Ok(()) if success => format!("Worker chat: {chat_id}\n\n{report}"),
-        Ok(()) => "Agent run was aborted.".to_string(),
-        Err(error) => error.to_string(),
-    };
-    if aborted {
-        state.runs.finish(&chat_id, state_snapshot);
-        let _ = groups
-            .finish_run(
-                &project_id,
-                &group_run_id,
-                "cancelled",
-                input_tokens,
-                output_tokens,
-                cost_usd,
-                Some(&report),
-                Some("cancelled by owner"),
-            )
-            .await;
-        let _ = groups
-            .release_item(&project_id, &item_id, "agent run cancelled")
-            .await;
-        return;
+    for attachment in &request.attachments {
+        push(&mut bytes, attachment.to_string().as_bytes());
     }
-    // Post-run acceptance verification: machine-checkable criteria must hold
-    // before the item counts as done; `manual` criteria park it for the owner.
-    let (success, output) = if success {
-        let verdict = evaluate_acceptance(&workspace, &item["acceptance"]);
-        if !verdict.failed.is_empty() {
-            (
-                false,
-                format!(
-                    "Acceptance verification failed: {}\n\nAgent report:\n{output}",
-                    verdict.summary()
-                ),
-            )
-        } else if !verdict.needs_human.is_empty() {
-            let reason = format!("manual acceptance check needed: {}", verdict.summary());
-            state.runs.finish(&chat_id, state_snapshot);
-            let _ = groups
-                .finish_run(
-                    &project_id,
-                    &group_run_id,
-                    "complete",
-                    input_tokens,
-                    output_tokens,
-                    cost_usd,
-                    Some(&report),
-                    None,
-                )
-                .await;
-            if let Err(error) = groups
-                .park_for_approval(&project_id, &item_id, &reason)
-                .await
-            {
-                tracing::warn!("group {project_id} item {item_id} park failed: {error}");
-            }
-            return;
-        } else {
-            (
-                true,
-                format!("{output}\n\nVerification: {}", verdict.summary()),
-            )
-        }
-    } else {
-        (success, output)
-    };
-    state.runs.finish(&chat_id, state_snapshot);
-    let _ = groups
-        .finish_run(
-            &project_id,
-            &group_run_id,
-            if success { "complete" } else { "failed" },
-            input_tokens,
-            output_tokens,
-            cost_usd,
-            Some(&report),
-            if success { None } else { Some(&output) },
-        )
-        .await;
-    let canvas_report = output.clone();
-    let canvas_status = if success { "complete" } else { "failed" };
-    spawn_canvas_notification(
-        state.clone(),
-        format!("group:{project_id}"),
-        canvas_report,
-        canvas_status,
-    );
-    if let Err(error) = groups
-        .finish_item_with_usage(
-            &project_id,
-            &item_id,
-            success,
-            &output,
-            input_tokens,
-            output_tokens,
-            cost_usd,
-            Some(&agent_run_id),
-        )
-        .await
-    {
-        tracing::warn!("group {project_id} item finish failed: {error}");
-    }
-    notify_group_origin(
-        &state,
-        &groups,
-        &project_id,
-        item["id"].as_str().unwrap_or(""),
-        item["title"].as_str().unwrap_or("item"),
-        success,
-        &output,
-    )
-    .await;
-}
 
-async fn notify_group_origin(
-    state: &ServerState,
-    groups: &GroupStore,
-    project_id: &str,
-    item_id: &str,
-    title: &str,
-    success: bool,
-    report: &str,
-) {
-    let Some(chat_id) = groups.origin_chat(project_id).await else {
-        return;
-    };
-    let status = if success { "completed" } else { "failed" };
-    let report: String = report.chars().take(4_000).collect();
-    let message = format!(
-        "[GROUP RESULT] project={project_id} item={item_id} ({title}) status={status}\n\n{report}"
-    );
-    if state.runs.follow_up(&chat_id, &message) {
-        return;
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100_0000_01b3);
     }
-    let Ok(Some(chat)) = state.store.get_chat(&chat_id).await else {
-        return;
-    };
-    let target = match canvas_target(state, &chat) {
-        Ok(target) => target,
-        Err(error) => {
-            tracing::warn!("group result target invalid: {error}");
-            return;
-        }
-    };
-    spawn_follow_up_run(state.clone(), target, message);
-}
-
-struct StartedRun {
-    chat_id: String,
-    run_id: String,
-    after_seq: u64,
-    route_warning: Option<String>,
-    agent_hash: String,
-    agent_changed: bool,
+    hash
 }
 
 enum StartRunError {
@@ -2705,8 +1437,18 @@ fn latest_seq(harness_root: &std::path::Path, chat_id: &str) -> u64 {
         .unwrap_or(0)
 }
 
+/// A prompt/message id when the client did not choose one. OpenCode's inbox
+/// uses the message id as the inbox key; the same split keeps delivery and
+/// receipt checks tied to one identity.
+fn next_input_id() -> String {
+    format!("msg-{}", &Uuid::new_v4().simple().to_string()[..12])
+}
+
 /// Shared admission + launch path for `POST /api/chats/{chat_id}/run`.
-async fn start_run(state: &ServerState, request: RunRequest) -> Result<StartedRun, StartRunError> {
+async fn start_run(
+    state: &ServerState,
+    request: RunCommand,
+) -> Result<AdmissionReceipt, StartRunError> {
     let mut prompt = request.prompt.trim().to_string();
     if !request.attachments.is_empty() {
         let note = attachment_note(&state.harness_root, &request.attachments);
@@ -2743,9 +1485,9 @@ Attached files:
     }
     // Concurrency cap: bounds parallel runs so a burst degrades into a clear
     // 429 instead of an OOM kill. Raise STARK_MAX_CONCURRENT_RUNS per host.
-    let cap = concurrent_cap();
+    let cap = state.runs.limit();
     let running = state.runs.running_count();
-    if running >= cap {
+    if cap > 0 && running >= cap {
         return Err(StartRunError::Http(
             StatusCode::TOO_MANY_REQUESTS,
             json!({
@@ -2764,6 +1506,45 @@ Attached files:
     } else {
         request.chat_id.trim().to_string()
     };
+    // A retried command returns before routing, audit, model resolution or
+    // attachment work. The claim below repeats this check under the admission
+    // lock to close the concurrent-first-send race.
+    let command_id = request
+        .command_id
+        .as_ref()
+        .map(|id| id.as_str())
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string);
+    if let Some(command_id) = command_id.as_deref() {
+        match state
+            .runs
+            .replay_command(&chat_id, command_id, command_fingerprint(&request))
+        {
+            Some(Ok(started)) => return Ok(started),
+            Some(Err(ClaimError::CommandMismatch)) => {
+                return Err(StartRunError::Http(
+                    StatusCode::CONFLICT,
+                    json!({
+                        "error": "This command_id was already used with a different payload.",
+                        "code": "command_conflict",
+                    }),
+                ));
+            }
+            Some(Err(ClaimError::CommandAbandoned(_))) => {
+                return Err(StartRunError::Http(
+                    StatusCode::CONFLICT,
+                    json!({
+                        "error": "This command was accepted but its run never started. Send the message again with a new command_id.",
+                        "code": "command_abandoned",
+                        "retryable": true,
+                    }),
+                ));
+            }
+            Some(Err(_)) => {}
+            None => {}
+        }
+    }
     let workspace = if !request.workspace_path.trim().is_empty() {
         PathBuf::from(request.workspace_path.trim())
     } else if let Ok(Some(path)) = state.store.chat_workspace_path(&chat_id).await
@@ -2912,7 +1693,24 @@ Attached files:
     let follow_up = Arc::new(Mutex::new(VecDeque::new()));
     let run_id = Checkpoint::next_run_id();
     let latest = Arc::new(Mutex::new(None));
-    if let Err(error) = state.runs.claim(
+    // Read the watermark before admission so a duplicate command can return
+    // the exact floor it originally advertised. Replaying a few extra frames
+    // is harmless; a floor that is too high would be lossy.
+    let after_seq = latest_seq(&state.harness_root, &chat_id);
+    let started = AdmissionReceipt {
+        chat_id: chat_id.clone(),
+        run_id: run_id.clone(),
+        after_seq,
+        route_warning: route_warning.clone(),
+        agent_hash: agent.definition_hash.clone(),
+        agent_changed,
+    };
+    let command = command_id.clone().map(|id| CommandClaim {
+        id,
+        fingerprint: command_fingerprint(&request),
+        receipt: started.clone(),
+    });
+    match state.runs.claim(
         &chat_id,
         RunClaim {
             run_id: run_id.clone(),
@@ -2922,9 +1720,78 @@ Attached files:
             steering: steering.clone(),
             follow_up: follow_up.clone(),
             workspace_path: workspace.to_string_lossy().to_string(),
+            command,
         },
     ) {
-        if error == ClaimError::AlreadyRunning {
+        Ok(()) => {}
+        // Idempotent retry: the original admission is still the answer. No
+        // second run is spawned and no second user message is written.
+        Err(ClaimError::Replay(started)) => return Ok(*started),
+        Err(ClaimError::AlreadyRunning) => {
+            // OpenCode's session inbox: a prompt sent while busy is admitted
+            // to the inbox instead of refused, and the live run takes it as a
+            // steer or a queued follow-up. Old clients omit `delivery` and
+            // keep the `409 already_running` behaviour.
+            if let Some(delivery) = request.delivery {
+                let input_id = request
+                    .id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(next_input_id);
+                let metadata = json!({
+                    "workspace_id": &workspace_id,
+                    "workspace_path": workspace.to_string_lossy(),
+                    "workspace_kind": &request.workspace_kind,
+                    "agent": &agent.key,
+                    "model": &model,
+                    "temperature": request.temperature,
+                    "attachments": &request.attachments,
+                });
+                let inserted = state
+                    .store
+                    .admit_input(
+                        &chat_id,
+                        &input_id,
+                        "prompt",
+                        delivery.as_str(),
+                        &prompt,
+                        &metadata,
+                        command_id.as_deref(),
+                    )
+                    .await
+                    .map_err(|error| {
+                        StartRunError::Http(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            json!({"error": format!("Could not persist the prompt: {error}")}),
+                        )
+                    })?;
+                if inserted {
+                    let input = RunInput {
+                        id: input_id,
+                        text: prompt,
+                    };
+                    match delivery {
+                        Delivery::Steer => {
+                            state.runs.steer(&chat_id, input);
+                        }
+                        Delivery::Queue => {
+                            state.runs.follow_up(&chat_id, input);
+                        }
+                    }
+                }
+                let run_id = state.runs.run_id(&chat_id).unwrap_or_default();
+                let current_seq = latest_seq(&state.harness_root, &chat_id);
+                return Ok(AdmissionReceipt {
+                    chat_id,
+                    run_id,
+                    after_seq: current_seq,
+                    route_warning,
+                    agent_hash: agent.definition_hash.clone(),
+                    agent_changed,
+                });
+            }
             let run_id = state.runs.run_id(&chat_id);
             let current_seq = latest_seq(&state.harness_root, &chat_id);
             return Err(StartRunError::AlreadyRunning {
@@ -2933,18 +1800,104 @@ Attached files:
                 current_seq,
             });
         }
-        let status = match error {
-            ClaimError::AlreadyRunning => StatusCode::CONFLICT,
-            ClaimError::Limit { .. } => StatusCode::TOO_MANY_REQUESTS,
-            ClaimError::ShuttingDown => StatusCode::SERVICE_UNAVAILABLE,
-        };
+        Err(ClaimError::CommandMismatch) => {
+            return Err(StartRunError::Http(
+                StatusCode::CONFLICT,
+                json!({
+                    "error": "This command_id was already used with a different payload.",
+                    "code": "command_conflict",
+                }),
+            ));
+        }
+        Err(ClaimError::CommandAbandoned(_)) => {
+            return Err(StartRunError::Http(
+                StatusCode::CONFLICT,
+                json!({
+                    "error": "This command was accepted but its run never started. Send the message again with a new command_id.",
+                    "code": "command_abandoned",
+                    "retryable": true,
+                }),
+            ));
+        }
+        Err(ClaimError::Limit { max }) => {
+            let running = state.runs.running_count();
+            return Err(StartRunError::Http(
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({
+                    "error": format!(
+                        "Stark is already running {running} session(s) (limit {max}). Wait for one to finish or raise STARK_MAX_CONCURRENT_RUNS."
+                    ),
+                    "busy": true,
+                    "running": running,
+                    "limit": max,
+                }),
+            ));
+        }
+        Err(error) => {
+            let status = match &error {
+                ClaimError::Limit { .. } => StatusCode::TOO_MANY_REQUESTS,
+                ClaimError::ShuttingDown | ClaimError::Ledger(_) => StatusCode::SERVICE_UNAVAILABLE,
+                ClaimError::AlreadyRunning
+                | ClaimError::Replay(_)
+                | ClaimError::CommandMismatch
+                | ClaimError::CommandAbandoned(_) => StatusCode::CONFLICT,
+            };
+            return Err(StartRunError::Http(
+                status,
+                json!({"error": error.message()}),
+            ));
+        }
+    }
+    let prompt_id = if let Some(command_id) = command_id.as_deref() {
+        state
+            .store
+            .input_by_command(&chat_id, command_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|input| input.id)
+    } else {
+        None
+    }
+    .or_else(|| {
+        request
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+    })
+    .unwrap_or_else(next_input_id);
+    let input_metadata = json!({
+        "workspace_id": &workspace_id,
+        "workspace_path": workspace.to_string_lossy(),
+        "workspace_kind": &request.workspace_kind,
+        "agent": &agent.key,
+        "model": &model,
+        "temperature": request.temperature,
+        "attachments": &request.attachments,
+    });
+    if let Err(error) = state
+        .store
+        .admit_input(
+            &chat_id,
+            &prompt_id,
+            "prompt",
+            request.delivery.unwrap_or(Delivery::Steer).as_str(),
+            &prompt,
+            &input_metadata,
+            command_id.as_deref(),
+        )
+        .await
+    {
+        state.runs.finish(&chat_id, None);
         return Err(StartRunError::Http(
-            status,
-            json!({"error": error.message()}),
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": format!("Could not persist the prompt: {error}")}),
         ));
     }
-    let after_seq = latest_seq(&state.harness_root, &chat_id);
     let checkpoint = Checkpoint::begin_with_run_id(&chat_id, &workspace, run_id.clone());
+    checkpoint.set_prompt_id(&prompt_id);
 
     if workspace != state.harness_root {
         let checkpoint = checkpoint.clone();
@@ -3010,58 +1963,147 @@ Attached files:
     let canvas_chat = chat_id.clone();
     let status_state = state.clone();
     let status_chat = chat_id.clone();
-    let started_chat_id = chat_id.clone();
     let prompt_for_run = prompt;
-    tokio::spawn(async move {
+    // Finalize the checkpoint inside the run future; the supervisor owns the
+    // terminal ordering after it resolves.
+    let run = async move {
         let result = run_agent(ctx, prompt_for_run).await;
         checkpoint.finalize();
-        let error = result.as_ref().err().map(ToString::to_string);
-        let final_state = latest.lock().ok().and_then(|guard| guard.clone());
-        let status = if error.is_some() {
-            "error"
-        } else if final_state
-            .as_ref()
-            .is_some_and(|state| state.active_node == "aborted")
-        {
-            "aborted"
-        } else {
-            "complete"
-        };
-        let report = final_state
-            .as_ref()
-            .and_then(|state| state.outputs.get("agent_report"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let usage = final_state
-            .as_ref()
-            .map(|state| serde_json::to_value(&state.token_usage).unwrap_or_else(|_| json!({})))
-            .unwrap_or_else(|| json!({}));
-        // Persist the terminal agent status BEFORE the client sees `done`.
-        // Otherwise the tree polls and still sees `running`.
-        finish_agent_status(&status_state, &status_chat, status, &report, &usage).await;
-        manager.finish(&chat_id, final_state);
-        let _ = done_tx.send(ServerEvent::new(
-            "done",
-            json!({"status": status, "error": error}),
-        ));
-        spawn_canvas_notification(canvas_state, canvas_chat, report, status);
-    });
+        result
+    };
+    RunSupervisor::new(manager, chat_id, done_tx).spawn(
+        run,
+        latest,
+        move |terminal| {
+            Box::pin(async move {
+                finish_agent_status(
+                    &status_state,
+                    &status_chat,
+                    terminal.status.as_str(),
+                    &terminal.report,
+                    &terminal.usage,
+                )
+                .await;
+            })
+        },
+        move |terminal| {
+            spawn_canvas_notification(
+                canvas_state,
+                canvas_chat,
+                terminal.report,
+                terminal.status.as_str(),
+            );
+        },
+    );
 
-    Ok(StartedRun {
-        chat_id: started_chat_id,
-        run_id,
-        after_seq,
-        route_warning,
-        agent_hash: agent.definition_hash.clone(),
-        agent_changed,
-    })
+    // The run future is live and its checkpoint exists, so a retry may now
+    // replay this receipt. A crash before this line leaves the command pending
+    // and startup recovery settles it from the checkpoint.
+    if let Some(command_id) = command_id.as_deref()
+        && let Err(error) = state.runs.admit_command(&started.chat_id, command_id)
+    {
+        tracing::warn!("could not mark command admitted: {}", error.message());
+    }
+
+    Ok(started)
+}
+
+/// Settle commands recorded before a restart.
+///
+/// The checkpoint manifest is the durable receipt that the run future was
+/// created. A pending command with a manifest is admitted and replays its
+/// original `202`; one without a manifest never started, so it is abandoned
+/// and the chat gets a visible error instead of a dead run id.
+async fn recover_command_admissions(state: &ServerState) {
+    for command in state.runs.pending_commands() {
+        if command_started(state, &command.receipt).await {
+            if let Err(error) = state
+                .runs
+                .admit_command(&command.chat_id, &command.command_id)
+            {
+                tracing::warn!(
+                    chat_id = %command.chat_id,
+                    command_id = %command.command_id,
+                    "could not mark recovered command admitted: {}",
+                    error.message()
+                );
+            }
+            tracing::info!(
+                chat_id = %command.chat_id,
+                run_id = %command.receipt.run_id,
+                "recovered admitted command"
+            );
+            continue;
+        }
+        // The inbox row is the journaled request. A queued row is resumed by
+        // `inbox_loop`, which marks the command admitted once the run starts.
+        match state
+            .store
+            .input_by_command(&command.chat_id, &command.command_id)
+            .await
+        {
+            Ok(Some(input)) if input.status == "queued" || input.status == "delivering" => {
+                tracing::info!(
+                    chat_id = %command.chat_id,
+                    command_id = %command.command_id,
+                    inbox_id = %input.id,
+                    "command has a queued inbox row; resuming through the inbox loop"
+                );
+                continue;
+            }
+            Ok(Some(input)) if input.status == "delivered" => {
+                let _ = state
+                    .runs
+                    .admit_command(&command.chat_id, &command.command_id);
+                continue;
+            }
+            _ => {}
+        }
+        let _ = state
+            .runs
+            .abandon_command(&command.chat_id, &command.command_id);
+        tracing::warn!(
+            chat_id = %command.chat_id,
+            command_id = %command.command_id,
+            "abandoned a command whose run never started"
+        );
+        let _ = state
+            .store
+            .append_message(
+                &command.chat_id,
+                "error",
+                "A previous message was accepted but its run never started. Send it again.",
+                false,
+            )
+            .await;
+    }
+}
+
+async fn command_started(state: &ServerState, receipt: &AdmissionReceipt) -> bool {
+    let workspace = state
+        .store
+        .chat_workspace_path(&receipt.chat_id)
+        .await
+        .ok()
+        .flatten()
+        .filter(|path| !path.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| state.harness_root.clone());
+    let manifest = |root: &std::path::Path| {
+        root.join(".deep_agents")
+            .join("snapshots")
+            .join(&receipt.chat_id)
+            .join(&receipt.run_id)
+            .join("manifest.json")
+            .is_file()
+    };
+    manifest(&workspace) || manifest(&state.harness_root)
 }
 
 async fn run_command_handler(
     State(state): State<ServerState>,
     Path(chat_id): Path<String>,
-    Json(mut request): Json<RunRequest>,
+    Json(mut request): Json<RunCommand>,
 ) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
     if chat_id.trim().is_empty() {
         return Err((
@@ -3070,29 +2112,36 @@ async fn run_command_handler(
         ));
     }
     request.chat_id = chat_id;
+    let message_id = request.id.clone();
+    let delivery = request.delivery;
     let started = start_run(&state, request)
         .await
         .map_err(StartRunError::into_http)?;
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(json!({
-            "accepted": true,
-            "chat_id": started.chat_id,
-            "run_id": started.run_id,
-            "after_seq": started.after_seq,
-            "route_warning": started.route_warning,
-            "agent_hash": started.agent_hash,
-            "agent_changed": started.agent_changed,
-        })),
-    ))
+    let mut body = json!({
+        "accepted": true,
+        "chat_id": started.chat_id,
+        "run_id": started.run_id,
+        "after_seq": started.after_seq,
+        "route_warning": started.route_warning,
+        "agent_hash": started.agent_hash,
+        "agent_changed": started.agent_changed,
+    });
+    if let Some(message_id) = message_id {
+        body["message_id"] = json!(message_id);
+    }
+    if let Some(delivery) = delivery {
+        body["delivery"] = json!(delivery);
+    }
+    Ok((StatusCode::ACCEPTED, Json(body)))
 }
 
 fn job_hook(state: ServerState, target: RunTarget) -> stark_core::JobDoneHook {
     Arc::new(move |message| {
-        if state.runs.follow_up(&target.chat_id, &message) {
-            return;
-        }
-        spawn_follow_up_run(state.clone(), target.clone(), message);
+        let state = state.clone();
+        let target = target.clone();
+        tokio::spawn(async move {
+            let _ = spawn_follow_up_run(state, target, message).await;
+        });
     })
 }
 
@@ -3117,30 +2166,136 @@ async fn deliver_code_mode_restart_notices(state: ServerState) {
                 continue;
             }
         };
-        if state.runs.follow_up(&target.chat_id, &notice.message) {
-            stark_tools::acknowledge_code_mode_notice(&state.harness_root, &notice.job_id);
-            continue;
+        let input = RunInput {
+            id: format!("notice-cm-{}", notice.job_id),
+            text: notice.message,
+        };
+        let outcome = enqueue_follow_up(
+            &state,
+            &target,
+            input,
+            "notice",
+            Delivery::Queue,
+            json!({"kind": "code_mode_restart", "job_id": notice.job_id}),
+        )
+        .await;
+        match outcome {
+            FollowUpOutcome::Admitted
+            | FollowUpOutcome::Attached
+            | FollowUpOutcome::Queued
+            | FollowUpOutcome::Rejected => {
+                stark_tools::acknowledge_code_mode_notice(&state.harness_root, &notice.job_id);
+                tracing::info!("delivered Code Mode restart notice for {}", notice.job_id);
+            }
+            FollowUpOutcome::Stopped => {
+                tracing::warn!("Code Mode restart notice for {} left queued", notice.job_id);
+            }
         }
-        spawn_follow_up_run(state.clone(), target, notice.message);
-        stark_tools::acknowledge_code_mode_notice(&state.harness_root, &notice.job_id);
-        tracing::info!("delivered Code Mode restart notice for {}", notice.job_id);
     }
 }
 
-fn spawn_follow_up_run(state: ServerState, target: RunTarget, message: String) {
-    spawn_follow_up_run_attempt(state, target, message, 0);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FollowUpOutcome {
+    /// A new run was admitted.
+    Admitted,
+    /// A live run on the same chat took the input into its steer/follow-up queue.
+    Attached,
+    /// The durable inbox row exists; no run is live, so the inbox loop will
+    /// start one. The caller may treat this as accepted.
+    Queued,
+    /// Admission is closed for shutdown. The row is still durable.
+    Stopped,
+    /// The target no longer exists.
+    Rejected,
 }
 
-/// A follow-up was triggered by a finished run, so a global slot is usually
-/// free immediately. If another chat took it, retry with capped backoff
-/// instead of dropping the message. Per-chat conflicts attach to the existing
-/// run's steering queue.
-fn spawn_follow_up_run_attempt(
+/// Admit one follow-up/notice to the durable inbox, then attach it to a live
+/// run or start a run from it. The row is written before any claim, so a crash
+/// or a full run cap leaves work for the inbox loop instead of losing it.
+async fn enqueue_follow_up(
+    state: &ServerState,
+    target: &RunTarget,
+    input: RunInput,
+    kind: &str,
+    delivery: Delivery,
+    metadata: Value,
+) -> FollowUpOutcome {
+    let inserted = match state
+        .store
+        .admit_input(
+            &target.chat_id,
+            &input.id,
+            kind,
+            delivery.as_str(),
+            &input.text,
+            &metadata,
+            None,
+        )
+        .await
+    {
+        Ok(inserted) => inserted,
+        Err(error) => {
+            tracing::warn!(chat_id = %target.chat_id, "could not admit follow-up: {error}");
+            let store = state.store.clone();
+            let chat_id = target.chat_id.clone();
+            tokio::spawn(async move {
+                let _ = store
+                    .append_message(
+                        &chat_id,
+                        "error",
+                        &format!("Could not save input: {error}"),
+                        false,
+                    )
+                    .await;
+            });
+            return FollowUpOutcome::Rejected;
+        }
+    };
+    if !inserted {
+        // The deterministic row already exists: a retry of the same notice or
+        // schedule occurrence must not attach a second copy.
+        return FollowUpOutcome::Queued;
+    }
+    if state.runs.is_running(&target.chat_id) {
+        let attached = match delivery {
+            Delivery::Steer => state.runs.steer(&target.chat_id, input.clone()),
+            Delivery::Queue => state.runs.follow_up(&target.chat_id, input.clone()),
+        };
+        if attached {
+            return FollowUpOutcome::Attached;
+        }
+    }
+    match spawn_follow_up_run_input(state.clone(), target, input, delivery) {
+        FollowUpOutcome::Admitted => FollowUpOutcome::Admitted,
+        FollowUpOutcome::Attached => FollowUpOutcome::Attached,
+        // The row is durable and the inbox loop will start it when a slot frees.
+        FollowUpOutcome::Queued => FollowUpOutcome::Queued,
+        FollowUpOutcome::Stopped => FollowUpOutcome::Stopped,
+        FollowUpOutcome::Rejected => FollowUpOutcome::Rejected,
+    }
+}
+
+async fn spawn_follow_up_run(
     state: ServerState,
-    mut target: RunTarget,
+    target: RunTarget,
     message: String,
-    attempt: u32,
-) {
+) -> FollowUpOutcome {
+    let input = RunInput {
+        id: next_input_id(),
+        text: message,
+    };
+    enqueue_follow_up(&state, &target, input, "notice", Delivery::Queue, json!({})).await
+}
+
+/// Start a run from an already-admitted inbox row. The checkpoint remembers
+/// the row id, so `run_agent` writes the user message with that id and marks
+/// the row delivered in one transaction.
+fn spawn_follow_up_run_input(
+    state: ServerState,
+    target: &RunTarget,
+    input: RunInput,
+    delivery: Delivery,
+) -> FollowUpOutcome {
     // Re-resolve on every follow-up so config edits apply without waiting for
     // a new chat. A deleted custom agent is an explicit error, never a silent
     // fallback to a more privileged built-in.
@@ -3150,7 +2305,9 @@ fn spawn_follow_up_run_attempt(
             let store = state.store.clone();
             let chat_id = target.chat_id.clone();
             let scope = target.scope.clone();
+            let input_id = input.id.clone();
             tokio::spawn(async move {
+                let _ = store.cancel_input(&input_id).await;
                 let _ = store
                     .append_message(
                         &chat_id,
@@ -3162,9 +2319,10 @@ fn spawn_follow_up_run_attempt(
                     )
                     .await;
             });
-            return;
+            return FollowUpOutcome::Rejected;
         }
     };
+    let mut target = target.clone();
     target.model = runtime.model.clone();
     target.effective = Arc::new(runtime);
     let (tx, _) = broadcast::channel(RUN_EVENT_CAPACITY);
@@ -3183,52 +2341,33 @@ fn spawn_follow_up_run_attempt(
             steering: steering.clone(),
             follow_up: follow_up.clone(),
             workspace_path: target.workspace.to_string_lossy().to_string(),
+            command: None,
         },
     ) {
-        match error {
+        return match error {
             ClaimError::AlreadyRunning => {
-                let _ = state.runs.follow_up(&target.chat_id, &message);
-            }
-            ClaimError::ShuttingDown => return,
-            ClaimError::Limit { max } => {
-                const MAX_ADMISSION_RETRIES: u32 = 6;
-                if attempt >= MAX_ADMISSION_RETRIES {
-                    tracing::warn!(
-                        chat_id = %target.chat_id,
-                        max,
-                        message_chars = message.chars().count(),
-                        "dropping follow-up: run limit stayed saturated"
-                    );
-                    // Make the drop visible in history instead of losing the
-                    // message silently. Same role the turn loop uses for
-                    // failures, so the UI renders it as an error.
-                    let store = state.store.clone();
-                    let chat_id = target.chat_id.clone();
-                    tokio::spawn(async move {
-                        let _ = store
-                            .append_message(
-                                &chat_id,
-                                "error",
-                                &format!(
-                                    "Follow-up not started: the server stayed at its {max}-run limit. Send the message again once a run finishes."
-                                ),
-                                false,
-                            )
-                            .await;
-                    });
-                    return;
+                let attached = match delivery {
+                    Delivery::Steer => state.runs.steer(&target.chat_id, input),
+                    Delivery::Queue => state.runs.follow_up(&target.chat_id, input),
+                };
+                if attached {
+                    FollowUpOutcome::Attached
+                } else {
+                    FollowUpOutcome::Queued
                 }
-                let delay = std::time::Duration::from_secs(1 << attempt.min(4));
-                tokio::spawn(async move {
-                    tokio::time::sleep(delay).await;
-                    spawn_follow_up_run_attempt(state, target, message, attempt + 1);
-                });
             }
-        }
-        return;
+            ClaimError::ShuttingDown => FollowUpOutcome::Stopped,
+            ClaimError::Limit { .. } | ClaimError::Ledger(_) => FollowUpOutcome::Queued,
+            ClaimError::Replay(_)
+            | ClaimError::CommandMismatch
+            | ClaimError::CommandAbandoned(_) => FollowUpOutcome::Rejected,
+        };
     }
 
+    let state = state.clone();
     let checkpoint = Checkpoint::begin_with_run_id(&target.chat_id, &target.workspace, run_id);
+    checkpoint.set_prompt_id(&input.id);
+    let message = input.text;
     let follow_access =
         agent_access_for(&target.effective, target.depth, target.agent_id.is_some());
     let ctx = RunContext {
@@ -3301,6 +2440,7 @@ fn spawn_follow_up_run_attempt(
         ));
         spawn_canvas_notification(canvas_state, canvas_chat, report, status);
     });
+    FollowUpOutcome::Admitted
 }
 
 async fn ensure_root_agent(state: &ServerState, target: RunTarget, access: &str) -> RunTarget {
@@ -3376,325 +2516,6 @@ async fn mark_agent_status(state: &ServerState, chat_id: &str, status: &str) {
             .set_status(&agent.id, status, status == "running")
             .await;
     }
-}
-
-async fn agent_loop(state: ServerState, shutdown: CancellationToken) {
-    let store = match AgentStore::open(&state.harness_root).await {
-        Ok(store) => store,
-        Err(error) => {
-            tracing::warn!("durable agents disabled: {error}");
-            return;
-        }
-    };
-    if let Ok(count) = store.recover_running().await
-        && count > 0
-    {
-        tracing::info!("recovered {count} interrupted agent(s)");
-        // The rollout file is never mutated here. An unfinished TurnStarted
-        // without a matching TurnComplete/TurnAborted is the interruption
-        // signal; resume derives it on read.
-    }
-    if let Ok(agents) = store.list(None).await {
-        for note in stark_core::worktree::gc(&state.harness_root, &agents) {
-            tracing::info!("worktree gc: {note}");
-        }
-    }
-    loop {
-        if !sleep_or_shutdown(std::time::Duration::from_secs(1), &shutdown).await {
-            break;
-        }
-        let due = match store.pending_trigger(8).await {
-            Ok(due) => due,
-            Err(error) => {
-                tracing::warn!("agent mailbox query failed: {error}");
-                continue;
-            }
-        };
-        for agent in due {
-            if !store.claim(&agent.id).await.unwrap_or(false) {
-                continue;
-            }
-            if !spawn_agent_run(state.clone(), store.clone(), agent.clone()).await {
-                let _ = store.requeue(&agent.id).await;
-            }
-        }
-    }
-}
-
-async fn agent_target(state: &ServerState, agent: &AgentRecord) -> Result<RunTarget, String> {
-    let mut workspace_path = state
-        .store
-        .chat_workspace_path(&agent.chat_id)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-    // An isolated agent runs in its worktree, not the parent workspace.
-    if !agent.worktree_path.trim().is_empty() {
-        let subdir = agent.workspace_subdir.trim().trim_matches('/');
-        if subdir.is_empty() {
-            workspace_path = agent.worktree_path.clone();
-        } else {
-            workspace_path = format!("{}/{}", agent.worktree_path.trim_end_matches('/'), subdir);
-        }
-    }
-    let workspace = if workspace_path.trim().is_empty() {
-        state.harness_root.clone()
-    } else {
-        PathBuf::from(workspace_path)
-    };
-    // Stored agents may carry a legacy alias ("coder", "dev", "frontend"), or
-    // a custom key. Resolve through the one registry.
-    let registry = agent_registry(state);
-    let effective = registry
-        .get(&agent.scope)
-        .cloned()
-        .ok_or_else(|| format!("agent '{}' no longer exists", agent.scope))?;
-    let scope = effective.key.clone();
-    // Config is authoritative. The stored `agent.model` is a snapshot from
-    // creation time and may reference a provider the app no longer uses.
-    Ok(RunTarget {
-        chat_id: agent.chat_id.clone(),
-        workspace_id: agent.workspace_id.clone(),
-        workspace,
-        scope,
-        role: (!agent.role.is_empty())
-            .then(|| agent.role.clone())
-            .or_else(|| Some(effective.display.clone())),
-        model: effective.model.clone(),
-        temperature: 0.2,
-        depth: agent.depth.max(0) as u32,
-        agent_id: Some(agent.id.clone()),
-        effective: Arc::new(effective),
-    })
-}
-
-async fn spawn_agent_run(state: ServerState, store: AgentStore, agent: AgentRecord) -> bool {
-    let target = match agent_target(&state, &agent).await {
-        Ok(target) => target,
-        Err(error) => {
-            tracing::warn!("agent {} target invalid: {error}", agent.id);
-            let _ = store.set_status(&agent.id, "failed", false).await;
-            return false;
-        }
-    };
-    let pending = match store.messages(&agent.id).await {
-        Ok(messages) => messages,
-        Err(error) => {
-            tracing::warn!("agent {} mailbox failed: {error}", agent.id);
-            return false;
-        }
-    };
-    if pending.is_empty() {
-        let _ = store.set_status(&agent.id, "idle", false).await;
-        return false;
-    }
-    let (tx, _) = broadcast::channel(RUN_EVENT_CAPACITY);
-    let cancel = CancellationToken::new();
-    let steering = Arc::new(Mutex::new(VecDeque::new()));
-    let follow_up = Arc::new(Mutex::new(VecDeque::new()));
-    let run_id = Checkpoint::next_run_id();
-    let latest = Arc::new(Mutex::new(None));
-    if state
-        .runs
-        .claim(
-            &target.chat_id,
-            RunClaim {
-                run_id: run_id.clone(),
-                latest: latest.clone(),
-                cancel: cancel.clone(),
-                tx: tx.clone(),
-                steering: steering.clone(),
-                follow_up: follow_up.clone(),
-                workspace_path: target.workspace.to_string_lossy().to_string(),
-            },
-        )
-        .is_err()
-    {
-        return false;
-    }
-    let messages = match store.take_messages(&agent.id, 20).await {
-        Ok(messages) => messages,
-        Err(error) => {
-            tracing::warn!("agent {} mailbox take failed: {error}", agent.id);
-            state.runs.finish(&target.chat_id, None);
-            return false;
-        }
-    };
-    if messages.is_empty() {
-        state.runs.finish(&target.chat_id, None);
-        let _ = store.set_status(&agent.id, "idle", false).await;
-        return false;
-    }
-    let prompt = messages
-        .iter()
-        .map(|message| message["body"].as_str().unwrap_or("").to_string())
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    let checkpoint = Checkpoint::begin_with_run_id(&target.chat_id, &target.workspace, run_id);
-    let access = stark_core::FileAccess::from_str(&agent.access);
-    let ctx = RunContext {
-        chat_id: target.chat_id.clone(),
-        workspace_id: target.workspace_id.clone(),
-        workspace: target.workspace.clone(),
-        role: target.role.clone(),
-        scope: target.scope.clone(),
-        depth: agent.depth.max(0) as u32,
-        file_access: access,
-        model: target.model.clone(),
-        temperature: target.temperature,
-        images: Vec::new(),
-        provider: state.provider_for(&target.effective),
-        store: state.store.clone(),
-        questions: state.questions.clone(),
-        tx: tx.clone(),
-        latest: latest.clone(),
-        steering,
-        follow_up,
-        checkpoint: Some(checkpoint.clone()),
-        cancel: cancel.clone(),
-        config: Some(target.effective.clone()),
-        on_job_done: Some(job_hook(state.clone(), target.clone())),
-    };
-    stark_core::register_agent_cancel(&agent.id, cancel.clone());
-    let manager = state.runs.clone();
-    let done_tx = tx.clone();
-    let canvas_state = state.clone();
-    let canvas_chat = target.chat_id.clone();
-    let worktree_path = agent.worktree_path.clone();
-    let worktree_branch = agent.worktree_branch.clone();
-    let worktree_base = agent.worktree_base.clone();
-    tokio::spawn(async move {
-        let result = run_agent(ctx, prompt).await;
-        stark_core::unregister_agent_cancel(&agent.id);
-        checkpoint.finalize();
-        let error = result.as_ref().err().map(ToString::to_string);
-        let final_state = latest.lock().ok().and_then(|guard| guard.clone());
-        let status = if error.is_some() {
-            "failed"
-        } else if final_state
-            .as_ref()
-            .is_some_and(|state| state.active_node == "aborted")
-        {
-            "cancelled"
-        } else {
-            "completed"
-        };
-        let report = final_state
-            .as_ref()
-            .and_then(|state| state.outputs.get("agent_report"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let usage = final_state
-            .as_ref()
-            .and_then(|state| serde_json::to_value(&state.token_usage).ok())
-            .unwrap_or_else(|| json!({}));
-        // Commit isolated work before the parent sees the result, then
-        // persist the terminal status before `done` so the tree is accurate.
-        let mut worktree_note = String::new();
-        if !worktree_path.trim().is_empty() {
-            let info = stark_core::worktree::WorktreeInfo {
-                path: std::path::PathBuf::from(&worktree_path),
-                branch: worktree_branch.clone(),
-                base: worktree_base.clone(),
-                repo_root: std::path::PathBuf::from(agent.repo_root.clone()),
-                subdir: std::path::PathBuf::from(agent.workspace_subdir.clone()),
-            };
-            match stark_core::worktree::commit_changes(&info, &format!("stark {}", agent.id)) {
-                Ok(outcome) => {
-                    let diff = stark_core::worktree::diff(&info.path, &info.base)
-                        .unwrap_or_else(|_| json!({}));
-                    let _ = store
-                        .set_worktree_state(&agent.id, "active", &diff, "")
-                        .await;
-                    if outcome["committed"].as_bool().unwrap_or(false) {
-                        worktree_note = format!(
-                            "\n[WORKTREE] branch={} base={}\n{}",
-                            info.branch,
-                            info.base,
-                            outcome["stat"].as_str().unwrap_or("")
-                        );
-                    }
-                }
-                Err(commit_error) => {
-                    let _ = store
-                        .set_worktree_state(&agent.id, "failed", &json!({}), &commit_error)
-                        .await;
-                    worktree_note = format!("\n[WORKTREE ERROR] {commit_error}");
-                }
-            }
-        }
-        let full_report = match &error {
-            Some(error) => format!("{report}{worktree_note}\n\n[ERROR] {error}"),
-            None => format!("{report}{worktree_note}"),
-        };
-        let _ = store.finish(&agent.id, status, &full_report, usage).await;
-        manager.finish(&canvas_chat, final_state);
-        let _ = done_tx.send(ServerEvent::new(
-            "done",
-            json!({"status": status, "error": error}),
-        ));
-        if let Ok(Some(message_id)) = store.notify_parent(&agent, &full_report, status).await {
-            wake_parent_agent(
-                &store,
-                &canvas_state,
-                &agent,
-                &full_report,
-                status,
-                message_id,
-            )
-            .await;
-        }
-        if store
-            .messages(&agent.id)
-            .await
-            .map(|messages| !messages.is_empty())
-            .unwrap_or(false)
-        {
-            let _ = store.set_status(&agent.id, "queued", false).await;
-        }
-        spawn_canvas_notification(canvas_state, canvas_chat, report, status);
-    });
-    true
-}
-
-async fn wake_parent_agent(
-    store: &AgentStore,
-    state: &ServerState,
-    child: &AgentRecord,
-    report: &str,
-    status: &str,
-    message_id: String,
-) {
-    let Some(parent_id) = child.parent_id.as_deref() else {
-        return;
-    };
-    let Ok(Some(parent)) = store.get(parent_id).await else {
-        return;
-    };
-    let target = match agent_target(state, &parent).await {
-        Ok(target) => target,
-        Err(error) => {
-            tracing::warn!("parent agent target invalid: {error}");
-            return;
-        }
-    };
-    let text = format!(
-        "[AGENT RESULT] {} · {} · {}\nchat: {}\n{}\nReview the child result and continue.",
-        child.path,
-        child.role,
-        status,
-        child.chat_id,
-        report.chars().take(12_000).collect::<String>()
-    );
-    // The mailbox row is the durable copy. The immediate wake is best-effort;
-    // the parent's next turn also sees the unconsumed message if delivery
-    // has not happened yet.
-    if !state.runs.follow_up(&parent.chat_id, &text) {
-        spawn_follow_up_run(state.clone(), target, text);
-    }
-    let _ = store.consume_message(&message_id).await;
 }
 
 fn spawn_canvas_notification(state: ServerState, chat_id: String, report: String, status: &str) {
@@ -4125,7 +2946,7 @@ async fn health_handler(State(state): State<ServerState>) -> Json<Value> {
         "app_version": std::env::var("STARK_APP_VERSION").unwrap_or_default(),
         "build": std::env::var("STARK_BUILD_SHA").unwrap_or_default(),
         "origin": server_origin(),
-        "cap": concurrent_cap(),
+        "cap": state.runs.limit(),
         "code_mode": stark_tools::code_mode_runtime_status(&state.harness_root),
         "audit": audit,
     }))
@@ -4186,14 +3007,6 @@ fn server_origin() -> String {
         .map(|value| value.trim().to_lowercase())
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "local".to_string())
-}
-
-fn concurrent_cap() -> usize {
-    std::env::var("STARK_MAX_CONCURRENT_RUNS")
-        .ok()
-        .and_then(|value| value.trim().parse::<usize>().ok())
-        .filter(|value| *value > 0)
-        .unwrap_or(10)
 }
 
 #[derive(Debug, Deserialize)]
@@ -4276,7 +3089,7 @@ async fn active_handler(
     // legacy per-chat fields above stay byte-identical.
     if let Ok(mut map) = serde_json::from_value::<serde_json::Map<String, Value>>(active.clone()) {
         map.insert("runs".to_string(), json!(state.runs.list_active()));
-        map.insert("cap".to_string(), json!(concurrent_cap()));
+        map.insert("cap".to_string(), json!(state.runs.limit()));
         map.insert("origin".to_string(), json!(server_origin()));
         return Json(Value::Object(map));
     }
@@ -4290,7 +3103,7 @@ async fn active_handler(
 async fn cloud_status_handler(State(state): State<ServerState>) -> Json<Value> {
     Json(json!({
         "origin": server_origin(),
-        "cap": concurrent_cap(),
+        "cap": state.runs.limit(),
         "configured": cloud::cloud_configured(),
         "cloud_host": cloud::cloud_host(),
         "runs": state.runs.list_active(),
@@ -4474,7 +3287,13 @@ async fn agent_message_handler(
             )
             .await
             .unwrap_or_default();
-        let steered = state.runs.steer(&agent.chat_id, &body);
+        let steered = state.runs.steer(
+            &agent.chat_id,
+            RunInput {
+                id: id.clone(),
+                text: body.clone(),
+            },
+        );
         if steered && !id.is_empty() {
             let _ = store.consume_message(&id).await;
         }
@@ -7513,7 +6332,13 @@ async fn group_message_handler(
         .await
         .unwrap_or_default();
     for chat_id in active {
-        state.runs.steer(&chat_id, &body);
+        state.runs.steer(
+            &chat_id,
+            RunInput {
+                id: format!("group-live-{seq}"),
+                text: body.clone(),
+            },
+        );
     }
     let _ = request.reply_to;
     Ok(Json(json!({"ok": true, "seq": seq})))
@@ -8734,26 +7559,118 @@ struct SteerRequest {
     chat_id: String,
     #[serde(default)]
     message: String,
+    /// OpenCode's inbox item id. The eventual user message takes this id.
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    delivery: Option<Delivery>,
+}
+
+/// Admit a prompt to the durable inbox, then hand it to a live run when one
+/// exists. The row is written first; a crash leaves it for the inbox loop.
+async fn admit_chat_input(
+    state: &ServerState,
+    chat_id: &str,
+    id: Option<String>,
+    delivery: Delivery,
+    text: &str,
+) -> Result<(String, bool), String> {
+    let id = id
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(next_input_id);
+    let inserted = state
+        .store
+        .admit_input(
+            chat_id,
+            &id,
+            "prompt",
+            delivery.as_str(),
+            text,
+            &json!({}),
+            None,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    let live = if inserted {
+        let input = RunInput {
+            id: id.clone(),
+            text: text.to_string(),
+        };
+        let live = match delivery {
+            Delivery::Steer => state.runs.steer(chat_id, input),
+            Delivery::Queue => state.runs.follow_up(chat_id, input),
+        };
+        if live {
+            state.runs.emit(
+                chat_id,
+                ServerEvent::new(
+                    "inbox.enqueued",
+                    json!({"chat_id": chat_id, "inbox_id": id, "delivery": delivery.as_str()}),
+                ),
+            );
+        }
+        live
+    } else {
+        state.runs.is_running(chat_id)
+    };
+    Ok((id, live))
 }
 
 async fn steer_handler(
     State(state): State<ServerState>,
     Json(request): Json<SteerRequest>,
 ) -> Json<Value> {
-    let ok = !request.message.trim().is_empty()
-        && state.runs.steer(&request.chat_id, request.message.trim());
-    Json(json!({"ok": ok}))
+    let text = request.message.trim();
+    if text.is_empty() || request.chat_id.trim().is_empty() {
+        return Json(json!({"ok": false, "error": "chat_id and message are required"}));
+    }
+    let delivery = request.delivery.unwrap_or(Delivery::Steer);
+    match admit_chat_input(&state, &request.chat_id, request.id, delivery, text).await {
+        Ok((id, live)) => Json(json!({
+            "ok": true,
+            "inbox_id": id,
+            "delivery": delivery.as_str(),
+            "queued": !live,
+        })),
+        Err(error) => Json(json!({"ok": false, "error": error})),
+    }
 }
 
 async fn follow_up_handler(
     State(state): State<ServerState>,
     Json(request): Json<SteerRequest>,
 ) -> Json<Value> {
-    let ok = !request.message.trim().is_empty()
-        && state
-            .runs
-            .follow_up(&request.chat_id, request.message.trim());
-    Json(json!({"ok": ok}))
+    let text = request.message.trim();
+    if text.is_empty() || request.chat_id.trim().is_empty() {
+        return Json(json!({"ok": false, "error": "chat_id and message are required"}));
+    }
+    match admit_chat_input(&state, &request.chat_id, request.id, Delivery::Queue, text).await {
+        Ok((id, live)) => Json(json!({
+            "ok": true,
+            "inbox_id": id,
+            "delivery": "queue",
+            "queued": !live,
+        })),
+        Err(error) => Json(json!({"ok": false, "error": error})),
+    }
+}
+
+async fn cancel_inbox_handler(
+    State(state): State<ServerState>,
+    Path((chat_id, item)): Path<(String, String)>,
+) -> Json<Value> {
+    let ok = state.store.cancel_input(&item).await.unwrap_or(false);
+    if ok {
+        state.runs.emit(
+            &chat_id,
+            ServerEvent::new(
+                "inbox.cancelled",
+                json!({"chat_id": chat_id, "inbox_id": item}),
+            ),
+        );
+    }
+    Json(json!({"ok": ok, "chat_id": chat_id, "inbox_id": item}))
 }
 
 #[derive(Debug, Deserialize)]
@@ -8762,11 +7679,41 @@ struct InboxQuery {
     chat_id: String,
 }
 
+async fn inbox_payload(state: &ServerState, chat_id: &str) -> Value {
+    let items = state.store.list_inputs(chat_id).await.unwrap_or_default();
+    let steering = items.iter().filter(|item| item.delivery == "steer").count();
+    let follow_up = items.iter().filter(|item| item.delivery == "queue").count();
+    json!({
+        "steering": steering,
+        "follow_up": follow_up,
+        "queued": items.len(),
+        "items": items.iter().map(|item| item.to_json()).collect::<Vec<_>>(),
+    })
+}
+
+async fn chat_inbox_handler(
+    State(state): State<ServerState>,
+    Path(chat_id): Path<String>,
+) -> Json<Value> {
+    Json(inbox_payload(&state, &chat_id).await)
+}
+
+async fn message_handler(
+    State(state): State<ServerState>,
+    Path((chat_id, message_id)): Path<(String, String)>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    match state.store.message(&chat_id, &message_id).await {
+        Ok(Some(message)) => Ok(Json(message)),
+        Ok(None) => Err(not_found("message not found")),
+        Err(error) => Err(server_error(error.to_string())),
+    }
+}
+
 async fn inbox_handler(
     State(state): State<ServerState>,
     Query(query): Query<InboxQuery>,
 ) -> Json<Value> {
-    Json(state.runs.inbox_counts(&query.chat_id))
+    Json(inbox_payload(&state, &query.chat_id).await)
 }
 
 #[derive(Debug, Deserialize)]
@@ -8955,7 +7902,7 @@ fn static_web_dir() -> Option<PathBuf> {
     }
     #[cfg(debug_assertions)]
     {
-        let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../desktop-rune/web");
+        let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../desktop-rune/web");
         if dev.join("pkg").is_dir() {
             return Some(dev);
         }
@@ -9058,12 +8005,7 @@ async fn auth_middleware(
         request
             .uri()
             .query()
-            .and_then(|query| {
-                query.split('&').find_map(|pair| {
-                    let (name, value) = pair.split_once('=')?;
-                    (name == "token" && !value.is_empty()).then_some(value)
-                })
-            })
+            .map(websocket_query_token)
             .unwrap_or("")
     } else {
         token
@@ -9080,6 +8022,18 @@ async fn auth_middleware(
         Json(json!({"error": "Pairing required"})),
     )
         .into_response()
+}
+
+/// The pairing token a browser attaches to the voice WebSocket URL. Only that
+/// one handshake uses a query parameter; every other API call uses a header.
+fn websocket_query_token(query: &str) -> &str {
+    query
+        .split('&')
+        .find_map(|pair| {
+            let (name, value) = pair.split_once('=')?;
+            (name == "token" && !value.is_empty()).then_some(value)
+        })
+        .unwrap_or("")
 }
 
 async fn pairing_handler(
@@ -9138,6 +8092,9 @@ async fn pairing_rotate_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::durable_agents::spawn_agent_run;
+    use crate::group_runner::{group_item_runtime, run_group_item, run_group_planner};
+    use stark_orchestration::{CommandLedger, MemoryCommandLedger};
 
     #[test]
     fn parses_opencode_usage_meters() {
@@ -9432,6 +8389,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn group_runner_skips_an_item_released_after_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let groups = group_with_one_ready_item(dir.path()).await;
+        let item = groups.claim_next_ready("mock-run").await.unwrap().unwrap();
+        groups
+            .release_item("mock-run", "i1", "released before dispatch")
+            .await
+            .unwrap();
+        let state = group_test_state(dir.path(), group_provider(false).await).await;
+        run_group_item(state, groups.clone(), "mock-run".to_string(), item).await;
+        let detail = groups.detail("mock-run", 30).await.unwrap();
+        assert_eq!(detail["items"][0]["status"], "pending");
+        assert!(detail["runs"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn group_runner_executes_a_ready_item_in_a_child_chat_with_mock_provider() {
         let dir = tempfile::tempdir().unwrap();
         let groups = group_with_one_ready_item(dir.path()).await;
@@ -9717,7 +8690,7 @@ mod tests {
             harness_root: dir.path().to_path_buf(),
             voice: None,
         };
-        spawn_follow_up_run(
+        let _ = spawn_follow_up_run(
             state.clone(),
             RunTarget {
                 chat_id: "wake-chat".to_string(),
@@ -9732,7 +8705,8 @@ mod tests {
                 effective: effective_for(&state, "orchestrator", "orchestrator"),
             },
             "[DELEGATION RESULT] job done".to_string(),
-        );
+        )
+        .await;
 
         for _ in 0..100 {
             let history = store.history("wake-chat", 10).await.unwrap_or_default();
@@ -10192,7 +9166,7 @@ mod tests {
         let _ = run_command_handler(
             State(state.clone()),
             Path("chat-hybrid".to_string()),
-            Json(RunRequest {
+            Json(RunCommand {
                 prompt: "inspect".to_string(),
                 model: "mock".to_string(),
                 temperature: 0.0,
@@ -10202,6 +9176,9 @@ mod tests {
                 attachments: Vec::new(),
                 workspace_kind: "general".to_string(),
                 agent: "hybrid-live".to_string(),
+                command_id: None,
+                id: None,
+                delivery: None,
             }),
         )
         .await
@@ -10364,111 +9341,6 @@ mod tests {
         assert_eq!(missing.0, StatusCode::NOT_FOUND);
     }
 
-    #[test]
-    fn last_state_is_capped_and_forgettable() {
-        let runs = RunManager::default();
-        for index in 0..(MAX_CACHED_STATES + 10) {
-            let chat = format!("chat-{index}");
-            let state = stark_contract::AppState {
-                client_request: chat.clone(),
-                ..Default::default()
-            };
-            runs.finish(&chat, Some(state));
-        }
-        assert_eq!(runs.last_state.len(), MAX_CACHED_STATES);
-        assert!(runs.last_state.get("chat-0").is_none());
-        assert!(
-            runs.last_state
-                .get(&format!("chat-{}", MAX_CACHED_STATES + 9))
-                .is_some()
-        );
-        runs.forget(&format!("chat-{}", MAX_CACHED_STATES + 9));
-        assert!(
-            runs.last_state
-                .get(&format!("chat-{}", MAX_CACHED_STATES + 9))
-                .is_none()
-        );
-        assert_eq!(runs.last_state.len(), MAX_CACHED_STATES - 1);
-    }
-
-    #[test]
-    fn run_admission_enforces_the_global_cap_and_releases_on_finish() {
-        let runs = RunManager {
-            max_runs: 1,
-            ..RunManager::default()
-        };
-        let claim = |chat: &str| {
-            let (tx, _rx) = broadcast::channel(4);
-            runs.claim(
-                chat,
-                RunClaim {
-                    run_id: format!("run-{chat}"),
-                    latest: Arc::new(Mutex::new(None)),
-                    cancel: CancellationToken::new(),
-                    tx,
-                    steering: Arc::new(Mutex::new(VecDeque::new())),
-                    follow_up: Arc::new(Mutex::new(VecDeque::new())),
-                    workspace_path: "C:/workspace".to_string(),
-                },
-            )
-        };
-        assert_eq!(claim("chat-a"), Ok(()));
-        // Same chat is rejected first, even when the machine cap is free.
-        assert_eq!(claim("chat-a"), Err(ClaimError::AlreadyRunning));
-        // A second chat hits the machine-wide cap (Codex's AgentLimitReached).
-        assert_eq!(claim("chat-b"), Err(ClaimError::Limit { max: 1 }));
-        runs.finish("chat-a", None);
-        assert_eq!(claim("chat-b"), Ok(()));
-    }
-
-    #[test]
-    fn cancel_all_signals_every_claimed_run() {
-        let runs = RunManager::default();
-        let first = CancellationToken::new();
-        let second = CancellationToken::new();
-        for (chat, cancel) in [("chat-a", first.clone()), ("chat-b", second.clone())] {
-            let (tx, _rx) = broadcast::channel(4);
-            runs.claim(
-                chat,
-                RunClaim {
-                    run_id: format!("run-{chat}"),
-                    latest: Arc::new(Mutex::new(None)),
-                    cancel,
-                    tx,
-                    steering: Arc::new(Mutex::new(VecDeque::new())),
-                    follow_up: Arc::new(Mutex::new(VecDeque::new())),
-                    workspace_path: "C:/workspace".to_string(),
-                },
-            )
-            .unwrap();
-        }
-        assert_eq!(runs.cancel_all(), 2);
-        assert!(first.is_cancelled());
-        assert!(second.is_cancelled());
-    }
-
-    #[test]
-    fn shutdown_closes_admission() {
-        let runs = RunManager::default();
-        assert_eq!(runs.cancel_all(), 0);
-        let (tx, _rx) = broadcast::channel(4);
-        let error = runs
-            .claim(
-                "late-chat",
-                RunClaim {
-                    run_id: "run-late".to_string(),
-                    latest: Arc::new(Mutex::new(None)),
-                    cancel: CancellationToken::new(),
-                    tx,
-                    steering: Arc::new(Mutex::new(VecDeque::new())),
-                    follow_up: Arc::new(Mutex::new(VecDeque::new())),
-                    workspace_path: "C:/workspace".to_string(),
-                },
-            )
-            .unwrap_err();
-        assert_eq!(error, ClaimError::ShuttingDown);
-    }
-
     #[tokio::test]
     async fn shutdown_interrupts_background_sleep() {
         let shutdown = CancellationToken::new();
@@ -10476,6 +9348,38 @@ mod tests {
         assert!(
             !sleep_or_shutdown(std::time::Duration::from_secs(3600), &shutdown).await,
             "an already-cancelled token must wake the sleeper"
+        );
+    }
+
+    #[test]
+    fn command_fingerprint_is_stable_and_payload_sensitive() {
+        let base = RunCommand {
+            prompt: "inspect".to_string(),
+            model: "mock".to_string(),
+            temperature: 0.0,
+            workspace_path: "D:/w".to_string(),
+            workspace_id: "_general".to_string(),
+            chat_id: "chat-a".to_string(),
+            attachments: Vec::new(),
+            workspace_kind: "general".to_string(),
+            agent: "backend".to_string(),
+            command_id: None,
+            id: None,
+            delivery: None,
+        };
+        assert_eq!(
+            command_fingerprint(&base),
+            command_fingerprint(&base.clone())
+        );
+        let mut changed = base.clone();
+        changed.prompt = "inspect twice".to_string();
+        assert_ne!(command_fingerprint(&base), command_fingerprint(&changed));
+        let mut same_payload = base.clone();
+        same_payload.command_id = Some("cmd-other".into());
+        assert_eq!(
+            command_fingerprint(&base),
+            command_fingerprint(&same_payload),
+            "the idempotency key is not part of the payload fingerprint"
         );
     }
 
@@ -10665,6 +9569,7 @@ mod tests {
                 steering: Arc::new(Mutex::new(VecDeque::new())),
                 follow_up: Arc::new(Mutex::new(VecDeque::new())),
                 workspace_path: "C:/workspace".to_string(),
+                command: None,
             },
         )
         .unwrap();
@@ -10782,7 +9687,7 @@ mod tests {
         .await
         .unwrap();
 
-        let request = RunRequest {
+        let request = RunCommand {
             prompt: "inspect".to_string(),
             model: "mock".to_string(),
             temperature: 0.0,
@@ -10792,6 +9697,9 @@ mod tests {
             attachments: Vec::new(),
             workspace_kind: "general".to_string(),
             agent: "backend".to_string(),
+            command_id: None,
+            id: None,
+            delivery: None,
         };
         let _ = run_command_handler(
             State(state.clone()),
@@ -10830,7 +9738,7 @@ mod tests {
 
         // Follow-up with no explicit agent must keep the persisted custom
         // agent instead of re-routing to General.
-        let follow_up = RunRequest {
+        let follow_up = RunCommand {
             prompt: "continue".to_string(),
             model: "mock".to_string(),
             temperature: 0.0,
@@ -10840,6 +9748,9 @@ mod tests {
             attachments: Vec::new(),
             workspace_kind: "general".to_string(),
             agent: String::new(),
+            command_id: None,
+            id: None,
+            delivery: None,
         };
         let _ = run_command_handler(
             State(state.clone()),
@@ -10880,7 +9791,7 @@ mod tests {
         let missing = run_command_handler(
             State(state.clone()),
             Path("chat-custom".to_string()),
-            Json(RunRequest {
+            Json(RunCommand {
                 prompt: "after delete".to_string(),
                 model: "mock".to_string(),
                 temperature: 0.0,
@@ -10890,6 +9801,9 @@ mod tests {
                 attachments: Vec::new(),
                 workspace_kind: "general".to_string(),
                 agent: String::new(),
+                command_id: None,
+                id: None,
+                delivery: None,
             }),
         )
         .await;
@@ -10931,7 +9845,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let state = group_test_state(dir.path(), format!("http://{address}")).await;
-        let request = RunRequest {
+        let request = RunCommand {
             prompt: "command test".to_string(),
             model: "mock".to_string(),
             temperature: 0.0,
@@ -10941,6 +9855,9 @@ mod tests {
             attachments: Vec::new(),
             workspace_kind: "general".to_string(),
             agent: String::new(),
+            command_id: None,
+            id: None,
+            delivery: None,
         };
         let started = run_command_handler(
             State(state.clone()),
@@ -10992,6 +9909,267 @@ mod tests {
             );
         }
         assert!(saw_assistant);
+    }
+
+    #[tokio::test]
+    async fn abandoned_command_returns_a_typed_error_instead_of_a_dead_202() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = group_test_state(dir.path(), "http://127.0.0.1:9".to_string()).await;
+        let ledger = Arc::new(MemoryCommandLedger::new());
+        let request = RunCommand {
+            prompt: "abandoned command".to_string(),
+            model: "mock".to_string(),
+            temperature: 0.0,
+            workspace_path: dir.path().to_string_lossy().to_string(),
+            workspace_id: "_general".to_string(),
+            chat_id: "chat-abandoned".to_string(),
+            attachments: Vec::new(),
+            workspace_kind: "general".to_string(),
+            agent: String::new(),
+            command_id: Some("cmd-abandoned".into()),
+            id: None,
+            delivery: None,
+        };
+        let fingerprint = command_fingerprint(&request);
+        let receipt = AdmissionReceipt {
+            chat_id: "chat-abandoned".to_string(),
+            run_id: "run-abandoned".to_string(),
+            after_seq: 0,
+            route_warning: None,
+            agent_hash: "hash".to_string(),
+            agent_changed: false,
+        };
+        ledger
+            .record("chat-abandoned", "cmd-abandoned", fingerprint, &receipt)
+            .unwrap();
+        ledger
+            .mark_abandoned("chat-abandoned", "cmd-abandoned")
+            .unwrap();
+        state.runs = Arc::new(RunManager::with_limit(10, ledger));
+        let (status, Json(body)) = run_command_handler(
+            State(state),
+            Path("chat-abandoned".to_string()),
+            Json(request),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["code"], "command_abandoned");
+        assert_eq!(body["retryable"], true);
+        assert!(!body["error"].as_str().unwrap_or_default().is_empty());
+    }
+
+    #[tokio::test]
+    async fn steer_is_durable_before_ok() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = group_test_state(dir.path(), "http://127.0.0.1:9".to_string()).await;
+        let body = steer_handler(
+            State(state.clone()),
+            Json(SteerRequest {
+                chat_id: "chat-steer".to_string(),
+                message: "turn left".to_string(),
+                id: Some("msg-steer".to_string()),
+                delivery: None,
+            }),
+        )
+        .await
+        .0;
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["inbox_id"], "msg-steer");
+        let items = state.store.list_inputs("chat-steer").await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "msg-steer");
+        assert_eq!(items[0].status, "queued");
+    }
+
+    #[tokio::test]
+    async fn run_command_message_id_is_the_delivered_user_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = group_test_state(dir.path(), group_provider(false).await).await;
+        let request = RunCommand {
+            prompt: "hello inbox".to_string(),
+            model: "mock".to_string(),
+            temperature: 0.0,
+            workspace_path: dir.path().to_string_lossy().to_string(),
+            workspace_id: "_general".to_string(),
+            chat_id: String::new(),
+            attachments: Vec::new(),
+            workspace_kind: "general".to_string(),
+            agent: String::new(),
+            command_id: None,
+            id: Some("msg-opening".to_string()),
+            delivery: None,
+        };
+        let (status, Json(body)) = run_command_handler(
+            State(state.clone()),
+            Path("chat-opening".to_string()),
+            Json(request),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(body["message_id"], "msg-opening");
+        for _ in 0..400 {
+            if !state.runs.is_running("chat-opening") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let message = state
+            .store
+            .message("chat-opening", "msg-opening")
+            .await
+            .unwrap()
+            .expect("the opening prompt took its inbox id");
+        assert_eq!(message["role"], "user");
+        assert_eq!(message["content"], "hello inbox");
+    }
+
+    #[tokio::test]
+    async fn inbox_loop_starts_a_queued_prompt_and_delivers_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = group_test_state(dir.path(), group_provider(false).await).await;
+        let chat = state
+            .store
+            .create_chat(
+                "_general",
+                dir.path().to_string_lossy().as_ref(),
+                "Inbox loop",
+                "mock",
+            )
+            .await
+            .unwrap();
+        let chat_id = chat["id"].as_str().unwrap().to_string();
+        state
+            .store
+            .admit_input(
+                &chat_id,
+                "msg-inbox-loop",
+                "prompt",
+                "steer",
+                "resume this",
+                &json!({}),
+                None,
+            )
+            .await
+            .unwrap();
+        let shutdown = CancellationToken::new();
+        let task = tokio::spawn(inbox_loop(state.clone(), shutdown.clone()));
+        let mut delivered = false;
+        for _ in 0..240 {
+            if state
+                .store
+                .message(&chat_id, "msg-inbox-loop")
+                .await
+                .unwrap()
+                .is_some()
+                && !state.runs.is_running(&chat_id)
+            {
+                delivered = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        shutdown.cancel();
+        let _ = task.await;
+        assert!(delivered, "the inbox loop should start and deliver the row");
+        let message = state
+            .store
+            .message(&chat_id, "msg-inbox-loop")
+            .await
+            .unwrap()
+            .expect("the queued prompt is a user message with its inbox id");
+        assert_eq!(message["content"], "resume this");
+        assert!(state.store.list_inputs(&chat_id).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn pending_command_with_a_queued_inbox_row_is_resumable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = group_test_state(dir.path(), "http://127.0.0.1:9".to_string()).await;
+        let ledger = Arc::new(MemoryCommandLedger::new());
+        let receipt = AdmissionReceipt {
+            chat_id: "chat-resume".to_string(),
+            run_id: "run-resume".to_string(),
+            after_seq: 0,
+            route_warning: None,
+            agent_hash: "hash".to_string(),
+            agent_changed: false,
+        };
+        ledger
+            .record("chat-resume", "cmd-resume", 7, &receipt)
+            .unwrap();
+        state
+            .store
+            .admit_input(
+                "chat-resume",
+                "msg-resume",
+                "prompt",
+                "steer",
+                "resume me",
+                &json!({}),
+                Some("cmd-resume"),
+            )
+            .await
+            .unwrap();
+        state.runs = Arc::new(RunManager::with_limit(10, ledger));
+        recover_command_admissions(&state).await;
+        assert!(
+            state
+                .runs
+                .replay_command("chat-resume", "cmd-resume", 7)
+                .is_none(),
+            "a pending command with a queued inbox row is resumable, not a dead 202"
+        );
+        assert_eq!(
+            state.store.list_inputs("chat-resume").await.unwrap().len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_recovery_settles_pending_commands_from_checkpoints() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = group_test_state(dir.path(), "http://127.0.0.1:9".to_string()).await;
+        let ledger = Arc::new(MemoryCommandLedger::new());
+        let started = AdmissionReceipt {
+            chat_id: "chat-start".to_string(),
+            run_id: "run-start".to_string(),
+            after_seq: 1,
+            route_warning: None,
+            agent_hash: "hash".to_string(),
+            agent_changed: false,
+        };
+        let never = AdmissionReceipt {
+            chat_id: "chat-never".to_string(),
+            run_id: "run-never".to_string(),
+            after_seq: 2,
+            route_warning: None,
+            agent_hash: "hash".to_string(),
+            agent_changed: false,
+        };
+        ledger
+            .record("chat-start", "cmd-start", 1, &started)
+            .unwrap();
+        ledger.record("chat-never", "cmd-never", 2, &never).unwrap();
+        let snapshot = dir
+            .path()
+            .join(".deep_agents")
+            .join("snapshots")
+            .join("chat-start")
+            .join("run-start");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::write(snapshot.join("manifest.json"), b"{}").unwrap();
+        state.runs = Arc::new(RunManager::with_limit(10, ledger));
+        recover_command_admissions(&state).await;
+        assert!(matches!(
+            state.runs.replay_command("chat-start", "cmd-start", 1),
+            Some(Ok(receipt)) if receipt.run_id == "run-start"
+        ));
+        assert!(matches!(
+            state.runs.replay_command("chat-never", "cmd-never", 2),
+            Some(Err(ClaimError::CommandAbandoned(_)))
+        ));
     }
 
     #[test]
@@ -11050,6 +10228,15 @@ mod origin_tests {
         assert!(host_allowed("[::1]:8124"));
         assert!(!host_allowed("evil.example:8124"));
         assert!(!host_allowed("192.168.1.20:8124"));
+    }
+
+    #[test]
+    fn websocket_token_is_read_only_from_the_token_parameter() {
+        assert_eq!(websocket_query_token("token=abc123"), "abc123");
+        assert_eq!(websocket_query_token("x=1&token=abc123&y=2"), "abc123");
+        assert_eq!(websocket_query_token("token="), "");
+        assert_eq!(websocket_query_token("other=abc123"), "");
+        assert_eq!(websocket_query_token(""), "");
     }
 
     #[test]

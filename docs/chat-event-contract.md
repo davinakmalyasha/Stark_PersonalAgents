@@ -1,0 +1,129 @@
+# Chat run event contract
+
+This is the transport contract between `stark-server` and both Rune targets
+(native and wasm). Types live in `shared/stark-protocol`; this page explains
+the sequencing rules a client must follow.
+
+## Command
+
+```http
+POST /api/chats/{chat_id}/run
+```
+
+```json
+{
+  "prompt": "…",
+  "model": "…",
+  "temperature": 0.7,
+  "workspace_path": "D:/work",
+  "workspace_id": "_general",
+  "workspace_kind": "general",
+  "attachments": [],
+  "command_id": "cmd_…",
+  "id": "msg_…",
+  "delivery": "steer"
+}
+```
+
+- `202` means **admitted**, not completed. The body is
+  `{accepted, chat_id, run_id, after_seq, route_warning, agent_hash,
+  agent_changed}` plus `message_id` when the command carried an `id` and
+  `delivery` when it was admitted to the inbox instead of starting a run.
+- `command_id` is the idempotency key. A retry with the same id and payload
+  returns the original `202`; the same id with a changed payload returns
+  `409 {"code":"command_conflict"}`. The admission receipt is written to
+  `.deep_agents/command_ledger.json` before the `202`, so it survives a restart.
+  A command is `pending` until its run future is live. Startup recovery checks
+  the run's checkpoint manifest and the `chat_inbox` row: a started command
+  becomes `admitted`, a queued row is resumed by the inbox loop, and only a
+  command with neither is `abandoned`
+  (`409 {"code":"command_abandoned","retryable":true}`).
+- `id` is the inbox/user-message id. OpenCode's inbox item id becomes the
+  message id on delivery; Stark does the same. Omit it on old clients.
+- `delivery` is `steer` (join the running turn at its next step) or `queue`
+  (wait for the turn end). When the chat is busy, naming a delivery admits
+  the prompt to the inbox and returns `202`; omitting it keeps the legacy
+  `409 already_running` refusal.
+- `409 already_running` means a different command is live and no delivery was
+  requested.
+- `503 draining` / `429 busy` are refusals; nothing was admitted.
+
+## Inbox
+
+`POST /api/steer` and `POST /api/followup` take
+`{chat_id, message, id?, delivery?}`. The row is durable before `{ok:true}` is
+returned; `{ok:true, inbox_id, delivery, queued}` says whether a live run took
+it or the inbox loop will start one.
+
+`GET /api/chats/{chat_id}/inbox` returns
+`{steering, follow_up, queued, items:[{id, kind, delivery, status, body, …}]}`.
+`GET /api/inbox?chat_id=` keeps the old count shape and adds the same fields.
+`DELETE /api/chats/{chat_id}/inbox/{id}` cancels a queued/delivering row.
+`GET /api/chats/{chat_id}/messages/{id}` is the delivery receipt.
+
+Live events: `inbox.enqueued` (`{chat_id, inbox_id, delivery}`) when a live run
+takes a row, `inbox.delivered` (`{chat_id, inbox_id, delivery}`) when it becomes
+a user message, and `inbox.cancelled` (`{chat_id, inbox_id}`). A delivered row
+is no longer listed; the message-by-id route is the receipt from then on.
+Delivered/cancelled rows are pruned after 30 days.
+
+## Streams
+
+`GET /api/chats/{chat_id}/events` is live-only. Its first frame is
+`server.connected`:
+
+```json
+{"type":"server.connected","chat_id":"c1","running":true,"seq":42,"run_id":"r1"}
+```
+
+`GET /api/chats/{chat_id}/log?after=<seq>&follow=1` replays durable frames and
+ends the replay with a flat `log.synced`:
+
+```json
+{"type":"log.synced","aggregateID":"c1","seq":42}
+```
+
+Both streams use the same envelope:
+
+```json
+{
+  "id": "evt_c1_42",
+  "type": "delta",
+  "created": 1760000000000,
+  "durable": {"aggregateID": "c1", "seq": 42, "version": 1},
+  "data": {"kind": "text", "role": "assistant", "text": "…"}
+}
+```
+
+`durable` is present only on replay frames. `id` is ephemeral and must never be
+used as a cursor.
+
+## Recovery order
+
+```text
+after_seq floor
+  -> server.connected watermark
+  -> durable catch-up (?after=<floor>, exclusive)
+  -> buffered live handoff (deduped by durable seq)
+  -> terminal reconciliation (/api/state when no terminal frame arrived)
+```
+
+1. Register the live subscription at admission, before the `202` is returned.
+2. Connect `/events`; keep frames buffered while catching up.
+3. Replay `/log` from `after_seq`, applying frames in ordinal order.
+4. On `log.synced`, apply buffered live frames whose ordinal is newer.
+5. `done`/`error` are terminal. `done` is emitted exactly once by the
+   terminal supervisor after the agent status is persisted. EOF is not success:
+   probe `/api/runs/active?chat_id=` and `/api/state?chat_id=` before deciding.
+6. Reconnect by replaying from the highest applied ordinal.
+
+`stark_protocol::RunRecoveryMachine` implements this ordering as a pure state
+machine; native and wasm drivers execute its effects.
+
+## Invariants
+
+- One chat has at most one live run.
+- The durable ordinal is the only replay cursor.
+- Canonical model history is the rollout JSONL; SQLite messages are the UI
+  projection.
+- Live delivery is best-effort; durable replay is authoritative.

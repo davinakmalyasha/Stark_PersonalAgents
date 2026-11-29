@@ -60,7 +60,8 @@ sessions, notes, groups, snapshots, pairing, and voice.
 
 ## Crates
 
-- `stark-server` — axum routes, SSE, run admission, pairing.
+- `stark-server` — axum routes, SSE, pairing, composition.
+- `stark-orchestration` — run admission, live-run registry, durable command ledger.
 - `stark-core` — agent loop, tools, delegation, compaction, rollout traces.
 - `stark-providers` — OpenAI-compatible streaming, retries, tool-call deltas.
 - `stark-tools` — filesystem, shell, patch, MCP, search, browser, retention.

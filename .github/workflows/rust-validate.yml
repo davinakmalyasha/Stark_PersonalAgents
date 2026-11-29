@@ -5,10 +5,12 @@ on:
   push:
     paths:
       - "backend-rs/**"
+      - "shared/stark-protocol/**"
       - ".github/workflows/rust-validate.yml"
   pull_request:
     paths:
       - "backend-rs/**"
+      - "shared/stark-protocol/**"
       - ".github/workflows/rust-validate.yml"
 
 jobs:
@@ -54,3 +56,12 @@ jobs:
       - name: Check the STT feature (Linux)
         if: matrix.os == 'ubuntu-latest'
         run: cargo check -p stark-voice --features stt
+      - name: Format shared protocol
+        working-directory: shared/stark-protocol
+        run: cargo fmt --all --check
+      - name: Lint shared protocol
+        working-directory: shared/stark-protocol
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Test shared protocol
+        working-directory: shared/stark-protocol
+        run: cargo test

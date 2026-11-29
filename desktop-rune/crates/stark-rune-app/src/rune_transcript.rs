@@ -1612,6 +1612,64 @@ fn state_was_aborted(state: &Value) -> bool {
     state.get("active_node").and_then(Value::as_str) == Some("aborted")
 }
 
+/// Send the run command, retrying the same `command_id`/`id` when the reply is
+/// lost. Before a retry, check the server's inbox and the delivered message:
+/// OpenCode's outbox checks the inbox first, then the message, so a prompt that
+/// arrived is never sent again.
+#[cfg(not(target_arch = "wasm32"))]
+fn post_run_command(
+    host: &str,
+    port: u16,
+    chat_id: &str,
+    path: &str,
+    req: &crate::stream::RunRequest,
+) -> Result<crate::transport::JsonResponse, String> {
+    let inbox_path = format!("/api/chats/{chat_id}/inbox");
+    let message_path = format!("/api/chats/{chat_id}/messages/{}", req.id);
+    let mut attempt = 0u32;
+    loop {
+        let outcome = crate::transport::post_json_status(host, port, path, &req.to_json());
+        let retryable = match &outcome {
+            Ok(response) => response.status >= 500 || matches!(response.status, 408 | 425 | 429),
+            Err(message) => !message.contains("401"),
+        };
+        if !retryable || attempt >= 4 {
+            return outcome;
+        }
+        let in_inbox = crate::transport::get_json(host, port, &inbox_path)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("items")
+                    .and_then(|items| items.as_array())
+                    .cloned()
+            })
+            .is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|item| item.get("id").and_then(|id| id.as_str()) == Some(req.id.as_str()))
+            });
+        let delivered = crate::transport::get_json(host, port, &message_path)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("id")
+                    .and_then(|id| id.as_str())
+                    .map(str::to_string)
+            })
+            == Some(req.id.clone());
+        if in_inbox || delivered {
+            // The command landed; the run id comes from the live feed.
+            return Ok(crate::transport::JsonResponse {
+                status: 202,
+                body: serde_json::json!({"after_seq": 0}),
+            });
+        }
+        attempt += 1;
+        std::thread::sleep(std::time::Duration::from_millis(200 * u64::from(attempt)));
+    }
+}
+
 /// Drive one run from a blocking thread: command, live feed, and durable
 /// recovery. Every frame lands in the same `mpsc` channel the poll hook drains.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1625,14 +1683,13 @@ fn drive_chat_run_native(
     use crate::stream::SseFrame;
 
     let command_path = format!("/api/chats/{chat_id}/run");
-    let response =
-        match crate::transport::post_json_status(host, port, &command_path, &req.to_json()) {
-            Ok(response) => response,
-            Err(message) => {
-                let _ = tx.send(run_error_frame(message));
-                return;
-            }
-        };
+    let response = match post_run_command(host, port, chat_id, &command_path, &req) {
+        Ok(response) => response,
+        Err(message) => {
+            let _ = tx.send(run_error_frame(message));
+            return;
+        }
+    };
     let mut cursor = match response.status {
         202 => match command_cursor(&response.body) {
             Some(seq) => seq,
@@ -1644,7 +1701,7 @@ fn drive_chat_run_native(
             }
         },
         409 => {
-            if !crate::transport::post_steer(host, port, chat_id, &req.prompt) {
+            if !crate::transport::post_steer(host, port, chat_id, &req.id, &req.prompt) {
                 let _ = tx.send(run_error_frame(command_error(
                     &response.body,
                     response.status,
@@ -1836,7 +1893,7 @@ async fn drive_chat_run_wasm(
             }
         },
         409 => {
-            if !crate::transport::fetch_steer(&chat_id, &req.prompt).await {
+            if !crate::transport::fetch_steer(&chat_id, &req.id, &req.prompt).await {
                 let _ = tx.send(run_error_frame(command_error(
                     &response.body,
                     response.status,
@@ -2121,6 +2178,8 @@ pub fn stage_send_prompt_with_attachments(
         workspace_id: s.workspace_id.clone(),
         workspace_kind: s.workspace_kind(),
         attachments: send_attachments,
+        command_id: crate::stream::next_command_id(),
+        id: crate::stream::next_message_id(),
     };
     let workspace_id = s.workspace_id.clone();
     let title = chat_title(&req.prompt);
@@ -3970,7 +4029,7 @@ pub fn start_artifact_undo(s: &mut RuneTranscriptState, row_key: &str, run_id: &
     wasm_bindgen_futures::spawn_local(async move {
         let result = crate::transport::fetch_send(
             "POST",
-            &format!("/runs/{run_id}/undo"),
+            &format!("/api/runs/{run_id}/undo"),
             Some(&serde_json::json!({})),
         )
         .await
@@ -3992,7 +4051,7 @@ pub fn start_artifact_undo(s: &mut RuneTranscriptState, row_key: &str, run_id: &
                 &host,
                 port,
                 "POST",
-                &format!("/runs/{run_id}/undo"),
+                &format!("/api/runs/{run_id}/undo"),
                 &serde_json::json!({}),
             )
             .map(|v| {
@@ -8789,6 +8848,8 @@ mod tests {
             workspace_id: "_general".to_string(),
             workspace_kind: "general".to_string(),
             attachments: Vec::new(),
+            command_id: crate::stream::next_command_id(),
+            id: crate::stream::next_message_id(),
         }
     }
 

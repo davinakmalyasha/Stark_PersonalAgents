@@ -4339,6 +4339,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "stark-orchestration"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "dashmap",
+ "serde",
+ "serde_json",
+ "stark-protocol",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "stark-policy"
 version = "0.1.0"
 dependencies = [
@@ -4410,6 +4426,7 @@ dependencies = [
  "stark-config",
  "stark-contract",
  "stark-core",
+ "stark-orchestration",
  "stark-policy",
  "stark-providers",
  "stark-sandbox",

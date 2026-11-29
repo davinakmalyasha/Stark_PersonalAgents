@@ -9,6 +9,7 @@ members = [
     "crates/stark-sandbox",
     "crates/stark-store",
     "crates/stark-core",
+    "crates/stark-orchestration",
     "crates/stark-server",
     "crates/stark-voice",
 ]

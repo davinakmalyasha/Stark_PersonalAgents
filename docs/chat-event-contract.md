@@ -27,7 +27,8 @@ POST /api/chats/{chat_id}/run
   `{accepted, chat_id, run_id, after_seq, route_warning, agent_hash, agent_changed}`.
 - `command_id` is the idempotency key. A retry with the same id and payload
   returns the original `202`; the same id with a changed payload returns
-  `409 {"code":"command_conflict"}`.
+  `409 {"code":"command_conflict"}`. The admission receipt is written to
+  `.deep_agents/command_ledger.json` before the `202`, so it survives a restart.
 - `409 already_running` means a different command is live on this chat.
 - `503 draining` / `429 busy` are refusals; nothing was admitted.
 

@@ -159,15 +159,16 @@ after_seq floor
 
 `stark_protocol::RunRecoveryMachine` is the executable version of that order.
 Admission registers the live receiver before returning `202`, and a retried
-`command_id` replays the original admission, so events emitted before the first
-`/events` connection are not dropped. The command ledger is process-local; a
-restart falls back to `after_seq` plus durable replay.
+`command_id` replays the original admission from the durable ledger
+(`.deep_agents/command_ledger.json`). The ledger is written before the `202`;
+a failed write refuses the run. It is bounded to 256 records.
 
 ## Backend crates
 
 | Crate | Responsibility |
 |---|---|
-| `stark-server` | Axum routes, SSE, run admission, pairing, static-free API |
+| `stark-server` | Axum routes, SSE, pairing, composition root |
+| `stark-orchestration` | Run admission, live-run registry, durable command ledger |
 | `stark-core` | Agent loop, delegation, compaction, rollout traces, workspaces |
 | `stark-providers` | OpenAI-compatible streaming, retries, tool-call deltas |
 | `stark-tools` | Tool dispatch, inventory, skills, MCP, search, browser, retention |
@@ -441,6 +442,9 @@ view, and rows older than 90 days are pruned at store open.
 - `STARK_WORKTREES=required` fails closed: if isolation cannot be created, the
   spawn aborts instead of granting live-tree writes. `auto` may fall back with
   a visible note; `off` edits the live tree by explicit choice.
+- `STARK_MAX_CONCURRENT_RUNS` is read once by `stark-orchestration`. Default
+  `10`; `0` means unlimited. The same limit drives admission and the
+  `/api/health` and cloud status payloads.
 
 ## Voice
 

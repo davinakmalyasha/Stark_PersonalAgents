@@ -3,7 +3,6 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::{Path as FsPath, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -18,7 +17,6 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use chrono::Utc;
-use dashmap::DashMap;
 use futures_util::{Stream, StreamExt, stream};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -27,6 +25,9 @@ use stark_contract::{AppState, ServerEvent};
 use stark_core::{
     AgentRegistry, RunContext, agent_access_for, preview_system_prompt, resolve_definition,
     run_agent, validate_definition,
+};
+use stark_orchestration::{
+    AdmissionReceipt, ClaimError, CommandClaim, FileCommandLedger, RunClaim, RunManager,
 };
 use stark_providers::{ChatMessage, ImagePart, Provider, ProviderConfig, ProviderSession};
 use stark_store::{
@@ -60,414 +61,6 @@ const SSE_SUBSCRIBER_CAPACITY: usize = 4096;
 /// closed stream instead of silently dropping frames.
 const RUN_EVENT_CAPACITY: usize = 4096;
 const SSE_HEARTBEAT: Duration = Duration::from_secs(15);
-
-struct RunHandle {
-    run_id: String,
-    cancel: CancellationToken,
-    tx: broadcast::Sender<ServerEvent>,
-    steering: Arc<Mutex<VecDeque<String>>>,
-    follow_up: Arc<Mutex<VecDeque<String>>>,
-    started_at: String,
-    workspace_path: String,
-    /// Latest live `AppState` produced by the run. Unlike `last_state`, this is
-    /// available while the run is still active, so reconnecting clients can
-    /// recover the current UI state instead of waiting for the next state event.
-    latest: Arc<Mutex<Option<AppState>>>,
-    /// Receiver registered at admission, before the `202` is returned. Events
-    /// emitted between claim and the first `/events` connection stay buffered
-    /// here instead of being dropped for lack of subscribers.
-    initial: Mutex<Option<broadcast::Receiver<ServerEvent>>>,
-}
-
-struct RunAttachment {
-    run_id: String,
-    receiver: broadcast::Receiver<ServerEvent>,
-}
-
-/// Idempotency record for one client command.
-struct CommandClaim {
-    id: String,
-    fingerprint: u64,
-    started: StartedRun,
-}
-
-struct CommandRecord {
-    fingerprint: u64,
-    started: StartedRun,
-}
-
-/// How many command ids stay replayable. A retry normally happens within
-/// seconds; the bound keeps a long-lived server from growing forever.
-const MAX_COMMAND_RECORDS: usize = 256;
-
-struct RunClaim {
-    run_id: String,
-    latest: Arc<Mutex<Option<AppState>>>,
-    cancel: CancellationToken,
-    tx: broadcast::Sender<ServerEvent>,
-    steering: Arc<Mutex<VecDeque<String>>>,
-    follow_up: Arc<Mutex<VecDeque<String>>>,
-    workspace_path: String,
-    /// Present when the client supplied a stable `command_id`.
-    command: Option<CommandClaim>,
-}
-
-struct RunManager {
-    runs: DashMap<String, RunHandle>,
-    last_state: DashMap<String, Value>,
-    /// FIFO insertion order for `last_state` eviction. DashMap has no
-    /// ordering, so the oldest chat is dropped once the cap is reached.
-    state_order: Mutex<VecDeque<String>>,
-    /// Process-wide admission cap. Codex rejects with `AgentLimitReached`
-    /// instead of over-subscribing the machine; 0 disables the cap.
-    max_runs: usize,
-    /// Serializes the length check and insertion so two chats cannot both
-    /// take the last slot.
-    admission: Mutex<()>,
-    /// Set before the first cancellation during shutdown. Every claim path
-    /// checks it so a delayed follow-up retry cannot start new work while the
-    /// store is being closed.
-    shutting_down: AtomicBool,
-    /// `(chat_id, command_id)` → the admission response that command produced.
-    commands: DashMap<(String, String), CommandRecord>,
-    /// FIFO order for command eviction.
-    command_order: Mutex<VecDeque<(String, String)>>,
-}
-
-impl Default for RunManager {
-    fn default() -> Self {
-        Self {
-            runs: DashMap::new(),
-            last_state: DashMap::new(),
-            state_order: Mutex::new(VecDeque::new()),
-            max_runs: std::env::var("STARK_MAX_CONCURRENT_RUNS")
-                .ok()
-                .and_then(|value| value.trim().parse::<usize>().ok())
-                .unwrap_or(8),
-            admission: Mutex::new(()),
-            shutting_down: AtomicBool::new(false),
-            commands: DashMap::new(),
-            command_order: Mutex::new(VecDeque::new()),
-        }
-    }
-}
-
-/// One cached `AppState` JSON per finished chat. 128 entries cover a long
-/// session without growing for the life of the server.
-const MAX_CACHED_STATES: usize = 128;
-
-/// Why `RunManager::claim` refused. `AlreadyRunning` is per chat; `Limit` is
-/// the machine-wide cap; `Replay` is a successful idempotent retry.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ClaimError {
-    AlreadyRunning,
-    Limit { max: usize },
-    ShuttingDown,
-    Replay(Box<StartedRun>),
-    CommandMismatch,
-}
-
-impl ClaimError {
-    fn message(self) -> String {
-        match self {
-            Self::AlreadyRunning => "This chat already has a running agent.".to_string(),
-            Self::Limit { max } => format!(
-                "Server run limit reached ({max} concurrent runs, STARK_MAX_CONCURRENT_RUNS). Wait for a run to finish and retry."
-            ),
-            Self::ShuttingDown => "The server is shutting down.".to_string(),
-            Self::Replay(started) => {
-                format!("Command already admitted as run {}.", started.run_id)
-            }
-            Self::CommandMismatch => {
-                "This command_id was already used with a different payload.".to_string()
-            }
-        }
-    }
-}
-
-impl RunManager {
-    fn claim(&self, chat_id: &str, claim: RunClaim) -> Result<(), ClaimError> {
-        let RunClaim {
-            run_id,
-            latest,
-            cancel,
-            tx,
-            steering,
-            follow_up,
-            workspace_path,
-            command,
-        } = claim;
-        let _admission = self
-            .admission
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        if self.shutting_down.load(Ordering::SeqCst) {
-            return Err(ClaimError::ShuttingDown);
-        }
-        if let Some(command) = &command {
-            let key = (chat_id.to_string(), command.id.clone());
-            if let Some(record) = self.commands.get(&key) {
-                if record.fingerprint == command.fingerprint {
-                    return Err(ClaimError::Replay(Box::new(record.started.clone())));
-                }
-                return Err(ClaimError::CommandMismatch);
-            }
-        }
-        if self.runs.contains_key(chat_id) {
-            return Err(ClaimError::AlreadyRunning);
-        }
-        if self.max_runs > 0 && self.runs.len() >= self.max_runs {
-            return Err(ClaimError::Limit { max: self.max_runs });
-        }
-        // Register the live receiver before the run can emit. The client has
-        // not opened `/events` yet; without this subscriber, every delta
-        // produced between admission and connection is dropped.
-        let initial = tx.subscribe();
-        self.runs.insert(
-            chat_id.to_string(),
-            RunHandle {
-                run_id,
-                cancel,
-                tx,
-                steering,
-                follow_up,
-                started_at: Utc::now().to_rfc3339(),
-                workspace_path,
-                latest,
-                initial: Mutex::new(Some(initial)),
-            },
-        );
-        if let Some(command) = command {
-            self.remember_command(chat_id, command);
-        }
-        Ok(())
-    }
-
-    fn remember_command(&self, chat_id: &str, command: CommandClaim) {
-        let key = (chat_id.to_string(), command.id);
-        self.commands.insert(
-            key.clone(),
-            CommandRecord {
-                fingerprint: command.fingerprint,
-                started: command.started,
-            },
-        );
-        let mut order = self
-            .command_order
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        order.push_back(key);
-        while order.len() > MAX_COMMAND_RECORDS {
-            if let Some(oldest) = order.pop_front() {
-                self.commands.remove(&oldest);
-            }
-        }
-    }
-
-    /// Early idempotency check before routing/audit work. `None` means this
-    /// command is new; `Some(Ok)` is the original admission; `Some(Err)` is a
-    /// reused id with a changed payload.
-    fn replay_command(
-        &self,
-        chat_id: &str,
-        command_id: &str,
-        fingerprint: u64,
-    ) -> Option<Result<StartedRun, ClaimError>> {
-        let key = (chat_id.to_string(), command_id.to_string());
-        let record = self.commands.get(&key)?;
-        if record.fingerprint == fingerprint {
-            Some(Ok(record.started.clone()))
-        } else {
-            Some(Err(ClaimError::CommandMismatch))
-        }
-    }
-
-    fn finish(&self, chat_id: &str, state: Option<AppState>) {
-        self.runs.remove(chat_id);
-        if let Some(state) = state
-            && let Ok(value) = serde_json::to_value(&state)
-        {
-            self.last_state.insert(chat_id.to_string(), value);
-            if let Ok(mut order) = self.state_order.lock() {
-                order.retain(|id| id != chat_id);
-                order.push_back(chat_id.to_string());
-                while order.len() > MAX_CACHED_STATES {
-                    if let Some(oldest) = order.pop_front() {
-                        self.last_state.remove(&oldest);
-                    }
-                }
-            }
-        }
-    }
-
-    fn forget(&self, chat_id: &str) {
-        self.last_state.remove(chat_id);
-        if let Ok(mut order) = self.state_order.lock() {
-            order.retain(|id| id != chat_id);
-        }
-    }
-
-    fn is_running(&self, chat_id: &str) -> bool {
-        self.runs.contains_key(chat_id)
-    }
-
-    fn running_count(&self) -> usize {
-        self.runs.len()
-    }
-
-    fn list_active(&self) -> Vec<Value> {
-        let mut out: Vec<Value> = self
-            .runs
-            .iter()
-            .map(|entry| {
-                json!({
-                    "running": true,
-                    "chat_id": entry.key(),
-                    "run_id": entry.run_id,
-                    "workspace_path": entry.workspace_path,
-                    "started_at": entry.started_at,
-                })
-            })
-            .collect();
-        out.sort_by(|left, right| {
-            left.get("started_at")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .cmp(
-                    right
-                        .get("started_at")
-                        .and_then(Value::as_str)
-                        .unwrap_or(""),
-                )
-        });
-        out
-    }
-
-    fn steer(&self, chat_id: &str, message: &str) -> bool {
-        let Some(handle) = self.runs.get(chat_id) else {
-            return false;
-        };
-        handle
-            .steering
-            .lock()
-            .unwrap()
-            .push_back(message.to_string());
-        true
-    }
-
-    fn follow_up(&self, chat_id: &str, message: &str) -> bool {
-        let Some(handle) = self.runs.get(chat_id) else {
-            return false;
-        };
-        handle
-            .follow_up
-            .lock()
-            .unwrap()
-            .push_back(message.to_string());
-        true
-    }
-
-    fn inbox_counts(&self, chat_id: &str) -> Value {
-        let Some(handle) = self.runs.get(chat_id) else {
-            return json!({"steering": 0, "follow_up": 0});
-        };
-        json!({
-            "steering": handle.steering.lock().unwrap().len(),
-            "follow_up": handle.follow_up.lock().unwrap().len(),
-        })
-    }
-
-    fn cancel(&self, chat_id: &str) -> bool {
-        let Some(handle) = self.runs.get(chat_id) else {
-            return false;
-        };
-        handle.cancel.cancel();
-        true
-    }
-
-    /// Stops new admissions and cancels every claimed run. Returns the number
-    /// signalled so shutdown can log whether it actually interrupted work.
-    fn cancel_all(&self) -> usize {
-        self.shutting_down.store(true, Ordering::SeqCst);
-        let mut cancelled = 0;
-        for handle in self.runs.iter() {
-            handle.cancel.cancel();
-            cancelled += 1;
-        }
-        cancelled
-    }
-
-    fn subscribe(&self, chat_id: &str) -> Option<broadcast::Receiver<ServerEvent>> {
-        self.runs.get(chat_id).map(|handle| handle.tx.subscribe())
-    }
-
-    /// Subscribe and capture the run metadata atomically. The receiver
-    /// registered at admission is consumed first, so events emitted before the
-    /// client connected are replayed; a later attach gets a fresh live view and
-    /// relies on durable replay for the gap.
-    fn attach(&self, chat_id: &str) -> Option<RunAttachment> {
-        self.runs.get(chat_id).map(|handle| {
-            let receiver = handle
-                .initial
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .take()
-                .unwrap_or_else(|| handle.tx.subscribe());
-            RunAttachment {
-                run_id: handle.run_id.clone(),
-                receiver,
-            }
-        })
-    }
-
-    fn run_id(&self, chat_id: &str) -> Option<String> {
-        self.runs.get(chat_id).map(|handle| handle.run_id.clone())
-    }
-
-    fn state(&self, chat_id: Option<&str>) -> Option<Value> {
-        if let Some(chat_id) = chat_id {
-            if let Some(handle) = self.runs.get(chat_id)
-                && let Some(snapshot) = handle.latest.lock().ok().and_then(|guard| guard.clone())
-                && let Ok(value) = serde_json::to_value(snapshot)
-            {
-                return Some(value);
-            }
-            return self.last_state.get(chat_id).map(|value| value.clone());
-        }
-        self.last_state
-            .iter()
-            .next()
-            .map(|entry| entry.value().clone())
-    }
-
-    fn active(&self, chat_id: Option<&str>) -> Value {
-        if let Some(chat_id) = chat_id {
-            if let Some(handle) = self.runs.get(chat_id) {
-                return json!({
-                    "running": true,
-                    "workspace_path": handle.workspace_path,
-                    "chat_id": chat_id,
-                    "run_id": handle.run_id,
-                    "started_at": handle.started_at,
-                });
-            }
-        } else if let Some(entry) = self.runs.iter().next() {
-            return json!({
-                "running": true,
-                "workspace_path": entry.workspace_path,
-                "chat_id": entry.key(),
-                "started_at": entry.started_at,
-            });
-        }
-
-        json!({
-            "running": false,
-            "workspace_path": "",
-            "chat_id": chat_id.unwrap_or(""),
-            "started_at": "",
-        })
-    }
-}
 
 type RegistryCache = Arc<Mutex<Option<(u64, Arc<AgentRegistry>)>>>;
 
@@ -729,7 +322,7 @@ fn build_provider_map(config: &ConfigStore) -> HashMap<String, Provider> {
     providers
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct RunRequest {
     #[serde(default)]
     prompt: String,
@@ -1033,6 +626,11 @@ async fn main() -> anyhow::Result<()> {
             }
         }));
     }
+    let command_ledger = FileCommandLedger::open_or_empty(
+        harness_root
+            .join(".deep_agents")
+            .join("command_ledger.json"),
+    );
     let state = ServerState {
         store,
         provider,
@@ -1040,7 +638,7 @@ async fn main() -> anyhow::Result<()> {
         providers: providers.clone(),
         provider_health: provider_health.clone(),
         questions: Arc::new(QuestionBroker::new()),
-        runs: Arc::new(RunManager::default()),
+        runs: Arc::new(RunManager::from_env(Arc::new(command_ledger))),
         registry_cache: Arc::new(Mutex::new(None)),
         registry: WorkspaceRegistry::new(&harness_root),
         groups: GroupStore::default_root(),
@@ -2752,33 +2350,37 @@ async fn notify_group_origin(
     spawn_follow_up_run(state.clone(), target, message);
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct StartedRun {
-    chat_id: String,
-    run_id: String,
-    after_seq: u64,
-    route_warning: Option<String>,
-    agent_hash: String,
-    agent_changed: bool,
-}
-
 /// Stable in-process fingerprint of a run command. `command_id` is excluded so
 /// the same key can detect a changed payload.
+///
+/// Uses FNV-1a over length-prefixed fields instead of `DefaultHasher`: the
+/// ledger survives restarts and upgrades, so the fingerprint must not depend on
+/// the process or the Rust version.
 fn command_fingerprint(request: &RunRequest) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    request.prompt.hash(&mut hasher);
-    request.model.hash(&mut hasher);
-    request.temperature.to_bits().hash(&mut hasher);
-    request.workspace_path.hash(&mut hasher);
-    request.workspace_id.hash(&mut hasher);
-    request.chat_id.hash(&mut hasher);
-    request.workspace_kind.hash(&mut hasher);
-    request.agent.hash(&mut hasher);
-    for attachment in &request.attachments {
-        attachment.to_string().hash(&mut hasher);
+    fn push(bytes: &mut Vec<u8>, value: &[u8]) {
+        bytes.extend_from_slice(&(value.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(value);
     }
-    hasher.finish()
+
+    let mut bytes = Vec::new();
+    push(&mut bytes, request.prompt.as_bytes());
+    push(&mut bytes, request.model.as_bytes());
+    bytes.extend_from_slice(&request.temperature.to_bits().to_le_bytes());
+    push(&mut bytes, request.workspace_path.as_bytes());
+    push(&mut bytes, request.workspace_id.as_bytes());
+    push(&mut bytes, request.chat_id.as_bytes());
+    push(&mut bytes, request.workspace_kind.as_bytes());
+    push(&mut bytes, request.agent.as_bytes());
+    for attachment in &request.attachments {
+        push(&mut bytes, attachment.to_string().as_bytes());
+    }
+
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+    hash
 }
 
 enum StartRunError {
@@ -2819,7 +2421,10 @@ fn latest_seq(harness_root: &std::path::Path, chat_id: &str) -> u64 {
 }
 
 /// Shared admission + launch path for `POST /api/chats/{chat_id}/run`.
-async fn start_run(state: &ServerState, request: RunRequest) -> Result<StartedRun, StartRunError> {
+async fn start_run(
+    state: &ServerState,
+    request: RunRequest,
+) -> Result<AdmissionReceipt, StartRunError> {
     let mut prompt = request.prompt.trim().to_string();
     if !request.attachments.is_empty() {
         let note = attachment_note(&state.harness_root, &request.attachments);
@@ -2856,9 +2461,9 @@ Attached files:
     }
     // Concurrency cap: bounds parallel runs so a burst degrades into a clear
     // 429 instead of an OOM kill. Raise STARK_MAX_CONCURRENT_RUNS per host.
-    let cap = concurrent_cap();
+    let cap = state.runs.limit();
     let running = state.runs.running_count();
-    if running >= cap {
+    if cap > 0 && running >= cap {
         return Err(StartRunError::Http(
             StatusCode::TOO_MANY_REQUESTS,
             json!({
@@ -3056,7 +2661,7 @@ Attached files:
     // the exact floor it originally advertised. Replaying a few extra frames
     // is harmless; a floor that is too high would be lossy.
     let after_seq = latest_seq(&state.harness_root, &chat_id);
-    let started = StartedRun {
+    let started = AdmissionReceipt {
         chat_id: chat_id.clone(),
         run_id: run_id.clone(),
         after_seq,
@@ -3072,7 +2677,7 @@ Attached files:
         .map(|id| CommandClaim {
             id: id.to_string(),
             fingerprint: command_fingerprint(&request),
-            started: started.clone(),
+            receipt: started.clone(),
         });
     match state.runs.claim(
         &chat_id,
@@ -3109,10 +2714,24 @@ Attached files:
                 }),
             ));
         }
+        Err(ClaimError::Limit { max }) => {
+            let running = state.runs.running_count();
+            return Err(StartRunError::Http(
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({
+                    "error": format!(
+                        "Stark is already running {running} session(s) (limit {max}). Wait for one to finish or raise STARK_MAX_CONCURRENT_RUNS."
+                    ),
+                    "busy": true,
+                    "running": running,
+                    "limit": max,
+                }),
+            ));
+        }
         Err(error) => {
             let status = match &error {
                 ClaimError::Limit { .. } => StatusCode::TOO_MANY_REQUESTS,
-                ClaimError::ShuttingDown => StatusCode::SERVICE_UNAVAILABLE,
+                ClaimError::ShuttingDown | ClaimError::Ledger(_) => StatusCode::SERVICE_UNAVAILABLE,
                 ClaimError::AlreadyRunning
                 | ClaimError::Replay(_)
                 | ClaimError::CommandMismatch => StatusCode::CONFLICT,
@@ -3362,7 +2981,7 @@ fn spawn_follow_up_run_attempt(
                 let _ = state.runs.follow_up(&target.chat_id, &message);
             }
             ClaimError::ShuttingDown => return,
-            ClaimError::Replay(_) | ClaimError::CommandMismatch => {}
+            ClaimError::Replay(_) | ClaimError::CommandMismatch | ClaimError::Ledger(_) => {}
             ClaimError::Limit { max } => {
                 const MAX_ADMISSION_RETRIES: u32 = 6;
                 if attempt >= MAX_ADMISSION_RETRIES {
@@ -4299,7 +3918,7 @@ async fn health_handler(State(state): State<ServerState>) -> Json<Value> {
         "app_version": std::env::var("STARK_APP_VERSION").unwrap_or_default(),
         "build": std::env::var("STARK_BUILD_SHA").unwrap_or_default(),
         "origin": server_origin(),
-        "cap": concurrent_cap(),
+        "cap": state.runs.limit(),
         "code_mode": stark_tools::code_mode_runtime_status(&state.harness_root),
         "audit": audit,
     }))
@@ -4360,14 +3979,6 @@ fn server_origin() -> String {
         .map(|value| value.trim().to_lowercase())
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "local".to_string())
-}
-
-fn concurrent_cap() -> usize {
-    std::env::var("STARK_MAX_CONCURRENT_RUNS")
-        .ok()
-        .and_then(|value| value.trim().parse::<usize>().ok())
-        .filter(|value| *value > 0)
-        .unwrap_or(10)
 }
 
 #[derive(Debug, Deserialize)]
@@ -4450,7 +4061,7 @@ async fn active_handler(
     // legacy per-chat fields above stay byte-identical.
     if let Ok(mut map) = serde_json::from_value::<serde_json::Map<String, Value>>(active.clone()) {
         map.insert("runs".to_string(), json!(state.runs.list_active()));
-        map.insert("cap".to_string(), json!(concurrent_cap()));
+        map.insert("cap".to_string(), json!(state.runs.limit()));
         map.insert("origin".to_string(), json!(server_origin()));
         return Json(Value::Object(map));
     }
@@ -4464,7 +4075,7 @@ async fn active_handler(
 async fn cloud_status_handler(State(state): State<ServerState>) -> Json<Value> {
     Json(json!({
         "origin": server_origin(),
-        "cap": concurrent_cap(),
+        "cap": state.runs.limit(),
         "configured": cloud::cloud_configured(),
         "cloud_host": cloud::cloud_host(),
         "runs": state.runs.list_active(),
@@ -10493,232 +10104,6 @@ mod tests {
         assert_eq!(missing.0, StatusCode::NOT_FOUND);
     }
 
-    #[test]
-    fn last_state_is_capped_and_forgettable() {
-        let runs = RunManager::default();
-        for index in 0..(MAX_CACHED_STATES + 10) {
-            let chat = format!("chat-{index}");
-            let state = stark_contract::AppState {
-                client_request: chat.clone(),
-                ..Default::default()
-            };
-            runs.finish(&chat, Some(state));
-        }
-        assert_eq!(runs.last_state.len(), MAX_CACHED_STATES);
-        assert!(runs.last_state.get("chat-0").is_none());
-        assert!(
-            runs.last_state
-                .get(&format!("chat-{}", MAX_CACHED_STATES + 9))
-                .is_some()
-        );
-        runs.forget(&format!("chat-{}", MAX_CACHED_STATES + 9));
-        assert!(
-            runs.last_state
-                .get(&format!("chat-{}", MAX_CACHED_STATES + 9))
-                .is_none()
-        );
-        assert_eq!(runs.last_state.len(), MAX_CACHED_STATES - 1);
-    }
-
-    #[test]
-    fn run_admission_enforces_the_global_cap_and_releases_on_finish() {
-        let runs = RunManager {
-            max_runs: 1,
-            ..RunManager::default()
-        };
-        let claim = |chat: &str| {
-            let (tx, _rx) = broadcast::channel(4);
-            runs.claim(
-                chat,
-                RunClaim {
-                    run_id: format!("run-{chat}"),
-                    latest: Arc::new(Mutex::new(None)),
-                    cancel: CancellationToken::new(),
-                    tx,
-                    steering: Arc::new(Mutex::new(VecDeque::new())),
-                    follow_up: Arc::new(Mutex::new(VecDeque::new())),
-                    workspace_path: "C:/workspace".to_string(),
-                    command: None,
-                },
-            )
-        };
-        assert_eq!(claim("chat-a"), Ok(()));
-        // Same chat is rejected first, even when the machine cap is free.
-        assert_eq!(claim("chat-a"), Err(ClaimError::AlreadyRunning));
-        // A second chat hits the machine-wide cap (Codex's AgentLimitReached).
-        assert_eq!(claim("chat-b"), Err(ClaimError::Limit { max: 1 }));
-        runs.finish("chat-a", None);
-        assert_eq!(claim("chat-b"), Ok(()));
-    }
-
-    #[test]
-    fn admission_buffers_events_before_the_client_attaches() {
-        let runs = RunManager::default();
-        let (tx, _keep) = broadcast::channel(8);
-        runs.claim(
-            "chat-a",
-            RunClaim {
-                run_id: "run-a".to_string(),
-                latest: Arc::new(Mutex::new(None)),
-                cancel: CancellationToken::new(),
-                tx: tx.clone(),
-                steering: Arc::new(Mutex::new(VecDeque::new())),
-                follow_up: Arc::new(Mutex::new(VecDeque::new())),
-                workspace_path: "C:/workspace".to_string(),
-                command: None,
-            },
-        )
-        .unwrap();
-        // The run emits before the client has opened `/events`.
-        tx.send(ServerEvent::new(
-            "delta",
-            json!({"kind": "text", "text": "hello"}),
-        ))
-        .unwrap();
-        let mut attachment = runs.attach("chat-a").expect("run is live");
-        assert_eq!(attachment.run_id, "run-a");
-        let event = attachment.receiver.try_recv().expect("buffered event");
-        assert_eq!(event.event, "delta");
-        // A second attach is live-only; the buffered event is not replayed twice.
-        let mut second = runs.attach("chat-a").expect("run is live");
-        assert!(second.receiver.try_recv().is_err());
-    }
-
-    fn started_run(run_id: &str) -> StartedRun {
-        StartedRun {
-            chat_id: "chat-a".to_string(),
-            run_id: run_id.to_string(),
-            after_seq: 7,
-            route_warning: None,
-            agent_hash: "hash".to_string(),
-            agent_changed: false,
-        }
-    }
-
-    fn command_claim(fingerprint: u64, started: StartedRun) -> CommandClaim {
-        CommandClaim {
-            id: "cmd-1".to_string(),
-            fingerprint,
-            started,
-        }
-    }
-
-    fn claim_with_command(runs: &RunManager, command: CommandClaim) -> Result<(), ClaimError> {
-        let (tx, _keep) = broadcast::channel(8);
-        runs.claim(
-            "chat-a",
-            RunClaim {
-                run_id: command.started.run_id.clone(),
-                latest: Arc::new(Mutex::new(None)),
-                cancel: CancellationToken::new(),
-                tx,
-                steering: Arc::new(Mutex::new(VecDeque::new())),
-                follow_up: Arc::new(Mutex::new(VecDeque::new())),
-                workspace_path: "C:/workspace".to_string(),
-                command: Some(command),
-            },
-        )
-    }
-
-    #[test]
-    fn a_retried_command_replays_the_original_admission() {
-        let runs = RunManager::default();
-        let started = started_run("run-1");
-        assert_eq!(
-            claim_with_command(&runs, command_claim(11, started.clone())),
-            Ok(())
-        );
-        assert_eq!(
-            claim_with_command(&runs, command_claim(11, started_run("run-2"))),
-            Err(ClaimError::Replay(Box::new(started.clone())))
-        );
-        // The record outlives the run, so a retry after completion is still a replay.
-        runs.finish("chat-a", None);
-        assert_eq!(
-            claim_with_command(&runs, command_claim(11, started_run("run-3"))),
-            Err(ClaimError::Replay(Box::new(started)))
-        );
-    }
-
-    #[test]
-    fn reusing_a_command_id_with_a_different_payload_is_refused() {
-        let runs = RunManager::default();
-        assert_eq!(
-            claim_with_command(&runs, command_claim(11, started_run("run-1"))),
-            Ok(())
-        );
-        assert_eq!(
-            claim_with_command(&runs, command_claim(12, started_run("run-2"))),
-            Err(ClaimError::CommandMismatch)
-        );
-    }
-
-    #[test]
-    fn early_command_lookup_returns_the_stored_admission() {
-        let runs = RunManager::default();
-        let started = started_run("run-1");
-        claim_with_command(&runs, command_claim(11, started.clone())).unwrap();
-        assert_eq!(
-            runs.replay_command("chat-a", "cmd-1", 11),
-            Some(Ok(started))
-        );
-        assert_eq!(
-            runs.replay_command("chat-a", "cmd-1", 12),
-            Some(Err(ClaimError::CommandMismatch))
-        );
-        assert!(runs.replay_command("chat-a", "cmd-other", 11).is_none());
-    }
-
-    #[test]
-    fn cancel_all_signals_every_claimed_run() {
-        let runs = RunManager::default();
-        let first = CancellationToken::new();
-        let second = CancellationToken::new();
-        for (chat, cancel) in [("chat-a", first.clone()), ("chat-b", second.clone())] {
-            let (tx, _rx) = broadcast::channel(4);
-            runs.claim(
-                chat,
-                RunClaim {
-                    run_id: format!("run-{chat}"),
-                    latest: Arc::new(Mutex::new(None)),
-                    cancel,
-                    tx,
-                    steering: Arc::new(Mutex::new(VecDeque::new())),
-                    follow_up: Arc::new(Mutex::new(VecDeque::new())),
-                    workspace_path: "C:/workspace".to_string(),
-                    command: None,
-                },
-            )
-            .unwrap();
-        }
-        assert_eq!(runs.cancel_all(), 2);
-        assert!(first.is_cancelled());
-        assert!(second.is_cancelled());
-    }
-
-    #[test]
-    fn shutdown_closes_admission() {
-        let runs = RunManager::default();
-        assert_eq!(runs.cancel_all(), 0);
-        let (tx, _rx) = broadcast::channel(4);
-        let error = runs
-            .claim(
-                "late-chat",
-                RunClaim {
-                    run_id: "run-late".to_string(),
-                    latest: Arc::new(Mutex::new(None)),
-                    cancel: CancellationToken::new(),
-                    tx,
-                    steering: Arc::new(Mutex::new(VecDeque::new())),
-                    follow_up: Arc::new(Mutex::new(VecDeque::new())),
-                    workspace_path: "C:/workspace".to_string(),
-                    command: None,
-                },
-            )
-            .unwrap_err();
-        assert_eq!(error, ClaimError::ShuttingDown);
-    }
-
     #[tokio::test]
     async fn shutdown_interrupts_background_sleep() {
         let shutdown = CancellationToken::new();
@@ -10726,6 +10111,36 @@ mod tests {
         assert!(
             !sleep_or_shutdown(std::time::Duration::from_secs(3600), &shutdown).await,
             "an already-cancelled token must wake the sleeper"
+        );
+    }
+
+    #[test]
+    fn command_fingerprint_is_stable_and_payload_sensitive() {
+        let base = RunRequest {
+            prompt: "inspect".to_string(),
+            model: "mock".to_string(),
+            temperature: 0.0,
+            workspace_path: "D:/w".to_string(),
+            workspace_id: "_general".to_string(),
+            chat_id: "chat-a".to_string(),
+            attachments: Vec::new(),
+            workspace_kind: "general".to_string(),
+            agent: "backend".to_string(),
+            command_id: None,
+        };
+        assert_eq!(
+            command_fingerprint(&base),
+            command_fingerprint(&base.clone())
+        );
+        let mut changed = base.clone();
+        changed.prompt = "inspect twice".to_string();
+        assert_ne!(command_fingerprint(&base), command_fingerprint(&changed));
+        let mut same_payload = base.clone();
+        same_payload.command_id = Some("cmd-other".to_string());
+        assert_eq!(
+            command_fingerprint(&base),
+            command_fingerprint(&same_payload),
+            "the idempotency key is not part of the payload fingerprint"
         );
     }
 

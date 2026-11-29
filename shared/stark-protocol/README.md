@@ -63,9 +63,9 @@ Native and wasm drivers execute the effects; the ordering is tested once here.
 The live subscription is registered **at admission**, before the 202 is
 returned. Otherwise events emitted between admission and the first `/events`
 connection are lost; `after_seq` alone cannot recover them because the durable
-log is written asynchronously. `stark-server` does this in `RunManager::claim`
-and replays a repeated `command_id` from its admission ledger. That ledger is
-process-local today; after a restart, recovery still relies on the durable log.
+log is written asynchronously. `stark-orchestration` does this in
+`RunManager::claim` and replays a repeated `command_id` from
+`.deep_agents/command_ledger.json` (bounded to 256 records).
 
 ## Adoption
 

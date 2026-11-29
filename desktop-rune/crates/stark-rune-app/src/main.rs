@@ -79,6 +79,8 @@ mod rune_transcript;
 #[cfg(feature = "rune-real")]
 mod screen;
 #[cfg(feature = "rune-real")]
+mod session_history;
+#[cfg(feature = "rune-real")]
 mod settings;
 #[cfg(feature = "rune-real")]
 mod shell;
@@ -686,7 +688,7 @@ fn print_usage() {
     eprintln!("stark-rune --headless [--dump-tree <file>] [--golden <file>] [--script <type:<text>|mode:<Local|Cloud>|toggle:<chat_id>>]");
     eprintln!("stark-rune --rune-snap <png> [--rune-scene <screenshot|stress|settings|voice|attachments|ask>] [--rune-scale <n>]  (requires --features rune-real; real wgpu PNG)");
     eprintln!("stark-rune --rune-canvas-snap <png>  (1280x900 canvas map PNG)");
-    eprintln!("stark-rune --rune-shell-snap <png> [--rune-route <home|stream|trace|cloud|memory|attachments|attachments-lightbox|ask|voice|group|group-loading|settings|palette|find|mermaid>]  (single-page shell PNG; all scenes land on the one page)");
+    eprintln!("stark-rune --rune-shell-snap <png> [--rune-route <home|stream|trace|cloud|memory|attachments|attachments-lightbox|ask|voice|group|group-loading|settings|palette|find|mermaid|history-fork|history-checkpoints|queue>]  (single-page shell PNG; all scenes land on the one page)");
     eprintln!("  shell keys: Ctrl+K palette, Ctrl+F find, Ctrl+Tab next session");
     eprintln!("stark-rune --replay-sse <file> [--prompt <text>]  (replay recorded SSE into transcript rows)");
     eprintln!("stark-rune --api-get <path> [--api-port <n>]  (live GET against stark-server)");

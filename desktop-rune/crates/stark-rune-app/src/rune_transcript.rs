@@ -815,6 +815,18 @@ pub struct RuneTranscriptState {
     pub rewind_armed: std::collections::HashMap<String, u64>,
     /// Blocking `/rewind` + history fetch running for this thread.
     pub rewind_inbox: Option<std::sync::mpsc::Receiver<Result<RewindOk, String>>>,
+    /// Blocking `/fork` running for this thread (message key).
+    pub fork_busy: Option<String>,
+    /// Last fork failure, shown in the session-history sheet.
+    pub fork_error: Option<String>,
+    /// A finished fork the shell opens on its next poll.
+    pub fork_open: Option<crate::session_history::ForkOk>,
+    /// In-flight fork request. `None` on clone.
+    pub fork_inbox:
+        Option<std::sync::mpsc::Receiver<Result<crate::session_history::ForkOk, String>>>,
+    /// Prompts queued behind the active run (`/api/inbox`) and the composer's
+    /// steer request.
+    pub queue: crate::session_history::SessionQueue,
     /// Composer deck: local picks (`id` empty) and restored uploads.
     pub draft_attachments: Vec<ChatAttachment>,
     /// Amber line under the input (`20 MB`/`8 files`/picker failures).
@@ -879,6 +891,11 @@ impl std::fmt::Debug for RuneTranscriptState {
             .field("copied_messages", &self.copied_messages.len())
             .field("rewind_armed", &self.rewind_armed.len())
             .field("rewind_inbox", &self.rewind_inbox.is_some())
+            .field("fork_busy", &self.fork_busy)
+            .field("fork_error", &self.fork_error)
+            .field("fork_open", &self.fork_open.is_some())
+            .field("fork_inbox", &self.fork_inbox.is_some())
+            .field("queue", &self.queue)
             .field("active_subagent", &self.active_subagent)
             .field("drill_inbox", &self.drill_inbox.is_some())
             .field("draft_attachments", &self.draft_attachments.len())
@@ -945,6 +962,11 @@ impl Clone for RuneTranscriptState {
             copied_messages: self.copied_messages.clone(),
             rewind_armed: self.rewind_armed.clone(),
             rewind_inbox: None,
+            fork_busy: self.fork_busy.clone(),
+            fork_error: self.fork_error.clone(),
+            fork_open: self.fork_open.clone(),
+            fork_inbox: None,
+            queue: self.queue.clone(),
             active_subagent: self.active_subagent.clone(),
             drill_inbox: None,
             drill_key: self.drill_key.clone(),
@@ -1051,6 +1073,11 @@ impl RuneTranscriptState {
             copied_messages: std::collections::HashMap::new(),
             rewind_armed: std::collections::HashMap::new(),
             rewind_inbox: None,
+            fork_busy: None,
+            fork_error: None,
+            fork_open: None,
+            fork_inbox: None,
+            queue: crate::session_history::SessionQueue::default(),
             active_subagent: None,
             drill_inbox: None,
             drill_key: None,
@@ -1136,6 +1163,11 @@ impl RuneTranscriptState {
             copied_messages: std::collections::HashMap::new(),
             rewind_armed: std::collections::HashMap::new(),
             rewind_inbox: None,
+            fork_busy: None,
+            fork_error: None,
+            fork_open: None,
+            fork_inbox: None,
+            queue: crate::session_history::SessionQueue::default(),
             active_subagent: None,
             drill_inbox: None,
             drill_key: None,
@@ -1354,8 +1386,24 @@ pub const MAX_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
 /// run's draft in place).
 pub fn stage_send(s: &mut RuneTranscriptState) -> bool {
     let prompt = s.edit.text.trim().to_string();
-    if (prompt.is_empty() && s.draft_attachments.is_empty()) || s.live || s.aborting {
+    if s.aborting || (prompt.is_empty() && s.draft_attachments.is_empty()) {
         return false;
+    }
+    // A running turn takes a text prompt through its steering queue (the
+    // reference queue pullout). Attachments need a fresh turn, so they wait.
+    if s.live {
+        if !s.draft_attachments.is_empty() {
+            s.queue.error = Some("Wait for this run to finish before attaching files.".to_string());
+            return false;
+        }
+        if prompt.is_empty() || !crate::session_history::start_queue_send(s, prompt) {
+            return false;
+        }
+        s.edit.text.clear();
+        s.edit.anchor = 0;
+        s.edit.focus = 0;
+        s.attachments_error = None;
+        return true;
     }
     let attachments = s.draft_attachments.clone();
     if stage_send_prompt_with_attachments(s, prompt, attachments) {
@@ -3597,6 +3645,7 @@ fn home_user_row<S: TranscriptHost + 'static>(s: &S, which: Thread, r: &RowData,
     let stamp = clock(&r.at);
     let copied = s.thread(which).copied_messages.contains_key(&r.key);
     let armed = s.thread(which).rewind_armed.contains_key(&r.key);
+    let forking = s.thread(which).fork_busy.as_deref() == Some(r.key.as_str());
     let mut bubble = col()
         .key(format!("{}-bubble", r.key))
         .radius(14.0)
@@ -3676,6 +3725,41 @@ fn home_user_row<S: TranscriptHost + 'static>(s: &S, which: Thread, r: &RowData,
                     home_icon_copy(12.0, home_ink("#d4d4d8")),
                 )
             }),
+    );
+    // Fork sits between copy and rewind, the reference timeline's order. It
+    // branches the chat before this prompt and returns the prompt to the new
+    // chat's composer; the shell opens it on the next poll.
+    let fork_key = r.key.clone();
+    actions = actions.child(
+        rune::el()
+            .key(format!("{}-fork", r.key))
+            .role("button")
+            .focusable(true)
+            .label(if forking {
+                "Forking session"
+            } else {
+                "Fork from this message"
+            })
+            .help(if forking {
+                "Forking…"
+            } else {
+                "Fork from this message"
+            })
+            .disabled(forking)
+            .size(24.0, 24.0)
+            .radius(6.0)
+            .center()
+            .opacity(if forking { 0.45 } else { 1.0 })
+            .hover(home_rgba(255.0, 255.0, 255.0, 0.07))
+            .hover_group()
+            .on_press_enter(move |s: &mut S| {
+                crate::session_history::start_fork(s.thread_mut(which), fork_key.clone());
+            })
+            .child(crate::motion::hover_icon(
+                12.0,
+                crate::icons::git_branch(12.0, home_ink("#52525b")),
+                crate::icons::git_branch(12.0, home_ink("#d4d4d8")),
+            )),
     );
     if armed {
         let rewind_key = r.key.clone();
@@ -6278,6 +6362,7 @@ fn transcript_body_with<S: TranscriptHost + crate::settings::SettingsHost + 'sta
             .pt(6.0)
             .pb(14.0)
     };
+    let ask_up = ask_batch.is_some();
     let dock_child = match ask_batch {
         Some(batch) => {
             // The home card's PromptDock renders the ask panel without the
@@ -6287,7 +6372,19 @@ fn transcript_body_with<S: TranscriptHost + crate::settings::SettingsHost + 'sta
         }
         None => composer_card.expect("composer built when no question is pending"),
     };
-    root = root.child(dock.child(dock_child));
+    // The queue pullout attaches to the top edge of the composer, matching
+    // the reference `SessionQueuePanel`. A pending question owns the dock, so
+    // the queue waits until it is answered.
+    let dock_stack = if ask_up {
+        dock_child
+    } else {
+        let mut stack = col().key("composer-dock-stack").w_full();
+        if let Some(panel) = super::session_history::queue_panel(s) {
+            stack = stack.child(panel);
+        }
+        stack.child(dock_child)
+    };
+    root = root.child(dock.child(dock_stack));
     if show_sheets {
         if s.settings.open {
             let (w, h) = transcript_window();
@@ -6945,8 +7042,10 @@ mod tests {
         assert!(rt.find("short-agent-copy").is_some(), "agent copy");
         assert!(rt.find("short-agent-retry").is_none(), "no agent retry");
         assert!(rt.find("short-agent-rewind").is_none(), "no agent rewind");
-        // Users keep copy and rewind.
+        assert!(rt.find("short-agent-fork").is_none(), "no agent fork");
+        // Users keep copy, fork and rewind.
         assert!(rt.find("short-user-copy").is_some(), "user copy");
+        assert!(rt.find("short-user-fork").is_some(), "user fork");
         assert!(rt.find("short-user-rewind").is_some(), "user rewind");
 
         // Agent copy gets the same 1.5s check confirmation as user copy.

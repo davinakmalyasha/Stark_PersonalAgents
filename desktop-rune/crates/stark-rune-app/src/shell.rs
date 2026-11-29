@@ -299,6 +299,8 @@ pub struct ShellState {
     pub palette: CommandPaletteState,
     /// Ctrl+F find bar over the active transcript.
     pub find: FindState,
+    /// Fork picker + checkpoint restore sheet (`session_history`).
+    pub history: crate::session_history::SessionHistoryState,
     pub pairing: PairingState,
     /// Phone drawer. Desktop ignores it; below `md` it is closed until the
     /// topbar or bottom nav asks for a panel.
@@ -344,6 +346,7 @@ impl Default for ShellState {
             settings: crate::settings::SettingsState::default(),
             palette: CommandPaletteState::default(),
             find: FindState::default(),
+            history: crate::session_history::SessionHistoryState::default(),
             pairing: PairingState::default(),
             mobile_panel_open: false,
             panel_open: true,
@@ -458,6 +461,7 @@ impl PaletteHost for ShellState {
             || self.canvas.projects.group.is_open()
             || self.canvas.agents.selected.is_some()
             || self.pairing.locked
+            || self.history.open
             || self.transcript.attachment_preview.is_some()
     }
 
@@ -508,6 +512,24 @@ impl PaletteHost for ShellState {
             )
             .subtitle("Token and cost breakdown")
             .keywords("tokens cost stats"),
+            PaletteEntry::new(
+                "command:fork-session",
+                "Fork session…",
+                "Actions",
+                PaletteIcon::Fork,
+                PaletteAction::ForkSession,
+            )
+            .subtitle("Branch from an earlier prompt")
+            .keywords("fork branch duplicate session copy"),
+            PaletteEntry::new(
+                "command:checkpoints",
+                "Restore checkpoint…",
+                "Actions",
+                PaletteIcon::History,
+                PaletteAction::RestoreCheckpoint,
+            )
+            .subtitle("Restore files captured by a run")
+            .keywords("checkpoint snapshot restore files rewind"),
             PaletteEntry::new(
                 "command:panel",
                 "Toggle chat panel",
@@ -701,6 +723,39 @@ impl PaletteHost for ShellState {
             PaletteAction::TogglePanel => {
                 self.panel_open = !self.panel_open;
             }
+            PaletteAction::ForkSession => {
+                let (host, port) = palette_endpoint(self);
+                let chat_id = self
+                    .canvas
+                    .sheet_thread()
+                    .unwrap_or(&self.transcript)
+                    .chat_id
+                    .clone();
+                crate::session_history::open_history(
+                    &mut self.history,
+                    crate::session_history::HistoryTab::Fork,
+                    &host,
+                    port,
+                    &chat_id,
+                );
+                palette_thread_mut(self).fork_error = None;
+            }
+            PaletteAction::RestoreCheckpoint => {
+                let (host, port) = palette_endpoint(self);
+                let chat_id = self
+                    .canvas
+                    .sheet_thread()
+                    .unwrap_or(&self.transcript)
+                    .chat_id
+                    .clone();
+                crate::session_history::open_history(
+                    &mut self.history,
+                    crate::session_history::HistoryTab::Checkpoints,
+                    &host,
+                    port,
+                    &chat_id,
+                );
+            }
             PaletteAction::NextSession => cycle_session(self, 1),
             PaletteAction::PreviousSession => cycle_session(self, -1),
             PaletteAction::CloseSession => {
@@ -717,6 +772,24 @@ impl PaletteHost for ShellState {
                 self.canvas.open_chat_row(&workspace_id, &chat_id);
             }
         }
+    }
+}
+
+impl crate::session_history::SessionHistoryHost for ShellState {
+    fn history(&self) -> &crate::session_history::SessionHistoryState {
+        &self.history
+    }
+
+    fn history_mut(&mut self) -> &mut crate::session_history::SessionHistoryState {
+        &mut self.history
+    }
+
+    fn history_thread(&self) -> &RuneTranscriptState {
+        self.canvas.sheet_thread().unwrap_or(&self.transcript)
+    }
+
+    fn history_thread_mut(&mut self) -> &mut RuneTranscriptState {
+        palette_thread_mut(self)
     }
 }
 
@@ -1878,6 +1951,11 @@ pub fn shell_view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
             h,
         ));
     }
+    if s.history.open {
+        root = root.child(crate::session_history::history_overlay::<ShellState>(
+            s, w, h,
+        ));
+    }
     if s.palette.open {
         root = root.child(crate::command_palette::palette_overlay::<ShellState>(
             s, w, h,
@@ -2311,6 +2389,7 @@ pub fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
     changed |= s.canvas.set_viewport(stage_w, stage_h);
     changed |= drain_run_inbox(&mut s.transcript, clock, tx);
     changed |= drain_run_inbox(&mut s.personal, clock, tx);
+    changed |= poll_session_history(s, clock, tx);
     changed |= crate::notes::poll_notes_state(&mut s.transcript.notes);
     changed |= crate::notes::poll_notes_state(&mut s.personal.notes);
     changed |= crate::rune_transcript::poll_provider_state(&mut s.transcript, clock);
@@ -2446,7 +2525,9 @@ pub fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
         || s.canvas.agents.loading
         || s.settings.loading
         || s.settings.busy
-        || s.settings.backup_busy;
+        || s.settings.backup_busy
+        || s.history.checkpoints_loading
+        || s.history.restoring.is_some();
     if busy {
         tx.wake_after(std::time::Duration::from_millis(100));
     }
@@ -2695,6 +2776,48 @@ fn poll_pairing(s: &mut ShellState) -> bool {
         }
         changed
     }
+}
+
+/// Fork finishes, queued prompts, and checkpoint loads/restores. Fork results
+/// open the new chat from one place, whether the request came from a message's
+/// branch action, the history sheet, or a canvas card.
+fn poll_session_history(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
+    let mut changed = crate::session_history::poll_history(&mut s.history, tx);
+    changed |= poll_thread_history(&mut s.transcript, clock, tx);
+    changed |= poll_thread_history(&mut s.personal, clock, tx);
+    let ids: Vec<String> = s.canvas.sessions.order.clone();
+    for id in ids {
+        if let Some(thread) = s.canvas.sessions.threads.get_mut(&id) {
+            changed |= poll_thread_history(thread, clock, tx);
+        }
+    }
+    // One fork can land per poll; opening the new tab drops the busy state
+    // from whichever surface started it.
+    let mut forks = Vec::new();
+    if let Some(fork) = s.transcript.fork_open.take() {
+        forks.push(fork);
+    }
+    if let Some(fork) = s.personal.fork_open.take() {
+        forks.push(fork);
+    }
+    for thread in s.canvas.sessions.threads.values_mut() {
+        if let Some(fork) = thread.fork_open.take() {
+            forks.push(fork);
+        }
+    }
+    for fork in forks {
+        s.canvas.open_forked_chat(&fork);
+        crate::session_history::close_history(&mut s.history);
+        s.find.close();
+        changed = true;
+    }
+    changed
+}
+
+fn poll_thread_history(thread: &mut RuneTranscriptState, clock: f64, tx: &mut rune::Tx) -> bool {
+    let mut changed = crate::session_history::poll_fork(thread, tx);
+    changed |= crate::session_history::poll_queue(thread, clock, tx);
+    changed
 }
 
 /// One thread's pending-Ask poll. Keeping the 1.5s cadence and the 100ms
@@ -3178,6 +3301,110 @@ fn apply_mermaid(s: &mut ShellState) {
     }
 }
 
+/// Session-history fixture: the fork picker over a short conversation.
+fn apply_history_fork(s: &mut ShellState) {
+    let rows = vec![
+        crate::rune_transcript::RowData {
+            key: "history-user-1".to_string(),
+            role: "user",
+            body: "Tighten the login flow and keep the redirect.".to_string(),
+            at: "2026-11-09T14:40:00Z".to_string(),
+            ..crate::rune_transcript::RowData::default()
+        },
+        crate::rune_transcript::RowData {
+            key: "history-agent-1".to_string(),
+            role: "agent",
+            body: "The redirect now survives a refresh.".to_string(),
+            at: "2026-11-09T14:40:08Z".to_string(),
+            ..crate::rune_transcript::RowData::default()
+        },
+        crate::rune_transcript::RowData {
+            key: "history-user-2".to_string(),
+            role: "user",
+            body: "Now add a checkpoint before the migration.".to_string(),
+            at: "2026-11-09T14:42:00Z".to_string(),
+            ..crate::rune_transcript::RowData::default()
+        },
+    ];
+    let thread = if let Some(thread) = s.canvas.sheet_thread_mut() {
+        thread
+    } else {
+        &mut s.transcript
+    };
+    thread.title = "Login flow".to_string();
+    thread.workspace_id = "_general".to_string();
+    thread.chat_id = "chat-history-demo".to_string();
+    thread.chat_ready = true;
+    thread.rows = rows;
+    crate::session_history::open_history(
+        &mut s.history,
+        crate::session_history::HistoryTab::Fork,
+        "127.0.0.1",
+        crate::rune_transcript::api_port(),
+        "chat-history-demo",
+    );
+}
+
+/// Session-history fixture: two run checkpoints, the newest armed.
+fn apply_history_checkpoints(s: &mut ShellState) {
+    apply_history_fork(s);
+    let groups = vec![
+        crate::session_history::SnapshotGroup {
+            run_id: "run-20261109-1430".to_string(),
+            created_at: 1_762_691_400,
+            files: vec![
+                crate::session_history::SnapshotFile {
+                    path: "src/auth/login.rs".to_string(),
+                    size: 8_192,
+                },
+                crate::session_history::SnapshotFile {
+                    path: "src/auth/redirect.rs".to_string(),
+                    size: 3_072,
+                },
+            ],
+            total_size: 11_264,
+        },
+        crate::session_history::SnapshotGroup {
+            run_id: "run-20261109-1408".to_string(),
+            created_at: 1_762_690_080,
+            files: vec![crate::session_history::SnapshotFile {
+                path: "src/db/migrate.rs".to_string(),
+                size: 5_120,
+            }],
+            total_size: 5_120,
+        },
+    ];
+    let history = &mut s.history;
+    history.tab = crate::session_history::HistoryTab::Checkpoints;
+    history.checkpoints_loaded = true;
+    history.groups = groups;
+    history.confirm_restore = Some("run-20261109-1430".to_string());
+}
+
+/// Queue fixture: the pullout above the composer while a turn runs.
+fn apply_queue(s: &mut ShellState) {
+    let thread = if let Some(thread) = s.canvas.sheet_thread_mut() {
+        thread
+    } else {
+        &mut s.transcript
+    };
+    thread.live = true;
+    thread.queue.items = vec![
+        crate::session_history::QueueItem {
+            kind: "steering".to_string(),
+            text: "Keep the redirect on refresh.".to_string(),
+        },
+        crate::session_history::QueueItem {
+            kind: "steering".to_string(),
+            text: "Add the migration checkpoint next.".to_string(),
+        },
+        crate::session_history::QueueItem {
+            kind: "follow_up".to_string(),
+            text: "Run the auth tests.".to_string(),
+        },
+    ];
+}
+
 fn apply_group(s: &mut ShellState) {
     // A real navigation: the Group rail loads its list, and the detail modal
     // opens from the card once that list contains the project. This keeps the
@@ -3236,6 +3463,9 @@ const SHELL_FONTS: &[&[u8]] = &[include_bytes!("../assets/InterVariable.ttf")];
 /// App-level keys: the palette first (so Ctrl+K works from the composer),
 /// then tab cycling. Rune sends these before the focused field's editor.
 fn shell_key(s: &mut ShellState, key: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
+    if crate::session_history::handle_key(s, key, tx) {
+        return true;
+    }
     let palette_was = s.palette.open;
     if crate::command_palette::handle_key(s, key, tx) {
         if !palette_was && s.palette.open {
@@ -3274,6 +3504,9 @@ pub fn shell_spec() -> AppSpec<ShellState> {
         ("palette", apply_palette),
         ("find", apply_find),
         ("mermaid", apply_mermaid),
+        ("history-fork", apply_history_fork),
+        ("history-checkpoints", apply_history_checkpoints),
+        ("queue", apply_queue),
         ("cloud", apply_panel_cloud),
         ("memory", apply_panel_memory),
         // Compatibility aliases: everything lands on the one page.
@@ -3730,6 +3963,44 @@ mod tests {
         assert!(!rt.state.palette.open);
         assert!(rt.find("command-palette").is_none());
         assert_eq!(rt.state.canvas.sessions.order.len(), before);
+    }
+
+    #[test]
+    fn command_palette_opens_session_history_surfaces() {
+        let mut state = ShellState::default();
+        state.chats.auto = false;
+        let mut rt = Runtime::new(state, shell_view, (1280.0, 900.0), Env::new(true, 1.0));
+        rt.on_key = Some(shell_key);
+        rt.frame(0.0);
+
+        rt.update(|s, tx| {
+            s.palette_run(PaletteAction::ForkSession, tx);
+        });
+        rt.frame(0.0);
+        assert!(rt.state.history.open, "fork opens the history sheet");
+        assert_eq!(
+            rt.state.history.tab,
+            crate::session_history::HistoryTab::Fork
+        );
+        assert!(rt.find("session-history-card").is_some());
+        assert!(rt.find("session-history-fork").is_some());
+
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(!rt.state.history.open, "Escape closes the sheet");
+
+        rt.update(|s, tx| {
+            s.palette_run(PaletteAction::RestoreCheckpoint, tx);
+        });
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.history.tab,
+            crate::session_history::HistoryTab::Checkpoints
+        );
+        assert!(rt.find("session-history-checkpoints").is_some());
     }
 
     #[test]

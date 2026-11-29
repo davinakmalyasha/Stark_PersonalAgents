@@ -276,11 +276,24 @@ impl RunManager {
 
     fn inbox_counts(&self, chat_id: &str) -> Value {
         let Some(handle) = self.runs.get(chat_id) else {
-            return json!({"steering": 0, "follow_up": 0});
+            return json!({"steering": 0, "follow_up": 0, "items": []});
         };
+        let steering = handle.steering.lock().unwrap();
+        let follow_up = handle.follow_up.lock().unwrap();
+        // Counts stay for older clients; `items` gives the composer's queue
+        // pullout the prompts themselves, steering first because those are
+        // consumed by the current turn.
+        let mut items = Vec::with_capacity(steering.len() + follow_up.len());
+        for text in steering.iter() {
+            items.push(json!({"kind": "steering", "text": text}));
+        }
+        for text in follow_up.iter() {
+            items.push(json!({"kind": "follow_up", "text": text}));
+        }
         json!({
-            "steering": handle.steering.lock().unwrap().len(),
-            "follow_up": handle.follow_up.lock().unwrap().len(),
+            "steering": steering.len(),
+            "follow_up": follow_up.len(),
+            "items": items,
         })
     }
 
@@ -8553,6 +8566,10 @@ struct RewindRequest {
 struct ForkRequest {
     #[serde(default)]
     title: String,
+    /// Fork before this message, keeping the history above it. Absent copies
+    /// the whole chat.
+    #[serde(default)]
+    before: String,
 }
 
 async fn fork_chat_handler(
@@ -8571,7 +8588,13 @@ async fn fork_chat_handler(
     }
     let chat = state
         .store
-        .fork_chat(&workspace_id, &workspace, &chat_id, &request.title)
+        .fork_chat(
+            &workspace_id,
+            &workspace,
+            &chat_id,
+            &request.title,
+            Some(request.before.as_str()).filter(|before| !before.trim().is_empty()),
+        )
         .await
         .map_err(|error| bad_request(error.to_string()))?;
     Ok(Json(chat))

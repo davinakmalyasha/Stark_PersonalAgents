@@ -1360,6 +1360,7 @@ impl ChatStore {
         workspace_path: &str,
         source_chat_id: &str,
         title: &str,
+        before: Option<&str>,
     ) -> Result<Value, StoreError> {
         validate_chat_id(source_chat_id)?;
         let source = sqlx::query("SELECT title, model, mode FROM chats WHERE id = ?")
@@ -1399,12 +1400,26 @@ impl ChatStore {
         .await?;
 
         let rows = sqlx::query(
-            "SELECT role, content, timestamp, is_trace, metadata_json FROM messages WHERE chat_id = ? ORDER BY rowid",
+            "SELECT id, role, content, timestamp, is_trace, metadata_json FROM messages WHERE chat_id = ? ORDER BY rowid",
         )
         .bind(source_chat_id)
         .fetch_all(&self.pool)
         .await?;
-        for row in &rows {
+        // Forking before a prompt keeps the history above it, exactly like
+        // OpenCode's `session.fork({ before })`; a plain fork copies all rows.
+        let keep = match before.map(str::trim).filter(|id| !id.is_empty()) {
+            Some(message_id) => rows
+                .iter()
+                .position(|row| row.try_get::<String, _>("id").ok().as_deref() == Some(message_id))
+                .ok_or_else(|| StoreError::Invalid(format!("unknown message {message_id}")))?,
+            None => rows.len(),
+        };
+        let user_cut = rows[..keep]
+            .iter()
+            .filter(|row| row.try_get::<String, _>("role").ok().as_deref() == Some("user"))
+            .count();
+        let rows = &rows[..keep];
+        for row in rows {
             sqlx::query(
                 "INSERT INTO messages (id, chat_id, role, content, timestamp, is_trace, metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
             )
@@ -1430,7 +1445,11 @@ impl ChatStore {
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            std::fs::copy(&source_path, &target)?;
+            if before.is_some() {
+                copy_session_prefix(&source_path, &target, user_cut)?;
+            } else {
+                std::fs::copy(&source_path, &target)?;
+            }
         }
         Ok(json!({
             "id": id,
@@ -2174,6 +2193,38 @@ fn title_from(prompt: &str) -> String {
     }
 }
 
+/// Copy a session transcript up to (but not including) the `user_cut`-th user
+/// message. Message rows and transcript entries are separate stores, so the
+/// cut is expressed in user turns: everything the forked chat's history above
+/// the chosen prompt needs is kept, and nothing after it leaks into the model
+/// context. A transcript that cannot be parsed is copied whole, matching the
+/// pre-fork behaviour rather than dropping history.
+fn copy_session_prefix(source: &Path, target: &Path, user_cut: usize) -> std::io::Result<()> {
+    let text = std::fs::read_to_string(source)?;
+    let mut out = String::with_capacity(text.len());
+    let mut seen = 0usize;
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+            // Unparseable tail: keep the source exactly as it was.
+            return std::fs::copy(source, target).map(|_| ());
+        };
+        let is_user = entry.get("type").and_then(Value::as_str) == Some("message")
+            && entry.get("role").and_then(Value::as_str) == Some("user");
+        if is_user && seen >= user_cut {
+            break;
+        }
+        if is_user {
+            seen += 1;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    std::fs::write(target, out)
+}
+
 fn session_path_for(workspace: &Path, workspace_id: &str, chat_id: &str) -> PathBuf {
     let (kind, id) = match workspace_id {
         "_general" | "" => ("general", "_general"),
@@ -2287,7 +2338,7 @@ mod tests {
             .unwrap();
 
         let fork = store
-            .fork_chat("_general", &workspace, &source_id, "")
+            .fork_chat("_general", &workspace, &source_id, "", None)
             .await
             .unwrap();
         let fork_id = fork["id"].as_str().unwrap().to_string();
@@ -2315,6 +2366,91 @@ mod tests {
                 .unwrap()
                 .len(),
             1
+        );
+    }
+
+    #[tokio::test]
+    async fn fork_chat_before_keeps_only_the_history_above_the_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChatStore::open(dir.path()).await.unwrap();
+        let workspace = dir.path().to_string_lossy().to_string();
+        let chat = store
+            .create_chat("_general", &workspace, "Source", "model")
+            .await
+            .unwrap();
+        let source_id = chat["id"].as_str().unwrap().to_string();
+        let mut ids = Vec::new();
+        for (role, text) in [
+            ("user", "first"),
+            ("agent", "answer one"),
+            ("user", "second"),
+            ("agent", "answer two"),
+        ] {
+            let message = store
+                .append_message(&source_id, role, text, false)
+                .await
+                .unwrap();
+            ids.push(message);
+            store
+                .append_session_entry_for(
+                    "_general",
+                    dir.path(),
+                    &source_id,
+                    json!({"type": "message", "role": role, "content": text}),
+                )
+                .await
+                .unwrap();
+        }
+
+        let fork = store
+            .fork_chat("_general", &workspace, &source_id, "", Some(&ids[2]))
+            .await
+            .unwrap();
+        let fork_id = fork["id"].as_str().unwrap();
+        let messages = store.get_chat(fork_id).await.unwrap().unwrap();
+        assert_eq!(messages["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(messages["messages"][0]["content"], "first");
+        assert_eq!(messages["messages"][1]["content"], "answer one");
+        let transcript = store
+            .read_session_entries("_general", dir.path(), fork_id)
+            .await
+            .unwrap();
+        assert_eq!(transcript.len(), 2);
+        assert_eq!(transcript[1]["content"], "answer one");
+        // The source still holds the full turn.
+        assert_eq!(
+            store.get_chat(&source_id).await.unwrap().unwrap()["messages"]
+                .as_array()
+                .unwrap()
+                .len(),
+            4
+        );
+        assert!(
+            store
+                .fork_chat("_general", &workspace, &source_id, "", Some("missing"))
+                .await
+                .is_err()
+        );
+
+        // Forking before the first prompt opens an empty history, header only.
+        let empty = store
+            .fork_chat("_general", &workspace, &source_id, "", Some(&ids[0]))
+            .await
+            .unwrap();
+        let empty_id = empty["id"].as_str().unwrap();
+        assert_eq!(
+            store.get_chat(empty_id).await.unwrap().unwrap()["messages"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+        assert!(
+            store
+                .read_session_entries("_general", dir.path(), empty_id)
+                .await
+                .unwrap()
+                .is_empty()
         );
     }
 

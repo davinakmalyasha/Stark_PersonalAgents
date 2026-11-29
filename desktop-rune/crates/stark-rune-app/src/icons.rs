@@ -363,6 +363,35 @@ pub(crate) fn chevron_right(size: f32, color: rune::Color) -> Shape {
     lucide(&["m9 18 6-6-6-6"], size, 2.0, color)
 }
 
+/// Lucide `GitBranch` (fork from a prompt).
+pub(crate) fn git_branch(size: f32, color: rune::Color) -> Shape {
+    lucide(
+        &[
+            "M6 3v12",
+            "M18 6a3 3 0 1 0-6 0 3 3 0 0 0 6 0",
+            "M6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6",
+            "M18 9a9 9 0 0 1-9 9",
+        ],
+        size,
+        2.0,
+        color,
+    )
+}
+
+/// Lucide `History` (checkpoint snapshots).
+pub(crate) fn history(size: f32, color: rune::Color) -> Shape {
+    lucide(
+        &[
+            "M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8",
+            "M3 3v5h5",
+            "M12 7v5l4 2",
+        ],
+        size,
+        2.0,
+        color,
+    )
+}
+
 /// Lucide `Clock`.
 pub(crate) fn clock(size: f32, color: rune::Color) -> Shape {
     lucide(

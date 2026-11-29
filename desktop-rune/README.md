@@ -138,9 +138,18 @@ of the surface that opened them.
 
 Canvas cards are small chat surfaces, not previews: each card dock owns its
 own attachment draft and send path, pending questions replace the dock with
-the compact Ask panel, and the latest bubbles carry copy and two-step rewind
-actions. Background cards poll Ask alongside the open transcript, so a
+the compact Ask panel, and the latest bubbles carry copy, fork and two-step
+rewind actions. Background cards poll Ask alongside the open transcript, so a
 question raised on the map is visible without opening the card.
+
+Session history is one sheet shared by the shell and every canvas card. Fork
+lists the chat's prompts newest-first and branches *before* the chosen prompt;
+the new chat opens with that prompt back in its composer, and the history above
+it is copied (message rows and the session transcript together). Checkpoints
+list the run snapshots captured while the agent wrote files and restore them
+with the same two-step confirm as rewind. The composer's queue pullout lists
+the prompts waiting behind the running turn; sending with text while a run is
+live steers it into that queue, and attachments wait for the next turn.
 
 Mermaid fences in markdown render through the vendored `rune-mermaid` parser
 and layout engine using the transcript's own surface, line and text colours.
@@ -194,6 +203,9 @@ keys, never row indices, because virtual rows and memo reuse can move a row.
   paints a temporary inset ring while the bar is open.
 - `Ctrl+Tab` and `Ctrl+Shift+Tab` cycle the open session tabs, scrolling the
   active tab into view.
+- The palette's **Fork session…** and **Restore checkpoint…** commands open the
+  session-history sheet on their matching tab. A user message's branch action
+  forks from that prompt directly.
 
 `stark-theme` and the Rune layout primitives are the source of truth for
 colors, spacing, radii, type and timing. Where a CSS-like name describes

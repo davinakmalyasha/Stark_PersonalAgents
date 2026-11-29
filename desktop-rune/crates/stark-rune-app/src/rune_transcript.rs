@@ -1628,45 +1628,42 @@ fn post_run_command(
     let message_path = format!("/api/chats/{chat_id}/messages/{}", req.id);
     let mut attempt = 0u32;
     loop {
-        match crate::transport::post_json_status(host, port, path, &req.to_json()) {
-            Ok(response) => return Ok(response),
-            Err(message) => {
-                if message.contains("401") || attempt >= 4 {
-                    return Err(message);
-                }
-                let in_inbox = crate::transport::get_json(host, port, &inbox_path)
-                    .ok()
-                    .and_then(|value| {
-                        value
-                            .get("items")
-                            .and_then(|items| items.as_array())
-                            .cloned()
-                    })
-                    .is_some_and(|items| {
-                        items.iter().any(|item| {
-                            item.get("id").and_then(|id| id.as_str()) == Some(req.id.as_str())
-                        })
-                    });
-                let delivered = crate::transport::get_json(host, port, &message_path)
-                    .ok()
-                    .and_then(|value| {
-                        value
-                            .get("id")
-                            .and_then(|id| id.as_str())
-                            .map(str::to_string)
-                    })
-                    == Some(req.id.clone());
-                if in_inbox || delivered {
-                    // The command landed; the run id comes from the live feed.
-                    return Ok(crate::transport::JsonResponse {
-                        status: 202,
-                        body: serde_json::json!({"after_seq": 0}),
-                    });
-                }
-                attempt += 1;
-                std::thread::sleep(std::time::Duration::from_millis(200 * u64::from(attempt)));
+        let outcome = crate::transport::post_json_status(host, port, path, &req.to_json());
+        let retryable = match &outcome {
+            Ok(response) => {
+                response.status >= 500 || matches!(response.status, 408 | 425 | 429)
             }
+            Err(message) => !message.contains("401"),
+        };
+        if !retryable || attempt >= 4 {
+            return outcome;
         }
+        let in_inbox = crate::transport::get_json(host, port, &inbox_path)
+            .ok()
+            .and_then(|value| value.get("items").and_then(|items| items.as_array()).cloned())
+            .is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|item| item.get("id").and_then(|id| id.as_str()) == Some(req.id.as_str()))
+            });
+        let delivered = crate::transport::get_json(host, port, &message_path)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("id")
+                    .and_then(|id| id.as_str())
+                    .map(str::to_string)
+            })
+            == Some(req.id.clone());
+        if in_inbox || delivered {
+            // The command landed; the run id comes from the live feed.
+            return Ok(crate::transport::JsonResponse {
+                status: 202,
+                body: serde_json::json!({"after_seq": 0}),
+            });
+        }
+        attempt += 1;
+        std::thread::sleep(std::time::Duration::from_millis(200 * u64::from(attempt)));
     }
 }
 

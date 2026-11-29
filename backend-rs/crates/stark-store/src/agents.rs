@@ -19,6 +19,28 @@ fn now() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
+/// A crashed run must not consume mailbox messages. Leases expire so a later
+/// supervisor can pick them up; a completed run acks them explicitly.
+const MAILBOX_MIGRATIONS: &[crate::migrate::Migration] = &[crate::migrate::Migration {
+    version: 2,
+    name: "mailbox_leases",
+    statements: &[],
+    columns: &[
+        crate::migrate::Column {
+            table: "agent_messages",
+            column: "leased_at",
+            declaration: "TEXT",
+        },
+        crate::migrate::Column {
+            table: "agent_messages",
+            column: "lease_owner",
+            declaration: "TEXT",
+        },
+    ],
+}];
+
+const MAILBOX_LEASE_MINUTES: i64 = 120;
+
 #[derive(Debug, Clone)]
 pub struct AgentRecord {
     pub id: String,
@@ -236,6 +258,7 @@ impl AgentStore {
         .execute(&self.pool)
         .await?;
         crate::migrate::baseline(&self.pool, "agents").await?;
+        crate::migrate::apply(&self.pool, "agents", MAILBOX_MIGRATIONS).await?;
         Ok(())
     }
 
@@ -450,24 +473,86 @@ impl AgentStore {
         recipient_id: &str,
         limit: usize,
     ) -> Result<Vec<Value>, StoreError> {
+        self.lease_messages(recipient_id, "take", limit).await
+    }
+
+    /// Lease up to `limit` unconsumed messages for `owner`. Leases expire, so a
+    /// crashed run leaves the messages recoverable instead of losing them.
+    pub async fn lease_messages(
+        &self,
+        recipient_id: &str,
+        owner: &str,
+        limit: usize,
+    ) -> Result<Vec<Value>, StoreError> {
+        let cutoff = (Utc::now() - chrono::TimeDelta::minutes(MAILBOX_LEASE_MINUTES))
+            .to_rfc3339_opts(SecondsFormat::Millis, true);
+        let mut tx = crate::begin_immediate(&self.pool).await?;
         let rows = sqlx::query(
-            "SELECT * FROM agent_messages WHERE recipient_id = ? AND consumed_at IS NULL ORDER BY created_at ASC LIMIT ?",
+            "SELECT * FROM agent_messages WHERE recipient_id = ? AND consumed_at IS NULL AND (leased_at IS NULL OR leased_at < ?) ORDER BY created_at ASC LIMIT ?",
         )
         .bind(recipient_id)
+        .bind(&cutoff)
         .bind(limit as i64)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
         let mut messages = Vec::with_capacity(rows.len());
+        let lease = now();
         for row in &rows {
             let id: String = row.get("id");
-            sqlx::query("UPDATE agent_messages SET consumed_at = ? WHERE id = ?")
-                .bind(now())
-                .bind(&id)
-                .execute(&self.pool)
-                .await?;
-            messages.push(row_message(row));
+            let updated = sqlx::query(
+                "UPDATE agent_messages SET leased_at = ?, lease_owner = ? WHERE id = ? AND consumed_at IS NULL AND (leased_at IS NULL OR leased_at < ?)",
+            )
+            .bind(&lease)
+            .bind(owner)
+            .bind(&id)
+            .bind(&cutoff)
+            .execute(&mut *tx)
+            .await?;
+            if updated.rows_affected() == 1 {
+                messages.push(row_message(row));
+            }
         }
+        tx.commit().await?;
         Ok(messages)
+    }
+
+    /// Mark messages as durably handled. Call this only after the run result
+    /// has been recorded.
+    pub async fn consume_messages(&self, ids: &[String]) -> Result<(), StoreError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let consumed = now();
+        let mut tx = crate::begin_immediate(&self.pool).await?;
+        for id in ids {
+            sqlx::query(
+                "UPDATE agent_messages SET consumed_at = ?, leased_at = NULL, lease_owner = NULL WHERE id = ? AND consumed_at IS NULL",
+            )
+            .bind(&consumed)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Drop a lease without consuming. Used when a run could not start.
+    pub async fn release_messages(&self, ids: &[String]) -> Result<(), StoreError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut tx = crate::begin_immediate(&self.pool).await?;
+        for id in ids {
+            sqlx::query(
+                "UPDATE agent_messages SET leased_at = NULL, lease_owner = NULL WHERE id = ? AND consumed_at IS NULL",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     pub async fn pending_trigger(&self, limit: usize) -> Result<Vec<AgentRecord>, StoreError> {
@@ -534,7 +619,22 @@ impl AgentStore {
         report: &str,
         usage: Value,
     ) -> Result<(), StoreError> {
+        self.finish_with_ack(id, status, report, usage, &[]).await
+    }
+
+    /// Record the terminal result and acknowledge this run's mailbox messages
+    /// in one transaction. Follow-up messages that arrived while the run was
+    /// live still flip the agent back to `queued`.
+    pub async fn finish_with_ack(
+        &self,
+        id: &str,
+        status: &str,
+        report: &str,
+        usage: Value,
+        ack_ids: &[String],
+    ) -> Result<(), StoreError> {
         let moment = now();
+        let mut tx = crate::begin_immediate(&self.pool).await?;
         sqlx::query(
             "UPDATE agents SET status = ?, updated_at = ?, last_active = ?, result = ?, usage_json = ? WHERE id = ?",
         )
@@ -544,10 +644,20 @@ impl AgentStore {
         .bind(report)
         .bind(usage.to_string())
         .bind(id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        for message_id in ack_ids {
+            sqlx::query(
+                "UPDATE agent_messages SET consumed_at = ?, leased_at = NULL, lease_owner = NULL WHERE id = ? AND consumed_at IS NULL",
+            )
+            .bind(&moment)
+            .bind(message_id)
+            .execute(&mut *tx)
+            .await?;
+        }
         // A follow-up delivered while the agent was running must start a new
-        // turn when the current one settles. Closed agents stay closed.
+        // turn when the current one settles. Closed agents stay closed. This
+        // runs after the ack so this run's own messages do not requeue it.
         sqlx::query(
             r#"
             UPDATE agents SET status = 'queued', updated_at = ?
@@ -561,8 +671,9 @@ impl AgentStore {
         .bind(&moment)
         .bind(id)
         .bind(id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -757,6 +868,144 @@ mod tests {
         let parent_messages = store.messages(&orchestrator.id).await.unwrap();
         assert_eq!(parent_messages[0]["kind"], "result");
         assert_eq!(parent_messages[0]["metadata"]["childId"], child.id);
+    }
+
+    #[tokio::test]
+    async fn mailbox_messages_are_leased_and_only_acked_after_completion() {
+        let (_dir, store) = store().await;
+        let agent = store
+            .create_agent(
+                "workspace",
+                "root:lease",
+                None,
+                "chat-lease",
+                "_general",
+                "developer",
+                "Developer",
+                "Dev",
+                "mock",
+                0,
+            )
+            .await
+            .unwrap();
+        store
+            .enqueue(None, &agent.id, "note", "work", "trigger", json!({}))
+            .await
+            .unwrap();
+
+        let first = store.lease_messages(&agent.id, "run-1", 10).await.unwrap();
+        assert_eq!(first.len(), 1);
+        let ids = vec![first[0]["id"].as_str().unwrap().to_string()];
+        // A second supervisor cannot take a live lease.
+        assert!(
+            store
+                .lease_messages(&agent.id, "run-2", 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // Dropping the lease makes the message recoverable.
+        store.release_messages(&ids).await.unwrap();
+        assert_eq!(
+            store
+                .lease_messages(&agent.id, "run-3", 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        // Acking is what finally consumes it.
+        store.consume_messages(&ids).await.unwrap();
+        assert!(store.messages(&agent.id).await.unwrap().is_empty());
+        assert!(
+            store
+                .lease_messages(&agent.id, "run-4", 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn finish_with_ack_does_not_requeue_on_the_runs_own_messages() {
+        let (_dir, store) = store().await;
+        let agent = store
+            .create_agent(
+                "workspace",
+                "root:ack",
+                None,
+                "chat-ack",
+                "_general",
+                "developer",
+                "Developer",
+                "Dev",
+                "mock",
+                0,
+            )
+            .await
+            .unwrap();
+        store
+            .enqueue(None, &agent.id, "note", "first", "trigger", json!({}))
+            .await
+            .unwrap();
+        let leased = store.lease_messages(&agent.id, "run-1", 10).await.unwrap();
+        let ids: Vec<String> = leased
+            .iter()
+            .filter_map(|message| message["id"].as_str().map(str::to_string))
+            .collect();
+        store
+            .finish_with_ack(&agent.id, "completed", "done", json!({}), &ids)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get(&agent.id).await.unwrap().unwrap().status,
+            "completed"
+        );
+        assert!(store.messages(&agent.id).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn finish_with_ack_requeues_a_follow_up_delivered_during_the_run() {
+        let (_dir, store) = store().await;
+        let agent = store
+            .create_agent(
+                "workspace",
+                "root:follow-up",
+                None,
+                "chat-follow-up",
+                "_general",
+                "developer",
+                "Developer",
+                "Dev",
+                "mock",
+                0,
+            )
+            .await
+            .unwrap();
+        store
+            .enqueue(None, &agent.id, "note", "first", "trigger", json!({}))
+            .await
+            .unwrap();
+        let leased = store.lease_messages(&agent.id, "run-1", 10).await.unwrap();
+        let ids: Vec<String> = leased
+            .iter()
+            .filter_map(|message| message["id"].as_str().map(str::to_string))
+            .collect();
+        store
+            .enqueue(None, &agent.id, "note", "follow-up", "trigger", json!({}))
+            .await
+            .unwrap();
+        store
+            .finish_with_ack(&agent.id, "completed", "done", json!({}), &ids)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get(&agent.id).await.unwrap().unwrap().status,
+            "queued"
+        );
+        let remaining = store.messages(&agent.id).await.unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0]["body"], "follow-up");
     }
 
     #[tokio::test]

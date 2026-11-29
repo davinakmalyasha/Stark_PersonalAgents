@@ -39,7 +39,8 @@ not depend on `stark-server`, Rune, or any desktop crate.
 
 These move here next, one at a time, without behavior changes:
 
-- `DurableAgentSupervisor` — mailbox claim/ack and lease expiry.
+- `DurableAgentSupervisor` — move the remaining agent loop/wake path here.
+  Mailbox leases and ack-after-finish already live in `AgentStore`.
 - `GroupRunner` — transactional plan/item lifecycle and worker admission.
 - `ScheduleDispatcher` — due-schedule selection and dispatch.
 - `DurableOutbox` — acknowledgement after downstream work is recorded.

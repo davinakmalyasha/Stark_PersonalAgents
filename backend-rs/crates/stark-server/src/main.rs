@@ -3303,7 +3303,7 @@ async fn spawn_agent_run(state: ServerState, store: AgentStore, agent: AgentReco
     {
         return false;
     }
-    let messages = match store.take_messages(&agent.id, 20).await {
+    let messages = match store.lease_messages(&agent.id, &run_id, 20).await {
         Ok(messages) => messages,
         Err(error) => {
             tracing::warn!("agent {} mailbox take failed: {error}", agent.id);
@@ -3316,6 +3316,10 @@ async fn spawn_agent_run(state: ServerState, store: AgentStore, agent: AgentReco
         let _ = store.set_status(&agent.id, "idle", false).await;
         return false;
     }
+    let message_ids: Vec<String> = messages
+        .iter()
+        .filter_map(|message| message["id"].as_str().map(str::to_string))
+        .collect();
     let prompt = messages
         .iter()
         .map(|message| message["body"].as_str().unwrap_or("").to_string())
@@ -3419,7 +3423,12 @@ async fn spawn_agent_run(state: ServerState, store: AgentStore, agent: AgentReco
             Some(error) => format!("{report}{worktree_note}\n\n[ERROR] {error}"),
             None => format!("{report}{worktree_note}"),
         };
-        let _ = store.finish(&agent.id, status, &full_report, usage).await;
+        // Record the terminal result and acknowledge this run's mailbox
+        // messages in one transaction. A crash before this leaves the lease to
+        // expire and the messages recoverable.
+        let _ = store
+            .finish_with_ack(&agent.id, status, &full_report, usage, &message_ids)
+            .await;
         manager.finish(&canvas_chat, final_state);
         let _ = done_tx.send(ServerEvent::new(
             "done",

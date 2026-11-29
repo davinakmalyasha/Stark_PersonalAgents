@@ -254,6 +254,15 @@ groups.
 The builder contract is documented in `docs/agent-builder-api.md` and
 `backend-rs/specs/agent-def.schema.json`.
 
+### Durable agents
+
+`agent_messages` is the durable mailbox. A run leases up to 20 unconsumed
+messages for two hours, builds its prompt, and `finish_with_ack` records the
+terminal result and acknowledges the leased messages in one transaction. A
+crash before that leaves the lease to expire, so the messages are recoverable
+instead of lost. A follow-up delivered during the run still flips the agent
+back to `queued`; a second supervisor cannot take a live lease.
+
 ### Code Mode
 
 The coding scope (`developer`) defaults to OpenCode's base Code Mode.

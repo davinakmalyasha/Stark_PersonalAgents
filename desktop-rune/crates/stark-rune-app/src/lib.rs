@@ -30,6 +30,9 @@ pub mod command_palette;
 #[path = "composer.rs"]
 pub mod composer;
 #[cfg(feature = "rune-real")]
+#[path = "document_preview.rs"]
+pub mod document_preview;
+#[cfg(feature = "rune-real")]
 #[path = "find.rs"]
 pub mod find;
 #[cfg(feature = "rune-real")]

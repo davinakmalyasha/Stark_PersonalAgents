@@ -151,6 +151,13 @@ with the same two-step confirm as rewind. The composer's queue pullout lists
 the prompts waiting behind the running turn; sending with text while a run is
 live steers it into that queue, and attachments wait for the next turn.
 
+Uploaded documents open in a full-window preview instead of leaving the app.
+DOCX paragraphs and XLSX rows are parsed from their Office zip parts by the
+server, PDFs reuse the same text extractor as the `read_pdf` tool, and source
+files render in a virtualized line view with a language label. Images and
+audio keep their existing lightbox/player; unknown binaries keep the download
+chip.
+
 Mermaid fences in markdown render through the vendored `rune-mermaid` parser
 and layout engine using the transcript's own surface, line and text colours.
 Supported flowcharts, sequence/state/class/ER diagrams, charts and the rest

@@ -1539,6 +1539,15 @@ fn active_chat_sheets(s: &ShellState) -> Vec<El> {
             },
         ));
     }
+    if t.document.is_open() {
+        let (w, h) = unsafe { (WINDOW_W, WINDOW_H) };
+        sheets.push(crate::document_preview::sheet::<ShellState>(
+            &t.document,
+            Thread::Open,
+            w,
+            h,
+        ));
+    }
     sheets
 }
 
@@ -3381,6 +3390,40 @@ fn apply_history_checkpoints(s: &mut ShellState) {
     history.confirm_restore = Some("run-20261109-1430".to_string());
 }
 
+/// Document fixture: an Office preview over the seeded chat.
+fn apply_document_preview(s: &mut ShellState) {
+    let thread = if let Some(thread) = s.canvas.sheet_thread_mut() {
+        thread
+    } else {
+        &mut s.transcript
+    };
+    thread.document = crate::document_preview::AttachmentDocumentState {
+        file: Some(crate::chats::ChatAttachment {
+            id: "quarterly-plan.docx".to_string(),
+            name: "quarterly-plan.docx".to_string(),
+            file_type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                .to_string(),
+            size: 18_432,
+            is_image: false,
+            ..crate::chats::ChatAttachment::default()
+        }),
+        preview: Some(crate::document_preview::DocumentPreview {
+            name: "quarterly-plan.docx".to_string(),
+            mime: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                .to_string(),
+            body: crate::document_preview::DocumentBody::Docx {
+                paragraphs: vec![
+                    "Quarterly plan".to_string(),
+                    "The login flow keeps its redirect through refreshes, and the migration runs behind a checkpoint.".to_string(),
+                    "Next: add the Office preview and the workspace code viewer.".to_string(),
+                    "Owners: design, runtime, and platform.".to_string(),
+                ],
+            },
+        }),
+        ..crate::document_preview::AttachmentDocumentState::default()
+    };
+}
+
 /// Queue fixture: the pullout above the composer while a turn runs.
 fn apply_queue(s: &mut ShellState) {
     let thread = if let Some(thread) = s.canvas.sheet_thread_mut() {
@@ -3507,6 +3550,7 @@ pub fn shell_spec() -> AppSpec<ShellState> {
         ("history-fork", apply_history_fork),
         ("history-checkpoints", apply_history_checkpoints),
         ("queue", apply_queue),
+        ("document-preview", apply_document_preview),
         ("cloud", apply_panel_cloud),
         ("memory", apply_panel_memory),
         // Compatibility aliases: everything lands on the one page.

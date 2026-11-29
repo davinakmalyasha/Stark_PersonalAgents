@@ -49,6 +49,7 @@ pub use codemode::{
         recover_notices as recover_code_mode_notices,
     },
 };
+pub use docs::preview_document;
 pub use house::{HouseStore, public_device, public_state};
 pub use images::{InlineImage, collect_inline_images, is_image_mime, mime_for_ext};
 pub use inventory::{

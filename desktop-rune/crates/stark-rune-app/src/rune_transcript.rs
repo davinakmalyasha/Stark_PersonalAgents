@@ -835,6 +835,8 @@ pub struct RuneTranscriptState {
     pub attachments_dragging: bool,
     /// Full-viewport image preview (`message-lightbox`).
     pub attachment_preview: Option<ChatAttachment>,
+    /// Full-window Office/text attachment preview and its request.
+    pub document: crate::document_preview::AttachmentDocumentState,
     /// Session-keyed drill view (`SubagentSessionView`): `Some` replaces the
     /// transcript body with the child chat + back header.
     pub active_subagent: Option<SubagentDrill>,
@@ -900,6 +902,7 @@ impl std::fmt::Debug for RuneTranscriptState {
             .field("drill_inbox", &self.drill_inbox.is_some())
             .field("draft_attachments", &self.draft_attachments.len())
             .field("attachment_preview", &self.attachment_preview.is_some())
+            .field("document", &self.document)
             .field("seen_rows", &self.seen_rows.len())
             .finish()
     }
@@ -974,6 +977,7 @@ impl Clone for RuneTranscriptState {
             attachments_error: self.attachments_error.clone(),
             attachments_dragging: false,
             attachment_preview: None,
+            document: self.document.clone(),
             refresh_list: self.refresh_list,
             pending_rekey: self.pending_rekey.clone(),
             seen_rows: self.seen_rows.clone(),
@@ -1085,6 +1089,7 @@ impl RuneTranscriptState {
             attachments_error: None,
             attachments_dragging: false,
             attachment_preview: None,
+            document: crate::document_preview::AttachmentDocumentState::default(),
             refresh_list: false,
             pending_rekey: None,
             seen_rows: std::collections::HashSet::new(),
@@ -1175,6 +1180,7 @@ impl RuneTranscriptState {
             attachments_error: None,
             attachments_dragging: false,
             attachment_preview: None,
+            document: crate::document_preview::AttachmentDocumentState::default(),
             refresh_list: false,
             pending_rekey: None,
             seen_rows: std::collections::HashSet::new(),
@@ -2941,6 +2947,7 @@ fn home_message_attachments<S: TranscriptHost + 'static>(
             continue;
         }
         let src = has_src;
+        let previewable = crate::document_preview::is_previewable(file);
         let open = attachment_open_url(t, file);
         let border = t.hover.border(
             format!("{key}-hover-border"),
@@ -2949,8 +2956,12 @@ fn home_message_attachments<S: TranscriptHost + 'static>(
         let set_border = border.clone();
         let mut chip = row()
             .key(key)
-            .role("link")
-            .label(format!("Download {}", file.name))
+            .role(if previewable { "button" } else { "link" })
+            .label(if previewable {
+                format!("Preview {}", file.name)
+            } else {
+                format!("Download {}", file.name)
+            })
             .items_center()
             .gap(5.0)
             .max_w(220.0)
@@ -2985,7 +2996,7 @@ fn home_message_attachments<S: TranscriptHost + 'static>(
                     .color(home_ink("#cdcdd4"))
                     .group_color(home_ink("#ffffff")),
             );
-        if src {
+        if src && !previewable {
             chip = chip.child(
                 rune::el()
                     .size(12.0, 12.0)
@@ -2994,7 +3005,14 @@ fn home_message_attachments<S: TranscriptHost + 'static>(
                     .shape(crate::lucide_download(12.0, home_ink("#cdcdd4"))),
             );
         }
-        if let Some(url) = open {
+        if previewable {
+            let file = file.clone();
+            chip = chip
+                .help(format!("Preview {}", file.name))
+                .on_press_enter(move |s: &mut S| {
+                    crate::document_preview::start(s.thread_mut(which), file.clone());
+                });
+        } else if let Some(url) = open {
             chip = chip.on_press_tx_enter(move |_: &mut S, tx: &mut rune::Tx| {
                 let _ = tx.open_url(&url);
             });
@@ -6430,6 +6448,15 @@ fn transcript_body_with<S: TranscriptHost + crate::settings::SettingsHost + 'sta
                 },
             ));
         }
+        if s.document.is_open() {
+            let (w, h) = transcript_window();
+            root = root.child(super::document_preview::sheet::<S>(
+                &s.document,
+                which,
+                w,
+                h,
+            ));
+        }
     }
     // Native live voice lives in the Stark Island overlay. The browser has
     // no native surface, so it keeps the in-page dialog.
@@ -6854,6 +6881,7 @@ pub fn drain_run_inbox(s: &mut RuneTranscriptState, clock: f64, tx: &mut rune::T
     if s.drill_inbox.is_some() {
         tx.wake_after(std::time::Duration::from_millis(50));
     }
+    changed |= crate::document_preview::poll(s, tx);
     if poll_subagent(s) {
         changed = true;
     }

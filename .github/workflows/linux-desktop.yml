@@ -1,0 +1,65 @@
+# Linux desktop build: the same Rune UI and launcher as Windows, packaged
+# with the CPU Parakeet server. This is a build/packaging gate, not a release
+# feed yet; the artifact is downloadable for testing.
+name: linux-desktop
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "desktop-rune/**"
+      - "backend-rs/crates/stark-voice/**"
+      - "scripts/install-voice-linux.sh"
+      - ".github/workflows/linux-desktop.yml"
+  pull_request:
+    paths:
+      - "desktop-rune/**"
+      - "backend-rs/crates/stark-voice/**"
+      - "scripts/install-voice-linux.sh"
+      - ".github/workflows/linux-desktop.yml"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: desktop-rune
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+          components: rustfmt
+
+      - name: System dependencies (winit, ALSA, Wayland/X11)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev \
+            libxcursor-dev libxi-dev libxrandr-dev libxinerama-dev \
+            libudev-dev pkg-config cmake g++
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            desktop-rune -> target
+            backend-rs -> target
+
+      - run: cargo fmt -p stark-theme -p stark-kit -p stark-rune-app -p stark-launcher -- --check
+      - run: cargo check -p stark-rune-app --features rune-real,linux-desktop
+      - run: cargo test -p stark-rune-app --features rune-real
+      - run: cargo check -p stark-launcher
+
+      - name: Package Linux desktop
+        working-directory: .
+        run: |
+          bash desktop-rune/packaging/package-linux.sh
+          test -x "desktop-rune/dist/StarkRune-$(grep '^version' desktop-rune/Cargo.toml | head -1 | cut -d'"' -f2)-linux-x86_64/stark-rune"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: StarkRune-linux-x86_64
+          path: desktop-rune/dist/StarkRune-*-linux-x86_64.tar.gz*
+          retention-days: 7

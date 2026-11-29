@@ -96,6 +96,12 @@ default = ["native-file-dialog"]
 rune-real = ["dep:rune", "dep:rune-kit"]
 # Weak dependency feature: only reaches Rune when `rune-real` is on.
 native-file-dialog = ["rune?/native-file-dialog"]
+# Linux desktop: tray, theme and global shortcuts through the desktop portal;
+# scalable SVG icons. (Accessibility is a later opt-in; it pulls a separate
+# accesskit-unix dependency set.)
+linux-desktop = ["rune?/dbus", "rune?/svg"]
+# macOS desktop: Rune's native Metal backend and SVG icons.
+macos-desktop = ["rune?/metal-backend", "rune?/svg"]
 
 [dependencies.rune]
 path = "../../vendor/rune/crates/rune"

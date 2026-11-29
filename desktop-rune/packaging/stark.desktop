@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Stark
+GenericName=AI workspace
+Comment=Multi-agent AI workspace
+Exec=@EXEC@
+Icon=stark
+Terminal=false
+Categories=Development;Utility;
+StartupNotify=true
+StartupWMClass=stark-rune

@@ -1,0 +1,62 @@
+# macOS app bundle gate. Builds the Rune UI, launcher and bundled server on a
+# clean Apple-silicon runner, signs ad-hoc unless Developer ID secrets are
+# present, and uploads the DMG. Notarization is opt-in through repository
+# secrets and never runs on pull requests from forks.
+name: macos-desktop
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "desktop-rune/**"
+      - "backend-rs/crates/stark-voice/**"
+      - ".github/workflows/macos-desktop.yml"
+  pull_request:
+    paths:
+      - "desktop-rune/**"
+      - "backend-rs/crates/stark-voice/**"
+      - ".github/workflows/macos-desktop.yml"
+
+jobs:
+  build:
+    runs-on: macos-14
+    defaults:
+      run:
+        working-directory: desktop-rune
+    env:
+      MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+          components: rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            desktop-rune -> target
+            backend-rs -> target
+
+      - run: cargo fmt -p stark-theme -p stark-kit -p stark-rune-app -p stark-launcher -- --check
+      - run: cargo check -p stark-rune-app --features rune-real,macos-desktop
+      - run: cargo test -p stark-rune-app --features rune-real
+      - run: cargo check -p stark-launcher
+
+      - name: Package macOS app
+        working-directory: .
+        run: bash desktop-rune/packaging/package-macos.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: StarkRune-macos
+          path: |
+            desktop-rune/dist/StarkRune-*.dmg
+            desktop-rune/dist/StarkRune-*.dmg.sha256
+            desktop-rune/dist/StarkRune-*.zip
+          retention-days: 7

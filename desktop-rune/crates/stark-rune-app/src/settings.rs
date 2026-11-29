@@ -354,6 +354,7 @@ impl SettingsState {
     }
 
     /// Browser only: speak completed replies with the backend voice.
+    #[cfg(target_arch = "wasm32")]
     pub fn set_speak_replies(&mut self, on: bool) {
         self.live.speak_replies = on;
         crate::prefs::save(&self.live);

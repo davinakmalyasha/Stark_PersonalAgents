@@ -142,6 +142,13 @@ the compact Ask panel, and the latest bubbles carry copy and two-step rewind
 actions. Background cards poll Ask alongside the open transcript, so a
 question raised on the map is visible without opening the card.
 
+Mermaid fences in markdown render through the vendored `rune-mermaid` parser
+and layout engine using the transcript's own surface, line and text colours.
+Supported flowcharts, sequence/state/class/ER diagrams, charts and the rest
+draw without JavaScript or a web view; unsupported diagram types and an
+unparseable fence fall back to the ordinary code card, and several diagrams
+in one transcript are keyed under their own parent.
+
 Installed builds run through `StarkRune.exe` (the launcher). It owns the
 bundled `stark-server`, starts the UI from `app/<version>`, and applies a
 staged update only after the UI exits. `current.json` is the atomic switch;

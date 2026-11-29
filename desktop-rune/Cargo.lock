@@ -3071,6 +3071,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-mermaid"
+version = "0.0.1"
+dependencies = [
+ "rune",
+]
+
+[[package]]
 name = "rune-motion"
 version = "0.1.0"
 
@@ -3486,6 +3493,7 @@ dependencies = [
  "rubato",
  "rune",
  "rune-kit",
+ "rune-mermaid",
  "serde",
  "serde_json",
  "sha2",

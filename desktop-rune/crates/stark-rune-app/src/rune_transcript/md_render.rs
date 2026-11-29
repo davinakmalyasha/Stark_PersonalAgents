@@ -1019,6 +1019,40 @@ fn rust_operator(code: &str, start: usize, end: usize) -> bool {
 }
 
 /// The reference UI's code block: header (language + copy), then a horizontal code well.
+/// Native Mermaid fences. The diagram is drawn by `rune-mermaid` with the
+/// transcript's own surface and line colours; unsupported diagrams and the
+/// partial source of an unclosed fence fall back to the ordinary code card.
+fn mermaid_block(key: &str, code: &str) -> Option<El> {
+    if !rune_mermaid::may_draw(code) {
+        return None;
+    }
+
+    let mut style = rune_mermaid::DiagramStyle::neutral(true);
+    style.text = ink("#e4e4e7");
+    style.muted = ink("#71717a");
+    style.surface = ink("#09090b");
+    style.surface_border = rgba(39.0, 39.0, 42.0, 0.6);
+    style.node_fill = ink("#18181b");
+    style.node_border = ink("#3f3f46");
+    style.line = ink("#52525b");
+    style.cluster_fill = rgba(255.0, 255.0, 255.0, 0.03);
+    style.note_fill = ink("#1c1c1f");
+    style.note_border = ink("#3f3f46");
+    style.font = {
+        let mut font = TextStyle::new(13.0, 400.0);
+        font.line_height = 18.0;
+        font
+    };
+    style.max_width = 680.0;
+    let style = style.min_scale(0.6);
+
+    let diagram =
+        rune_mermaid::render_streamed(code, &style, rune_mermaid::Hover::Edges, ink("#d4d4d8"))?;
+    // The renderer keys its internal nodes `title`/`fit`/`diagram`; the
+    // unique parent keeps several diagrams in one transcript apart.
+    Some(col().key(format!("{key}-mermaid")).w_full().child(diagram))
+}
+
 fn code_block<S: TranscriptHost + 'static>(
     s: &S,
     which: Thread,
@@ -1026,6 +1060,11 @@ fn code_block<S: TranscriptHost + 'static>(
     lang: &str,
     code: &str,
 ) -> El {
+    if lang.eq_ignore_ascii_case("mermaid") {
+        if let Some(diagram) = mermaid_block(key, code) {
+            return diagram;
+        }
+    }
     if looks_like_diff(lang, code) {
         return diff::<S>(s, which, key, code);
     }
@@ -1611,6 +1650,28 @@ fn table<S: TranscriptHost + 'static>(
 #[cfg(test)]
 mod streaming_tests {
     use super::*;
+
+    #[test]
+    fn mermaid_fences_render_supported_diagrams_and_fall_back() {
+        assert!(mermaid_block("m1", "flowchart LR\n  A[Start] --> B[Done]").is_some());
+        assert!(mermaid_block("m2", "kanban\n  todo").is_none());
+        assert!(mermaid_block("m3", "sequenceDiagram\n  Alice->>Bob: Hi").is_some());
+    }
+
+    #[test]
+    fn two_mermaid_diagrams_mount_under_their_own_keys() {
+        struct Empty;
+        fn view(_: &Empty, _: &mut rune::Cx<Empty>) -> El {
+            col()
+                .key("two-mermaid")
+                .child(mermaid_block("m1", "flowchart LR\n  A --> B").unwrap())
+                .child(mermaid_block("m2", "flowchart LR\n  C --> D").unwrap())
+        }
+        let mut rt = rune::Runtime::new(Empty, view, (800.0, 600.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("m1-mermaid").is_some());
+        assert!(rt.find("m2-mermaid").is_some());
+    }
 
     #[test]
     fn task_items_keep_the_source_space_plain_ones_do_not() {

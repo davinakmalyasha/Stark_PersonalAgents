@@ -70,7 +70,7 @@ web-sys = { version = "=0.3.106", features = [
 default = ["native-file-dialog"]
 # GPU-free and offline. Enable once the pinned `dev` checkout is fetched:
 # `cargo test -p stark-rune-app --features rune-real`
-rune-real = ["dep:rune", "dep:rune-kit"]
+rune-real = ["dep:rune", "dep:rune-kit", "dep:rune-mermaid"]
 # Weak dependency feature: only reaches Rune when `rune-real` is on.
 native-file-dialog = ["rune?/native-file-dialog"]
 
@@ -89,6 +89,13 @@ optional = true
 path = "../../vendor/rune/crates/rune-kit"
 package = "rune-kit"
 default-features = false
+optional = true
+
+# Native Mermaid diagrams: parsed and laid out in Rust, drawn with Rune shapes
+# and text. No JavaScript or web view; the transcript keeps its own surface.
+[dependencies.rune-mermaid]
+path = "../../vendor/rune/crates/rune-mermaid"
+package = "rune-mermaid"
 optional = true
 
 [target.'cfg(windows)'.dependencies]

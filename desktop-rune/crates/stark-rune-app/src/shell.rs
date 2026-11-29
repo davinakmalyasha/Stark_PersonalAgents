@@ -3162,6 +3162,22 @@ fn apply_find(s: &mut ShellState) {
     s.find.dirty = true;
 }
 
+/// Mermaid fixture: one assistant row with a native diagram fence.
+fn apply_mermaid(s: &mut ShellState) {
+    let row = crate::rune_transcript::RowData {
+        key: "mermaid-demo".to_string(),
+        role: "assistant",
+        body: "The release path:\n\n```mermaid\nflowchart LR\n  Ask --> Plan\n  Plan --> Build\n  Build --> Review\n```"
+            .to_string(),
+        ..crate::rune_transcript::RowData::default()
+    };
+    if let Some(thread) = s.canvas.sheet_thread_mut() {
+        thread.rows = vec![row];
+    } else {
+        s.transcript.rows = vec![row];
+    }
+}
+
 fn apply_group(s: &mut ShellState) {
     // A real navigation: the Group rail loads its list, and the detail modal
     // opens from the card once that list contains the project. This keeps the
@@ -3257,6 +3273,7 @@ pub fn shell_spec() -> AppSpec<ShellState> {
         ("settings", apply_settings),
         ("palette", apply_palette),
         ("find", apply_find),
+        ("mermaid", apply_mermaid),
         ("cloud", apply_panel_cloud),
         ("memory", apply_panel_memory),
         // Compatibility aliases: everything lands on the one page.

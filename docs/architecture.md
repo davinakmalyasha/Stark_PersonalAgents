@@ -168,7 +168,7 @@ a failed write refuses the run. It is bounded to 256 records.
 | Crate | Responsibility |
 |---|---|
 | `stark-server` | Axum routes, SSE, pairing, composition root |
-| `stark-orchestration` | Run admission, live-run registry, durable command ledger |
+| `stark-orchestration` | Admission, live-run registry, terminal supervisor, durable command ledger |
 | `stark-core` | Agent loop, delegation, compaction, rollout traces, workspaces |
 | `stark-providers` | OpenAI-compatible streaming, retries, tool-call deltas |
 | `stark-tools` | Tool dispatch, inventory, skills, MCP, search, browser, retention |

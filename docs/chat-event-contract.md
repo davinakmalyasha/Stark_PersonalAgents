@@ -77,8 +77,9 @@ after_seq floor
 2. Connect `/events`; keep frames buffered while catching up.
 3. Replay `/log` from `after_seq`, applying frames in ordinal order.
 4. On `log.synced`, apply buffered live frames whose ordinal is newer.
-5. `done`/`error` are terminal. EOF is not success: probe
-   `/api/runs/active?chat_id=` and `/api/state?chat_id=` before deciding.
+5. `done`/`error` are terminal. `done` is emitted exactly once by the
+   terminal supervisor after the agent status is persisted. EOF is not success:
+   probe `/api/runs/active?chat_id=` and `/api/state?chat_id=` before deciding.
 6. Reconnect by replaying from the highest applied ordinal.
 
 `stark_protocol::RunRecoveryMachine` implements this ordering as a pure state

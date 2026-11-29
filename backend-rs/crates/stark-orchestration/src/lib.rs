@@ -10,6 +10,7 @@
 
 pub mod ledger;
 pub mod runs;
+pub mod supervisor;
 
 pub use ledger::{
     AdmissionReceipt, CommandLedger, CommandLookup, FileCommandLedger, LedgerError,
@@ -18,3 +19,4 @@ pub use ledger::{
 pub use runs::{
     ClaimError, CommandClaim, DEFAULT_MAX_RUNS, MAX_RUNS_ENV, RunAttachment, RunClaim, RunManager,
 };
+pub use supervisor::{RunStatus, RunSupervisor, RunTerminal};

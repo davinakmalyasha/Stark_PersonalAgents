@@ -28,6 +28,7 @@ use stark_core::{
 };
 use stark_orchestration::{
     AdmissionReceipt, ClaimError, CommandClaim, FileCommandLedger, RunClaim, RunManager,
+    RunSupervisor,
 };
 use stark_providers::{ChatMessage, ImagePart, Provider, ProviderConfig, ProviderSession};
 use stark_store::{
@@ -2809,41 +2810,37 @@ Attached files:
     let status_state = state.clone();
     let status_chat = chat_id.clone();
     let prompt_for_run = prompt;
-    tokio::spawn(async move {
+    // Finalize the checkpoint inside the run future; the supervisor owns the
+    // terminal ordering after it resolves.
+    let run = async move {
         let result = run_agent(ctx, prompt_for_run).await;
         checkpoint.finalize();
-        let error = result.as_ref().err().map(ToString::to_string);
-        let final_state = latest.lock().ok().and_then(|guard| guard.clone());
-        let status = if error.is_some() {
-            "error"
-        } else if final_state
-            .as_ref()
-            .is_some_and(|state| state.active_node == "aborted")
-        {
-            "aborted"
-        } else {
-            "complete"
-        };
-        let report = final_state
-            .as_ref()
-            .and_then(|state| state.outputs.get("agent_report"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let usage = final_state
-            .as_ref()
-            .map(|state| serde_json::to_value(&state.token_usage).unwrap_or_else(|_| json!({})))
-            .unwrap_or_else(|| json!({}));
-        // Persist the terminal agent status BEFORE the client sees `done`.
-        // Otherwise the tree polls and still sees `running`.
-        finish_agent_status(&status_state, &status_chat, status, &report, &usage).await;
-        manager.finish(&chat_id, final_state);
-        let _ = done_tx.send(ServerEvent::new(
-            "done",
-            json!({"status": status, "error": error}),
-        ));
-        spawn_canvas_notification(canvas_state, canvas_chat, report, status);
-    });
+        result
+    };
+    RunSupervisor::new(manager, chat_id, done_tx).spawn(
+        run,
+        latest,
+        move |terminal| {
+            Box::pin(async move {
+                finish_agent_status(
+                    &status_state,
+                    &status_chat,
+                    terminal.status.as_str(),
+                    &terminal.report,
+                    &terminal.usage,
+                )
+                .await;
+            })
+        },
+        move |terminal| {
+            spawn_canvas_notification(
+                canvas_state,
+                canvas_chat,
+                terminal.report,
+                terminal.status.as_str(),
+            );
+        },
+    );
 
     Ok(started)
 }

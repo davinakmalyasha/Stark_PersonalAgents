@@ -7,6 +7,8 @@ Application services between transport and the agent runtime.
 - **`RunManager`** — one live run per chat, the machine-wide cap, shutdown
   state, steering/follow-up queues, cached terminal state, and the
   admission-time live receiver.
+- **`RunSupervisor`** — the single terminal path: persist agent status, cache
+  the final `AppState`, emit `done` exactly once, then notify projections.
 - **`CommandLedger`** — durable `command_id` → admission receipt records.
   `FileCommandLedger` writes before acknowledging, bounds its history to 256
   entries and keeps a corrupt file as `<name>.corrupt` instead of failing
@@ -37,7 +39,6 @@ not depend on `stark-server`, Rune, or any desktop crate.
 
 These move here next, one at a time, without behavior changes:
 
-- `RunSupervisor` — spawn/terminal reconciliation for chat runs.
 - `DurableAgentSupervisor` — mailbox claim/ack and lease expiry.
 - `GroupRunner` — transactional plan/item lifecycle and worker admission.
 - `ScheduleDispatcher` — due-schedule selection and dispatch.

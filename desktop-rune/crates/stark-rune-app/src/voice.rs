@@ -11,8 +11,8 @@
 //! hardware paths degrade to notes, never panics.
 
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
     Arc,
+    atomic::{AtomicBool, Ordering},
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -31,6 +31,12 @@ pub enum VoiceMsg {
         text: String,
         is_final: bool,
     },
+    /// The server's per-turn preview. The whole dictation is still open.
+    #[allow(dead_code)]
+    TurnFinal(String),
+    /// The whole dictation, sent after `session.stop`. This is what the
+    /// composer commits.
+    SessionFinal(String),
     /// The server's gate found no speech in a turn (noise, a click). Clear
     /// the interim bubble but keep the capture running.
     Discarded,
@@ -54,11 +60,17 @@ pub struct VoiceBus {
     /// Runtime-only, never persisted; the app always starts disarmed.
     pub armed: bool,
     pub live: bool,
+    /// Capture stopped and the server is finishing the whole dictation.
+    /// The mic is off, but the WebSocket stays open for `SessionFinal`.
+    pub finishing: bool,
     pub level: f32,
     pub note: Option<String>,
     /// Latest interim dictation (`transcript` events overwrite it in place,
     /// like the reference UI's `voice-live-input` bubble content).
     pub live_text: String,
+    /// Turns already finalized in this dictation, joined in order. The
+    /// server keeps listening across pauses and sends one `SessionFinal`.
+    session_text: String,
     /// A finished utterance waiting for the poll hook to stage it into the
     /// composer draft (`take_final` consumes it once).
     pending_final: Option<String>,
@@ -74,9 +86,11 @@ impl std::fmt::Debug for VoiceBus {
         f.debug_struct("VoiceBus")
             .field("live", &self.live)
             .field("armed", &self.armed)
+            .field("finishing", &self.finishing)
             .field("level", &self.level)
             .field("note", &self.note)
             .field("live_text", &self.live_text)
+            .field("session_text", &self.session_text)
             .field("pending_final", &self.pending_final.is_some())
             .field("final_seq", &self.final_seq)
             .field("capturing", &self.stop.is_some())
@@ -89,9 +103,11 @@ impl Clone for VoiceBus {
         Self {
             armed: self.armed,
             live: self.live,
+            finishing: self.finishing,
             level: self.level,
             note: self.note.clone(),
             live_text: self.live_text.clone(),
+            session_text: self.session_text.clone(),
             pending_final: self.pending_final.clone(),
             final_seq: self.final_seq,
             stop: None,
@@ -105,9 +121,11 @@ impl Default for VoiceBus {
         Self {
             armed: false,
             live: false,
+            finishing: false,
             level: 0.0,
             note: None,
             live_text: String::new(),
+            session_text: String::new(),
             pending_final: None,
             final_seq: 0,
             stop: None,
@@ -128,7 +146,7 @@ impl VoiceBus {
             Self::ensure_warmed();
             return;
         }
-        self.stop_capture();
+        self.cancel_capture();
         self.armed = false;
     }
 
@@ -141,6 +159,11 @@ impl VoiceBus {
         self.level = 0.0;
         self.live_text.clear();
         self.pending_final = None;
+        self.session_text.clear();
+        self.finishing = false;
+        if self.rx.is_some() {
+            self.cancel_capture();
+        }
         #[cfg(target_arch = "wasm32")]
         {
             // getUserMedia binds here next; the affordance is live today.
@@ -208,13 +231,37 @@ impl VoiceBus {
     /// Dropping back to armed-idle never releases — only disarming every bus
     /// (via the shell) releases.
     pub fn stop_capture(&mut self) {
+        if let Some(stop) = self.stop.as_ref() {
+            stop.store(true, Ordering::Relaxed);
+        }
+        self.live = false;
+        self.level = 0.0;
+        self.live_text = self.session_text.clone();
+        self.finishing = self.rx.is_some();
+        if !self.finishing {
+            self.stop = None;
+        }
+    }
+
+    /// Disarm/cancel: close the link without waiting for the final. Used when
+    /// live mode is turned off or the thread changes, so a late final cannot
+    /// land in another chat.
+    pub fn cancel_capture(&mut self) {
         if let Some(stop) = self.stop.take() {
             stop.store(true, Ordering::Relaxed);
         }
         self.rx = None;
         self.live = false;
+        self.finishing = false;
         self.level = 0.0;
         self.live_text.clear();
+        self.session_text.clear();
+    }
+
+    /// Whether the whole dictation is still finishing after capture stopped.
+    #[allow(dead_code)]
+    pub fn is_finishing(&self) -> bool {
+        self.finishing
     }
     pub fn drain(&mut self, dt: f32) -> bool {
         let mut changed = false;
@@ -232,19 +279,40 @@ impl VoiceBus {
                         // bus is still armed, back to idle.
                         self.pending_final = Some(text);
                         self.live_text.clear();
+                        self.session_text.clear();
                         self.live = false;
+                        self.finishing = false;
                         self.level = 0.0;
                         if let Some(stop) = self.stop.take() {
                             stop.store(true, Ordering::Relaxed);
                         }
                         self.rx = None;
                     } else {
-                        self.live_text = text;
+                        self.live_text = preview_text(&self.session_text, &text);
                     }
                     changed = true;
                 }
-                VoiceMsg::Discarded => {
+                VoiceMsg::TurnFinal(text) => {
+                    append_turn(&mut self.session_text, &text);
+                    self.live_text = self.session_text.clone();
+                    changed = true;
+                }
+                VoiceMsg::SessionFinal(text) => {
+                    let text = text.trim().to_string();
+                    if !text.is_empty() {
+                        self.pending_final = Some(text);
+                    }
                     self.live_text.clear();
+                    self.session_text.clear();
+                    self.live = false;
+                    self.finishing = false;
+                    self.level = 0.0;
+                    self.stop = None;
+                    self.rx = None;
+                    changed = true;
+                }
+                VoiceMsg::Discarded => {
+                    self.live_text = self.session_text.clone();
                     changed = true;
                 }
                 VoiceMsg::Note(note) => {
@@ -257,7 +325,10 @@ impl VoiceBus {
                     // island (and its retry) stay up. Models stay warm.
                     self.note = Some(note);
                     self.live = false;
+                    self.finishing = false;
                     self.level = 0.0;
+                    self.rx = None;
+                    self.stop = None;
                     changed = true;
                 }
             }
@@ -354,6 +425,30 @@ pub struct VoiceMeter {
 }
 
 /// RMS loudness in 0..1 of an f32 sample block.
+/// Join one finalized turn into the whole dictation.
+fn append_turn(session: &mut String, text: &str) {
+    let text = text.trim();
+    if text.is_empty() {
+        return;
+    }
+    if !session.is_empty() && !session.chars().next_back().is_some_and(char::is_whitespace) {
+        session.push(' ');
+    }
+    session.push_str(text);
+}
+
+/// Show the committed turns plus the current turn's partial in the live bubble.
+fn preview_text(session: &str, partial: &str) -> String {
+    let partial = partial.trim();
+    if partial.is_empty() {
+        return session.to_string();
+    }
+    if session.is_empty() {
+        return partial.to_string();
+    }
+    format!("{session} {partial}")
+}
+
 pub fn rms_f32(samples: &[f32]) -> f32 {
     if samples.is_empty() {
         return 0.0;
@@ -764,5 +859,44 @@ mod tests {
         assert!(!bus.live);
         assert_eq!(bus.take_final().as_deref(), Some("hello world"));
         assert!(bus.take_final().is_none());
+    }
+
+    #[test]
+    fn turns_join_and_session_final_stages_the_whole_dictation() {
+        let mut bus = VoiceBus::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        bus.rx = Some(rx);
+        bus.live = true;
+        tx.send(VoiceMsg::TurnFinal("First sentence.".to_string()))
+            .expect("first turn");
+        tx.send(VoiceMsg::TurnFinal("Second sentence.".to_string()))
+            .expect("second turn");
+        assert!(bus.drain(1.0 / 60.0));
+        assert_eq!(bus.live_text, "First sentence. Second sentence.");
+        assert!(bus.live, "the dictation is still open across turns");
+
+        tx.send(VoiceMsg::SessionFinal(
+            "First sentence. Second sentence.".to_string(),
+        ))
+        .expect("session final");
+        assert!(bus.drain(1.0 / 60.0));
+        assert!(!bus.live && !bus.finishing);
+        assert_eq!(
+            bus.take_final().as_deref(),
+            Some("First sentence. Second sentence.")
+        );
+        assert!(bus.take_final().is_none());
+    }
+
+    #[test]
+    fn stopping_capture_keeps_the_link_open_for_the_session_final() {
+        let mut bus = VoiceBus::default();
+        let (_tx, rx) = std::sync::mpsc::channel();
+        bus.rx = Some(rx);
+        bus.live = true;
+        bus.stop_capture();
+        assert!(bus.finishing, "the server is still finalizing");
+        assert!(bus.rx.is_some(), "the final still needs the socket");
+        assert!(!bus.live);
     }
 }

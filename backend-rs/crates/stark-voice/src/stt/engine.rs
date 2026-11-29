@@ -244,11 +244,13 @@ impl SttService {
     }
 
     /// Start one turn. The thread owns its session/stream and sends partials
-    /// and the final to `events`. The caller's complete PCM stays in
-    /// `LiveSession` for the offline fallback.
+    /// and the final to `events`; `outcomes` also carries the text to the
+    /// live session, which joins turns into one dictation. The caller's
+    /// complete PCM stays in `LiveSession` for the offline fallback.
     pub fn start_turn(
         self: &Arc<Self>,
         events: UnboundedSender<LiveEvent>,
+        outcomes: mpsc::Sender<TurnOutcome>,
         turn_id: String,
         vocabulary: Vocabulary,
     ) -> Result<TurnHandle> {
@@ -257,7 +259,7 @@ impl SttService {
         let thread_id = turn_id.clone();
         let thread = thread::Builder::new()
             .name("stark-parakeet-turn".to_string())
-            .spawn(move || run_turn(stt, rx, events, thread_id, vocabulary))
+            .spawn(move || run_turn(stt, rx, events, outcomes, thread_id, vocabulary))
             .context("failed to spawn Parakeet turn")?;
         Ok(TurnHandle {
             turn_id,
@@ -265,6 +267,14 @@ impl SttService {
             thread: Some(thread),
         })
     }
+}
+
+/// A finished turn's text, sent back to the live session so pauses and the
+/// 30 s turn cap do not end the whole dictation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TurnOutcome {
+    pub turn_id: String,
+    pub text: String,
 }
 
 pub struct TurnHandle {
@@ -324,6 +334,7 @@ fn run_turn(
     stt: Arc<SttService>,
     rx: Receiver<TurnCommand>,
     events: UnboundedSender<LiveEvent>,
+    outcomes: mpsc::Sender<TurnOutcome>,
     turn_id: String,
     vocabulary: Vocabulary,
 ) {
@@ -368,11 +379,12 @@ fn run_turn(
     };
     if !text.is_empty() {
         let _ = events.send(LiveEvent::TurnFinal {
-            turn_id,
-            text,
+            turn_id: turn_id.clone(),
+            text: text.clone(),
             duration_ms: started.elapsed().as_millis() as u64,
         });
     }
+    let _ = outcomes.send(TurnOutcome { turn_id, text });
 }
 
 enum TurnResult {

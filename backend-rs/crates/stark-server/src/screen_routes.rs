@@ -307,9 +307,15 @@ async fn voice_ws(state: ServerState, socket: WebSocket) {
                     }
                     "session.stop" => {
                         if let Some(mut session) = live_session.take() {
+                            // The worker emits `session.final` before it exits;
+                            // that is the app's terminal event. Sending
+                            // `session.stopped` here can overtake the final on
+                            // the outbox and end the app before it stages the
+                            // whole dictation.
                             session.stop();
+                        } else {
+                            let _ = outbox_tx.send(json!({"type": "session.stopped"}));
                         }
-                        let _ = outbox_tx.send(json!({"type": "session.stopped"}));
                     }
                     "screen-ack" => screen.resolve_ack(&value),
                     "screen-state" => screen.update_state(&value),
@@ -380,6 +386,11 @@ fn live_event_json(event: stark_voice::LiveEvent) -> Value {
             "type": "turn_discarded",
             "turn_id": turn_id,
         }),
+        stark_voice::LiveEvent::SessionFinal { text, duration_ms } => json!({
+            "type": "session.final",
+            "text": text,
+            "duration_ms": duration_ms,
+        }),
         stark_voice::LiveEvent::Error { message } => {
             json!({"type": "session.error", "error": message})
         }
@@ -422,5 +433,16 @@ mod tests {
         });
         assert_eq!(value["type"], "turn_discarded");
         assert_eq!(value["turn_id"], "t1");
+    }
+
+    #[test]
+    fn the_whole_dictation_has_its_own_final_event() {
+        let value = live_event_json(stark_voice::LiveEvent::SessionFinal {
+            text: "first sentence. second sentence.".to_string(),
+            duration_ms: 1_200,
+        });
+        assert_eq!(value["type"], "session.final");
+        assert_eq!(value["text"], "first sentence. second sentence.");
+        assert_eq!(value["duration_ms"], 1_200);
     }
 }

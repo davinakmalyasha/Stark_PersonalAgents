@@ -18,7 +18,8 @@ pub mod vocabulary;
 
 #[cfg(feature = "stt")]
 pub use engine::{
-    MODEL_DIR, MODEL_FILE, MODEL_NAME, SttBackend, SttService, TRAILING_SILENCE_SAMPLES, TurnHandle,
+    MODEL_DIR, MODEL_FILE, MODEL_NAME, SttBackend, SttService, TRAILING_SILENCE_SAMPLES,
+    TurnHandle, TurnOutcome,
 };
 pub use silence::{LevelGate, level_gate};
 #[cfg(feature = "stt")]
@@ -34,6 +35,7 @@ pub use vocabulary::{
 mod stub {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
+    use std::sync::mpsc;
 
     use anyhow::{Result, bail};
     use tokio::sync::mpsc::UnboundedSender;
@@ -63,6 +65,12 @@ mod stub {
     }
 
     pub struct SttService;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct TurnOutcome {
+        pub turn_id: String,
+        pub text: String,
+    }
 
     impl SttService {
         pub fn load(_models_dir: &Path) -> Result<Self> {
@@ -124,6 +132,7 @@ mod stub {
         pub fn start_turn(
             self: &Arc<Self>,
             _events: UnboundedSender<LiveEvent>,
+            _outcomes: mpsc::Sender<TurnOutcome>,
             _turn_id: String,
             _vocabulary: super::Vocabulary,
         ) -> Result<TurnHandle> {

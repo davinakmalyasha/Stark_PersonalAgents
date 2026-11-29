@@ -52,7 +52,8 @@ if (-not $NoServer) {
             -ArgumentList @(
                 "run",
                 "--manifest-path", (Join-Path $root "backend-rs\Cargo.toml"),
-                "-p", "stark-server"
+                "-p", "stark-server",
+                "--features", "voice-stt"
             ) `
             -PassThru -WindowStyle Hidden `
             -RedirectStandardOutput $serverLog `

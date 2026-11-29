@@ -29,6 +29,15 @@ The release bundle contains or links the following components. Keep this file, t
   https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/
 - SHA-256: `4b50b6dd862bf6e346929aaf4f5eaacec003bfa3f56462d6c874b41ef2f38795`
 
+## Silero VAD v6.2
+
+- Source: https://github.com/snakers4/silero-vad
+- GGUF conversion: https://huggingface.co/handy-computer/silero-vad-v6.2-gguf
+  at `a9b2d61c20ae4ddf3644edb34969e8185a485448`
+- License: MIT
+- File: `silero-vad-v6.2-F32.gguf`, 1,241,056 bytes
+- SHA-256: `0d871a800c420fdd5d1b17a3aea4296d1c39608f0ff4a9295eb76457eb1c88e6`
+
 ## JARVIS voice
 
 - `jarvis.safetensors` is derived from a user-provided reference clip.

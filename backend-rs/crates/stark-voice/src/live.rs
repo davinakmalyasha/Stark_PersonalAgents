@@ -12,14 +12,14 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use tokio::sync::mpsc::UnboundedSender;
 use uuid::Uuid;
 
 #[cfg(feature = "stt")]
-use crate::stt::{SpeechFrames, TurnHandle};
+use crate::stt::{SpeechFrames, TurnHandle, TurnOutcome};
 use crate::stt::{SttService, Vocabulary};
 
 pub const LIVE_SAMPLE_RATE: u32 = 16_000;
@@ -46,6 +46,12 @@ pub enum LiveEvent {
     },
     TurnFinal {
         turn_id: String,
+        text: String,
+        duration_ms: u64,
+    },
+    /// The whole dictation, after `session.stop`. `TurnFinal` events are
+    /// per-turn previews; this is the text the app commits.
+    SessionFinal {
         text: String,
         duration_ms: u64,
     },
@@ -104,11 +110,12 @@ impl LiveSession {
         vocabulary: Vocabulary,
     ) -> Result<Self> {
         let (audio_tx, audio_rx) = mpsc::sync_channel::<Command>(MAX_AUDIO_QUEUE);
+        let (outcomes_tx, outcomes_rx) = mpsc::channel();
         let model = stt.model_name().to_string();
         let vocabulary = vocabulary.sanitized();
         let worker = thread::Builder::new()
             .name("stark-live-parakeet".to_string())
-            .spawn(move || run_session(stt, audio_rx, events, vocabulary))
+            .spawn(move || run_session(stt, audio_rx, events, vocabulary, outcomes_tx, outcomes_rx))
             .context("failed to spawn live STT worker")?;
         Ok(Self {
             audio_tx,
@@ -166,17 +173,27 @@ fn run_session(
     audio_rx: mpsc::Receiver<Command>,
     events: UnboundedSender<LiveEvent>,
     vocabulary: Vocabulary,
+    outcomes_tx: mpsc::Sender<TurnOutcome>,
+    outcomes_rx: mpsc::Receiver<TurnOutcome>,
 ) {
+    let started = Instant::now();
+    let mut session_text = String::new();
     let mut speech = SpeechFrames::default();
     let mut pre_roll: VecDeque<Vec<f32>> = VecDeque::new();
     let mut turn: Option<ActiveTurn> = None;
 
     loop {
+        drain_outcomes(&outcomes_rx, &mut session_text);
         match audio_rx.recv_timeout(POLL_INTERVAL) {
             Ok(Command::Stop) => {
                 if let Some(active) = turn.take() {
                     finish_turn(active, &stt, &events);
                 }
+                drain_outcomes(&outcomes_rx, &mut session_text);
+                let _ = events.send(LiveEvent::SessionFinal {
+                    text: session_text,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                });
                 break;
             }
             Ok(Command::Audio(frame)) => {
@@ -208,6 +225,7 @@ fn run_session(
                     if endpoint || active.total_ms >= MAX_TURN_MS {
                         let active = turn.take().unwrap();
                         finish_turn(active, &stt, &events);
+                        drain_outcomes(&outcomes_rx, &mut session_text);
                         // The pre-roll belongs to the next utterance, not the
                         // tail of the one that just ended. Queued audio after
                         // the endpoint refills it with silence.
@@ -215,16 +233,20 @@ fn run_session(
                     }
                 } else if voiced {
                     let turn_id = Uuid::new_v4().to_string();
-                    let handle =
-                        match stt.start_turn(events.clone(), turn_id.clone(), vocabulary.clone()) {
-                            Ok(handle) => handle,
-                            Err(error) => {
-                                let _ = events.send(LiveEvent::Error {
-                                    message: format!("cannot start Parakeet turn: {error:#}"),
-                                });
-                                continue;
-                            }
-                        };
+                    let handle = match stt.start_turn(
+                        events.clone(),
+                        outcomes_tx.clone(),
+                        turn_id.clone(),
+                        vocabulary.clone(),
+                    ) {
+                        Ok(handle) => handle,
+                        Err(error) => {
+                            let _ = events.send(LiveEvent::Error {
+                                message: format!("cannot start Parakeet turn: {error:#}"),
+                            });
+                            continue;
+                        }
+                    };
                     let mut pcm = Vec::new();
                     let mut speech_ms = 0;
                     let mut total_ms = 0;
@@ -283,6 +305,27 @@ fn finish_turn(active: ActiveTurn, stt: &Arc<SttService>, events: &UnboundedSend
 }
 
 #[cfg(feature = "stt")]
+fn drain_outcomes(rx: &mpsc::Receiver<TurnOutcome>, session: &mut String) {
+    while let Ok(outcome) = rx.try_recv() {
+        append_turn(session, &outcome.text);
+    }
+}
+
+/// Join one turn into the dictation. Hex commits one transcript for the whole
+/// hold; Stark used to stop at the first turn, so a pause or the 30 s turn cap
+/// dropped everything after it.
+fn append_turn(session: &mut String, text: &str) {
+    let text = text.trim();
+    if text.is_empty() {
+        return;
+    }
+    if !session.is_empty() && !session.chars().next_back().is_some_and(char::is_whitespace) {
+        session.push(' ');
+    }
+    session.push_str(text);
+}
+
+#[cfg(feature = "stt")]
 fn rms(samples: &[f32]) -> f32 {
     if samples.is_empty() {
         return 0.0;
@@ -290,4 +333,25 @@ fn rms(samples: &[f32]) -> f32 {
     (samples.iter().map(|sample| sample * sample).sum::<f32>() / samples.len() as f32)
         .sqrt()
         .clamp(0.0, 1.0)
+}
+
+#[cfg(all(test, feature = "stt"))]
+mod tests {
+    use super::append_turn;
+
+    #[test]
+    fn turns_join_with_one_space_and_keep_punctuation() {
+        let mut session = String::new();
+        append_turn(&mut session, "So basically we got to go.");
+        append_turn(&mut session, "  do some work.  ");
+        append_turn(&mut session, "");
+        assert_eq!(session, "So basically we got to go. do some work.");
+    }
+
+    #[test]
+    fn a_new_session_starts_without_a_leading_space() {
+        let mut session = String::new();
+        append_turn(&mut session, "Hello");
+        assert_eq!(session, "Hello");
+    }
 }

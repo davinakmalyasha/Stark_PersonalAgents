@@ -28,7 +28,8 @@ if [ "${1:-}" != "--stage-only" ]; then
   cargo build --manifest-path "$DESKTOP/Cargo.toml" \
     -p stark-rune-app -p stark-launcher \
     --features stark-rune-app/rune-real --release
-  cargo build --manifest-path "$ROOT/backend-rs/Cargo.toml" -p stark-server --release
+  cargo build --manifest-path "$ROOT/backend-rs/Cargo.toml" -p stark-server \
+    --features voice-stt,voice-stt-vulkan --release
 fi
 
 SERVER_BIN="${STARK_SERVER_BIN:-}"

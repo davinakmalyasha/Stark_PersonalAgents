@@ -958,8 +958,8 @@ fn stop_all_voice(s: &mut ShellState) {
     // stay warm and the island drops back to idle, not away.
     for key in thread_keys(s) {
         if let Some(thread) = thread_mut(s, &key) {
-            if thread.voice.live {
-                thread.voice.stop_capture();
+            if thread.voice.live || thread.voice.is_finishing() {
+                thread.voice.cancel_capture();
             }
         }
     }

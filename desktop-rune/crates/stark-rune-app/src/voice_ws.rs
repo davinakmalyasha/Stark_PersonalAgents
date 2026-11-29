@@ -21,18 +21,18 @@ use std::io::ErrorKind;
 #[cfg(not(target_arch = "wasm32"))]
 use std::net::{TcpStream, ToSocketAddrs};
 #[cfg(not(target_arch = "wasm32"))]
+use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::Arc;
-#[cfg(not(target_arch = "wasm32"))]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(not(target_arch = "wasm32"))]
-use tungstenite::error::Error as WsError;
-#[cfg(not(target_arch = "wasm32"))]
 use tungstenite::Message;
+#[cfg(not(target_arch = "wasm32"))]
+use tungstenite::error::Error as WsError;
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::voice::VoiceMsg;
@@ -51,6 +51,10 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(1_500);
 /// from the capture channel while we wait for transcript events.
 #[cfg(not(target_arch = "wasm32"))]
 const READ_POLL: Duration = Duration::from_millis(120);
+/// How long the app waits for the server's whole-dictation final after the
+/// key comes up. A cold CPU fallback can take a few seconds; a wedged engine
+/// must not leave the mic in "finishing" forever.
+const FINALIZE_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[cfg(not(target_arch = "wasm32"))]
 type Ws = tungstenite::WebSocket<TcpStream>;
@@ -62,6 +66,7 @@ pub enum ServerEvent {
     Ready,
     Partial(String),
     Final(String),
+    SessionFinal(String),
     Discarded,
     Error(String),
     Stopped,
@@ -86,6 +91,7 @@ pub fn parse_event(json: &str) -> ServerEvent {
         Some("session.ready") => ServerEvent::Ready,
         Some("transcript") => ServerEvent::Partial(text_of("text")),
         Some("turn_final") => ServerEvent::Final(text_of("text")),
+        Some("session.final") => ServerEvent::SessionFinal(text_of("text")),
         Some("turn_discarded") => ServerEvent::Discarded,
         Some("session.error") => ServerEvent::Error(text_of("error")),
         Some("session.stopped") => ServerEvent::Stopped,
@@ -184,8 +190,21 @@ fn run_session(
     // The server may still be loading Parakeet when it accepts the socket.
     // Keep a few seconds of the first utterance instead of dropping it.
     let mut pending: Vec<Vec<f32>> = Vec::new();
+    let mut stopping = false;
+    let mut stop_sent: Option<Instant> = None;
     'session: loop {
-        if stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Relaxed) && !stopping {
+            if let Err(error) = socket.send(Message::text(r#"{"type":"session.stop"}"#)) {
+                let _ = tx.send(VoiceMsg::Note(format!("voice link lost: {error}")));
+                break;
+            }
+            stopping = true;
+            stop_sent = Some(Instant::now());
+        }
+        if stopping && stop_sent.is_some_and(|at| at.elapsed() >= FINALIZE_TIMEOUT) {
+            let _ = tx.send(VoiceMsg::Note(
+                "dictation finish timed out; the words heard so far were kept".to_string(),
+            ));
             break;
         }
         match socket.read() {
@@ -205,13 +224,14 @@ fn run_session(
                         is_final: false,
                     });
                 }
-                // Final utterance: the existing bus ends capture and stages
-                // the draft, exactly like the old local final.
+                // One reply per pause. It is a live preview: the app keeps
+                // capturing and the whole dictation arrives as `SessionFinal`
+                // after the key comes up.
                 ServerEvent::Final(text) => {
-                    let _ = tx.send(VoiceMsg::Transcript {
-                        text,
-                        is_final: true,
-                    });
+                    let _ = tx.send(VoiceMsg::TurnFinal(text));
+                }
+                ServerEvent::SessionFinal(text) => {
+                    let _ = tx.send(VoiceMsg::SessionFinal(text));
                     break;
                 }
                 ServerEvent::Discarded => {
@@ -238,10 +258,14 @@ fn run_session(
         }
         // Drain the bounded capture queue. Before `session.ready`, keep a
         // short pre-roll instead of discarding the first words of a cold
-        // `session.start` (the model load can take seconds).
+        // `session.start` (the model load can take seconds). After the stop
+        // is sent, keep reading for the session final but drop new audio.
         loop {
             match pcm_rx.try_recv() {
                 Ok(frame) => {
+                    if stopping {
+                        continue;
+                    }
                     if !ready {
                         if pending.len() < 3_000 {
                             pending.push(frame);
@@ -254,11 +278,15 @@ fn run_session(
                     }
                 }
                 Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => break 'session,
+                Err(TryRecvError::Disconnected) => {
+                    if !stopping {
+                        break 'session;
+                    }
+                    break;
+                }
             }
         }
     }
-    let _ = socket.send(Message::text(r#"{"type":"session.stop"}"#));
     let _ = socket.close(None);
 }
 
@@ -305,6 +333,10 @@ mod tests {
         assert_eq!(
             parse_event(r#"{"type":"turn_final","turn_id":"t1","text":"hello","duration_ms":900}"#),
             ServerEvent::Final("hello".to_string())
+        );
+        assert_eq!(
+            parse_event(r#"{"type":"session.final","text":"hello there","duration_ms":1200}"#),
+            ServerEvent::SessionFinal("hello there".to_string())
         );
         assert_eq!(
             parse_event(r#"{"type":"session.error","error":"Parakeet STT is not available"}"#),
@@ -366,7 +398,12 @@ mod tests {
                 .send(Message::text(
                     r#"{"type":"turn_final","turn_id":"t1","text":"hello world","duration_ms":900}"#,
                 ))
-                .expect("final");
+                .expect("turn final");
+            socket
+                .send(Message::text(
+                    r#"{"type":"session.final","text":"hello world","duration_ms":1200}"#,
+                ))
+                .expect("session final");
             // Keep the link up until the client acknowledges the stop, so
             // the final event is never lost to a close race.
             loop {
@@ -397,6 +434,7 @@ mod tests {
         }
 
         let mut partial = None;
+        let mut turn_text = None;
         let mut final_text = None;
         for _ in 0..100 {
             match rx.recv_timeout(Duration::from_millis(100)) {
@@ -404,10 +442,8 @@ mod tests {
                     text,
                     is_final: false,
                 }) => partial = Some(text),
-                Ok(VoiceMsg::Transcript {
-                    text,
-                    is_final: true,
-                }) => {
+                Ok(VoiceMsg::TurnFinal(text)) => turn_text = Some(text),
+                Ok(VoiceMsg::SessionFinal(text)) => {
                     final_text = Some(text);
                     break;
                 }
@@ -416,6 +452,7 @@ mod tests {
             }
         }
         assert_eq!(partial.as_deref(), Some("hello"));
+        assert_eq!(turn_text.as_deref(), Some("hello world"));
         assert_eq!(final_text.as_deref(), Some("hello world"));
         let audio_bytes = server.join().expect("server thread");
         assert_eq!(audio_bytes, 160 * 2, "one captured frame as i16 LE");

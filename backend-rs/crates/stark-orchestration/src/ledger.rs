@@ -449,7 +449,7 @@ mod tests {
         let reopened = FileCommandLedger::open(&path).unwrap();
         assert_eq!(
             reopened.lookup("c1", "cmd-1", 11),
-            CommandLookup::Replay(receipt("r1"))
+            CommandLookup::Pending(receipt("r1"))
         );
         assert_eq!(reopened.lookup("c1", "cmd-1", 12), CommandLookup::Mismatch);
         assert_eq!(reopened.lookup("c1", "cmd-other", 11), CommandLookup::New);

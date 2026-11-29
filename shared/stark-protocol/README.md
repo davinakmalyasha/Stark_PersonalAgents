@@ -8,7 +8,8 @@ wasm). This crate owns **types only**:
 - stable id newtypes and the explicit `ThreadId`;
 - replay cursors and the pure `RunRecoveryMachine`;
 - the typed `CanvasDocument`;
-- `AppState` / usage DTOs.
+- `AppState` / usage DTOs;
+- the session inbox contract (`Delivery`, `RunInput`, optional prompt id).
 
 It has no runtime, no I/O, no `rune`, no `axum`, and no path dependencies. The
 guardrail test enforces that.
@@ -24,6 +25,8 @@ guardrail test enforces that.
 5. Backend owns durable truth. The UI owns interaction state and projections.
 6. `ThreadId` is captured at render time. Card order or "currently open" is
    never a target.
+7. A prompt's inbox id becomes its user-message id. Delivery writes the message
+   and acknowledges the inbox row in one transaction.
 
 ## Envelope
 

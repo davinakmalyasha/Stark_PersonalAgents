@@ -57,14 +57,6 @@ pub(crate) async fn inbox_loop(state: ServerState, shutdown: CancellationToken) 
                     continue;
                 }
             };
-            if !state
-                .store
-                .claim_input(&input.id, "inbox")
-                .await
-                .unwrap_or(false)
-            {
-                continue;
-            }
             let command = command_from_input(&chat_id, &input, &target);
             match start_run(&state, command).await {
                 Ok(receipt) => {
@@ -78,11 +70,8 @@ pub(crate) async fn inbox_loop(state: ServerState, shutdown: CancellationToken) 
                         "inbox started a run"
                     );
                 }
-                Err(StartRunError::AlreadyRunning { .. }) => {
-                    let _ = state.store.release_input(&input.id).await;
-                }
+                Err(StartRunError::AlreadyRunning { .. }) => {}
                 Err(StartRunError::Http(status, body)) if status == 429 || status == 503 => {
-                    let _ = state.store.release_input(&input.id).await;
                     tracing::debug!("inbox waiting for admission: {body}");
                 }
                 Err(error) => {

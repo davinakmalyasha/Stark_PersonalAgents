@@ -585,6 +585,8 @@ mod tests {
             claim_with_command(&runs, command_claim(11, receipt("run-2"))),
             Err(ClaimError::Replay(Box::new(original.clone())))
         );
+        // Production marks the command admitted when the run future is live.
+        runs.admit_command("chat-a", "cmd-1").unwrap();
         // The record outlives the run, so a retry after completion is still a replay.
         runs.finish("chat-a", None);
         assert_eq!(

@@ -619,6 +619,7 @@ fn signal_open() -> bool {
     false
 }
 
+#[cfg(windows)]
 fn single_instance() -> Option<InstanceGuard> {
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
     use windows_sys::Win32::System::Threading::CreateMutexW;

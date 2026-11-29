@@ -1,21 +1,15 @@
 # macOS app bundle gate. Builds the Rune UI, launcher and bundled server on a
 # clean Apple-silicon runner, signs ad-hoc unless Developer ID secrets are
 # present, and uploads the DMG. Notarization is opt-in through repository
-# secrets and never runs on pull requests from forks.
+# secrets.
+#
+# Manual only for now: GitHub cancels the macOS job before any step on this
+# repository (runner/minutes unavailable), so automatic PR checks would be
+# misleading. Run this workflow once a macOS runner is enabled.
 name: macos-desktop
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - "desktop-rune/**"
-      - "backend-rs/crates/stark-voice/**"
-      - ".github/workflows/macos-desktop.yml"
-  pull_request:
-    paths:
-      - "desktop-rune/**"
-      - "backend-rs/crates/stark-voice/**"
-      - ".github/workflows/macos-desktop.yml"
 
 jobs:
   build:

@@ -547,6 +547,7 @@ pub fn start_queue_send(thread: &mut RuneTranscriptState, prompt: String) -> boo
     }
     let host = thread.api_host.clone();
     let port = thread.api_port;
+    let id = crate::stream::next_message_id();
     let (tx, rx) = std::sync::mpsc::channel();
     thread.queue.send_inbox = Some(rx);
     thread.queue.pending_send = Some(prompt.clone());
@@ -558,11 +559,11 @@ pub fn start_queue_send(thread: &mut RuneTranscriptState, prompt: String) -> boo
     });
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::spawn(move || {
-        let _ = tx.send(queue_steer(&host, port, &chat_id, &prompt));
+        let _ = tx.send(queue_steer(&host, port, &chat_id, &id, &prompt));
     });
     #[cfg(target_arch = "wasm32")]
     wasm_bindgen_futures::spawn_local(async move {
-        let ok = crate::transport::fetch_steer(&chat_id, &prompt).await;
+        let ok = crate::transport::fetch_steer(&chat_id, &id, &prompt).await;
         let _ = tx.send(if ok {
             Ok(())
         } else {
@@ -575,8 +576,8 @@ pub fn start_queue_send(thread: &mut RuneTranscriptState, prompt: String) -> boo
 const NEED_SAVED_CHAT: &str = "Open a saved chat before queueing a prompt.";
 
 #[cfg(not(target_arch = "wasm32"))]
-fn queue_steer(host: &str, port: u16, chat_id: &str, prompt: &str) -> Result<(), String> {
-    if crate::transport::post_steer(host, port, chat_id, prompt) {
+fn queue_steer(host: &str, port: u16, chat_id: &str, id: &str, prompt: &str) -> Result<(), String> {
+    if crate::transport::post_steer(host, port, chat_id, id, prompt) {
         Ok(())
     } else {
         Err("The run did not accept the prompt.".to_string())
@@ -689,17 +690,38 @@ fn parse_queue(value: &serde_json::Value) -> Vec<QueueItem> {
         .map(|items| {
             items
                 .iter()
+                .filter(|item| {
+                    // Durable inbox rows also carry notices; the queue shows
+                    // prompts only.
+                    item.get("kind")
+                        .and_then(serde_json::Value::as_str)
+                        .is_none_or(|kind| matches!(kind, "prompt" | "steering" | "follow_up"))
+                })
                 .filter_map(|item| {
-                    let text = item.get("text")?.as_str()?.trim().to_string();
+                    let text = item
+                        .get("text")
+                        .or_else(|| item.get("body"))?
+                        .as_str()?
+                        .trim()
+                        .to_string();
                     if text.is_empty() {
                         return None;
                     }
-                    Some(QueueItem {
-                        kind: item
-                            .get("kind")
+                    let delivery = item
+                        .get("delivery")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    let kind = if delivery == "queue" {
+                        "follow_up"
+                    } else if delivery == "steer" {
+                        "steering"
+                    } else {
+                        item.get("kind")
                             .and_then(serde_json::Value::as_str)
                             .unwrap_or("steering")
-                            .to_string(),
+                    };
+                    Some(QueueItem {
+                        kind: kind.to_string(),
                         text,
                     })
                 })

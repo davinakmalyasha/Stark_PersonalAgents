@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use serde_json::{Value, json};
-use stark_contract::{AppState, Delta, ServerEvent};
+use stark_contract::{AppState, Delta, RunInput, ServerEvent};
 use stark_providers::{
     ChatMessage, EventStream, ImagePart, Provider, ProviderEvent, ProviderSession, ToolCall,
     pricing_for,
@@ -246,8 +246,8 @@ pub struct RunContext {
     pub questions: Arc<QuestionBroker>,
     pub tx: broadcast::Sender<ServerEvent>,
     pub latest: Arc<Mutex<Option<AppState>>>,
-    pub steering: Arc<Mutex<VecDeque<String>>>,
-    pub follow_up: Arc<Mutex<VecDeque<String>>>,
+    pub steering: Arc<Mutex<VecDeque<RunInput>>>,
+    pub follow_up: Arc<Mutex<VecDeque<RunInput>>>,
     pub checkpoint: Option<Arc<Checkpoint>>,
     pub cancel: CancellationToken,
     /// Effective agent configuration resolved from `.deep_agents/config`.
@@ -792,25 +792,49 @@ async fn run_agent_inner(
     {
         rollout_trace::record_system(&ctx.store, writer, &ctx.chat_id, update).await;
     }
+    let run_id = ctx
+        .checkpoint
+        .as_ref()
+        .map(|checkpoint| checkpoint.run_id().to_string())
+        .unwrap_or_default();
+    let prompt_id = ctx
+        .checkpoint
+        .as_ref()
+        .and_then(|checkpoint| checkpoint.prompt_id());
     if !is_internal_followup(&prompt) {
-        let user_message_id = ctx
-            .store
-            .append_message(&ctx.chat_id, "user", &prompt, false)
-            .await?;
-        if let Some(checkpoint) = &ctx.checkpoint {
-            checkpoint.set_user_message(&user_message_id);
-        }
-        ctx.store
-            .append_session_entry_for(
-                &ctx.workspace_id,
-                &ctx.workspace,
-                &ctx.chat_id,
-                json!({"type": "message", "role": "user", "content": prompt.clone()}),
+        let user_message_id = if let Some(prompt_id) = prompt_id.as_deref() {
+            ctx.store
+                .deliver_input(prompt_id, &run_id, "user", &prompt, false, None)
+                .await?
+        } else {
+            Some(
+                ctx.store
+                    .append_message(&ctx.chat_id, "user", &prompt, false)
+                    .await?,
             )
-            .await?;
-        if let Some(writer) = rollout.as_mut() {
-            rollout_trace::record_user(&ctx.store, writer, &ctx.chat_id, &prompt).await;
+        };
+        if let Some(user_message_id) = user_message_id.as_deref() {
+            if let Some(checkpoint) = &ctx.checkpoint {
+                checkpoint.set_user_message(user_message_id);
+            }
+            ctx.store
+                .append_session_entry_for(
+                    &ctx.workspace_id,
+                    &ctx.workspace,
+                    &ctx.chat_id,
+                    json!({"type": "message", "role": "user", "content": prompt.clone()}),
+                )
+                .await?;
+            if let Some(writer) = rollout.as_mut() {
+                rollout_trace::record_user(&ctx.store, writer, &ctx.chat_id, &prompt).await;
+            }
+            ctx.emit(
+                "inbox.delivered",
+                json!({"chat_id": ctx.chat_id, "inbox_id": user_message_id, "delivery": "opening"}),
+            );
         }
+    } else if let Some(prompt_id) = prompt_id.as_deref() {
+        let _ = ctx.store.deliver_internal_input(prompt_id, &run_id).await;
     }
 
     let workspace_label = ctx.workspace.to_string_lossy().to_string();
@@ -990,24 +1014,37 @@ async fn run_agent_inner(
         // the task is done or the user cancels.
 
         let steering_message = { ctx.steering.lock().unwrap().pop_front() };
-        if let Some(message) = steering_message {
-            messages.push(ChatMessage::user(&message));
-            let _ = ctx
+        if let Some(input) = steering_message {
+            let delivered = ctx
                 .store
-                .append_session_entry_for(
-                    &ctx.workspace_id,
-                    &ctx.workspace,
-                    &ctx.chat_id,
-                    json!({
-                        "type": "message",
-                        "role": "user",
-                        "content": message,
-                    }),
-                )
-                .await;
-            if let Some(writer) = rollout.as_mut() {
-                rollout_trace::record_user(&ctx.store, writer, &ctx.chat_id, &message).await;
+                .deliver_input(&input.id, &run_id, "user", &input.text, false, None)
+                .await
+                .ok()
+                .flatten()
+                .is_some();
+            if delivered {
+                let _ = ctx
+                    .store
+                    .append_session_entry_for(
+                        &ctx.workspace_id,
+                        &ctx.workspace,
+                        &ctx.chat_id,
+                        json!({
+                            "type": "message",
+                            "role": "user",
+                            "content": input.text,
+                        }),
+                    )
+                    .await;
+                if let Some(writer) = rollout.as_mut() {
+                    rollout_trace::record_user(&ctx.store, writer, &ctx.chat_id, &input.text).await;
+                }
+                ctx.emit(
+                    "inbox.delivered",
+                    json!({"chat_id": ctx.chat_id, "inbox_id": input.id, "delivery": "steer"}),
+                );
             }
+            messages.push(ChatMessage::user(&input.text));
         }
 
         // Recompute per turn so `tool_search` can enable deferred MCP tools.
@@ -1551,30 +1588,43 @@ async fn run_agent_inner(
                 }
             }
             let next_follow_up = ctx.follow_up.lock().unwrap().pop_front();
-            if let Some(follow_up) = next_follow_up {
+            if let Some(input) = next_follow_up {
                 if !final_text.is_empty() {
                     messages.push(ChatMessage::assistant(&final_text));
                 }
-                if !is_internal_followup(&follow_up) {
-                    let user_id = ctx
-                        .store
-                        .append_message(&ctx.chat_id, "user", &follow_up, false)
-                        .await?;
+                let internal = is_internal_followup(&input.text);
+                let delivered = if internal {
+                    ctx.store
+                        .deliver_internal_input(&input.id, &run_id)
+                        .await
+                        .unwrap_or(false)
+                } else {
+                    ctx.store
+                        .deliver_input(&input.id, &run_id, "user", &input.text, false, None)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some()
+                };
+                if delivered && !internal {
                     ctx.store
                         .append_session_entry_for(
                             &ctx.workspace_id,
                             &ctx.workspace,
                             &ctx.chat_id,
-                            json!({"type": "message", "role": "user", "content": follow_up.clone()}),
+                            json!({"type": "message", "role": "user", "content": input.text}),
                         )
                         .await?;
                     if let Some(writer) = rollout.as_mut() {
-                        rollout_trace::record_user(&ctx.store, writer, &ctx.chat_id, &follow_up)
+                        rollout_trace::record_user(&ctx.store, writer, &ctx.chat_id, &input.text)
                             .await;
                     }
-                    let _ = user_id;
+                    ctx.emit(
+                        "inbox.delivered",
+                        json!({"chat_id": ctx.chat_id, "inbox_id": input.id, "delivery": "queue"}),
+                    );
                 }
-                messages.push(ChatMessage::user(&follow_up));
+                messages.push(ChatMessage::user(&input.text));
                 state.active_node = "agent".to_string();
                 state.outputs = json!({});
                 state.state_version += 1;
@@ -3217,7 +3267,7 @@ pub(crate) fn child_context(
     ctx: &RunContext,
     child_id: &str,
     name: &str,
-    steering: Arc<Mutex<VecDeque<String>>>,
+    steering: Arc<Mutex<VecDeque<RunInput>>>,
     cancel: CancellationToken,
 ) -> (RunContext, Arc<Mutex<Option<AppState>>>) {
     child_context_with_access(
@@ -3238,7 +3288,7 @@ pub(crate) fn child_context_with_access(
     name: &str,
     access: crate::FileAccess,
     workspace: PathBuf,
-    steering: Arc<Mutex<VecDeque<String>>>,
+    steering: Arc<Mutex<VecDeque<RunInput>>>,
     cancel: CancellationToken,
 ) -> (RunContext, Arc<Mutex<Option<AppState>>>) {
     let (tx, _) = broadcast::channel(64);

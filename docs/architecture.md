@@ -9,6 +9,8 @@ Stark is two Rust programs and one shared HTTP contract:
 
 - **Rune UI** (`desktop-rune`) — native desktop app and wasm browser app.
 - **Stark server** (`backend-rs`) — agent runtime, tools, persistence, API.
+- **Shared protocol** (`shared/stark-protocol`) — wire types, ids, cursors,
+  the pure run-recovery machine and the typed canvas document.
 - **Transport** — JSON + SSE over `http://127.0.0.1:8124` by default.
 
 There is no legacy web client, desktop wrapper, non-Rust backend, or
@@ -123,39 +125,95 @@ execute in the project's explicit **work folder**. A project owns member slots
 planner state, per-run usage, and a durable message/event log. The runner is
 capacity-aware (per-slot and `max_parallel`), retries failed items, blocks the
 project when retries are exhausted, and creates a fresh plan copy for each
-repeat cycle while keeping prior cycles visible. See
-[`group-projects.md`](group-projects.md) for the lifecycle and API.
+repeat cycle while keeping prior cycles visible. Owner/team messages are leased
+to the worker and acknowledged with the item result, so a failed attempt does
+not lose them. See [`group-projects.md`](group-projects.md) for the lifecycle
+and API.
 
 ### Run transport
 
 1. `POST /api/chats/{chat_id}/run` starts a run and returns
-   `{accepted, chat_id, run_id, after_seq}`.
+   `{accepted, chat_id, run_id, after_seq}`. The body carries a stable
+   `command_id` and may carry an `id` (the prompt/message id) and a `delivery`
+   (`steer`/`queue`). Retrying the same id and payload returns the original
+   admission instead of starting a second run or writing a second user message.
+   A prompt that arrives while the chat is busy is admitted to the durable
+   inbox when it names a `delivery`, instead of returning `409`.
 2. `GET /api/chats/{chat_id}/events` is the live feed. It starts with
    `server.connected` and ends with a terminal `done`.
 3. `GET /api/chats/{chat_id}/log?after=&follow=1` is the durable replay log.
    Durable events carry `durable.seq`; replay ends with `log.synced`.
-4. `POST /api/steer` adds a message to an active run.
+4. `POST /api/steer` and `POST /api/followup` write a durable inbox row first,
+   then attach it to the live run. If nothing is running, the inbox loop starts
+   a run from it.
 5. `POST /api/abort` cancels the run.
 6. `GET /api/state?chat_id=` returns live `AppState`.
 7. `GET /api/runs/active?chat_id=` is the source of truth after a feed closes.
+8. `GET /api/chats/{chat_id}/inbox` lists queued prompts/notices;
+   `DELETE /api/chats/{chat_id}/inbox/{id}` cancels one; and
+   `GET /api/chats/{chat_id}/messages/{id}` is the delivery receipt.
 
 A live `done` is terminal. EOF is not success: the client checks the active-run
 endpoint, rebuilds completed items from `/log` when still active, then resumes
 `/events`. Live `evt_...` ids are never used as cursors; only `durable.seq` is.
 
+The shared protocol fixes the recovery order:
+
+```text
+after_seq floor
+  -> server.connected watermark
+  -> durable catch-up (exclusive cursor)
+  -> buffered live handoff (deduped by durable seq)
+  -> terminal reconciliation (/api/state when no terminal frame arrived)
+```
+
+`stark_protocol::RunRecoveryMachine` is the executable version of that order.
+Admission registers the live receiver before returning `202`, and a retried
+`command_id` replays the original admission from the durable ledger
+(`.deep_agents/command_ledger.json`). The ledger is written before the `202`;
+a failed write refuses the run. It is bounded to 256 records. A command stays
+`pending` until its run future exists. Startup recovery admits it when the
+checkpoint manifest is present; if a queued `chat_inbox` row carries the
+command it is resumed by the inbox loop; only a pending command with neither
+becomes `abandoned`.
+
+### Session inbox
+
+`chat_inbox` in `chats.db` is the durable unit for every prompt that is not an
+agent-mailbox message. A row has `id`, `chat_id`, `kind` (`prompt`/`notice`),
+`delivery` (`steer`/`queue`), `status` (`queued`/`delivering`/`delivered`/`cancelled`), body, metadata, `command_id` and `run_id`.
+
+The row id becomes the user message id. Delivery inserts the message and marks
+the row delivered in one transaction, so a crash cannot write a prompt twice
+or lose it. A steer is taken at the next model step; a queue item is taken at
+the turn end. A notice (`[GROUP RESULT]`, Code Mode restart, canvas wake) is marked
+delivered without adding a chat message, matching the existing hidden
+wake prompts. `inbox_loop` starts a run for any chat with a queued row and no
+live run; a full run cap or a restart only delays it.
+
+Events: `inbox.enqueued` when a live run takes a row, `inbox.delivered` when
+the prompt becomes a message, and `inbox.cancelled` from the delete route.
+The inbox list and the message-by-id route are the client's receipt check.
+Delivered/cancelled rows are pruned after 30 days; the message is the record.
+
 ## Backend crates
 
 | Crate | Responsibility |
 |---|---|
-| `stark-server` | Axum routes, SSE, run admission, pairing, static-free API |
+| `stark-server` | Axum routes, SSE, pairing, composition root |
+| `stark-orchestration` | Admission, live-run registry, terminal supervisor, durable command ledger |
 | `stark-core` | Agent loop, delegation, compaction, rollout traces, workspaces |
 | `stark-providers` | OpenAI-compatible streaming, retries, tool-call deltas |
 | `stark-tools` | Tool dispatch, inventory, skills, MCP, search, browser, retention |
 | `stark-store` | SQLite, JSONL sessions, rollout logs, snapshots, backups |
 | `stark-policy` | Approval policy and command rules |
 | `stark-sandbox` | Process containment, secrets, network policy |
-| `stark-contract` | Tool-spec schema and contract validation |
+| `stark-contract` | Tool-spec schema and compatibility re-exports of the shared wire types |
 | `stark-voice` | Native STT/TTS and voice capture |
+
+`stark-contract` depends on `shared/stark-protocol`; the dependency is
+one-way and guardrail-tested. Backend crates never depend on `desktop-rune`,
+`stark-rune-*`, `stark-theme`, `stark-kit` or Rune.
 
 The server owns one harness root. It fails closed when `STARK_HARNESS_ROOT` is
 unset. Provider routing and per-agent configuration live under
@@ -228,6 +286,28 @@ groups.
 
 The builder contract is documented in `docs/agent-builder-api.md` and
 `backend-rs/specs/agent-def.schema.json`.
+
+### Durable agents
+
+`agent_messages` is the durable mailbox. A run leases up to 20 unconsumed
+messages for two hours, builds its prompt, and `finish_with_ack` records the
+terminal result and acknowledges the leased messages in one transaction. A
+crash before that leaves the lease to expire, so the messages are recoverable
+instead of lost. A follow-up delivered during the run still flips the agent
+back to `queued`; a second supervisor cannot take a live lease.
+
+A child result is delivered the same way: `notify_parent` writes the
+`[AGENT RESULT]` row and queues the parent in one transaction. There is no
+separate in-memory wake, so a result cannot be acknowledged before the parent
+has accepted it. An interrupted agent with unconsumed mail is claimable on the
+next tick, which lets delegation resume after a restart.
+
+### Schedules
+
+A due schedule is claimed by moving it to `queued`; startup puts every
+`queued` row back to `scheduled`, so a crash cannot wedge an occurrence. The
+dispatcher only advances `next_run_at` after admission returns a live run; a
+full run cap releases the claim and retries on the next tick.
 
 ### Code Mode
 
@@ -414,6 +494,12 @@ view, and rows older than 90 days are pruned at store open.
 - The server binds loopback by default. Remote access requires the pairing
   token; non-loopback API calls are guarded before dispatch.
 - A harness lock prevents two servers from owning the same data root.
+- `STARK_WORKTREES=required` fails closed: if isolation cannot be created, the
+  spawn aborts instead of granting live-tree writes. `auto` may fall back with
+  a visible note; `off` edits the live tree by explicit choice.
+- `STARK_MAX_CONCURRENT_RUNS` is read once by `stark-orchestration`. Default
+  `10`; `0` means unlimited. The same limit drives admission and the
+  `/api/health` and cloud status payloads.
 
 ## Voice
 
@@ -455,6 +541,7 @@ tasks, not part of the Stark application stack.
 ```text
 backend-rs/        Rust server and all backend crates
 desktop-rune/      Rune native/wasm UI, launcher, packaging
+shared/stark-protocol/  Wire contract shared by both programs
 docs/              this architecture reference only
 scripts/           operational deploy and release helpers
 .github/           Rust/Rune validation and release workflows

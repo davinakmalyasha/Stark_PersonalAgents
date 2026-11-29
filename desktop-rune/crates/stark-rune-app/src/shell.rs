@@ -3311,9 +3311,12 @@ fn apply_server(s: &mut ShellState, profile: &crate::servers::ServerProfile) {
     let port = profile.port;
     crate::rune_transcript::set_api_endpoint(&host, port);
     // Capture workers upload to the old endpoint; stop them before their
-    // state is dropped.
-    s.presence.screen_share.stop();
-    s.presence.live_screen = false;
+    // state is dropped. The web presence has no native screen share.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        s.presence.screen_share.stop();
+        s.presence.live_screen = false;
+    }
     s.transcript.voice.stop_capture();
     s.personal.voice.stop_capture();
     s.canvas.voice.stop_capture();

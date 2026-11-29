@@ -14,6 +14,8 @@
 //! The delta fold lives in [`crate::stream_accum`]; this module routes frames
 //! and owns the live row's lifecycle.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use serde_json::Value;
 
 use crate::chats::ChatAttachment;
@@ -32,6 +34,12 @@ pub struct RunRequest {
     pub workspace_kind: String,
     /// Uploaded/restored files (`attachments` in the command body).
     pub attachments: Vec<ChatAttachment>,
+    /// Idempotency key. The same value across a retry makes the server replay
+    /// the original admission instead of starting a second run.
+    pub command_id: String,
+    /// The inbox/user-message id. The server uses it as the durable row id and
+    /// the eventual message id, so a receipt lookup can prove delivery.
+    pub id: String,
 }
 
 impl RunRequest {
@@ -44,8 +52,26 @@ impl RunRequest {
             "workspace_id": self.workspace_id,
             "attachments": self.attachments.iter().map(ChatAttachment::to_json).collect::<Vec<_>>(),
             "workspace_kind": self.workspace_kind,
+            "command_id": self.command_id,
+            "id": self.id,
         })
     }
+}
+
+/// Mint one id for a send action. It is stable for the request object; a new
+/// send mints a new id.
+pub fn next_command_id() -> String {
+    static SEQUENCE: AtomicUsize = AtomicUsize::new(1);
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    format!("cmd_{:x}_{:x}", crate::clock::now_millis(), sequence)
+}
+
+/// The prompt/message id, separate from the idempotency key (OpenCode's inbox
+/// item id is the eventual message id).
+pub fn next_message_id() -> String {
+    static SEQUENCE: AtomicUsize = AtomicUsize::new(1);
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    format!("msg_{:x}_{:x}", crate::clock::now_millis(), sequence)
 }
 
 /// One dispatched SSE frame.
@@ -415,6 +441,8 @@ mod tests {
             workspace_id: "_general".to_string(),
             workspace_kind: "general".to_string(),
             attachments: Vec::new(),
+            command_id: next_command_id(),
+            id: next_message_id(),
         };
         let body = req.to_json();
         for key in [
@@ -425,6 +453,8 @@ mod tests {
             "workspace_id",
             "attachments",
             "workspace_kind",
+            "command_id",
+            "id",
         ] {
             assert!(body.get(key).is_some(), "missing {key}");
         }
@@ -433,6 +463,13 @@ mod tests {
             "chat id belongs in the path, not the body"
         );
         assert_eq!(body["temperature"], serde_json::json!(0.7));
+        let command_id = body["command_id"].as_str().expect("command id");
+        assert!(!command_id.is_empty());
+        assert_eq!(
+            req.to_json()["command_id"].as_str(),
+            Some(command_id),
+            "a retry must send the same idempotency key"
+        );
     }
 
     #[test]

@@ -218,7 +218,7 @@ pub fn open_servers(state: &mut ServersState) {
         .map_or(crate::rune_transcript::DEFAULT_API_PORT, |profile| {
             profile.port
         });
-    state.port = rune::TextEdit::new(&port.to_string());
+    state.port = rune::TextEdit::new(port.to_string());
 }
 
 pub fn close_servers(state: &mut ServersState) {

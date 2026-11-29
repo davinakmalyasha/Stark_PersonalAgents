@@ -166,6 +166,31 @@ impl ScheduleStore {
         Ok(())
     }
 
+    /// Put a queued schedule back for the next tick without advancing its
+    /// recurrence. Used when admission is transiently unavailable.
+    pub async fn release_queued(&self, schedule_id: &str) -> Result<(), StoreError> {
+        sqlx::query(
+            "UPDATE orchestrator_schedules SET status = 'scheduled', updated_at = ? WHERE id = ? AND status = 'queued'",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(schedule_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// A crash between `mark_queued` and `mark_after_run` leaves a schedule
+    /// claimed forever. Startup puts every queued row back.
+    pub async fn recover_queued(&self) -> Result<u64, StoreError> {
+        let result = sqlx::query(
+            "UPDATE orchestrator_schedules SET status = 'scheduled', updated_at = ? WHERE status = 'queued'",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
     pub async fn mark_after_run(&self, record: &ScheduleRecord) -> Result<(), StoreError> {
         let now = Utc::now();
         let next = next_after(now, &record.recurrence);
@@ -325,6 +350,40 @@ mod tests {
         assert_eq!(store.list("chat").await.unwrap()[0].status, "scheduled");
         store.cancel(&record.id).await.unwrap();
         assert!(store.list("chat").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn queued_schedules_are_released_and_recovered() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ScheduleStore::open(dir.path()).await.unwrap();
+        let at = (Utc::now() - chrono::Duration::seconds(1)).to_rfc3339();
+        let record = store
+            .create(ScheduleRecord {
+                id: String::new(),
+                chat_id: "chat".to_string(),
+                workspace_id: "_general".to_string(),
+                workspace_path: String::new(),
+                scope: "orchestrator".to_string(),
+                role: Some("Orchestrator".to_string()),
+                model: "mock".to_string(),
+                temperature: 0.0,
+                name: "check".to_string(),
+                prompt: "check now".to_string(),
+                next_run_at: at,
+                recurrence: "daily".to_string(),
+                status: String::new(),
+            })
+            .await
+            .unwrap();
+        store.mark_queued(&record.id).await.unwrap();
+        assert!(store.due(10).await.unwrap().is_empty());
+        // A transient admission failure gives the occurrence back.
+        store.release_queued(&record.id).await.unwrap();
+        assert_eq!(store.due(10).await.unwrap().len(), 1);
+        // A crash between queue and run is recovered at startup.
+        store.mark_queued(&record.id).await.unwrap();
+        assert_eq!(store.recover_queued().await.unwrap(), 1);
+        assert_eq!(store.due(10).await.unwrap().len(), 1);
     }
 
     #[test]

@@ -386,7 +386,7 @@ fn run_agent_op_native(host: &str, port: u16, op: AgentOp) -> AgentThreadMsg {
                 host,
                 port,
                 "POST",
-                &format!("/agents/{agent_id}/message"),
+                &format!("/api/agents/{agent_id}/message"),
                 &serde_json::json!({ "message": message }),
             );
             AgentThreadMsg::Op(match r {
@@ -420,7 +420,7 @@ fn run_agent_op_native(host: &str, port: u16, op: AgentOp) -> AgentThreadMsg {
                 host,
                 port,
                 "POST",
-                &format!("/agents/{agent_id}/cancel"),
+                &format!("/api/agents/{agent_id}/cancel"),
                 &serde_json::Value::Null,
             );
             AgentThreadMsg::Op(AgentOpResult {
@@ -430,12 +430,12 @@ fn run_agent_op_native(host: &str, port: u16, op: AgentOp) -> AgentThreadMsg {
         }
         AgentOp::Merge { agent_id } => {
             // Latest diff first, like `runMerge` (best-effort; merge decides).
-            let _ = crate::transport::get_json(host, port, &format!("/agents/{agent_id}/diff"));
+            let _ = crate::transport::get_json(host, port, &format!("/api/agents/{agent_id}/diff"));
             let r = crate::transport::send_json(
                 host,
                 port,
                 "POST",
-                &format!("/agents/{agent_id}/merge"),
+                &format!("/api/agents/{agent_id}/merge"),
                 &serde_json::Value::Null,
             );
             AgentThreadMsg::Op(match r {
@@ -463,7 +463,7 @@ fn run_agent_op_native(host: &str, port: u16, op: AgentOp) -> AgentThreadMsg {
                 host,
                 port,
                 "POST",
-                &format!("/agents/{agent_id}/discard"),
+                &format!("/api/agents/{agent_id}/discard"),
                 &serde_json::Value::Null,
             );
             AgentThreadMsg::Op(match r {
@@ -494,7 +494,7 @@ fn run_agent_op_native(host: &str, port: u16, op: AgentOp) -> AgentThreadMsg {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn fetch_agents_native(host: &str, port: u16) -> Result<Vec<AgentNode>, String> {
-    match crate::transport::get_json(host, port, "/agents") {
+    match crate::transport::get_json(host, port, "/api/agents") {
         // `fetchAgents` resolves `[]` on error — an empty tree, never a red
         // board for a transient failure.
         Err(_) => Ok(Vec::new()),
@@ -512,7 +512,7 @@ fn fetch_detail_native(
     port: u16,
     agent_id: &str,
 ) -> Result<Option<AgentDetail>, String> {
-    match crate::transport::get_json(host, port, &format!("/agents/{agent_id}")) {
+    match crate::transport::get_json(host, port, &format!("/api/agents/{agent_id}")) {
         Err(e) => Err(e),
         Ok(v) => Ok(AgentDetail::from_json(&v)),
     }
@@ -522,7 +522,7 @@ fn fetch_detail_native(
 async fn run_agent_op_wasm(op: AgentOp) -> AgentThreadMsg {
     match op {
         AgentOp::RefreshList => {
-            AgentThreadMsg::List(match crate::transport::fetch_json("/agents").await {
+            AgentThreadMsg::List(match crate::transport::fetch_json("/api/agents").await {
                 Err(_) => Ok(Vec::new()),
                 Ok(v) => Ok(v
                     .get("agents")
@@ -533,7 +533,7 @@ async fn run_agent_op_wasm(op: AgentOp) -> AgentThreadMsg {
         }
         AgentOp::RefreshDetail { agent_id } | AgentOp::RefreshDiff { agent_id } => {
             AgentThreadMsg::Detail(
-                match crate::transport::fetch_json(&format!("/agents/{agent_id}")).await {
+                match crate::transport::fetch_json(&format!("/api/agents/{agent_id}")).await {
                     Err(e) => Err(e),
                     Ok(v) => Ok(AgentDetail::from_json(&v).map(Box::new)),
                 },
@@ -542,7 +542,7 @@ async fn run_agent_op_wasm(op: AgentOp) -> AgentThreadMsg {
         AgentOp::SendMessage { agent_id, message } => {
             let r = crate::transport::fetch_send(
                 "POST",
-                &format!("/agents/{agent_id}/message"),
+                &format!("/api/agents/{agent_id}/message"),
                 Some(&serde_json::json!({ "message": message })),
             )
             .await;
@@ -573,19 +573,25 @@ async fn run_agent_op_wasm(op: AgentOp) -> AgentThreadMsg {
             })
         }
         AgentOp::Cancel { agent_id } => {
-            let r =
-                crate::transport::fetch_send("POST", &format!("/agents/{agent_id}/cancel"), None)
-                    .await;
+            let r = crate::transport::fetch_send(
+                "POST",
+                &format!("/api/agents/{agent_id}/cancel"),
+                None,
+            )
+            .await;
             AgentThreadMsg::Op(AgentOpResult {
                 notice: None,
                 error: r.err(),
             })
         }
         AgentOp::Merge { agent_id } => {
-            let _ = crate::transport::fetch_json(&format!("/agents/{agent_id}/diff")).await;
-            let r =
-                crate::transport::fetch_send("POST", &format!("/agents/{agent_id}/merge"), None)
-                    .await;
+            let _ = crate::transport::fetch_json(&format!("/api/agents/{agent_id}/diff")).await;
+            let r = crate::transport::fetch_send(
+                "POST",
+                &format!("/api/agents/{agent_id}/merge"),
+                None,
+            )
+            .await;
             AgentThreadMsg::Op(match r {
                 Err(e) => AgentOpResult {
                     notice: None,
@@ -607,9 +613,12 @@ async fn run_agent_op_wasm(op: AgentOp) -> AgentThreadMsg {
             })
         }
         AgentOp::Discard { agent_id } => {
-            let r =
-                crate::transport::fetch_send("POST", &format!("/agents/{agent_id}/discard"), None)
-                    .await;
+            let r = crate::transport::fetch_send(
+                "POST",
+                &format!("/api/agents/{agent_id}/discard"),
+                None,
+            )
+            .await;
             AgentThreadMsg::Op(match r {
                 Err(e) => AgentOpResult {
                     notice: None,

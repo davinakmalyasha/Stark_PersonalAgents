@@ -1630,9 +1630,7 @@ fn post_run_command(
     loop {
         let outcome = crate::transport::post_json_status(host, port, path, &req.to_json());
         let retryable = match &outcome {
-            Ok(response) => {
-                response.status >= 500 || matches!(response.status, 408 | 425 | 429)
-            }
+            Ok(response) => response.status >= 500 || matches!(response.status, 408 | 425 | 429),
             Err(message) => !message.contains("401"),
         };
         if !retryable || attempt >= 4 {
@@ -1640,7 +1638,12 @@ fn post_run_command(
         }
         let in_inbox = crate::transport::get_json(host, port, &inbox_path)
             .ok()
-            .and_then(|value| value.get("items").and_then(|items| items.as_array()).cloned())
+            .and_then(|value| {
+                value
+                    .get("items")
+                    .and_then(|items| items.as_array())
+                    .cloned()
+            })
             .is_some_and(|items| {
                 items
                     .iter()

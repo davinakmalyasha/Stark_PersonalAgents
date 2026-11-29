@@ -2121,6 +2121,7 @@ pub fn stage_send_prompt_with_attachments(
         workspace_id: s.workspace_id.clone(),
         workspace_kind: s.workspace_kind(),
         attachments: send_attachments,
+        command_id: crate::stream::next_command_id(),
     };
     let workspace_id = s.workspace_id.clone();
     let title = chat_title(&req.prompt);
@@ -3970,7 +3971,7 @@ pub fn start_artifact_undo(s: &mut RuneTranscriptState, row_key: &str, run_id: &
     wasm_bindgen_futures::spawn_local(async move {
         let result = crate::transport::fetch_send(
             "POST",
-            &format!("/runs/{run_id}/undo"),
+            &format!("/api/runs/{run_id}/undo"),
             Some(&serde_json::json!({})),
         )
         .await
@@ -3992,7 +3993,7 @@ pub fn start_artifact_undo(s: &mut RuneTranscriptState, row_key: &str, run_id: &
                 &host,
                 port,
                 "POST",
-                &format!("/runs/{run_id}/undo"),
+                &format!("/api/runs/{run_id}/undo"),
                 &serde_json::json!({}),
             )
             .map(|v| {
@@ -8789,6 +8790,7 @@ mod tests {
             workspace_id: "_general".to_string(),
             workspace_kind: "general".to_string(),
             attachments: Vec::new(),
+            command_id: crate::stream::next_command_id(),
         }
     }
 

@@ -73,12 +73,32 @@ struct RunHandle {
     /// available while the run is still active, so reconnecting clients can
     /// recover the current UI state instead of waiting for the next state event.
     latest: Arc<Mutex<Option<AppState>>>,
+    /// Receiver registered at admission, before the `202` is returned. Events
+    /// emitted between claim and the first `/events` connection stay buffered
+    /// here instead of being dropped for lack of subscribers.
+    initial: Mutex<Option<broadcast::Receiver<ServerEvent>>>,
 }
 
 struct RunAttachment {
     run_id: String,
     receiver: broadcast::Receiver<ServerEvent>,
 }
+
+/// Idempotency record for one client command.
+struct CommandClaim {
+    id: String,
+    fingerprint: u64,
+    started: StartedRun,
+}
+
+struct CommandRecord {
+    fingerprint: u64,
+    started: StartedRun,
+}
+
+/// How many command ids stay replayable. A retry normally happens within
+/// seconds; the bound keeps a long-lived server from growing forever.
+const MAX_COMMAND_RECORDS: usize = 256;
 
 struct RunClaim {
     run_id: String,
@@ -88,6 +108,8 @@ struct RunClaim {
     steering: Arc<Mutex<VecDeque<String>>>,
     follow_up: Arc<Mutex<VecDeque<String>>>,
     workspace_path: String,
+    /// Present when the client supplied a stable `command_id`.
+    command: Option<CommandClaim>,
 }
 
 struct RunManager {
@@ -106,6 +128,10 @@ struct RunManager {
     /// checks it so a delayed follow-up retry cannot start new work while the
     /// store is being closed.
     shutting_down: AtomicBool,
+    /// `(chat_id, command_id)` → the admission response that command produced.
+    commands: DashMap<(String, String), CommandRecord>,
+    /// FIFO order for command eviction.
+    command_order: Mutex<VecDeque<(String, String)>>,
 }
 
 impl Default for RunManager {
@@ -120,6 +146,8 @@ impl Default for RunManager {
                 .unwrap_or(8),
             admission: Mutex::new(()),
             shutting_down: AtomicBool::new(false),
+            commands: DashMap::new(),
+            command_order: Mutex::new(VecDeque::new()),
         }
     }
 }
@@ -129,12 +157,14 @@ impl Default for RunManager {
 const MAX_CACHED_STATES: usize = 128;
 
 /// Why `RunManager::claim` refused. `AlreadyRunning` is per chat; `Limit` is
-/// the machine-wide cap.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// the machine-wide cap; `Replay` is a successful idempotent retry.
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ClaimError {
     AlreadyRunning,
     Limit { max: usize },
     ShuttingDown,
+    Replay(Box<StartedRun>),
+    CommandMismatch,
 }
 
 impl ClaimError {
@@ -145,6 +175,12 @@ impl ClaimError {
                 "Server run limit reached ({max} concurrent runs, STARK_MAX_CONCURRENT_RUNS). Wait for a run to finish and retry."
             ),
             Self::ShuttingDown => "The server is shutting down.".to_string(),
+            Self::Replay(started) => {
+                format!("Command already admitted as run {}.", started.run_id)
+            }
+            Self::CommandMismatch => {
+                "This command_id was already used with a different payload.".to_string()
+            }
         }
     }
 }
@@ -159,6 +195,7 @@ impl RunManager {
             steering,
             follow_up,
             workspace_path,
+            command,
         } = claim;
         let _admission = self
             .admission
@@ -167,12 +204,25 @@ impl RunManager {
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err(ClaimError::ShuttingDown);
         }
+        if let Some(command) = &command {
+            let key = (chat_id.to_string(), command.id.clone());
+            if let Some(record) = self.commands.get(&key) {
+                if record.fingerprint == command.fingerprint {
+                    return Err(ClaimError::Replay(Box::new(record.started.clone())));
+                }
+                return Err(ClaimError::CommandMismatch);
+            }
+        }
         if self.runs.contains_key(chat_id) {
             return Err(ClaimError::AlreadyRunning);
         }
         if self.max_runs > 0 && self.runs.len() >= self.max_runs {
             return Err(ClaimError::Limit { max: self.max_runs });
         }
+        // Register the live receiver before the run can emit. The client has
+        // not opened `/events` yet; without this subscriber, every delta
+        // produced between admission and connection is dropped.
+        let initial = tx.subscribe();
         self.runs.insert(
             chat_id.to_string(),
             RunHandle {
@@ -184,9 +234,52 @@ impl RunManager {
                 started_at: Utc::now().to_rfc3339(),
                 workspace_path,
                 latest,
+                initial: Mutex::new(Some(initial)),
             },
         );
+        if let Some(command) = command {
+            self.remember_command(chat_id, command);
+        }
         Ok(())
+    }
+
+    fn remember_command(&self, chat_id: &str, command: CommandClaim) {
+        let key = (chat_id.to_string(), command.id);
+        self.commands.insert(
+            key.clone(),
+            CommandRecord {
+                fingerprint: command.fingerprint,
+                started: command.started,
+            },
+        );
+        let mut order = self
+            .command_order
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        order.push_back(key);
+        while order.len() > MAX_COMMAND_RECORDS {
+            if let Some(oldest) = order.pop_front() {
+                self.commands.remove(&oldest);
+            }
+        }
+    }
+
+    /// Early idempotency check before routing/audit work. `None` means this
+    /// command is new; `Some(Ok)` is the original admission; `Some(Err)` is a
+    /// reused id with a changed payload.
+    fn replay_command(
+        &self,
+        chat_id: &str,
+        command_id: &str,
+        fingerprint: u64,
+    ) -> Option<Result<StartedRun, ClaimError>> {
+        let key = (chat_id.to_string(), command_id.to_string());
+        let record = self.commands.get(&key)?;
+        if record.fingerprint == fingerprint {
+            Some(Ok(record.started.clone()))
+        } else {
+            Some(Err(ClaimError::CommandMismatch))
+        }
     }
 
     fn finish(&self, chat_id: &str, state: Option<AppState>) {
@@ -308,13 +401,22 @@ impl RunManager {
         self.runs.get(chat_id).map(|handle| handle.tx.subscribe())
     }
 
-    /// Subscribe and capture the run metadata atomically. The receiver is
-    /// created before the caller reads the rollout watermark, so durable and
-    /// live observation cannot miss an append that lands during setup.
+    /// Subscribe and capture the run metadata atomically. The receiver
+    /// registered at admission is consumed first, so events emitted before the
+    /// client connected are replayed; a later attach gets a fresh live view and
+    /// relies on durable replay for the gap.
     fn attach(&self, chat_id: &str) -> Option<RunAttachment> {
-        self.runs.get(chat_id).map(|handle| RunAttachment {
-            run_id: handle.run_id.clone(),
-            receiver: handle.tx.subscribe(),
+        self.runs.get(chat_id).map(|handle| {
+            let receiver = handle
+                .initial
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .take()
+                .unwrap_or_else(|| handle.tx.subscribe());
+            RunAttachment {
+                run_id: handle.run_id.clone(),
+                receiver,
+            }
         })
     }
 
@@ -649,6 +751,10 @@ struct RunRequest {
     /// by workspace kind/path, preserving old clients.
     #[serde(default, alias = "agent_key")]
     agent: String,
+    /// Stable idempotency key. A retry with the same id and payload returns the
+    /// original admission; a different payload is refused.
+    #[serde(default, alias = "commandId")]
+    command_id: Option<String>,
 }
 
 fn default_temperature() -> f64 {
@@ -2301,6 +2407,7 @@ async fn run_group_item(state: ServerState, groups: GroupStore, project_id: Stri
             steering: steering.clone(),
             follow_up: follow_up.clone(),
             workspace_path: workspace.to_string_lossy().to_string(),
+            command: None,
         },
     ) {
         if error == ClaimError::ShuttingDown {
@@ -2645,6 +2752,7 @@ async fn notify_group_origin(
     spawn_follow_up_run(state.clone(), target, message);
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct StartedRun {
     chat_id: String,
     run_id: String,
@@ -2652,6 +2760,25 @@ struct StartedRun {
     route_warning: Option<String>,
     agent_hash: String,
     agent_changed: bool,
+}
+
+/// Stable in-process fingerprint of a run command. `command_id` is excluded so
+/// the same key can detect a changed payload.
+fn command_fingerprint(request: &RunRequest) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    request.prompt.hash(&mut hasher);
+    request.model.hash(&mut hasher);
+    request.temperature.to_bits().hash(&mut hasher);
+    request.workspace_path.hash(&mut hasher);
+    request.workspace_id.hash(&mut hasher);
+    request.chat_id.hash(&mut hasher);
+    request.workspace_kind.hash(&mut hasher);
+    request.agent.hash(&mut hasher);
+    for attachment in &request.attachments {
+        attachment.to_string().hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 enum StartRunError {
@@ -2750,6 +2877,33 @@ Attached files:
     } else {
         request.chat_id.trim().to_string()
     };
+    // A retried command returns before routing, audit, model resolution or
+    // attachment work. The claim below repeats this check under the admission
+    // lock to close the concurrent-first-send race.
+    if let Some(command_id) = request
+        .command_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        match state
+            .runs
+            .replay_command(&chat_id, command_id, command_fingerprint(&request))
+        {
+            Some(Ok(started)) => return Ok(started),
+            Some(Err(ClaimError::CommandMismatch)) => {
+                return Err(StartRunError::Http(
+                    StatusCode::CONFLICT,
+                    json!({
+                        "error": "This command_id was already used with a different payload.",
+                        "code": "command_conflict",
+                    }),
+                ));
+            }
+            Some(Err(_)) => {}
+            None => {}
+        }
+    }
     let workspace = if !request.workspace_path.trim().is_empty() {
         PathBuf::from(request.workspace_path.trim())
     } else if let Ok(Some(path)) = state.store.chat_workspace_path(&chat_id).await
@@ -2898,7 +3052,29 @@ Attached files:
     let follow_up = Arc::new(Mutex::new(VecDeque::new()));
     let run_id = Checkpoint::next_run_id();
     let latest = Arc::new(Mutex::new(None));
-    if let Err(error) = state.runs.claim(
+    // Read the watermark before admission so a duplicate command can return
+    // the exact floor it originally advertised. Replaying a few extra frames
+    // is harmless; a floor that is too high would be lossy.
+    let after_seq = latest_seq(&state.harness_root, &chat_id);
+    let started = StartedRun {
+        chat_id: chat_id.clone(),
+        run_id: run_id.clone(),
+        after_seq,
+        route_warning: route_warning.clone(),
+        agent_hash: agent.definition_hash.clone(),
+        agent_changed,
+    };
+    let command = request
+        .command_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(|id| CommandClaim {
+            id: id.to_string(),
+            fingerprint: command_fingerprint(&request),
+            started: started.clone(),
+        });
+    match state.runs.claim(
         &chat_id,
         RunClaim {
             run_id: run_id.clone(),
@@ -2908,9 +3084,14 @@ Attached files:
             steering: steering.clone(),
             follow_up: follow_up.clone(),
             workspace_path: workspace.to_string_lossy().to_string(),
+            command,
         },
     ) {
-        if error == ClaimError::AlreadyRunning {
+        Ok(()) => {}
+        // Idempotent retry: the original admission is still the answer. No
+        // second run is spawned and no second user message is written.
+        Err(ClaimError::Replay(started)) => return Ok(*started),
+        Err(ClaimError::AlreadyRunning) => {
             let run_id = state.runs.run_id(&chat_id);
             let current_seq = latest_seq(&state.harness_root, &chat_id);
             return Err(StartRunError::AlreadyRunning {
@@ -2919,17 +3100,29 @@ Attached files:
                 current_seq,
             });
         }
-        let status = match error {
-            ClaimError::AlreadyRunning => StatusCode::CONFLICT,
-            ClaimError::Limit { .. } => StatusCode::TOO_MANY_REQUESTS,
-            ClaimError::ShuttingDown => StatusCode::SERVICE_UNAVAILABLE,
-        };
-        return Err(StartRunError::Http(
-            status,
-            json!({"error": error.message()}),
-        ));
+        Err(ClaimError::CommandMismatch) => {
+            return Err(StartRunError::Http(
+                StatusCode::CONFLICT,
+                json!({
+                    "error": "This command_id was already used with a different payload.",
+                    "code": "command_conflict",
+                }),
+            ));
+        }
+        Err(error) => {
+            let status = match &error {
+                ClaimError::Limit { .. } => StatusCode::TOO_MANY_REQUESTS,
+                ClaimError::ShuttingDown => StatusCode::SERVICE_UNAVAILABLE,
+                ClaimError::AlreadyRunning
+                | ClaimError::Replay(_)
+                | ClaimError::CommandMismatch => StatusCode::CONFLICT,
+            };
+            return Err(StartRunError::Http(
+                status,
+                json!({"error": error.message()}),
+            ));
+        }
     }
-    let after_seq = latest_seq(&state.harness_root, &chat_id);
     let checkpoint = Checkpoint::begin_with_run_id(&chat_id, &workspace, run_id.clone());
 
     if workspace != state.harness_root {
@@ -2996,7 +3189,6 @@ Attached files:
     let canvas_chat = chat_id.clone();
     let status_state = state.clone();
     let status_chat = chat_id.clone();
-    let started_chat_id = chat_id.clone();
     let prompt_for_run = prompt;
     tokio::spawn(async move {
         let result = run_agent(ctx, prompt_for_run).await;
@@ -3034,14 +3226,7 @@ Attached files:
         spawn_canvas_notification(canvas_state, canvas_chat, report, status);
     });
 
-    Ok(StartedRun {
-        chat_id: started_chat_id,
-        run_id,
-        after_seq,
-        route_warning,
-        agent_hash: agent.definition_hash.clone(),
-        agent_changed,
-    })
+    Ok(started)
 }
 
 async fn run_command_handler(
@@ -3169,6 +3354,7 @@ fn spawn_follow_up_run_attempt(
             steering: steering.clone(),
             follow_up: follow_up.clone(),
             workspace_path: target.workspace.to_string_lossy().to_string(),
+            command: None,
         },
     ) {
         match error {
@@ -3176,6 +3362,7 @@ fn spawn_follow_up_run_attempt(
                 let _ = state.runs.follow_up(&target.chat_id, &message);
             }
             ClaimError::ShuttingDown => return,
+            ClaimError::Replay(_) | ClaimError::CommandMismatch => {}
             ClaimError::Limit { max } => {
                 const MAX_ADMISSION_RETRIES: u32 = 6;
                 if attempt >= MAX_ADMISSION_RETRIES {
@@ -3493,6 +3680,7 @@ async fn spawn_agent_run(state: ServerState, store: AgentStore, agent: AgentReco
                 steering: steering.clone(),
                 follow_up: follow_up.clone(),
                 workspace_path: target.workspace.to_string_lossy().to_string(),
+                command: None,
             },
         )
         .is_err()
@@ -10142,6 +10330,7 @@ mod tests {
                 attachments: Vec::new(),
                 workspace_kind: "general".to_string(),
                 agent: "hybrid-live".to_string(),
+                command_id: None,
             }),
         )
         .await
@@ -10349,6 +10538,7 @@ mod tests {
                     steering: Arc::new(Mutex::new(VecDeque::new())),
                     follow_up: Arc::new(Mutex::new(VecDeque::new())),
                     workspace_path: "C:/workspace".to_string(),
+                    command: None,
                 },
             )
         };
@@ -10359,6 +10549,124 @@ mod tests {
         assert_eq!(claim("chat-b"), Err(ClaimError::Limit { max: 1 }));
         runs.finish("chat-a", None);
         assert_eq!(claim("chat-b"), Ok(()));
+    }
+
+    #[test]
+    fn admission_buffers_events_before_the_client_attaches() {
+        let runs = RunManager::default();
+        let (tx, _keep) = broadcast::channel(8);
+        runs.claim(
+            "chat-a",
+            RunClaim {
+                run_id: "run-a".to_string(),
+                latest: Arc::new(Mutex::new(None)),
+                cancel: CancellationToken::new(),
+                tx: tx.clone(),
+                steering: Arc::new(Mutex::new(VecDeque::new())),
+                follow_up: Arc::new(Mutex::new(VecDeque::new())),
+                workspace_path: "C:/workspace".to_string(),
+                command: None,
+            },
+        )
+        .unwrap();
+        // The run emits before the client has opened `/events`.
+        tx.send(ServerEvent::new(
+            "delta",
+            json!({"kind": "text", "text": "hello"}),
+        ))
+        .unwrap();
+        let mut attachment = runs.attach("chat-a").expect("run is live");
+        assert_eq!(attachment.run_id, "run-a");
+        let event = attachment.receiver.try_recv().expect("buffered event");
+        assert_eq!(event.event, "delta");
+        // A second attach is live-only; the buffered event is not replayed twice.
+        let mut second = runs.attach("chat-a").expect("run is live");
+        assert!(second.receiver.try_recv().is_err());
+    }
+
+    fn started_run(run_id: &str) -> StartedRun {
+        StartedRun {
+            chat_id: "chat-a".to_string(),
+            run_id: run_id.to_string(),
+            after_seq: 7,
+            route_warning: None,
+            agent_hash: "hash".to_string(),
+            agent_changed: false,
+        }
+    }
+
+    fn command_claim(fingerprint: u64, started: StartedRun) -> CommandClaim {
+        CommandClaim {
+            id: "cmd-1".to_string(),
+            fingerprint,
+            started,
+        }
+    }
+
+    fn claim_with_command(runs: &RunManager, command: CommandClaim) -> Result<(), ClaimError> {
+        let (tx, _keep) = broadcast::channel(8);
+        runs.claim(
+            "chat-a",
+            RunClaim {
+                run_id: command.started.run_id.clone(),
+                latest: Arc::new(Mutex::new(None)),
+                cancel: CancellationToken::new(),
+                tx,
+                steering: Arc::new(Mutex::new(VecDeque::new())),
+                follow_up: Arc::new(Mutex::new(VecDeque::new())),
+                workspace_path: "C:/workspace".to_string(),
+                command: Some(command),
+            },
+        )
+    }
+
+    #[test]
+    fn a_retried_command_replays_the_original_admission() {
+        let runs = RunManager::default();
+        let started = started_run("run-1");
+        assert_eq!(
+            claim_with_command(&runs, command_claim(11, started.clone())),
+            Ok(())
+        );
+        assert_eq!(
+            claim_with_command(&runs, command_claim(11, started_run("run-2"))),
+            Err(ClaimError::Replay(Box::new(started.clone())))
+        );
+        // The record outlives the run, so a retry after completion is still a replay.
+        runs.finish("chat-a", None);
+        assert_eq!(
+            claim_with_command(&runs, command_claim(11, started_run("run-3"))),
+            Err(ClaimError::Replay(Box::new(started)))
+        );
+    }
+
+    #[test]
+    fn reusing_a_command_id_with_a_different_payload_is_refused() {
+        let runs = RunManager::default();
+        assert_eq!(
+            claim_with_command(&runs, command_claim(11, started_run("run-1"))),
+            Ok(())
+        );
+        assert_eq!(
+            claim_with_command(&runs, command_claim(12, started_run("run-2"))),
+            Err(ClaimError::CommandMismatch)
+        );
+    }
+
+    #[test]
+    fn early_command_lookup_returns_the_stored_admission() {
+        let runs = RunManager::default();
+        let started = started_run("run-1");
+        claim_with_command(&runs, command_claim(11, started.clone())).unwrap();
+        assert_eq!(
+            runs.replay_command("chat-a", "cmd-1", 11),
+            Some(Ok(started))
+        );
+        assert_eq!(
+            runs.replay_command("chat-a", "cmd-1", 12),
+            Some(Err(ClaimError::CommandMismatch))
+        );
+        assert!(runs.replay_command("chat-a", "cmd-other", 11).is_none());
     }
 
     #[test]
@@ -10378,6 +10686,7 @@ mod tests {
                     steering: Arc::new(Mutex::new(VecDeque::new())),
                     follow_up: Arc::new(Mutex::new(VecDeque::new())),
                     workspace_path: "C:/workspace".to_string(),
+                    command: None,
                 },
             )
             .unwrap();
@@ -10403,6 +10712,7 @@ mod tests {
                     steering: Arc::new(Mutex::new(VecDeque::new())),
                     follow_up: Arc::new(Mutex::new(VecDeque::new())),
                     workspace_path: "C:/workspace".to_string(),
+                    command: None,
                 },
             )
             .unwrap_err();
@@ -10605,6 +10915,7 @@ mod tests {
                 steering: Arc::new(Mutex::new(VecDeque::new())),
                 follow_up: Arc::new(Mutex::new(VecDeque::new())),
                 workspace_path: "C:/workspace".to_string(),
+                command: None,
             },
         )
         .unwrap();
@@ -10732,6 +11043,7 @@ mod tests {
             attachments: Vec::new(),
             workspace_kind: "general".to_string(),
             agent: "backend".to_string(),
+            command_id: None,
         };
         let _ = run_command_handler(
             State(state.clone()),
@@ -10780,6 +11092,7 @@ mod tests {
             attachments: Vec::new(),
             workspace_kind: "general".to_string(),
             agent: String::new(),
+            command_id: None,
         };
         let _ = run_command_handler(
             State(state.clone()),
@@ -10830,6 +11143,7 @@ mod tests {
                 attachments: Vec::new(),
                 workspace_kind: "general".to_string(),
                 agent: String::new(),
+                command_id: None,
             }),
         )
         .await;
@@ -10881,6 +11195,7 @@ mod tests {
             attachments: Vec::new(),
             workspace_kind: "general".to_string(),
             agent: String::new(),
+            command_id: None,
         };
         let started = run_command_handler(
             State(state.clone()),

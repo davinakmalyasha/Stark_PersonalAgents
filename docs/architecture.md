@@ -9,6 +9,8 @@ Stark is two Rust programs and one shared HTTP contract:
 
 - **Rune UI** (`desktop-rune`) — native desktop app and wasm browser app.
 - **Stark server** (`backend-rs`) — agent runtime, tools, persistence, API.
+- **Shared protocol** (`shared/stark-protocol`) — wire types, ids, cursors,
+  the pure run-recovery machine and the typed canvas document.
 - **Transport** — JSON + SSE over `http://127.0.0.1:8124` by default.
 
 There is no legacy web client, desktop wrapper, non-Rust backend, or
@@ -129,7 +131,9 @@ repeat cycle while keeping prior cycles visible. See
 ### Run transport
 
 1. `POST /api/chats/{chat_id}/run` starts a run and returns
-   `{accepted, chat_id, run_id, after_seq}`.
+   `{accepted, chat_id, run_id, after_seq}`. The body carries a stable
+   `command_id`; retrying the same id and payload returns the original
+   admission instead of starting a second run or writing a second user message.
 2. `GET /api/chats/{chat_id}/events` is the live feed. It starts with
    `server.connected` and ends with a terminal `done`.
 3. `GET /api/chats/{chat_id}/log?after=&follow=1` is the durable replay log.
@@ -143,6 +147,22 @@ A live `done` is terminal. EOF is not success: the client checks the active-run
 endpoint, rebuilds completed items from `/log` when still active, then resumes
 `/events`. Live `evt_...` ids are never used as cursors; only `durable.seq` is.
 
+The shared protocol fixes the recovery order:
+
+```text
+after_seq floor
+  -> server.connected watermark
+  -> durable catch-up (exclusive cursor)
+  -> buffered live handoff (deduped by durable seq)
+  -> terminal reconciliation (/api/state when no terminal frame arrived)
+```
+
+`stark_protocol::RunRecoveryMachine` is the executable version of that order.
+Admission registers the live receiver before returning `202`, and a retried
+`command_id` replays the original admission, so events emitted before the first
+`/events` connection are not dropped. The command ledger is process-local; a
+restart falls back to `after_seq` plus durable replay.
+
 ## Backend crates
 
 | Crate | Responsibility |
@@ -154,8 +174,12 @@ endpoint, rebuilds completed items from `/log` when still active, then resumes
 | `stark-store` | SQLite, JSONL sessions, rollout logs, snapshots, backups |
 | `stark-policy` | Approval policy and command rules |
 | `stark-sandbox` | Process containment, secrets, network policy |
-| `stark-contract` | Tool-spec schema and contract validation |
+| `stark-contract` | Tool-spec schema and compatibility re-exports of the shared wire types |
 | `stark-voice` | Native STT/TTS and voice capture |
+
+`stark-contract` depends on `shared/stark-protocol`; the dependency is
+one-way and guardrail-tested. Backend crates never depend on `desktop-rune`,
+`stark-rune-*`, `stark-theme`, `stark-kit` or Rune.
 
 The server owns one harness root. It fails closed when `STARK_HARNESS_ROOT` is
 unset. Provider routing and per-agent configuration live under
@@ -414,6 +438,9 @@ view, and rows older than 90 days are pruned at store open.
 - The server binds loopback by default. Remote access requires the pairing
   token; non-loopback API calls are guarded before dispatch.
 - A harness lock prevents two servers from owning the same data root.
+- `STARK_WORKTREES=required` fails closed: if isolation cannot be created, the
+  spawn aborts instead of granting live-tree writes. `auto` may fall back with
+  a visible note; `off` edits the live tree by explicit choice.
 
 ## Voice
 
@@ -455,6 +482,7 @@ tasks, not part of the Stark application stack.
 ```text
 backend-rs/        Rust server and all backend crates
 desktop-rune/      Rune native/wasm UI, launcher, packaging
+shared/stark-protocol/  Wire contract shared by both programs
 docs/              this architecture reference only
 scripts/           operational deploy and release helpers
 .github/           Rust/Rune validation and release workflows

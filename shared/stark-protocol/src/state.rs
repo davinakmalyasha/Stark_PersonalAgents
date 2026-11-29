@@ -1,3 +1,7 @@
+//! Run/app state DTOs. These are the payloads carried inside `state` frames and
+//! returned by `/api/state`; field defaults are part of backwards
+//! compatibility with recorded rollouts.
+
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -100,4 +104,21 @@ impl Default for AppState {
 
 fn empty_object() -> Value {
     json!({})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_defaults_are_stable() {
+        let state = AppState::default();
+        assert_eq!(state.selected_temp, 0.7);
+        assert_eq!(state.outputs, serde_json::json!({}));
+        let value = serde_json::to_value(&state).unwrap();
+        assert_eq!(value["selected_temp"], 0.7);
+        assert_eq!(value["state_version"], 0);
+        assert!(value.get("plan").is_none());
+        assert!(value.get("error").is_none());
+    }
 }

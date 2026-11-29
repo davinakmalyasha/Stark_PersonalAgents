@@ -188,7 +188,7 @@ async fn spawn(ctx: &RunContext, store: &AgentStore, args: &Value) -> Result<Str
                         || existing.worktree_state.is_empty()
                         || !std::path::Path::new(&existing.worktree_path).exists())
                 {
-                    let _ = attach_worktree(ctx, store, &existing, &workspace_path).await;
+                    attach_worktree(ctx, store, &existing, &workspace_path).await?;
                 }
                 reused = Some(existing);
             }
@@ -232,7 +232,7 @@ async fn spawn(ctx: &RunContext, store: &AgentStore, args: &Value) -> Result<Str
                     .map_err(|error| error.to_string())?;
                 let access = requested_access(args, &spec, current.depth + 1);
                 if access == crate::FileAccess::Worktree {
-                    let _ = attach_worktree(ctx, store, &agent, &workspace_path).await;
+                    attach_worktree(ctx, store, &agent, &workspace_path).await?;
                 } else {
                     let _ = store.set_access(&agent.id, access.as_str()).await;
                 }
@@ -297,7 +297,7 @@ async fn spawn(ctx: &RunContext, store: &AgentStore, args: &Value) -> Result<Str
                 .map_err(|error| error.to_string())?;
             let access = requested_access(args, &spec, current.depth + 1);
             if access == crate::FileAccess::Worktree {
-                let _ = attach_worktree(ctx, store, &agent, &parent_workspace).await;
+                attach_worktree(ctx, store, &agent, &parent_workspace).await?;
             } else {
                 let _ = store.set_access(&agent.id, access.as_str()).await;
             }
@@ -486,19 +486,28 @@ fn isolate_agent(
     }
 }
 
+/// The worktree fallback decision, isolated so the `required` invariant is
+/// testable without mutating process-wide environment variables.
+fn worktree_fallback(mode: &str, note: String) -> Result<(crate::FileAccess, String), String> {
+    if mode == "required" {
+        return Err(format!("[WORKTREE REQUIRED] {note}"));
+    }
+    Ok((crate::FileAccess::Write, note))
+}
+
 async fn attach_worktree(
     ctx: &RunContext,
     store: &AgentStore,
     agent: &AgentRecord,
     workspace: &std::path::Path,
-) -> (crate::FileAccess, String) {
+) -> Result<(crate::FileAccess, String), String> {
     let mode = worktree_policy();
     if mode == "off" {
         let _ = store.set_access(&agent.id, "write").await;
-        return (
+        return Ok((
             crate::FileAccess::Write,
             "worktrees disabled (STARK_WORKTREES=off); editing live tree".to_string(),
-        );
+        ));
     }
     match isolate_agent(ctx.store.harness_root(), workspace, &agent.id) {
         Ok((info, _)) => {
@@ -522,24 +531,21 @@ async fn attach_worktree(
             let _ = store
                 .set_worktree_state(&agent.id, "active", &json!({}), "")
                 .await;
-            (
+            Ok((
                 crate::FileAccess::Worktree,
                 format!(
                     "isolated in worktree branch={} path={}",
                     info.branch,
                     info.path.display()
                 ),
-            )
+            ))
         }
         Err(note) => {
-            if mode == "required" {
-                return (
-                    crate::FileAccess::Write,
-                    format!("[WORKTREE REQUIRED] {note}"),
-                );
-            }
-            let _ = store.set_access(&agent.id, "write").await;
-            (crate::FileAccess::Write, note)
+            // `required` must never degrade into live-tree writes. Returning
+            // an error aborts the spawn; the old fallback granted `Write`.
+            let (access, note) = worktree_fallback(&mode, note)?;
+            let _ = store.set_access(&agent.id, access.as_str()).await;
+            Ok((access, note))
         }
     }
 }
@@ -974,5 +980,17 @@ mod tests {
         .await;
         assert!(result.is_error);
         assert!(result.content.contains("only the orchestrator"));
+    }
+
+    #[test]
+    fn required_worktrees_fail_closed_instead_of_granting_writes() {
+        let required = worktree_fallback("required", "not a git repository".to_string());
+        let error = required.expect_err("required must abort the spawn");
+        assert!(error.contains("[WORKTREE REQUIRED]"), "{error}");
+        assert!(error.contains("not a git repository"), "{error}");
+
+        let automatic = worktree_fallback("auto", "not a git repository".to_string())
+            .expect("auto may fall back");
+        assert_eq!(automatic.0, crate::FileAccess::Write);
     }
 }

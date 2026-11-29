@@ -1810,6 +1810,7 @@ mod tests {
             workspace_id: "_general".to_string(),
             workspace_kind: "general".to_string(),
             attachments: Vec::new(),
+            command_id: crate::stream::next_command_id(),
         };
         let command =
             post_json_status("127.0.0.1", port, "/api/chats/c1/run", &req.to_json()).unwrap();

@@ -1101,7 +1101,7 @@ fn vocabulary_card<S: SettingsHost + 'static>(s: &SettingsState) -> El {
         );
     }
     let count = s.live.vocabulary.len();
-    let read = count.min(64);
+    let read = count.min(128);
     let detail = if count == 0 {
         "One term per line. Names and jargon Parakeet should spell right; an optional `|` adds sounds-like spellings (comma-separated).".to_string()
     } else if s.live.vocabulary_boost == crate::prefs::VocabularyBoost::Off {

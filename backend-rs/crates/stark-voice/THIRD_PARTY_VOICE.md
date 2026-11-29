@@ -21,7 +21,7 @@ The release bundle contains or links the following components. Keep this file, t
 ## transcribe.cpp / Parakeet Unified English
 
 - Engine: https://github.com/handy-computer/transcribe.cpp
-  (Anomaly's pinned fork `60bed89dab84f7c1fddc3a17ad7fa8a27ddfba19`)
+  (Anomaly's pinned fork `762cd9f9df42975a91a2690012fa12c3f34d2528`)
 - Engine license: MIT
 - Model: NVIDIA `parakeet-unified-en-0.6b`, Q8_0 GGUF conversion by
   handy-computer, 731,357,568 bytes

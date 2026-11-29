@@ -588,6 +588,7 @@ fn run_options(vocabulary: &Vocabulary) -> RunOptions {
             ParakeetVocabularyOptions {
                 boost: Some(bias.boost),
                 sounds_like: bias.sounds_like,
+                contextual_terms: bias.contextual_terms,
             },
         ));
     }
@@ -662,6 +663,7 @@ mod tests {
         };
         assert_eq!(bias.boost, Some(4.0));
         assert_eq!(bias.sounds_like, [(0, "open code".to_string())]);
+        assert!(bias.contextual_terms.is_empty());
     }
 
     #[test]

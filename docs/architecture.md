@@ -134,16 +134,24 @@ and API.
 
 1. `POST /api/chats/{chat_id}/run` starts a run and returns
    `{accepted, chat_id, run_id, after_seq}`. The body carries a stable
-   `command_id`; retrying the same id and payload returns the original
+   `command_id` and may carry an `id` (the prompt/message id) and a `delivery`
+   (`steer`/`queue`). Retrying the same id and payload returns the original
    admission instead of starting a second run or writing a second user message.
+   A prompt that arrives while the chat is busy is admitted to the durable
+   inbox when it names a `delivery`, instead of returning `409`.
 2. `GET /api/chats/{chat_id}/events` is the live feed. It starts with
    `server.connected` and ends with a terminal `done`.
 3. `GET /api/chats/{chat_id}/log?after=&follow=1` is the durable replay log.
    Durable events carry `durable.seq`; replay ends with `log.synced`.
-4. `POST /api/steer` adds a message to an active run.
+4. `POST /api/steer` and `POST /api/followup` write a durable inbox row first,
+   then attach it to the live run. If nothing is running, the inbox loop starts
+   a run from it.
 5. `POST /api/abort` cancels the run.
 6. `GET /api/state?chat_id=` returns live `AppState`.
 7. `GET /api/runs/active?chat_id=` is the source of truth after a feed closes.
+8. `GET /api/chats/{chat_id}/inbox` lists queued prompts/notices;
+   `DELETE /api/chats/{chat_id}/inbox/{id}` cancels one; and
+   `GET /api/chats/{chat_id}/messages/{id}` is the delivery receipt.
 
 A live `done` is terminal. EOF is not success: the client checks the active-run
 endpoint, rebuilds completed items from `/log` when still active, then resumes
@@ -164,9 +172,29 @@ Admission registers the live receiver before returning `202`, and a retried
 `command_id` replays the original admission from the durable ledger
 (`.deep_agents/command_ledger.json`). The ledger is written before the `202`;
 a failed write refuses the run. It is bounded to 256 records. A command stays
-`pending` until its run future exists; startup recovery admits it when the
-checkpoint manifest is present and abandons it otherwise, so a retry never
-receives a run id that was never live.
+`pending` until its run future exists. Startup recovery admits it when the
+checkpoint manifest is present; if a queued `chat_inbox` row carries the
+command it is resumed by the inbox loop; only a pending command with neither
+becomes `abandoned`.
+
+### Session inbox
+
+`chat_inbox` in `chats.db` is the durable unit for every prompt that is not an
+agent-mailbox message. A row has `id`, `chat_id`, `kind` (`prompt`/`notice`),
+`delivery` (`steer`/`queue`), `status` (`queued`/`delivering`/`delivered`/
+`cancelled`), body, metadata, `command_id` and `run_id`.
+
+The row id becomes the user message id. Delivery inserts the message and marks
+the row delivered in one transaction, so a crash cannot write a prompt twice
+or lose it. A steer is taken at the next model step; a queue item is taken at
+the turn end. A notice (`[GROUP RESULT]`, Code Mode restart, canvas wake) is
+marked delivered without adding a chat message, matching the existing hidden
+wake prompts. `inbox_loop` starts a run for any chat with a queued row and no
+live run; a full run cap or a restart only delays it.
+
+Events: `inbox.enqueued` when a live run takes a row, `inbox.delivered` when
+the prompt becomes a message, and `inbox.cancelled` from the delete route.
+The inbox list and the message-by-id route are the client's receipt check.
 
 ## Backend crates
 

@@ -21,7 +21,7 @@ use futures_util::{Stream, StreamExt, stream};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use stark_config::{AgentFile, ConfigStore, EffectiveAgent};
-use stark_contract::{AppState, ServerEvent};
+use stark_contract::{AppState, Delivery, RunCommand, RunInput, ServerEvent};
 use stark_core::{
     AgentRegistry, RunContext, agent_access_for, preview_system_prompt, resolve_definition,
     run_agent, validate_definition,
@@ -51,12 +51,14 @@ mod data_transfer;
 mod durable_agents;
 mod group_runner;
 mod harness_lock;
+mod inbox_loop;
 mod pairing;
 mod schedule_runner;
 mod screen_routes;
 mod voice;
 use durable_agents::agent_loop;
 use group_runner::{GROUP_RUNTIME_NOTICE, group_loop};
+use inbox_loop::inbox_loop;
 use pairing::PairingStore;
 use schedule_runner::schedule_loop;
 
@@ -327,38 +329,6 @@ fn build_provider_map(config: &ConfigStore) -> HashMap<String, Provider> {
         }
     }
     providers
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct RunRequest {
-    #[serde(default)]
-    prompt: String,
-    #[serde(default)]
-    model: String,
-    #[serde(default = "default_temperature")]
-    temperature: f64,
-    #[serde(default)]
-    workspace_path: String,
-    #[serde(default)]
-    workspace_id: String,
-    #[serde(default)]
-    chat_id: String,
-    #[serde(default)]
-    attachments: Vec<Value>,
-    #[serde(default)]
-    workspace_kind: String,
-    /// Explicit agent key (built-in or custom). When empty the registry routes
-    /// by workspace kind/path, preserving old clients.
-    #[serde(default, alias = "agent_key")]
-    agent: String,
-    /// Stable idempotency key. A retry with the same id and payload returns the
-    /// original admission; a different payload is refused.
-    #[serde(default, alias = "commandId")]
-    command_id: Option<String>,
-}
-
-fn default_temperature() -> f64 {
-    0.7
 }
 
 #[tokio::main]
@@ -669,6 +639,7 @@ async fn main() -> anyhow::Result<()> {
     let group_runner_state = state.clone();
     let canvas_state = state.clone();
     let agent_state = state.clone();
+    let inbox_state = state.clone();
     background.push(tokio::spawn(async move {
         mcp_manager.start_all().await;
     }));
@@ -845,6 +816,15 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/steer", post(steer_handler))
         .route("/api/followup", post(follow_up_handler))
         .route("/api/inbox", get(inbox_handler))
+        .route("/api/chats/{chat_id}/inbox", get(chat_inbox_handler))
+        .route(
+            "/api/chats/{chat_id}/inbox/{item}",
+            delete(cancel_inbox_handler),
+        )
+        .route(
+            "/api/chats/{chat_id}/messages/{message_id}",
+            get(message_handler),
+        )
         .route("/api/chats/{chat_id}/snapshots", get(snapshots_handler))
         .route(
             "/api/chats/{chat_id}/snapshots/{snap_id}/restore",
@@ -1050,6 +1030,7 @@ async fn main() -> anyhow::Result<()> {
     )));
     background.push(tokio::spawn(canvas_loop(canvas_state, shutdown.clone())));
     background.push(tokio::spawn(agent_loop(agent_state, shutdown.clone())));
+    background.push(tokio::spawn(inbox_loop(inbox_state, shutdown.clone())));
     tracing::info!("stark-server listening on http://{address}");
 
     let signal_state = state.clone();
@@ -1253,15 +1234,6 @@ async fn canvas_loop(state: ServerState, shutdown: CancellationToken) {
                     continue;
                 }
             };
-            if state.runs.is_running(chat_id) {
-                // A wake for a busy chat becomes the next turn, not a second
-                // concurrent run.
-                let queued = state.runs.follow_up(chat_id, &text);
-                let _ = store
-                    .mark_wake(id, if queued { "done" } else { "failed" })
-                    .await;
-                continue;
-            }
             let target = match canvas_target(&state, &chat) {
                 Ok(target) => target,
                 Err(error) => {
@@ -1270,8 +1242,28 @@ async fn canvas_loop(state: ServerState, shutdown: CancellationToken) {
                     continue;
                 }
             };
-            spawn_follow_up_run(state.clone(), target, text);
-            let _ = store.mark_wake(id, "done").await;
+            // The wake is a notice in the durable inbox. A live run takes it
+            // as a queued follow-up; otherwise the inbox loop starts a run.
+            let input = RunInput {
+                id: format!("wake-{id}"),
+                text,
+            };
+            let outcome = enqueue_follow_up(
+                &state,
+                &target,
+                input,
+                "notice",
+                Delivery::Queue,
+                json!({"wake_id": id}),
+            )
+            .await;
+            let accepted = matches!(
+                outcome,
+                FollowUpOutcome::Admitted | FollowUpOutcome::Attached | FollowUpOutcome::Queued
+            );
+            let _ = store
+                .mark_wake(id, if accepted { "done" } else { "failed" })
+                .await;
         }
     }
 }
@@ -1362,7 +1354,7 @@ fn canvas_target(state: &ServerState, chat: &Value) -> Result<RunTarget, String>
 /// Uses FNV-1a over length-prefixed fields instead of `DefaultHasher`: the
 /// ledger survives restarts and upgrades, so the fingerprint must not depend on
 /// the process or the Rust version.
-fn command_fingerprint(request: &RunRequest) -> u64 {
+fn command_fingerprint(request: &RunCommand) -> u64 {
     fn push(bytes: &mut Vec<u8>, value: &[u8]) {
         bytes.extend_from_slice(&(value.len() as u64).to_le_bytes());
         bytes.extend_from_slice(value);
@@ -1377,6 +1369,11 @@ fn command_fingerprint(request: &RunRequest) -> u64 {
     push(&mut bytes, request.chat_id.as_bytes());
     push(&mut bytes, request.workspace_kind.as_bytes());
     push(&mut bytes, request.agent.as_bytes());
+    // `id` is identity, not payload: a retry may reuse the same command key
+    // with the same prompt id. `delivery` changes behaviour, so it counts.
+    if let Some(delivery) = request.delivery {
+        push(&mut bytes, delivery.as_str().as_bytes());
+    }
     for attachment in &request.attachments {
         push(&mut bytes, attachment.to_string().as_bytes());
     }
@@ -1426,10 +1423,17 @@ fn latest_seq(harness_root: &std::path::Path, chat_id: &str) -> u64 {
         .unwrap_or(0)
 }
 
+/// A prompt/message id when the client did not choose one. OpenCode's inbox
+/// uses the message id as the inbox key; the same split keeps delivery and
+/// receipt checks tied to one identity.
+fn next_input_id() -> String {
+    format!("msg-{}", &Uuid::new_v4().simple().to_string()[..12])
+}
+
 /// Shared admission + launch path for `POST /api/chats/{chat_id}/run`.
 async fn start_run(
     state: &ServerState,
-    request: RunRequest,
+    request: RunCommand,
 ) -> Result<AdmissionReceipt, StartRunError> {
     let mut prompt = request.prompt.trim().to_string();
     if !request.attachments.is_empty() {
@@ -1493,7 +1497,8 @@ Attached files:
     // lock to close the concurrent-first-send race.
     let command_id = request
         .command_id
-        .as_deref()
+        .as_ref()
+        .map(|id| id.as_str())
         .map(str::trim)
         .filter(|id| !id.is_empty())
         .map(str::to_string);
@@ -1709,6 +1714,70 @@ Attached files:
         // second run is spawned and no second user message is written.
         Err(ClaimError::Replay(started)) => return Ok(*started),
         Err(ClaimError::AlreadyRunning) => {
+            // OpenCode's session inbox: a prompt sent while busy is admitted
+            // to the inbox instead of refused, and the live run takes it as a
+            // steer or a queued follow-up. Old clients omit `delivery` and
+            // keep the `409 already_running` behaviour.
+            if let Some(delivery) = request.delivery {
+                let input_id = request
+                    .id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(next_input_id);
+                let metadata = json!({
+                    "workspace_id": &workspace_id,
+                    "workspace_path": workspace.to_string_lossy(),
+                    "workspace_kind": &request.workspace_kind,
+                    "agent": &agent.key,
+                    "model": &model,
+                    "temperature": request.temperature,
+                    "attachments": &request.attachments,
+                });
+                let inserted = state
+                    .store
+                    .admit_input(
+                        &chat_id,
+                        &input_id,
+                        "prompt",
+                        delivery.as_str(),
+                        &prompt,
+                        &metadata,
+                        command_id.as_deref(),
+                    )
+                    .await
+                    .map_err(|error| {
+                        StartRunError::Http(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            json!({"error": format!("Could not persist the prompt: {error}")}),
+                        )
+                    })?;
+                if inserted {
+                    let input = RunInput {
+                        id: input_id,
+                        text: prompt,
+                    };
+                    match delivery {
+                        Delivery::Steer => {
+                            state.runs.steer(&chat_id, input);
+                        }
+                        Delivery::Queue => {
+                            state.runs.follow_up(&chat_id, input);
+                        }
+                    }
+                }
+                let run_id = state.runs.run_id(&chat_id).unwrap_or_default();
+                let current_seq = latest_seq(&state.harness_root, &chat_id);
+                return Ok(AdmissionReceipt {
+                    chat_id,
+                    run_id,
+                    after_seq: current_seq,
+                    route_warning,
+                    agent_hash: agent.definition_hash.clone(),
+                    agent_changed,
+                });
+            }
             let run_id = state.runs.run_id(&chat_id);
             let current_seq = latest_seq(&state.harness_root, &chat_id);
             return Err(StartRunError::AlreadyRunning {
@@ -1765,7 +1834,43 @@ Attached files:
             ));
         }
     }
+    let prompt_id = request
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(next_input_id);
+    let input_metadata = json!({
+        "workspace_id": &workspace_id,
+        "workspace_path": workspace.to_string_lossy(),
+        "workspace_kind": &request.workspace_kind,
+        "agent": &agent.key,
+        "model": &model,
+        "temperature": request.temperature,
+        "attachments": &request.attachments,
+    });
+    if let Err(error) = state
+        .store
+        .admit_input(
+            &chat_id,
+            &prompt_id,
+            "prompt",
+            request.delivery.unwrap_or(Delivery::Steer).as_str(),
+            &prompt,
+            &input_metadata,
+            command_id.as_deref(),
+        )
+        .await
+    {
+        state.runs.finish(&chat_id, None);
+        return Err(StartRunError::Http(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": format!("Could not persist the prompt: {error}")}),
+        ));
+    }
     let checkpoint = Checkpoint::begin_with_run_id(&chat_id, &workspace, run_id.clone());
+    checkpoint.set_prompt_id(&prompt_id);
 
     if workspace != state.harness_root {
         let checkpoint = checkpoint.clone();
@@ -1903,6 +2008,30 @@ async fn recover_command_admissions(state: &ServerState) {
             );
             continue;
         }
+        // The inbox row is the journaled request. A queued row is resumed by
+        // `inbox_loop`, which marks the command admitted once the run starts.
+        match state
+            .store
+            .input_by_command(&command.chat_id, &command.command_id)
+            .await
+        {
+            Ok(Some(input)) if input.status == "queued" || input.status == "delivering" => {
+                tracing::info!(
+                    chat_id = %command.chat_id,
+                    command_id = %command.command_id,
+                    inbox_id = %input.id,
+                    "command has a queued inbox row; resuming through the inbox loop"
+                );
+                continue;
+            }
+            Ok(Some(input)) if input.status == "delivered" => {
+                let _ = state
+                    .runs
+                    .admit_command(&command.chat_id, &command.command_id);
+                continue;
+            }
+            _ => {}
+        }
         let _ = state
             .runs
             .abandon_command(&command.chat_id, &command.command_id);
@@ -1947,7 +2076,7 @@ async fn command_started(state: &ServerState, receipt: &AdmissionReceipt) -> boo
 async fn run_command_handler(
     State(state): State<ServerState>,
     Path(chat_id): Path<String>,
-    Json(mut request): Json<RunRequest>,
+    Json(mut request): Json<RunCommand>,
 ) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
     if chat_id.trim().is_empty() {
         return Err((
@@ -1956,29 +2085,36 @@ async fn run_command_handler(
         ));
     }
     request.chat_id = chat_id;
+    let message_id = request.id.clone();
+    let delivery = request.delivery;
     let started = start_run(&state, request)
         .await
         .map_err(StartRunError::into_http)?;
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(json!({
-            "accepted": true,
-            "chat_id": started.chat_id,
-            "run_id": started.run_id,
-            "after_seq": started.after_seq,
-            "route_warning": started.route_warning,
-            "agent_hash": started.agent_hash,
-            "agent_changed": started.agent_changed,
-        })),
-    ))
+    let mut body = json!({
+        "accepted": true,
+        "chat_id": started.chat_id,
+        "run_id": started.run_id,
+        "after_seq": started.after_seq,
+        "route_warning": started.route_warning,
+        "agent_hash": started.agent_hash,
+        "agent_changed": started.agent_changed,
+    });
+    if let Some(message_id) = message_id {
+        body["message_id"] = json!(message_id);
+    }
+    if let Some(delivery) = delivery {
+        body["delivery"] = json!(delivery);
+    }
+    Ok((StatusCode::ACCEPTED, Json(body)))
 }
 
 fn job_hook(state: ServerState, target: RunTarget) -> stark_core::JobDoneHook {
     Arc::new(move |message| {
-        if state.runs.follow_up(&target.chat_id, &message) {
-            return;
-        }
-        spawn_follow_up_run(state.clone(), target.clone(), message);
+        let state = state.clone();
+        let target = target.clone();
+        tokio::spawn(async move {
+            let _ = spawn_follow_up_run(state, target, message).await;
+        });
     })
 }
 
@@ -2003,20 +2139,28 @@ async fn deliver_code_mode_restart_notices(state: ServerState) {
                 continue;
             }
         };
-        if state.runs.follow_up(&target.chat_id, &notice.message) {
-            stark_tools::acknowledge_code_mode_notice(&state.harness_root, &notice.job_id);
-            continue;
-        }
-        let outcome = admit_follow_up(&state, &target, &notice.message);
+        let input = RunInput {
+            id: format!("notice-cm-{}", notice.job_id),
+            text: notice.message,
+        };
+        let outcome = enqueue_follow_up(
+            &state,
+            &target,
+            input,
+            "notice",
+            Delivery::Queue,
+            json!({"kind": "code_mode_restart", "job_id": notice.job_id}),
+        )
+        .await;
         match outcome {
-            FollowUpOutcome::Admitted | FollowUpOutcome::Attached | FollowUpOutcome::Rejected => {
+            FollowUpOutcome::Admitted
+            | FollowUpOutcome::Attached
+            | FollowUpOutcome::Queued
+            | FollowUpOutcome::Rejected => {
                 stark_tools::acknowledge_code_mode_notice(&state.harness_root, &notice.job_id);
                 tracing::info!("delivered Code Mode restart notice for {}", notice.job_id);
             }
-            // The admit retry is still running, or admission closed. Leave the
-            // durable notice in place so a later boot can deliver it instead of
-            // losing it.
-            FollowUpOutcome::Busy | FollowUpOutcome::Stopped => {
+            FollowUpOutcome::Stopped => {
                 tracing::warn!("Code Mode restart notice for {} left queued", notice.job_id);
             }
         }
@@ -2027,77 +2171,108 @@ async fn deliver_code_mode_restart_notices(state: ServerState) {
 pub(crate) enum FollowUpOutcome {
     /// A new run was admitted.
     Admitted,
-    /// A live run on the same chat took the message into its follow-up queue.
+    /// A live run on the same chat took the input into its steer/follow-up queue.
     Attached,
-    /// The slot was full or the ledger was transiently unavailable; retry.
-    Busy,
-    /// Admission is closed for shutdown.
+    /// The durable inbox row exists; no run is live, so the inbox loop will
+    /// start one. The caller may treat this as accepted.
+    Queued,
+    /// Admission is closed for shutdown. The row is still durable.
     Stopped,
-    /// The target no longer exists or the command conflicted; do not retry.
+    /// The target no longer exists.
     Rejected,
 }
 
-fn spawn_follow_up_run(state: ServerState, target: RunTarget, message: String) -> FollowUpOutcome {
-    spawn_follow_up_run_attempt(state, target, message, 0)
-}
-
-/// A follow-up was triggered by a finished run, so a global slot is usually
-/// free immediately. If another chat took it, retry with capped backoff
-/// instead of dropping the message. Per-chat conflicts attach to the existing
-/// run's follow-up queue.
-fn spawn_follow_up_run_attempt(
-    state: ServerState,
-    target: RunTarget,
-    message: String,
-    attempt: u32,
+/// Admit one follow-up/notice to the durable inbox, then attach it to a live
+/// run or start a run from it. The row is written before any claim, so a crash
+/// or a full run cap leaves work for the inbox loop instead of losing it.
+async fn enqueue_follow_up(
+    state: &ServerState,
+    target: &RunTarget,
+    input: RunInput,
+    kind: &str,
+    delivery: Delivery,
+    metadata: Value,
 ) -> FollowUpOutcome {
-    const MAX_ADMISSION_RETRIES: u32 = 6;
-    match admit_follow_up(&state, &target, &message) {
-        FollowUpOutcome::Busy if attempt < MAX_ADMISSION_RETRIES => {
-            let delay = std::time::Duration::from_secs(1 << attempt.min(4));
-            tokio::spawn(async move {
-                tokio::time::sleep(delay).await;
-                spawn_follow_up_run_attempt(state, target, message, attempt + 1);
-            });
-            FollowUpOutcome::Busy
+    if let Err(error) = state
+        .store
+        .admit_input(
+            &target.chat_id,
+            &input.id,
+            kind,
+            delivery.as_str(),
+            &input.text,
+            &metadata,
+            None,
+        )
+        .await
+    {
+        tracing::warn!(chat_id = %target.chat_id, "could not admit follow-up: {error}");
+        let store = state.store.clone();
+        let chat_id = target.chat_id.clone();
+        tokio::spawn(async move {
+            let _ = store
+                .append_message(
+                    &chat_id,
+                    "error",
+                    &format!("Could not save input: {error}"),
+                    false,
+                )
+                .await;
+        });
+        return FollowUpOutcome::Rejected;
+    }
+    if state.runs.is_running(&target.chat_id) {
+        let attached = match delivery {
+            Delivery::Steer => state.runs.steer(&target.chat_id, input.clone()),
+            Delivery::Queue => state.runs.follow_up(&target.chat_id, input.clone()),
+        };
+        if attached {
+            return FollowUpOutcome::Attached;
         }
-        FollowUpOutcome::Busy => {
-            tracing::warn!(
-                chat_id = %target.chat_id,
-                message_chars = message.chars().count(),
-                "dropping follow-up: admission stayed unavailable"
-            );
-            // Make the drop visible in history instead of losing the message
-            // silently. Same role the turn loop uses for failures.
-            let store = state.store.clone();
-            let chat_id = target.chat_id.clone();
-            tokio::spawn(async move {
-                let _ = store
-                    .append_message(
-                        &chat_id,
-                        "error",
-                        "Follow-up not started: the server stayed at its run limit or the admission ledger was unavailable. Send the message again once a run finishes.",
-                        false,
-                    )
-                    .await;
-            });
-            FollowUpOutcome::Busy
-        }
-        outcome => outcome,
+    }
+    match spawn_follow_up_run_input(state.clone(), target, input, delivery) {
+        FollowUpOutcome::Admitted => FollowUpOutcome::Admitted,
+        FollowUpOutcome::Attached => FollowUpOutcome::Attached,
+        // The row is durable and the inbox loop will start it when a slot frees.
+        FollowUpOutcome::Queued => FollowUpOutcome::Queued,
+        FollowUpOutcome::Stopped => FollowUpOutcome::Stopped,
+        FollowUpOutcome::Rejected => FollowUpOutcome::Rejected,
     }
 }
 
-fn admit_follow_up(state: &ServerState, target: &RunTarget, message: &str) -> FollowUpOutcome {
+async fn spawn_follow_up_run(
+    state: ServerState,
+    target: RunTarget,
+    message: String,
+) -> FollowUpOutcome {
+    let input = RunInput {
+        id: next_input_id(),
+        text: message,
+    };
+    enqueue_follow_up(&state, &target, input, "notice", Delivery::Queue, json!({})).await
+}
+
+/// Start a run from an already-admitted inbox row. The checkpoint remembers
+/// the row id, so `run_agent` writes the user message with that id and marks
+/// the row delivered in one transaction.
+fn spawn_follow_up_run_input(
+    state: ServerState,
+    target: &RunTarget,
+    input: RunInput,
+    delivery: Delivery,
+) -> FollowUpOutcome {
     // Re-resolve on every follow-up so config edits apply without waiting for
     // a new chat. A deleted custom agent is an explicit error, never a silent
     // fallback to a more privileged built-in.
-    let runtime = match agent_registry(state).get(&target.scope).cloned() {
+    let runtime = match agent_registry(&state).get(&target.scope).cloned() {
         Some(agent) => agent,
         None => {
             let store = state.store.clone();
             let chat_id = target.chat_id.clone();
             let scope = target.scope.clone();
+            let input_id = input.id.clone();
             tokio::spawn(async move {
+                let _ = store.cancel_input(&input_id).await;
                 let _ = store
                     .append_message(
                         &chat_id,
@@ -2115,7 +2290,6 @@ fn admit_follow_up(state: &ServerState, target: &RunTarget, message: &str) -> Fo
     let mut target = target.clone();
     target.model = runtime.model.clone();
     target.effective = Arc::new(runtime);
-    let message = message.to_string();
     let (tx, _) = broadcast::channel(RUN_EVENT_CAPACITY);
     let cancel = CancellationToken::new();
     let steering = Arc::new(Mutex::new(VecDeque::new()));
@@ -2137,14 +2311,18 @@ fn admit_follow_up(state: &ServerState, target: &RunTarget, message: &str) -> Fo
     ) {
         return match error {
             ClaimError::AlreadyRunning => {
-                if state.runs.follow_up(&target.chat_id, &message) {
+                let attached = match delivery {
+                    Delivery::Steer => state.runs.steer(&target.chat_id, input),
+                    Delivery::Queue => state.runs.follow_up(&target.chat_id, input),
+                };
+                if attached {
                     FollowUpOutcome::Attached
                 } else {
-                    FollowUpOutcome::Busy
+                    FollowUpOutcome::Queued
                 }
             }
             ClaimError::ShuttingDown => FollowUpOutcome::Stopped,
-            ClaimError::Limit { .. } | ClaimError::Ledger(_) => FollowUpOutcome::Busy,
+            ClaimError::Limit { .. } | ClaimError::Ledger(_) => FollowUpOutcome::Queued,
             ClaimError::Replay(_)
             | ClaimError::CommandMismatch
             | ClaimError::CommandAbandoned(_) => FollowUpOutcome::Rejected,
@@ -2153,6 +2331,8 @@ fn admit_follow_up(state: &ServerState, target: &RunTarget, message: &str) -> Fo
 
     let state = state.clone();
     let checkpoint = Checkpoint::begin_with_run_id(&target.chat_id, &target.workspace, run_id);
+    checkpoint.set_prompt_id(&input.id);
+    let message = input.text;
     let follow_access =
         agent_access_for(&target.effective, target.depth, target.agent_id.is_some());
     let ctx = RunContext {
@@ -3072,7 +3252,13 @@ async fn agent_message_handler(
             )
             .await
             .unwrap_or_default();
-        let steered = state.runs.steer(&agent.chat_id, &body);
+        let steered = state.runs.steer(
+            &agent.chat_id,
+            RunInput {
+                id: id.clone(),
+                text: body.clone(),
+            },
+        );
         if steered && !id.is_empty() {
             let _ = store.consume_message(&id).await;
         }
@@ -6111,7 +6297,13 @@ async fn group_message_handler(
         .await
         .unwrap_or_default();
     for chat_id in active {
-        state.runs.steer(&chat_id, &body);
+        state.runs.steer(
+            &chat_id,
+            RunInput {
+                id: format!("group-live-{seq}"),
+                text: body.clone(),
+            },
+        );
     }
     let _ = request.reply_to;
     Ok(Json(json!({"ok": true, "seq": seq})))
@@ -7332,26 +7524,118 @@ struct SteerRequest {
     chat_id: String,
     #[serde(default)]
     message: String,
+    /// OpenCode's inbox item id. The eventual user message takes this id.
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    delivery: Option<Delivery>,
+}
+
+/// Admit a prompt to the durable inbox, then hand it to a live run when one
+/// exists. The row is written first; a crash leaves it for the inbox loop.
+async fn admit_chat_input(
+    state: &ServerState,
+    chat_id: &str,
+    id: Option<String>,
+    delivery: Delivery,
+    text: &str,
+) -> Result<(String, bool), String> {
+    let id = id
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(next_input_id);
+    let inserted = state
+        .store
+        .admit_input(
+            chat_id,
+            &id,
+            "prompt",
+            delivery.as_str(),
+            text,
+            &json!({}),
+            None,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    let live = if inserted {
+        let input = RunInput {
+            id: id.clone(),
+            text: text.to_string(),
+        };
+        let live = match delivery {
+            Delivery::Steer => state.runs.steer(chat_id, input),
+            Delivery::Queue => state.runs.follow_up(chat_id, input),
+        };
+        if live {
+            state.runs.emit(
+                chat_id,
+                ServerEvent::new(
+                    "inbox.enqueued",
+                    json!({"chat_id": chat_id, "inbox_id": id, "delivery": delivery.as_str()}),
+                ),
+            );
+        }
+        live
+    } else {
+        state.runs.is_running(chat_id)
+    };
+    Ok((id, live))
 }
 
 async fn steer_handler(
     State(state): State<ServerState>,
     Json(request): Json<SteerRequest>,
 ) -> Json<Value> {
-    let ok = !request.message.trim().is_empty()
-        && state.runs.steer(&request.chat_id, request.message.trim());
-    Json(json!({"ok": ok}))
+    let text = request.message.trim();
+    if text.is_empty() || request.chat_id.trim().is_empty() {
+        return Json(json!({"ok": false, "error": "chat_id and message are required"}));
+    }
+    let delivery = request.delivery.unwrap_or(Delivery::Steer);
+    match admit_chat_input(&state, &request.chat_id, request.id, delivery, text).await {
+        Ok((id, live)) => Json(json!({
+            "ok": true,
+            "inbox_id": id,
+            "delivery": delivery.as_str(),
+            "queued": !live,
+        })),
+        Err(error) => Json(json!({"ok": false, "error": error})),
+    }
 }
 
 async fn follow_up_handler(
     State(state): State<ServerState>,
     Json(request): Json<SteerRequest>,
 ) -> Json<Value> {
-    let ok = !request.message.trim().is_empty()
-        && state
-            .runs
-            .follow_up(&request.chat_id, request.message.trim());
-    Json(json!({"ok": ok}))
+    let text = request.message.trim();
+    if text.is_empty() || request.chat_id.trim().is_empty() {
+        return Json(json!({"ok": false, "error": "chat_id and message are required"}));
+    }
+    match admit_chat_input(&state, &request.chat_id, request.id, Delivery::Queue, text).await {
+        Ok((id, live)) => Json(json!({
+            "ok": true,
+            "inbox_id": id,
+            "delivery": "queue",
+            "queued": !live,
+        })),
+        Err(error) => Json(json!({"ok": false, "error": error})),
+    }
+}
+
+async fn cancel_inbox_handler(
+    State(state): State<ServerState>,
+    Path((chat_id, item)): Path<(String, String)>,
+) -> Json<Value> {
+    let ok = state.store.cancel_input(&item).await.unwrap_or(false);
+    if ok {
+        state.runs.emit(
+            &chat_id,
+            ServerEvent::new(
+                "inbox.cancelled",
+                json!({"chat_id": chat_id, "inbox_id": item}),
+            ),
+        );
+    }
+    Json(json!({"ok": ok, "chat_id": chat_id, "inbox_id": item}))
 }
 
 #[derive(Debug, Deserialize)]
@@ -7360,11 +7644,41 @@ struct InboxQuery {
     chat_id: String,
 }
 
+async fn inbox_payload(state: &ServerState, chat_id: &str) -> Value {
+    let items = state.store.list_inputs(chat_id).await.unwrap_or_default();
+    let steering = items.iter().filter(|item| item.delivery == "steer").count();
+    let follow_up = items.iter().filter(|item| item.delivery == "queue").count();
+    json!({
+        "steering": steering,
+        "follow_up": follow_up,
+        "queued": items.len(),
+        "items": items.iter().map(|item| item.to_json()).collect::<Vec<_>>(),
+    })
+}
+
+async fn chat_inbox_handler(
+    State(state): State<ServerState>,
+    Path(chat_id): Path<String>,
+) -> Json<Value> {
+    Json(inbox_payload(&state, &chat_id).await)
+}
+
+async fn message_handler(
+    State(state): State<ServerState>,
+    Path((chat_id, message_id)): Path<(String, String)>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    match state.store.message(&chat_id, &message_id).await {
+        Ok(Some(message)) => Ok(Json(message)),
+        Ok(None) => Err(not_found("message not found")),
+        Err(error) => Err(server_error(error.to_string())),
+    }
+}
+
 async fn inbox_handler(
     State(state): State<ServerState>,
     Query(query): Query<InboxQuery>,
 ) -> Json<Value> {
-    Json(state.runs.inbox_counts(&query.chat_id))
+    Json(inbox_payload(&state, &query.chat_id).await)
 }
 
 #[derive(Debug, Deserialize)]
@@ -8288,7 +8602,7 @@ mod tests {
             harness_root: dir.path().to_path_buf(),
             voice: None,
         };
-        spawn_follow_up_run(
+        let _ = spawn_follow_up_run(
             state.clone(),
             RunTarget {
                 chat_id: "wake-chat".to_string(),
@@ -8303,7 +8617,8 @@ mod tests {
                 effective: effective_for(&state, "orchestrator", "orchestrator"),
             },
             "[DELEGATION RESULT] job done".to_string(),
-        );
+        )
+        .await;
 
         for _ in 0..100 {
             let history = store.history("wake-chat", 10).await.unwrap_or_default();
@@ -8763,7 +9078,7 @@ mod tests {
         let _ = run_command_handler(
             State(state.clone()),
             Path("chat-hybrid".to_string()),
-            Json(RunRequest {
+            Json(RunCommand {
                 prompt: "inspect".to_string(),
                 model: "mock".to_string(),
                 temperature: 0.0,
@@ -8774,6 +9089,8 @@ mod tests {
                 workspace_kind: "general".to_string(),
                 agent: "hybrid-live".to_string(),
                 command_id: None,
+                id: None,
+                delivery: None,
             }),
         )
         .await
@@ -8948,7 +9265,7 @@ mod tests {
 
     #[test]
     fn command_fingerprint_is_stable_and_payload_sensitive() {
-        let base = RunRequest {
+        let base = RunCommand {
             prompt: "inspect".to_string(),
             model: "mock".to_string(),
             temperature: 0.0,
@@ -8959,6 +9276,8 @@ mod tests {
             workspace_kind: "general".to_string(),
             agent: "backend".to_string(),
             command_id: None,
+            id: None,
+            delivery: None,
         };
         assert_eq!(
             command_fingerprint(&base),
@@ -8968,7 +9287,7 @@ mod tests {
         changed.prompt = "inspect twice".to_string();
         assert_ne!(command_fingerprint(&base), command_fingerprint(&changed));
         let mut same_payload = base.clone();
-        same_payload.command_id = Some("cmd-other".to_string());
+        same_payload.command_id = Some("cmd-other".into());
         assert_eq!(
             command_fingerprint(&base),
             command_fingerprint(&same_payload),
@@ -9280,7 +9599,7 @@ mod tests {
         .await
         .unwrap();
 
-        let request = RunRequest {
+        let request = RunCommand {
             prompt: "inspect".to_string(),
             model: "mock".to_string(),
             temperature: 0.0,
@@ -9291,6 +9610,8 @@ mod tests {
             workspace_kind: "general".to_string(),
             agent: "backend".to_string(),
             command_id: None,
+            id: None,
+            delivery: None,
         };
         let _ = run_command_handler(
             State(state.clone()),
@@ -9329,7 +9650,7 @@ mod tests {
 
         // Follow-up with no explicit agent must keep the persisted custom
         // agent instead of re-routing to General.
-        let follow_up = RunRequest {
+        let follow_up = RunCommand {
             prompt: "continue".to_string(),
             model: "mock".to_string(),
             temperature: 0.0,
@@ -9340,6 +9661,8 @@ mod tests {
             workspace_kind: "general".to_string(),
             agent: String::new(),
             command_id: None,
+            id: None,
+            delivery: None,
         };
         let _ = run_command_handler(
             State(state.clone()),
@@ -9380,7 +9703,7 @@ mod tests {
         let missing = run_command_handler(
             State(state.clone()),
             Path("chat-custom".to_string()),
-            Json(RunRequest {
+            Json(RunCommand {
                 prompt: "after delete".to_string(),
                 model: "mock".to_string(),
                 temperature: 0.0,
@@ -9391,6 +9714,8 @@ mod tests {
                 workspace_kind: "general".to_string(),
                 agent: String::new(),
                 command_id: None,
+                id: None,
+                delivery: None,
             }),
         )
         .await;
@@ -9432,7 +9757,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let state = group_test_state(dir.path(), format!("http://{address}")).await;
-        let request = RunRequest {
+        let request = RunCommand {
             prompt: "command test".to_string(),
             model: "mock".to_string(),
             temperature: 0.0,
@@ -9443,6 +9768,8 @@ mod tests {
             workspace_kind: "general".to_string(),
             agent: String::new(),
             command_id: None,
+            id: None,
+            delivery: None,
         };
         let started = run_command_handler(
             State(state.clone()),
@@ -9501,7 +9828,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut state = group_test_state(dir.path(), "http://127.0.0.1:9".to_string()).await;
         let ledger = Arc::new(MemoryCommandLedger::new());
-        let request = RunRequest {
+        let request = RunCommand {
             prompt: "abandoned command".to_string(),
             model: "mock".to_string(),
             temperature: 0.0,
@@ -9511,7 +9838,9 @@ mod tests {
             attachments: Vec::new(),
             workspace_kind: "general".to_string(),
             agent: String::new(),
-            command_id: Some("cmd-abandoned".to_string()),
+            command_id: Some("cmd-abandoned".into()),
+            id: None,
+            delivery: None,
         };
         let fingerprint = command_fingerprint(&request);
         let receipt = AdmissionReceipt {
@@ -9540,6 +9869,174 @@ mod tests {
         assert_eq!(body["code"], "command_abandoned");
         assert_eq!(body["retryable"], true);
         assert!(!body["error"].as_str().unwrap_or_default().is_empty());
+    }
+
+    #[tokio::test]
+    async fn steer_is_durable_before_ok() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = group_test_state(dir.path(), "http://127.0.0.1:9".to_string()).await;
+        let body = steer_handler(
+            State(state.clone()),
+            Json(SteerRequest {
+                chat_id: "chat-steer".to_string(),
+                message: "turn left".to_string(),
+                id: Some("msg-steer".to_string()),
+                delivery: None,
+            }),
+        )
+        .await
+        .0;
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["inbox_id"], "msg-steer");
+        let items = state.store.list_inputs("chat-steer").await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "msg-steer");
+        assert_eq!(items[0].status, "queued");
+    }
+
+    #[tokio::test]
+    async fn run_command_message_id_is_the_delivered_user_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = group_test_state(dir.path(), group_provider(false).await).await;
+        let request = RunCommand {
+            prompt: "hello inbox".to_string(),
+            model: "mock".to_string(),
+            temperature: 0.0,
+            workspace_path: dir.path().to_string_lossy().to_string(),
+            workspace_id: "_general".to_string(),
+            chat_id: String::new(),
+            attachments: Vec::new(),
+            workspace_kind: "general".to_string(),
+            agent: String::new(),
+            command_id: None,
+            id: Some("msg-opening".to_string()),
+            delivery: None,
+        };
+        let (status, Json(body)) = run_command_handler(
+            State(state.clone()),
+            Path("chat-opening".to_string()),
+            Json(request),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(body["message_id"], "msg-opening");
+        for _ in 0..400 {
+            if !state.runs.is_running("chat-opening") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let message = state
+            .store
+            .message("chat-opening", "msg-opening")
+            .await
+            .unwrap()
+            .expect("the opening prompt took its inbox id");
+        assert_eq!(message["role"], "user");
+        assert_eq!(message["content"], "hello inbox");
+    }
+
+    #[tokio::test]
+    async fn inbox_loop_starts_a_queued_prompt_and_delivers_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = group_test_state(dir.path(), group_provider(false).await).await;
+        let chat = state
+            .store
+            .create_chat(
+                "_general",
+                dir.path().to_string_lossy().as_ref(),
+                "Inbox loop",
+                "mock",
+            )
+            .await
+            .unwrap();
+        let chat_id = chat["id"].as_str().unwrap().to_string();
+        state
+            .store
+            .admit_input(
+                &chat_id,
+                "msg-inbox-loop",
+                "prompt",
+                "steer",
+                "resume this",
+                &json!({}),
+                None,
+            )
+            .await
+            .unwrap();
+        let shutdown = CancellationToken::new();
+        let task = tokio::spawn(inbox_loop(state.clone(), shutdown.clone()));
+        let mut delivered = false;
+        for _ in 0..240 {
+            if state
+                .store
+                .message(&chat_id, "msg-inbox-loop")
+                .await
+                .unwrap()
+                .is_some()
+                && !state.runs.is_running(&chat_id)
+            {
+                delivered = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        shutdown.cancel();
+        let _ = task.await;
+        assert!(delivered, "the inbox loop should start and deliver the row");
+        let message = state
+            .store
+            .message(&chat_id, "msg-inbox-loop")
+            .await
+            .unwrap()
+            .expect("the queued prompt is a user message with its inbox id");
+        assert_eq!(message["content"], "resume this");
+        assert!(state.store.list_inputs(&chat_id).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn pending_command_with_a_queued_inbox_row_is_resumable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = group_test_state(dir.path(), "http://127.0.0.1:9".to_string()).await;
+        let ledger = Arc::new(MemoryCommandLedger::new());
+        let receipt = AdmissionReceipt {
+            chat_id: "chat-resume".to_string(),
+            run_id: "run-resume".to_string(),
+            after_seq: 0,
+            route_warning: None,
+            agent_hash: "hash".to_string(),
+            agent_changed: false,
+        };
+        ledger
+            .record("chat-resume", "cmd-resume", 7, &receipt)
+            .unwrap();
+        state
+            .store
+            .admit_input(
+                "chat-resume",
+                "msg-resume",
+                "prompt",
+                "steer",
+                "resume me",
+                &json!({}),
+                Some("cmd-resume"),
+            )
+            .await
+            .unwrap();
+        state.runs = Arc::new(RunManager::with_limit(10, ledger));
+        recover_command_admissions(&state).await;
+        assert!(
+            state
+                .runs
+                .replay_command("chat-resume", "cmd-resume", 7)
+                .is_none(),
+            "a pending command with a queued inbox row is resumable, not a dead 202"
+        );
+        assert_eq!(
+            state.store.list_inputs("chat-resume").await.unwrap().len(),
+            1
+        );
     }
 
     #[tokio::test]

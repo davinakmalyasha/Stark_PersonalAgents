@@ -90,22 +90,41 @@ pub(crate) async fn schedule_loop(state: ServerState, shutdown: CancellationToke
                 agent_id: None,
                 effective,
             };
-            match admit_follow_up(&state, &target, &record.prompt) {
-                FollowUpOutcome::Admitted => {
+            let input = RunInput {
+                id: format!(
+                    "schedule-{}-{}",
+                    record.id,
+                    record.next_run_at.replace([':', '.', '+'], "-")
+                ),
+                text: record.prompt.clone(),
+            };
+            let metadata = json!({
+                "schedule_id": record.id,
+                "workspace_id": record.workspace_id,
+                "workspace_path": record.workspace_path,
+                "agent": record.scope,
+                "model": record.model,
+                "temperature": record.temperature,
+                "role": record.role,
+            });
+            let outcome =
+                enqueue_follow_up(&state, &target, input, "prompt", Delivery::Queue, metadata)
+                    .await;
+            match outcome {
+                // The inbox row is durable, so the occurrence is accepted even
+                // when no run is free yet; the inbox loop starts it later.
+                FollowUpOutcome::Admitted | FollowUpOutcome::Attached | FollowUpOutcome::Queued => {
                     if let Err(error) = store.mark_after_run(&record).await {
                         tracing::warn!("scheduler mark after run failed: {error}");
                     }
                 }
-                // The run was not admitted as a new run. An attached message
-                // lives only in the live run's memory, so a schedule waits for
-                // a clean admission instead of advancing.
-                FollowUpOutcome::Attached | FollowUpOutcome::Busy | FollowUpOutcome::Stopped => {
+                FollowUpOutcome::Stopped => {
                     if let Err(error) = store.release_queued(&record.id).await {
                         tracing::warn!("scheduler release queued failed: {error}");
                     }
                 }
                 FollowUpOutcome::Rejected => {
-                    tracing::warn!("schedule {} could not be admitted; advancing", record.id);
+                    tracing::warn!("schedule {} could not be admitted", record.id);
                     if let Err(error) = store.mark_after_run(&record).await {
                         tracing::warn!("scheduler mark after run failed: {error}");
                     }

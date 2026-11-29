@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use chrono::Utc;
 use dashmap::DashMap;
 use serde_json::{Value, json};
-use stark_protocol::{AppState, ServerEvent};
+use stark_protocol::{AppState, RunInput, ServerEvent};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
@@ -31,8 +31,8 @@ pub(crate) struct RunHandle {
     run_id: String,
     cancel: CancellationToken,
     tx: broadcast::Sender<ServerEvent>,
-    steering: Arc<Mutex<VecDeque<String>>>,
-    follow_up: Arc<Mutex<VecDeque<String>>>,
+    steering: Arc<Mutex<VecDeque<RunInput>>>,
+    follow_up: Arc<Mutex<VecDeque<RunInput>>>,
     started_at: String,
     workspace_path: String,
     /// Latest live `AppState` produced by the run. Unlike `last_state`, this is
@@ -62,8 +62,8 @@ pub struct RunClaim {
     pub latest: Arc<Mutex<Option<AppState>>>,
     pub cancel: CancellationToken,
     pub tx: broadcast::Sender<ServerEvent>,
-    pub steering: Arc<Mutex<VecDeque<String>>>,
-    pub follow_up: Arc<Mutex<VecDeque<String>>>,
+    pub steering: Arc<Mutex<VecDeque<RunInput>>>,
+    pub follow_up: Arc<Mutex<VecDeque<RunInput>>>,
     pub workspace_path: String,
     /// Present when the client supplied a stable `command_id`.
     pub command: Option<CommandClaim>,
@@ -184,6 +184,14 @@ impl RunManager {
                 CommandLookup::Replay(receipt) => {
                     return Err(ClaimError::Replay(Box::new(receipt)));
                 }
+                // Pending with a live run means a concurrent duplicate; the
+                // original admission is still the answer. Pending with no live
+                // run is a crashed admission that the inbox row can resume.
+                CommandLookup::Pending(receipt) => {
+                    if self.runs.contains_key(chat_id) {
+                        return Err(ClaimError::Replay(Box::new(receipt)));
+                    }
+                }
                 CommandLookup::Abandoned(receipt) => {
                     return Err(ClaimError::CommandAbandoned(Box::new(receipt)));
                 }
@@ -236,6 +244,9 @@ impl RunManager {
     ) -> Option<Result<AdmissionReceipt, ClaimError>> {
         match self.ledger.lookup(chat_id, command_id, fingerprint) {
             CommandLookup::New => None,
+            CommandLookup::Pending(receipt) => {
+                self.runs.contains_key(chat_id).then_some(Ok(receipt))
+            }
             CommandLookup::Replay(receipt) => Some(Ok(receipt)),
             CommandLookup::Abandoned(receipt) => {
                 Some(Err(ClaimError::CommandAbandoned(Box::new(receipt))))
@@ -325,28 +336,29 @@ impl RunManager {
         out
     }
 
-    pub fn steer(&self, chat_id: &str, message: &str) -> bool {
+    pub fn steer(&self, chat_id: &str, input: RunInput) -> bool {
         let Some(handle) = self.runs.get(chat_id) else {
             return false;
         };
-        handle
-            .steering
-            .lock()
-            .unwrap()
-            .push_back(message.to_string());
+        handle.steering.lock().unwrap().push_back(input);
         true
     }
 
-    pub fn follow_up(&self, chat_id: &str, message: &str) -> bool {
+    pub fn follow_up(&self, chat_id: &str, input: RunInput) -> bool {
         let Some(handle) = self.runs.get(chat_id) else {
             return false;
         };
-        handle
-            .follow_up
-            .lock()
-            .unwrap()
-            .push_back(message.to_string());
+        handle.follow_up.lock().unwrap().push_back(input);
         true
+    }
+
+    /// Send a lifecycle event on the live chat's feed. Returns false when no
+    /// run is live; the durable inbox row and listing remain the source.
+    pub fn emit(&self, chat_id: &str, event: ServerEvent) -> bool {
+        let Some(handle) = self.runs.get(chat_id) else {
+            return false;
+        };
+        handle.tx.send(event).is_ok()
     }
 
     pub fn inbox_counts(&self, chat_id: &str) -> Value {
@@ -626,9 +638,12 @@ mod tests {
             DEFAULT_MAX_RUNS,
             Arc::new(crate::ledger::FileCommandLedger::open(&path).unwrap()),
         );
-        assert_eq!(
-            reopened.replay_command("chat-a", "cmd-1", 11),
-            Some(Ok(original))
+        // A pending command with no live run is resumable, not a replay of a
+        // run id that never existed.
+        assert!(reopened.replay_command("chat-a", "cmd-1", 11).is_none());
+        assert!(
+            claim_with_command(&reopened, command_claim(11, original)).is_ok(),
+            "a pending command can be admitted again after a restart"
         );
     }
 

@@ -144,8 +144,10 @@ member and per project. Reports, assignments, and approvals are stored in
 `group_messages` and mirrored to the durable event log. Owner/team messages
 are leased to the worker for two hours and acknowledged in the same
 transaction that records the item result; a cancelled, crashed, or retried
-attempt releases its lease so the next attempt still sees the message. The
-activity feed is filterable and includes run history; worker chats can be
+attempt releases its lease so the next attempt still sees the message. An item
+result becomes a `chat_inbox` notice in the origin chat with a deterministic
+id, so a busy origin or a restart delivers it once instead of dropping it.
+The activity feed is filterable and includes run history; worker chats can be
 opened as normal chats from their `chat_id`.
 
 ## Work-folder safety

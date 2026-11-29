@@ -19,22 +19,51 @@ POST /api/chats/{chat_id}/run
   "workspace_id": "_general",
   "workspace_kind": "general",
   "attachments": [],
-  "command_id": "cmd_…"
+  "command_id": "cmd_…",
+  "id": "msg_…",
+  "delivery": "steer"
 }
 ```
 
 - `202` means **admitted**, not completed. The body is
-  `{accepted, chat_id, run_id, after_seq, route_warning, agent_hash, agent_changed}`.
+  `{accepted, chat_id, run_id, after_seq, route_warning, agent_hash,
+  agent_changed}` plus `message_id` when the command carried an `id` and
+  `delivery` when it was admitted to the inbox instead of starting a run.
 - `command_id` is the idempotency key. A retry with the same id and payload
   returns the original `202`; the same id with a changed payload returns
   `409 {"code":"command_conflict"}`. The admission receipt is written to
   `.deep_agents/command_ledger.json` before the `202`, so it survives a restart.
   A command is `pending` until its run future is live. Startup recovery checks
-  the run's checkpoint manifest: a started command becomes `admitted`, one that
-  never started becomes `abandoned` and a retry gets
-  `409 {"code":"command_abandoned","retryable":true}` instead of a dead run id.
-- `409 already_running` means a different command is live on this chat.
+  the run's checkpoint manifest and the `chat_inbox` row: a started command
+  becomes `admitted`, a queued row is resumed by the inbox loop, and only a
+  command with neither is `abandoned`
+  (`409 {"code":"command_abandoned","retryable":true}`).
+- `id` is the inbox/user-message id. OpenCode's inbox item id becomes the
+  message id on delivery; Stark does the same. Omit it on old clients.
+- `delivery` is `steer` (join the running turn at its next step) or `queue`
+  (wait for the turn end). When the chat is busy, naming a delivery admits
+  the prompt to the inbox and returns `202`; omitting it keeps the legacy
+  `409 already_running` refusal.
+- `409 already_running` means a different command is live and no delivery was
+  requested.
 - `503 draining` / `429 busy` are refusals; nothing was admitted.
+
+## Inbox
+
+`POST /api/steer` and `POST /api/followup` take
+`{chat_id, message, id?, delivery?}`. The row is durable before `{ok:true}` is
+returned; `{ok:true, inbox_id, delivery, queued}` says whether a live run took
+it or the inbox loop will start one.
+
+`GET /api/chats/{chat_id}/inbox` returns
+`{steering, follow_up, queued, items:[{id, kind, delivery, status, body, …}]}`.
+`GET /api/inbox?chat_id=` keeps the old count shape and adds the same fields.
+`DELETE /api/chats/{chat_id}/inbox/{id}` cancels a queued/delivering row.
+`GET /api/chats/{chat_id}/messages/{id}` is the delivery receipt.
+
+Live events: `inbox.enqueued` (`{chat_id, inbox_id, delivery}`) when a live run
+takes a row, `inbox.delivered` (`{chat_id, inbox_id, delivery}`) when it becomes
+a user message, and `inbox.cancelled` (`{chat_id, inbox_id}`).
 
 ## Streams
 

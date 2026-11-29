@@ -863,9 +863,6 @@ async fn notify_group_origin(
     let message = format!(
         "[GROUP RESULT] project={project_id} item={item_id} ({title}) status={status}\n\n{report}"
     );
-    if state.runs.follow_up(&chat_id, &message) {
-        return;
-    }
     let Ok(Some(chat)) = state.store.get_chat(&chat_id).await else {
         return;
     };
@@ -876,7 +873,24 @@ async fn notify_group_origin(
             return;
         }
     };
-    spawn_follow_up_run(state.clone(), target, message);
+    // One notice per item outcome. The deterministic id makes a repeated
+    // finish a no-op, and the inbox row outlives a busy origin chat or a crash.
+    let input = RunInput {
+        id: format!("group:{project_id}:{item_id}:{status}"),
+        text: message,
+    };
+    let outcome = enqueue_follow_up(
+        state,
+        &target,
+        input,
+        "notice",
+        Delivery::Queue,
+        json!({"project_id": project_id, "item_id": item_id, "status": status, "title": title}),
+    )
+    .await;
+    if matches!(outcome, FollowUpOutcome::Rejected) {
+        tracing::warn!("group {project_id} item {item_id} result could not be admitted");
+    }
 }
 
 pub(crate) async fn group_loop(state: ServerState, shutdown: CancellationToken) {

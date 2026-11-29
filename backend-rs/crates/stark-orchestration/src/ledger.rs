@@ -57,6 +57,9 @@ pub struct AdmissionReceipt {
 pub enum CommandLookup {
     /// This command has not been admitted under this id.
     New,
+    /// Same id and payload, but the run future is not live. The caller may
+    /// resume it (for example from the inbox row) instead of replaying it.
+    Pending(AdmissionReceipt),
     /// Same id and payload: return the original admission.
     Replay(AdmissionReceipt),
     /// Same id and payload, but the run never started. The caller must not
@@ -143,9 +146,8 @@ fn lookup_in(
             }
             match entry.state {
                 CommandState::Abandoned => CommandLookup::Abandoned(entry.receipt.clone()),
-                CommandState::Pending | CommandState::Admitted => {
-                    CommandLookup::Replay(entry.receipt.clone())
-                }
+                CommandState::Pending => CommandLookup::Pending(entry.receipt.clone()),
+                CommandState::Admitted => CommandLookup::Replay(entry.receipt.clone()),
             }
         })
 }
@@ -485,7 +487,7 @@ mod tests {
                 &format!("cmd-{}", MAX_COMMAND_RECORDS + 4),
                 (MAX_COMMAND_RECORDS + 4) as u64
             ),
-            CommandLookup::Replay(receipt(&format!("r{}", MAX_COMMAND_RECORDS + 4)))
+            CommandLookup::Pending(receipt(&format!("r{}", MAX_COMMAND_RECORDS + 4)))
         );
     }
 

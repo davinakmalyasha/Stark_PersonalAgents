@@ -21,18 +21,18 @@ use std::io::ErrorKind;
 #[cfg(not(target_arch = "wasm32"))]
 use std::net::{TcpStream, ToSocketAddrs};
 #[cfg(not(target_arch = "wasm32"))]
+use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::Arc;
-#[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, Instant};
 
 #[cfg(not(target_arch = "wasm32"))]
-use tungstenite::error::Error as WsError;
-#[cfg(not(target_arch = "wasm32"))]
 use tungstenite::Message;
+#[cfg(not(target_arch = "wasm32"))]
+use tungstenite::error::Error as WsError;
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::voice::VoiceMsg;
@@ -54,6 +54,7 @@ const READ_POLL: Duration = Duration::from_millis(120);
 /// How long the app waits for the server's whole-dictation final after the
 /// key comes up. A cold CPU fallback can take a few seconds; a wedged engine
 /// must not leave the mic in "finishing" forever.
+#[cfg(not(target_arch = "wasm32"))]
 const FINALIZE_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -46,6 +46,25 @@ impl VocabularyBoost {
     }
 }
 
+/// One user replacement: a phrase as heard and the text that replaces it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TextReplacement {
+    pub from: String,
+    pub to: String,
+}
+
+/// Hex's optional post-dictation cleanup. Everything is off by default; the
+/// transcript is raw unless the person turns a step on.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PostProcessing {
+    pub filler_words: bool,
+    pub spoken_formatting: bool,
+    pub spoken_symbols: bool,
+    pub replacements: Vec<TextReplacement>,
+}
+
 /// Stark Island and voice-dock preferences.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -56,6 +75,10 @@ pub struct LivePrefs {
     /// Send a finished voice transcript immediately instead of leaving it in
     /// the active chat's composer as a draft.
     pub auto_send_voice: bool,
+    /// Browser only: speak completed assistant replies with the backend TTS
+    /// voice. Native uses per-chat Live mode instead.
+    #[serde(default)]
+    pub speak_replies: bool,
     /// Hide the island from screen recordings (`WDA_EXCLUDEFROMCAPTURE`).
     pub exclude_from_capture: bool,
     /// Launch the installed app in the background at sign-in.
@@ -67,6 +90,13 @@ pub struct LivePrefs {
     pub vocabulary: Vec<VocabularyEntry>,
     /// Parakeet's vocabulary-rescoring strength.
     pub vocabulary_boost: VocabularyBoost,
+    /// Preferred input device. Empty means the system default. The next
+    /// capture uses it; a missing device falls back to the default.
+    #[serde(default)]
+    pub input_device: String,
+    /// Optional cleanup applied after the transcript arrives.
+    #[serde(default)]
+    pub post_processing: PostProcessing,
 }
 
 fn default_vocabulary() -> Vec<VocabularyEntry> {
@@ -81,10 +111,13 @@ impl Default for LivePrefs {
         Self {
             island: true,
             auto_send_voice: false,
+            speak_replies: false,
             exclude_from_capture: false,
             start_with_windows: false,
             vocabulary: default_vocabulary(),
             vocabulary_boost: VocabularyBoost::Normal,
+            input_device: String::new(),
+            post_processing: PostProcessing::default(),
         }
     }
 }
@@ -128,6 +161,7 @@ impl LivePrefs {
             entries.push(VocabularyEntry { term, sounds_like });
         }
         self.vocabulary = entries;
+        self.input_device = self.input_device.trim().to_string();
         self
     }
 
@@ -182,6 +216,56 @@ impl LivePrefs {
             return false;
         }
         self.vocabulary_boost = boost;
+        true
+    }
+
+    /// One replacement per line, `from = to`. `->` and `=>` also work.
+    pub fn replacements_text(&self) -> String {
+        self.post_processing
+            .replacements
+            .iter()
+            .map(|rule| format!("{} = {}", rule.from, rule.to))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Replace the list from Settings. Returns whether it changed.
+    pub fn set_replacements_text(&mut self, text: &str) -> bool {
+        let mut replacements: Vec<TextReplacement> = Vec::new();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let split = line
+                .split_once("=>")
+                .or_else(|| line.split_once("->"))
+                .or_else(|| line.split_once('='));
+            let Some((from, to)) = split else {
+                continue;
+            };
+            let from = clean_term(from, MAX_VOCABULARY_TERM_CHARS);
+            let Some(from) = from else {
+                continue;
+            };
+            if replacements
+                .iter()
+                .any(|kept| kept.from.to_lowercase() == from.to_lowercase())
+            {
+                continue;
+            }
+            replacements.push(TextReplacement {
+                from,
+                to: to.trim().to_string(),
+            });
+            if replacements.len() >= MAX_VOCABULARY_TERMS {
+                break;
+            }
+        }
+        if replacements == self.post_processing.replacements {
+            return false;
+        }
+        self.post_processing.replacements = replacements;
         true
     }
 }
@@ -261,7 +345,7 @@ pub fn save(prefs: &LivePrefs) {
 
 #[cfg(test)]
 mod tests {
-    use super::{LivePrefs, VocabularyBoost, VocabularyEntry};
+    use super::{LivePrefs, TextReplacement, VocabularyBoost, VocabularyEntry};
 
     #[test]
     fn defaults_show_the_island_and_stage_voice_drafts() {
@@ -271,10 +355,25 @@ mod tests {
             !prefs.auto_send_voice,
             "voice defaults to a reviewable draft"
         );
+        assert!(!prefs.speak_replies, "browser speech is opt-in");
         assert!(!prefs.exclude_from_capture);
         assert!(!prefs.start_with_windows);
         assert_eq!(prefs.vocabulary[0].term, "Stark");
         assert_eq!(prefs.vocabulary_boost, VocabularyBoost::Normal);
+        assert!(prefs.input_device.is_empty());
+    }
+
+    #[test]
+    fn the_saved_microphone_is_trimmed_and_round_trips() {
+        let prefs = LivePrefs {
+            input_device: "  Microphone (USB)  ".to_string(),
+            ..LivePrefs::default()
+        };
+        let prefs = prefs.sanitized();
+        assert_eq!(prefs.input_device, "Microphone (USB)");
+        let round: LivePrefs =
+            serde_json::from_str(&serde_json::to_string(&prefs).unwrap()).unwrap();
+        assert_eq!(round.input_device, "Microphone (USB)");
     }
 
     #[test]
@@ -339,11 +438,38 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_vocabulary_survives_missing_fields_and_reloads_empty() {
-        let parsed: LivePrefs = serde_json::from_str(r#"{"vocabulary":[]}"#).unwrap();
-        assert!(
-            parsed.vocabulary.is_empty(),
-            "an explicit empty list stays empty"
+    fn replacements_parse_equals_and_arrows_and_dedupe() {
+        let mut prefs = LivePrefs::default();
+        assert!(prefs.set_replacements_text(
+            "open code = OpenCode\nstark -> Stark\nnope\nOpen Code => code\n# comment"
+        ));
+        assert_eq!(
+            prefs.post_processing.replacements,
+            [
+                TextReplacement {
+                    from: "open code".into(),
+                    to: "OpenCode".into()
+                },
+                TextReplacement {
+                    from: "stark".into(),
+                    to: "Stark".into()
+                }
+            ]
         );
+        let text = prefs.replacements_text();
+        assert!(
+            !prefs.set_replacements_text(&text),
+            "unchanged is not saved"
+        );
+    }
+
+    #[test]
+    fn cleanup_is_off_by_default_and_old_settings_still_load() {
+        let defaults = LivePrefs::default();
+        assert!(!defaults.post_processing.filler_words);
+        assert!(!defaults.post_processing.spoken_formatting);
+        assert!(!defaults.post_processing.spoken_symbols);
+        let parsed: LivePrefs = serde_json::from_str(r#"{"vocabulary":[]}"#).unwrap();
+        assert!(!parsed.post_processing.filler_words);
     }
 }

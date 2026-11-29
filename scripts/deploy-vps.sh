@@ -25,7 +25,7 @@ SELF_DIR="$(cd "$(dirname "$SELF")" && pwd)"
 
 if [ "$SELF" != "$APP/deploy-vps.sh" ]; then
   install -d -m 755 "$APP"
-  for script in deploy-vps.sh verify-cloud.sh restore-drill.sh; do
+  for script in deploy-vps.sh verify-cloud.sh restore-drill.sh install-voice-linux.sh; do
     [ -f "$SELF_DIR/$script" ] && install -m 755 "$SELF_DIR/$script" "$APP/$script"
   done
   exec "$APP/deploy-vps.sh" "$@"
@@ -51,10 +51,12 @@ echo "==> extract ($REVISION)"
 tar -xzf "$ARCHIVE" -C "$WORK"
 test -f "$WORK/opt/stark/stark-server"
 test -f "$WORK/opt/stark/codemode-worker"
+test -f "$WORK/opt/stark/web/index.html"
 
 mkdir -p "$RELEASES/$STAMP"
 mv "$WORK/opt/stark/stark-server" "$RELEASES/$STAMP/stark-server"
 mv "$WORK/opt/stark/codemode-worker" "$RELEASES/$STAMP/codemode-worker"
+mv "$WORK/opt/stark/web" "$RELEASES/$STAMP/web"
 printf '%s\n' "$REVISION" > "$RELEASES/$STAMP/REVISION"
 chmod +x "$RELEASES/$STAMP/stark-server" "$RELEASES/$STAMP/codemode-worker"
 chown -R stark:stark "$RELEASES/$STAMP"
@@ -147,5 +149,10 @@ fi
 rm -f "$DATA/.drain"
 # Keep the five newest releases.
 ls -1dt "$RELEASES"/*/ | tail -n +6 | xargs -r rm -rf
+if [ ! -f "$DATA/models/stt/parakeet-unified-en-0.6b/parakeet-unified-en-0.6b-Q8_0.gguf" ]; then
+  echo "!! voice models are not installed; browser/server dictation will be unavailable"
+  echo "   run once as the service user:"
+  echo "   sudo -u stark bash $APP/install-voice-linux.sh --models-dir $DATA/models"
+fi
 echo "==> deployed $STAMP ($REVISION)"
 systemctl status stark --no-pager | head -6

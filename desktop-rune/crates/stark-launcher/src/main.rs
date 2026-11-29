@@ -1,10 +1,10 @@
 //! Stable Stark Rune launcher/supervisor.
 //!
-//! Layout:
+//! Layout (`.exe` suffix on Windows only):
 //! ```text
-//! StarkRune.exe
+//! StarkRune.exe / stark-rune
 //! current.json           { version, previous }
-//! app/<version>/         stark-rune.exe, stark-server.exe
+//! app/<version>/         stark-rune, stark-server
 //! models/                shared voice models
 //! updates/               staged downloads
 //! ```
@@ -102,10 +102,31 @@ fn install_root() -> PathBuf {
             return path;
         }
     }
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+    let exe = std::env::current_exe().ok();
+    #[cfg(target_os = "macos")]
+    if let Some(root) = exe
+        .as_ref()
+        .and_then(|exe| exe.parent())
+        .filter(|macos| macos.ends_with("Contents/MacOS"))
+        .and_then(|macos| macos.parent())
+        .map(|contents| contents.join("Resources"))
+        .filter(|resources| resources.join("current.json").is_file())
+    {
+        return root;
+    }
+    exe.and_then(|exe| exe.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// `stark-rune` on Unix, `stark-rune.exe` on Windows. The installed layout
+/// keeps the same names on both so `current.json` and the updater stay one
+/// implementation.
+fn binary(stem: &str) -> String {
+    if cfg!(windows) {
+        format!("{stem}.exe")
+    } else {
+        stem.to_string()
+    }
 }
 
 fn supervise(root: &Path, background: bool) -> Result<(), String> {
@@ -270,13 +291,16 @@ fn apply_pending(root: &Path, previous: Option<&Current>) -> Result<String, Stri
 }
 
 fn validate_version(dir: &Path, version: &str) -> Result<(), String> {
-    let app = dir.join("stark-rune.exe");
-    let server = dir.join("stark-server.exe");
+    let app = dir.join(binary("stark-rune"));
+    let server = dir.join(binary("stark-server"));
     if !app.is_file() {
-        return Err(format!("app/{version}/stark-rune.exe is missing"));
+        return Err(format!("app/{version}/{} is missing", binary("stark-rune")));
     }
     if !server.is_file() {
-        return Err(format!("app/{version}/stark-server.exe is missing"));
+        return Err(format!(
+            "app/{version}/{} is missing",
+            binary("stark-server")
+        ));
     }
     if let Ok(stamp) = std::fs::read_to_string(dir.join("VERSION.txt")) {
         if !stamp.contains(version) {
@@ -289,7 +313,7 @@ fn validate_version(dir: &Path, version: &str) -> Result<(), String> {
 }
 
 fn start_ui(root: &Path, version_dir: &Path, background: bool) -> Result<Child, String> {
-    let exe = version_dir.join("stark-rune.exe");
+    let exe = version_dir.join(binary("stark-rune"));
     let data = data_root(root);
     let mut command = Command::new(&exe);
     command
@@ -320,11 +344,14 @@ struct Server {
 }
 
 fn start_server(root: &Path, version_dir: &Path, version: &str) -> Result<Option<Server>, String> {
-    let exe = version_dir.join("stark-server.exe");
+    let exe = version_dir.join(binary("stark-server"));
     if !exe.is_file() {
         log(
             root,
-            "no stark-server.exe in this version; UI will run alone",
+            &format!(
+                "no {} in this version; UI will run alone",
+                binary("stark-server")
+            ),
         );
         return Ok(None);
     }
@@ -404,6 +431,33 @@ fn data_root(root: &Path) -> PathBuf {
     #[cfg(windows)]
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         return PathBuf::from(local).join("StarkRune").join("data");
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("StarkRune")
+            .join("data");
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+            let path = PathBuf::from(xdg.trim());
+            if !path.as_os_str().is_empty() {
+                return path.join("StarkRune").join("data");
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            let path = PathBuf::from(home.trim());
+            if !path.as_os_str().is_empty() {
+                return path
+                    .join(".local")
+                    .join("share")
+                    .join("StarkRune")
+                    .join("data");
+            }
+        }
     }
     root.join("data")
 }
@@ -565,6 +619,7 @@ fn signal_open() -> bool {
     false
 }
 
+#[cfg(windows)]
 fn single_instance() -> Option<InstanceGuard> {
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
     use windows_sys::Win32::System::Threading::CreateMutexW;
@@ -602,8 +657,8 @@ mod tests {
     fn version(root: &Path, version: &str) {
         let dir = root.join("app").join(version);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("stark-rune.exe"), b"x").unwrap();
-        std::fs::write(dir.join("stark-server.exe"), b"x").unwrap();
+        std::fs::write(dir.join(binary("stark-rune")), b"x").unwrap();
+        std::fs::write(dir.join(binary("stark-server")), b"x").unwrap();
     }
 
     #[test]

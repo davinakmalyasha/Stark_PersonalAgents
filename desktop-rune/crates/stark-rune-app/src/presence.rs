@@ -958,8 +958,8 @@ fn stop_all_voice(s: &mut ShellState) {
     // stay warm and the island drops back to idle, not away.
     for key in thread_keys(s) {
         if let Some(thread) = thread_mut(s, &key) {
-            if thread.voice.live {
-                thread.voice.stop_capture();
+            if thread.voice.live || thread.voice.is_finishing() {
+                thread.voice.cancel_capture();
             }
         }
     }
@@ -980,8 +980,10 @@ fn toggle_capture(s: &mut ShellState) {
         }
     }
     let key = active_key(s);
+    let live_mode = s.presence.live_voice == IslandVoiceMode::Live;
     if let Some(thread) = thread_mut(s, &key) {
         thread.voice.note = None;
+        thread.voice.set_live_mode(live_mode);
         thread.voice.start_capture();
     }
 }
@@ -1003,9 +1005,11 @@ fn toggle_capture_on(s: &mut ShellState, key: &str) {
         stop_all_voice(s);
         return;
     }
+    let live_mode = s.presence.live_voice == IslandVoiceMode::Live;
     if let Some(thread) = thread_mut(s, key) {
         thread.voice.note = None;
         thread.voice.set_armed(true);
+        thread.voice.set_live_mode(live_mode);
         thread.voice.start_capture();
     }
 }
@@ -1616,13 +1620,15 @@ pub fn install_reopen_listener(handle: rune::AppHandle<ShellState>) {
     let event = event as isize;
     std::thread::Builder::new()
         .name("stark-reopen".into())
-        .spawn(move || loop {
-            let result = unsafe { WaitForSingleObject(event as *mut _, u32::MAX) };
-            // WAIT_OBJECT_0; any other result means the event is gone.
-            if result != 0 {
-                break;
+        .spawn(move || {
+            loop {
+                let result = unsafe { WaitForSingleObject(event as *mut _, u32::MAX) };
+                // WAIT_OBJECT_0; any other result means the event is gone.
+                if result != 0 {
+                    break;
+                }
+                handle.open();
             }
-            handle.open();
         })
         .ok();
 }

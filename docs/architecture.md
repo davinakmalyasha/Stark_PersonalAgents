@@ -95,7 +95,11 @@ The native app is also a background desktop surface:
   rescores the decode and its exact-spelling pass fixes listed mishearings.
   Stopping capture drops back to armed-idle. An idle, disarmed app holds no
   STT memory; the ~500 MB UI baseline is the Rune/GPU/fonts working set, not
-  speech.
+  speech. One dictation is one session: Parakeet turns split at a pause or
+  the 30 s turn cap, the server joins their transcripts, and `session.final`
+  arrives after `session.stop`. The app keeps capturing across `turn_final`
+  previews and commits the whole dictation once, so a pause no longer drops
+  the rest of the thought.
 - **Tray** (`tray.rs`) owns a native status icon and menu: Open Stark, Listen,
   Show/Hide island, Auto-send voice, Start with Windows and Quit. A second
   launch signals the running UI through `Local\StarkRuneOpen` instead of

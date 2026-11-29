@@ -27,7 +27,18 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: backend-rs -> target
+          workspaces: |
+            backend-rs -> target
+            desktop-rune -> target
+
+      - name: Build dependencies (C++/CMake for transcribe.cpp)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake g++
+
+      - name: Rust wasm target
+        run: rustup target add wasm32-unknown-unknown
+
+      - name: wasm-bindgen CLI (must match Cargo.lock)
+        run: cargo install --locked wasm-bindgen-cli --version 0.2.129
 
       - name: Contract sanity (frozen v6 tool contract)
         working-directory: backend-rs
@@ -35,7 +46,7 @@ jobs:
 
       - name: Build stark-server (release)
         working-directory: backend-rs
-        run: cargo build --release -p stark-server
+        run: cargo build --release -p stark-server --features voice-stt
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -48,14 +59,19 @@ jobs:
           bun run build
           test -x dist/codemode-worker
 
+      - name: Build the browser shell (PWA)
+        run: bash desktop-rune/web/build.sh --release
+
       - name: Package deploy unit
         run: |
-          mkdir -p pkg/opt/stark
+          mkdir -p pkg/opt/stark/web
           cp backend-rs/target/release/stark-server pkg/opt/stark/stark-server
           cp backend-rs/codemode-worker/dist/codemode-worker pkg/opt/stark/codemode-worker
+          cp desktop-rune/web/index.html desktop-rune/web/manifest.webmanifest desktop-rune/web/sw.js pkg/opt/stark/web/
+          cp -R desktop-rune/web/icons desktop-rune/web/pkg pkg/opt/stark/web/
           chmod +x pkg/opt/stark/stark-server pkg/opt/stark/codemode-worker
           tar -czf stark-linux-x86_64.tar.gz -C pkg opt
-          tar -tzf stark-linux-x86_64.tar.gz
+          tar -tzf stark-linux-x86_64.tar.gz | head -20
           ls -la stark-linux-x86_64.tar.gz
 
       - uses: actions/upload-artifact@v4

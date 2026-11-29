@@ -16,7 +16,7 @@ pub const MAX_ENTRIES: usize = 500;
 pub const MAX_SOUNDS_LIKE: usize = 16;
 /// Most terms one transcription is biased toward: transcribe.cpp's cap,
 /// which keeps the biasing a bounded cost per decode.
-pub const MAX_BIASED_TERMS: usize = 64;
+pub const MAX_BIASED_TERMS: usize = 128;
 
 /// One vocabulary term and the spellings a transcript may show instead.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,8 +73,8 @@ impl VocabularyBoost {
     pub fn nats(self) -> f32 {
         match self {
             Self::Off => 0.0,
-            Self::Light => 2.0,
-            Self::Normal => 2.5,
+            Self::Light => 1.0,
+            Self::Normal => 1.5,
             Self::Strong => 4.0,
         }
     }
@@ -103,6 +103,9 @@ pub struct Vocabulary {
 pub struct BiasParts {
     pub terms: Vec<String>,
     pub sounds_like: Vec<(usize, String)>,
+    /// Terms corroborated by active context, where the engine may rescore
+    /// 3–4 letter terms acoustically. Stark has no screen vocabulary yet.
+    pub contextual_terms: Vec<usize>,
     pub boost: f32,
 }
 
@@ -174,6 +177,7 @@ impl Vocabulary {
         Some(BiasParts {
             terms: entries.iter().map(|entry| entry.term.clone()).collect(),
             sounds_like,
+            contextual_terms: Vec::new(),
             boost: self.boost.nats(),
         })
     }
@@ -223,8 +227,8 @@ mod tests {
     #[test]
     fn boost_uses_hexs_nats_and_names() {
         assert_eq!(VocabularyBoost::Off.nats(), 0.0);
-        assert_eq!(VocabularyBoost::Light.nats(), 2.0);
-        assert_eq!(VocabularyBoost::Normal.nats(), 2.5);
+        assert_eq!(VocabularyBoost::Light.nats(), 1.0);
+        assert_eq!(VocabularyBoost::Normal.nats(), 1.5);
         assert_eq!(VocabularyBoost::Strong.nats(), 4.0);
         assert_eq!(VocabularyBoost::default(), VocabularyBoost::Normal);
         assert_eq!(
@@ -257,13 +261,14 @@ mod tests {
             entry("Cappuccino", &["capuchin", "cap a chino"]),
             entry("Rune", &[]),
         ];
-        list.extend((0..70).map(|index| entry(&format!("term {index}"), &["x"])));
+        list.extend((0..140).map(|index| entry(&format!("term {index}"), &["x"])));
         let parts = vocabulary(&list, VocabularyBoost::Strong)
             .bias_parts()
             .unwrap();
         assert_eq!(parts.terms.len(), MAX_BIASED_TERMS);
         assert_eq!(parts.terms[..2], ["Cappuccino", "Rune"]);
         assert_eq!(parts.boost, 4.0);
+        assert!(parts.contextual_terms.is_empty());
         assert_eq!(
             parts.sounds_like[..2],
             [(0, "capuchin".into()), (0, "cap a chino".into())]

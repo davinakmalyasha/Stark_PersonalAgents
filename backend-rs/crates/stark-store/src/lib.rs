@@ -11,6 +11,7 @@ use uuid::Uuid;
 mod agents;
 mod canvas;
 mod groups;
+mod inbox;
 mod jobs;
 mod memory;
 mod migrate;
@@ -20,6 +21,7 @@ mod workspaces;
 pub use agents::{AgentRecord, AgentStore};
 pub use canvas::CanvasStore;
 pub use groups::GroupStore;
+pub use inbox::InboxRecord;
 pub use jobs::{JobRecord, JobStore};
 pub use memory::{
     MemoryEntry, MemoryStore, NewEntry, Stage1Record,
@@ -371,6 +373,36 @@ impl ChatStore {
         .await?;
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_messages_chat_ts ON messages(chat_id, timestamp)",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS chat_inbox (
+                id TEXT PRIMARY KEY,
+                chat_id TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'prompt',
+                delivery TEXT NOT NULL DEFAULT 'steer',
+                status TEXT NOT NULL DEFAULT 'queued',
+                body TEXT NOT NULL,
+                metadata_json TEXT,
+                command_id TEXT,
+                run_id TEXT,
+                created_at TEXT NOT NULL,
+                claimed_at TEXT,
+                delivered_at TEXT
+            )
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_chat_inbox_pending ON chat_inbox(chat_id, status, created_at)",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_inbox_command ON chat_inbox(chat_id, command_id) WHERE command_id IS NOT NULL",
         )
         .execute(&self.pool)
         .await?;
@@ -900,6 +932,31 @@ impl ChatStore {
         .await?;
         tx.commit().await?;
         Ok(id)
+    }
+
+    /// One message by id, scoped to its chat. Used by the client's delivery
+    /// receipt check (`GET /api/chats/{id}/messages/{message_id}`).
+    pub async fn message(&self, chat_id: &str, id: &str) -> Result<Option<Value>, StoreError> {
+        let row = sqlx::query(
+            "SELECT id, chat_id, role, content, timestamp, is_trace, metadata_json FROM messages WHERE chat_id = ? AND id = ?",
+        )
+        .bind(chat_id)
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let metadata: String = row.try_get("metadata_json").unwrap_or_default();
+        Ok(Some(json!({
+            "id": row.get::<String, _>("id"),
+            "chat_id": row.get::<String, _>("chat_id"),
+            "role": row.get::<String, _>("role"),
+            "content": row.get::<String, _>("content"),
+            "timestamp": row.get::<String, _>("timestamp"),
+            "is_trace": row.try_get::<i64, _>("is_trace").unwrap_or(0) != 0,
+            "metadata": serde_json::from_str::<Value>(&metadata).unwrap_or_else(|_| json!({})),
+        })))
     }
 
     pub async fn history(

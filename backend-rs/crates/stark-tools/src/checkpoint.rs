@@ -47,6 +47,10 @@ struct Manifest {
     workspace_path: String,
     #[serde(default)]
     user_message_id: String,
+    /// The durable inbox id for the opening prompt, when this run started from
+    /// one. It becomes the user message id.
+    #[serde(default)]
+    prompt_id: String,
     created_at: i64,
     #[serde(default)]
     files: BTreeMap<String, FileEntry>,
@@ -125,6 +129,7 @@ impl Checkpoint {
             chat_id: chat_id.clone(),
             workspace_path: workspace.to_string_lossy().to_string(),
             user_message_id: String::new(),
+            prompt_id: String::new(),
             created_at: chrono::Utc::now().timestamp_millis(),
             files: BTreeMap::new(),
         };
@@ -147,6 +152,23 @@ impl Checkpoint {
             manifest.user_message_id = message_id.to_string();
         }
         self.save();
+    }
+
+    /// Remember the inbox row that opened this run. `run_agent` uses it as the
+    /// user message id and marks the row delivered in the same transaction.
+    pub fn set_prompt_id(&self, prompt_id: &str) {
+        if let Ok(mut manifest) = self.manifest.lock() {
+            manifest.prompt_id = prompt_id.to_string();
+        }
+        self.save();
+    }
+
+    pub fn prompt_id(&self) -> Option<String> {
+        self.manifest
+            .lock()
+            .ok()
+            .map(|manifest| manifest.prompt_id.clone())
+            .filter(|id| !id.is_empty())
     }
 
     pub fn snapshot_file(&self, path: &Path) {

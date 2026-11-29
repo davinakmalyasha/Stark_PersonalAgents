@@ -12,6 +12,44 @@ pub fn default_temperature() -> f64 {
     0.7
 }
 
+/// How a prompt admitted while a chat is busy is delivered.
+///
+/// OpenCode's session inbox uses the same split: `Steer` joins the running
+/// turn at its next model step; `Queue` waits for the turn (and every steer)
+/// to finish. The server steers when a prompt names neither.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Delivery {
+    #[default]
+    Steer,
+    Queue,
+}
+
+impl Delivery {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Steer => "steer",
+            Self::Queue => "queue",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "steer" => Some(Self::Steer),
+            "queue" => Some(Self::Queue),
+            _ => None,
+        }
+    }
+}
+
+/// One durable prompt waiting for a run. The `id` is the eventual
+/// `messages.id`, exactly like OpenCode's inbox item id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunInput {
+    pub id: String,
+    pub text: String,
+}
+
 /// `POST /api/chats/{chat_id}/run` body.
 ///
 /// The chat id lives in the path. `command_id` is the client's idempotency
@@ -43,6 +81,14 @@ pub struct RunCommand {
     /// "one running run per chat" rule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_id: Option<CommandId>,
+    /// The prompt/message id chosen by the client. It becomes the inbox row
+    /// id and the eventual user message id. Old clients omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Set by a client that already knows the chat is busy. Absent keeps the
+    /// legacy `409 already_running` refusal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<Delivery>,
 }
 
 impl Default for RunCommand {
@@ -58,6 +104,8 @@ impl Default for RunCommand {
             workspace_kind: String::new(),
             agent: String::new(),
             command_id: None,
+            id: None,
+            delivery: None,
         }
     }
 }
@@ -81,6 +129,13 @@ pub struct RunAccepted {
     pub route_warning: Option<String>,
     pub agent_hash: String,
     pub agent_changed: bool,
+    /// The inbox row id, which is also the eventual user message id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    /// Echoed only when the command was admitted to the inbox instead of
+    /// starting a new run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<Delivery>,
 }
 
 /// `409 Conflict` when the chat already has a live run.
@@ -204,6 +259,8 @@ mod tests {
             route_warning: None,
             agent_hash: "abc".into(),
             agent_changed: false,
+            message_id: None,
+            delivery: None,
         };
         assert_eq!(
             serde_json::to_string(&accepted).unwrap(),

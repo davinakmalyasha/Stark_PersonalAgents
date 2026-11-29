@@ -11,6 +11,7 @@ pub mod tool;
 
 pub use stark_protocol::event::{Delta, ServerEvent};
 pub use stark_protocol::state::{AppState, PlanItem, TokenUsage};
+pub use stark_protocol::{Delivery, RunAccepted, RunCommand, RunConflict, RunInput};
 pub use tool::{ToolSpec, ToolSpecError, ToolSpecFile, ToolSpecLoadError};
 
 #[cfg(test)]

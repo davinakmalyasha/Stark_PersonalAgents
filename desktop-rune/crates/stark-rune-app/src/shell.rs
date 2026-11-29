@@ -303,6 +303,8 @@ pub struct ShellState {
     pub history: crate::session_history::SessionHistoryState,
     /// Native PTY terminal pane.
     pub terminal: crate::terminal::TerminalState,
+    /// Browser screenshot pane driven by the agent-browser CLI.
+    pub browser: crate::browser_pane::BrowserState,
     pub pairing: PairingState,
     /// Phone drawer. Desktop ignores it; below `md` it is closed until the
     /// topbar or bottom nav asks for a panel.
@@ -350,6 +352,7 @@ impl Default for ShellState {
             find: FindState::default(),
             history: crate::session_history::SessionHistoryState::default(),
             terminal: crate::terminal::TerminalState::default(),
+            browser: crate::browser_pane::BrowserState::default(),
             pairing: PairingState::default(),
             mobile_panel_open: false,
             panel_open: true,
@@ -466,6 +469,7 @@ impl PaletteHost for ShellState {
             || self.pairing.locked
             || self.history.open
             || self.terminal.open
+            || self.browser.open
             || self.transcript.attachment_preview.is_some()
     }
 
@@ -543,6 +547,15 @@ impl PaletteHost for ShellState {
             )
             .subtitle("Run shell commands in the active workspace")
             .keywords("terminal shell bash console command"),
+            PaletteEntry::new(
+                "command:browser",
+                "Open browser",
+                "Actions",
+                PaletteIcon::Globe,
+                PaletteAction::OpenBrowser,
+            )
+            .subtitle("Preview the page the agent browser sees")
+            .keywords("browser web page screenshot url"),
             PaletteEntry::new(
                 "command:panel",
                 "Toggle chat panel",
@@ -779,6 +792,10 @@ impl PaletteHost for ShellState {
                     .clone();
                 crate::terminal::open_terminal(&mut self.terminal, &host, port, &workspace_id);
             }
+            PaletteAction::OpenBrowser => {
+                let (host, port) = palette_endpoint(self);
+                crate::browser_pane::open_browser(&mut self.browser, &host, port);
+            }
             PaletteAction::NextSession => cycle_session(self, 1),
             PaletteAction::PreviousSession => cycle_session(self, -1),
             PaletteAction::CloseSession => {
@@ -823,6 +840,16 @@ impl crate::terminal::TerminalHost for ShellState {
 
     fn terminal_mut(&mut self) -> &mut crate::terminal::TerminalState {
         &mut self.terminal
+    }
+}
+
+impl crate::browser_pane::BrowserHost for ShellState {
+    fn browser(&self) -> &crate::browser_pane::BrowserState {
+        &self.browser
+    }
+
+    fn browser_mut(&mut self) -> &mut crate::browser_pane::BrowserState {
+        &mut self.browser
     }
 }
 
@@ -2001,6 +2028,9 @@ pub fn shell_view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     if s.terminal.open {
         root = root.child(crate::terminal::overlay::<ShellState>(s, w, h));
     }
+    if s.browser.open {
+        root = root.child(crate::browser_pane::overlay::<ShellState>(s, w, h));
+    }
     if s.palette.open {
         root = root.child(crate::command_palette::palette_overlay::<ShellState>(
             s, w, h,
@@ -2436,6 +2466,7 @@ pub fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
     changed |= drain_run_inbox(&mut s.personal, clock, tx);
     changed |= poll_session_history(s, clock, tx);
     changed |= crate::terminal::poll(&mut s.terminal, clock, tx);
+    changed |= crate::browser_pane::poll(&mut s.browser, tx);
     changed |= crate::notes::poll_notes_state(&mut s.transcript.notes);
     changed |= crate::notes::poll_notes_state(&mut s.personal.notes);
     changed |= crate::rune_transcript::poll_provider_state(&mut s.transcript, clock);

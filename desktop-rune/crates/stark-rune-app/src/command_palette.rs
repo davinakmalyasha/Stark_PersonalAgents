@@ -34,6 +34,7 @@ pub enum PaletteAction {
     ForkSession,
     RestoreCheckpoint,
     OpenTerminal,
+    OpenBrowser,
     NextSession,
     PreviousSession,
     CloseSession,
@@ -64,6 +65,7 @@ pub enum PaletteIcon {
     Fork,
     History,
     Terminal,
+    Globe,
     Close,
 }
 
@@ -359,6 +361,7 @@ fn icon_shape(icon: PaletteIcon, size: f32, color: rune::Color) -> rune::Shape {
         PaletteIcon::Fork => crate::icons::git_branch(size, color),
         PaletteIcon::History => crate::icons::history(size, color),
         PaletteIcon::Terminal => crate::icons::terminal(size, color),
+        PaletteIcon::Globe => crate::icons::globe(size, color),
         PaletteIcon::Close => crate::icons::x(size, color),
     }
 }

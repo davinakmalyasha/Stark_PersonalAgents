@@ -15,6 +15,9 @@ pub mod ask;
 #[path = "audio.rs"]
 pub mod audio;
 #[cfg(feature = "rune-real")]
+#[path = "browser_pane.rs"]
+pub mod browser_pane;
+#[cfg(feature = "rune-real")]
 #[path = "chats.rs"]
 pub mod chats;
 #[cfg(feature = "rune-real")]

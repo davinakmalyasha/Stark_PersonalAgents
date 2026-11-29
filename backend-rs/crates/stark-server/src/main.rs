@@ -1157,6 +1157,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/terminal/output", get(terminal_output_handler))
         .route("/api/terminal/input", post(terminal_input_handler))
         .route("/api/terminal/stop", post(terminal_stop_handler))
+        .route("/api/browser/preview", post(browser_preview_handler))
         .route("/api/chats/{chat_id}/snapshots", get(snapshots_handler))
         .route(
             "/api/chats/{chat_id}/snapshots/{snap_id}/restore",
@@ -8923,6 +8924,22 @@ async fn terminal_stop_handler(
     .await
     .map_err(|error| bad_request(error.to_string()))?;
     Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Debug, Deserialize)]
+struct BrowserPreviewRequest {
+    #[serde(default)]
+    url: String,
+}
+
+async fn browser_preview_handler(
+    State(state): State<ServerState>,
+    Json(request): Json<BrowserPreviewRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let preview = stark_tools::browser_preview(&state.harness_root, &request.url)
+        .await
+        .map_err(bad_request)?;
+    Ok(Json(preview))
 }
 
 #[derive(Debug, Deserialize)]

@@ -28,6 +28,8 @@ mod ask;
 #[cfg(feature = "rune-real")]
 mod audio;
 #[cfg(feature = "rune-real")]
+mod browser_pane;
+#[cfg(feature = "rune-real")]
 mod chats;
 #[cfg(feature = "rune-real")]
 mod clock;

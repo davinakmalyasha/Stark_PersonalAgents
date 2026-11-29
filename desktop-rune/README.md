@@ -164,6 +164,12 @@ cursor/colour sequences (Rune text has no terminal emulator), and sends input,
 Ctrl+C and stop through the server's `ProcessManager`. It is separate from
 agents' background jobs, and closing the pane kills its shell.
 
+**Open browser** previews the same `agent-browser` session the browser tool
+drives: type a URL, press Open, and the pane captures the real page with its
+title. Refresh recaptures; the desktop app shows the PNG in the native image
+cache. The web build explains that the screenshot path is desktop-only rather
+than trying to read a server-local file.
+
 Mermaid fences in markdown render through the vendored `rune-mermaid` parser
 and layout engine using the transcript's own surface, line and text colours.
 Supported flowcharts, sequence/state/class/ER diagrams, charts and the rest

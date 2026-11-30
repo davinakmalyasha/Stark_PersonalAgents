@@ -1218,129 +1218,129 @@ fn code_block<S: TranscriptHost + 'static>(
         .child(copy)
 }
 
-/// Port of `DiffView.tsx`'s `parseDiff`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum DiffKind {
-    Add,
-    Del,
-    Ctx,
-    Hunk,
-    Meta,
+/// One row of a parsed patch: a file header, a hunk header, or a line.
+enum DiffRow<'a> {
+    File {
+        path: &'a str,
+        add: usize,
+        del: usize,
+    },
+    Hunk {
+        text: String,
+    },
+    Line {
+        line: &'a rune_kit::diff::Line,
+        lang: Option<&'a str>,
+    },
 }
 
-struct DiffLine {
-    kind: DiffKind,
-    old: Option<u32>,
-    new: Option<u32>,
-    text: String,
+/// Flatten `rune-kit`'s parsed files into the rows the transcript draws.
+/// `rune_kit::diff::parse` keeps word-change ranges on each `Line`; the old
+/// hand parser threw them away and painted every line flat.
+fn diff_rows<'a>(files: &'a [rune_kit::diff::FileDiff]) -> Vec<DiffRow<'a>> {
+    let mut rows = Vec::new();
+    for file in files {
+        let path = file
+            .new_path
+            .as_deref()
+            .or(file.old_path.as_deref())
+            .unwrap_or("diff");
+        let (mut add, mut del) = (0usize, 0usize);
+        for line in file.hunks.iter().flat_map(|hunk| &hunk.lines) {
+            match line.kind {
+                rune_kit::diff::LineKind::Added => add += 1,
+                rune_kit::diff::LineKind::Removed => del += 1,
+                rune_kit::diff::LineKind::Context => {}
+            }
+        }
+        rows.push(DiffRow::File { path, add, del });
+        let lang = file.language();
+        for hunk in &file.hunks {
+            rows.push(DiffRow::Hunk {
+                text: hunk.header(),
+            });
+            for line in &hunk.lines {
+                rows.push(DiffRow::Line { line, lang });
+            }
+        }
+    }
+    rows
 }
 
-fn parse_diff(raw: &str) -> (Vec<DiffLine>, String, usize, usize) {
-    let mut lines = Vec::new();
-    let mut header = String::new();
+fn diff_totals(files: &[rune_kit::diff::FileDiff]) -> (usize, usize) {
     let mut add = 0usize;
     let mut del = 0usize;
-    let mut old_no = 0u32;
-    let mut new_no = 0u32;
-    for raw_line in raw.split('\n') {
-        if raw_line.starts_with("diff --git")
-            || raw_line.starts_with("index ")
-            || raw_line.starts_with("--- ")
-            || raw_line.starts_with("+++ ")
-        {
-            if raw_line.starts_with("--- a/") || raw_line.starts_with("+++ b/") {
-                let name = &raw_line[6..];
-                if !name.is_empty() && name != "/dev/null" {
-                    header = name.to_string();
-                }
-            }
-            lines.push(DiffLine {
-                kind: DiffKind::Meta,
-                old: None,
-                new: None,
-                text: raw_line.to_string(),
-            });
-            continue;
-        }
-        if let Some((old, new)) = parse_hunk(raw_line) {
-            old_no = old;
-            new_no = new;
-            lines.push(DiffLine {
-                kind: DiffKind::Hunk,
-                old: None,
-                new: None,
-                text: raw_line.to_string(),
-            });
-            continue;
-        }
-        if let Some(text) = raw_line.strip_prefix('+') {
-            lines.push(DiffLine {
-                kind: DiffKind::Add,
-                old: None,
-                new: Some(new_no),
-                text: format!("+{text}"),
-            });
-            new_no += 1;
-            add += 1;
-        } else if let Some(text) = raw_line.strip_prefix('-') {
-            lines.push(DiffLine {
-                kind: DiffKind::Del,
-                old: Some(old_no),
-                new: None,
-                text: format!("-{text}"),
-            });
-            old_no += 1;
-            del += 1;
-        } else if raw_line.starts_with('\\') {
-            lines.push(DiffLine {
-                kind: DiffKind::Ctx,
-                old: None,
-                new: None,
-                text: raw_line.to_string(),
-            });
-        } else {
-            lines.push(DiffLine {
-                kind: DiffKind::Ctx,
-                old: Some(old_no),
-                new: Some(new_no),
-                text: raw_line.to_string(),
-            });
-            old_no += 1;
-            new_no += 1;
+    for line in files
+        .iter()
+        .flat_map(|file| &file.hunks)
+        .flat_map(|hunk| &hunk.lines)
+    {
+        match line.kind {
+            rune_kit::diff::LineKind::Added => add += 1,
+            rune_kit::diff::LineKind::Removed => del += 1,
+            rune_kit::diff::LineKind::Context => {}
         }
     }
-    (lines, header, add, del)
+    (add, del)
 }
 
-fn parse_hunk(line: &str) -> Option<(u32, u32)> {
-    let rest = line.strip_prefix("@@ -")?;
-    let old_end = rest.find([',', ' '])?;
-    let old: u32 = rest[..old_end].parse().ok()?;
-    let after_old = &rest[old_end..];
-    let plus = after_old.find(" +")?;
-    let new_rest = &after_old[plus + 2..];
-    let new_end = new_rest.find([',', ' '])?;
-    let new: u32 = new_rest[..new_end].parse().ok()?;
-    Some((old, new))
-}
-
-fn line_style(kind: DiffKind) -> (rune::Color, Option<rune::Color>) {
+/// The fill and ink of a change line. Context lines stay transparent; added
+/// and removed lines get the transcript's green/red wash.
+fn line_look(kind: rune_kit::diff::LineKind) -> (rune::Color, rune::Color, Option<rune::Color>) {
     match kind {
-        DiffKind::Add => (
+        rune_kit::diff::LineKind::Added => (
             rgba(16.0, 185.0, 129.0, 0.08),
-            Some(rgba(167.0, 243.0, 208.0, 0.9)),
+            rgba(209.0, 250.0, 229.0, 0.96),
+            Some(ink("#34d399")),
         ),
-        DiffKind::Del => (
+        rune_kit::diff::LineKind::Removed => (
             rgba(239.0, 68.0, 68.0, 0.08),
-            Some(rgba(252.0, 165.0, 165.0, 0.9)),
+            rgba(254.0, 202.0, 202.0, 0.96),
+            Some(ink("#f87171")),
         ),
-        DiffKind::Ctx => (rune::Color::TRANSPARENT, Some(ink("#a1a1aa"))),
-        DiffKind::Hunk => (
-            rgba(99.0, 102.0, 241.0, 0.06),
-            Some(rgba(165.0, 180.0, 252.0, 0.9)),
-        ),
-        DiffKind::Meta => (rune::Color::TRANSPARENT, Some(ink("#52525b"))),
+        rune_kit::diff::LineKind::Context => (rune::Color::TRANSPARENT, ink("#a1a1aa"), None),
     }
+}
+
+/// Syntax spans for one line, and the word-change ranges `rune-kit` computed
+/// against the line it pairs with. The word spans are painted last so a
+/// changed word keeps its stronger tint over the syntax colour.
+fn diff_spans(line: &rune_kit::diff::Line, lang: Option<&str>) -> Vec<rune::Span> {
+    use rune_kit::syntax::{Paint, Syntax};
+    let mut spans = Vec::new();
+    if let Some(lang) = lang.filter(|lang| rune_kit::syntax::known(lang)) {
+        let theme = syntax_theme();
+        for (range, paint) in rune_kit::syntax::highlight(Some(lang), &line.text).iter() {
+            let color = match paint {
+                Paint::Kind(kind) => theme.color(*kind),
+                Paint::Color(color) => *color,
+            };
+            let mut span = rune::Span::new(range.start, range.end).color(color);
+            if *paint == Paint::Kind(Syntax::Comment) {
+                span = span.italic();
+            }
+            spans.push(span);
+        }
+    }
+    let (word_bg, word_ink) = match line.kind {
+        rune_kit::diff::LineKind::Added => (
+            rgba(16.0, 185.0, 129.0, 0.26),
+            rgba(236.0, 253.0, 245.0, 1.0),
+        ),
+        rune_kit::diff::LineKind::Removed => (
+            rgba(239.0, 68.0, 68.0, 0.26),
+            rgba(254.0, 242.0, 242.0, 1.0),
+        ),
+        rune_kit::diff::LineKind::Context => (rune::Color::TRANSPARENT, ink("#a1a1aa")),
+    };
+    for range in &line.changes {
+        spans.push(
+            rune::Span::new(range.start, range.end)
+                .bg(word_bg, 0.0)
+                .color(word_ink),
+        );
+    }
+    spans
 }
 
 /// Render a raw unified diff with the same `DiffView` parity as a fenced
@@ -1357,19 +1357,21 @@ pub(super) fn render_diff<S: TranscriptHost + 'static>(
 /// Port of `DiffView.tsx`: header, numbered lines, 800-line collapse.
 fn diff<S: TranscriptHost + 'static>(s: &S, which: Thread, key: &str, raw: &str) -> El {
     const MAX_VISIBLE: usize = 800;
-    let (lines, header, add, del) = parse_diff(raw);
-    if lines.is_empty() {
+    let files = rune_kit::diff::parse(raw);
+    if files.is_empty() {
         return text("No text diff available for this file.")
             .font(TextStyle::new(12.5, 400.0))
             .color(ink("#52525b"));
     }
+    let (add, del) = diff_totals(&files);
+    let rows = diff_rows(&files);
     let toggle_key = format!("{key}-diff-all");
     let expanded = s.thread(which).expanded_diffs.contains(&toggle_key);
-    let truncated = lines.len() > MAX_VISIBLE && !expanded;
+    let truncated = rows.len() > MAX_VISIBLE && !expanded;
     let visible = if truncated {
-        &lines[..MAX_VISIBLE]
+        &rows[..MAX_VISIBLE]
     } else {
-        &lines[..]
+        &rows[..]
     };
     let mono = {
         let mut style = TextStyle::new(12.0, 400.0).mono();
@@ -1388,55 +1390,122 @@ fn diff<S: TranscriptHost + 'static>(s: &S, which: Thread, key: &str, raw: &str)
         style.line_height = 11.0 * 1.85;
         style
     };
-    let mut body = col().key(format!("{key}-diff-lines")).w_full();
-    for (i, line) in visible.iter().enumerate() {
-        let (bg, fg) = line_style(line.kind);
-        let fg = fg.unwrap_or(ink("#a1a1aa"));
-        let line_no = |n: Option<u32>| {
-            row()
-                .w(42.0)
-                .justify_end()
-                .px(10.0)
-                .border_sides([0.0, 1.0, 0.0, 0.0], rgba(39.0, 39.0, 42.0, 0.5))
-                .border_layout()
-                .child(
-                    text(n.map(|n| n.to_string()).unwrap_or_default())
-                        .font(mono)
-                        .color(ink("#52525b"))
-                        // The browser sits the glyphs one device pixel lower in this line
-                        // box than Rune; shift the paint, not the row.
-                        .offset(0.0, 1.0),
-                )
-        };
-        let content = text(if line.text.is_empty() {
-            " ".to_string()
-        } else {
-            line.text.clone()
-        })
-        .font(mono)
-        .color(fg)
-        .pl(10.0)
-        .pr(10.0)
-        .grow(1.0)
-        .min_w(0.0)
-        .wrap_anywhere()
-        .offset(0.0, 1.0);
-        body = body.child(
-            row()
-                .key(format!("{key}-diff-{i}"))
-                .w_full()
-                .items_start()
-                .fill(bg)
-                .child(line_no(line.old))
-                .child(line_no(line.new))
-                .child(content),
-        );
-    }
-    let header_name = if header.is_empty() {
-        "diff".to_string()
-    } else {
-        header
+    let line_no = |n: Option<u32>| {
+        row()
+            .w(42.0)
+            .justify_end()
+            .px(10.0)
+            .border_sides([0.0, 1.0, 0.0, 0.0], rgba(39.0, 39.0, 42.0, 0.5))
+            .border_layout()
+            .child(
+                text(n.map(|n| n.to_string()).unwrap_or_default())
+                    .font(mono)
+                    .color(ink("#52525b"))
+                    // The browser sits the glyphs one device pixel lower in this line
+                    // box than Rune; shift the paint, not the row.
+                    .offset(0.0, 1.0),
+            )
     };
+    let mut body = col().key(format!("{key}-diff-lines")).w_full();
+    for (i, row_spec) in visible.iter().enumerate() {
+        match row_spec {
+            DiffRow::File { path, add, del } => {
+                body = body.child(
+                    row()
+                        .key(format!("{key}-diff-file-{i}"))
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .px(12.0)
+                        .py(7.0)
+                        .fill(rgba(24.0, 24.0, 27.0, 0.5))
+                        .border_sides([0.0, 0.0, 1.0, 0.0], ink("#27272a"))
+                        .border_layout()
+                        .child(
+                            text((*path).to_string())
+                                .font(head_name)
+                                .color(ink("#d4d4d8"))
+                                .truncate()
+                                .grow(1.0)
+                                .min_w(0.0),
+                        )
+                        .child(
+                            row()
+                                .items_center()
+                                .gap(8.0)
+                                .child(
+                                    text(format!("+{add}"))
+                                        .font(head_stats)
+                                        .color(ink("#34d399")),
+                                )
+                                .child(
+                                    text(format!("-{del}"))
+                                        .font(head_stats)
+                                        .color(ink("#f87171")),
+                                ),
+                        ),
+                );
+            }
+            DiffRow::Hunk { text: hunk, .. } => {
+                body = body.child(
+                    row()
+                        .key(format!("{key}-diff-hunk-{i}"))
+                        .w_full()
+                        .px(12.0)
+                        .py(5.0)
+                        .fill(rgba(99.0, 102.0, 241.0, 0.06))
+                        .border_sides([0.0, 0.0, 1.0, 0.0], rgba(39.0, 39.0, 42.0, 0.5))
+                        .border_layout()
+                        .child(
+                            text(hunk.clone())
+                                .font(mono)
+                                .color(rgba(165.0, 180.0, 252.0, 0.9))
+                                .wrap_anywhere(),
+                        ),
+                );
+            }
+            DiffRow::Line { line, lang } => {
+                let (bg, fg, bar) = line_look(line.kind);
+                let spans = diff_spans(line, *lang);
+                let content = if spans.is_empty() {
+                    text(if line.text.is_empty() {
+                        " ".to_string()
+                    } else {
+                        line.text.clone()
+                    })
+                    .font(mono)
+                    .color(fg)
+                } else {
+                    rune::rich(line.text.clone(), spans).font(mono).color(fg)
+                }
+                .pl(10.0)
+                .pr(10.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap_anywhere()
+                .offset(0.0, 1.0);
+                let mut row_el = row()
+                    .key(format!("{key}-diff-{i}"))
+                    .w_full()
+                    .items_start()
+                    .fill(bg)
+                    .child(line_no(line.old))
+                    .child(line_no(line.new))
+                    .child(content);
+                if let Some(bar) = bar {
+                    row_el = row_el.child(
+                        rune::el()
+                            .key("bar")
+                            .absolute(0.0, 0.0)
+                            .w(2.0)
+                            .h_full()
+                            .fill(bar),
+                    );
+                }
+                body = body.child(row_el);
+            }
+        }
+    }
     let head = row()
         .key(format!("{key}-diff-head"))
         .w_full()
@@ -1448,10 +1517,19 @@ fn diff<S: TranscriptHost + 'static>(s: &S, which: Thread, key: &str, raw: &str)
         .border_sides([0.0, 0.0, 1.0, 0.0], ink("#27272a"))
         .border_layout()
         .child(
-            text(header_name)
-                .font(head_name)
-                .color(ink("#d4d4d8"))
-                .truncate(),
+            text(if files.len() == 1 {
+                files[0]
+                    .new_path
+                    .as_deref()
+                    .or(files[0].old_path.as_deref())
+                    .unwrap_or("diff")
+                    .to_string()
+            } else {
+                format!("{} files", files.len())
+            })
+            .font(head_name)
+            .color(ink("#d4d4d8"))
+            .truncate(),
         )
         .child(
             row()
@@ -1476,11 +1554,11 @@ fn diff<S: TranscriptHost + 'static>(s: &S, which: Thread, key: &str, raw: &str)
             stick_bottom: false,
         })
         .child(body);
-    if lines.len() > MAX_VISIBLE {
+    if rows.len() > MAX_VISIBLE {
         let label = if expanded {
             "Collapse".to_string()
         } else {
-            format!("Show all {} lines", lines.len())
+            format!("Show all {} lines", rows.len())
         };
         let label_style = {
             let mut style = TextStyle::new(11.5, 600.0);
@@ -1741,17 +1819,50 @@ mod streaming_tests {
 
     #[test]
     fn short_hunk_without_counts_starts_at_one() {
-        // The reference UI's hunk regex makes the `,count` optional; the native split
-        // on `,`/space parses the same short form.
-        let (lines, _, add, del) = parse_diff("@@ -1 +1 @@\n-old\n+new\n");
-        assert_eq!(add, 1);
-        assert_eq!(del, 1);
-        assert_eq!(lines.len(), 4, "hunk + del + add + trailing ctx");
-        assert_eq!(lines[0].kind, DiffKind::Hunk);
-        assert_eq!(lines[1].old, Some(1));
-        assert_eq!(lines[1].new, None);
-        assert_eq!(lines[2].old, None);
-        assert_eq!(lines[2].new, Some(1));
+        // The reference UI's hunk regex makes the `,count` optional; rune-kit
+        // parses the same short form and keeps word-change ranges.
+        let files = rune_kit::diff::parse(
+            "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n",
+        );
+        assert_eq!(files.len(), 1);
+        let lines = &files[0].hunks[0].lines;
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].old, Some(1));
+        assert_eq!(lines[0].new, None);
+        assert_eq!(lines[0].kind, rune_kit::diff::LineKind::Removed);
+        assert_eq!(lines[1].old, None);
+        assert_eq!(lines[1].new, Some(1));
+        assert_eq!(lines[1].kind, rune_kit::diff::LineKind::Added);
+    }
+
+    #[test]
+    fn syntax_feature_colors_code() {
+        assert!(
+            rune_kit::syntax::known("rust"),
+            "the rune-kit syntax feature must be on for code fences"
+        );
+        assert!(
+            !rune_kit::syntax::highlight(Some("rust"), "fn main() {}").is_empty(),
+            "the built-in Rust lexer must paint tokens"
+        );
+    }
+
+    #[test]
+    fn parsed_diff_keeps_word_changes() {
+        let files = rune_kit::diff::parse(
+            "diff --git a/x b/x
+--- a/x
++++ b/x
+@@ -1 +1 @@
+-let value = 1;
++let value = 2;
+",
+        );
+        let rows = diff_rows(&files);
+        assert!(rows.iter().any(|row| matches!(
+            row,
+            DiffRow::Line { line, .. } if !line.changes.is_empty()
+        )));
     }
 
     #[test]

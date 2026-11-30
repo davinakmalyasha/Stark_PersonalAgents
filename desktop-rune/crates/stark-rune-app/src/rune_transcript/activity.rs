@@ -221,6 +221,55 @@ fn toggle_tool<S: TranscriptHost + 'static>(
     }
 }
 
+/// One child of an activity group: a call, or the commentary the model
+/// wrote before a later call in the same turn. Upstream folds that text into
+/// the group (`turns::commentary`), so a turn reads as one activity block
+/// instead of two groups with the same label.
+enum ToolChild<'a> {
+    Tool(&'a LiveToolEvent),
+    Text(&'a str),
+}
+
+enum Entry<'a> {
+    Tools(Vec<ToolChild<'a>>),
+    Reasoning(&'a str),
+    Text(&'a str),
+}
+
+/// Group the stream into activity blocks. A text segment before a later tool
+/// joins the open tools block; the final answer is already split out by
+/// `stream_presentation`, and a trailing note stays a note.
+fn group_activity<'a>(segments: &'a [StreamSegment]) -> Vec<Entry<'a>> {
+    let mut entries: Vec<Entry<'a>> = Vec::new();
+    for (index, segment) in segments.iter().enumerate() {
+        match segment {
+            StreamSegment::Tool { ev } => {
+                if let Some(Entry::Tools(events)) = entries.last_mut() {
+                    events.push(ToolChild::Tool(ev));
+                } else {
+                    entries.push(Entry::Tools(vec![ToolChild::Tool(ev)]));
+                }
+            }
+            StreamSegment::Reasoning { text, .. } => entries.push(Entry::Reasoning(text)),
+            StreamSegment::Text { text, .. } => {
+                let before_later_tool = segments[index + 1..]
+                    .iter()
+                    .any(|segment| matches!(segment, StreamSegment::Tool { .. }));
+                if before_later_tool {
+                    if let Some(Entry::Tools(events)) = entries.last_mut() {
+                        events.push(ToolChild::Text(text));
+                    } else {
+                        entries.push(Entry::Tools(vec![ToolChild::Text(text)]));
+                    }
+                } else {
+                    entries.push(Entry::Text(text));
+                }
+            }
+        }
+    }
+    entries
+}
+
 /// `ActivityTimeline`.
 pub(super) fn activity_timeline<S: TranscriptHost + 'static>(
     s: &S,
@@ -239,25 +288,7 @@ pub(super) fn activity_timeline<S: TranscriptHost + 'static>(
         return col().key(format!("{row_key}-activity-empty"));
     }
 
-    enum Entry<'a> {
-        Tools(Vec<&'a LiveToolEvent>),
-        Reasoning(&'a str),
-        Text(&'a str),
-    }
-    let mut entries: Vec<Entry<'_>> = Vec::new();
-    for segment in segments {
-        match segment {
-            StreamSegment::Tool { ev } => {
-                if let Some(Entry::Tools(events)) = entries.last_mut() {
-                    events.push(ev);
-                } else {
-                    entries.push(Entry::Tools(vec![ev]));
-                }
-            }
-            StreamSegment::Reasoning { text, .. } => entries.push(Entry::Reasoning(text)),
-            StreamSegment::Text { text, .. } => entries.push(Entry::Text(text)),
-        }
-    }
+    let entries = group_activity(segments);
     let mut list = col()
         .key(format!("{row_key}-activity"))
         .w_full()
@@ -267,10 +298,17 @@ pub(super) fn activity_timeline<S: TranscriptHost + 'static>(
 
     for (index, entry) in entries.iter().enumerate() {
         match entry {
-            Entry::Tools(events) => {
+            Entry::Tools(items) => {
+                let tools: Vec<&LiveToolEvent> = items
+                    .iter()
+                    .filter_map(|item| match item {
+                        ToolChild::Tool(event) => Some(*event),
+                        ToolChild::Text(_) => None,
+                    })
+                    .collect();
                 let group_key = format!(
                     "tools-{}",
-                    events.first().map(|event| event.id.as_str()).unwrap_or("0")
+                    tools.first().map(|event| event.id.as_str()).unwrap_or("0")
                 );
                 let default_open = is_active;
                 let open = data
@@ -278,10 +316,11 @@ pub(super) fn activity_timeline<S: TranscriptHost + 'static>(
                     .get(&group_key)
                     .copied()
                     .unwrap_or(default_open);
-                let names: Vec<&str> = events.iter().map(|event| event.name.as_str()).collect();
+                let names: Vec<&str> = tools.iter().map(|event| event.name.as_str()).collect();
                 let title = tool_labels::group_title(&names);
-                let header = row()
-                    .key(format!("{row_key}-{group_key}-head"))
+                let header_key = format!("{row_key}-{group_key}-head");
+                let mut header = row()
+                    .key(header_key.clone())
                     .role("button")
                     .focusable(true)
                     .label(format!("{title} details"))
@@ -294,10 +333,17 @@ pub(super) fn activity_timeline<S: TranscriptHost + 'static>(
                     .radius(7.0)
                     .hover(home_rgba(255.0, 255.0, 255.0, 0.045))
                     .hover_group()
-                    .on_press_enter({
+                    .on_press_tx_enter({
                         let row_key = row_key.to_string();
                         let item_key = group_key.clone();
-                        move |s: &mut S| toggle_tool(s, which, &row_key, &item_key, default_open)
+                        let header_key = header_key.clone();
+                        move |s: &mut S, tx: &mut rune::Tx| {
+                            toggle_tool(s, which, &row_key, &item_key, default_open);
+                            // Keep the pressed header where it is while the
+                            // group folds open or shut, as upstream's
+                            // `disclosure::toggle_group` does.
+                            tx.keep_on_screen(header_key.clone());
+                        }
                     })
                     .child(icon_box(
                         13.0,
@@ -313,21 +359,24 @@ pub(super) fn activity_timeline<S: TranscriptHost + 'static>(
                             .grow(1.0)
                             .min_w(0.0),
                     );
-                let header = if events.len() > 1 {
-                    header.child(
-                        text(format!("{} actions", events.len()))
+                if tools.len() > 1 {
+                    header = header.child(
+                        text(format!("{} actions", tools.len()))
                             .font(style(11.0, 400.0))
                             .color(home_ink("#777b85")),
-                    )
-                } else {
-                    header
-                };
-                let header = header.child(rotating_chevron(
+                    );
+                }
+                let mut header = header.child(rotating_chevron(
                     14.0,
                     open,
                     home_ink("#747781"),
                     home_ink("#c9cbd2"),
                 ));
+                if open {
+                    // The open label is a sticky strip: the calls under it
+                    // scroll beneath it instead of over it.
+                    header = header.sticky_top(0.0).fill(super::bg());
+                }
                 let mut group = col()
                     .key(format!("{row_key}-{group_key}"))
                     .min_w(0.0)
@@ -342,15 +391,36 @@ pub(super) fn activity_timeline<S: TranscriptHost + 'static>(
                         .ml(13.0)
                         .pl(14.0)
                         .py(2.0);
-                    for event in events {
-                        body = body.child(tool_event_detail::<S>(
-                            s,
-                            which,
-                            row_key,
-                            event,
-                            &data.tool_open,
-                            is_active,
-                        ));
+                    for (child_index, child) in items.iter().enumerate() {
+                        match child {
+                            ToolChild::Tool(event) => {
+                                body = body.child(tool_event_detail::<S>(
+                                    s,
+                                    which,
+                                    row_key,
+                                    event,
+                                    &data.tool_open,
+                                    is_active,
+                                ));
+                            }
+                            ToolChild::Text(note) => {
+                                body = body.child(
+                                    col()
+                                        .key(format!("{row_key}-{group_key}-note-{child_index}"))
+                                        .w_full()
+                                        .transition(crate::motion::fade_in(crate::motion::FADE))
+                                        .py(4.0)
+                                        .child(md_render::render_body_compact::<S>(
+                                            s,
+                                            which,
+                                            &format!("{row_key}-{group_key}-note-{child_index}"),
+                                            note,
+                                            "#a1a1aa",
+                                            12.5,
+                                        )),
+                                );
+                            }
+                        }
                     }
                     group = group.child(body);
                 }
@@ -734,6 +804,7 @@ fn tool_panel<S: TranscriptHost + 'static>(
     // handles it through `on_press_tx`. Keep the visual shape identical.
     let mut panel = col()
         .key(key)
+        .w_full()
         .ml(19.0)
         .mt(2.0)
         .mb(7.0)
@@ -1413,7 +1484,10 @@ pub(super) fn live_delegation_cards<S: TranscriptHost + 'static>(
     Some(list)
 }
 
-/// The reference UI `ThinkingPlaceholder`.
+/// The reference UI `ThinkingPlaceholder`. Kept for hosts/tests that still
+/// mount a standalone placeholder; the live transcript now uses
+/// [`live_status_lane`].
+#[allow(dead_code)]
 pub(super) fn thinking_placeholder(key: &str) -> El {
     let mut dots = row().items_center().gap(2.0).ml(2.0);
     for (n, delay) in [0.0, 0.14, 0.28].into_iter().enumerate() {
@@ -1445,6 +1519,120 @@ pub(super) fn thinking_placeholder(key: &str) -> El {
                 .color(home_ink("#71717a")),
         )
         .child(dots)
+}
+
+/// The live turn's status lane: radar + the run's current words, with a
+/// paint-only shimmer sweep. Mirrors opencode-rune's `working.rs`; the words
+/// change without rebuilding the row, and the sweep never wakes the app.
+pub(super) fn live_status_lane(r: &RowData) -> El {
+    row()
+        .key(format!("{}-status-lane", r.key))
+        .w_full()
+        .items_center()
+        .gap(8.0)
+        .mt(7.0)
+        .mb(3.0)
+        .child(radar(14.0))
+        .child(shimmer_words(live_words(r)))
+}
+
+/// What the run is doing now, from the stream accumulator. The order is the
+/// one the user reads: a retry or compaction is the whole state; a running
+/// delegation is the work; a running call is waiting on output; otherwise
+/// the last segment says whether the model is thinking or writing.
+fn live_words(r: &RowData) -> &'static str {
+    let Some(acc) = &r.accum else {
+        return "Working";
+    };
+    if acc.retry.is_some() {
+        return "Retrying";
+    }
+    if acc.status.is_some() {
+        return "Compacting";
+    }
+    if acc.segments.iter().any(|segment| {
+        matches!(
+            segment,
+            StreamSegment::Tool { ev }
+                if ev.status.is_running() && tool_labels::is_delegation(&ev.name)
+        )
+    }) {
+        return "Delegating agent";
+    }
+    if acc.segments.iter().any(|segment| {
+        matches!(
+            segment,
+            StreamSegment::Tool { ev } if ev.status.is_running()
+        )
+    }) {
+        return "Waiting for output";
+    }
+    match acc.segments.last() {
+        Some(StreamSegment::Reasoning { .. }) => "Thinking",
+        Some(StreamSegment::Text { .. }) => "Working",
+        _ if !acc.reasoning.trim().is_empty() && acc.text.trim().is_empty() => "Thinking",
+        _ => "Working",
+    }
+}
+
+/// The 14pt Soft Radar spinner, the same 5×5 grid upstream uses.
+fn radar(size: f32) -> El {
+    super::with_kit(|kit| {
+        rune_kit::Spinner::new()
+            .size(size)
+            .color(home_ink("#989da5"))
+            .build(kit)
+    })
+}
+
+/// A shimmer sweep over the status words: a soft band of lit text travels the
+/// label on a `LoopSpec`, clipped at its own edges. Paint-only, so a status
+/// change or a frame never rebuilds the transcript.
+fn shimmer_words(words: &str) -> El {
+    let font = {
+        let mut style = TextStyle::new(13.0, 440.0);
+        style.line_height = 16.0;
+        style
+    };
+    let weak = home_ink("#8b8e97");
+    let strong = home_ink("#e7e8eb");
+    let w = rune::text::measure(words, &[], font, None).0.max(1.0);
+    let band = 34.0f32.min(w.max(18.0));
+    let x0 = -band;
+    let x1 = w;
+    let period = 1.8;
+    let spec = |a: f32, c: f32| rune::LoopSpec {
+        delay: 0.0,
+        ..rune::LoopSpec::slide(period, [a, 0.0], [c, 0.0]).easing(Easing::LINEAR)
+    };
+    // The lit copy slides against the band so the words stay on the label
+    // while only the band's soft window travels.
+    let lit = rune::el()
+        .key("lit")
+        .absolute(0.0, 0.0)
+        .w(w)
+        .h_full()
+        .looping(spec(-x0 / w, -x1 / w))
+        .child(
+            text(words.to_string())
+                .font(font)
+                .color(strong)
+                .absolute(0.0, 0.0),
+        );
+    let sheen = rune::el()
+        .key("sheen")
+        .absolute(0.0, 0.0)
+        .w(band)
+        .h_full()
+        .clip_fade(7.0, 0.0, 7.0, 0.0)
+        .looping(spec(x0 / band, x1 / band))
+        .child(lit);
+    row()
+        .key("status-words")
+        .items_center()
+        .h(16.0)
+        .child(text(words.to_string()).font(font).color(weak))
+        .child(sheen)
 }
 
 /// `RetryStatus`.
@@ -1684,4 +1872,120 @@ pub(super) fn stopped_badge(key: &str) -> El {
         .border(1.0, home_rgba(161.0, 161.0, 170.0, 0.2))
         .border_layout()
         .fill(home_rgba(161.0, 161.0, 170.0, 0.1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tool(id: &str, name: &str) -> StreamSegment {
+        StreamSegment::Tool {
+            ev: LiveToolEvent {
+                id: id.to_string(),
+                name: name.to_string(),
+                args: None,
+                status: ToolStatus::Done,
+                ok: Some(true),
+                ms: Some(1),
+                preview: None,
+                agent: None,
+                children: Vec::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn commentary_between_calls_folds_into_one_group() {
+        let segments = vec![
+            tool("a", "grep"),
+            StreamSegment::Text {
+                text: "checking the delegation id".to_string(),
+                agent: None,
+            },
+            tool("b", "read"),
+        ];
+        let entries = group_activity(&segments);
+        assert_eq!(entries.len(), 1, "one turn, one activity group");
+        match &entries[0] {
+            Entry::Tools(items) => {
+                assert_eq!(items.len(), 3);
+                assert!(matches!(items[0], ToolChild::Tool(_)));
+                assert!(matches!(items[1], ToolChild::Text(_)));
+                assert!(matches!(items[2], ToolChild::Tool(_)));
+            }
+            _ => panic!("expected a tools group"),
+        }
+    }
+
+    #[test]
+    fn trailing_note_stays_outside_the_group() {
+        let segments = vec![
+            tool("a", "grep"),
+            StreamSegment::Text {
+                text: "final answer".to_string(),
+                agent: None,
+            },
+        ];
+        let entries = group_activity(&segments);
+        assert_eq!(entries.len(), 2);
+        assert!(matches!(entries[1], Entry::Text(_)));
+    }
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+    use crate::rune_transcript::RowData;
+    use crate::stream_accum::{RetryNotice, StreamAccum, StreamSegment, ToolStatus};
+
+    fn row(acc: StreamAccum) -> RowData {
+        RowData {
+            accum: Some(acc),
+            ..RowData::default()
+        }
+    }
+
+    #[test]
+    fn status_words_follow_reasoning_tools_and_retry() {
+        let mut acc = StreamAccum {
+            reasoning: "thinking".to_string(),
+            ..StreamAccum::default()
+        };
+        assert_eq!(live_words(&row(acc.clone())), "Thinking");
+
+        acc.segments.push(StreamSegment::Tool {
+            ev: LiveToolEvent {
+                id: "t".to_string(),
+                name: "bash".to_string(),
+                args: None,
+                status: ToolStatus::Running,
+                ok: None,
+                ms: None,
+                preview: None,
+                agent: None,
+                children: Vec::new(),
+            },
+        });
+        assert_eq!(live_words(&row(acc.clone())), "Waiting for output");
+
+        acc.retry = Some(RetryNotice {
+            attempt: 1,
+            max: 3,
+            at: 0,
+        });
+        assert_eq!(live_words(&row(acc)), "Retrying");
+    }
+
+    #[test]
+    fn status_words_use_text_when_the_model_is_writing() {
+        let mut acc = StreamAccum {
+            text: "answer".to_string(),
+            ..StreamAccum::default()
+        };
+        acc.segments.push(StreamSegment::Text {
+            text: "answer".to_string(),
+            agent: None,
+        });
+        assert_eq!(live_words(&row(acc)), "Working");
+    }
 }

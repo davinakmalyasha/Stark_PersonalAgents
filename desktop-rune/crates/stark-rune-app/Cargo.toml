@@ -122,6 +122,10 @@ git = "https://github.com/anomalyco/rune"
 rev = "3592b1e33c4ffd62162c47ad71128a3109956df9"
 package = "rune-kit"
 default-features = false
+# Code fences, tool diffs and inline code draw with the same 80-language
+# highlighter Desktop uses. Without this feature `rune_kit::syntax::highlight`
+# is a no-op and every code block paints one flat grey.
+features = ["syntax"]
 optional = true
 
 # Native Mermaid diagrams: parsed and laid out in Rust, drawn with Rune shapes

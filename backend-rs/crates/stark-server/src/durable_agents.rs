@@ -177,6 +177,7 @@ pub(crate) async fn spawn_agent_run(
     let checkpoint = Checkpoint::begin_with_run_id(&target.chat_id, &target.workspace, run_id);
     let access = stark_core::FileAccess::from_str(&agent.access);
     let ctx = RunContext {
+        group: None,
         chat_id: target.chat_id.clone(),
         workspace_id: target.workspace_id.clone(),
         workspace: target.workspace.clone(),

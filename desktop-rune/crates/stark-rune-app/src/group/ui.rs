@@ -132,19 +132,31 @@ pub fn initials(value: &str) -> String {
     )
 }
 
+pub fn avatar_tone(name: &str) -> &'static str {
+    const TONES: [&str; 6] = [
+        "#7dd3fc", "#a78bfa", "#f0abfc", "#fcd34d", "#6ee7b7", "#fda4af",
+    ];
+    let mut hash = 0u32;
+    for byte in raw_name(name).to_ascii_lowercase().bytes() {
+        hash = hash.wrapping_mul(31).wrapping_add(byte as u32);
+    }
+    TONES[(hash as usize) % TONES.len()]
+}
+
 pub fn avatar(name: &str, small: bool, owner: bool) -> El {
     let (size, radius, font) = if small {
         (22.0, 7.0, 8.0)
     } else {
         (28.0, 9.0, 9.0)
     };
+    let tone = avatar_tone(name);
     let mut el = rune::el().size(size, size).radius(radius).center();
     if owner {
         el = el.fill(ink("#ededf0"));
     } else {
         el = el
-            .fill(rgba(255.0, 255.0, 255.0, 0.055))
-            .border(1.0, rgba(255.0, 255.0, 255.0, 0.09))
+            .fill(ink("#18181b"))
+            .border(1.0, ink(tone))
             .border_layout();
     }
     el.child(
@@ -154,11 +166,7 @@ pub fn avatar(name: &str, small: bool, owner: bool) -> El {
                 style.line_height = font * 1.5;
                 style
             })
-            .color(if owner {
-                ink("#0a0a0d")
-            } else {
-                ink("#c4c6cd")
-            }),
+            .color(if owner { ink("#0a0a0d") } else { ink(tone) }),
     )
 }
 
@@ -171,6 +179,7 @@ pub fn status_chip(status: &str, awaiting: bool) -> El {
             "doing" => (rgba(125.0, 211.0, 252.0, 0.13), ink("#e4e4e7")),
             "blocked" | "failed" => (rgba(251.0, 113.0, 133.0, 0.13), ink("#fb7185")),
             "invalidated" => (rgba(179.0, 160.0, 255.0, 0.13), ink("#a1a1aa")),
+            "proposed" => (rgba(167.0, 139.0, 250.0, 0.13), ink("#c4b5fd")),
             _ => (rgba(255.0, 255.0, 255.0, 0.07), ink("#a1a1aa")),
         }
     };
@@ -184,6 +193,7 @@ pub fn status_chip(status: &str, awaiting: bool) -> El {
             "doing" => "RUNNING".to_string(),
             "done" => "DONE".to_string(),
             "blocked" => "BLOCKED".to_string(),
+            "proposed" => "PROPOSED".to_string(),
             "failed" => "FAILED".to_string(),
             "cancelled" => "CANCELLED".to_string(),
             "invalidated" => "INVALIDATED".to_string(),
@@ -221,6 +231,10 @@ const EVENT_LABELS: &[(&str, &str)] = &[
     ("milestone.created", "Milestone added"),
     ("milestone.updated", "Milestone updated"),
     ("milestone.deleted", "Milestone deleted"),
+    ("milestone.proposed", "Milestone proposed"),
+    ("milestone.proposal_updated", "Milestone proposal updated"),
+    ("milestone.accepted", "Milestone proposal accepted"),
+    ("milestone.rejected", "Milestone proposal rejected"),
     ("milestone.blocked", "Milestone blocked"),
     ("milestone.ready", "Milestone started"),
     ("milestone.done", "Milestone done"),
@@ -348,13 +362,16 @@ pub fn deadline_label(seconds: f64) -> String {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ChatEntry {
     pub id: String,
+    pub seq: Option<i64>,
     pub kind: String,
     pub ts: i64,
     pub from: String,
     pub to: String,
     pub body: String,
     pub message_kind: String,
+    pub intent: String,
     pub item_id: Option<String>,
+    pub reply_to: Option<i64>,
     pub error: Option<String>,
     pub derived: bool,
 }
@@ -412,13 +429,16 @@ pub fn derive_chat_entries(events: &[GroupEvent], items: &[GroupItem]) -> Vec<Ch
                 );
                 out.push(ChatEntry {
                     id: format!("derived-{}", event.seq),
+                    seq: Some(event.seq as i64),
                     kind: "message".to_string(),
                     ts: event.ts,
                     from: "supervisor".to_string(),
                     to: owner,
                     body,
                     message_kind: "assignment".to_string(),
+                    intent: "note".to_string(),
                     item_id: event.item_id.clone(),
+                    reply_to: None,
                     error: None,
                     derived: true,
                 });
@@ -430,13 +450,16 @@ pub fn derive_chat_entries(events: &[GroupEvent], items: &[GroupItem]) -> Vec<Ch
                 }
                 out.push(ChatEntry {
                     id: format!("derived-{}", event.seq),
+                    seq: Some(event.seq as i64),
                     kind: "message".to_string(),
                     ts: event.ts,
                     from: event.actor.clone(),
                     to: "supervisor".to_string(),
                     body,
                     message_kind: "report".to_string(),
+                    intent: "note".to_string(),
                     item_id: event.item_id.clone(),
+                    reply_to: None,
                     error: Some(event_error(event)).filter(|e| !e.is_empty()),
                     derived: true,
                 });
@@ -463,13 +486,16 @@ pub fn derive_chat_entries(events: &[GroupEvent], items: &[GroupItem]) -> Vec<Ch
                     .unwrap_or_else(|| "Waiting for your approval.".to_string());
                 out.push(ChatEntry {
                     id: format!("derived-{}", event.seq),
+                    seq: Some(event.seq as i64),
                     kind: "approval".to_string(),
                     ts: event.ts,
                     from: event.actor.clone(),
                     to: "owner".to_string(),
                     body,
                     message_kind: "approval".to_string(),
+                    intent: "ask".to_string(),
                     item_id: event.item_id.clone(),
+                    reply_to: None,
                     error: None,
                     derived: false,
                 });
@@ -490,13 +516,16 @@ pub fn derive_chat_entries(events: &[GroupEvent], items: &[GroupItem]) -> Vec<Ch
                 };
                 out.push(ChatEntry {
                     id: format!("derived-{}", event.seq),
+                    seq: Some(event.seq as i64),
                     kind: "activity".to_string(),
                     ts: event.ts,
                     from: "supervisor".to_string(),
                     to: "all".to_string(),
                     body,
                     message_kind: "verdict".to_string(),
+                    intent: "note".to_string(),
                     item_id: event.item_id.clone(),
+                    reply_to: None,
                     error: None,
                     derived: true,
                 });
@@ -518,6 +547,7 @@ pub fn chat_entries(detail: Option<&GroupDetail>) -> Vec<ChatEntry> {
             .iter()
             .map(|m| ChatEntry {
                 id: format!("message-{}", m.seq),
+                seq: Some(m.seq as i64),
                 kind: if m.kind == "approval" {
                     "approval".to_string()
                 } else {
@@ -528,7 +558,9 @@ pub fn chat_entries(detail: Option<&GroupDetail>) -> Vec<ChatEntry> {
                 to: m.to.clone(),
                 body: m.body.clone(),
                 message_kind: m.kind.clone(),
+                intent: m.intent.clone(),
                 item_id: m.item_id.clone(),
+                reply_to: m.reply_to.map(|value| value as i64),
                 error: None,
                 derived: false,
             })

@@ -42,6 +42,19 @@ fn list_of<'a>(v: &'a Value, key: &str) -> &'a [Value] {
         .unwrap_or(&[])
 }
 
+fn strings_of(v: &Value, key: &str) -> Vec<String> {
+    v.get(key)
+        .and_then(Value::as_array)
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GroupUsage {
     pub runs: u64,
@@ -137,6 +150,9 @@ pub struct ProjectInfo {
     pub deadline: Option<f64>,
     pub halt_reason: Option<String>,
     pub last_error: Option<String>,
+    pub standup_minutes: i64,
+    pub next_standup_at: Option<f64>,
+    pub last_standup_at: Option<f64>,
     pub schedule: GroupSchedule,
     pub usage: GroupUsage,
     pub cycles: Vec<CycleInfo>,
@@ -162,6 +178,9 @@ impl ProjectInfo {
             deadline: f64_of(n, "deadline"),
             halt_reason: opt_str(n, "halt_reason"),
             last_error: opt_str(n, "last_error"),
+            standup_minutes: i64_of(n, "standup_minutes"),
+            next_standup_at: f64_of(n, "next_standup_at"),
+            last_standup_at: f64_of(n, "last_standup_at"),
             schedule: GroupSchedule::from_json(n),
             usage: GroupUsage::from_json(n.get("usage").unwrap_or(&Value::Null)),
             cycles: list_of(n, "cycles")
@@ -197,6 +216,10 @@ pub struct GroupMember {
     pub current_item: Option<String>,
     pub active_chat: Option<String>,
     pub active_run_id: Option<String>,
+    pub run_kind: String,
+    pub typing: bool,
+    pub chat_id: Option<String>,
+    pub last_read_seq: u64,
     pub assigned: u64,
     pub done: u64,
     pub failed: u64,
@@ -222,6 +245,10 @@ impl GroupMember {
             current_item: opt_str(v, "current_item").or_else(|| opt_str(&active, "item_title")),
             active_chat: opt_str(&active, "chat_id"),
             active_run_id: opt_str(&active, "id"),
+            run_kind: str_of(&active, "kind"),
+            typing: bool_of(v, "typing"),
+            chat_id: opt_str(v, "chat_id"),
+            last_read_seq: u64_of(v, "last_read_seq"),
             assigned: u64_of(v, "assigned"),
             done: u64_of(v, "done"),
             failed: u64_of(v, "failed"),
@@ -253,6 +280,9 @@ pub struct GroupMilestone {
     pub acceptance: Value,
     pub owner_member_id: Option<String>,
     pub due_at: Option<f64>,
+    pub version: i64,
+    pub proposed_by: Option<String>,
+    pub proposal_reason: Option<String>,
     pub updated_at: i64,
 }
 
@@ -273,6 +303,9 @@ impl GroupMilestone {
             acceptance: v.get("acceptance").cloned().unwrap_or(Value::Null),
             owner_member_id: opt_str(v, "owner_member_id"),
             due_at: f64_of(v, "due_at"),
+            version: i64_of(v, "version"),
+            proposed_by: opt_str(v, "proposed_by"),
+            proposal_reason: opt_str(v, "proposal_reason"),
             updated_at: i64_of(v, "updated_at"),
         }
     }
@@ -390,11 +423,15 @@ pub struct GroupMessage {
     pub ts: i64,
     pub from: String,
     pub to: String,
+    pub to_labels: Vec<String>,
     pub body: String,
     pub kind: String,
+    pub intent: String,
     pub item_id: Option<String>,
     pub run_id: Option<String>,
     pub reply_to: Option<u64>,
+    pub thread_root: Option<u64>,
+    pub reply_all: bool,
     pub deliver: bool,
 }
 
@@ -405,11 +442,15 @@ impl GroupMessage {
             ts: i64_of(v, "ts"),
             from: str_of(v, "from"),
             to: str_of(v, "to"),
+            to_labels: strings_of(v, "to_labels"),
             body: str_of(v, "body"),
             kind: str_of(v, "kind"),
+            intent: str_of(v, "intent"),
             item_id: opt_str(v, "item_id"),
             run_id: opt_str(v, "run_id"),
             reply_to: v.get("reply_to").and_then(Value::as_u64),
+            thread_root: v.get("thread_root").and_then(Value::as_u64),
+            reply_all: bool_of(v, "reply_all"),
             deliver: bool_of(v, "deliver"),
         }
     }
@@ -538,6 +579,10 @@ impl GroupDetail {
             .collect()
     }
 
+    pub fn typing(&self) -> Vec<&GroupMember> {
+        self.members.iter().filter(|member| member.typing).collect()
+    }
+
     pub fn item(&self, id: &str) -> Option<&GroupItem> {
         self.items.iter().find(|i| i.id == id)
     }
@@ -610,6 +655,35 @@ mod tests {
         assert_eq!(d.events[0].seq, 1);
         assert_eq!(d.runs[0].tokens(), 15);
         assert_eq!(d.project.cycles[0].cycle, 2);
+    }
+
+    #[test]
+    fn chat_fields_cover_typing_tags_replies_and_standups() {
+        let v = serde_json::json!({
+            "id":"p","current_cycle":1,
+            "project":{"id":"p","title":"Chat","status":"running","standup_minutes":30,"next_standup_at":123.0,
+                "schedule":{}},
+            "members":[
+                {"id":"m1","display":"Developer 1","agent_key":"developer","typing":true,
+                 "chat_id":"chat-1","last_read_seq":4,"active_run":{"id":"r1","kind":"chat","chat_id":"chat-1"}},
+                {"id":"m2","display":"UI 1","agent_key":"ui"}
+            ],
+            "messages":[{"seq":5,"ts":99,"from":"Developer 1","to":"Developer 1, UI 1",
+                "to_labels":["Developer 1","UI 1"],"body":"ping","kind":"note","intent":"ask",
+                "reply_to":4,"thread_root":3,"reply_all":true}]
+        });
+        let d = GroupDetail::from_json(&v);
+        assert_eq!(d.project.standup_minutes, 30);
+        assert_eq!(d.members[0].last_read_seq, 4);
+        assert_eq!(d.members[0].chat_id.as_deref(), Some("chat-1"));
+        assert_eq!(d.members[0].run_kind, "chat");
+        assert!(d.members[0].typing);
+        assert_eq!(d.typing().len(), 1);
+        assert_eq!(d.messages[0].to_labels.len(), 2);
+        assert_eq!(d.messages[0].intent, "ask");
+        assert_eq!(d.messages[0].reply_to, Some(4));
+        assert_eq!(d.messages[0].thread_root, Some(3));
+        assert!(d.messages[0].reply_all);
     }
 
     #[test]

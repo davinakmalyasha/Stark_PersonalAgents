@@ -5343,6 +5343,123 @@ mod tests {
     }
 
     #[test]
+    fn group_board_mounts_proposal_review_controls() {
+        let env = Env::new(true, 1.0);
+        let mut state = ShellState::default();
+        state.canvas.rail = RailTab::Group;
+        state.canvas.projects.auto = false;
+        state.canvas.projects.group.open_id = Some("p1".to_string());
+        state.canvas.projects.group.rail_tab = crate::group::RailTab::Board;
+        state.canvas.projects.group.board_open = Some("m1".to_string());
+        state.canvas.projects.group.detail = Some(crate::group::data::GroupDetail::from_json(
+            &serde_json::json!({
+                "id": "p1", "path": "C:/meta", "workspace_path": "C:/work",
+                "current_cycle": 1,
+                "project": {"id": "p1", "title": "Chat", "goal": "Talk", "status": "running", "cycle": 1},
+                "members": [],
+                "milestones": [{"id": "m1", "title": "Research", "status": "proposed", "cycle": 1,
+                    "proposed_by": "Developer 1", "proposal_reason": "The API is unclear"}],
+                "items": [], "messages": [], "events": [], "runs": []
+            }),
+        ));
+        let mut rt = Runtime::new(state, shell_view, (1280.0, 900.0), env);
+        for _ in 0..5 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.find("gp-accept-m1").is_some());
+        assert!(rt.find("gp-reject-m1").is_some());
+    }
+
+    #[test]
+    fn group_chat_mounts_reply_and_typing_state() {
+        let env = Env::new(true, 1.0);
+        let mut state = ShellState::default();
+        state.canvas.rail = RailTab::Group;
+        state.canvas.projects.auto = false;
+        state.canvas.projects.group.open_id = Some("p1".to_string());
+        state.canvas.projects.group.detail = Some(crate::group::data::GroupDetail::from_json(
+            &serde_json::json!({
+                "id": "p1", "path": "C:/meta", "workspace_path": "C:/work",
+                "current_cycle": 1,
+                "project": {"id": "p1", "title": "Chat", "goal": "Talk", "status": "running", "cycle": 1,
+                    "standup_minutes": 30, "schedule": {}},
+                "members": [
+                    {"id": "m1", "display": "Developer 1", "agent_key": "developer", "typing": true,
+                     "active_run": {"id": "r1", "kind": "chat", "chat_id": "c1"}}
+                ],
+                "messages": [
+                    {"seq": 1, "ts": 10, "from": "owner", "to": "Developer 1",
+                     "to_labels": ["Developer 1"], "body": "How are you?", "kind": "note", "intent": "ask"}
+                ],
+                "milestones": [], "items": [], "events": [], "runs": []
+            }),
+        ));
+        let mut rt = Runtime::new(state, shell_view, (1280.0, 900.0), env);
+        for _ in 0..5 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.find("gp-chat").is_some());
+        assert!(rt.find("gp-chat-live").is_some());
+        let (x, y) = rt.find("gp-message-1-reply").expect("reply button");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        let group = &rt.state.canvas.projects.group;
+        assert_eq!(group.reply_to, Some(1));
+        assert_eq!(
+            group.reply_preview.as_ref().map(|(who, _)| who.as_str()),
+            Some("You")
+        );
+        assert!(rt.find("gp-reply-chip").is_some());
+    }
+
+    #[test]
+    fn group_target_picker_keeps_special_and_member_targets_exclusive() {
+        let env = Env::new(true, 1.0);
+        let mut state = ShellState::default();
+        state.canvas.rail = RailTab::Group;
+        state.canvas.projects.auto = false;
+        state.canvas.projects.group.open_id = Some("p1".to_string());
+        state.canvas.projects.group.detail = Some(crate::group::data::GroupDetail::from_json(
+            &serde_json::json!({
+                "id": "p1", "path": "C:/meta", "workspace_path": "C:/work",
+                "current_cycle": 1,
+                "project": {"id": "p1", "title": "Chat", "goal": "Talk", "status": "running", "cycle": 1},
+                "members": [{"id": "m1", "display": "Developer 1", "agent_key": "developer"}],
+                "messages": [], "milestones": [], "items": [], "events": [], "runs": []
+            }),
+        ));
+        let mut rt = Runtime::new(state, shell_view, (1280.0, 900.0), env);
+        for _ in 0..5 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (x, y) = rt.find("gp-composer-target").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        let (x, y) = rt.find("gp-target-supervisor").expect("supervisor target");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.canvas.projects.group.targets,
+            vec!["supervisor".to_string()]
+        );
+        let (x, y) = rt.find("gp-composer-target").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        let (x, y) = rt.find("gp-target-Developer 1").expect("member target");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.canvas.projects.group.targets,
+            vec!["Developer 1".to_string()]
+        );
+    }
+
+    #[test]
     fn group_board_mounts_add_and_status_controls() {
         let env = Env::new(true, 1.0);
         let mut state = ShellState::default();

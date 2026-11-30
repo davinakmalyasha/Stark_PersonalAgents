@@ -7,8 +7,8 @@ use rune::{col, row, text, El};
 
 use super::data::{GroupDetail, GroupItem};
 use super::ui::{
-    actor_label, avatar, chat_entries, initials, is_owner, is_supervisor, participant_names,
-    same_actor, short_time, target_label, ChatEntry,
+    actor_label, avatar, avatar_tone, chat_entries, initials, is_owner, is_supervisor,
+    participant_names, same_actor, short_time, target_label, ChatEntry,
 };
 use super::{GroupState, Menu};
 use crate::projects::ProjectsHost;
@@ -39,15 +39,18 @@ fn icon(size: f32, shape: rune::Shape) -> El {
 }
 
 fn participant_avatar(name: &str) -> El {
+    let tone = avatar_tone(name);
     rune::el()
         .size(16.0, 16.0)
         .radius(4.0)
         .center()
-        .fill(rgba(255.0, 255.0, 255.0, 0.06))
+        .fill(ink("#18181b"))
+        .border(1.0, ink(tone))
+        .border_layout()
         .child(
             text(initials(name))
                 .font(rune::tok::TextStyle::new(7.0, 750.0))
-                .color(ink("#d4d4d8")),
+                .color(ink(tone)),
         )
 }
 
@@ -98,8 +101,8 @@ fn filter_button(
     el.child(body)
 }
 
-fn live_chip(status: &str) -> El {
-    let live = status == "running" || status == "active";
+fn live_chip(status: &str, typing: usize) -> El {
+    let live = status == "running" || status == "active" || typing > 0;
     let mut dot = rune::el().size(4.0, 4.0).radius(2.0).fill(if live {
         ink("#7ee0a8")
     } else {
@@ -126,7 +129,9 @@ fn live_chip(status: &str) -> El {
         .border_layout()
         .child(dot)
         .child(
-            text(if live {
+            text(if typing > 0 {
+                format!("{typing} replying")
+            } else if live {
                 "Live".to_string()
             } else if status.is_empty() {
                 "Offline".to_string()
@@ -255,7 +260,7 @@ fn approval_card<S: ProjectsHost + 'static>(item: &GroupItem, busy: bool) -> El 
         )
 }
 
-fn message_head(entry: &ChatEntry) -> El {
+fn message_head<S: ProjectsHost + 'static>(entry: &ChatEntry) -> El {
     let mut head = row()
         .w_full()
         .items_center()
@@ -295,7 +300,31 @@ fn message_head(entry: &ChatEntry) -> El {
                 .color(ink("#71717a")),
         );
     }
-    head.child(rune::el().grow(1.0)).child(
+    head = head.child(rune::el().grow(1.0));
+    if let Some(seq) = entry.seq {
+        let from = entry.from.clone();
+        let body: String = entry.body.chars().take(96).collect();
+        head = head.child(
+            text("Reply".to_string())
+                .key(format!("gp-{}-reply", entry.id))
+                .font(rune::tok::TextStyle::new(8.5, 600.0))
+                .px(4.0)
+                .py(1.0)
+                .radius(4.0)
+                .hover(ink("#ffffff0f"))
+                .role("button")
+                .label(format!("Reply to {}", actor_label(&from)))
+                .focusable(true)
+                .focus_ring(1.0, 1.0, rgba(255.0, 255.0, 255.0, 0.45))
+                .on_press_enter(move |s: &mut S| {
+                    let g = &mut s.projects_mut().group;
+                    g.reply_to = Some(seq);
+                    g.reply_preview = Some((actor_label(&from), body.clone()));
+                    g.draft.focused = true;
+                }),
+        );
+    }
+    head.child(
         text(short_time(entry.ts))
             .font(rune::tok::TextStyle::new(9.0, 400.0))
             .color(ink("#4f525a")),
@@ -325,6 +354,39 @@ fn message_body<S: ProjectsHost + 'static>(g: &GroupState, entry: &ChatEntry) ->
         } else {
             ink("#141414")
         });
+    if let Some(parent_seq) = entry.reply_to {
+        let parent = g.detail.as_ref().and_then(|detail| {
+            detail
+                .messages
+                .iter()
+                .find(|message| message.seq as i64 == parent_seq)
+        });
+        if let Some(parent) = parent {
+            let quote: String = parent.body.chars().take(160).collect();
+            body = body.child(
+                col()
+                    .key(format!("gp-{}-quote", entry.id))
+                    .w_full()
+                    .gap(1.0)
+                    .mb(7.0)
+                    .pl(8.0)
+                    .border_sides([0.0, 2.0, 0.0, 0.0], rgba(255.0, 255.0, 255.0, 0.16))
+                    .border_layout()
+                    .child(
+                        text(actor_label(&parent.from))
+                            .font(rune::tok::TextStyle::new(9.0, 650.0))
+                            .color(ink("#a1a1aa")),
+                    )
+                    .child(
+                        text(quote)
+                            .max_h(42.0)
+                            .truncate()
+                            .font(rune::tok::TextStyle::new(9.5, 400.0))
+                            .color(ink("#71717a")),
+                    ),
+            );
+        }
+    }
     if let Some(item_id) = &entry.item_id {
         body = body.child(
             row().self_start().mb(6.0).child(
@@ -412,7 +474,7 @@ fn message_entry<S: ProjectsHost + 'static>(
     }
     let mut main = col().grow(1.0).min_w(0.0);
     if !continuation {
-        main = main.child(message_head(entry));
+        main = main.child(message_head::<S>(entry));
     }
     main = if let Some(error) = &entry.error {
         main.child(
@@ -430,6 +492,17 @@ fn message_entry<S: ProjectsHost + 'static>(
         main.child(message_body::<S>(g, entry))
     };
     row.child(main)
+}
+
+fn targets_label(targets: &[String]) -> String {
+    if targets.is_empty() || targets.iter().any(|target| target == "all") {
+        return "Everyone".to_string();
+    }
+    targets
+        .iter()
+        .map(|target| target_label(target))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn mention_query(draft: &str) -> Option<String> {
@@ -610,7 +683,7 @@ pub fn chat_panel<S: ProjectsHost + 'static>(
                                         .color(ink("#a1a1aa")),
                                 )
                         })
-                        .child(live_chip(&status)),
+                        .child(live_chip(&status, detail.typing().len())),
                 ),
         )
         .child(
@@ -777,7 +850,7 @@ pub fn chat_panel<S: ProjectsHost + 'static>(
                             col()
                                 .grow(1.0)
                                 .min_w(0.0)
-                                .child(message_head(entry))
+                                .child(message_head::<S>(entry))
                                 .child(message_body::<S>(g, entry))
                                 .child(if supervisor {
                                     rune::el().size(0.0, 0.0).inert()
@@ -823,6 +896,50 @@ pub fn chat_panel<S: ProjectsHost + 'static>(
         .border_sides([0.0, 1.0, 0.0, 0.0], rgba(255.0, 255.0, 255.0, 0.06))
         .border_layout()
         .fill(ink("#0e0e0e"));
+    if let Some((who, body)) = &g.reply_preview {
+        let quote: String = body.chars().take(90).collect();
+        composer_wrap = composer_wrap.child(
+            row()
+                .key("gp-reply-chip")
+                .w_full()
+                .items_center()
+                .gap(6.0)
+                .mb(6.0)
+                .px(7.0)
+                .py(5.0)
+                .radius(7.0)
+                .border(1.0, rgba(255.0, 255.0, 255.0, 0.08))
+                .border_layout()
+                .fill(rgba(255.0, 255.0, 255.0, 0.035))
+                .child(icon(
+                    11.0,
+                    crate::icons::message_square(11.0, ink("#71717a")),
+                ))
+                .child(
+                    text(format!("Replying to {who}: {quote}"))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate()
+                        .font(rune::tok::TextStyle::new(9.5, 400.0))
+                        .color(ink("#a1a1aa")),
+                )
+                .child(
+                    text("×".to_string())
+                        .size(18.0, 18.0)
+                        .center()
+                        .radius(4.0)
+                        .hover(ink("#ffffff12"))
+                        .role("button")
+                        .label("Cancel reply")
+                        .focusable(true)
+                        .on_press_enter(|s: &mut S| {
+                            let g = &mut s.projects_mut().group;
+                            g.reply_to = None;
+                            g.reply_preview = None;
+                        }),
+                ),
+        );
+    }
     if let Some(error) = &g.send_error {
         composer_wrap = composer_wrap.child(
             text(error.clone())
@@ -929,8 +1046,9 @@ pub fn chat_panel<S: ProjectsHost + 'static>(
         }
         for option in target_options {
             let value = option.value.clone();
-            let active = g.target == option.value;
+            let active = g.targets.iter().any(|target| target == &option.value);
             let mut option_row = row()
+                .key(format!("gp-target-{}", option.value))
                 .w_full()
                 .items_center()
                 .gap(7.0)
@@ -951,7 +1069,29 @@ pub fn chat_panel<S: ProjectsHost + 'static>(
                         let value = value.clone();
                         move |s: &mut S| {
                             let g = &mut s.projects_mut().group;
-                            g.target = value.clone();
+                            if value == "all" {
+                                g.targets = vec!["all".to_string()];
+                            } else if matches!(value.as_str(), "supervisor" | "owner") {
+                                if g.targets.len() == 1 && g.targets[0] == value {
+                                    g.targets = vec!["all".to_string()];
+                                } else {
+                                    g.targets = vec![value.clone()];
+                                }
+                            } else {
+                                g.targets.retain(|target| {
+                                    target != "all" && target != "supervisor" && target != "owner"
+                                });
+                                if let Some(index) =
+                                    g.targets.iter().position(|target| target == &value)
+                                {
+                                    g.targets.remove(index);
+                                } else {
+                                    g.targets.push(value.clone());
+                                }
+                                if g.targets.is_empty() {
+                                    g.targets.push("all".to_string());
+                                }
+                            }
                             g.menu = Menu::None;
                             if let Some(at) = g.draft.text.rfind('@') {
                                 g.draft.text.truncate(at);
@@ -1008,7 +1148,7 @@ pub fn chat_panel<S: ProjectsHost + 'static>(
     };
 
     let send_enabled = !g.draft.text.trim().is_empty() && !g.sending;
-    let target_value = g.target.clone();
+    let target_value = targets_label(&g.targets);
     let mut composer = row()
         .key("gp-composer")
         .w_full()
@@ -1051,7 +1191,7 @@ pub fn chat_panel<S: ProjectsHost + 'static>(
                         .color(ink("#666a74")),
                 )
                 .child(
-                    text(target_label(&target_value))
+                    text(target_value.clone())
                         .font(rune::tok::TextStyle::new(9.5, 400.0))
                         .color(ink("#c6c8cf")),
                 )
@@ -1092,6 +1232,7 @@ pub fn chat_panel<S: ProjectsHost + 'static>(
                         style
                     })
                     .key("gp-composer-input")
+                    .label("Message the group")
                     .grow(1.0)
                     .min_w(0.0)
                     .min_h(26.0)
@@ -1159,7 +1300,7 @@ pub fn chat_panel<S: ProjectsHost + 'static>(
             .px(2.0)
             .child(icon(10.0, crate::icons::bot(10.0, ink("#4f525a"))))
             .child(
-                text("Messages reach the team on its next turn; replies land here.".to_string())
+                text("Addressed agents wake up; replies land here.".to_string())
                     .font(rune::tok::TextStyle::new(9.0, 400.0))
                     .color(ink("#4f525a")),
             ),

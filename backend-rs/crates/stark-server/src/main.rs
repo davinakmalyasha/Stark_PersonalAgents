@@ -2003,6 +2003,7 @@ Attached files:
     // visible in the tree for the whole run.
     let target = ensure_root_agent(state, target, root_access.as_str()).await;
     let ctx = RunContext {
+        group: None,
         chat_id: target.chat_id.clone(),
         workspace_id: target.workspace_id.clone(),
         workspace: target.workspace.clone(),
@@ -2440,6 +2441,7 @@ fn spawn_follow_up_run_input(
     let follow_access =
         agent_access_for(&target.effective, target.depth, target.agent_id.is_some());
     let ctx = RunContext {
+        group: None,
         chat_id: target.chat_id.clone(),
         workspace_id: target.workspace_id.clone(),
         workspace: target.workspace.clone(),
@@ -5954,6 +5956,8 @@ struct CreateGroupRequest {
     planner_agent: String,
     #[serde(default)]
     max_parallel: Option<i64>,
+    #[serde(default)]
+    standup_minutes: Option<i64>,
 }
 
 async fn create_group_handler(
@@ -6064,6 +6068,7 @@ async fn create_group_handler(
         "auto_plan": request.auto_plan.unwrap_or(true),
         "planner_agent": if request.planner_agent.trim().is_empty() { "orchestrator" } else { request.planner_agent.trim() },
         "max_parallel": request.max_parallel.unwrap_or(1).clamp(1, 8),
+        "standup_minutes": request.standup_minutes.unwrap_or(30).clamp(0, 24 * 60),
     });
     let detail = state
         .groups
@@ -6533,15 +6538,39 @@ struct GroupMessageRequest {
     #[serde(default)]
     message: String,
     #[serde(default)]
-    to: String,
+    to: Value,
     #[serde(default)]
-    target: String,
+    target: Value,
     #[serde(default)]
     kind: String,
+    #[serde(default)]
+    intent: String,
+    #[serde(default)]
+    reply_all: bool,
     #[serde(default)]
     item_id: Option<String>,
     #[serde(default)]
     reply_to: Option<i64>,
+}
+
+fn message_targets(value: &Value) -> Vec<String> {
+    match value {
+        Value::Array(values) => values
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .collect(),
+        Value::String(value) => {
+            let value = value.trim();
+            if value.is_empty() {
+                Vec::new()
+            } else {
+                vec![value.to_string()]
+            }
+        }
+        _ => Vec::new(),
+    }
 }
 
 async fn group_message_handler(
@@ -6558,52 +6587,122 @@ async fn group_message_handler(
                 Json(json!({"error": "message needs a non-empty body"})),
             )
         })?;
-    let to = if !request.to.trim().is_empty() {
-        request.to.trim()
-    } else if !request.target.trim().is_empty() {
-        request.target.trim()
-    } else {
-        "all"
-    };
+    let mut to = message_targets(&request.to);
+    if to.is_empty() {
+        to = message_targets(&request.target);
+    }
+    if to.is_empty() {
+        to.push("all".to_string());
+    }
     let kind = if request.kind.trim().is_empty() {
         "note"
     } else {
         request.kind.trim()
     };
+    let intent = if request.intent.trim().is_empty() {
+        "ask"
+    } else {
+        request.intent.trim()
+    };
     let seq = state
         .groups
-        .send_message(
-            &project_id,
-            &body,
-            to,
+        .send_addressed(stark_store::NewGroupMessage {
+            project_id: &project_id,
+            body: &body,
+            to: &to,
             kind,
-            "owner",
-            None,
-            "owner",
-            request.item_id.as_deref(),
-            None,
-            true,
-        )
+            intent,
+            from_kind: "owner",
+            from_member_id: None,
+            from_label: "owner",
+            item_id: request.item_id.as_deref(),
+            run_id: None,
+            reply_to: request.reply_to,
+            reply_all: request.reply_all,
+            deliver: true,
+        })
         .await
         .map_err(group_error)?;
-    // Steer active workers immediately; queued messages are delivered on the
-    // next claimed item by the runner.
+    // Active runs get the message immediately. Idle recipients are woken by
+    // the group loop; queued item work sees it at its next turn.
+    let detail = state.groups.detail(&project_id, 0).await.ok();
+    let members: Vec<Value> = detail
+        .as_ref()
+        .and_then(|detail| detail["members"].as_array().cloned())
+        .unwrap_or_default();
+    let everyone = to.iter().any(|target| {
+        matches!(
+            target.to_ascii_lowercase().as_str(),
+            "all" | "everyone" | "team" | "group" | "@all" | "@everyone"
+        )
+    });
+    let supervisor_target = to.iter().any(|target| {
+        matches!(
+            target.to_ascii_lowercase().as_str(),
+            "supervisor" | "stark" | "orchestrator" | "planner" | "@orchestrator"
+        )
+    });
+    let mut target_members: HashSet<String> = HashSet::new();
+    let mut target_supervisor = supervisor_target || everyone;
+    for target in &to {
+        let needle = target.trim_start_matches('@').to_ascii_lowercase();
+        if matches!(
+            needle.as_str(),
+            "all" | "everyone" | "team" | "group" | "owner" | "human" | "you" | "user"
+        ) {
+            continue;
+        }
+        if matches!(
+            needle.as_str(),
+            "supervisor" | "stark" | "orchestrator" | "planner"
+        ) {
+            target_supervisor = true;
+            continue;
+        }
+        for member in &members {
+            let matches = ["id", "display", "agent_key"]
+                .iter()
+                .filter_map(|key| member.get(*key).and_then(Value::as_str))
+                .any(|value| value.eq_ignore_ascii_case(&needle));
+            if matches && let Some(id) = member.get("id").and_then(Value::as_str) {
+                target_members.insert(id.to_string());
+            }
+        }
+    }
+    if everyone {
+        target_members = members
+            .iter()
+            .filter_map(|member| member.get("id").and_then(Value::as_str))
+            .map(str::to_string)
+            .collect();
+        target_supervisor = true;
+    }
     let active = state
         .groups
-        .active_chats(&project_id)
+        .active_runs(&project_id)
         .await
         .unwrap_or_default();
-    for chat_id in active {
+    for run in active {
+        let Some(chat_id) = run["chat_id"].as_str() else {
+            continue;
+        };
+        let kind = run["kind"].as_str().unwrap_or("item");
+        let member_id = run["member_id"].as_str().unwrap_or("");
+        let supervisor_run = matches!(kind, "supervisor" | "standup");
+        if (!supervisor_run && !target_members.contains(member_id))
+            || (supervisor_run && !target_supervisor)
+        {
+            continue;
+        }
         state.runs.steer(
-            &chat_id,
+            chat_id,
             RunInput {
-                id: format!("group-live-{seq}"),
-                text: body.clone(),
+                id: format!("group-live-{seq}-{chat_id}"),
+                text: format!("[Group message from owner → {}]\n{body}", to.join(", ")),
             },
         );
     }
-    let _ = request.reply_to;
-    Ok(Json(json!({"ok": true, "seq": seq})))
+    Ok(Json(json!({"ok": true, "seq": seq, "to": to})))
 }
 
 async fn group_runs_handler(
@@ -8515,8 +8614,11 @@ async fn pairing_rotate_handler(
 mod tests {
     use super::*;
     use crate::durable_agents::spawn_agent_run;
-    use crate::group_runner::{group_item_runtime, run_group_item, run_group_planner};
+    use crate::group_runner::{
+        group_item_runtime, run_group_chat, run_group_item, run_group_planner, run_group_supervisor,
+    };
     use stark_orchestration::{CommandLedger, MemoryCommandLedger};
+    use stark_store::NewGroupMessage;
 
     #[test]
     fn parses_opencode_usage_meters() {
@@ -8702,6 +8804,193 @@ mod tests {
         groups
     }
 
+    async fn group_with_chat_project(root: &std::path::Path) -> GroupStore {
+        let groups = GroupStore::new(root.join("projects"));
+        let work = root.join("chat-work");
+        std::fs::create_dir_all(&work).unwrap();
+        groups
+            .create(
+                &json!({
+                    "id": "chat-run",
+                    "title": "Chat project",
+                    "goal": "Talk to the team",
+                    "workspace_path": work.to_string_lossy(),
+                    "members": [{"agent_key": "developer", "amount": 2}],
+                    "milestones": [{"id": "m1", "title": "Build"}],
+                    "standup_minutes": 30
+                }),
+                "_general",
+            )
+            .await
+            .unwrap();
+        groups
+    }
+
+    #[tokio::test]
+    async fn group_chat_turn_replies_to_the_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let groups = group_with_chat_project(dir.path()).await;
+        let detail = groups.detail("chat-run", 0).await.unwrap();
+        let member_id = detail["members"][0]["id"].as_str().unwrap().to_string();
+        let display = detail["members"][0]["display"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let to = vec![display.clone()];
+        groups
+            .send_addressed(NewGroupMessage {
+                project_id: "chat-run",
+                body: "How is the migration going?",
+                to: &to,
+                kind: "note",
+                intent: "ask",
+                from_kind: "owner",
+                from_member_id: None,
+                from_label: "owner",
+                item_id: None,
+                run_id: None,
+                reply_to: None,
+                reply_all: false,
+                deliver: true,
+            })
+            .await
+            .unwrap();
+        let candidates = groups.members_with_unread("chat-run").await.unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0]["member_id"], member_id);
+        let trigger = candidates[0]["last_seq"].as_i64().unwrap();
+        let run = groups
+            .claim_chat_run("chat-run", &member_id, "developer", "", trigger, &json!({}))
+            .await
+            .unwrap()
+            .expect("chat run claimed");
+        let state = group_test_state(dir.path(), group_provider(false).await).await;
+        run_group_chat(
+            state,
+            groups.clone(),
+            "chat-run".to_string(),
+            member_id.clone(),
+            run,
+            trigger,
+            0,
+        )
+        .await;
+        let detail = groups.detail("chat-run", 50).await.unwrap();
+        let messages = detail["messages"].as_array().unwrap();
+        assert!(
+            messages.iter().any(|message| {
+                message["from"] == display
+                    && message["to"] == "owner"
+                    && message["kind"] == "reply"
+                    && message["body"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("Group item complete")
+            }),
+            "reply missing: {messages:?}"
+        );
+        assert!(
+            groups
+                .unread_for_member("chat-run", &member_id, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            detail["runs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|run| run["kind"] == "chat" && run["status"] == "complete")
+        );
+    }
+
+    #[tokio::test]
+    async fn group_supervisor_chat_replies_and_standup_schedules_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let groups = group_with_chat_project(dir.path()).await;
+        let to = vec!["orchestrator".to_string()];
+        groups
+            .send_addressed(NewGroupMessage {
+                project_id: "chat-run",
+                body: "What should the team do next?",
+                to: &to,
+                kind: "note",
+                intent: "ask",
+                from_kind: "owner",
+                from_member_id: None,
+                from_label: "owner",
+                item_id: None,
+                run_id: None,
+                reply_to: None,
+                reply_all: false,
+                deliver: true,
+            })
+            .await
+            .unwrap();
+        let state = group_test_state(dir.path(), group_provider(false).await).await;
+        let trigger = groups
+            .unread_for_supervisor("chat-run", 10)
+            .await
+            .unwrap()
+            .last()
+            .and_then(|message| message["seq"].as_i64())
+            .unwrap();
+        let run = groups
+            .claim_supervisor_run(
+                "chat-run",
+                "orchestrator",
+                "",
+                "supervisor",
+                Some(trigger),
+                &json!({}),
+            )
+            .await
+            .unwrap()
+            .expect("supervisor run claimed");
+        run_group_supervisor(
+            state.clone(),
+            groups.clone(),
+            "chat-run".to_string(),
+            run,
+            "supervisor",
+            trigger,
+        )
+        .await;
+        let detail = groups.detail("chat-run", 50).await.unwrap();
+        assert!(
+            detail["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|message| { message["from"] == "Orchestrator" && message["to"] == "owner" })
+        );
+
+        let standup = groups
+            .claim_supervisor_run("chat-run", "orchestrator", "", "standup", None, &json!({}))
+            .await
+            .unwrap()
+            .expect("standup claimed");
+        run_group_supervisor(
+            state,
+            groups.clone(),
+            "chat-run".to_string(),
+            standup,
+            "standup",
+            0,
+        )
+        .await;
+        let detail = groups.detail("chat-run", 0).await.unwrap();
+        assert!(detail["project"]["next_standup_at"].as_f64().is_some());
+        assert!(
+            detail["runs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|run| { run["kind"] == "standup" && run["status"] == "complete" })
+        );
+    }
+
     #[tokio::test]
     async fn ask_pending_route_exposes_chat_id_for_voice_routing() {
         let dir = tempfile::tempdir().unwrap();
@@ -8852,12 +9141,9 @@ mod tests {
         );
         let chats = state.store.list_chats("_general").await;
         assert_eq!(chats.len(), 1);
-        assert!(
-            chats[0]["title"]
-                .as_str()
-                .unwrap()
-                .starts_with("Group: Write it")
-        );
+        let title = chats[0]["title"].as_str().unwrap();
+        assert!(title.starts_with("Group:"), "title: {title}");
+        assert!(title.contains("Developer"), "title: {title}");
         let chat_id = chats[0]["id"].as_str().unwrap();
         let expected = dir.path().join("real-work").to_string_lossy().to_string();
         let actual = state.store.chat_workspace_path(chat_id).await.unwrap();

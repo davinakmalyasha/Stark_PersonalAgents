@@ -20,7 +20,7 @@ mod schedules;
 mod workspaces;
 pub use agents::{AgentRecord, AgentStore};
 pub use canvas::CanvasStore;
-pub use groups::GroupStore;
+pub use groups::{GroupStore, NewGroupMessage};
 pub use inbox::InboxRecord;
 pub use jobs::{JobRecord, JobStore};
 pub use memory::{

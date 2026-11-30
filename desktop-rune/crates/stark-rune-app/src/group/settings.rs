@@ -100,6 +100,7 @@ pub struct GroupSettingsState {
     pub recurrence: String,
     pub repeat_active: bool,
     pub max_parallel: i64,
+    pub standup_minutes: i64,
     pub plan_review: bool,
     pub custom_agent: TextEdit,
     pub confirm_trash: bool,
@@ -131,6 +132,7 @@ impl Clone for GroupSettingsState {
             recurrence: self.recurrence.clone(),
             repeat_active: self.repeat_active,
             max_parallel: self.max_parallel,
+            standup_minutes: self.standup_minutes,
             plan_review: self.plan_review,
             custom_agent: self.custom_agent.clone(),
             confirm_trash: self.confirm_trash,
@@ -155,6 +157,7 @@ impl Default for GroupSettingsState {
             recurrence: "none".to_string(),
             repeat_active: false,
             max_parallel: 1,
+            standup_minutes: 30,
             plan_review: true,
             custom_agent: TextEdit::new(""),
             confirm_trash: false,
@@ -186,6 +189,7 @@ pub fn open(g: &mut GroupState) {
     }
     settings.repeat_active = detail.project.schedule.repeat_active;
     settings.max_parallel = detail.project.max_parallel.clamp(1, 8);
+    settings.standup_minutes = detail.project.standup_minutes.clamp(0, 24 * 60);
     settings.plan_review = detail.project.plan_review;
     if let Some(at) = detail.project.schedule.start_at {
         if let Some(local) = chrono::Local.timestamp_opt(at as i64, 0).single() {
@@ -245,6 +249,7 @@ pub fn save(g: &mut GroupState) {
         "recurrence": settings.recurrence,
         "repeat_active": settings.repeat_active,
         "max_parallel": settings.max_parallel.clamp(1, 8),
+        "standup_minutes": settings.standup_minutes,
         "plan_review": settings.plan_review,
     });
     g.settings.error = None;
@@ -673,6 +678,63 @@ fn automation_tab<S: ProjectsHost + 'static>(g: &GroupState) -> El {
                     st.max_parallel = (st.max_parallel + 1).min(8);
                 }),
         );
+    let standup = row()
+        .key("gp-settings-standup")
+        .w_full()
+        .items_center()
+        .gap(8.0)
+        .child(
+            col()
+                .grow(1.0)
+                .gap(1.0)
+                .child(
+                    text("Team standup".to_string())
+                        .font(style(10.5, 500.0))
+                        .color(ink("#d4d4d8")),
+                )
+                .child(
+                    text("The Orchestrator reviews the board and messages the team on this interval.".to_string())
+                        .font(style(9.0, 400.0))
+                        .color(ink("#71717a")),
+                ),
+        )
+        .child(
+            text("−".to_string())
+                .size(24.0, 24.0)
+                .center()
+                .radius(6.0)
+                .fill(ink("#ffffff0a"))
+                .role("button")
+                .focusable(true)
+                .on_press_enter(|s: &mut S| {
+                    let st = &mut s.projects_mut().group.settings;
+                    st.standup_minutes = (st.standup_minutes - 15).max(0);
+                }),
+        )
+        .child(
+            text(if settings.standup_minutes == 0 {
+                "Off".to_string()
+            } else {
+                format!("{} min", settings.standup_minutes)
+            })
+            .w(52.0)
+            .center()
+            .font(style(10.0, 700.0))
+            .color(ink("#f4f4f5")),
+        )
+        .child(
+            text("+".to_string())
+                .size(24.0, 24.0)
+                .center()
+                .radius(6.0)
+                .fill(ink("#ffffff0a"))
+                .role("button")
+                .focusable(true)
+                .on_press_enter(|s: &mut S| {
+                    let st = &mut s.projects_mut().group.settings;
+                    st.standup_minutes = (st.standup_minutes + 15).min(24 * 60);
+                }),
+        );
     let planner = rune::text_input(&settings.planner, style(11.0, 400.0))
         .key("gp-settings-planner")
         .single_line()
@@ -711,6 +773,7 @@ fn automation_tab<S: ProjectsHost + 'static>(g: &GroupState) -> El {
             "Capacity and review before the team starts.",
         ))
         .child(max_parallel)
+        .child(standup)
         .child(toggle(
             "gp-settings-plan-review",
             "Review plan before starting",
@@ -759,6 +822,7 @@ pub fn settings_sheet<S: ProjectsHost + 'static>(g: &GroupState, w: f32, h: f32)
         SettingsTab::General => {
             let title_input = rune::text_input(&settings.title, style(12.0, 400.0))
                 .key("gp-settings-title")
+                .label("Project title")
                 .single_line()
                 .w_full()
                 .radius(7.0)
@@ -770,6 +834,7 @@ pub fn settings_sheet<S: ProjectsHost + 'static>(g: &GroupState, w: f32, h: f32)
                 .on_edit(|s: &mut S| &mut s.projects_mut().group.settings.title);
             let goal_input = rune::text_input(&settings.goal, style(11.5, 400.0))
                 .key("gp-settings-goal")
+                .label("Project goal")
                 .w_full()
                 .h(104.0)
                 .radius(7.0)
@@ -781,6 +846,7 @@ pub fn settings_sheet<S: ProjectsHost + 'static>(g: &GroupState, w: f32, h: f32)
                 .on_edit(|s: &mut S| &mut s.projects_mut().group.settings.goal);
             let workspace = rune::text_input(&settings.workspace, style(10.5, 400.0).mono())
                 .key("gp-settings-workspace")
+                .label("Work folder")
                 .single_line()
                 .w_full()
                 .radius(7.0)

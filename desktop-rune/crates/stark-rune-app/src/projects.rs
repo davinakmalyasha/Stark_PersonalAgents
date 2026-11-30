@@ -39,6 +39,15 @@ pub struct GroupProject {
     pub next_run_at: Option<f64>,
     pub members_count: u64,
     pub spent_usd: Option<f64>,
+    pub last_from: String,
+    pub last_body: String,
+    pub last_kind: String,
+    pub last_ts: Option<f64>,
+    pub participants: Vec<String>,
+    pub active_member: Option<String>,
+    pub typing: bool,
+    pub standup_minutes: i64,
+    pub next_standup_at: Option<f64>,
 }
 
 impl GroupProject {
@@ -130,6 +139,46 @@ impl GroupProject {
             next_run_at: v.get("next_run_at").and_then(|x| x.as_f64()),
             members_count: u64_of("members_count"),
             spent_usd: v.get("spent_usd").and_then(|x| x.as_f64()),
+            last_from: v
+                .get("last_message")
+                .and_then(|m| m.get("from"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            last_body: v
+                .get("last_message")
+                .and_then(|m| m.get("body"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            last_kind: v
+                .get("last_message")
+                .and_then(|m| m.get("kind"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            last_ts: v
+                .get("last_message")
+                .and_then(|m| m.get("ts"))
+                .and_then(|x| x.as_f64()),
+            participants: v
+                .get("participants")
+                .and_then(|x| x.as_array())
+                .map(|values| {
+                    values
+                        .iter()
+                        .filter_map(|value| value.as_str())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            active_member: v
+                .get("active_member")
+                .and_then(|x| x.as_str())
+                .map(str::to_string),
+            typing: v.get("typing").and_then(|x| x.as_bool()).unwrap_or(false),
+            standup_minutes: i64_of("standup_minutes"),
+            next_standup_at: v.get("next_standup_at").and_then(|x| x.as_f64()),
         }
     }
 
@@ -2615,10 +2664,14 @@ fn project_card<S: ProjectsHost + 'static>(
                     }),
                 )
                 .child(
-                    text(p.status.clone())
-                        .key(format!("{prefix}-{id}-status", id = p.id))
-                        .font(rune::tok::TextStyle::new(9.0, 600.0))
-                        .color(ink("#71717a")),
+                    text(if p.typing {
+                        "replying".to_string()
+                    } else {
+                        p.status.clone()
+                    })
+                    .key(format!("{prefix}-{id}-status", id = p.id))
+                    .font(rune::tok::TextStyle::new(9.0, 600.0))
+                    .color(ink(if p.typing { "#7ee0a8" } else { "#71717a" })),
                 ),
         )
         .child(progress_bar(
@@ -2648,6 +2701,52 @@ fn project_card<S: ProjectsHost + 'static>(
                         .color(ink("#a1a1aa")),
                 ),
         );
+    if !p.last_body.is_empty() {
+        let body: String = p.last_body.chars().take(94).collect();
+        let who = crate::group::ui::actor_label(&p.last_from);
+        let mut faces = row().items_center().gap(0.0);
+        for (index, name) in p.participants.iter().take(3).enumerate() {
+            let color = if index % 2 == 0 { "#1f2937" } else { "#27272a" };
+            faces = faces.child(
+                rune::el()
+                    .size(17.0, 17.0)
+                    .radius(9.0)
+                    .center()
+                    .fill(ink(color))
+                    .border(1.0, ink("#0a0a0d"))
+                    .border_layout()
+                    .child(
+                        text(crate::group::ui::initials(name))
+                            .font(rune::tok::TextStyle::new(7.0, 750.0))
+                            .color(ink("#d4d4d8")),
+                    ),
+            );
+        }
+        if p.participants.len() > 3 {
+            faces = faces.child(
+                text(format!("+{}", p.participants.len() - 3))
+                    .font(rune::tok::TextStyle::new(7.5, 650.0))
+                    .color(ink("#71717a"))
+                    .ml(3.0),
+            );
+        }
+        card = card.child(
+            row()
+                .key(format!("{prefix}-{id}-last", id = p.id))
+                .w_full()
+                .items_center()
+                .gap(6.0)
+                .child(faces)
+                .child(
+                    text(format!("{who}: {body}"))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate()
+                        .font(rune::tok::TextStyle::new(9.0, 400.0))
+                        .color(ink("#71717a")),
+                ),
+        );
+    }
     if p.waiting > 0 {
         card = card.child(
             text(format!("{} waiting", p.waiting))
@@ -2809,6 +2908,25 @@ fn progress_bar(stem: &str, fraction: f32, color: &'static str) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_card_parses_live_preview_and_presence() {
+        let p = GroupProject::from_json(&serde_json::json!({
+            "id": "p1", "title": "Website", "status": "running",
+            "items_done": 2, "items_total": 5,
+            "participants": ["Developer 1", "UI 1"],
+            "typing": true,
+            "standup_minutes": 30,
+            "next_standup_at": 1234.0,
+            "last_message": {"from": "Developer 1", "body": "Schema is ready", "kind": "note", "ts": 99.0}
+        }));
+        assert_eq!(p.last_from, "Developer 1");
+        assert_eq!(p.last_body, "Schema is ready");
+        assert_eq!(p.participants.len(), 2);
+        assert!(p.typing);
+        assert_eq!(p.standup_minutes, 30);
+        assert_eq!(p.next_standup_at, Some(1234.0));
+    }
 
     #[test]
     fn project_parses_live_shape_and_fraction() {

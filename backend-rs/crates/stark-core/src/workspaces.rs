@@ -642,6 +642,7 @@ mod tests {
         .unwrap();
         let (tx, _rx) = broadcast::channel(64);
         RunContext {
+            group: None,
             chat_id: "test-chat".to_string(),
             workspace_id: "_general".to_string(),
             workspace: dir.to_path_buf(),

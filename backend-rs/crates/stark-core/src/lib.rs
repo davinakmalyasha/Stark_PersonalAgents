@@ -25,7 +25,7 @@ mod agents_tools;
 pub mod canvas;
 mod compaction;
 mod delegation;
-mod groups;
+pub mod groups;
 mod instructions;
 pub mod memory_agent;
 mod notes;
@@ -234,6 +234,9 @@ pub struct RunContext {
     pub workspace: PathBuf,
     pub role: Option<String>,
     pub scope: String,
+    /// Present only for a group item/chat/supervisor run. Enables the scoped
+    /// group tool pack and tells those tools which project/member they serve.
+    pub group: Option<crate::groups::GroupRunContext>,
     pub depth: u32,
     pub file_access: FileAccess,
     pub model: String,
@@ -1057,7 +1060,7 @@ async fn run_agent_inner(
             .lock()
             .map(|set| set.clone())
             .unwrap_or_default();
-        let tool_specs = stark_tools::tool_specs_for_run_with_code_mode_full(
+        let mut tool_specs = stark_tools::tool_specs_for_run_with_code_mode_full(
             &mode,
             &ctx.scope,
             ctx.file_access.as_str(),
@@ -1069,6 +1072,26 @@ async fn run_agent_inner(
             code_mode,
             full_codemode,
         );
+        // Group powers are runtime-scoped: only a group item/chat/supervisor
+        // run gets them, and they stay direct even when Code Mode is enabled.
+        if ctx.group.is_some() {
+            for spec in crate::groups::group_tool_specs() {
+                let name = spec
+                    .get("function")
+                    .and_then(|function| function.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !tool_specs.iter().any(|existing| {
+                    existing
+                        .get("function")
+                        .and_then(|function| function.get("name"))
+                        .and_then(Value::as_str)
+                        == Some(name)
+                }) {
+                    tool_specs.push(spec);
+                }
+            }
+        }
         if previous_tool_count.is_some_and(|previous| previous != tool_specs.len()) {
             timing.record_tools_change();
         }
@@ -2117,6 +2140,16 @@ async fn run_agent_inner(
                 groups::group_events(&ctx, &args).await
             } else if call.function.name == "group_update" {
                 groups::group_update(&ctx, &args).await
+            } else if call.function.name == "group_send" {
+                groups::group_send(&ctx, &args).await
+            } else if call.function.name == "group_inbox" {
+                groups::group_inbox(&ctx, &args).await
+            } else if call.function.name == "group_milestone" {
+                groups::group_milestone(&ctx, &args).await
+            } else if call.function.name == "group_task" {
+                groups::group_task(&ctx, &args).await
+            } else if call.function.name == "group_standup" {
+                groups::group_standup(&ctx, &args).await
             } else if call.function.name == "schedule" {
                 schedules::schedule(&ctx, &args).await
             } else if call.function.name == "give_note" {
@@ -3298,6 +3331,7 @@ pub(crate) fn child_context_with_access(
     let (tx, _) = broadcast::channel(64);
     let latest = Arc::new(Mutex::new(None));
     let child = RunContext {
+        group: None,
         chat_id: child_id.to_string(),
         workspace_id: ctx.workspace_id.clone(),
         workspace,
@@ -3851,6 +3885,7 @@ return await tools.read({ file_path: "a.txt" })"#;
         .unwrap();
         let (tx, _rx) = broadcast::channel(256);
         let ctx = RunContext {
+            group: None,
             chat_id: "repair-chat".to_string(),
             workspace_id: "_general".to_string(),
             workspace: dir.path().to_path_buf(),
@@ -3923,6 +3958,7 @@ return await tools.read({ file_path: "a.txt" })"#;
         let (tx, _rx) = broadcast::channel(256);
         let latest = Arc::new(Mutex::new(None));
         let ctx = RunContext {
+            group: None,
             chat_id: "truncated-chat".to_string(),
             workspace_id: "_general".to_string(),
             workspace: dir.path().to_path_buf(),
@@ -3978,6 +4014,7 @@ return await tools.read({ file_path: "a.txt" })"#;
         let (tx, _rx) = broadcast::channel(256);
         let latest = Arc::new(Mutex::new(None));
         let ctx = RunContext {
+            group: None,
             chat_id: "text-truncated-chat".to_string(),
             workspace_id: "_general".to_string(),
             workspace: dir.path().to_path_buf(),
@@ -4060,6 +4097,7 @@ return await tools.read({ file_path: "a.txt" })"#;
         let (tx, _rx) = broadcast::channel(256);
         let latest = Arc::new(Mutex::new(None));
         let ctx = RunContext {
+            group: None,
             chat_id: "parallel-chat".to_string(),
             workspace_id: "_general".to_string(),
             workspace: dir.path().to_path_buf(),
@@ -4178,6 +4216,7 @@ return await tools.read({ file_path: "a.txt" })"#;
         let (tx, _rx) = broadcast::channel(256);
         let latest = Arc::new(Mutex::new(None));
         let ctx = RunContext {
+            group: None,
             chat_id: "write-batch".to_string(),
             workspace_id: "_general".to_string(),
             workspace: dir.path().to_path_buf(),
@@ -4246,6 +4285,7 @@ return await tools.read({ file_path: "a.txt" })"#;
         let (tx, mut rx) = broadcast::channel(512);
         let latest = Arc::new(Mutex::new(None));
         let ctx = RunContext {
+            group: None,
             chat_id: "freeform-core".to_string(),
             workspace_id: "_general".to_string(),
             workspace: dir.path().to_path_buf(),
@@ -4347,6 +4387,7 @@ return await tools.read({ file_path: "a.txt" })"#;
             effective.full_codemode = Some(true);
             let (tx, _) = broadcast::channel(64);
             RunContext {
+                group: None,
                 chat_id: "instructions-chat".to_string(),
                 workspace_id: "_general".to_string(),
                 workspace: dir.path().to_path_buf(),
@@ -4462,6 +4503,7 @@ return await tools.read({ file_path: "a.txt" })"#;
         let (tx, _rx) = broadcast::channel(256);
         let latest = Arc::new(Mutex::new(None));
         let ctx = RunContext {
+            group: None,
             chat_id: "developer-chat".to_string(),
             workspace_id: "_general".to_string(),
             workspace: dir.path().to_path_buf(),
@@ -4518,6 +4560,7 @@ return await tools.read({ file_path: "a.txt" })"#;
         let (tx, _rx) = broadcast::channel(256);
         let latest = Arc::new(Mutex::new(None));
         let ctx = RunContext {
+            group: None,
             chat_id: "plan-chat".to_string(),
             workspace_id: "_general".to_string(),
             workspace: dir.path().to_path_buf(),
@@ -4580,6 +4623,7 @@ return await tools.read({ file_path: "a.txt" })"#;
         let (tx, _rx) = broadcast::channel(256);
         let latest = Arc::new(Mutex::new(None));
         let ctx = RunContext {
+            group: None,
             chat_id: "parent".to_string(),
             workspace_id: "_general".to_string(),
             workspace: dir.path().to_path_buf(),
@@ -4784,6 +4828,7 @@ return await tools.read({ file_path: "a.txt" })"#;
         let (tx, mut rx) = broadcast::channel(256);
         let latest = Arc::new(Mutex::new(None));
         let ctx = RunContext {
+            group: None,
             chat_id: "chat".to_string(),
             workspace_id: "_general".to_string(),
             workspace: dir.path().to_path_buf(),
@@ -4870,6 +4915,7 @@ return await tools.read({ file_path: "a.txt" })"#;
         let (tx, _) = broadcast::channel(256);
         let latest = Arc::new(Mutex::new(None));
         let ctx = RunContext {
+            group: None,
             chat_id: "chat".to_string(),
             workspace_id: "_general".to_string(),
             workspace: dir.path().to_path_buf(),
@@ -4925,6 +4971,7 @@ return await tools.read({ file_path: "a.txt" })"#;
         let (tx, mut rx) = broadcast::channel(256);
         let latest = Arc::new(Mutex::new(None));
         let ctx = RunContext {
+            group: None,
             chat_id: "chat".to_string(),
             workspace_id: "_general".to_string(),
             workspace: dir.path().to_path_buf(),
@@ -5013,6 +5060,7 @@ return await tools.read({ file_path: "a.txt" })"#;
         .unwrap();
         let (tx, _rx) = broadcast::channel(256);
         let ctx = RunContext {
+            group: None,
             chat_id: "dev-codemode".to_string(),
             workspace_id: "_general".to_string(),
             workspace: dir.path().to_path_buf(),
@@ -5186,6 +5234,7 @@ return await tools.read({ file_path: "a.txt" })"#;
         let (tx, _) = broadcast::channel(256);
         let latest = Arc::new(Mutex::new(None));
         let ctx = RunContext {
+            group: None,
             chat_id: "chat".to_string(),
             workspace_id: "_general".to_string(),
             workspace: dir.path().to_path_buf(),
@@ -5270,6 +5319,7 @@ return await tools.read({ file_path: "a.txt" })"#;
         let (tx, _) = broadcast::channel(256);
         let latest = Arc::new(Mutex::new(None));
         let ctx = RunContext {
+            group: None,
             chat_id: "chat".to_string(),
             workspace_id: "_general".to_string(),
             workspace: dir.path().to_path_buf(),
@@ -5324,6 +5374,7 @@ return await tools.read({ file_path: "a.txt" })"#;
         let (tx, _) = broadcast::channel(256);
         let latest = Arc::new(Mutex::new(None));
         let ctx = RunContext {
+            group: None,
             chat_id: "chat".to_string(),
             workspace_id: "_general".to_string(),
             workspace: dir.path().to_path_buf(),
@@ -5471,6 +5522,7 @@ return await tools.read({ file_path: "a.txt" })"#;
         let (tx, mut rx) = broadcast::channel(256);
         let latest = Arc::new(Mutex::new(None));
         let ctx = RunContext {
+            group: None,
             chat_id: "chat".to_string(),
             workspace_id: "_general".to_string(),
             workspace: dir.path().to_path_buf(),
@@ -5538,6 +5590,7 @@ return await tools.read({ file_path: "a.txt" })"#;
         let (tx, _) = broadcast::channel(256);
         let latest = Arc::new(Mutex::new(None));
         let ctx = RunContext {
+            group: None,
             chat_id: "chat".to_string(),
             workspace_id: "_general".to_string(),
             workspace: dir.path().to_path_buf(),
@@ -5599,6 +5652,7 @@ return await tools.read({ file_path: "a.txt" })"#;
         .unwrap();
         let (tx, _) = broadcast::channel(256);
         let ctx = RunContext {
+            group: None,
             chat_id: "plan-chat".to_string(),
             workspace_id: "_general".to_string(),
             workspace: dir.path().to_path_buf(),

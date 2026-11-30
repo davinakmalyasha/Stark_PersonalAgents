@@ -64,7 +64,9 @@ pub struct GroupState {
     /// Details activity list open.
     pub show_activity: bool,
     pub filter: String,
-    pub target: String,
+    pub targets: Vec<String>,
+    pub reply_to: Option<i64>,
+    pub reply_preview: Option<(String, String)>,
     pub menu: Menu,
     /// Chat bodies expanded past the 260 pt clamp (`ChatBody` local state).
     pub expanded: std::collections::HashSet<String>,
@@ -123,7 +125,9 @@ impl Clone for GroupState {
             item_open: self.item_open.clone(),
             show_activity: self.show_activity,
             filter: self.filter.clone(),
-            target: self.target.clone(),
+            targets: self.targets.clone(),
+            reply_to: self.reply_to,
+            reply_preview: self.reply_preview.clone(),
             menu: self.menu,
             expanded: self.expanded.clone(),
             draft: self.draft.clone(),
@@ -172,7 +176,9 @@ impl Default for GroupState {
             item_open: None,
             show_activity: true,
             filter: "everyone".to_string(),
-            target: "all".to_string(),
+            targets: vec!["all".to_string()],
+            reply_to: None,
+            reply_preview: None,
             menu: Menu::None,
             expanded: std::collections::HashSet::new(),
             draft: rune::TextEdit::new(""),
@@ -226,7 +232,9 @@ impl GroupState {
         self.board_open = None;
         self.item_open = None;
         self.show_activity = true;
-        self.target = "all".to_string();
+        self.targets = vec!["all".to_string()];
+        self.reply_to = None;
+        self.reply_preview = None;
         self.menu = Menu::None;
         self.expanded.clear();
         self.draft.text.clear();
@@ -270,6 +278,8 @@ impl GroupState {
         self.op_busy = None;
         self.sending = false;
         self.send_error = None;
+        self.reply_to = None;
+        self.reply_preview = None;
         self.inbox = None;
         self.notes.open = false;
         self.settings.open = false;
@@ -491,16 +501,21 @@ impl GroupState {
         self.queued = None;
         self.menu = Menu::None;
         self.draft.text.clear();
-        let target = self.target.clone();
+        let targets = self.targets.clone();
+        let reply_to = self.reply_to;
+        self.reply_to = None;
+        self.reply_preview = None;
         #[cfg(not(target_arch = "wasm32"))]
         let (host, port) = (self.host.clone(), self.port);
         let payload = serde_json::json!({
             "body": body,
             "content": body,
-            "to": target,
-            "target": target,
+            "to": targets.clone(),
+            "target": targets,
             "from": "owner",
             "kind": "note",
+            "intent": "ask",
+            "reply_to": reply_to,
         });
         let path = format!("/api/groups/{id}/messages");
         let fallback = format!("/api/groups/{id}/update");
@@ -643,5 +658,117 @@ async fn fetch_detail_wasm(id: &str) -> Result<GroupDetail, String> {
     match crate::transport::fetch_json(&path).await {
         Ok(v) => Ok(GroupDetail::from_json(&v)),
         Err(e) => Err(e),
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc::channel;
+    use std::time::{Duration, Instant};
+
+    fn read_request(sock: &mut std::net::TcpStream) -> String {
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = sock.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&raw);
+            if let Some(end) = text.find("\r\n\r\n") {
+                let len = text[..end]
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix("Content-Length: ")
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                if raw.len() >= end + 4 + len {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&raw).to_string()
+    }
+
+    #[test]
+    fn composer_sends_multi_targets_and_reply_thread() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = channel::<String>();
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    break;
+                };
+                let request = read_request(&mut sock);
+                if request.starts_with("POST /api/groups/p1/messages ") {
+                    let body = request
+                        .split_once("\r\n\r\n")
+                        .map(|(_, body)| body.to_string())
+                        .unwrap_or_default();
+                    let _ = tx.send(body);
+                    let _ = sock.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 19\r\nConnection: close\r\n\r\n{\"ok\":true,\"seq\":7}",
+                    );
+                } else {
+                    let detail = serde_json::json!({
+                        "id": "p1", "path": "C:/meta", "workspace_path": "C:/work",
+                        "current_cycle": 1,
+                        "project": {"id": "p1", "title": "Chat", "goal": "Talk", "status": "running", "cycle": 1},
+                        "members": [
+                            {"id": "m1", "display": "Developer 1", "agent_key": "developer", "typing": true,
+                             "active_run": {"id": "r1", "kind": "chat", "chat_id": "c1"}},
+                            {"id": "m2", "display": "UI 1", "agent_key": "ui"}
+                        ],
+                        "messages": [
+                            {"seq": 7, "ts": 10, "from": "owner", "to": "Developer 1, UI 1",
+                             "to_labels": ["Developer 1", "UI 1"], "body": "ping", "kind": "note",
+                             "intent": "ask", "reply_to": 5, "thread_root": 5}
+                        ],
+                        "milestones": [], "items": [], "events": [], "runs": []
+                    })
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        detail.len(),
+                        detail
+                    );
+                    let _ = sock.write_all(response.as_bytes());
+                }
+            }
+        });
+
+        let mut g = GroupState {
+            host: "127.0.0.1".to_string(),
+            port,
+            open_id: Some("p1".to_string()),
+            targets: vec!["Developer 1".to_string(), "UI 1".to_string()],
+            reply_to: Some(5),
+            reply_preview: Some(("Developer 1".to_string(), "earlier".to_string())),
+            ..GroupState::default()
+        };
+        g.draft.text = "ping".to_string();
+        g.send();
+        assert!(g.reply_to.is_none(), "reply target clears after send");
+
+        let started = Instant::now();
+        while g.detail.is_none() && started.elapsed() < Duration::from_secs(5) {
+            g.poll(started.elapsed().as_secs_f64());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let body = rx.recv_timeout(Duration::from_secs(2)).expect("POST body");
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["to"], serde_json::json!(["Developer 1", "UI 1"]));
+        assert_eq!(value["reply_to"], 5);
+        assert_eq!(value["intent"], "ask");
+        let detail = g.detail.expect("detail refreshed");
+        assert_eq!(detail.messages[0].reply_to, Some(5));
+        assert_eq!(detail.messages[0].to_labels.len(), 2);
+        assert_eq!(detail.typing().len(), 1);
     }
 }

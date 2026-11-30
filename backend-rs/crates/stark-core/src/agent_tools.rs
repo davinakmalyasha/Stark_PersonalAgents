@@ -503,6 +503,7 @@ mod tests {
         .unwrap();
         let (tx, _) = broadcast::channel(16);
         RunContext {
+            group: None,
             chat_id: "parent-chat".to_string(),
             workspace_id: "_general".to_string(),
             workspace: dir.to_path_buf(),

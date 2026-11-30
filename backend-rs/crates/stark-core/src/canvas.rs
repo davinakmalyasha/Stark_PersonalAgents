@@ -497,6 +497,7 @@ mod tests {
         .unwrap();
         let (tx, _rx) = broadcast::channel(8);
         let ctx = RunContext {
+            group: None,
             chat_id: "orch".to_string(),
             workspace_id: "_general".to_string(),
             workspace: dir.path().to_path_buf(),
@@ -583,6 +584,7 @@ mod notify_tests {
         .unwrap();
         let (tx, _rx) = broadcast::channel(8);
         RunContext {
+            group: None,
             chat_id: "orch".to_string(),
             workspace_id: "_general".to_string(),
             workspace: root.to_path_buf(),

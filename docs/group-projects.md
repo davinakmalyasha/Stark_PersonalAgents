@@ -110,9 +110,14 @@ POST   /api/groups/{id}/items/{item}/approval
   "plan_review": true,
   "auto_plan": true,
   "planner_agent": "orchestrator",
-  "max_parallel": 2
+  "max_parallel": 2,
+  "standup_minutes": 30
 }
 ```
+
+`POST /api/groups/{id}/messages` accepts `body`, `to` (a string or an array of
+member names/ids), `intent` (`ask`, `handoff`, `inform`), `reply_to`, and
+`reply_all`. The response returns the persisted `seq`.
 
 Omit `milestones` to let the planner draft them. Pass explicit milestones with
 the same shape used by the `create_group` tool when the orchestration plan is
@@ -122,9 +127,10 @@ already known.
 
 Lifecycle: `start`, `pause`, `stop`, `close`, `restart_cycle`.
 
-Board: `add_milestone`, `update_milestone`, `delete_milestone`, `add_item`,
-`update_item`, `delete_item`, `retry_item`, `cancel_item`, `invalidate_item`,
-`reopen_item`, `complete_item`.
+Board: `add_milestone`, `update_milestone`, `delete_milestone`,
+`accept_milestone`, `reject_milestone`, `add_item`, `update_item`,
+`delete_item`, `retry_item`, `cancel_item`, `invalidate_item`, `reopen_item`,
+`complete_item`.
 
 Team: `add_member` (`agent_key`, `amount`, `display`), `remove_member`
 (`member_id`).
@@ -132,23 +138,59 @@ Team: `add_member` (`agent_key`, `amount`, `display`), `remove_member`
 Settings: `set_settings`, `set_workspace`, `set_schedule`, `set_planning`,
 `set_plan`, `approve_plan`, `message`.
 
-Milestone statuses are `todo`, `active`, `done`, `blocked`, `cancelled`.
+Milestone statuses are `proposed`, `todo`, `active`, `done`, `blocked`,
+`cancelled`. `proposed` milestones are visible on the board and are not
+claimable until accepted.
 Item statuses are `todo`, `doing`, `awaiting_approval`, `done`, `failed`,
 `cancelled`, `invalidated`.
 
 ## Usage and logs
 
-Every planner/item run writes a `group_runs` row with provider-reported input
-tokens, output tokens, and cost. The detail response aggregates usage per
-member and per project. Reports, assignments, and approvals are stored in
-`group_messages` and mirrored to the durable event log. Owner/team messages
-are leased to the worker for two hours and acknowledged in the same
-transaction that records the item result; a cancelled, crashed, or retried
-attempt releases its lease so the next attempt still sees the message. An item
+Every planner/item/chat/standup run writes a `group_runs` row with
+provider-reported input tokens, output tokens, and cost. The detail response
+aggregates usage per member and per project. Reports, assignments, proposals,
+and chat are stored in `group_messages` and mirrored to the durable event log.
+Each member has a `last_read_seq` cursor (and the project has one for the
+Orchestrator); a run advances the cursor only when it finishes, so a crash or
+retry replays the message instead of dropping it. A message addressed to
+`all` is delivered once per member rather than consumed globally. An item
 result becomes a `chat_inbox` notice in the origin chat with a deterministic
 id, so a busy origin or a restart delivers it once instead of dropping it.
 The activity feed is filterable and includes run history; worker chats can be
 opened as normal chats from their `chat_id`.
+
+## Agent chat
+
+A group project is also a durable conversation room. Every member gets a
+persistent chat, and the Orchestrator has one supervisor chat per project.
+
+- `group_send(to, body, intent, reply_to?, reply_all?)` addresses one member,
+  several members, `everyone`, the Orchestrator, or the owner. The message is
+  always visible in the shared room; tags decide who is woken.
+- Direct tags default to `intent=ask` and wake the recipient. `inform` is
+  visible without a wakeup. `everyone` wakes every active member and the
+  Orchestrator, queued through a per-tick concurrency cap.
+- Unread delivery uses a per-member cursor. A message is delivered once per
+  member even when it is a broadcast; a crash replays it on the next turn.
+- Idle recipients get a bounded chat turn: unread mail + recent room + board
+  digest, read-only file access, and the group tools. Their final message is
+  posted automatically if they did not call `group_send`.
+- Agents can message each other during item work. A direct message to a member
+  who is idle starts a chat turn; a message to a member who is working is
+  steered into that run.
+- Reply depth, a ten-minute turn budget (30 chat/standup turns per project),
+  and the project cost ceiling stop agent-to-agent ping-pong.
+- Members can add tasks under a live milestone with `group_task` and propose a
+  new milestone with `group_milestone(action="propose")`. A proposal is a real
+  board row with `status=proposed`; it is visible to every `group_board` read
+  and waits for the Orchestrator or owner to accept/reject it.
+
+### Standups
+
+Projects default to a 30-minute standup while running. The Orchestrator
+reviews the board and inbox, accepts/rejects proposals, unblocks work, and
+messages the people who need to act. Standups count against the project budget
+and are disabled by pausing the project or setting `standup_minutes` to 0.
 
 ## Work-folder safety
 
@@ -163,8 +205,11 @@ opened as normal chats from their `chat_id`.
 
 ## Migration
 
-Each project DB is upgraded in place with `PRAGMA user_version = 2`. Existing
+Each project DB is upgraded in place to `PRAGMA user_version = 4`. Existing
 projects gain the new project/milestone/item columns, `members`, `group_runs`,
-and `group_messages`. Existing item owners are converted into member rows; a
-project with no owner gets one Developer slot. Existing done milestones are
-kept. Migration is idempotent and covered by store tests.
+`group_messages`, per-member read cursors, message targets, milestone versions,
+and the standup schedule. Existing item owners are converted into member rows;
+a project with no owner gets one Developer slot. Legacy delivered messages are
+seeded into the member cursors so the upgrade does not replay old traffic.
+Existing done milestones are kept. Migration is idempotent and covered by store
+tests.

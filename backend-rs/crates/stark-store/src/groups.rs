@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Duration as ChronoDuration, Local, Months, TimeZone, Utc};
@@ -8,6 +9,26 @@ use sqlx::{Row, SqlitePool};
 /// A crashed worker must not consume group messages. Leases expire so the next
 /// claim can retry; the terminal item write consumes them explicitly.
 const GROUP_MESSAGE_LEASE_MINUTES: i64 = 120;
+
+/// One persisted group message. `to` accepts member ids, display names,
+/// `everyone`, `owner`, or `orchestrator`; the store resolves them to stable
+/// member rows before writing.
+#[derive(Debug, Clone)]
+pub struct NewGroupMessage<'a> {
+    pub project_id: &'a str,
+    pub body: &'a str,
+    pub to: &'a [String],
+    pub kind: &'a str,
+    pub intent: &'a str,
+    pub from_kind: &'a str,
+    pub from_member_id: Option<&'a str>,
+    pub from_label: &'a str,
+    pub item_id: Option<&'a str>,
+    pub run_id: Option<&'a str>,
+    pub reply_to: Option<i64>,
+    pub reply_all: bool,
+    pub deliver: bool,
+}
 
 /// Group projects are folders, not a separate database.
 ///
@@ -210,8 +231,18 @@ impl GroupStore {
             .get("completion")
             .cloned()
             .unwrap_or_else(|| json!({"kind": "all_milestones_done"}));
+        let standup_minutes = manifest
+            .get("standup_minutes")
+            .and_then(Value::as_i64)
+            .unwrap_or(30)
+            .clamp(0, 24 * 60);
+        let next_standup_at = if status == "running" && standup_minutes > 0 {
+            Some(timestamp + standup_minutes as f64 * 60.0)
+        } else {
+            None
+        };
         sqlx::query(
-            "INSERT INTO projects (id, owner, status, halt_reason, warned, goal, title, workspace_path, origin_chat_id, cycle, plan_status, plan_review, start_mode, start_at, next_run_at, recurrence, repeat_active, planner_agent, max_parallel, budget_usd, spent_usd, budget_tokens, spent_tokens, deadline, completion_json, updated_at) VALUES (?, ?, ?, NULL, 0, ?, ?, ?, ?, 1, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?)",
+            "INSERT INTO projects (id, owner, status, halt_reason, warned, goal, title, workspace_path, origin_chat_id, cycle, plan_status, plan_review, start_mode, start_at, next_run_at, recurrence, repeat_active, planner_agent, max_parallel, standup_minutes, next_standup_at, budget_usd, spent_usd, budget_tokens, spent_tokens, deadline, completion_json, updated_at) VALUES (?, ?, ?, NULL, 0, ?, ?, ?, ?, 1, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?)",
         )
         .bind(&id)
         .bind(
@@ -233,6 +264,8 @@ impl GroupStore {
         .bind(if repeat_active { 1 } else { 0 })
         .bind(&planner_agent)
         .bind(max_parallel)
+        .bind(standup_minutes)
+        .bind(next_standup_at)
         .bind(manifest.get("budget_usd").and_then(Value::as_f64))
         .bind(manifest.get("budget_tokens").and_then(Value::as_i64))
         .bind(manifest.get("deadline").and_then(Value::as_str))
@@ -253,7 +286,7 @@ impl GroupStore {
                 .unwrap_or_else(|| format!("ms-{position}"));
             validate_id(&milestone_id)?;
             sqlx::query(
-                "INSERT INTO milestones (id, project_id, title, detail, status, seq_no, cycle, depends_on_json, acceptance_json, owner_member_id, due_at, updated_at) VALUES (?, ?, ?, ?, 'todo', ?, 1, ?, ?, ?, ?, ?)",
+                "INSERT INTO milestones (id, project_id, title, detail, status, seq_no, cycle, depends_on_json, acceptance_json, owner_member_id, due_at, version, created_by, updated_at) VALUES (?, ?, ?, ?, 'todo', ?, 1, ?, ?, ?, ?, 1, 'orchestrator', ?)",
             )
             .bind(&milestone_id)
             .bind(&id)
@@ -447,6 +480,8 @@ impl GroupStore {
                 "start_mode": project.try_get::<String, _>("start_mode").unwrap_or_else(|_| "now".to_string()),
                 "start_at": project.try_get::<Option<f64>, _>("start_at").ok().flatten(),
                 "next_run_at": project.try_get::<Option<f64>, _>("next_run_at").ok().flatten(),
+                "standup_minutes": project.try_get::<i64, _>("standup_minutes").unwrap_or(30),
+                "next_standup_at": project.try_get::<Option<f64>, _>("next_standup_at").ok().flatten(),
                 "origin_workspace_id": origin_workspace_id,
                 "shell_enabled": false,
                 "spent_usd": spent_usd,
@@ -457,6 +492,13 @@ impl GroupStore {
                 "awaiting_approval": awaiting,
                 "active_item": active_item,
                 "active_member": active_item.as_ref().and_then(|item| item["member"].as_str()),
+                "typing": sqlx::query_scalar::<_, i64>(
+                    "SELECT COUNT(*) FROM group_runs WHERE project_id = ? AND status = 'running' AND kind = 'chat'",
+                )
+                .bind(&id)
+                .fetch_one(&pool)
+                .await
+                .unwrap_or(0) > 0,
                 "last_message": last_message,
                 "last_activity_ts": last_activity_ts,
                 "participants": participants,
@@ -510,7 +552,7 @@ impl GroupStore {
         }
 
         let member_rows = sqlx::query(
-            "SELECT m.id, m.agent_key, m.display, (SELECT COUNT(*) FROM items i WHERE i.owner_member_id = m.id AND i.project_id = m.project_id AND i.cycle = ? AND i.status = 'doing') AS active, (SELECT COUNT(*) FROM items i WHERE i.owner_member_id = m.id AND i.project_id = m.project_id AND i.cycle = ?) AS assigned FROM members m WHERE m.project_id = ? AND m.status = 'active' ORDER BY assigned ASC, m.slot_index ASC, m.id ASC",
+            "SELECT m.id, m.agent_key, m.display, (SELECT COUNT(*) FROM items i WHERE i.owner_member_id = m.id AND i.project_id = m.project_id AND i.cycle = ? AND i.status = 'doing') + (SELECT COUNT(*) FROM group_runs r WHERE r.member_id = m.id AND r.project_id = m.project_id AND r.status = 'running') AS active, (SELECT COUNT(*) FROM items i WHERE i.owner_member_id = m.id AND i.project_id = m.project_id AND i.cycle = ?) AS assigned FROM members m WHERE m.project_id = ? AND m.status = 'active' ORDER BY assigned ASC, m.slot_index ASC, m.id ASC",
         )
         .bind(cycle)
         .bind(cycle)
@@ -650,7 +692,7 @@ impl GroupStore {
             .await
             .map_err(|error| error.to_string())?;
             let assignment = format!("Assigned: {}", row.get::<String, _>("title"));
-            sqlx::query(
+            let assignment_seq = sqlx::query(
                 "INSERT INTO group_messages (project_id, ts, from_kind, from_label, to_kind, to_member_id, body, kind, item_id, deliver, delivered_at) VALUES (?, ?, 'supervisor', 'Orchestrator', 'member', ?, ?, 'assignment', ?, 1, ?)",
             )
             .bind(project_id)
@@ -659,6 +701,16 @@ impl GroupStore {
             .bind(&assignment)
             .bind(&item_id)
             .bind(timestamp)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| error.to_string())?
+            .last_insert_rowid();
+            sqlx::query(
+                "INSERT OR IGNORE INTO group_message_targets (project_id, seq, member_id) VALUES (?, ?, ?)",
+            )
+            .bind(project_id)
+            .bind(assignment_seq)
+            .bind(&member.0)
             .execute(&mut *tx)
             .await
             .map_err(|error| error.to_string())?;
@@ -942,6 +994,11 @@ impl GroupStore {
                 .map_err(|error| error.to_string())?;
             }
             tx.commit().await.map_err(|error| error.to_string())?;
+            if let Some(member_id) = member_id.as_deref()
+                && let Some(seq) = ack_seqs.iter().max()
+            {
+                self.mark_member_read(project_id, member_id, *seq).await?;
+            }
             append_event(
                 &pool,
                 project_id,
@@ -1047,6 +1104,11 @@ impl GroupStore {
             .map_err(|error| error.to_string())?;
         }
         tx.commit().await.map_err(|error| error.to_string())?;
+        if let Some(member_id) = member_id.as_deref()
+            && let Some(seq) = ack_seqs.iter().max()
+        {
+            self.mark_member_read(project_id, member_id, *seq).await?;
+        }
         append_event(
             &pool,
             project_id,
@@ -1349,6 +1411,308 @@ impl GroupStore {
             .collect())
     }
 
+    /// Active members that have unread chat mail and are not already running.
+    /// The group loop uses this to decide who gets a bounded chat turn.
+    pub async fn members_with_unread(&self, project_id: &str) -> Result<Vec<Value>, String> {
+        let pool = open_pool(&self.root.join(project_id), false).await?;
+        let rows = sqlx::query(
+            "SELECT id, agent_key, display, chat_id, COALESCE(last_read_seq, 0) AS last_read_seq FROM members WHERE project_id = ? AND status = 'active' ORDER BY slot_index ASC, created_at ASC, id ASC",
+        )
+        .bind(project_id)
+        .fetch_all(&pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        let running = self.running_members(project_id).await?;
+        let mut out = Vec::new();
+        for row in rows {
+            let id: String = row.get("id");
+            if running.contains(&id) {
+                continue;
+            }
+            let messages = self.unread_for_member(project_id, &id, 20).await?;
+            if messages.is_empty() {
+                continue;
+            }
+            let last_seq = messages
+                .iter()
+                .filter_map(|message| message["seq"].as_i64())
+                .max()
+                .unwrap_or(0);
+            let wake = messages.iter().any(|message| {
+                matches!(
+                    message["intent"].as_str().unwrap_or("note"),
+                    "ask" | "handoff"
+                )
+            });
+            out.push(json!({
+                "member_id": id,
+                "agent_key": row.try_get::<String, _>("agent_key").unwrap_or_default(),
+                "display": row.try_get::<String, _>("display").unwrap_or_default(),
+                "chat_id": row.try_get::<Option<String>, _>("chat_id").ok().flatten(),
+                "last_read_seq": row.try_get::<i64, _>("last_read_seq").unwrap_or(0),
+                "last_seq": last_seq,
+                "wake": wake,
+                "messages": messages,
+            }));
+        }
+        Ok(out)
+    }
+
+    pub async fn running_members(&self, project_id: &str) -> Result<Vec<String>, String> {
+        let pool = open_pool(&self.root.join(project_id), false).await?;
+        sqlx::query_scalar(
+            "SELECT DISTINCT member_id FROM group_runs WHERE project_id = ? AND status = 'running' AND member_id IS NOT NULL",
+        )
+        .bind(project_id)
+        .fetch_all(&pool)
+        .await
+        .map_err(|error| error.to_string())
+    }
+
+    /// Claim one chat turn for a member. The unique in-flight run is the
+    /// concurrency guard; a restart marks it interrupted so the turn retries.
+    pub async fn claim_chat_run(
+        &self,
+        project_id: &str,
+        member_id: &str,
+        agent_key: &str,
+        chat_id: &str,
+        trigger_seq: i64,
+        context: &Value,
+    ) -> Result<Option<String>, String> {
+        let pool = open_pool(&self.root.join(project_id), false).await?;
+        let cycle = self.current_cycle(&pool, project_id).await?;
+        let mut tx = crate::begin_immediate(&pool)
+            .await
+            .map_err(|error| error.to_string())?;
+        let running: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM group_runs WHERE project_id = ? AND member_id = ? AND status = 'running'",
+        )
+        .bind(project_id)
+        .bind(member_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| error.to_string())?;
+        if running > 0 {
+            tx.rollback().await.ok();
+            return Ok(None);
+        }
+        let id = format!(
+            "group-run-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        );
+        sqlx::query(
+            "INSERT INTO group_runs (id, project_id, cycle, member_id, agent_key, chat_id, kind, status, started_at, trigger_seq, context_json) VALUES (?, ?, ?, ?, ?, ?, 'chat', 'running', ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(project_id)
+        .bind(cycle)
+        .bind(member_id)
+        .bind(agent_key)
+        .bind(chat_id)
+        .bind(now())
+        .bind(trigger_seq)
+        .bind(context.to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| error.to_string())?;
+        tx.commit().await.map_err(|error| error.to_string())?;
+        append_event(
+            &pool,
+            project_id,
+            "run.started",
+            "supervisor",
+            None,
+            None,
+            json!({"run_id": id, "chat_id": chat_id, "member_id": member_id, "agent_key": agent_key, "kind": "chat"}),
+        )
+        .await?;
+        Ok(Some(id))
+    }
+
+    /// Claim a supervisor chat or standup run. There is at most one supervisor
+    /// run in flight per project.
+    pub async fn claim_supervisor_run(
+        &self,
+        project_id: &str,
+        agent_key: &str,
+        chat_id: &str,
+        kind: &str,
+        trigger_seq: Option<i64>,
+        context: &Value,
+    ) -> Result<Option<String>, String> {
+        let pool = open_pool(&self.root.join(project_id), false).await?;
+        let cycle = self.current_cycle(&pool, project_id).await?;
+        let mut tx = crate::begin_immediate(&pool)
+            .await
+            .map_err(|error| error.to_string())?;
+        let running: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM group_runs WHERE project_id = ? AND member_id IS NULL AND status = 'running' AND kind IN ('supervisor', 'standup')",
+        )
+        .bind(project_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| error.to_string())?;
+        if running > 0 {
+            tx.rollback().await.ok();
+            return Ok(None);
+        }
+        let id = format!(
+            "group-run-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        );
+        sqlx::query(
+            "INSERT INTO group_runs (id, project_id, cycle, agent_key, chat_id, kind, status, started_at, trigger_seq, context_json) VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(project_id)
+        .bind(cycle)
+        .bind(agent_key)
+        .bind(chat_id)
+        .bind(kind)
+        .bind(now())
+        .bind(trigger_seq)
+        .bind(context.to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| error.to_string())?;
+        if kind == "standup" {
+            sqlx::query(
+                "UPDATE projects SET last_standup_at = ?, next_standup_at = ? + COALESCE(standup_minutes, 30) * 60, updated_at = ? WHERE id = ?",
+            )
+            .bind(now())
+            .bind(now())
+            .bind(now())
+            .bind(project_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| error.to_string())?;
+        }
+        tx.commit().await.map_err(|error| error.to_string())?;
+        append_event(
+            &pool,
+            project_id,
+            "run.started",
+            "supervisor",
+            None,
+            None,
+            json!({"run_id": id, "chat_id": chat_id, "agent_key": agent_key, "kind": kind}),
+        )
+        .await?;
+        Ok(Some(id))
+    }
+
+    pub async fn standup_due(&self, project_id: &str) -> bool {
+        let Ok(pool) = open_pool(&self.root.join(project_id), false).await else {
+            return false;
+        };
+        let row = sqlx::query(
+            "SELECT status, COALESCE(standup_minutes, 30) AS standup_minutes, next_standup_at, budget_usd, COALESCE(spent_usd, 0) AS spent_usd FROM projects WHERE id = ?",
+        )
+        .bind(project_id)
+        .fetch_optional(&pool)
+        .await
+        .ok()
+        .flatten();
+        let Some(row) = row else {
+            return false;
+        };
+        if row.try_get::<String, _>("status").unwrap_or_default() != "running" {
+            return false;
+        }
+        let minutes = row.try_get::<i64, _>("standup_minutes").unwrap_or(30);
+        if minutes <= 0 {
+            return false;
+        }
+        let budget = row.try_get::<Option<f64>, _>("budget_usd").ok().flatten();
+        let spent = row.try_get::<f64, _>("spent_usd").unwrap_or(0.0);
+        if budget.is_some_and(|cap| cap > 0.0 && spent >= cap) {
+            return false;
+        }
+        let next = row
+            .try_get::<Option<f64>, _>("next_standup_at")
+            .ok()
+            .flatten();
+        next.is_none_or(|at| at <= now())
+    }
+
+    /// True when the project can afford another chat/standup turn. This is a
+    /// hard guard against two polite agents talking forever.
+    pub async fn chat_turn_budget(&self, project_id: &str) -> bool {
+        let Ok(pool) = open_pool(&self.root.join(project_id), false).await else {
+            return false;
+        };
+        let row = sqlx::query(
+            "SELECT budget_usd, COALESCE(spent_usd, 0) AS spent_usd FROM projects WHERE id = ?",
+        )
+        .bind(project_id)
+        .fetch_optional(&pool)
+        .await
+        .ok()
+        .flatten();
+        let Some(row) = row else {
+            return false;
+        };
+        let budget = row.try_get::<Option<f64>, _>("budget_usd").ok().flatten();
+        let spent = row.try_get::<f64, _>("spent_usd").unwrap_or(0.0);
+        if budget.is_some_and(|cap| cap > 0.0 && spent >= cap) {
+            return false;
+        }
+        let since = now() - 600.0;
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM group_runs WHERE project_id = ? AND kind IN ('chat', 'supervisor', 'standup') AND started_at >= ?",
+        )
+        .bind(project_id)
+        .bind(since)
+        .fetch_one(&pool)
+        .await
+        .unwrap_or(0)
+            < 30
+    }
+
+    /// How many reply hops separate `seq` from its thread root. Used to stop
+    /// agent-to-agent ping-pong.
+    pub async fn message_depth(&self, project_id: &str, seq: i64) -> i64 {
+        let Ok(pool) = open_pool(&self.root.join(project_id), false).await else {
+            return 0;
+        };
+        let mut current = seq;
+        let mut depth = 0i64;
+        for _ in 0..8 {
+            let row =
+                sqlx::query("SELECT reply_to FROM group_messages WHERE project_id = ? AND seq = ?")
+                    .bind(project_id)
+                    .bind(current)
+                    .fetch_optional(&pool)
+                    .await
+                    .ok()
+                    .flatten();
+            let Some(row) = row else {
+                break;
+            };
+            let Some(parent) = row.try_get::<Option<i64>, _>("reply_to").ok().flatten() else {
+                break;
+            };
+            depth += 1;
+            current = parent;
+        }
+        depth
+    }
+
+    pub async fn chat_turns_since(&self, project_id: &str, since: f64) -> i64 {
+        let Ok(pool) = open_pool(&self.root.join(project_id), false).await else {
+            return 0;
+        };
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM group_runs WHERE project_id = ? AND kind IN ('chat', 'supervisor') AND started_at >= ?",
+        )
+        .bind(project_id)
+        .bind(since)
+        .fetch_one(&pool)
+        .await
+        .unwrap_or(0)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn start_run(
         &self,
@@ -1393,6 +1757,24 @@ impl GroupStore {
         )
         .await?;
         Ok(id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn set_run_chat(
+        &self,
+        project_id: &str,
+        run_id: &str,
+        chat_id: &str,
+    ) -> Result<(), String> {
+        let pool = open_pool(&self.root.join(project_id), false).await?;
+        sqlx::query("UPDATE group_runs SET chat_id = ? WHERE project_id = ? AND id = ?")
+            .bind(chat_id)
+            .bind(project_id)
+            .bind(run_id)
+            .execute(&pool)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1523,7 +1905,7 @@ impl GroupStore {
             .ok_or_else(|| format!("unknown project '{project_id}'"))?;
         let cycle: i64 = project.try_get("cycle").unwrap_or(1);
         let milestones = sqlx::query(
-            "SELECT id, project_id, title, detail, status, seq_no, cycle, depends_on_json, acceptance_json, owner_member_id, due_at, updated_at FROM milestones WHERE project_id = ? ORDER BY cycle ASC, seq_no ASC, id ASC",
+            "SELECT id, project_id, title, detail, status, seq_no, cycle, depends_on_json, acceptance_json, owner_member_id, due_at, version, created_by, proposed_by_member_id, proposal_reason, updated_at FROM milestones WHERE project_id = ? ORDER BY cycle ASC, seq_no ASC, id ASC",
         )
         .bind(project_id)
         .fetch_all(&pool)
@@ -1543,6 +1925,11 @@ impl GroupStore {
                 "acceptance": parse_json(row.get::<String, _>("acceptance_json")),
                 "owner_member_id": row.try_get::<Option<String>, _>("owner_member_id").ok().flatten(),
                 "due_at": row.try_get::<Option<f64>, _>("due_at").ok().flatten(),
+                "version": row.try_get::<i64, _>("version").unwrap_or(0),
+                "created_by": row.try_get::<Option<String>, _>("created_by").ok().flatten(),
+                "proposed_by_member_id": row.try_get::<Option<String>, _>("proposed_by_member_id").ok().flatten(),
+                "proposed_by": row.try_get::<Option<String>, _>("created_by").ok().flatten(),
+                "proposal_reason": row.try_get::<Option<String>, _>("proposal_reason").ok().flatten(),
                 "updated_at": row.get::<f64, _>("updated_at"),
             })
         })
@@ -1652,6 +2039,11 @@ impl GroupStore {
                 "budget_usd": project.try_get::<Option<f64>, _>("budget_usd").ok().flatten(),
                 "spent_usd": project.try_get::<f64, _>("spent_usd").unwrap_or(0.0),
                 "deadline": project.try_get::<Option<String>, _>("deadline").ok().flatten(),
+                "standup_minutes": project.try_get::<i64, _>("standup_minutes").unwrap_or(30),
+                "next_standup_at": project.try_get::<Option<f64>, _>("next_standup_at").ok().flatten(),
+                "last_standup_at": project.try_get::<Option<f64>, _>("last_standup_at").ok().flatten(),
+                "supervisor_chat_id": project.try_get::<Option<String>, _>("supervisor_chat_id").ok().flatten(),
+                "supervisor_last_read_seq": project.try_get::<i64, _>("supervisor_last_read_seq").unwrap_or(0),
                 "halt_reason": project.try_get::<Option<String>, _>("halt_reason").ok().flatten(),
                 "last_error": project.try_get::<Option<String>, _>("last_error").ok().flatten(),
                 "plan_status": project.try_get::<String, _>("plan_status").unwrap_or_else(|_| "none".to_string()),
@@ -1742,6 +2134,17 @@ impl GroupStore {
             }
             "add_milestone" => self.add_milestone(project_id, params).await?,
             "update_milestone" => self.update_milestone(project_id, params).await?,
+            "accept_milestone" | "accept_proposal" | "reject_milestone" | "reject_proposal" => {
+                let milestone_id = params
+                    .get("milestone_id")
+                    .or_else(|| params.get("id"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| format!("{op} needs milestone_id"))?;
+                let accept = op.starts_with("accept");
+                let note = params.get("note").and_then(Value::as_str).unwrap_or("");
+                self.resolve_milestone_proposal(project_id, milestone_id, accept, note, "owner")
+                    .await?
+            }
             "delete_milestone" => self.delete_milestone(project_id, params).await?,
             "add_item" => self.add_item(project_id, params).await?,
             "update_item" => self.update_item(project_id, params).await?,
@@ -1761,26 +2164,45 @@ impl GroupStore {
                     .map(str::trim)
                     .filter(|value| !value.is_empty())
                     .ok_or_else(|| "message needs a non-empty body".to_string())?;
-                let to = params
+                let to_value = params
                     .get("to")
                     .or_else(|| params.get("target"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("all");
+                    .cloned()
+                    .unwrap_or_else(|| json!("all"));
+                let to: Vec<String> = match to_value {
+                    Value::Array(values) => values
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect(),
+                    Value::String(value) => vec![value],
+                    _ => vec!["all".to_string()],
+                };
                 let kind = params.get("kind").and_then(Value::as_str).unwrap_or("note");
-                self.send_message(
+                let intent = params
+                    .get("intent")
+                    .and_then(Value::as_str)
+                    .unwrap_or("ask");
+                self.send_addressed(NewGroupMessage {
                     project_id,
                     body,
-                    to,
+                    to: &to,
                     kind,
-                    "owner",
-                    None,
-                    "owner",
-                    params.get("item_id").and_then(Value::as_str),
-                    None,
-                    true,
-                )
+                    intent,
+                    from_kind: "owner",
+                    from_member_id: None,
+                    from_label: "owner",
+                    item_id: params.get("item_id").and_then(Value::as_str),
+                    run_id: None,
+                    reply_to: params.get("reply_to").and_then(Value::as_i64),
+                    reply_all: params
+                        .get("reply_all")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    deliver: true,
+                })
                 .await?;
-                format!("Message sent to {to}.")
+                format!("Message sent to {}.", to.join(", "))
             }
             "approve_plan" | "plan_approve" => {
                 self.approve_plan(project_id).await?;
@@ -1854,8 +2276,9 @@ impl GroupStore {
         } else {
             return Err("add a milestone or run the planner before starting".to_string());
         };
-        sqlx::query("UPDATE projects SET status = ?, halt_reason = NULL, last_error = NULL, updated_at = ? WHERE id = ?")
+        sqlx::query("UPDATE projects SET status = ?, halt_reason = NULL, last_error = NULL, next_standup_at = COALESCE(next_standup_at, ? + COALESCE(standup_minutes, 30) * 60), updated_at = ? WHERE id = ?")
             .bind(next_status)
+            .bind(now())
             .bind(now())
             .bind(project_id)
             .execute(&pool)
@@ -2143,6 +2566,15 @@ impl GroupStore {
         {
             self.set_workspace_path(project_id, &workspace_path).await?;
         }
+        let standup_minutes = params
+            .get("standup_minutes")
+            .and_then(Value::as_i64)
+            .unwrap_or_else(|| current.try_get::<i64, _>("standup_minutes").unwrap_or(30))
+            .clamp(0, 24 * 60);
+        if params.get("standup_minutes").is_some() {
+            self.set_standup_minutes(project_id, standup_minutes)
+                .await?;
+        }
         append_event(
             &pool,
             project_id,
@@ -2161,6 +2593,7 @@ impl GroupStore {
                 "max_parallel": max_parallel,
                 "plan_review": plan_review,
                 "planner_agent": planner_agent,
+                "standup_minutes": standup_minutes,
             }),
         )
         .await?;
@@ -2191,7 +2624,7 @@ impl GroupStore {
         .await
         .unwrap_or(0);
         sqlx::query(
-            "INSERT INTO milestones (id, project_id, title, detail, status, seq_no, cycle, depends_on_json, acceptance_json, owner_member_id, due_at, updated_at) VALUES (?, ?, ?, ?, 'todo', ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO milestones (id, project_id, title, detail, status, seq_no, cycle, depends_on_json, acceptance_json, owner_member_id, due_at, version, created_by, updated_at) VALUES (?, ?, ?, ?, 'todo', ?, ?, ?, ?, ?, ?, 1, 'owner', ?)",
         )
         .bind(&id)
         .bind(project_id)
@@ -2234,6 +2667,14 @@ impl GroupStore {
             .await
             .map_err(|error| error.to_string())?
             .ok_or_else(|| format!("unknown milestone '{milestone_id}'"))?;
+        let current_version = current.try_get::<i64, _>("version").unwrap_or(0);
+        if let Some(expected) = params.get("version").and_then(Value::as_i64)
+            && expected != current_version
+        {
+            return Err(format!(
+                "milestone '{milestone_id}' changed (version {current_version}, expected {expected}); read the board again"
+            ));
+        }
         let title = params
             .get("title")
             .and_then(Value::as_str)
@@ -2276,7 +2717,7 @@ impl GroupStore {
             .cloned()
             .unwrap_or_else(|| parse_json(current.get::<String, _>("acceptance_json")));
         sqlx::query(
-            "UPDATE milestones SET title = ?, detail = ?, status = ?, depends_on_json = ?, acceptance_json = ?, owner_member_id = ?, due_at = ?, updated_at = ? WHERE project_id = ? AND id = ?",
+            "UPDATE milestones SET title = ?, detail = ?, status = ?, depends_on_json = ?, acceptance_json = ?, owner_member_id = ?, due_at = ?, version = version + 1, updated_at = ? WHERE project_id = ? AND id = ?",
         )
         .bind(&title)
         .bind(&detail)
@@ -2371,6 +2812,15 @@ impl GroupStore {
     }
 
     async fn add_item(&self, project_id: &str, params: &Value) -> Result<String, String> {
+        self.add_item_as(project_id, params, "owner").await
+    }
+
+    async fn add_item_as(
+        &self,
+        project_id: &str,
+        params: &Value,
+        actor: &str,
+    ) -> Result<String, String> {
         let pool = open_pool(&self.root.join(project_id), false).await?;
         let milestone_id = params
             .get("milestone_id")
@@ -2402,7 +2852,7 @@ impl GroupStore {
             &pool,
             project_id,
             "item.created",
-            "owner",
+            actor,
             Some(milestone_id.to_string()),
             Some(id.clone()),
             json!({"title": title, "cycle": cycle}),
@@ -2845,6 +3295,319 @@ impl GroupStore {
         Ok(format!("Removed {}.", member.get::<String, _>("display")))
     }
 
+    /// A member proposes a new milestone. The proposal is a real board row
+    /// (`status = proposed`) so every agent sees it through `group_board`, and
+    /// the Orchestrator gets an addressed message that wakes it.
+    pub async fn propose_milestone(
+        &self,
+        project_id: &str,
+        params: &Value,
+        member_id: &str,
+    ) -> Result<Value, String> {
+        let pool = open_pool(&self.root.join(project_id), false).await?;
+        let member = sqlx::query(
+            "SELECT display FROM members WHERE project_id = ? AND id = ? AND status = 'active'",
+        )
+        .bind(project_id)
+        .bind(member_id)
+        .fetch_optional(&pool)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("unknown member '{member_id}'"))?;
+        let display: String = member.get("display");
+        let title = params
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| "propose_milestone needs title".to_string())?;
+        let detail = params
+            .get("detail")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let reason = params
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let cycle = self.current_cycle(&pool, project_id).await?;
+        let id = params
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("ms-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
+        validate_id(&id)?;
+        let position: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(seq_no), -1) + 1 FROM milestones WHERE project_id = ? AND cycle = ?",
+        )
+        .bind(project_id)
+        .bind(cycle)
+        .fetch_one(&pool)
+        .await
+        .unwrap_or(0);
+        sqlx::query(
+            "INSERT INTO milestones (id, project_id, title, detail, status, seq_no, cycle, depends_on_json, acceptance_json, owner_member_id, due_at, version, created_by, proposed_by_member_id, proposal_reason, updated_at) VALUES (?, ?, ?, ?, 'proposed', ?, ?, ?, ?, NULL, NULL, 1, ?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(project_id)
+        .bind(title)
+        .bind(&detail)
+        .bind(position)
+        .bind(cycle)
+        .bind(params.get("depends_on").cloned().unwrap_or_else(|| json!([])).to_string())
+        .bind(params.get("acceptance").cloned().unwrap_or_else(|| json!([])).to_string())
+        .bind(&display)
+        .bind(member_id)
+        .bind(&reason)
+        .bind(now())
+        .execute(&pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        append_event(
+            &pool,
+            project_id,
+            "milestone.proposed",
+            &display,
+            Some(id.clone()),
+            None,
+            json!({"title": title, "reason": reason, "cycle": cycle, "member_id": member_id}),
+        )
+        .await?;
+        pool.close().await;
+        let body = format!(
+            "{display} proposed a milestone: {title}\n\n{detail}\n\nReason: {reason}\n\nAccept or reject it with group_milestone action=accept/reject id={id}."
+        );
+        let to = vec!["orchestrator".to_string()];
+        self.send_addressed(NewGroupMessage {
+            project_id,
+            body: &body,
+            to: &to,
+            kind: "proposal",
+            intent: "ask",
+            from_kind: "member",
+            from_member_id: Some(member_id),
+            from_label: &display,
+            item_id: None,
+            run_id: None,
+            reply_to: None,
+            reply_all: false,
+            deliver: true,
+        })
+        .await?;
+        Ok(json!({"id": id, "status": "proposed", "proposed_by": display}))
+    }
+
+    /// Update a milestone the member proposed. Version checks make concurrent
+    /// edits fail visibly instead of silently clobbering one another.
+    pub async fn update_proposed_milestone(
+        &self,
+        project_id: &str,
+        params: &Value,
+        member_id: &str,
+    ) -> Result<String, String> {
+        let pool = open_pool(&self.root.join(project_id), false).await?;
+        let milestone_id = params
+            .get("milestone_id")
+            .or_else(|| params.get("id"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| "update needs milestone_id".to_string())?;
+        let current = sqlx::query(
+            "SELECT * FROM milestones WHERE project_id = ? AND id = ? AND status = 'proposed'",
+        )
+        .bind(project_id)
+        .bind(milestone_id)
+        .fetch_optional(&pool)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("milestone '{milestone_id}' is not proposed"))?;
+        if current
+            .try_get::<Option<String>, _>("proposed_by_member_id")
+            .ok()
+            .flatten()
+            .as_deref()
+            != Some(member_id)
+        {
+            return Err("only the proposer can edit this milestone before review".to_string());
+        }
+        let version = current.try_get::<i64, _>("version").unwrap_or(0);
+        if let Some(expected) = params.get("version").and_then(Value::as_i64)
+            && expected != version
+        {
+            return Err(format!(
+                "milestone '{milestone_id}' changed (version {version}, expected {expected}); read the board again"
+            ));
+        }
+        let title = params
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| current.get::<String, _>("title"));
+        let detail = params
+            .get("detail")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| current.try_get::<String, _>("detail").unwrap_or_default());
+        let depends_on = params
+            .get("depends_on")
+            .cloned()
+            .unwrap_or_else(|| parse_json(current.get::<String, _>("depends_on_json")));
+        sqlx::query(
+            "UPDATE milestones SET title = ?, detail = ?, depends_on_json = ?, version = version + 1, updated_at = ? WHERE project_id = ? AND id = ? AND status = 'proposed'",
+        )
+        .bind(&title)
+        .bind(&detail)
+        .bind(depends_on.to_string())
+        .bind(now())
+        .bind(project_id)
+        .bind(milestone_id)
+        .execute(&pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        append_event(
+            &pool,
+            project_id,
+            "milestone.proposal_updated",
+            &format!("member:{member_id}"),
+            Some(milestone_id.to_string()),
+            None,
+            json!({"title": title, "version": version + 1}),
+        )
+        .await?;
+        Ok(format!("Milestone {milestone_id} proposal updated."))
+    }
+
+    /// Accept or reject a proposed milestone. Acceptance makes it a normal
+    /// `todo` milestone that the planner/supervisor can advance.
+    pub async fn resolve_milestone_proposal(
+        &self,
+        project_id: &str,
+        milestone_id: &str,
+        accept: bool,
+        note: &str,
+        actor: &str,
+    ) -> Result<String, String> {
+        let pool = open_pool(&self.root.join(project_id), false).await?;
+        let current = sqlx::query(
+            "SELECT title, status, proposed_by_member_id FROM milestones WHERE project_id = ? AND id = ?",
+        )
+        .bind(project_id)
+        .bind(milestone_id)
+        .fetch_optional(&pool)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("unknown milestone '{milestone_id}'"))?;
+        if current.get::<String, _>("status") != "proposed" {
+            return Err(format!("milestone '{milestone_id}' is not proposed"));
+        }
+        let title: String = current.get("title");
+        let proposer: Option<String> = current
+            .try_get::<Option<String>, _>("proposed_by_member_id")
+            .ok()
+            .flatten();
+        let status = if accept { "todo" } else { "cancelled" };
+        sqlx::query(
+            "UPDATE milestones SET status = ?, version = version + 1, updated_at = ? WHERE project_id = ? AND id = ? AND status = 'proposed'",
+        )
+        .bind(status)
+        .bind(now())
+        .bind(project_id)
+        .bind(milestone_id)
+        .execute(&pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        append_event(
+            &pool,
+            project_id,
+            if accept {
+                "milestone.accepted"
+            } else {
+                "milestone.rejected"
+            },
+            actor,
+            Some(milestone_id.to_string()),
+            None,
+            json!({"title": title, "note": note, "proposed_by": proposer}),
+        )
+        .await?;
+        pool.close().await;
+        if let Some(proposer) = proposer {
+            let body = format!(
+                "Milestone proposal '{title}' was {} by {actor}.{}",
+                if accept { "accepted" } else { "rejected" },
+                if note.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!("\n\n{note}")
+                }
+            );
+            let to = vec![proposer.clone()];
+            let _ = self
+                .send_addressed(NewGroupMessage {
+                    project_id,
+                    body: &body,
+                    to: &to,
+                    kind: "proposal",
+                    intent: "inform",
+                    from_kind: "supervisor",
+                    from_member_id: None,
+                    from_label: "Orchestrator",
+                    item_id: None,
+                    run_id: None,
+                    reply_to: None,
+                    reply_all: false,
+                    deliver: true,
+                })
+                .await;
+        }
+        Ok(format!(
+            "Milestone '{title}' {}.",
+            if accept { "accepted" } else { "rejected" }
+        ))
+    }
+
+    /// Members may add work items under a live milestone. The owner is
+    /// forced to the member so they cannot quietly reassign another agent.
+    pub async fn add_item_for_member(
+        &self,
+        project_id: &str,
+        params: &Value,
+        member_id: &str,
+    ) -> Result<String, String> {
+        let Some(profile) = self.member_profile(project_id, member_id).await? else {
+            return Err(format!("unknown member '{member_id}'"));
+        };
+        let display = profile["display"].as_str().unwrap_or("Member").to_string();
+        let milestone_id = params
+            .get("milestone_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "add task needs milestone_id".to_string())?;
+        let pool = open_pool(&self.root.join(project_id), false).await?;
+        let milestone =
+            sqlx::query("SELECT status FROM milestones WHERE project_id = ? AND id = ?")
+                .bind(project_id)
+                .bind(milestone_id)
+                .fetch_optional(&pool)
+                .await
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| format!("unknown milestone '{milestone_id}'"))?;
+        let status: String = milestone.get("status");
+        if matches!(status.as_str(), "proposed" | "done" | "cancelled") {
+            return Err(format!(
+                "milestone '{milestone_id}' is {status}; pick a live milestone"
+            ));
+        }
+        pool.close().await;
+        let mut item = params.clone();
+        if let Some(object) = item.as_object_mut() {
+            object.insert("owner_member_id".to_string(), json!(member_id));
+            object.remove("owner_member");
+        }
+        self.add_item_as(project_id, &item, &display).await
+    }
+
     pub async fn approve_plan(&self, project_id: &str) -> Result<(), String> {
         let pool = open_pool(&self.root.join(project_id), false).await?;
         let project = sqlx::query("SELECT start_mode, start_at FROM projects WHERE id = ?")
@@ -2864,9 +3627,10 @@ impl GroupStore {
                 .is_some_and(|at| at > now());
         let status = if scheduled { "scheduled" } else { "running" };
         let updated = sqlx::query(
-            "UPDATE projects SET status = ?, plan_status = 'ready', halt_reason = NULL, last_error = NULL, updated_at = ? WHERE id = ? AND plan_status = 'ready'",
+            "UPDATE projects SET status = ?, plan_status = 'ready', halt_reason = NULL, last_error = NULL, next_standup_at = COALESCE(next_standup_at, ? + COALESCE(standup_minutes, 30) * 60), updated_at = ? WHERE id = ? AND plan_status = 'ready'",
         )
         .bind(status)
+        .bind(now())
         .bind(now())
         .bind(project_id)
         .execute(&pool)
@@ -3027,7 +3791,7 @@ impl GroupStore {
                     .and_then(Value::as_str),
             );
             sqlx::query(
-                "INSERT INTO milestones (id, project_id, title, detail, status, seq_no, cycle, depends_on_json, acceptance_json, owner_member_id, due_at, updated_at) VALUES (?, ?, ?, ?, 'todo', ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO milestones (id, project_id, title, detail, status, seq_no, cycle, depends_on_json, acceptance_json, owner_member_id, due_at, version, created_by, updated_at) VALUES (?, ?, ?, ?, 'todo', ?, ?, ?, ?, ?, ?, 1, 'orchestrator', ?)",
             )
             .bind(&milestone_id)
             .bind(project_id)
@@ -3207,7 +3971,7 @@ impl GroupStore {
                 .flatten()
                 .filter(|id| active_members.contains(id));
             sqlx::query(
-                "INSERT INTO milestones (id, project_id, title, detail, status, seq_no, cycle, depends_on_json, acceptance_json, owner_member_id, due_at, updated_at) VALUES (?, ?, ?, ?, 'todo', ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO milestones (id, project_id, title, detail, status, seq_no, cycle, depends_on_json, acceptance_json, owner_member_id, due_at, version, created_by, updated_at) VALUES (?, ?, ?, ?, 'todo', ?, ?, ?, ?, ?, ?, 1, 'orchestrator', ?)",
             )
             .bind(&new_id)
             .bind(project_id)
@@ -3267,9 +4031,10 @@ impl GroupStore {
             .map_err(|error| error.to_string())?;
         }
         sqlx::query(
-            "UPDATE projects SET cycle = ?, status = 'running', next_run_at = NULL, plan_status = 'ready', halt_reason = NULL, last_error = NULL, updated_at = ? WHERE id = ?",
+            "UPDATE projects SET cycle = ?, status = 'running', next_run_at = NULL, plan_status = 'ready', halt_reason = NULL, last_error = NULL, next_standup_at = ? + COALESCE(standup_minutes, 30) * 60, updated_at = ? WHERE id = ?",
         )
         .bind(new_cycle)
+        .bind(now())
         .bind(now())
         .bind(project_id)
         .execute(&mut *tx)
@@ -3540,46 +4305,361 @@ impl GroupStore {
         run_id: Option<&str>,
         deliver: bool,
     ) -> Result<i64, String> {
-        let body = body.trim();
+        let to = vec![to.trim().to_string()];
+        self.send_addressed(NewGroupMessage {
+            project_id,
+            body,
+            to: &to,
+            kind,
+            intent: "note",
+            from_kind,
+            from_member_id,
+            from_label,
+            item_id,
+            run_id,
+            reply_to: None,
+            reply_all: false,
+            deliver,
+        })
+        .await
+    }
+
+    /// Append one addressed message. Multi-recipient targets are stored in
+    /// `group_message_targets`; `all` stays a broadcast that each member sees
+    /// through its own read cursor.
+    pub async fn send_addressed(&self, message: NewGroupMessage<'_>) -> Result<i64, String> {
+        let body = message.body.trim();
         if body.is_empty() {
             return Err("message body is empty".to_string());
         }
         if body.chars().count() > 8_000 {
             return Err("message is too long (max 8000)".to_string());
         }
-        let pool = open_pool(&self.root.join(project_id), false).await?;
-        let (to_kind, to_member_id) = resolve_target(&pool, project_id, to).await?;
+        let pool = open_pool(&self.root.join(message.project_id), false).await?;
+        let mut to = message.to.to_vec();
+        if message.reply_all
+            && let Some(parent) = message.reply_to
+        {
+            to.extend(reply_targets(&pool, message.project_id, parent).await?);
+        }
+        let recipients = resolve_recipients(&pool, message.project_id, &to).await?;
+        let thread_root = match message.reply_to {
+            Some(parent) => sqlx::query_scalar::<_, i64>(
+                "SELECT COALESCE(thread_root, seq) FROM group_messages WHERE project_id = ? AND seq = ?",
+            )
+            .bind(message.project_id)
+            .bind(parent)
+            .fetch_optional(&pool)
+            .await
+            .map_err(|error| error.to_string())?,
+            None => None,
+        };
         let timestamp = now();
         let result = sqlx::query(
-            "INSERT INTO group_messages (project_id, ts, from_kind, from_member_id, from_label, to_kind, to_member_id, body, kind, item_id, run_id, deliver, delivered_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+            "INSERT INTO group_messages (project_id, ts, from_kind, from_member_id, from_label, to_kind, to_member_id, body, kind, item_id, run_id, deliver, delivered_at, reply_to, thread_root, intent, reply_all) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)",
         )
-        .bind(project_id)
+        .bind(message.project_id)
         .bind(timestamp)
-        .bind(from_kind)
-        .bind(from_member_id)
-        .bind(from_label)
-        .bind(&to_kind)
-        .bind(&to_member_id)
+        .bind(message.from_kind)
+        .bind(message.from_member_id)
+        .bind(message.from_label)
+        .bind(&recipients.to_kind)
+        .bind(&recipients.to_member_id)
         .bind(body)
-        .bind(kind)
-        .bind(item_id)
-        .bind(run_id)
-        .bind(if deliver { 1 } else { 0 })
+        .bind(message.kind)
+        .bind(message.item_id)
+        .bind(message.run_id)
+        .bind(if message.deliver { 1 } else { 0 })
+        .bind(message.reply_to)
+        .bind(thread_root)
+        .bind(message.intent)
+        .bind(if message.reply_all { 1 } else { 0 })
         .execute(&pool)
         .await
         .map_err(|error| error.to_string())?;
         let seq = result.last_insert_rowid();
+        for member_id in &recipients.targets {
+            sqlx::query(
+                "INSERT OR IGNORE INTO group_message_targets (project_id, seq, member_id) VALUES (?, ?, ?)",
+            )
+            .bind(message.project_id)
+            .bind(seq)
+            .bind(member_id)
+            .execute(&pool)
+            .await
+            .map_err(|error| error.to_string())?;
+        }
         append_event(
             &pool,
-            project_id,
+            message.project_id,
             "message.sent",
-            from_label,
+            message.from_label,
             None,
-            item_id.map(str::to_string),
-            json!({"from": from_label, "to": to_member_id.clone().unwrap_or(to_kind.clone()), "body": body, "kind": kind, "deliver": deliver, "run_id": run_id, "seq": seq}),
+            message.item_id.map(str::to_string),
+            json!({
+                "from": message.from_label,
+                "from_kind": message.from_kind,
+                "from_member_id": message.from_member_id,
+                "to": recipients.labels.join(", "),
+                "to_kind": recipients.to_kind,
+                "targets": recipients.targets,
+                "body": body,
+                "kind": message.kind,
+                "intent": message.intent,
+                "reply_to": message.reply_to,
+                "reply_all": message.reply_all,
+                "deliver": message.deliver,
+                "run_id": message.run_id,
+                "seq": seq,
+            }),
         )
         .await?;
         Ok(seq)
+    }
+
+    /// Unread addressed messages for one member, oldest first. The cursor is
+    /// advanced only when a turn finishes, so a crash replays the message.
+    pub async fn unread_for_member(
+        &self,
+        project_id: &str,
+        member_id: &str,
+        limit: usize,
+    ) -> Result<Vec<Value>, String> {
+        let pool = open_pool(&self.root.join(project_id), false).await?;
+        let cursor: i64 = sqlx::query_scalar::<_, i64>(
+            "SELECT COALESCE(last_read_seq, 0) FROM members WHERE project_id = ? AND id = ?",
+        )
+        .bind(project_id)
+        .bind(member_id)
+        .fetch_optional(&pool)
+        .await
+        .map_err(|error| error.to_string())?
+        .unwrap_or(0);
+        let rows = sqlx::query(
+            "SELECT seq, ts, from_kind, from_member_id, from_label, to_kind, to_member_id, body, kind, intent, item_id, run_id, reply_to, thread_root FROM group_messages m WHERE project_id = ? AND seq > ? AND deliver = 1 AND COALESCE(from_member_id, '') != ? AND (to_kind = 'all' OR (to_kind = 'member' AND to_member_id = ?) OR (to_kind = 'members' AND EXISTS (SELECT 1 FROM group_message_targets t WHERE t.project_id = m.project_id AND t.seq = m.seq AND t.member_id = ?))) AND kind NOT IN ('assignment', 'verdict', 'report') ORDER BY seq ASC LIMIT ?",
+        )
+        .bind(project_id)
+        .bind(cursor)
+        .bind(member_id)
+        .bind(member_id)
+        .bind(member_id)
+        .bind(limit as i64)
+        .fetch_all(&pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        let targets = message_targets(&pool, project_id).await?;
+        Ok(rows
+            .iter()
+            .map(|row| message_row_json(row, &targets))
+            .collect())
+    }
+
+    /// Unread messages addressed to the Orchestrator (direct or broadcast).
+    pub async fn unread_for_supervisor(
+        &self,
+        project_id: &str,
+        limit: usize,
+    ) -> Result<Vec<Value>, String> {
+        let pool = open_pool(&self.root.join(project_id), false).await?;
+        let cursor: i64 = sqlx::query_scalar::<_, i64>(
+            "SELECT COALESCE(supervisor_last_read_seq, 0) FROM projects WHERE id = ?",
+        )
+        .bind(project_id)
+        .fetch_optional(&pool)
+        .await
+        .map_err(|error| error.to_string())?
+        .unwrap_or(0);
+        let rows = sqlx::query(
+            "SELECT seq, ts, from_kind, from_member_id, from_label, to_kind, to_member_id, body, kind, intent, item_id, run_id, reply_to, thread_root FROM group_messages WHERE project_id = ? AND seq > ? AND deliver = 1 AND from_kind != 'supervisor' AND (to_kind IN ('supervisor', 'all')) AND kind NOT IN ('assignment', 'verdict') ORDER BY seq ASC LIMIT ?",
+        )
+        .bind(project_id)
+        .bind(cursor)
+        .bind(limit as i64)
+        .fetch_all(&pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        let targets = message_targets(&pool, project_id).await?;
+        Ok(rows
+            .iter()
+            .map(|row| message_row_json(row, &targets))
+            .collect())
+    }
+
+    pub async fn messages_sent_by_run(&self, project_id: &str, run_id: &str) -> i64 {
+        let Ok(pool) = open_pool(&self.root.join(project_id), false).await else {
+            return 0;
+        };
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM group_messages WHERE project_id = ? AND run_id = ?",
+        )
+        .bind(project_id)
+        .bind(run_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap_or(0)
+    }
+
+    pub async fn mark_member_read(
+        &self,
+        project_id: &str,
+        member_id: &str,
+        seq: i64,
+    ) -> Result<(), String> {
+        if seq <= 0 {
+            return Ok(());
+        }
+        let pool = open_pool(&self.root.join(project_id), false).await?;
+        sqlx::query(
+            "UPDATE members SET last_read_seq = CASE WHEN COALESCE(last_read_seq, 0) < ? THEN ? ELSE last_read_seq END, updated_at = ? WHERE project_id = ? AND id = ?",
+        )
+        .bind(seq)
+        .bind(seq)
+        .bind(now())
+        .bind(project_id)
+        .bind(member_id)
+        .execute(&pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    pub async fn mark_supervisor_read(&self, project_id: &str, seq: i64) -> Result<(), String> {
+        if seq <= 0 {
+            return Ok(());
+        }
+        let pool = open_pool(&self.root.join(project_id), false).await?;
+        sqlx::query(
+            "UPDATE projects SET supervisor_last_read_seq = CASE WHEN COALESCE(supervisor_last_read_seq, 0) < ? THEN ? ELSE supervisor_last_read_seq END, updated_at = ? WHERE id = ?",
+        )
+        .bind(seq)
+        .bind(seq)
+        .bind(now())
+        .bind(project_id)
+        .execute(&pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    pub async fn member_read_cursor(&self, project_id: &str, member_id: &str) -> i64 {
+        let Ok(pool) = open_pool(&self.root.join(project_id), false).await else {
+            return 0;
+        };
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COALESCE(last_read_seq, 0) FROM members WHERE project_id = ? AND id = ?",
+        )
+        .bind(project_id)
+        .bind(member_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap_or(0)
+    }
+
+    pub async fn member_chat_id(&self, project_id: &str, member_id: &str) -> Option<String> {
+        let pool = open_pool(&self.root.join(project_id), false).await.ok()?;
+        let value = sqlx::query_scalar::<_, String>(
+            "SELECT COALESCE(chat_id, '') FROM members WHERE project_id = ? AND id = ?",
+        )
+        .bind(project_id)
+        .bind(member_id)
+        .fetch_one(&pool)
+        .await
+        .ok()?;
+        (!value.is_empty()).then_some(value)
+    }
+
+    pub async fn set_member_chat_id(
+        &self,
+        project_id: &str,
+        member_id: &str,
+        chat_id: &str,
+    ) -> Result<(), String> {
+        let pool = open_pool(&self.root.join(project_id), false).await?;
+        sqlx::query(
+            "UPDATE members SET chat_id = ?, updated_at = ? WHERE project_id = ? AND id = ?",
+        )
+        .bind(chat_id)
+        .bind(now())
+        .bind(project_id)
+        .bind(member_id)
+        .execute(&pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    pub async fn supervisor_chat_id(&self, project_id: &str) -> Option<String> {
+        let pool = open_pool(&self.root.join(project_id), false).await.ok()?;
+        let value = sqlx::query_scalar::<_, String>(
+            "SELECT COALESCE(supervisor_chat_id, '') FROM projects WHERE id = ?",
+        )
+        .bind(project_id)
+        .fetch_one(&pool)
+        .await
+        .ok()?;
+        (!value.is_empty()).then_some(value)
+    }
+
+    pub async fn set_supervisor_chat_id(
+        &self,
+        project_id: &str,
+        chat_id: &str,
+    ) -> Result<(), String> {
+        let pool = open_pool(&self.root.join(project_id), false).await?;
+        sqlx::query("UPDATE projects SET supervisor_chat_id = ?, updated_at = ? WHERE id = ?")
+            .bind(chat_id)
+            .bind(now())
+            .bind(project_id)
+            .execute(&pool)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    pub async fn set_standup_minutes(&self, project_id: &str, minutes: i64) -> Result<(), String> {
+        let pool = open_pool(&self.root.join(project_id), false).await?;
+        let minutes = minutes.clamp(0, 24 * 60);
+        let next = if minutes > 0 {
+            Some(now() + minutes as f64 * 60.0)
+        } else {
+            None
+        };
+        sqlx::query(
+            "UPDATE projects SET standup_minutes = ?, next_standup_at = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(minutes)
+        .bind(next)
+        .bind(now())
+        .bind(project_id)
+        .execute(&pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    pub async fn member_profile(
+        &self,
+        project_id: &str,
+        member_id: &str,
+    ) -> Result<Option<Value>, String> {
+        let pool = open_pool(&self.root.join(project_id), false).await?;
+        let row = sqlx::query(
+            "SELECT id, agent_key, display, chat_id, COALESCE(last_read_seq, 0) AS last_read_seq FROM members WHERE project_id = ? AND id = ? AND status = 'active'",
+        )
+        .bind(project_id)
+        .bind(member_id)
+        .fetch_optional(&pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(row.map(|row| {
+            json!({
+                "id": row.get::<String, _>("id"),
+                "agent_key": row.get::<String, _>("agent_key"),
+                "display": row.get::<String, _>("display"),
+                "chat_id": row.try_get::<Option<String>, _>("chat_id").ok().flatten(),
+                "last_read_seq": row.try_get::<i64, _>("last_read_seq").unwrap_or(0),
+            })
+        }))
     }
 
     pub async fn pending_messages(
@@ -4271,8 +5351,8 @@ async fn init(pool: &SqlitePool) -> Result<(), String> {
     for statement in [
         "CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, project_id TEXT NOT NULL, ts REAL NOT NULL, kind TEXT NOT NULL, actor TEXT NOT NULL, milestone_id TEXT, item_id TEXT, data TEXT)",
         "CREATE INDEX IF NOT EXISTS ix_events_project ON events(project_id, seq)",
-        "CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, owner TEXT, status TEXT NOT NULL DEFAULT 'created', halt_reason TEXT, warned INTEGER DEFAULT 0, goal TEXT, budget_usd REAL, spent_usd REAL DEFAULT 0, budget_tokens INTEGER, spent_tokens INTEGER DEFAULT 0, deadline REAL, completion_json TEXT, updated_at REAL)",
-        "CREATE TABLE IF NOT EXISTS milestones (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, title TEXT, detail TEXT, status TEXT NOT NULL DEFAULT 'todo', seq_no INTEGER DEFAULT 0, depends_on_json TEXT, acceptance_json TEXT, updated_at REAL)",
+        "CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, owner TEXT, status TEXT NOT NULL DEFAULT 'created', halt_reason TEXT, warned INTEGER DEFAULT 0, goal TEXT, budget_usd REAL, spent_usd REAL DEFAULT 0, budget_tokens INTEGER, spent_tokens INTEGER DEFAULT 0, deadline REAL, completion_json TEXT, updated_at REAL, supervisor_chat_id TEXT, supervisor_last_read_seq INTEGER NOT NULL DEFAULT 0, standup_minutes INTEGER NOT NULL DEFAULT 30, next_standup_at REAL, last_standup_at REAL)",
+        "CREATE TABLE IF NOT EXISTS milestones (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, title TEXT, detail TEXT, status TEXT NOT NULL DEFAULT 'todo', seq_no INTEGER DEFAULT 0, depends_on_json TEXT, acceptance_json TEXT, updated_at REAL, version INTEGER NOT NULL DEFAULT 0, created_by TEXT, proposed_by_member_id TEXT, proposal_reason TEXT)",
         "CREATE INDEX IF NOT EXISTS ix_milestones_project ON milestones(project_id, seq_no)",
         "CREATE TABLE IF NOT EXISTS items (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, milestone_id TEXT, title TEXT, detail TEXT, status TEXT NOT NULL DEFAULT 'todo', attempts INTEGER DEFAULT 0, max_attempts INTEGER DEFAULT 3, owner_member TEXT, workdir TEXT, lease_owner TEXT, lease_expires REAL, depends_on_json TEXT, acceptance_json TEXT, tags_json TEXT, cost_tokens INTEGER DEFAULT 0, cost_usd REAL DEFAULT 0, result TEXT, error TEXT, blocked_reason TEXT, invalidated_reason TEXT, updated_at REAL)",
         "CREATE INDEX IF NOT EXISTS ix_items_project ON items(project_id, status)",
@@ -4297,13 +5377,15 @@ async fn init(pool: &SqlitePool) -> Result<(), String> {
 /// additive so a downgraded binary can still read the project.
 async fn ensure_schema(pool: &SqlitePool) -> Result<(), String> {
     for statement in [
-        "CREATE TABLE IF NOT EXISTS members (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, agent_key TEXT NOT NULL, display TEXT NOT NULL, slot_index INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'active', created_at REAL, updated_at REAL)",
+        "CREATE TABLE IF NOT EXISTS members (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, agent_key TEXT NOT NULL, display TEXT NOT NULL, slot_index INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'active', created_at REAL, updated_at REAL, chat_id TEXT, last_read_seq INTEGER NOT NULL DEFAULT 0)",
         "CREATE INDEX IF NOT EXISTS ix_members_project ON members(project_id, status)",
-        "CREATE TABLE IF NOT EXISTS group_runs (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, cycle INTEGER NOT NULL DEFAULT 1, item_id TEXT, member_id TEXT, agent_key TEXT, chat_id TEXT, run_id TEXT, kind TEXT NOT NULL DEFAULT 'item', status TEXT NOT NULL DEFAULT 'running', started_at REAL, finished_at REAL, input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, cost_usd REAL NOT NULL DEFAULT 0, report TEXT, error TEXT)",
+        "CREATE TABLE IF NOT EXISTS group_runs (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, cycle INTEGER NOT NULL DEFAULT 1, item_id TEXT, member_id TEXT, agent_key TEXT, chat_id TEXT, run_id TEXT, kind TEXT NOT NULL DEFAULT 'item', status TEXT NOT NULL DEFAULT 'running', started_at REAL, finished_at REAL, input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, cost_usd REAL NOT NULL DEFAULT 0, report TEXT, error TEXT, trigger_seq INTEGER, context_json TEXT)",
         "CREATE INDEX IF NOT EXISTS ix_runs_project ON group_runs(project_id, status)",
         "CREATE INDEX IF NOT EXISTS ix_runs_member ON group_runs(member_id, status)",
-        "CREATE TABLE IF NOT EXISTS group_messages (seq INTEGER PRIMARY KEY AUTOINCREMENT, project_id TEXT NOT NULL, ts REAL NOT NULL, from_kind TEXT NOT NULL, from_member_id TEXT, from_label TEXT NOT NULL, to_kind TEXT NOT NULL DEFAULT 'all', to_member_id TEXT, body TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'note', item_id TEXT, run_id TEXT, deliver INTEGER NOT NULL DEFAULT 1, delivered_at REAL, leased_at REAL, lease_owner TEXT, reply_to INTEGER)",
+        "CREATE TABLE IF NOT EXISTS group_messages (seq INTEGER PRIMARY KEY AUTOINCREMENT, project_id TEXT NOT NULL, ts REAL NOT NULL, from_kind TEXT NOT NULL, from_member_id TEXT, from_label TEXT NOT NULL, to_kind TEXT NOT NULL DEFAULT 'all', to_member_id TEXT, body TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'note', item_id TEXT, run_id TEXT, deliver INTEGER NOT NULL DEFAULT 1, delivered_at REAL, leased_at REAL, lease_owner TEXT, reply_to INTEGER, thread_root INTEGER, intent TEXT NOT NULL DEFAULT 'note', reply_all INTEGER NOT NULL DEFAULT 0)",
         "CREATE INDEX IF NOT EXISTS ix_messages_project ON group_messages(project_id, seq)",
+        "CREATE TABLE IF NOT EXISTS group_message_targets (project_id TEXT NOT NULL, seq INTEGER NOT NULL, member_id TEXT NOT NULL, PRIMARY KEY (project_id, seq, member_id))",
+        "CREATE INDEX IF NOT EXISTS ix_message_targets_member ON group_message_targets(project_id, member_id, seq)",
     ] {
         sqlx::query(statement)
             .execute(pool)
@@ -4325,6 +5407,11 @@ async fn ensure_schema(pool: &SqlitePool) -> Result<(), String> {
         ("planner_agent", "TEXT NOT NULL DEFAULT 'orchestrator'"),
         ("max_parallel", "INTEGER NOT NULL DEFAULT 1"),
         ("last_error", "TEXT"),
+        ("supervisor_chat_id", "TEXT"),
+        ("supervisor_last_read_seq", "INTEGER NOT NULL DEFAULT 0"),
+        ("standup_minutes", "INTEGER NOT NULL DEFAULT 30"),
+        ("next_standup_at", "REAL"),
+        ("last_standup_at", "REAL"),
     ] {
         crate::migrate::ensure_column(pool, "projects", column, declaration)
             .await
@@ -4335,6 +5422,10 @@ async fn ensure_schema(pool: &SqlitePool) -> Result<(), String> {
         ("detail", "TEXT NOT NULL DEFAULT ''"),
         ("due_at", "REAL"),
         ("owner_member_id", "TEXT"),
+        ("version", "INTEGER NOT NULL DEFAULT 0"),
+        ("created_by", "TEXT"),
+        ("proposed_by_member_id", "TEXT"),
+        ("proposal_reason", "TEXT"),
     ] {
         crate::migrate::ensure_column(pool, "milestones", column, declaration)
             .await
@@ -4357,8 +5448,27 @@ async fn ensure_schema(pool: &SqlitePool) -> Result<(), String> {
             .map_err(|error| error.to_string())?;
     }
 
-    for (column, declaration) in [("leased_at", "REAL"), ("lease_owner", "TEXT")] {
+    for (column, declaration) in [
+        ("leased_at", "REAL"),
+        ("lease_owner", "TEXT"),
+        ("thread_root", "INTEGER"),
+        ("intent", "TEXT NOT NULL DEFAULT 'note'"),
+        ("reply_all", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
         crate::migrate::ensure_column(pool, "group_messages", column, declaration)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    for (column, declaration) in [
+        ("chat_id", "TEXT"),
+        ("last_read_seq", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        crate::migrate::ensure_column(pool, "members", column, declaration)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    for (column, declaration) in [("trigger_seq", "INTEGER"), ("context_json", "TEXT")] {
+        crate::migrate::ensure_column(pool, "group_runs", column, declaration)
             .await
             .map_err(|error| error.to_string())?;
     }
@@ -4398,6 +5508,38 @@ async fn ensure_schema(pool: &SqlitePool) -> Result<(), String> {
         .await
         .map_err(|error| error.to_string())?;
         sqlx::query("PRAGMA user_version = 3")
+            .execute(pool)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    if version < 4 {
+        // Legacy projects acknowledged messages with one global `delivered_at`.
+        // Seed each member cursor from the newest delivered message so the
+        // upgrade does not replay old assignment/report traffic as unread.
+        sqlx::query(
+            "UPDATE members SET last_read_seq = COALESCE((SELECT MAX(seq) FROM group_messages WHERE project_id = members.project_id AND delivered_at IS NOT NULL), 0) WHERE last_read_seq = 0",
+        )
+        .execute(pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        // A running project should not stand up immediately on first boot
+        // after the upgrade; give it one full interval.
+        sqlx::query(
+            "UPDATE projects SET next_standup_at = COALESCE(updated_at, ?) + COALESCE(standup_minutes, 30) * 60 WHERE status = 'running' AND next_standup_at IS NULL",
+        )
+        .bind(now())
+        .execute(pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        sqlx::query("UPDATE milestones SET version = 1 WHERE COALESCE(version, 0) = 0")
+            .execute(pool)
+            .await
+            .map_err(|error| error.to_string())?;
+        sqlx::query("UPDATE milestones SET created_by = 'owner' WHERE created_by IS NULL")
+            .execute(pool)
+            .await
+            .map_err(|error| error.to_string())?;
+        sqlx::query("PRAGMA user_version = 4")
             .execute(pool)
             .await
             .map_err(|error| error.to_string())?;
@@ -4548,7 +5690,7 @@ async fn members_json(
     cycle: i64,
 ) -> Result<Vec<Value>, String> {
     let rows = sqlx::query(
-        "SELECT id, project_id, agent_key, display, slot_index, status, created_at FROM members WHERE project_id = ? AND status = 'active' ORDER BY slot_index ASC, created_at ASC, id ASC",
+        "SELECT id, project_id, agent_key, display, slot_index, status, created_at, chat_id, COALESCE(last_read_seq, 0) AS last_read_seq FROM members WHERE project_id = ? AND status = 'active' ORDER BY slot_index ASC, created_at ASC, id ASC",
     )
     .bind(project_id)
     .fetch_all(pool)
@@ -4558,7 +5700,7 @@ async fn members_json(
     for row in rows {
         let id: String = row.get("id");
         let running: Option<Value> = sqlx::query(
-            "SELECT r.id, r.chat_id, r.item_id, i.title AS item_title FROM group_runs r LEFT JOIN items i ON i.project_id = r.project_id AND i.id = r.item_id WHERE r.member_id = ? AND r.status = 'running' ORDER BY r.started_at DESC LIMIT 1",
+            "SELECT r.id, r.chat_id, r.item_id, r.kind, i.title AS item_title FROM group_runs r LEFT JOIN items i ON i.project_id = r.project_id AND i.id = r.item_id WHERE r.member_id = ? AND r.status = 'running' ORDER BY r.started_at DESC LIMIT 1",
         )
         .bind(&id)
         .fetch_optional(pool)
@@ -4571,6 +5713,7 @@ async fn members_json(
                 "chat_id": run.try_get::<Option<String>, _>("chat_id").ok().flatten(),
                 "item_id": run.try_get::<Option<String>, _>("item_id").ok().flatten(),
                 "item_title": run.try_get::<Option<String>, _>("item_title").ok().flatten(),
+                "kind": run.try_get::<String, _>("kind").unwrap_or_else(|_| "item".to_string()),
             })
         });
         let assigned: i64 = sqlx::query_scalar(
@@ -4616,7 +5759,10 @@ async fn members_json(
             "slot_index": row.try_get::<i64, _>("slot_index").unwrap_or(1),
             "status": row.try_get::<String, _>("status").unwrap_or_else(|_| "active".to_string()),
             "created_at": row.try_get::<f64, _>("created_at").ok(),
+            "chat_id": row.try_get::<Option<String>, _>("chat_id").ok().flatten(),
+            "last_read_seq": row.try_get::<i64, _>("last_read_seq").unwrap_or(0),
             "current_item": running.as_ref().and_then(|run| run["item_title"].as_str()),
+            "typing": running.as_ref().is_some_and(|run| run["kind"].as_str() == Some("chat")),
             "active_run": running,
             "assigned": assigned,
             "done": done,
@@ -4633,42 +5779,96 @@ async fn members_json(
     Ok(out)
 }
 
+async fn message_targets(
+    pool: &SqlitePool,
+    project_id: &str,
+) -> Result<HashMap<i64, Vec<String>>, String> {
+    let rows = sqlx::query(
+        "SELECT t.seq, COALESCE(m.display, t.member_id) AS display FROM group_message_targets t LEFT JOIN members m ON m.project_id = t.project_id AND m.id = t.member_id WHERE t.project_id = ? ORDER BY t.seq ASC, m.slot_index ASC",
+    )
+    .bind(project_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|error| error.to_string())?;
+    let mut out: HashMap<i64, Vec<String>> = HashMap::new();
+    for row in rows {
+        let seq: i64 = row.get("seq");
+        let display: String = row.get("display");
+        out.entry(seq).or_default().push(display);
+    }
+    Ok(out)
+}
+
+fn message_row_json(row: &sqlx::sqlite::SqliteRow, targets: &HashMap<i64, Vec<String>>) -> Value {
+    let seq: i64 = row.get("seq");
+    let to_kind = row
+        .try_get::<String, _>("to_kind")
+        .unwrap_or_else(|_| "all".to_string());
+    let to_labels = match to_kind.as_str() {
+        "member" | "members" => {
+            let labels = targets.get(&seq).cloned().unwrap_or_default();
+            if labels.is_empty() {
+                row.try_get::<Option<String>, _>("to_member_id")
+                    .ok()
+                    .flatten()
+                    .map(|value| vec![value])
+                    .unwrap_or_default()
+            } else {
+                labels
+            }
+        }
+        "owner" => vec!["owner".to_string()],
+        "supervisor" => vec!["Orchestrator".to_string()],
+        _ => vec!["Everyone".to_string()],
+    };
+    let to = match to_kind.as_str() {
+        "all" => "all".to_string(),
+        "owner" => "owner".to_string(),
+        "supervisor" => "supervisor".to_string(),
+        _ => to_labels.join(", "),
+    };
+    json!({
+        "seq": seq,
+        "ts": row.try_get::<f64, _>("ts").unwrap_or_default(),
+        "from": row.try_get::<String, _>("from_label").unwrap_or_else(|_| "unknown".to_string()),
+        "to": to,
+        "to_labels": to_labels,
+        "from_kind": row.try_get::<String, _>("from_kind").unwrap_or_else(|_| "system".to_string()),
+        "from_member_id": row.try_get::<Option<String>, _>("from_member_id").ok().flatten(),
+        "to_kind": to_kind,
+        "to_member_id": row.try_get::<Option<String>, _>("to_member_id").ok().flatten(),
+        "body": row.try_get::<String, _>("body").unwrap_or_default(),
+        "kind": row.try_get::<String, _>("kind").unwrap_or_else(|_| "note".to_string()),
+        "intent": row.try_get::<String, _>("intent").unwrap_or_else(|_| "note".to_string()),
+        "item_id": row.try_get::<Option<String>, _>("item_id").ok().flatten(),
+        "run_id": row.try_get::<Option<String>, _>("run_id").ok().flatten(),
+        "deliver": row.try_get::<i64, _>("deliver").unwrap_or(1) != 0,
+        "delivered_at": row.try_get::<Option<f64>, _>("delivered_at").ok().flatten(),
+        "reply_to": row.try_get::<Option<i64>, _>("reply_to").ok().flatten(),
+        "thread_root": row.try_get::<Option<i64>, _>("thread_root").ok().flatten(),
+        "reply_all": row.try_get::<i64, _>("reply_all").unwrap_or(0) != 0,
+    })
+}
+
 async fn messages_for(
     pool: &SqlitePool,
     project_id: &str,
     limit: usize,
 ) -> Result<Vec<Value>, String> {
     let rows = sqlx::query(
-        "SELECT m.seq, m.ts, m.from_kind, m.from_member_id, m.from_label, m.to_kind, m.to_member_id, COALESCE(tm.display, m.to_member_id, m.to_kind) AS to_label, m.body, m.kind, m.item_id, m.run_id, m.deliver, m.delivered_at, m.reply_to FROM group_messages m LEFT JOIN members tm ON tm.id = m.to_member_id WHERE m.project_id = ? ORDER BY m.seq DESC LIMIT ?",
+        "SELECT m.seq, m.ts, m.from_kind, m.from_member_id, m.from_label, m.to_kind, m.to_member_id, m.body, m.kind, m.intent, m.item_id, m.run_id, m.deliver, m.delivered_at, m.reply_to, m.thread_root, m.reply_all FROM group_messages m WHERE m.project_id = ? ORDER BY m.seq DESC LIMIT ?",
     )
     .bind(project_id)
     .bind(limit as i64)
     .fetch_all(pool)
     .await
     .map_err(|error| error.to_string())?;
+    let targets = message_targets(pool, project_id).await?;
     let mut rows = rows;
     rows.reverse();
     Ok(rows
-        .into_iter()
-        .map(|row| {
-            json!({
-                "seq": row.get::<i64, _>("seq"),
-                "ts": row.get::<f64, _>("ts"),
-                "from": row.try_get::<String, _>("from_label").unwrap_or_else(|_| "unknown".to_string()),
-                "to": row.try_get::<String, _>("to_label").unwrap_or_else(|_| "all".to_string()),
-                "from_kind": row.try_get::<String, _>("from_kind").unwrap_or_else(|_| "system".to_string()),
-                "from_member_id": row.try_get::<Option<String>, _>("from_member_id").ok().flatten(),
-                "to_kind": row.try_get::<String, _>("to_kind").unwrap_or_else(|_| "all".to_string()),
-                "to_member_id": row.try_get::<Option<String>, _>("to_member_id").ok().flatten(),
-                "body": row.try_get::<String, _>("body").unwrap_or_default(),
-                "kind": row.try_get::<String, _>("kind").unwrap_or_else(|_| "note".to_string()),
-                "item_id": row.try_get::<Option<String>, _>("item_id").ok().flatten(),
-                "run_id": row.try_get::<Option<String>, _>("run_id").ok().flatten(),
-                "deliver": row.try_get::<i64, _>("deliver").unwrap_or(1) != 0,
-                "delivered_at": row.try_get::<Option<f64>, _>("delivered_at").ok().flatten(),
-                "reply_to": row.try_get::<Option<i64>, _>("reply_to").ok().flatten(),
-            })
-        })
+        .iter()
+        .map(|row| message_row_json(row, &targets))
         .collect())
 }
 
@@ -4884,6 +6084,7 @@ fn map_milestone_status(status: &str) -> String {
     match status {
         "todo" => "pending".to_string(),
         "ready" => "active".to_string(),
+        "proposed" => "proposed".to_string(),
         other => other.to_string(),
     }
 }
@@ -4926,6 +6127,7 @@ fn normalize_milestone_status(value: &str) -> String {
         "done" | "complete" | "completed" => "done".to_string(),
         "blocked" | "failed" | "error" => "blocked".to_string(),
         "cancelled" | "canceled" => "cancelled".to_string(),
+        "proposed" | "proposal" => "proposed".to_string(),
         other => other.to_string(),
     }
 }
@@ -4966,53 +6168,163 @@ fn resolve_member(rows: &[sqlx::sqlite::SqliteRow], owner: Option<&str>) -> Opti
         .and_then(|row| row.try_get::<String, _>("id").ok())
 }
 
-async fn resolve_target(
+struct Recipients {
+    to_kind: String,
+    to_member_id: Option<String>,
+    targets: Vec<String>,
+    labels: Vec<String>,
+}
+
+async fn reply_targets(
     pool: &SqlitePool,
     project_id: &str,
-    to: &str,
-) -> Result<(String, Option<String>), String> {
-    let target = to.trim();
-    let lower = target.to_ascii_lowercase();
-    if lower.is_empty() || matches!(lower.as_str(), "all" | "everyone" | "team") {
-        return Ok(("all".to_string(), None));
-    }
-    if matches!(lower.as_str(), "owner" | "you" | "human" | "user") {
-        return Ok(("owner".to_string(), None));
-    }
-    if matches!(
-        lower.as_str(),
-        "supervisor" | "stark" | "orchestrator" | "planner"
-    ) {
-        return Ok(("supervisor".to_string(), None));
-    }
-    let member: Option<(String, String)> = sqlx::query_as(
-        "SELECT id, display FROM members WHERE project_id = ? AND status = 'active' AND (id = ? OR display = ? OR agent_key = ?) LIMIT 1",
+    seq: i64,
+) -> Result<Vec<String>, String> {
+    let row = sqlx::query(
+        "SELECT to_kind, to_member_id FROM group_messages WHERE project_id = ? AND seq = ?",
     )
     .bind(project_id)
-    .bind(target)
-    .bind(target)
-    .bind(target)
+    .bind(seq)
     .fetch_optional(pool)
     .await
     .map_err(|error| error.to_string())?;
-    if let Some((id, _display)) = member {
-        return Ok(("member".to_string(), Some(id)));
+    let Some(row) = row else {
+        return Ok(Vec::new());
+    };
+    let to_kind: String = row.get("to_kind");
+    match to_kind.as_str() {
+        "all" => Ok(vec!["everyone".to_string()]),
+        "owner" => Ok(vec!["owner".to_string()]),
+        "supervisor" => Ok(vec!["orchestrator".to_string()]),
+        "member" => Ok(row
+            .try_get::<Option<String>, _>("to_member_id")
+            .ok()
+            .flatten()
+            .into_iter()
+            .collect()),
+        "members" => Ok(sqlx::query_scalar::<_, String>(
+            "SELECT member_id FROM group_message_targets WHERE project_id = ? AND seq = ? ORDER BY member_id",
+        )
+        .bind(project_id)
+        .bind(seq)
+        .fetch_all(pool)
+        .await
+        .map_err(|error| error.to_string())?),
+        _ => Ok(Vec::new()),
     }
-    // Display labels are case-insensitive in the UI.
-    let rows =
-        sqlx::query("SELECT id, display FROM members WHERE project_id = ? AND status = 'active'")
-            .bind(project_id)
-            .fetch_all(pool)
-            .await
-            .map_err(|error| error.to_string())?;
-    for row in rows {
-        let id: String = row.get("id");
-        let display: String = row.get("display");
-        if display.eq_ignore_ascii_case(target) {
-            return Ok(("member".to_string(), Some(id)));
+}
+
+async fn resolve_recipients(
+    pool: &SqlitePool,
+    project_id: &str,
+    to: &[String],
+) -> Result<Recipients, String> {
+    let values: Vec<String> = to
+        .iter()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .collect();
+    if values.is_empty()
+        || values.iter().any(|value| {
+            matches!(
+                value.to_ascii_lowercase().as_str(),
+                "all" | "everyone" | "team" | "group" | "@all" | "@everyone"
+            )
+        })
+    {
+        return Ok(Recipients {
+            to_kind: "all".to_string(),
+            to_member_id: None,
+            targets: Vec::new(),
+            labels: vec!["Everyone".to_string()],
+        });
+    }
+    let mut special: Option<String> = None;
+    let mut members = 0usize;
+    for value in &values {
+        let lower = value.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "owner"
+                | "human"
+                | "you"
+                | "user"
+                | "supervisor"
+                | "stark"
+                | "orchestrator"
+                | "planner"
+                | "@owner"
+                | "@orchestrator"
+        ) {
+            special = Some(lower);
+        } else {
+            members += 1;
         }
     }
-    Err(format!("unknown message target '{target}'"))
+    if let Some(special) = special {
+        if members > 0 || values.len() > 1 {
+            return Err("message targets cannot mix owner/orchestrator with members".to_string());
+        }
+        if matches!(
+            special.as_str(),
+            "owner" | "human" | "you" | "user" | "@owner"
+        ) {
+            return Ok(Recipients {
+                to_kind: "owner".to_string(),
+                to_member_id: None,
+                targets: Vec::new(),
+                labels: vec!["owner".to_string()],
+            });
+        }
+        return Ok(Recipients {
+            to_kind: "supervisor".to_string(),
+            to_member_id: None,
+            targets: Vec::new(),
+            labels: vec!["Orchestrator".to_string()],
+        });
+    }
+    let rows = sqlx::query(
+        "SELECT id, display, agent_key FROM members WHERE project_id = ? AND status = 'active' ORDER BY slot_index ASC, created_at ASC, id ASC",
+    )
+    .bind(project_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|error| error.to_string())?;
+    let mut targets: Vec<(String, String)> = Vec::new();
+    for value in &values {
+        let needle = value.trim_start_matches('@');
+        let found = rows.iter().find(|row| {
+            [
+                row.get::<String, _>("id"),
+                row.get::<String, _>("display"),
+                row.get::<String, _>("agent_key"),
+            ]
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(needle))
+        });
+        let Some(row) = found else {
+            return Err(format!("unknown message target '{value}'"));
+        };
+        let id: String = row.get("id");
+        if !targets.iter().any(|(existing, _)| existing == &id) {
+            targets.push((id, row.get::<String, _>("display")));
+        }
+    }
+    let labels: Vec<String> = targets.iter().map(|(_, label)| label.clone()).collect();
+    let ids: Vec<String> = targets.into_iter().map(|(id, _)| id).collect();
+    if ids.is_empty() {
+        return Err("message has no recipients".to_string());
+    }
+    Ok(Recipients {
+        to_kind: if ids.len() == 1 { "member" } else { "members" }.to_string(),
+        to_member_id: if ids.len() == 1 {
+            Some(ids[0].clone())
+        } else {
+            None
+        },
+        targets: ids,
+        labels,
+    })
 }
 
 async fn pool_project_workspace(pool: &SqlitePool, project_id: &str) -> Option<String> {
@@ -5764,6 +7076,359 @@ mod tests {
         assert!(
             store
                 .claim_next_ready("plan-review")
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn addressed_messages_reach_each_tagged_member_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = GroupStore::new(dir.path());
+        store
+            .create(
+                &json!({
+                    "id": "chat-multi",
+                    "goal": "Talk",
+                    "members": [{"agent_key": "developer", "amount": 2}],
+                    "milestones": [{"id": "m1", "title": "Build"}]
+                }),
+                "ws-1",
+            )
+            .await
+            .unwrap();
+        let detail = store.detail("chat-multi", 0).await.unwrap();
+        let first = detail["members"][0]["id"].as_str().unwrap().to_string();
+        let second = detail["members"][1]["id"].as_str().unwrap().to_string();
+        let to = vec![
+            detail["members"][0]["display"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+            detail["members"][1]["display"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        ];
+        let seq = store
+            .send_addressed(NewGroupMessage {
+                project_id: "chat-multi",
+                body: "Schema is ready.",
+                to: &to,
+                kind: "note",
+                intent: "handoff",
+                from_kind: "member",
+                from_member_id: Some(&first),
+                from_label: detail["members"][0]["display"].as_str().unwrap(),
+                item_id: Some("i1"),
+                run_id: Some("run-1"),
+                reply_to: None,
+                reply_all: false,
+                deliver: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .unread_for_member("chat-multi", &second, 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .unread_for_supervisor("chat-multi", 10)
+                .await
+                .unwrap()
+                .len(),
+            0
+        );
+        let messages = store.detail("chat-multi", 20).await.unwrap();
+        assert_eq!(
+            messages["messages"][0]["to_labels"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        store
+            .mark_member_read("chat-multi", &second, seq)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .unread_for_member("chat-multi", &second, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .unread_for_member("chat-multi", &first, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn everyone_is_per_member_unread_and_wakes_the_supervisor() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = GroupStore::new(dir.path());
+        store
+            .create(
+                &json!({
+                    "id": "chat-all",
+                    "goal": "Talk",
+                    "members": [{"agent_key": "developer", "amount": 2}],
+                    "milestones": [{"id": "m1", "title": "Build"}]
+                }),
+                "ws-1",
+            )
+            .await
+            .unwrap();
+        let detail = store.detail("chat-all", 0).await.unwrap();
+        let first = detail["members"][0]["id"].as_str().unwrap().to_string();
+        let second = detail["members"][1]["id"].as_str().unwrap().to_string();
+        let to = vec!["everyone".to_string()];
+        let seq = store
+            .send_addressed(NewGroupMessage {
+                project_id: "chat-all",
+                body: "Status?",
+                to: &to,
+                kind: "note",
+                intent: "ask",
+                from_kind: "owner",
+                from_member_id: None,
+                from_label: "owner",
+                item_id: None,
+                run_id: None,
+                reply_to: None,
+                reply_all: false,
+                deliver: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .unread_for_member("chat-all", &first, 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .unread_for_member("chat-all", &second, 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .unread_for_supervisor("chat-all", 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        store
+            .mark_member_read("chat-all", &first, seq)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .unread_for_member("chat-all", &first, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .unread_for_member("chat-all", &second, 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .unread_for_supervisor("chat-all", 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn milestone_proposals_are_visible_and_reviewable() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = GroupStore::new(dir.path());
+        store
+            .create(
+                &json!({
+                    "id": "proposal",
+                    "goal": "Plan",
+                    "members": [{"agent_key": "developer", "amount": 1}],
+                    "milestones": [{"id": "m1", "title": "Build"}]
+                }),
+                "ws-1",
+            )
+            .await
+            .unwrap();
+        let detail = store.detail("proposal", 0).await.unwrap();
+        let member = detail["members"][0]["id"].as_str().unwrap().to_string();
+        let proposed = store
+            .propose_milestone(
+                "proposal",
+                &json!({"title": "Research", "detail": "Read the docs", "reason": "The API is unclear"}),
+                &member,
+            )
+            .await
+            .unwrap();
+        let id = proposed["id"].as_str().unwrap().to_string();
+        let detail = store.detail("proposal", 20).await.unwrap();
+        let milestone = detail["milestones"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|milestone| milestone["id"] == id)
+            .unwrap();
+        assert_eq!(milestone["status"], "proposed");
+        assert!(milestone["proposed_by"].as_str().is_some());
+        assert_eq!(
+            store
+                .unread_for_supervisor("proposal", 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        store
+            .resolve_milestone_proposal("proposal", &id, true, "Go", "owner")
+            .await
+            .unwrap();
+        let detail = store.detail("proposal", 20).await.unwrap();
+        let milestone = detail["milestones"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|milestone| milestone["id"] == id)
+            .unwrap();
+        assert_eq!(milestone["status"], "pending");
+        assert_eq!(
+            store
+                .unread_for_member("proposal", &member, 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_runs_are_single_flight_and_reply_depth_is_tracked() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = GroupStore::new(dir.path());
+        store
+            .create(
+                &json!({
+                    "id": "chat-run",
+                    "goal": "Talk",
+                    "members": [{"agent_key": "developer", "amount": 1}],
+                    "milestones": [{"id": "m1", "title": "Build"}]
+                }),
+                "ws-1",
+            )
+            .await
+            .unwrap();
+        let detail = store.detail("chat-run", 0).await.unwrap();
+        let member = detail["members"][0]["id"].as_str().unwrap().to_string();
+        let display = detail["members"][0]["display"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let to = vec![display.clone()];
+        let root = store
+            .send_addressed(NewGroupMessage {
+                project_id: "chat-run",
+                body: "Question?",
+                to: &to,
+                kind: "note",
+                intent: "ask",
+                from_kind: "owner",
+                from_member_id: None,
+                from_label: "owner",
+                item_id: None,
+                run_id: None,
+                reply_to: None,
+                reply_all: false,
+                deliver: true,
+            })
+            .await
+            .unwrap();
+        let reply = store
+            .send_addressed(NewGroupMessage {
+                project_id: "chat-run",
+                body: "Answer.",
+                to: &["owner".to_string()],
+                kind: "reply",
+                intent: "inform",
+                from_kind: "member",
+                from_member_id: Some(&member),
+                from_label: &display,
+                item_id: None,
+                run_id: None,
+                reply_to: Some(root),
+                reply_all: false,
+                deliver: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(store.message_depth("chat-run", reply).await, 1);
+        assert_eq!(
+            store.members_with_unread("chat-run").await.unwrap().len(),
+            1
+        );
+        let run = store
+            .claim_chat_run("chat-run", &member, "developer", "", root, &json!({}))
+            .await
+            .unwrap();
+        assert!(run.is_some());
+        assert!(
+            store
+                .claim_chat_run("chat-run", &member, "developer", "", root, &json!({}))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .members_with_unread("chat-run")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        store
+            .finish_run(
+                "chat-run",
+                run.as_deref().unwrap(),
+                "complete",
+                0,
+                0,
+                0.0,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            store
+                .claim_chat_run("chat-run", &member, "developer", "", root, &json!({}))
                 .await
                 .unwrap()
                 .is_some()

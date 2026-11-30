@@ -447,6 +447,69 @@ fn status_controls<S: ProjectsHost + 'static>(milestone: &GroupMilestone) -> El 
     row
 }
 
+fn proposal_controls<S: ProjectsHost + 'static>(milestone: &GroupMilestone) -> El {
+    let accept_id = milestone.id.clone();
+    let reject_id = milestone.id.clone();
+    row()
+        .w_full()
+        .items_center()
+        .gap(5.0)
+        .pt(2.0)
+        .child(
+            text(format!(
+                "Proposed by {}{}",
+                milestone.proposed_by.as_deref().unwrap_or("a member"),
+                milestone
+                    .proposal_reason
+                    .as_deref()
+                    .filter(|value| !value.is_empty())
+                    .map(|value| format!(" · {value}"))
+                    .unwrap_or_default()
+            ))
+            .grow(1.0)
+            .min_w(0.0)
+            .truncate()
+            .font(rune::tok::TextStyle::new(9.0, 400.0))
+            .color(ink("#a78bfa")),
+        )
+        .child(
+            text("Accept".to_string())
+                .key(format!("gp-accept-{}", milestone.id))
+                .px(7.0)
+                .py(2.0)
+                .radius(5.0)
+                .fill(ink("#ffffff"))
+                .font(rune::tok::TextStyle::new(8.5, 700.0))
+                .color(ink("#0a0a0d"))
+                .role("button")
+                .focusable(true)
+                .on_press_enter(move |s: &mut S| {
+                    s.projects_mut().group.op_with(
+                        "accept_milestone",
+                        serde_json::json!({"milestone_id": accept_id}),
+                    );
+                }),
+        )
+        .child(
+            text("Reject".to_string())
+                .key(format!("gp-reject-{}", milestone.id))
+                .px(7.0)
+                .py(2.0)
+                .radius(5.0)
+                .fill(rgba(255.0, 255.0, 255.0, 0.06))
+                .font(rune::tok::TextStyle::new(8.5, 600.0))
+                .color(ink("#d4d4d8"))
+                .role("button")
+                .focusable(true)
+                .on_press_enter(move |s: &mut S| {
+                    s.projects_mut().group.op_with(
+                        "reject_milestone",
+                        serde_json::json!({"milestone_id": reject_id}),
+                    );
+                }),
+        )
+}
+
 fn item_action<S: ProjectsHost + 'static>(key: &str, label: &str, op: &str, item_id: &str) -> El {
     let op = op.to_string();
     let id = item_id.to_string();
@@ -679,7 +742,11 @@ fn board<S: ProjectsHost + 'static>(g: &GroupState, detail: &GroupDetail) -> El 
                         .color(ink("#a1a1aa")),
                 );
             }
-            body = body.child(status_controls::<S>(milestone));
+            body = body.child(if milestone.status == "proposed" {
+                proposal_controls::<S>(milestone)
+            } else {
+                status_controls::<S>(milestone)
+            });
             let item_id = milestone.id.clone();
             body = body.child(
                 row()

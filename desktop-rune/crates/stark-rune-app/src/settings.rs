@@ -236,9 +236,14 @@ pub struct SettingsState {
     pub update: UpdateState,
     /// Native Stark Island + voice preferences (local, not server config).
     pub live: crate::prefs::LivePrefs,
+    /// Input devices reported when Settings opened. Empty on web or when the
+    /// OS exposes none; the picker then shows the system default only.
+    pub input_devices: Vec<String>,
     /// The Settings vocabulary field, edited as `term | spelling, spelling`
     /// lines and saved to `live.vocabulary` on change.
     pub vocabulary_edit: TextEdit,
+    /// Settings field for `from = to` text replacements.
+    pub replacements_edit: TextEdit,
     pub loading: bool,
     generation: u64,
     load_inbox: Option<mpsc::Receiver<LoadResult>>,
@@ -266,7 +271,9 @@ impl Default for SettingsState {
             backup_root: TextEdit::new(""),
             update: UpdateState::default(),
             live: crate::prefs::LivePrefs::default(),
+            input_devices: Vec::new(),
             vocabulary_edit: TextEdit::new(""),
+            replacements_edit: TextEdit::new(""),
             loading: false,
             generation: 0,
             load_inbox: None,
@@ -293,7 +300,9 @@ impl Clone for SettingsState {
             backup_root: self.backup_root.clone(),
             update: self.update.clone(),
             live: self.live.clone(),
+            input_devices: self.input_devices.clone(),
             vocabulary_edit: self.vocabulary_edit.clone(),
+            replacements_edit: self.replacements_edit.clone(),
             loading: self.loading,
             generation: self.generation,
             load_inbox: None,
@@ -344,6 +353,13 @@ impl SettingsState {
         crate::prefs::save(&self.live);
     }
 
+    /// Browser only: speak completed replies with the backend voice.
+    #[cfg(target_arch = "wasm32")]
+    pub fn set_speak_replies(&mut self, on: bool) {
+        self.live.speak_replies = on;
+        crate::prefs::save(&self.live);
+    }
+
     /// Toggle screen-capture exclusion for the island.
     pub fn set_island_capture_exclusion(&mut self, on: bool) {
         self.live.exclude_from_capture = on;
@@ -361,6 +377,43 @@ impl SettingsState {
     /// Persist a boost choice; the server reads it with the next dictation.
     pub fn set_vocabulary_boost(&mut self, boost: crate::prefs::VocabularyBoost) {
         if self.live.set_vocabulary_boost(boost) {
+            crate::prefs::save(&self.live);
+        }
+    }
+
+    /// Save the microphone choice. An empty name means the system default.
+    /// It applies to the next capture, like the vocabulary list.
+    pub fn set_input_device(&mut self, device: String) {
+        let device = device.trim().to_string();
+        if self.live.input_device == device {
+            return;
+        }
+        self.live.input_device = device;
+        crate::prefs::save(&self.live);
+    }
+
+    /// Toggle one of Hex's cleanup steps and persist it immediately.
+    pub fn set_filler_words(&mut self, on: bool) {
+        self.live.post_processing.filler_words = on;
+        crate::prefs::save(&self.live);
+    }
+
+    pub fn set_spoken_formatting(&mut self, on: bool) {
+        self.live.post_processing.spoken_formatting = on;
+        crate::prefs::save(&self.live);
+    }
+
+    pub fn set_spoken_symbols(&mut self, on: bool) {
+        self.live.post_processing.spoken_symbols = on;
+        crate::prefs::save(&self.live);
+    }
+
+    /// Save the Settings replacements field; `from = to` per line.
+    pub fn save_replacements_text(&mut self) {
+        if self
+            .live
+            .set_replacements_text(&self.replacements_edit.text)
+        {
             crate::prefs::save(&self.live);
         }
     }
@@ -383,6 +436,11 @@ impl SettingsState {
     pub fn open(&mut self, host: String, port: u16) {
         if !self.open {
             self.vocabulary_edit = TextEdit::new(self.live.vocabulary_text());
+            self.replacements_edit = TextEdit::new(self.live.replacements_text());
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.input_devices = crate::voice::input_devices();
+            }
         }
         self.open = true;
         self.host = host;
@@ -1041,6 +1099,110 @@ fn toggle_row<S: SettingsHost + 'static>(
         )
 }
 
+/// One microphone row: system default or a named input device. The radio dot
+/// and the whole card are the hit target, like the toggle rows.
+#[cfg(not(target_arch = "wasm32"))]
+fn microphone_choice<S: SettingsHost + 'static>(
+    key: String,
+    title: String,
+    selected: bool,
+    value: String,
+) -> El {
+    let dot = rune::el()
+        .size(14.0, 14.0)
+        .radius(7.0)
+        .border(
+            1.5,
+            if selected {
+                ink("#3ddc97")
+            } else {
+                rgba(1.0, 1.0, 1.0, 0.22)
+            },
+        )
+        .border_layout()
+        .items_center()
+        .justify_center()
+        .children(selected.then(|| {
+            rune::el()
+                .size(7.0, 7.0)
+                .radius(3.5)
+                .fill(ink("#3ddc97"))
+                .inert()
+        }));
+    let card =
+        row_card(&key)
+            .items_center()
+            .on_press_tx_enter(move |s: &mut S, _tx: &mut rune::Tx| {
+                s.settings_mut().set_input_device(value.clone());
+            });
+    let card = if selected {
+        card.fill(rgba(61.0 / 255.0, 220.0 / 255.0, 151.0 / 255.0, 0.08))
+            .border(1.0, rgba(61.0 / 255.0, 220.0 / 255.0, 151.0 / 255.0, 0.35))
+    } else {
+        card
+    };
+    card.child(dot).child(
+        text(title)
+            .grow(1.0)
+            .min_w(0.0)
+            .truncate()
+            .font(text_style(11.0, 400.0))
+            .color(ink("#d4d4d8")),
+    )
+}
+
+/// The saved input device. It applies to the next capture, like the
+/// vocabulary list; a missing device falls back to the system default.
+#[cfg(not(target_arch = "wasm32"))]
+fn microphone_card<S: SettingsHost + 'static>(s: &SettingsState) -> El {
+    let saved = s.live.input_device.trim();
+    let mut names = s.input_devices.clone();
+    if !saved.is_empty() && !names.iter().any(|name| name == saved) {
+        names.insert(0, saved.to_string());
+    }
+    let mut choices = col().w_full().gap(4.0).child(microphone_choice::<S>(
+        "settings-mic-default".to_string(),
+        "System default".to_string(),
+        saved.is_empty(),
+        String::new(),
+    ));
+    for (index, name) in names.iter().enumerate() {
+        choices = choices.child(microphone_choice::<S>(
+            format!("settings-mic-{index}"),
+            name.clone(),
+            saved == name,
+            name.clone(),
+        ));
+    }
+    let detail = if s.input_devices.is_empty() {
+        "The system default follows the OS input setting. Applies to the next dictation."
+            .to_string()
+    } else {
+        format!(
+            "{} input {} found. Applies to the next dictation; a missing device falls back to the system default.",
+            s.input_devices.len(),
+            if s.input_devices.len() == 1 {
+                "device"
+            } else {
+                "devices"
+            }
+        )
+    };
+    col()
+        .key("settings-microphone")
+        .w_full()
+        .gap(8.0)
+        .px(14.0)
+        .py(12.0)
+        .radius(12.0)
+        .fill(rgba(1.0, 1.0, 1.0, 0.02))
+        .border(1.0, rgba(1.0, 1.0, 1.0, 0.06))
+        .border_layout()
+        .child(heading("Microphone"))
+        .child(muted_flat(&detail))
+        .child(choices)
+}
+
 /// The shared vocabulary Parakeet biases toward, and its rescoring strength.
 /// A term is one line; "sounds like" spellings follow `|` as a comma list.
 fn vocabulary_card<S: SettingsHost + 'static>(s: &SettingsState) -> El {
@@ -1070,7 +1232,7 @@ fn vocabulary_card<S: SettingsHost + 'static>(s: &SettingsState) -> El {
         );
     }
     let count = s.live.vocabulary.len();
-    let read = count.min(64);
+    let read = count.min(128);
     let detail = if count == 0 {
         "One term per line. Names and jargon Parakeet should spell right; an optional `|` adds sounds-like spellings (comma-separated).".to_string()
     } else if s.live.vocabulary_boost == crate::prefs::VocabularyBoost::Off {
@@ -1138,6 +1300,83 @@ fn vocabulary_card<S: SettingsHost + 'static>(s: &SettingsState) -> El {
                         .color(ink("#71717a")),
                 )
                 .child(boosts),
+        )
+}
+
+/// Optional Hex-style cleanup: fillers, spoken formatting/symbols, and
+/// user replacements. All steps default off.
+fn post_processing_card<S: SettingsHost + 'static>(s: &SettingsState) -> El {
+    let post = &s.live.post_processing;
+    col()
+        .key("settings-post-processing")
+        .w_full()
+        .gap(8.0)
+        .px(14.0)
+        .py(12.0)
+        .radius(12.0)
+        .fill(rgba(1.0, 1.0, 1.0, 0.02))
+        .border(1.0, rgba(1.0, 1.0, 1.0, 0.06))
+        .border_layout()
+        .child(heading("Dictation cleanup"))
+        .child(muted_flat(
+            "Optional. The raw transcript is kept unless a step is on.",
+        ))
+        .child(toggle_row::<S>(
+            "settings-filler-words",
+            "Remove filler words",
+            "Drop English um, uh, erm and friends; real words are kept.",
+            post.filler_words,
+            |s: &mut S, _tx: &mut rune::Tx| {
+                let next = !s.settings().live.post_processing.filler_words;
+                s.settings_mut().set_filler_words(next);
+            },
+        ))
+        .child(toggle_row::<S>(
+            "settings-spoken-formatting",
+            "Spoken formatting",
+            "Turn new line, new paragraph and quote commands into layout.",
+            post.spoken_formatting,
+            |s: &mut S, _tx: &mut rune::Tx| {
+                let next = !s.settings().live.post_processing.spoken_formatting;
+                s.settings_mut().set_spoken_formatting(next);
+            },
+        ))
+        .child(toggle_row::<S>(
+            "settings-spoken-symbols",
+            "Spoken symbols",
+            "Turn comma, hashtag, at sign, underscore and friends into symbols.",
+            post.spoken_symbols,
+            |s: &mut S, _tx: &mut rune::Tx| {
+                let next = !s.settings().live.post_processing.spoken_symbols;
+                s.settings_mut().set_spoken_symbols(next);
+            },
+        ))
+        .child(
+            text_input(&s.replacements_edit, text_style(11.0, 400.0))
+                .key("settings-replacements-input")
+                .w_full()
+                .min_h(66.0)
+                .px(8.0)
+                .py(6.0)
+                .radius(6.0)
+                .fill(rgba(0.0, 0.0, 0.0, 0.30))
+                .border(1.0, rgba(1.0, 1.0, 1.0, 0.10))
+                .border_layout()
+                .placeholder(
+                    "open code = OpenCode\nstark rune = Stark Rune",
+                    ink("#52525b"),
+                )
+                .color(ink("#e4e4e7"))
+                .caret(ink("#e4e4e7"), crate::motion::TEXT_SELECTION)
+                .focus_within_ring(
+                    1.0,
+                    -1.0,
+                    rgba(99.0 / 255.0, 102.0 / 255.0, 241.0 / 255.0, 0.60),
+                )
+                .on_edit(|s: &mut S| &mut s.settings_mut().replacements_edit)
+                .on_input_change(|s: &mut S, _tx: &mut rune::Tx| {
+                    s.settings_mut().save_replacements_text();
+                }),
         )
 }
 
@@ -1271,14 +1510,36 @@ pub fn settings_sheet<S: SettingsHost + 'static>(s: &SettingsState, width: f32, 
                 let next = !s.settings().live.exclude_from_capture;
                 s.settings_mut().set_island_capture_exclusion(next);
             },
-        ))
+        ));
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        live = live.child(microphone_card::<S>(s));
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        live = live.child(toggle_row::<S>(
+            "settings-speak-replies",
+            "Speak replies",
+            "Play completed assistant replies with the backend voice.",
+            s.live.speak_replies,
+            |s: &mut S, _tx: &mut rune::Tx| {
+                let next = !s.settings().live.speak_replies;
+                s.settings_mut().set_speak_replies(next);
+            },
+        ));
+    }
+    live = live
         .child(vocabulary_card::<S>(s))
+        .child(post_processing_card::<S>(s))
         .child(
-            text("Ctrl+Space arms live mode, then toggles listening. Ctrl+Alt+S opens Stark.".to_string())
-                .w_full()
-                .wrap()
-                .font(text_style(10.5, 400.0))
-                .color(ink("#71717a")),
+            text(
+                "Ctrl+Space arms live mode, then toggles listening. Ctrl+Alt+S opens Stark."
+                    .to_string(),
+            )
+            .w_full()
+            .wrap()
+            .font(text_style(10.5, 400.0))
+            .color(ink("#71717a")),
         );
     #[cfg(windows)]
     {

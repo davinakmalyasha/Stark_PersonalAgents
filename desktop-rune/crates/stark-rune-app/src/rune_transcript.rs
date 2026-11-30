@@ -6677,7 +6677,7 @@ pub fn voice_overlay<S: TranscriptHost + 'static>(s: &RuneTranscriptState, which
         .center()
         .modal(true, move |s: &mut S| {
             let t = s.thread_mut(which);
-            t.voice.stop_capture();
+            t.voice.cancel_capture();
             t.voice.note = None;
         })
         .child(
@@ -6717,7 +6717,7 @@ pub fn voice_overlay<S: TranscriptHost + 'static>(s: &RuneTranscriptState, which
                                 .shape(crate::lucide_x(16.0, 2.0, ink("#8a8a93")))
                                 .on_press_enter(move |s: &mut S| {
                                     let t = s.thread_mut(which);
-                                    t.voice.stop_capture();
+                                    t.voice.cancel_capture();
                                     t.voice.note = None;
                                 }),
                         ),
@@ -8459,7 +8459,6 @@ mod tests {
             "settings-island-toggle",
             "settings-auto-send",
             "settings-capture-exclusion",
-            "settings-start-with-windows",
             "settings-section-updates",
             "settings-section-backup",
             "settings-section-migration",
@@ -8469,6 +8468,12 @@ mod tests {
         ] {
             assert!(rt.find(key).is_some(), "{key} mounted");
         }
+        // Windows-only row: other platforms do not mount it.
+        #[cfg(windows)]
+        assert!(
+            rt.find("settings-start-with-windows").is_some(),
+            "settings-start-with-windows mounted"
+        );
         for stale in [
             "settings-row-model",
             "settings-row-mic",

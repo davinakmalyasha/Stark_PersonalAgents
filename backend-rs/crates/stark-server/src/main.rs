@@ -43,6 +43,7 @@ use tokio::sync::{broadcast, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 use tower_http::cors::CorsLayer;
+use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
@@ -1023,6 +1024,19 @@ async fn main() -> anyhow::Result<()> {
             auth_middleware,
         ))
         .layer(middleware::from_fn(origin_guard));
+
+    // The PWA is optional: a server built for the desktop does not ship a
+    // web directory. When one is present, serve it same-origin so `api_url`,
+    // WebSocket URL derivation, service workers and getUserMedia all agree.
+    // Static files are added after the API layers and are intentionally
+    // public; the API keeps its pairing gate.
+    let app = if let Some(web) = static_web_dir() {
+        tracing::info!("serving web shell from {}", web.display());
+        let index = web.join("index.html");
+        app.fallback_service(ServeDir::new(&web).not_found_service(ServeFile::new(index)))
+    } else {
+        app
+    };
 
     let app = app.with_state(state.clone());
 
@@ -8041,6 +8055,35 @@ fn loopback_bind() -> bool {
     })
 }
 
+/// Optional browser shell directory. `STARK_WEB_DIR` wins; otherwise the
+/// release layout puts `web/` beside the server binary, so a server rollback
+/// also rolls back its matching shell.
+fn static_web_dir() -> Option<PathBuf> {
+    if let Ok(raw) = std::env::var("STARK_WEB_DIR") {
+        let path = PathBuf::from(raw.trim());
+        if path.is_dir() {
+            return Some(path);
+        }
+        tracing::warn!(
+            "STARK_WEB_DIR is not a directory: {}; web shell disabled",
+            path.display()
+        );
+    }
+    let exe = std::env::current_exe().ok()?;
+    let path = exe.parent()?.join("web");
+    if path.is_dir() {
+        return Some(path);
+    }
+    #[cfg(debug_assertions)]
+    {
+        let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../desktop-rune/web");
+        if dev.join("pkg").is_dir() {
+            return Some(dev);
+        }
+    }
+    None
+}
+
 fn host_allowed(host_header: &str) -> bool {
     let host = host_only(host_header);
     if host.is_empty() {
@@ -8129,6 +8172,18 @@ async fn auth_middleware(
         .get("x-api-token")
         .and_then(|value| value.to_str().ok())
         .unwrap_or("");
+    // Browsers cannot set a header on a WebSocket handshake. The voice socket
+    // accepts the same pairing token as a query parameter; native clients
+    // keep using the header.
+    let token = if token.is_empty() && path == "/api/voice/ws" {
+        request
+            .uri()
+            .query()
+            .map(websocket_query_token)
+            .unwrap_or("")
+    } else {
+        token
+    };
     if state.pairing.authorize(token) {
         return next.run(request).await;
     }
@@ -8141,6 +8196,18 @@ async fn auth_middleware(
         Json(json!({"error": "Pairing required"})),
     )
         .into_response()
+}
+
+/// The pairing token a browser attaches to the voice WebSocket URL. Only that
+/// one handshake uses a query parameter; every other API call uses a header.
+fn websocket_query_token(query: &str) -> &str {
+    query
+        .split('&')
+        .find_map(|pair| {
+            let (name, value) = pair.split_once('=')?;
+            (name == "token" && !value.is_empty()).then_some(value)
+        })
+        .unwrap_or("")
 }
 
 async fn pairing_handler(
@@ -10337,6 +10404,15 @@ mod origin_tests {
         assert!(host_allowed("[::1]:8124"));
         assert!(!host_allowed("evil.example:8124"));
         assert!(!host_allowed("192.168.1.20:8124"));
+    }
+
+    #[test]
+    fn websocket_token_is_read_only_from_the_token_parameter() {
+        assert_eq!(websocket_query_token("token=abc123"), "abc123");
+        assert_eq!(websocket_query_token("x=1&token=abc123&y=2"), "abc123");
+        assert_eq!(websocket_query_token("token="), "");
+        assert_eq!(websocket_query_token("other=abc123"), "");
+        assert_eq!(websocket_query_token(""), "");
     }
 
     #[test]

@@ -8,6 +8,7 @@
 //! drops the closing punctuation.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -58,9 +59,13 @@ pub struct SttService {
     model: Mutex<Option<Model>>,
     load_lock: Mutex<()>,
     name: String,
-    backend: SttBackend,
-    device: String,
-    can_stream: bool,
+    /// Capability snapshot of the active engine. A runtime GPU fault flips
+    /// these to CPU for the rest of this service, so later turns do not pay
+    /// the same failure again.
+    backend: Mutex<SttBackend>,
+    device: Mutex<String>,
+    can_stream: AtomicBool,
+    force_cpu: AtomicBool,
     /// Optional Silero VAD, loaded on its first clip and dropped with this
     /// service so an idle server holds no speech weights.
     vad: SpeechDetector,
@@ -78,12 +83,12 @@ impl SttService {
                 models_dir.display()
             );
         }
-        let model = load_model(&path)?;
+        let (model, cpu_fallback) = load_model(&path, false)?;
         let capabilities = model.capabilities().context("Parakeet capabilities")?;
         let device = model.device().ok();
         let device_type = device.as_ref().map(|device| device.device_type);
         let backend = match device_type {
-            Some(DeviceType::Gpu | DeviceType::Igpu) => SttBackend::Gpu,
+            Some(DeviceType::Gpu | DeviceType::Igpu) if !cpu_fallback => SttBackend::Gpu,
             _ => SttBackend::Cpu,
         };
         let device = device
@@ -103,9 +108,11 @@ impl SttService {
             model: Mutex::new(Some(model)),
             load_lock: Mutex::new(()),
             name: MODEL_NAME.to_string(),
-            backend,
-            device,
-            can_stream,
+            backend: Mutex::new(backend),
+            device: Mutex::new(device),
+            can_stream: AtomicBool::new(can_stream),
+            // A CPU-only or fallback load stays CPU across release/reload.
+            force_cpu: AtomicBool::new(backend == SttBackend::Cpu),
             vad,
         })
     }
@@ -115,19 +122,49 @@ impl SttService {
     }
 
     pub fn backend(&self) -> SttBackend {
-        self.backend
+        *self
+            .backend
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
     }
 
     pub fn backend_label(&self) -> &'static str {
-        self.backend.label()
+        self.backend().label()
     }
 
-    pub fn device(&self) -> &str {
-        &self.device
+    pub fn device(&self) -> String {
+        self.device
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
 
     pub fn can_stream(&self) -> bool {
-        self.can_stream
+        self.can_stream.load(Ordering::Relaxed)
+    }
+
+    /// Switch this service to CPU after a runtime GPU fault. The GPU model is
+    /// dropped; the next `ensure_model` loads with `Backend::Cpu`. Returns
+    /// false when the service was already CPU, so the fault is logged once.
+    fn fall_back_to_cpu(&self) -> bool {
+        if self.backend() == SttBackend::Cpu || self.force_cpu.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        log::warn!("Parakeet GPU runtime failed; switching this service to CPU");
+        self.model
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        self.can_stream.store(false, Ordering::Relaxed);
+        *self
+            .backend
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = SttBackend::Cpu;
+        *self
+            .device
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = "cpu".to_string();
+        true
     }
 
     /// Whether the Silero detector is installed; without it the level gate
@@ -158,9 +195,46 @@ impl SttService {
         {
             return Ok(model);
         }
-        let model = load_model(&self.path)?;
+        let forced = self.force_cpu.load(Ordering::Relaxed);
+        let (model, cpu_fallback) = load_model(&self.path, forced)?;
+        self.apply_model_info(&model, forced || cpu_fallback);
         *self.model.lock().unwrap_or_else(|error| error.into_inner()) = Some(model.clone());
         Ok(model)
+    }
+
+    /// Refresh the capability snapshot after a load or a CPU fallback.
+    fn apply_model_info(&self, model: &Model, cpu_only: bool) {
+        let (backend, device, can_stream) = if cpu_only {
+            (SttBackend::Cpu, "cpu".to_string(), false)
+        } else {
+            let device = model.device().ok();
+            let backend = match device.as_ref().map(|device| device.device_type) {
+                Some(DeviceType::Gpu | DeviceType::Igpu) => SttBackend::Gpu,
+                _ => SttBackend::Cpu,
+            };
+            let device = device
+                .map(|device| device.name)
+                .unwrap_or_else(|| backend.label().to_string());
+            let can_stream = backend == SttBackend::Gpu
+                && model
+                    .capabilities()
+                    .map(|capabilities| capabilities.supports_streaming)
+                    .unwrap_or(false);
+            (backend, device, can_stream)
+        };
+        if backend == SttBackend::Cpu {
+            // Never retry Vulkan after a CPU-only load or a runtime fault.
+            self.force_cpu.store(true, Ordering::SeqCst);
+        }
+        *self
+            .backend
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = backend;
+        *self
+            .device
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = device;
+        self.can_stream.store(can_stream, Ordering::Relaxed);
     }
 
     /// Drop the weights. A turn already holding a `Model` clone keeps them
@@ -180,7 +254,7 @@ impl SttService {
     /// Warm the model and its stream graph without opening a capture.
     pub fn warm(&self) -> Result<()> {
         let model = self.ensure_model()?;
-        if self.can_stream {
+        if self.can_stream() {
             let mut session = model.session()?;
             let options = stream_options();
             if let Ok(mut stream) = session.stream(&run_options(&Vocabulary::default()), &options) {
@@ -234,6 +308,16 @@ impl SttService {
     }
 
     pub fn transcribe_pcm(&self, samples: &[f32], vocabulary: &Vocabulary) -> Result<String> {
+        match self.transcribe_pcm_once(samples, vocabulary) {
+            Err(error) if gpu_fault(&error) && self.fall_back_to_cpu() => {
+                log::warn!("Parakeet GPU transcription failed ({error:#}); retrying on CPU");
+                self.transcribe_pcm_once(samples, vocabulary)
+            }
+            result => result,
+        }
+    }
+
+    fn transcribe_pcm_once(&self, samples: &[f32], vocabulary: &Vocabulary) -> Result<String> {
         let model = self.ensure_model()?;
         let mut session = model.session().context("Parakeet session")?;
         let clip = pad_clip(samples.to_vec());
@@ -244,11 +328,13 @@ impl SttService {
     }
 
     /// Start one turn. The thread owns its session/stream and sends partials
-    /// and the final to `events`. The caller's complete PCM stays in
-    /// `LiveSession` for the offline fallback.
+    /// and the final to `events`; `outcomes` also carries the text to the
+    /// live session, which joins turns into one dictation. The caller's
+    /// complete PCM stays in `LiveSession` for the offline fallback.
     pub fn start_turn(
         self: &Arc<Self>,
         events: UnboundedSender<LiveEvent>,
+        outcomes: mpsc::Sender<TurnOutcome>,
         turn_id: String,
         vocabulary: Vocabulary,
     ) -> Result<TurnHandle> {
@@ -257,7 +343,7 @@ impl SttService {
         let thread_id = turn_id.clone();
         let thread = thread::Builder::new()
             .name("stark-parakeet-turn".to_string())
-            .spawn(move || run_turn(stt, rx, events, thread_id, vocabulary))
+            .spawn(move || run_turn(stt, rx, events, outcomes, thread_id, vocabulary))
             .context("failed to spawn Parakeet turn")?;
         Ok(TurnHandle {
             turn_id,
@@ -265,6 +351,14 @@ impl SttService {
             thread: Some(thread),
         })
     }
+}
+
+/// A finished turn's text, sent back to the live session so pauses and the
+/// 30 s turn cap do not end the whole dictation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TurnOutcome {
+    pub turn_id: String,
+    pub text: String,
 }
 
 pub struct TurnHandle {
@@ -289,19 +383,17 @@ impl TurnHandle {
         }
     }
 
-    /// Finish with the complete turn PCM and wait for the final event.
+    /// Finish with the complete turn PCM. The join handle is detached:
+    /// Parakeet may be wedged on a GPU, and the session must keep streaming
+    /// and honour its own deadline rather than blocking on one turn.
     pub fn finish(mut self, clip: Vec<f32>) {
         let _ = self.tx.send(TurnCommand::Finish(clip));
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        self.thread.take();
     }
 
     pub fn cancel(mut self) {
         let _ = self.tx.send(TurnCommand::Cancel);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        self.thread.take();
     }
 }
 
@@ -309,7 +401,7 @@ impl Drop for TurnHandle {
     fn drop(&mut self) {
         if let Some(thread) = self.thread.take() {
             let _ = self.tx.send(TurnCommand::Cancel);
-            let _ = thread.join();
+            drop(thread);
         }
     }
 }
@@ -324,6 +416,7 @@ fn run_turn(
     stt: Arc<SttService>,
     rx: Receiver<TurnCommand>,
     events: UnboundedSender<LiveEvent>,
+    outcomes: mpsc::Sender<TurnOutcome>,
     turn_id: String,
     vocabulary: Vocabulary,
 ) {
@@ -368,11 +461,12 @@ fn run_turn(
     };
     if !text.is_empty() {
         let _ = events.send(LiveEvent::TurnFinal {
-            turn_id,
-            text,
+            turn_id: turn_id.clone(),
+            text: text.clone(),
             duration_ms: started.elapsed().as_millis() as u64,
         });
     }
+    let _ = outcomes.send(TurnOutcome { turn_id, text });
 }
 
 enum TurnResult {
@@ -418,6 +512,9 @@ fn stream_turn(
                 }
                 if let Err(error) = stream.feed(&out) {
                     log::warn!("Parakeet feed failed: {error}");
+                    if gpu_fault_text(&error.to_string()) {
+                        stt.fall_back_to_cpu();
+                    }
                     drain_to_finish(rx, collected);
                     return TurnResult::Fallback;
                 }
@@ -443,12 +540,18 @@ fn stream_turn(
                 if !out.is_empty() {
                     if let Err(error) = stream.feed(&out) {
                         log::warn!("Parakeet final feed failed: {error}");
+                        if gpu_fault_text(&error.to_string()) {
+                            stt.fall_back_to_cpu();
+                        }
                         return TurnResult::Fallback;
                     }
                     cap.note_sent(out.len());
                 }
                 if let Err(error) = stream.finalize() {
                     log::warn!("Parakeet finalize failed: {error}");
+                    if gpu_fault_text(&error.to_string()) {
+                        stt.fall_back_to_cpu();
+                    }
                     return TurnResult::Fallback;
                 }
                 let text = stream.text().full.trim().to_string();
@@ -542,25 +645,54 @@ fn model_path(models_dir: &Path) -> Result<PathBuf> {
     })
 }
 
-fn load_model(path: &Path) -> Result<Model> {
+fn load_model(path: &Path, force_cpu: bool) -> Result<(Model, bool)> {
+    let cpu = || {
+        Model::load_with(
+            path,
+            &ModelOptions {
+                backend: Backend::Cpu,
+                ..ModelOptions::default()
+            },
+        )
+        .with_context(|| format!("cannot load Parakeet model {}", path.display()))
+    };
+    if force_cpu {
+        return cpu().map(|model| (model, true));
+    }
     let auto = ModelOptions::default();
     match Model::load_with(path, &auto) {
-        Ok(model) => Ok(model),
+        Ok(model) => Ok((model, false)),
         Err(error) => {
             log::warn!(
                 "Parakeet auto backend failed ({error}); retrying on CPU: {}",
                 path.display()
             );
-            Model::load_with(
-                path,
-                &ModelOptions {
-                    backend: Backend::Cpu,
-                    ..ModelOptions::default()
-                },
-            )
-            .with_context(|| format!("cannot load Parakeet model {}", path.display()))
+            cpu().map(|model| (model, true))
         }
     }
+}
+
+/// Whether an engine error looks like a Vulkan/GPU fault worth a sticky CPU
+/// fallback. Ordinary decode or coverage errors keep the GPU in service.
+fn gpu_fault(error: &anyhow::Error) -> bool {
+    gpu_fault_text(&format!("{error:#}"))
+}
+
+fn gpu_fault_text(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    [
+        "vulkan",
+        "gpu",
+        "device lost",
+        "device removed",
+        "out of device memory",
+        "device memory",
+        "driver",
+        "vk_error",
+        "vkresult",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
 }
 
 fn run_options(vocabulary: &Vocabulary) -> RunOptions {
@@ -576,6 +708,7 @@ fn run_options(vocabulary: &Vocabulary) -> RunOptions {
             ParakeetVocabularyOptions {
                 boost: Some(bias.boost),
                 sounds_like: bias.sounds_like,
+                contextual_terms: bias.contextual_terms,
             },
         ));
     }
@@ -629,6 +762,15 @@ mod tests {
     }
 
     #[test]
+    fn gpu_faults_are_recognized_but_decode_errors_keep_the_gpu() {
+        assert!(gpu_fault_text("Vulkan device lost"));
+        assert!(gpu_fault_text("out of device memory"));
+        assert!(gpu_fault_text("vkResult: ERROR_DEVICE_LOST"));
+        assert!(!gpu_fault_text("the stream lost its opening word"));
+        assert!(!gpu_fault_text("Parakeet returned no text"));
+    }
+
+    #[test]
     fn vocabulary_reaches_the_parakeet_run_extension() {
         let vocabulary = Vocabulary {
             entries: vec![
@@ -650,6 +792,7 @@ mod tests {
         };
         assert_eq!(bias.boost, Some(4.0));
         assert_eq!(bias.sounds_like, [(0, "open code".to_string())]);
+        assert!(bias.contextual_terms.is_empty());
     }
 
     #[test]

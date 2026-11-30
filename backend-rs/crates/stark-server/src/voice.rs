@@ -1,6 +1,7 @@
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{Multipart, State};
@@ -21,6 +22,9 @@ use crate::ServerState;
 const MAX_TTS_TEXT: usize = 4000;
 const TTS_CACHE_MAX_AGE_SECS: u64 = 7 * 24 * 3600;
 const TTS_CACHE_MAX_FILES: usize = 200;
+/// File transcription is bounded at the HTTP layer. A cold CPU fallback on a
+/// long clip can take tens of seconds; a wedged GPU must not hold the request.
+const TRANSCRIBE_TIMEOUT: Duration = Duration::from_secs(180);
 
 pub struct VoiceRuntime {
     models_dir: PathBuf,
@@ -360,7 +364,10 @@ pub async fn voice_status_handler(State(state): State<ServerState>) -> Json<Valu
         .as_ref()
         .map(|stt| stt.backend_label())
         .unwrap_or("unloaded");
-    let device = stt.as_ref().map(|stt| stt.device()).unwrap_or("unloaded");
+    let device = stt
+        .as_ref()
+        .map(|stt| stt.device())
+        .unwrap_or("unloaded".to_string());
     let loaded = stt.as_ref().is_some_and(|stt| stt.is_loaded());
     let vad = stt.as_ref().is_some_and(|stt| stt.vad_installed());
     Json(json!({
@@ -464,22 +471,33 @@ pub async fn transcribe_handler(
         return unavailable(&format!("cannot store upload: {error}"));
     }
     let path = temp.clone();
-    let result = tokio::task::spawn_blocking(move || stt.transcribe_file(&path, &vocabulary)).await;
+    // A wedged decode must not hold an HTTP request forever. The blocking
+    // task is detached on timeout; it frees its model session when Parakeet
+    // eventually returns, and later requests can still start their own.
+    let outcome = tokio::time::timeout(
+        TRANSCRIBE_TIMEOUT,
+        tokio::task::spawn_blocking(move || stt.transcribe_file(&path, &vocabulary)),
+    )
+    .await;
     let _ = tokio::fs::remove_file(&temp).await;
-    match result {
-        Ok(Ok(Some(text))) if !text.trim().is_empty() => {
+    match outcome {
+        Ok(Ok(Ok(Some(text)))) if !text.trim().is_empty() => {
             Json(json!({"text": text.trim(), "engine": "parakeet"})).into_response()
         }
-        Ok(Ok(Some(_))) => error_json(
+        Ok(Ok(Ok(Some(_)))) => error_json(
             StatusCode::UNPROCESSABLE_ENTITY,
             "Parakeet could not transcribe the audio (empty result)",
         ),
-        Ok(Ok(None)) => error_json(
+        Ok(Ok(Ok(None))) => error_json(
             StatusCode::UNPROCESSABLE_ENTITY,
             "No speech detected in the audio",
         ),
-        Ok(Err(error)) => unavailable(&format!("Parakeet ASR unavailable: {error:#}")),
-        Err(error) => unavailable(&format!("Transcription task failed: {error}")),
+        Ok(Ok(Err(error))) => unavailable(&format!("Parakeet ASR unavailable: {error:#}")),
+        Ok(Err(error)) => unavailable(&format!("Transcription task failed: {error}")),
+        Err(_) => error_json(
+            StatusCode::GATEWAY_TIMEOUT,
+            "Parakeet transcription timed out; try a shorter clip",
+        ),
     }
 }
 

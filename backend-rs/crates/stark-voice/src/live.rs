@@ -8,18 +8,19 @@
 
 #![cfg_attr(not(feature = "stt"), allow(dead_code, unused_imports))]
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use tokio::sync::mpsc::UnboundedSender;
 use uuid::Uuid;
 
 #[cfg(feature = "stt")]
-use crate::stt::{SpeechFrames, TurnHandle};
+use crate::stt::{SpeechFrames, TurnHandle, TurnOutcome};
 use crate::stt::{SttService, Vocabulary};
 
 pub const LIVE_SAMPLE_RATE: u32 = 16_000;
@@ -33,6 +34,14 @@ const PRE_ROLL_FRAMES: usize = 45;
 const MIN_SPEECH_MS: u64 = 160;
 const ENDPOINT_MS: u64 = 1_200;
 const MAX_TURN_MS: u64 = 30_000;
+/// A turn that has been handed to Parakeet with its complete clip should
+/// answer well inside this. When it does not, the dictation keeps going and
+/// the turn is written off instead of blocking every later turn.
+const TURN_FINAL_DEADLINE: Duration = Duration::from_secs(20);
+/// After `session.stop`, only this long is spent waiting for outstanding
+/// turns. The app's own finalize timeout is longer, so it still receives
+/// `session.final` with whatever was heard rather than timing out first.
+const SESSION_FINAL_DEADLINE: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
 pub enum LiveEvent {
@@ -49,10 +58,20 @@ pub enum LiveEvent {
         text: String,
         duration_ms: u64,
     },
+    /// The whole dictation, after `session.stop`. `TurnFinal` events are
+    /// per-turn previews; this is the text the app commits.
+    SessionFinal {
+        text: String,
+        duration_ms: u64,
+    },
     /// The turn ended with no speech worth transcribing (level gate, Silero).
     /// The client clears its interim bubble but keeps the capture running.
     TurnDiscarded {
         turn_id: String,
+    },
+    /// Non-fatal: the session continues, but the client should surface it.
+    Warning {
+        message: String,
     },
     Error {
         message: String,
@@ -94,6 +113,7 @@ pub struct LiveSession {
     audio_tx: SyncSender<Command>,
     worker: Option<JoinHandle<()>>,
     model: String,
+    stop: Arc<AtomicBool>,
 }
 
 #[cfg(feature = "stt")]
@@ -104,16 +124,30 @@ impl LiveSession {
         vocabulary: Vocabulary,
     ) -> Result<Self> {
         let (audio_tx, audio_rx) = mpsc::sync_channel::<Command>(MAX_AUDIO_QUEUE);
+        let (outcomes_tx, outcomes_rx) = mpsc::channel();
         let model = stt.model_name().to_string();
         let vocabulary = vocabulary.sanitized();
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = stop.clone();
         let worker = thread::Builder::new()
             .name("stark-live-parakeet".to_string())
-            .spawn(move || run_session(stt, audio_rx, events, vocabulary))
+            .spawn(move || {
+                run_session(
+                    stt,
+                    audio_rx,
+                    events,
+                    vocabulary,
+                    outcomes_tx,
+                    outcomes_rx,
+                    worker_stop,
+                )
+            })
             .context("failed to spawn live STT worker")?;
         Ok(Self {
             audio_tx,
             worker: Some(worker),
             model,
+            stop,
         })
     }
 
@@ -136,6 +170,9 @@ impl LiveSession {
     }
 
     pub fn stop(&mut self) {
+        // The flag is honoured even when the audio queue is full, so `stop`
+        // can never miss its command and join forever.
+        self.stop.store(true, Ordering::Relaxed);
         let _ = self.audio_tx.try_send(Command::Stop);
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -166,17 +203,56 @@ fn run_session(
     audio_rx: mpsc::Receiver<Command>,
     events: UnboundedSender<LiveEvent>,
     vocabulary: Vocabulary,
+    outcomes_tx: mpsc::Sender<TurnOutcome>,
+    outcomes_rx: mpsc::Receiver<TurnOutcome>,
+    stop: Arc<AtomicBool>,
 ) {
+    let started = Instant::now();
+    let mut session_text = String::new();
     let mut speech = SpeechFrames::default();
     let mut pre_roll: VecDeque<Vec<f32>> = VecDeque::new();
     let mut turn: Option<ActiveTurn> = None;
+    // Turns handed to Parakeet whose text has not come back yet. The value is
+    // the instant the turn is considered stalled, so one wedged decode cannot
+    // hold the whole dictation hostage.
+    let mut pending: HashMap<String, Instant> = HashMap::new();
+    // Stalled turns whose late text must be dropped instead of appended after
+    // a later turn (or after `session.final`).
+    let mut abandoned: HashSet<String> = HashSet::new();
 
     loop {
+        drain_outcomes(
+            &outcomes_rx,
+            &mut session_text,
+            &mut pending,
+            &mut abandoned,
+        );
+        expire_stalled(&mut pending, &mut abandoned, &events);
+        if stop.load(Ordering::Relaxed) {
+            finalize_session(
+                &stt,
+                &events,
+                &outcomes_rx,
+                started,
+                &mut turn,
+                &mut session_text,
+                &mut pending,
+                &mut abandoned,
+            );
+            break;
+        }
         match audio_rx.recv_timeout(POLL_INTERVAL) {
             Ok(Command::Stop) => {
-                if let Some(active) = turn.take() {
-                    finish_turn(active, &stt, &events);
-                }
+                finalize_session(
+                    &stt,
+                    &events,
+                    &outcomes_rx,
+                    started,
+                    &mut turn,
+                    &mut session_text,
+                    &mut pending,
+                    &mut abandoned,
+                );
                 break;
             }
             Ok(Command::Audio(frame)) => {
@@ -197,7 +273,7 @@ fn run_session(
                     }
                     if !active.handle.feed(frame.clone()) && !active.queue_full_warned {
                         active.queue_full_warned = true;
-                        let _ = events.send(LiveEvent::Error {
+                        let _ = events.send(LiveEvent::Warning {
                             message:
                                 "Parakeet turn queue is full; the final will use the full clip"
                                     .to_string(),
@@ -207,7 +283,9 @@ fn run_session(
                         active.silence_ms >= ENDPOINT_MS && active.speech_ms >= MIN_SPEECH_MS;
                     if endpoint || active.total_ms >= MAX_TURN_MS {
                         let active = turn.take().unwrap();
-                        finish_turn(active, &stt, &events);
+                        if let Some(turn_id) = finish_turn(active, &stt, &events) {
+                            pending.insert(turn_id, Instant::now() + TURN_FINAL_DEADLINE);
+                        }
                         // The pre-roll belongs to the next utterance, not the
                         // tail of the one that just ended. Queued audio after
                         // the endpoint refills it with silence.
@@ -215,16 +293,20 @@ fn run_session(
                     }
                 } else if voiced {
                     let turn_id = Uuid::new_v4().to_string();
-                    let handle =
-                        match stt.start_turn(events.clone(), turn_id.clone(), vocabulary.clone()) {
-                            Ok(handle) => handle,
-                            Err(error) => {
-                                let _ = events.send(LiveEvent::Error {
-                                    message: format!("cannot start Parakeet turn: {error:#}"),
-                                });
-                                continue;
-                            }
-                        };
+                    let handle = match stt.start_turn(
+                        events.clone(),
+                        outcomes_tx.clone(),
+                        turn_id.clone(),
+                        vocabulary.clone(),
+                    ) {
+                        Ok(handle) => handle,
+                        Err(error) => {
+                            let _ = events.send(LiveEvent::Warning {
+                                message: format!("cannot start Parakeet turn: {error:#}"),
+                            });
+                            continue;
+                        }
+                    };
                     let mut pcm = Vec::new();
                     let mut speech_ms = 0;
                     let mut total_ms = 0;
@@ -237,7 +319,7 @@ fn run_session(
                     }
                     pcm.extend_from_slice(&frame);
                     if !handle.feed(frame.clone()) {
-                        let _ = events.send(LiveEvent::Error {
+                        let _ = events.send(LiveEvent::Warning {
                             message: "Parakeet turn queue is full".to_string(),
                         });
                     }
@@ -263,23 +345,149 @@ fn run_session(
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                finalize_session(
+                    &stt,
+                    &events,
+                    &outcomes_rx,
+                    started,
+                    &mut turn,
+                    &mut session_text,
+                    &mut pending,
+                    &mut abandoned,
+                );
+                break;
+            }
         }
     }
 }
 
+/// Finish the open turn, wait a bounded time for every outstanding turn, then
+/// emit the one final the app commits. A slow CPU still gets its text; a
+/// wedged GPU gets a warning and the words already heard.
 #[cfg(feature = "stt")]
-fn finish_turn(active: ActiveTurn, stt: &Arc<SttService>, events: &UnboundedSender<LiveEvent>) {
-    if !stt.accepts_speech(&active.pcm) {
-        let turn_id = active.handle.turn_id().to_string();
+#[allow(clippy::too_many_arguments)]
+fn finalize_session(
+    stt: &Arc<SttService>,
+    events: &UnboundedSender<LiveEvent>,
+    outcomes_rx: &mpsc::Receiver<TurnOutcome>,
+    started: Instant,
+    turn: &mut Option<ActiveTurn>,
+    session_text: &mut String,
+    pending: &mut HashMap<String, Instant>,
+    abandoned: &mut HashSet<String>,
+) {
+    if let Some(active) = turn.take()
+        && let Some(turn_id) = finish_turn(active, stt, events)
+    {
+        pending.insert(turn_id, Instant::now() + TURN_FINAL_DEADLINE);
+    }
+    let deadline = Instant::now() + SESSION_FINAL_DEADLINE;
+    loop {
+        drain_outcomes(outcomes_rx, session_text, pending, abandoned);
+        expire_stalled(pending, abandoned, events);
+        if pending.is_empty() {
+            break;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            let _ = events.send(LiveEvent::Warning {
+                message: "dictation finish timed out; keeping the words heard so far".to_string(),
+            });
+            break;
+        }
+        match outcomes_rx.recv_timeout((deadline - now).min(POLL_INTERVAL)) {
+            Ok(outcome) => accept_outcome(outcome, session_text, pending, abandoned),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let _ = events.send(LiveEvent::SessionFinal {
+        text: std::mem::take(session_text),
+        duration_ms: started.elapsed().as_millis() as u64,
+    });
+}
+
+/// Write off turns that have not answered within [`TURN_FINAL_DEADLINE`].
+/// Their late outcomes are ignored, so the joined dictation stays in order.
+#[cfg(feature = "stt")]
+fn expire_stalled(
+    pending: &mut HashMap<String, Instant>,
+    abandoned: &mut HashSet<String>,
+    events: &UnboundedSender<LiveEvent>,
+) {
+    let now = Instant::now();
+    let stalled: Vec<String> = pending
+        .iter()
+        .filter(|(_, deadline)| **deadline <= now)
+        .map(|(turn_id, _)| turn_id.clone())
+        .collect();
+    for turn_id in stalled {
+        pending.remove(&turn_id);
+        abandoned.insert(turn_id);
+        let _ = events.send(LiveEvent::Warning {
+            message: "a dictation turn took too long; continuing without it".to_string(),
+        });
+    }
+}
+
+#[cfg(feature = "stt")]
+fn finish_turn(
+    active: ActiveTurn,
+    stt: &Arc<SttService>,
+    events: &UnboundedSender<LiveEvent>,
+) -> Option<String> {
+    let ActiveTurn { handle, pcm, .. } = active;
+    let turn_id = handle.turn_id().to_string();
+    if !stt.accepts_speech(&pcm) {
         // Stop any stream already running on this turn before the client
         // clears the interim bubble, so a late partial cannot resurrect it.
-        active.handle.cancel();
+        handle.cancel();
         let _ = events.send(LiveEvent::TurnDiscarded { turn_id });
+        return None;
+    }
+    handle.finish(pcm);
+    Some(turn_id)
+}
+
+#[cfg(feature = "stt")]
+fn drain_outcomes(
+    rx: &mpsc::Receiver<TurnOutcome>,
+    session: &mut String,
+    pending: &mut HashMap<String, Instant>,
+    abandoned: &mut HashSet<String>,
+) {
+    while let Ok(outcome) = rx.try_recv() {
+        accept_outcome(outcome, session, pending, abandoned);
+    }
+}
+
+#[cfg(feature = "stt")]
+fn accept_outcome(
+    outcome: TurnOutcome,
+    session: &mut String,
+    pending: &mut HashMap<String, Instant>,
+    abandoned: &mut HashSet<String>,
+) {
+    pending.remove(&outcome.turn_id);
+    if abandoned.remove(&outcome.turn_id) {
         return;
     }
-    let clip = active.pcm.clone();
-    active.handle.finish(clip);
+    append_turn(session, &outcome.text);
+}
+
+/// Join one turn into the dictation. Hex commits one transcript for the whole
+/// hold; Stark used to stop at the first turn, so a pause or the 30 s turn cap
+/// dropped everything after it.
+fn append_turn(session: &mut String, text: &str) {
+    let text = text.trim();
+    if text.is_empty() {
+        return;
+    }
+    if !session.is_empty() && !session.chars().next_back().is_some_and(char::is_whitespace) {
+        session.push(' ');
+    }
+    session.push_str(text);
 }
 
 #[cfg(feature = "stt")]
@@ -290,4 +498,77 @@ fn rms(samples: &[f32]) -> f32 {
     (samples.iter().map(|sample| sample * sample).sum::<f32>() / samples.len() as f32)
         .sqrt()
         .clamp(0.0, 1.0)
+}
+
+#[cfg(all(test, feature = "stt"))]
+mod tests {
+    use super::{LiveEvent, accept_outcome, append_turn, expire_stalled};
+    use crate::stt::TurnOutcome;
+    use std::collections::{HashMap, HashSet};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn turns_join_with_one_space_and_keep_punctuation() {
+        let mut session = String::new();
+        append_turn(&mut session, "So basically we got to go.");
+        append_turn(&mut session, "  do some work.  ");
+        append_turn(&mut session, "");
+        assert_eq!(session, "So basically we got to go. do some work.");
+    }
+
+    #[test]
+    fn a_new_session_starts_without_a_leading_space() {
+        let mut session = String::new();
+        append_turn(&mut session, "Hello");
+        assert_eq!(session, "Hello");
+    }
+
+    #[test]
+    fn stalled_turns_expire_only_after_their_deadline() {
+        let now = Instant::now();
+        let mut pending = HashMap::from([
+            (
+                "late".to_string(),
+                now.checked_sub(Duration::from_millis(1)).unwrap_or(now),
+            ),
+            ("fresh".to_string(), now + Duration::from_secs(30)),
+        ]);
+        let mut abandoned = HashSet::new();
+        let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        expire_stalled(&mut pending, &mut abandoned, &events);
+        assert_eq!(pending.len(), 1);
+        assert!(pending.contains_key("fresh"));
+        assert!(abandoned.contains("late"));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(LiveEvent::Warning { message }) if message.contains("took too long")
+        ));
+    }
+
+    #[test]
+    fn late_text_from_a_stalled_turn_is_dropped() {
+        let mut session = String::new();
+        let mut pending = HashMap::from([("late".to_string(), Instant::now())]);
+        let mut abandoned = HashSet::from(["late".to_string()]);
+        accept_outcome(
+            TurnOutcome {
+                turn_id: "late".to_string(),
+                text: "ghost".to_string(),
+            },
+            &mut session,
+            &mut pending,
+            &mut abandoned,
+        );
+        assert!(session.is_empty(), "a written-off turn cannot come back");
+        accept_outcome(
+            TurnOutcome {
+                turn_id: "next".to_string(),
+                text: "hello".to_string(),
+            },
+            &mut session,
+            &mut pending,
+            &mut abandoned,
+        );
+        assert_eq!(session, "hello");
+    }
 }

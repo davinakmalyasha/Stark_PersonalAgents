@@ -137,6 +137,27 @@ Data lives in `%LOCALAPPDATA%\StarkRune\data` (override with
 `STARK_HARNESS_ROOT`). The installer preserves it across updates and
 uninstalls. The old Tauri app and `D:\StarkData` are not touched.
 
+## Linux and macOS packages
+
+Linux and macOS use the same `current.json` + `app/<version>` layout, so the
+launcher and rollback rules are unchanged. The platform package scripts are
+build gates today; neither platform has a master update feed yet.
+
+- **Linux:** `desktop-rune/packaging/package-linux.sh` builds the Rune UI with
+  the `dbus` tray/theme feature and the CPU STT server. The tarball includes
+  `install.sh` (per-user `~/.local` install) and `install-voice.sh` (pinned
+  Parakeet + Silero models). Data lives in
+  `$XDG_DATA_HOME/StarkRune/data`, or `~/.local/share/StarkRune/data`.
+- **macOS:** `desktop-rune/packaging/package-macos.sh` builds `Stark.app` with
+  the Metal backend, microphone usage text, hardened-runtime entitlements and
+  a DMG. Set `MACOS_SIGN_IDENTITY` for Developer ID signing; notarization
+  runs when `APPLE_ID`, `APPLE_TEAM_ID` and `APPLE_APP_PASSWORD` are present.
+  Data lives in `~/Library/Application Support/StarkRune/data`.
+- **Web/PWA:** the Linux server artifact includes `web/` beside the server.
+  `stark-server` serves it same-origin; browser dictation needs the optional
+  Parakeet/Silero models installed under `<harness_root>/models` (the deploy
+  script prints the one-time command when they are missing).
+
 ## Verify a release
 
 ```bash

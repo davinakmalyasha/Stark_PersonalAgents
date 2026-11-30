@@ -346,7 +346,14 @@ mod native {
 
     fn resolve_url(url: &str) -> Result<PathBuf, String> {
         if let Some(path) = url.strip_prefix("file://") {
-            let path = path.trim_start_matches('/');
+            // Windows file URLs are `file:///C:/...`; Unix file URLs are
+            // `file:///tmp/...`. Only Windows keeps a drive letter after the
+            // slash, so only Windows drops it.
+            let path = if cfg!(windows) {
+                path.trim_start_matches('/')
+            } else {
+                path
+            };
             let path = PathBuf::from(percent_decode(path));
             if path.is_file() {
                 return Ok(path);

@@ -144,7 +144,7 @@ jobs:
           ssh $SSH_OPTS "$VPS_USER@$VPS_HOST" "rm -rf $DIR && mkdir -p $DIR"
           scp -i "$HOME/.ssh/id_ed25519" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -P "$VPS_PORT" \
             artifact/stark-linux-x86_64.tar.gz "$VPS_USER@$VPS_HOST:$DIR/stark-linux-x86_64.tar.gz"
-          for name in deploy-vps.sh verify-cloud.sh restore-drill.sh; do
+          for name in deploy-vps.sh verify-cloud.sh restore-drill.sh install-voice-linux.sh; do
             scp -i "$HOME/.ssh/id_ed25519" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -P "$VPS_PORT" \
               "scripts/$name" "$VPS_USER@$VPS_HOST:$DIR/$name"
           done

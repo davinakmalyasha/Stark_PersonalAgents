@@ -17,6 +17,10 @@ stark-kit = { path = "../stark-kit" }
 serde = { version = "1", features = ["derive"] }
 chrono = { version = "0.4", features = ["clock", "wasmbind"] }
 serde_json = "1"
+regex = "1"
+# Hex's anti-aliased FFT resampler, shared by native capture and the browser
+# AudioContext capture (48k/44.1k -> 16k).
+rubato = "5.0.1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cpal = "0.18"
@@ -30,7 +34,6 @@ base64 = "0.22"
 # `/api/voice/ws` (the pre-rewrite split). Pure Rust, works on GNU + MSVC.
 tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
 # Hex's anti-aliased FFT resampler for 48k microphone blocks.
-rubato = "5.0.1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
@@ -38,12 +41,23 @@ wasm-bindgen = "=0.2.129"
 wasm-bindgen-futures = "=0.4.79"
 js-sys = "=0.3.106"
 web-sys = { version = "=0.3.106", features = [
+    "AudioBuffer",
+    "AudioContext",
+    "AudioDestinationNode",
+    "AudioNode",
+    "AudioParam",
+    "AudioProcessingEvent",
+    "BinaryType",
     "Blob",
+    "CloseEvent",
     "Document",
     "Element",
+    "Event",
+    "EventTarget",
     "File",
     "FileList",
     "FormData",
+    "GainNode",
     "Headers",
     "History",
     "HtmlAnchorElement",
@@ -52,6 +66,13 @@ web-sys = { version = "=0.3.106", features = [
     "HtmlMediaElement",
     "HtmlInputElement",
     "Location",
+    "MediaDevices",
+    "MediaStream",
+    "MediaStreamAudioSourceNode",
+    "MediaStreamConstraints",
+    "MediaStreamTrack",
+    "MessageEvent",
+    "Navigator",
     "Node",
     "Request",
     "RequestInit",
@@ -59,8 +80,10 @@ web-sys = { version = "=0.3.106", features = [
     "Response",
     "ReadableStream",
     "ReadableStreamDefaultReader",
+    "ScriptProcessorNode",
     "Storage",
     "Url",
+    "WebSocket",
     "Window",
 ] }
 
@@ -73,6 +96,12 @@ default = ["native-file-dialog"]
 rune-real = ["dep:rune", "dep:rune-kit", "dep:rune-mermaid"]
 # Weak dependency feature: only reaches Rune when `rune-real` is on.
 native-file-dialog = ["rune?/native-file-dialog"]
+# Linux desktop: tray, theme and global shortcuts through the desktop portal;
+# scalable SVG icons. (Accessibility is a later opt-in; it pulls a separate
+# accesskit-unix dependency set.)
+linux-desktop = ["rune?/dbus", "rune?/svg"]
+# macOS desktop: Rune's native Metal backend and SVG icons.
+macos-desktop = ["rune?/metal-backend", "rune?/svg"]
 
 [dependencies.rune]
 path = "../../vendor/rune/crates/rune"

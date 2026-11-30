@@ -1658,11 +1658,16 @@ impl RuneTranscriptState {
     }
 
     /// `workspaceKind` sent with the chat run command (deterministic routing).
+    /// `_general` is Main and routes to the Orchestrator; `_personal` is the
+    /// General-agent room. A real project path sends no kind so the backend
+    /// infers Developer from the workspace.
     pub fn workspace_kind(&self) -> String {
         match self.workspace_id.as_str() {
             "_house" => "house".to_string(),
             "_personal" => "personal".to_string(),
-            _ => "general".to_string(),
+            "_dfd" => "dfd".to_string(),
+            "_general" => "orchestrator".to_string(),
+            _ => String::new(),
         }
     }
 }
@@ -7105,6 +7110,22 @@ pub fn run_headless_or_windowed(extra_args: Vec<String>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn workspace_kind_routes_main_to_orchestrator() {
+        use super::*;
+        let mut thread = RuneTranscriptState::screenshot();
+        for (workspace, expected) in [
+            ("_general", "orchestrator"),
+            ("_personal", "personal"),
+            ("_house", "house"),
+            ("_dfd", "dfd"),
+            ("proj-4ceria", ""),
+        ] {
+            thread.workspace_id = workspace.to_string();
+            assert_eq!(thread.workspace_kind(), expected, "{workspace}");
+        }
+    }
+
     #[test]
     fn usage_totals_rebuild_from_history_rows() {
         use super::*;

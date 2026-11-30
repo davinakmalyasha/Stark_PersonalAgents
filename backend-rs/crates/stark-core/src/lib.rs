@@ -792,6 +792,15 @@ async fn run_agent_inner(
     {
         rollout_trace::record_system(&ctx.store, writer, &ctx.chat_id, update).await;
     }
+    // Snapshot the provider conversation BEFORE delivering the current prompt.
+    // Delivery records this prompt in the rollout; reading afterwards and then
+    // appending it again is what showed the model the same user message twice.
+    // OpenCode builds from the stored turns, then adds the new prompt once.
+    let rollout_lines = rollout
+        .as_ref()
+        .map(|writer| stark_store::rollout::read_rollout(writer.path()))
+        .unwrap_or_default();
+    let rollout_messages = rollout_trace::messages_from_rollout(&rollout_lines);
     let run_id = ctx
         .checkpoint
         .as_ref()
@@ -842,11 +851,6 @@ async fn run_agent_inner(
         build_system_prompt(&ctx, &mode, code_mode_instructions.initial.as_deref()).await;
     let mut messages = vec![ChatMessage::system(system_prompt)];
     // Rollout is canonical when present; legacy JSONL/SQLite is the fallback.
-    let rollout_lines = rollout
-        .as_ref()
-        .map(|writer| stark_store::rollout::read_rollout(writer.path()))
-        .unwrap_or_default();
-    let rollout_messages = rollout_trace::messages_from_rollout(&rollout_lines);
     if !rollout_messages.is_empty() {
         messages.extend(rollout_messages);
     } else if session_entries.is_empty() {

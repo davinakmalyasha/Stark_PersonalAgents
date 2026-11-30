@@ -261,6 +261,29 @@ fn route_agent(
     decision.agent
 }
 
+/// `_general` is the Main room and belongs to the Orchestrator. Older clients
+/// sent `workspace_kind: "general"`, which also persisted a built-in `general`
+/// agent on the chat; repair that on the next run without touching custom
+/// agents or an explicit pick.
+fn prefer_orchestrator_for_main(
+    registry: &AgentRegistry,
+    workspace_id: &str,
+    explicit_agent: bool,
+    is_root: bool,
+    agent: EffectiveAgent,
+) -> EffectiveAgent {
+    if is_root
+        && !explicit_agent
+        && workspace_id == "_general"
+        && agent.builtin
+        && agent.key.eq_ignore_ascii_case("general")
+        && let Some(orchestrator) = registry.get("orchestrator").cloned()
+    {
+        return orchestrator;
+    }
+    agent
+}
+
 /// Case-stable key for explicit workspace → agent pins.
 fn workspace_binding_key(path: &FsPath) -> String {
     let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
@@ -1349,6 +1372,13 @@ fn canvas_target(state: &ServerState, chat: &Value) -> Result<RunTarget, String>
             }
         }
     };
+    let agent = prefer_orchestrator_for_main(
+        &registry,
+        workspace_id,
+        false,
+        parent.trim().is_empty(),
+        agent,
+    );
     let mut effective = agent.clone();
     let model = chat["model"]
         .as_str()
@@ -1570,6 +1600,25 @@ Attached files:
     };
     let registry = agent_registry(state);
     let prior_chat = state.store.get_chat(&chat_id).await.ok().flatten();
+    let workspace_id = if !request.workspace_id.trim().is_empty() {
+        request.workspace_id.trim().to_string()
+    } else if let Ok(Some(existing)) = state.store.chat_workspace_id(&chat_id).await {
+        existing
+    } else if request
+        .workspace_kind
+        .trim()
+        .eq_ignore_ascii_case("personal")
+    {
+        // Direct General-agent chats live in the Personal virtual workspace so
+        // the sidebar's "General" mode lists them, separate from Main.
+        "_personal".to_string()
+    } else if request.workspace_path.trim().is_empty() {
+        "_general".to_string()
+    } else {
+        state
+            .store
+            .workspace_id_for_path(workspace.to_string_lossy().as_ref())
+    };
     let mut route_warning = None;
     let requested_agent = request.agent.trim();
     let agent = if !requested_agent.is_empty() {
@@ -1632,6 +1681,21 @@ Attached files:
             }
         }
     };
+    // Main is the Orchestrator room. A stale built-in `general` key (from the
+    // old `workspace_kind: "general"` client) is repaired without overriding
+    // an explicit pick, a custom agent, or a spawned child session.
+    let is_root = prior_chat
+        .as_ref()
+        .and_then(|chat| chat.get("parentChatId"))
+        .and_then(Value::as_str)
+        .is_none_or(|parent| parent.trim().is_empty());
+    let agent = prefer_orchestrator_for_main(
+        &registry,
+        &workspace_id,
+        !requested_agent.is_empty(),
+        is_root,
+        agent,
+    );
     let _ = state
         .store
         .record_audit(
@@ -1681,25 +1745,6 @@ Attached files:
     effective.model = model.clone();
     let effective = Arc::new(effective);
     let provider = state.provider_for(&effective);
-    let workspace_id = if !request.workspace_id.trim().is_empty() {
-        request.workspace_id.trim().to_string()
-    } else if let Ok(Some(existing)) = state.store.chat_workspace_id(&chat_id).await {
-        existing
-    } else if request
-        .workspace_kind
-        .trim()
-        .eq_ignore_ascii_case("personal")
-    {
-        // Direct General-agent chats live in the Personal virtual workspace so
-        // the sidebar's "General" mode lists them, separate from Main.
-        "_personal".to_string()
-    } else if request.workspace_path.trim().is_empty() {
-        "_general".to_string()
-    } else {
-        state
-            .store
-            .workspace_id_for_path(workspace.to_string_lossy().as_ref())
-    };
 
     let (tx, _) = broadcast::channel(RUN_EVENT_CAPACITY);
     let cancel = CancellationToken::new();
@@ -9383,6 +9428,15 @@ mod tests {
         let system = body["messages"][0]["content"].as_str().unwrap_or("");
         assert!(system.contains("# Code Mode"), "{system}");
         assert!(system.contains("tools.files_changed"), "{system}");
+        // The opening prompt is delivered once and sent to the provider once.
+        // A regression here showed the model the same user turn twice.
+        let opening_prompts = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] == "user" && message["content"] == "inspect")
+            .count();
+        assert_eq!(opening_prompts, 1, "{}", body["messages"]);
     }
 
     #[tokio::test]
@@ -10199,6 +10253,43 @@ mod tests {
             .expect("the opening prompt took its inbox id");
         assert_eq!(message["role"], "user");
         assert_eq!(message["content"], "hello inbox");
+        // Main (`_general`) is the Orchestrator room, even when an older
+        // client still sends workspace_kind "general".
+        let chat = state
+            .store
+            .get_chat("chat-opening")
+            .await
+            .unwrap()
+            .expect("chat persisted");
+        assert_eq!(chat["agentKey"], "orchestrator");
+    }
+
+    #[tokio::test]
+    async fn main_room_routes_to_orchestrator_but_keeps_explicit_general() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = group_test_state(dir.path(), "http://127.0.0.1:9".to_string()).await;
+        let registry = agent_registry(&state);
+        let general = registry.get("general").expect("built-in General").clone();
+        assert_eq!(
+            prefer_orchestrator_for_main(&registry, "_general", false, true, general.clone()).key,
+            "orchestrator",
+            "Main repairs a stale built-in General key"
+        );
+        assert_eq!(
+            prefer_orchestrator_for_main(&registry, "_general", true, true, general.clone()).key,
+            "general",
+            "an explicit pick is respected"
+        );
+        assert_eq!(
+            prefer_orchestrator_for_main(&registry, "_general", false, false, general.clone()).key,
+            "general",
+            "a spawned child keeps its agent"
+        );
+        assert_eq!(
+            prefer_orchestrator_for_main(&registry, "_personal", false, true, general).key,
+            "general",
+            "the Personal room still runs the General agent"
+        );
     }
 
     #[tokio::test]

@@ -230,13 +230,13 @@ impl VoiceBus {
             // levels with an honest note.
             let (pcm_tx, pcm_rx) =
                 std::sync::mpsc::sync_channel(crate::voice_audio::MAX_AUDIO_QUEUE);
-            let host = crate::rune_transcript::DEFAULT_API_HOST;
+            let host = crate::rune_transcript::api_host();
             let port = crate::rune_transcript::api_port();
             // The server owns Parakeet, so the saved vocabulary travels with
             // this capture's session start; a saved edit applies to the next
             // dictation. Post-processing stays in the app.
             let started = match crate::voice_ws::try_open(
-                host,
+                &host,
                 port,
                 &prefs.vocabulary,
                 prefs.vocabulary_boost,
@@ -422,7 +422,7 @@ impl VoiceBus {
     pub fn ensure_warmed() {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let host = crate::rune_transcript::DEFAULT_API_HOST.to_string();
+            let host = crate::rune_transcript::api_host();
             let port = crate::rune_transcript::api_port();
             std::thread::spawn(move || {
                 let _ = crate::transport::post_json_status(
@@ -448,7 +448,7 @@ impl VoiceBus {
     pub fn release_models() {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let host = crate::rune_transcript::DEFAULT_API_HOST.to_string();
+            let host = crate::rune_transcript::api_host();
             let port = crate::rune_transcript::api_port();
             std::thread::spawn(move || {
                 let _ = crate::transport::post_json_status(

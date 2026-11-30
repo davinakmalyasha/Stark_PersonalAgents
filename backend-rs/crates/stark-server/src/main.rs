@@ -87,6 +87,8 @@ struct ServerState {
     provider_health: Arc<Mutex<HashMap<String, String>>>,
     questions: Arc<QuestionBroker>,
     runs: Arc<RunManager>,
+    /// UI terminal sessions (separate from agents' background jobs).
+    terminals: Arc<stark_tools::ProcessManager>,
     /// Registry snapshot keyed by `ConfigStore::revision()`.
     registry_cache: RegistryCache,
     registry: WorkspaceRegistry,
@@ -617,6 +619,7 @@ async fn main() -> anyhow::Result<()> {
         provider_health: provider_health.clone(),
         questions: Arc::new(QuestionBroker::new()),
         runs: Arc::new(RunManager::from_env(Arc::new(command_ledger))),
+        terminals: Arc::new(stark_tools::ProcessManager::new()),
         registry_cache: Arc::new(Mutex::new(None)),
         registry: WorkspaceRegistry::new(&harness_root),
         groups: GroupStore::default_root(),
@@ -805,6 +808,10 @@ async fn main() -> anyhow::Result<()> {
             get(attachment_handler),
         )
         .route(
+            "/api/workspaces/{workspace_id}/chats/{chat_id}/attachments/{attachment_id}/preview",
+            get(attachment_preview_handler),
+        )
+        .route(
             "/api/workspaces/{workspace_id}/chats/{chat_id}/rewind",
             post(rewind_chat_handler),
         )
@@ -817,6 +824,11 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/steer", post(steer_handler))
         .route("/api/followup", post(follow_up_handler))
         .route("/api/inbox", get(inbox_handler))
+        .route("/api/terminal/start", post(terminal_start_handler))
+        .route("/api/terminal/output", get(terminal_output_handler))
+        .route("/api/terminal/input", post(terminal_input_handler))
+        .route("/api/terminal/stop", post(terminal_stop_handler))
+        .route("/api/browser/preview", post(browser_preview_handler))
         .route("/api/chats/{chat_id}/inbox", get(chat_inbox_handler))
         .route(
             "/api/chats/{chat_id}/inbox/{item}",
@@ -1056,6 +1068,7 @@ async fn main() -> anyhow::Result<()> {
         let runs = signal_state.runs.cancel_all();
         let children = stark_core::cancel_all_child_runs();
         let agents = stark_core::cancel_all_agent_runs();
+        signal_state.terminals.kill_all();
         tracing::info!(
             "shutdown: cancelled {runs} run(s), {children} child run(s), {agents} agent run(s)"
         );
@@ -1106,6 +1119,7 @@ async fn main() -> anyhow::Result<()> {
     let runs = state.runs.cancel_all();
     let children = stark_core::cancel_all_child_runs();
     let agents = stark_core::cancel_all_agent_runs();
+    state.terminals.kill_all();
     if runs + children + agents > 0 {
         tracing::info!(
             "shutdown: cancelled {runs} run(s), {children} child run(s), {agents} agent run(s)"
@@ -7267,30 +7281,28 @@ fn safe_attachment_component(value: &str) -> Option<&str> {
     Some(value)
 }
 
-async fn attachment_handler(
-    State(state): State<ServerState>,
-    Path((workspace_id, chat_id, attachment_id)): Path<(String, String, String)>,
-) -> Result<Response, (StatusCode, Json<Value>)> {
-    if workspace_path(&state, &workspace_id).is_none() {
+/// Resolve one uploaded attachment inside the chat's upload directory. Both
+/// the raw download and the document preview use it, so path traversal and
+/// chat ownership are checked in exactly one place.
+async fn resolve_attachment(
+    state: &ServerState,
+    workspace_id: &str,
+    chat_id: &str,
+    attachment_id: &str,
+) -> Result<std::path::PathBuf, (StatusCode, Json<Value>)> {
+    if workspace_path(state, workspace_id).is_none() {
         return Err(not_found("workspace not found"));
     }
-    if state
-        .store
-        .get_chat(&chat_id)
-        .await
-        .ok()
-        .flatten()
-        .is_none()
-    {
+    if state.store.get_chat(chat_id).await.ok().flatten().is_none() {
         return Err(not_found("chat not found"));
     }
-    let Some(workspace_component) = safe_component(&workspace_id) else {
+    let Some(workspace_component) = safe_component(workspace_id) else {
         return Err(bad_request("invalid workspace id"));
     };
-    let Some(chat_component) = safe_component(&chat_id) else {
+    let Some(chat_component) = safe_component(chat_id) else {
         return Err(bad_request("invalid chat id"));
     };
-    let Some(name) = safe_attachment_component(&attachment_id) else {
+    let Some(name) = safe_attachment_component(attachment_id) else {
         return Err(bad_request("invalid attachment id"));
     };
     let upload_dir = state
@@ -7309,6 +7321,41 @@ async fn attachment_handler(
     if !canonical_path.starts_with(&canonical_dir) {
         return Err(not_found("attachment not found"));
     }
+    Ok(canonical_path)
+}
+
+async fn attachment_preview_handler(
+    State(state): State<ServerState>,
+    Path((workspace_id, chat_id, attachment_id)): Path<(String, String, String)>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let path = resolve_attachment(&state, &workspace_id, &chat_id, &attachment_id).await?;
+    let name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("attachment")
+        .to_string();
+    let mime = attachment_mime(&path).to_string();
+    let path_for_preview = path.clone();
+    let preview =
+        tokio::task::spawn_blocking(move || stark_tools::preview_document(&path_for_preview))
+            .await
+            .map_err(|error| bad_request(error.to_string()))?
+            .map_err(bad_request)?;
+    let mut preview = preview;
+    if let Some(object) = preview.as_object_mut() {
+        object.insert("name".to_string(), Value::String(name));
+        object.insert("mime".to_string(), Value::String(mime));
+    }
+    Ok(Json(preview))
+}
+
+async fn attachment_handler(
+    State(state): State<ServerState>,
+    Path((workspace_id, chat_id, attachment_id)): Path<(String, String, String)>,
+) -> Result<Response, (StatusCode, Json<Value>)> {
+    let canonical_path =
+        resolve_attachment(&state, &workspace_id, &chat_id, &attachment_id).await?;
+    let name = attachment_id.as_str();
     let bytes = tokio::fs::read(&canonical_path)
         .await
         .map_err(|error| bad_request(error.to_string()))?;
@@ -7392,6 +7439,10 @@ struct RewindRequest {
 struct ForkRequest {
     #[serde(default)]
     title: String,
+    /// Fork before this message, keeping the history above it. Absent copies
+    /// the whole chat.
+    #[serde(default)]
+    before: String,
 }
 
 async fn fork_chat_handler(
@@ -7410,7 +7461,13 @@ async fn fork_chat_handler(
     }
     let chat = state
         .store
-        .fork_chat(&workspace_id, &workspace, &chat_id, &request.title)
+        .fork_chat(
+            &workspace_id,
+            &workspace,
+            &chat_id,
+            &request.title,
+            Some(request.before.as_str()).filter(|before| !before.trim().is_empty()),
+        )
         .await
         .map_err(|error| bad_request(error.to_string()))?;
     Ok(Json(chat))
@@ -7714,6 +7771,123 @@ async fn inbox_handler(
     Query(query): Query<InboxQuery>,
 ) -> Json<Value> {
     Json(inbox_payload(&state, &query.chat_id).await)
+}
+
+#[derive(Debug, Deserialize)]
+struct TerminalStartRequest {
+    #[serde(default)]
+    workspace_id: String,
+    #[serde(default)]
+    workspace_path: String,
+}
+
+async fn terminal_start_handler(
+    State(state): State<ServerState>,
+    Json(request): Json<TerminalStartRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let path = if request.workspace_path.trim().is_empty() {
+        workspace_path(&state, &request.workspace_id)
+    } else {
+        Some(request.workspace_path.trim().to_string())
+    };
+    let Some(path) = path else {
+        return Err(not_found("workspace not found"));
+    };
+    if path.is_empty() || !std::path::Path::new(&path).is_dir() {
+        return Err(not_found("workspace folder not found"));
+    }
+    let manager = state.terminals.clone();
+    let workdir = std::path::PathBuf::from(&path);
+    let spawned = tokio::task::spawn_blocking(move || {
+        manager.spawn_session("exec bash -i", &workdir, "ui-terminal", true)
+    })
+    .await
+    .map_err(|error| bad_request(error.to_string()))?
+    .map_err(bad_request)?;
+    Ok(Json(json!({
+        "id": spawned.id,
+        "name": spawned.name,
+        "pid": spawned.pid,
+        "status": "running",
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct TerminalQuery {
+    #[serde(default)]
+    name: String,
+}
+
+async fn terminal_output_handler(
+    State(state): State<ServerState>,
+    Query(query): Query<TerminalQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let manager = state.terminals.clone();
+    let name = query.name;
+    let result = tokio::task::spawn_blocking(move || {
+        let status = manager.status(&name)?;
+        let output = manager.read_output(&name)?;
+        Ok::<_, String>(json!({
+            "status": status.label(),
+            "running": matches!(status, stark_tools::ProcessStatus::Running),
+            "output": if output == "(no new output)" { String::new() } else { output },
+        }))
+    })
+    .await
+    .map_err(|error| bad_request(error.to_string()))?
+    .map_err(bad_request)?;
+    Ok(Json(result))
+}
+
+#[derive(Debug, Deserialize)]
+struct TerminalInputRequest {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    input: String,
+}
+
+async fn terminal_input_handler(
+    State(state): State<ServerState>,
+    Json(request): Json<TerminalInputRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    state
+        .terminals
+        .write_input(&request.name, &request.input)
+        .await
+        .map_err(bad_request)?;
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn terminal_stop_handler(
+    State(state): State<ServerState>,
+    Json(request): Json<TerminalQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let manager = state.terminals.clone();
+    let name = request.name;
+    tokio::task::spawn_blocking(move || {
+        let _ = manager.kill(&name);
+        manager.remove(&name)
+    })
+    .await
+    .map_err(|error| bad_request(error.to_string()))?;
+    Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Debug, Deserialize)]
+struct BrowserPreviewRequest {
+    #[serde(default)]
+    url: String,
+}
+
+async fn browser_preview_handler(
+    State(state): State<ServerState>,
+    Json(request): Json<BrowserPreviewRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let preview = stark_tools::browser_preview(&state.harness_root, &request.url)
+        .await
+        .map_err(bad_request)?;
+    Ok(Json(preview))
 }
 
 #[derive(Debug, Deserialize)]
@@ -8231,6 +8405,7 @@ mod tests {
             provider_health: Arc::new(Mutex::new(HashMap::new())),
             questions: Arc::new(QuestionBroker::new()),
             runs: Arc::new(RunManager::default()),
+            terminals: Arc::new(stark_tools::ProcessManager::new()),
             registry_cache: Arc::new(Mutex::new(None)),
             registry: WorkspaceRegistry::new(root),
             groups: GroupStore::new(root.join("projects")),
@@ -8682,6 +8857,7 @@ mod tests {
             provider_health: Arc::new(Mutex::new(HashMap::new())),
             questions: Arc::new(QuestionBroker::new()),
             runs: Arc::new(RunManager::default()),
+            terminals: Arc::new(stark_tools::ProcessManager::new()),
             registry_cache: Arc::new(Mutex::new(None)),
             registry: WorkspaceRegistry::new(dir.path()),
             groups: GroupStore::new(dir.path().join("projects")),

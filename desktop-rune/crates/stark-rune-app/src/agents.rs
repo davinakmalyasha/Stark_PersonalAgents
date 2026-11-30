@@ -296,8 +296,8 @@ impl Clone for AgentsState {
 impl Default for AgentsState {
     fn default() -> Self {
         Self {
-            host: "127.0.0.1".to_string(),
-            port: 8124,
+            host: crate::rune_transcript::api_host(),
+            port: crate::rune_transcript::api_port(),
             agents: Vec::new(),
             open: true,
             expanded: HashSet::new(),

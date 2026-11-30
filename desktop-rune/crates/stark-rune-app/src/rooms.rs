@@ -222,8 +222,8 @@ impl Clone for HouseState {
 impl Default for HouseState {
     fn default() -> Self {
         Self {
-            host: "127.0.0.1".to_string(),
-            port: 8124,
+            host: crate::rune_transcript::api_host(),
+            port: crate::rune_transcript::api_port(),
             rooms: Vec::new(),
             devices: Vec::new(),
             loading: false,
@@ -374,8 +374,8 @@ impl Clone for MemoryState {
 impl Default for MemoryState {
     fn default() -> Self {
         Self {
-            host: "127.0.0.1".to_string(),
-            port: 8124,
+            host: crate::rune_transcript::api_host(),
+            port: crate::rune_transcript::api_port(),
             workspaces: Vec::new(),
             loading: false,
             error: None,

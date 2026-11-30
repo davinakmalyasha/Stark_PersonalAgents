@@ -11,6 +11,10 @@ use crate::keys::EnterPress;
 use rune::{col, row, text, text_input, AppSpec, Cx, El, LineCap, Path, Shape};
 
 use crate::cloud::{cloud_view, poll_cloud_state, CloudHost, CloudState};
+use crate::command_palette::{
+    CommandPaletteState, PaletteAction, PaletteEntry, PaletteHost, PaletteIcon,
+};
+use crate::find::{FindHost, FindState};
 use crate::projects::{poll_projects_state, ProjectsHost};
 use crate::rooms::{
     drain_results, house_view, memory_view, poll_memory_detail, refresh_house, refresh_memory,
@@ -74,7 +78,7 @@ fn chevron(size: f32, up: bool, color: rune::Color) -> Shape {
     icon_shape(path, size, color)
 }
 
-fn icon_new_chat(size: f32, color: rune::Color) -> Shape {
+pub(crate) fn icon_new_chat(size: f32, color: rune::Color) -> Shape {
     // SquarePen: rectangle with an open top-right corner + pen.
     let mut p = Path::new()
         .move_to([12.0, 3.0])
@@ -96,7 +100,7 @@ fn icon_new_chat(size: f32, color: rune::Color) -> Shape {
     icon_shape(p, size, color)
 }
 
-fn icon_home(size: f32, color: rune::Color) -> Shape {
+pub(crate) fn icon_home(size: f32, color: rune::Color) -> Shape {
     // Lucide v1.17 `house` (alias `Home`): door + rounded-eave roof.
     let p = Path::new()
         .move_to([15.0, 21.0])
@@ -172,7 +176,7 @@ fn icon_refresh(size: f32, color: rune::Color) -> Shape {
     )
 }
 
-fn icon_settings(size: f32, color: rune::Color) -> Shape {
+pub(crate) fn icon_settings(size: f32, color: rune::Color) -> Shape {
     // Lucide v1.17 `settings`: six-lobed gear outline + centre circle.
     let p = Path::new()
         .move_to([9.67, 4.14])
@@ -291,6 +295,18 @@ pub struct ShellState {
     pub chats: crate::chats::ChatsState,
     /// Global Settings modal; it lives above every chat.
     pub settings: crate::settings::SettingsState,
+    /// Ctrl+K command palette and session switcher.
+    pub palette: CommandPaletteState,
+    /// Ctrl+F find bar over the active transcript.
+    pub find: FindState,
+    /// Fork picker + checkpoint restore sheet (`session_history`).
+    pub history: crate::session_history::SessionHistoryState,
+    /// Native PTY terminal pane.
+    pub terminal: crate::terminal::TerminalState,
+    /// Browser screenshot pane driven by the agent-browser CLI.
+    pub browser: crate::browser_pane::BrowserState,
+    /// Saved Stark backends and the active server.
+    pub servers: crate::servers::ServersState,
     pub pairing: PairingState,
     /// Phone drawer. Desktop ignores it; below `md` it is closed until the
     /// topbar or bottom nav asks for a panel.
@@ -334,6 +350,12 @@ impl Default for ShellState {
             memory: MemoryState::default(),
             chats: crate::chats::ChatsState::default(),
             settings: crate::settings::SettingsState::default(),
+            palette: CommandPaletteState::default(),
+            find: FindState::default(),
+            history: crate::session_history::SessionHistoryState::default(),
+            terminal: crate::terminal::TerminalState::default(),
+            browser: crate::browser_pane::BrowserState::default(),
+            servers: crate::servers::ServersState::default(),
             pairing: PairingState::default(),
             mobile_panel_open: false,
             panel_open: true,
@@ -429,6 +451,501 @@ impl CloudHost for ShellState {
     fn cloud_mut(&mut self) -> &mut CloudState {
         &mut self.cloud
     }
+}
+
+/// The shell's palette rows: actions first, then open and recent sessions.
+/// Sessions keep the sidebar's newest-first order; open tabs lead their group.
+impl PaletteHost for ShellState {
+    fn palette(&self) -> &CommandPaletteState {
+        &self.palette
+    }
+
+    fn palette_mut(&mut self) -> &mut CommandPaletteState {
+        &mut self.palette
+    }
+
+    fn palette_blocked(&self) -> bool {
+        self.settings.open
+            || self.canvas.projects.dialog.open
+            || self.canvas.projects.group.is_open()
+            || self.canvas.agents.selected.is_some()
+            || self.pairing.locked
+            || self.history.open
+            || self.terminal.open
+            || self.browser.open
+            || self.servers.open
+            || self.transcript.attachment_preview.is_some()
+    }
+
+    fn palette_entries(&self) -> Vec<PaletteEntry> {
+        let mut entries = vec![
+            PaletteEntry::new(
+                "command:new-chat",
+                "New chat",
+                "Actions",
+                PaletteIcon::Plus,
+                PaletteAction::NewChat,
+            )
+            .subtitle("Start a fresh session in the current mode")
+            .keywords("create session new"),
+            PaletteEntry::new(
+                "command:settings",
+                "Open settings",
+                "Actions",
+                PaletteIcon::Settings,
+                PaletteAction::OpenSettings,
+            )
+            .subtitle("Preferences, providers, and updates")
+            .keywords("preferences config options"),
+            PaletteEntry::new(
+                "command:provider-keys",
+                "Provider keys",
+                "Actions",
+                PaletteIcon::Shield,
+                PaletteAction::OpenProviderKeys,
+            )
+            .subtitle("Manage saved API keys")
+            .keywords("api key credentials providers"),
+            PaletteEntry::new(
+                "command:notes",
+                "Chat notes",
+                "Actions",
+                PaletteIcon::Notes,
+                PaletteAction::OpenNotes,
+            )
+            .subtitle("Open notes for the active chat")
+            .keywords("scratchpad memo"),
+            PaletteEntry::new(
+                "command:usage",
+                "Usage",
+                "Actions",
+                PaletteIcon::Stats,
+                PaletteAction::OpenStats,
+            )
+            .subtitle("Token and cost breakdown")
+            .keywords("tokens cost stats"),
+            PaletteEntry::new(
+                "command:fork-session",
+                "Fork session…",
+                "Actions",
+                PaletteIcon::Fork,
+                PaletteAction::ForkSession,
+            )
+            .subtitle("Branch from an earlier prompt")
+            .keywords("fork branch duplicate session copy"),
+            PaletteEntry::new(
+                "command:checkpoints",
+                "Restore checkpoint…",
+                "Actions",
+                PaletteIcon::History,
+                PaletteAction::RestoreCheckpoint,
+            )
+            .subtitle("Restore files captured by a run")
+            .keywords("checkpoint snapshot restore files rewind"),
+            PaletteEntry::new(
+                "command:terminal",
+                "Open terminal",
+                "Actions",
+                PaletteIcon::Terminal,
+                PaletteAction::OpenTerminal,
+            )
+            .subtitle("Run shell commands in the active workspace")
+            .keywords("terminal shell bash console command"),
+            PaletteEntry::new(
+                "command:browser",
+                "Open browser",
+                "Actions",
+                PaletteIcon::Globe,
+                PaletteAction::OpenBrowser,
+            )
+            .subtitle("Preview the page the agent browser sees")
+            .keywords("browser web page screenshot url"),
+            PaletteEntry::new(
+                "command:servers",
+                "Switch server…",
+                "Actions",
+                PaletteIcon::Globe,
+                PaletteAction::SwitchServer,
+            )
+            .subtitle("Choose the Stark backend")
+            .keywords("servers remote endpoint host port connect"),
+            PaletteEntry::new(
+                "command:panel",
+                "Toggle chat panel",
+                "Actions",
+                PaletteIcon::Panel,
+                PaletteAction::TogglePanel,
+            )
+            .subtitle("Show or hide the side panel")
+            .keywords("sidebar show hide"),
+            PaletteEntry::new(
+                "command:rail-chats",
+                "Chats",
+                "Actions",
+                PaletteIcon::Chat,
+                PaletteAction::OpenRail(RailTab::Chats),
+            )
+            .subtitle("Switch the side panel to chats")
+            .keywords("sessions home list"),
+            PaletteEntry::new(
+                "command:rail-agents",
+                "Agents",
+                "Actions",
+                PaletteIcon::Users,
+                PaletteAction::OpenRail(RailTab::Agents),
+            )
+            .subtitle("Switch the side panel to agents")
+            .keywords("agent roster roster"),
+            PaletteEntry::new(
+                "command:rail-group",
+                "Group projects",
+                "Actions",
+                PaletteIcon::Users,
+                PaletteAction::OpenRail(RailTab::Group),
+            )
+            .subtitle("Switch the side panel to group projects")
+            .keywords("team board projects"),
+            PaletteEntry::new(
+                "command:rail-cloud",
+                "Cloud",
+                "Actions",
+                PaletteIcon::Cloud,
+                PaletteAction::OpenRail(RailTab::Cloud),
+            )
+            .subtitle("Switch the side panel to cloud handoffs")
+            .keywords("remote handoff"),
+            PaletteEntry::new(
+                "command:rail-memory",
+                "Memory",
+                "Actions",
+                PaletteIcon::Memory,
+                PaletteAction::OpenRail(RailTab::Memory),
+            )
+            .subtitle("Switch the side panel to project memory")
+            .keywords("remember recall"),
+            PaletteEntry::new(
+                "command:rail-house",
+                "House",
+                "Actions",
+                PaletteIcon::House,
+                PaletteAction::OpenRail(RailTab::House),
+            )
+            .subtitle("Switch the side panel to House records")
+            .keywords("home records"),
+            PaletteEntry::new(
+                "command:next-session",
+                "Next session",
+                "Actions",
+                PaletteIcon::Chat,
+                PaletteAction::NextSession,
+            )
+            .subtitle("Switch to the next open tab")
+            .keywords("tab cycle forward")
+            .shortcut("Ctrl+Tab"),
+            PaletteEntry::new(
+                "command:previous-session",
+                "Previous session",
+                "Actions",
+                PaletteIcon::Chat,
+                PaletteAction::PreviousSession,
+            )
+            .subtitle("Switch to the previous open tab")
+            .keywords("tab cycle back")
+            .shortcut("Ctrl+Shift+Tab"),
+            PaletteEntry::new(
+                "command:close-session",
+                "Close session",
+                "Actions",
+                PaletteIcon::Close,
+                PaletteAction::CloseSession,
+            )
+            .subtitle("Close the active tab; history stays")
+            .keywords("tab close hide"),
+        ];
+
+        let mut sessions = Vec::new();
+        for chat in &self.canvas.chat_rows {
+            let key = chat.key();
+            let title = crate::chats::display_title(&chat.title);
+            let spawned = chat.parent_chat_id.is_some();
+            let icon = if spawned {
+                PaletteIcon::Bot
+            } else if chat.workspace_kind == "general" {
+                PaletteIcon::Chat
+            } else {
+                PaletteIcon::Code
+            };
+            let keywords: String = chat.last_message.chars().take(160).collect();
+            sessions.push(
+                PaletteEntry::new(
+                    format!("session:{key}"),
+                    title,
+                    "Sessions",
+                    icon,
+                    PaletteAction::OpenSession {
+                        workspace_id: chat.workspace_id.clone(),
+                        chat_id: chat.id.clone(),
+                    },
+                )
+                .subtitle(chat.workspace_name.clone())
+                .keywords(format!("{} {}", chat.workspace_kind, keywords))
+                .open(self.canvas.open_tabs.iter().any(|open| open == &key))
+                .stamp(crate::chats::relative_time_short(&chat.updated_at)),
+            );
+        }
+
+        // Canvas drafts and fixture cards have no server row yet; keep them
+        // reachable from the same list so the palette works before the first
+        // snapshot arrives.
+        for id in &self.canvas.sessions.order {
+            if self
+                .canvas
+                .chat_rows
+                .iter()
+                .any(|chat| &chat.card_id() == id)
+            {
+                continue;
+            }
+            let Some(card) = self.canvas.card(id) else {
+                continue;
+            };
+            sessions.push(
+                PaletteEntry::new(
+                    format!("card:{id}"),
+                    card.title.clone(),
+                    "Sessions",
+                    if card.kind == "Coding" {
+                        PaletteIcon::Code
+                    } else {
+                        PaletteIcon::Chat
+                    },
+                    PaletteAction::SelectCard(id.clone()),
+                )
+                .subtitle("Draft")
+                .keywords(format!("{} local draft", card.kind))
+                .open(self.canvas.sessions.order.iter().any(|open| open == id)),
+            );
+        }
+
+        // Open tabs lead, then the shell's incoming newest-first order.
+        sessions.sort_by_key(|entry| !entry.open);
+        sessions.truncate(50);
+        entries.extend(sessions);
+        entries
+    }
+
+    fn palette_run(&mut self, action: PaletteAction, _tx: &mut rune::Tx) {
+        self.find.close();
+        match action {
+            PaletteAction::NewChat => {
+                self.canvas.new_session();
+            }
+            PaletteAction::OpenSettings => {
+                let (host, port) = palette_endpoint(self);
+                self.settings.open(host, port);
+            }
+            PaletteAction::OpenProviderKeys => {
+                let (host, port) = palette_endpoint(self);
+                let thread = palette_thread_mut(self);
+                crate::provider_keys::open_provider_keys(&mut thread.provider_keys, host, port);
+            }
+            PaletteAction::OpenNotes => {
+                palette_thread_mut(self).notes.open = true;
+            }
+            PaletteAction::OpenStats => {
+                palette_thread_mut(self).stats_open = true;
+            }
+            PaletteAction::OpenRail(tab) => {
+                self.canvas.rail = tab;
+                self.panel_open = true;
+            }
+            PaletteAction::TogglePanel => {
+                self.panel_open = !self.panel_open;
+            }
+            PaletteAction::ForkSession => {
+                let (host, port) = palette_endpoint(self);
+                let chat_id = self
+                    .canvas
+                    .sheet_thread()
+                    .unwrap_or(&self.transcript)
+                    .chat_id
+                    .clone();
+                crate::session_history::open_history(
+                    &mut self.history,
+                    crate::session_history::HistoryTab::Fork,
+                    &host,
+                    port,
+                    &chat_id,
+                );
+                palette_thread_mut(self).fork_error = None;
+            }
+            PaletteAction::RestoreCheckpoint => {
+                let (host, port) = palette_endpoint(self);
+                let chat_id = self
+                    .canvas
+                    .sheet_thread()
+                    .unwrap_or(&self.transcript)
+                    .chat_id
+                    .clone();
+                crate::session_history::open_history(
+                    &mut self.history,
+                    crate::session_history::HistoryTab::Checkpoints,
+                    &host,
+                    port,
+                    &chat_id,
+                );
+            }
+            PaletteAction::OpenTerminal => {
+                let (host, port) = palette_endpoint(self);
+                let workspace_id = self
+                    .canvas
+                    .sheet_thread()
+                    .unwrap_or(&self.transcript)
+                    .workspace_id
+                    .clone();
+                crate::terminal::open_terminal(&mut self.terminal, &host, port, &workspace_id);
+            }
+            PaletteAction::OpenBrowser => {
+                let (host, port) = palette_endpoint(self);
+                crate::browser_pane::open_browser(&mut self.browser, &host, port);
+            }
+            PaletteAction::SwitchServer => {
+                crate::servers::open_servers(&mut self.servers);
+            }
+            PaletteAction::NextSession => cycle_session(self, 1),
+            PaletteAction::PreviousSession => cycle_session(self, -1),
+            PaletteAction::CloseSession => {
+                let id = self.canvas.active_id.clone();
+                self.canvas.close_session(&id);
+            }
+            PaletteAction::SelectCard(id) => {
+                self.canvas.select_card(&id);
+            }
+            PaletteAction::OpenSession {
+                workspace_id,
+                chat_id,
+            } => {
+                self.canvas.open_chat_row(&workspace_id, &chat_id);
+            }
+        }
+    }
+}
+
+impl crate::session_history::SessionHistoryHost for ShellState {
+    fn history(&self) -> &crate::session_history::SessionHistoryState {
+        &self.history
+    }
+
+    fn history_mut(&mut self) -> &mut crate::session_history::SessionHistoryState {
+        &mut self.history
+    }
+
+    fn history_thread(&self) -> &RuneTranscriptState {
+        self.canvas.sheet_thread().unwrap_or(&self.transcript)
+    }
+
+    fn history_thread_mut(&mut self) -> &mut RuneTranscriptState {
+        palette_thread_mut(self)
+    }
+}
+
+impl crate::terminal::TerminalHost for ShellState {
+    fn terminal(&self) -> &crate::terminal::TerminalState {
+        &self.terminal
+    }
+
+    fn terminal_mut(&mut self) -> &mut crate::terminal::TerminalState {
+        &mut self.terminal
+    }
+}
+
+impl crate::servers::ServersHost for ShellState {
+    fn servers(&self) -> &crate::servers::ServersState {
+        &self.servers
+    }
+
+    fn servers_mut(&mut self) -> &mut crate::servers::ServersState {
+        &mut self.servers
+    }
+}
+
+impl crate::browser_pane::BrowserHost for ShellState {
+    fn browser(&self) -> &crate::browser_pane::BrowserState {
+        &self.browser
+    }
+
+    fn browser_mut(&mut self) -> &mut crate::browser_pane::BrowserState {
+        &mut self.browser
+    }
+}
+
+impl FindHost for ShellState {
+    fn find(&self) -> &FindState {
+        &self.find
+    }
+
+    fn find_mut(&mut self) -> &mut FindState {
+        &mut self.find
+    }
+
+    fn find_rows(&self) -> &[crate::rune_transcript::RowData] {
+        if let Some(thread) = self.canvas.sheet_thread() {
+            &thread.rows
+        } else {
+            &self.transcript.rows
+        }
+    }
+
+    fn find_blocked(&self) -> bool {
+        self.settings.open
+            || self.canvas.projects.dialog.open
+            || self.canvas.projects.group.is_open()
+            || self.canvas.agents.selected.is_some()
+            || self.pairing.locked
+            || self.palette.open
+            || self.transcript.attachment_preview.is_some()
+    }
+}
+
+fn palette_endpoint(s: &ShellState) -> (String, u16) {
+    s.canvas
+        .sheet_thread()
+        .map(|t| (t.api_host.clone(), t.api_port))
+        .unwrap_or_else(|| {
+            (
+                crate::rune_transcript::api_host(),
+                crate::rune_transcript::api_port(),
+            )
+        })
+}
+
+fn palette_thread_mut(s: &mut ShellState) -> &mut crate::rune_transcript::RuneTranscriptState {
+    if s.canvas.sheet_thread().is_some() {
+        s.canvas
+            .sheet_thread_mut()
+            .expect("the sheet thread was checked above")
+    } else {
+        &mut s.transcript
+    }
+}
+
+fn cycle_session(s: &mut ShellState, delta: isize) {
+    let order = s.canvas.sessions.order.clone();
+    if order.is_empty() {
+        return;
+    }
+    let current = order
+        .iter()
+        .position(|id| id == &s.canvas.active_id)
+        .unwrap_or(0);
+    let next = if delta >= 0 {
+        (current + 1) % order.len()
+    } else if current == 0 {
+        order.len() - 1
+    } else {
+        current - 1
+    };
+    s.canvas.select_card(&order[next]);
 }
 
 /// One session tab: card title + close. Press activates the chat (the reference UI
@@ -620,7 +1137,7 @@ fn home_glow() -> rune::Color {
 }
 
 /// Tab glyph: `MessageSquare` at 12pt.
-fn tab_chat_icon(size: f32, color: rune::Color) -> Shape {
+pub(crate) fn tab_chat_icon(size: f32, color: rune::Color) -> Shape {
     // Lucide v1.17 `message-square`.
     let p = Path::new()
         .move_to([22.0, 17.0])
@@ -641,7 +1158,7 @@ fn tab_chat_icon(size: f32, color: rune::Color) -> Shape {
 }
 
 /// Tab glyph: `Code2` at 12pt.
-fn tab_code_icon(size: f32, color: rune::Color) -> Shape {
+pub(crate) fn tab_code_icon(size: f32, color: rune::Color) -> Shape {
     let p = Path::new()
         .move_to([18.0, 16.0])
         .line_to([22.0, 12.0])
@@ -794,7 +1311,7 @@ fn open_settings(s: &mut ShellState) {
         .map(|t| (t.api_host.clone(), t.api_port))
         .unwrap_or_else(|| {
             (
-                crate::rune_transcript::DEFAULT_API_HOST.to_string(),
+                crate::rune_transcript::api_host(),
                 crate::rune_transcript::api_port(),
             )
         });
@@ -1108,6 +1625,15 @@ fn active_chat_sheets(s: &ShellState) -> Vec<El> {
             },
         ));
     }
+    if t.document.is_open() {
+        let (w, h) = unsafe { (WINDOW_W, WINDOW_H) };
+        sheets.push(crate::document_preview::sheet::<ShellState>(
+            &t.document,
+            Thread::Open,
+            w,
+            h,
+        ));
+    }
     sheets
 }
 
@@ -1308,7 +1834,7 @@ pub fn shell_view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
                         .map(|t| (t.api_host.clone(), t.api_port))
                         .unwrap_or_else(|| {
                             (
-                                crate::rune_transcript::DEFAULT_API_HOST.to_string(),
+                                crate::rune_transcript::api_host(),
                                 crate::rune_transcript::api_port(),
                             )
                         });
@@ -1471,6 +1997,16 @@ pub fn shell_view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
                 );
         }
     }
+    if s.find.open {
+        let bar_w = 300.0_f32.min((w - 32.0).max(0.0));
+        let x = (w - bar_w - 16.0).max(16.0);
+        root = root.child(crate::find::find_bar::<ShellState>(
+            s,
+            x,
+            TOPBAR_H + 12.0,
+            w,
+        ));
+    }
     if s.canvas.agents.selected.is_some() {
         root = root.child(crate::agents::agent_sheet::<ShellState>(&s.canvas.agents));
     }
@@ -1508,6 +2044,25 @@ pub fn shell_view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
             &s.canvas.projects.group,
             w,
             h,
+        ));
+    }
+    if s.history.open {
+        root = root.child(crate::session_history::history_overlay::<ShellState>(
+            s, w, h,
+        ));
+    }
+    if s.terminal.open {
+        root = root.child(crate::terminal::overlay::<ShellState>(s, w, h));
+    }
+    if s.browser.open {
+        root = root.child(crate::browser_pane::overlay::<ShellState>(s, w, h));
+    }
+    if s.servers.open {
+        root = root.child(crate::servers::overlay::<ShellState>(s, w, h));
+    }
+    if s.palette.open {
+        root = root.child(crate::command_palette::palette_overlay::<ShellState>(
+            s, w, h,
         ));
     }
     if s.pairing.locked {
@@ -1901,6 +2456,7 @@ fn icon_arrow_right(size: f32, color: rune::Color) -> Shape {
 /// dock keep streaming on the map. Card `running` flags mirror thread liveness.
 pub fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
     let mut changed = poll_pairing(s);
+    changed |= crate::find::sync(s, tx);
     #[cfg(target_arch = "wasm32")]
     {
         changed |= apply_web_picks(s);
@@ -1937,6 +2493,14 @@ pub fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
     changed |= s.canvas.set_viewport(stage_w, stage_h);
     changed |= drain_run_inbox(&mut s.transcript, clock, tx);
     changed |= drain_run_inbox(&mut s.personal, clock, tx);
+    changed |= poll_session_history(s, clock, tx);
+    changed |= crate::terminal::poll(&mut s.terminal, clock, tx);
+    changed |= crate::browser_pane::poll(&mut s.browser, tx);
+    changed |= crate::servers::poll(&mut s.servers, tx);
+    if let Some(profile) = crate::servers::take_pending_apply(&mut s.servers) {
+        apply_server(s, &profile);
+        changed = true;
+    }
     changed |= crate::notes::poll_notes_state(&mut s.transcript.notes);
     changed |= crate::notes::poll_notes_state(&mut s.personal.notes);
     changed |= crate::rune_transcript::poll_provider_state(&mut s.transcript, clock);
@@ -2072,7 +2636,9 @@ pub fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
         || s.canvas.agents.loading
         || s.settings.loading
         || s.settings.busy
-        || s.settings.backup_busy;
+        || s.settings.backup_busy
+        || s.history.checkpoints_loading
+        || s.history.restoring.is_some();
     if busy {
         tx.wake_after(std::time::Duration::from_millis(100));
     }
@@ -2321,6 +2887,48 @@ fn poll_pairing(s: &mut ShellState) -> bool {
         }
         changed
     }
+}
+
+/// Fork finishes, queued prompts, and checkpoint loads/restores. Fork results
+/// open the new chat from one place, whether the request came from a message's
+/// branch action, the history sheet, or a canvas card.
+fn poll_session_history(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
+    let mut changed = crate::session_history::poll_history(&mut s.history, tx);
+    changed |= poll_thread_history(&mut s.transcript, clock, tx);
+    changed |= poll_thread_history(&mut s.personal, clock, tx);
+    let ids: Vec<String> = s.canvas.sessions.order.clone();
+    for id in ids {
+        if let Some(thread) = s.canvas.sessions.threads.get_mut(&id) {
+            changed |= poll_thread_history(thread, clock, tx);
+        }
+    }
+    // One fork can land per poll; opening the new tab drops the busy state
+    // from whichever surface started it.
+    let mut forks = Vec::new();
+    if let Some(fork) = s.transcript.fork_open.take() {
+        forks.push(fork);
+    }
+    if let Some(fork) = s.personal.fork_open.take() {
+        forks.push(fork);
+    }
+    for thread in s.canvas.sessions.threads.values_mut() {
+        if let Some(fork) = thread.fork_open.take() {
+            forks.push(fork);
+        }
+    }
+    for fork in forks {
+        s.canvas.open_forked_chat(&fork);
+        crate::session_history::close_history(&mut s.history);
+        s.find.close();
+        changed = true;
+    }
+    changed
+}
+
+fn poll_thread_history(thread: &mut RuneTranscriptState, clock: f64, tx: &mut rune::Tx) -> bool {
+    let mut changed = crate::session_history::poll_fork(thread, tx);
+    changed |= crate::session_history::poll_queue(thread, clock, tx);
+    changed
 }
 
 /// One thread's pending-Ask poll. Keeping the 1.5s cadence and the 100ms
@@ -2670,17 +3278,22 @@ fn resolve_pending_group(s: &mut ShellState) -> bool {
 }
 
 fn init_shell() -> ShellState {
+    // The saved server must be installed before any thread or panel state is
+    // built, so their default endpoints point at the selected backend.
+    let active = crate::servers::active_profile();
+    crate::rune_transcript::set_api_endpoint(&active.host, active.port);
     // The real app entry (native window and browser) loads live chats; unit
     // tests construct `ShellState::default()` and stay offline.
     let mut shell = ShellState::default();
+    shell.servers.refresh_from_disk();
     shell.settings.live = crate::prefs::load();
     #[cfg(windows)]
     {
         shell.settings.live.start_with_windows = crate::startup::enabled();
     }
-    shell.canvas.projects.host = crate::rune_transcript::DEFAULT_API_HOST.to_string();
+    shell.canvas.projects.host = crate::rune_transcript::api_host();
     shell.canvas.projects.port = crate::rune_transcript::api_port();
-    shell.canvas.projects.group.host = crate::rune_transcript::DEFAULT_API_HOST.to_string();
+    shell.canvas.projects.group.host = crate::rune_transcript::api_host();
     shell.canvas.projects.group.port = crate::rune_transcript::api_port();
     shell.chats.auto = true;
     // The dock's provider/model pills load on mount (the reference UI's PromptDock
@@ -2688,6 +3301,56 @@ fn init_shell() -> ShellState {
     shell.transcript.services_auto = true;
     shell.personal.services_auto = true;
     shell
+}
+
+/// Move every default endpoint and server-owned surface onto `profile`.
+/// Chats, open tabs, cards, projects, agents, terminal and browser belong to
+/// the old backend, so they are dropped before the new snapshot lands.
+fn apply_server(s: &mut ShellState, profile: &crate::servers::ServerProfile) {
+    let host = profile.host.clone();
+    let port = profile.port;
+    crate::rune_transcript::set_api_endpoint(&host, port);
+    // Capture workers upload to the old endpoint; stop them before their
+    // state is dropped. The web presence has no native screen share.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        s.presence.screen_share.stop();
+        s.presence.live_screen = false;
+    }
+    s.transcript.voice.stop_capture();
+    s.personal.voice.stop_capture();
+    s.canvas.voice.stop_capture();
+    s.canvas.reset_for_server();
+    s.chats.reset_for_server();
+    s.transcript = RuneTranscriptState::empty_home();
+    s.transcript.api_host = host.clone();
+    s.transcript.api_port = port;
+    s.transcript.services_auto = true;
+    s.personal = RuneTranscriptState::empty_home();
+    s.personal.api_host = host.clone();
+    s.personal.api_port = port;
+    s.personal.services_auto = true;
+    s.personal.title = "Personal".to_string();
+    s.personal.workspace_id = "_personal".to_string();
+    s.terminal = crate::terminal::TerminalState::default();
+    s.browser = crate::browser_pane::BrowserState::default();
+    s.history = crate::session_history::SessionHistoryState::default();
+    s.settings.open = false;
+    s.settings.host = host.clone();
+    s.settings.port = port;
+    s.cloud = crate::cloud::CloudState::default();
+    s.house = crate::rooms::HouseState::default();
+    s.memory = crate::rooms::MemoryState::default();
+    s.canvas.projects.host = host.clone();
+    s.canvas.projects.port = port;
+    s.canvas.projects.group.host = host.clone();
+    s.canvas.projects.group.port = port;
+    s.canvas.agents.host = host;
+    s.canvas.agents.port = port;
+    s.servers.open = false;
+    s.palette.close();
+    s.find.close();
+    crate::chats::refresh(&mut s.chats);
 }
 
 fn apply_home(s: &mut ShellState) {
@@ -2758,9 +3421,213 @@ fn apply_shell_attachments_lightbox(s: &mut ShellState) {
 
 fn apply_settings(s: &mut ShellState) {
     s.settings.open(
-        crate::rune_transcript::DEFAULT_API_HOST.to_string(),
+        crate::rune_transcript::api_host(),
         crate::rune_transcript::api_port(),
     );
+}
+
+/// Palette fixture: open over the seeded home shell so `--scene palette`
+/// captures the real overlay without a live server.
+fn apply_palette(s: &mut ShellState) {
+    s.palette.open_with("");
+}
+
+/// Find fixture: an open bar with one query over the seeded transcript.
+fn apply_find(s: &mut ShellState) {
+    let row = crate::rune_transcript::RowData {
+        key: "find-demo".to_string(),
+        role: "assistant",
+        body: "The login flow now keeps its redirect.".to_string(),
+        ..crate::rune_transcript::RowData::default()
+    };
+    if let Some(thread) = s.canvas.sheet_thread_mut() {
+        thread.rows = vec![row];
+    } else {
+        s.transcript.rows = vec![row];
+    }
+    s.find.open();
+    s.find.query = rune::TextEdit::new("the");
+    s.find.query.focused = true;
+    s.find.dirty = true;
+}
+
+/// Mermaid fixture: one assistant row with a native diagram fence.
+fn apply_mermaid(s: &mut ShellState) {
+    let row = crate::rune_transcript::RowData {
+        key: "mermaid-demo".to_string(),
+        role: "assistant",
+        body: "The release path:\n\n```mermaid\nflowchart LR\n  Ask --> Plan\n  Plan --> Build\n  Build --> Review\n```"
+            .to_string(),
+        ..crate::rune_transcript::RowData::default()
+    };
+    if let Some(thread) = s.canvas.sheet_thread_mut() {
+        thread.rows = vec![row];
+    } else {
+        s.transcript.rows = vec![row];
+    }
+}
+
+/// Session-history fixture: the fork picker over a short conversation.
+fn apply_history_fork(s: &mut ShellState) {
+    let rows = vec![
+        crate::rune_transcript::RowData {
+            key: "history-user-1".to_string(),
+            role: "user",
+            body: "Tighten the login flow and keep the redirect.".to_string(),
+            at: "2026-11-09T14:40:00Z".to_string(),
+            ..crate::rune_transcript::RowData::default()
+        },
+        crate::rune_transcript::RowData {
+            key: "history-agent-1".to_string(),
+            role: "agent",
+            body: "The redirect now survives a refresh.".to_string(),
+            at: "2026-11-09T14:40:08Z".to_string(),
+            ..crate::rune_transcript::RowData::default()
+        },
+        crate::rune_transcript::RowData {
+            key: "history-user-2".to_string(),
+            role: "user",
+            body: "Now add a checkpoint before the migration.".to_string(),
+            at: "2026-11-09T14:42:00Z".to_string(),
+            ..crate::rune_transcript::RowData::default()
+        },
+    ];
+    let thread = if let Some(thread) = s.canvas.sheet_thread_mut() {
+        thread
+    } else {
+        &mut s.transcript
+    };
+    thread.title = "Login flow".to_string();
+    thread.workspace_id = "_general".to_string();
+    thread.chat_id = "chat-history-demo".to_string();
+    thread.chat_ready = true;
+    thread.rows = rows;
+    crate::session_history::open_history(
+        &mut s.history,
+        crate::session_history::HistoryTab::Fork,
+        "127.0.0.1",
+        crate::rune_transcript::api_port(),
+        "chat-history-demo",
+    );
+}
+
+/// Session-history fixture: two run checkpoints, the newest armed.
+fn apply_history_checkpoints(s: &mut ShellState) {
+    apply_history_fork(s);
+    let groups = vec![
+        crate::session_history::SnapshotGroup {
+            run_id: "run-20261109-1430".to_string(),
+            created_at: 1_762_691_400,
+            files: vec![
+                crate::session_history::SnapshotFile {
+                    path: "src/auth/login.rs".to_string(),
+                    size: 8_192,
+                },
+                crate::session_history::SnapshotFile {
+                    path: "src/auth/redirect.rs".to_string(),
+                    size: 3_072,
+                },
+            ],
+            total_size: 11_264,
+        },
+        crate::session_history::SnapshotGroup {
+            run_id: "run-20261109-1408".to_string(),
+            created_at: 1_762_690_080,
+            files: vec![crate::session_history::SnapshotFile {
+                path: "src/db/migrate.rs".to_string(),
+                size: 5_120,
+            }],
+            total_size: 5_120,
+        },
+    ];
+    let history = &mut s.history;
+    history.tab = crate::session_history::HistoryTab::Checkpoints;
+    history.checkpoints_loaded = true;
+    history.groups = groups;
+    history.confirm_restore = Some("run-20261109-1430".to_string());
+}
+
+/// Document fixture: an Office preview over the seeded chat.
+fn apply_document_preview(s: &mut ShellState) {
+    let thread = if let Some(thread) = s.canvas.sheet_thread_mut() {
+        thread
+    } else {
+        &mut s.transcript
+    };
+    thread.document = crate::document_preview::AttachmentDocumentState {
+        file: Some(crate::chats::ChatAttachment {
+            id: "quarterly-plan.docx".to_string(),
+            name: "quarterly-plan.docx".to_string(),
+            file_type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                .to_string(),
+            size: 18_432,
+            is_image: false,
+            ..crate::chats::ChatAttachment::default()
+        }),
+        preview: Some(crate::document_preview::DocumentPreview {
+            name: "quarterly-plan.docx".to_string(),
+            mime: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                .to_string(),
+            body: crate::document_preview::DocumentBody::Docx {
+                paragraphs: vec![
+                    "Quarterly plan".to_string(),
+                    "The login flow keeps its redirect through refreshes, and the migration runs behind a checkpoint.".to_string(),
+                    "Next: add the Office preview and the workspace code viewer.".to_string(),
+                    "Owners: design, runtime, and platform.".to_string(),
+                ],
+            },
+        }),
+        ..crate::document_preview::AttachmentDocumentState::default()
+    };
+}
+
+/// Server switcher fixture with the local backend and a saved VPS.
+fn apply_servers(s: &mut ShellState) {
+    let local = crate::servers::ServerProfile::default();
+    let vps = crate::servers::ServerProfile {
+        id: "srv-vps".to_string(),
+        name: "VPS".to_string(),
+        host: "10.0.0.5".to_string(),
+        port: 8124,
+    };
+    s.servers.profiles = vec![local, vps];
+    s.servers.active = "local".to_string();
+    s.servers.open = true;
+}
+
+/// Terminal fixture: a running shell with a little history.
+fn apply_terminal(s: &mut ShellState) {
+    let state = &mut s.terminal;
+    state.open = true;
+    state.running = true;
+    state.name = "exec-demo".to_string();
+    state.pid = 4_242;
+    state.output = "$ git status --short\n M src/shell.rs\n?? src/terminal.rs\n$ cargo test -p stark-rune-app --lib\n    Finished test profile\n$ ".to_string();
+    state.input = rune::TextEdit::new("cargo clippy");
+}
+
+/// Queue fixture: the pullout above the composer while a turn runs.
+fn apply_queue(s: &mut ShellState) {
+    let thread = if let Some(thread) = s.canvas.sheet_thread_mut() {
+        thread
+    } else {
+        &mut s.transcript
+    };
+    thread.live = true;
+    thread.queue.items = vec![
+        crate::session_history::QueueItem {
+            kind: "steering".to_string(),
+            text: "Keep the redirect on refresh.".to_string(),
+        },
+        crate::session_history::QueueItem {
+            kind: "steering".to_string(),
+            text: "Add the migration checkpoint next.".to_string(),
+        },
+        crate::session_history::QueueItem {
+            kind: "follow_up".to_string(),
+            text: "Run the auth tests.".to_string(),
+        },
+    ];
 }
 
 fn apply_group(s: &mut ShellState) {
@@ -2818,6 +3685,32 @@ fn apply_voice(s: &mut ShellState) {
 /// The built-in static Inter is close but not the same instance.
 const SHELL_FONTS: &[&[u8]] = &[include_bytes!("../assets/InterVariable.ttf")];
 
+/// App-level keys: the palette first (so Ctrl+K works from the composer),
+/// then tab cycling. Rune sends these before the focused field's editor.
+fn shell_key(s: &mut ShellState, key: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
+    if crate::session_history::handle_key(s, key, tx) {
+        return true;
+    }
+    let palette_was = s.palette.open;
+    if crate::command_palette::handle_key(s, key, tx) {
+        if !palette_was && s.palette.open {
+            s.find.close();
+        }
+        return true;
+    }
+    if crate::find::handle_key(s, key, tx) {
+        return true;
+    }
+    if !s.palette.open && key.mods.primary() && key.key == rune::Key::Tab {
+        cycle_session(s, if key.mods.shift { -1 } else { 1 });
+        s.find.close();
+        let id = s.canvas.active_id.clone();
+        tx.scroll_into_view(format!("session-{id}"));
+        return true;
+    }
+    false
+}
+
 pub fn shell_spec() -> AppSpec<ShellState> {
     #[cfg(target_arch = "wasm32")]
     crate::transport::init_web_auth();
@@ -2833,6 +3726,15 @@ pub fn shell_spec() -> AppSpec<ShellState> {
         ("group", apply_group),
         ("group-loading", apply_group_loading),
         ("settings", apply_settings),
+        ("palette", apply_palette),
+        ("find", apply_find),
+        ("mermaid", apply_mermaid),
+        ("history-fork", apply_history_fork),
+        ("history-checkpoints", apply_history_checkpoints),
+        ("queue", apply_queue),
+        ("document-preview", apply_document_preview),
+        ("terminal", apply_terminal),
+        ("servers", apply_servers),
         ("cloud", apply_panel_cloud),
         ("memory", apply_panel_memory),
         // Compatibility aliases: everything lands on the one page.
@@ -2843,6 +3745,7 @@ pub fn shell_spec() -> AppSpec<ShellState> {
         ("design", apply_home),
     ];
     spec.poll = Some(shell_poll);
+    spec.on_key = Some(shell_key);
     spec.setup = Some(crate::image_cache::setup::<ShellState>);
     spec.fonts = SHELL_FONTS;
     // The browser's reference mono stack resolves `ui-monospace` to Consolas on
@@ -2937,7 +3840,7 @@ pub fn run_shell_headless(extra_args: Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rune::{Env, Runtime};
+    use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
     #[test]
     fn provider_pill_opens_without_an_open_chat() {
@@ -3204,6 +4107,202 @@ mod tests {
         // id is listed for the Add menu.
         assert!(rt.state.canvas.sessions.threads.contains_key(&id));
         assert!(rt.state.canvas.closed.iter().any(|(cid, _)| cid == &id));
+    }
+
+    #[test]
+    fn command_palette_opens_from_the_composer_and_starts_a_chat() {
+        let mut state = ShellState::default();
+        state.chats.auto = false;
+        let mut rt = Runtime::new(state, shell_view, (1280.0, 900.0), Env::new(true, 1.0));
+        rt.on_key = Some(shell_key);
+        rt.frame(0.0);
+
+        // Focus the real composer first: Ctrl+K must beat the text field's
+        // editor, not only work from an empty focus.
+        let (x, y) = rt.find("composer-input").expect("composer input");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(!rt.state.palette.open);
+
+        rt.key(KeyEvent {
+            key: Key::Command('k'),
+            mods: Mods {
+                cmd: true,
+                ctrl: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.0);
+        assert!(rt.state.palette.open, "Ctrl+K opens the palette");
+        assert!(rt.find("command-palette").is_some());
+        assert!(rt.state.palette.query.focused, "the query takes focus");
+
+        for ch in "new chat".chars() {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: Mods::default(),
+            });
+        }
+        rt.frame(0.0);
+        assert!(
+            rt.find("command-palette-row-command:new-chat").is_some(),
+            "the typed query filters to New chat"
+        );
+
+        let before = rt.state.canvas.sessions.order.len();
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(!rt.state.palette.open, "choosing a row closes the palette");
+        assert_eq!(
+            rt.state.canvas.sessions.order.len(),
+            before + 1,
+            "New chat adds one session"
+        );
+    }
+
+    #[test]
+    fn command_palette_escape_closes_without_running_a_row() {
+        let mut state = ShellState::default();
+        state.chats.auto = false;
+        let mut rt = Runtime::new(state, shell_view, (1280.0, 900.0), Env::new(true, 1.0));
+        rt.on_key = Some(shell_key);
+        rt.frame(0.0);
+        let before = rt.state.canvas.sessions.order.len();
+
+        rt.key(KeyEvent {
+            key: Key::Command('k'),
+            mods: Mods {
+                cmd: true,
+                ctrl: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.0);
+        assert!(rt.find("command-palette").is_some());
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(!rt.state.palette.open);
+        assert!(rt.find("command-palette").is_none());
+        assert_eq!(rt.state.canvas.sessions.order.len(), before);
+    }
+
+    #[test]
+    fn command_palette_opens_session_history_surfaces() {
+        let mut state = ShellState::default();
+        state.chats.auto = false;
+        let mut rt = Runtime::new(state, shell_view, (1280.0, 900.0), Env::new(true, 1.0));
+        rt.on_key = Some(shell_key);
+        rt.frame(0.0);
+
+        rt.update(|s, tx| {
+            s.palette_run(PaletteAction::ForkSession, tx);
+        });
+        rt.frame(0.0);
+        assert!(rt.state.history.open, "fork opens the history sheet");
+        assert_eq!(
+            rt.state.history.tab,
+            crate::session_history::HistoryTab::Fork
+        );
+        assert!(rt.find("session-history-card").is_some());
+        assert!(rt.find("session-history-fork").is_some());
+
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(!rt.state.history.open, "Escape closes the sheet");
+
+        rt.update(|s, tx| {
+            s.palette_run(PaletteAction::RestoreCheckpoint, tx);
+        });
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.history.tab,
+            crate::session_history::HistoryTab::Checkpoints
+        );
+        assert!(rt.find("session-history-checkpoints").is_some());
+    }
+
+    #[test]
+    fn ctrl_f_opens_the_find_bar_and_escape_closes_it() {
+        let mut state = ShellState::default();
+        state.chats.auto = false;
+        let mut rt = Runtime::new(state, shell_view, (1280.0, 900.0), Env::new(true, 1.0));
+        rt.on_key = Some(shell_key);
+        rt.frame(0.0);
+
+        rt.key(KeyEvent {
+            key: Key::Command('f'),
+            mods: Mods {
+                cmd: true,
+                ctrl: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.0);
+        assert!(rt.state.find.open, "Ctrl+F opens find");
+        assert!(rt.find("find-bar").is_some());
+        assert!(rt.state.find.query.focused, "the query takes focus");
+
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(!rt.state.find.open);
+        assert!(rt.find("find-bar").is_none());
+    }
+
+    #[test]
+    fn ctrl_tab_cycles_open_sessions() {
+        let mut state = ShellState::default();
+        state.chats.auto = false;
+        let mut rt = Runtime::new(state, shell_view, (1280.0, 900.0), Env::new(true, 1.0));
+        rt.on_key = Some(shell_key);
+        rt.frame(0.0);
+
+        let order = rt.state.canvas.sessions.order.clone();
+        assert!(order.len() >= 2, "default shell has more than one session");
+        let first = rt.state.canvas.active_id.clone();
+        let index = order
+            .iter()
+            .position(|id| id == &first)
+            .expect("active tab");
+
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods {
+                cmd: true,
+                ctrl: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.canvas.active_id,
+            order[(index + 1) % order.len()],
+            "Ctrl+Tab moves to the next tab"
+        );
+
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods {
+                cmd: true,
+                ctrl: true,
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.canvas.active_id, first, "Ctrl+Shift+Tab returns");
     }
 
     #[test]

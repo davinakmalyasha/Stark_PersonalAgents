@@ -533,6 +533,29 @@ pub struct ChatsState {
     pub ui_saving: bool,
 }
 
+impl ChatsState {
+    /// Point the session list at another backend. The old result stream is
+    /// closed so a late snapshot from the previous server cannot repopulate
+    /// the new one.
+    pub fn reset_for_server(&mut self) {
+        self.inbox = None;
+        self.tx = None;
+        self.loading = false;
+        self.loaded = false;
+        self.booted = false;
+        self.error = None;
+        self.snapshot = ChatSnapshot::default();
+        self.last_try = 0.0;
+        self.last_poll = 0.0;
+        self.active_run = None;
+        self.last_run_poll = 0.0;
+        self.run_loading = false;
+        self.ui_saved.clear();
+        self.ui_dirty_at = None;
+        self.ui_saving = false;
+    }
+}
+
 /// One shared result stream for snapshots and per-chat history.
 fn ensure_channel(chats: &mut ChatsState) -> std::sync::mpsc::Sender<ChatsMsg> {
     if chats.tx.is_none() {
@@ -947,7 +970,8 @@ pub fn refresh(chats: &mut ChatsState) {
     });
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::spawn(move || {
-        let host = crate::rune_transcript::DEFAULT_API_HOST;
+        let host = crate::rune_transcript::api_host();
+        let host = host.as_str();
         let port = crate::rune_transcript::api_port();
         let _ = tx.send(ChatsMsg::Snapshot(fetch_snapshot(host, port)));
     });
@@ -971,7 +995,8 @@ pub fn refresh_messages(chats: &mut ChatsState, workspace_id: &str, chat_id: &st
     });
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::spawn(move || {
-        let host = crate::rune_transcript::DEFAULT_API_HOST;
+        let host = crate::rune_transcript::api_host();
+        let host = host.as_str();
         let port = crate::rune_transcript::api_port();
         let rows =
             crate::transport::get_json(host, port, &format!("/api/workspaces/{ws}/chats/{chat}"))
@@ -1000,7 +1025,8 @@ pub fn refresh_active_run(chats: &mut ChatsState) {
     });
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::spawn(move || {
-        let host = crate::rune_transcript::DEFAULT_API_HOST;
+        let host = crate::rune_transcript::api_host();
+        let host = host.as_str();
         let port = crate::rune_transcript::api_port();
         let result = crate::cloud::CloudActive::fetch(host, port);
         let _ = tx.send(ChatsMsg::ActiveRun(result));
@@ -1026,7 +1052,8 @@ pub fn save_ui_state(chats: &mut ChatsState, payload: serde_json::Value) {
     });
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::spawn(move || {
-        let host = crate::rune_transcript::DEFAULT_API_HOST;
+        let host = crate::rune_transcript::api_host();
+        let host = host.as_str();
         let port = crate::rune_transcript::api_port();
         let result =
             crate::transport::send_json(host, port, "PUT", "/api/ui/state", &payload).map(|_| ());
@@ -1080,7 +1107,8 @@ fn write_chat(
     });
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::spawn(move || {
-        let host = crate::rune_transcript::DEFAULT_API_HOST;
+        let host = crate::rune_transcript::api_host();
+        let host = host.as_str();
         let port = crate::rune_transcript::api_port();
         let mut path = format!("/api/workspaces/{ws}/chats/{chat}");
         if !suffix.is_empty() {
@@ -1127,7 +1155,8 @@ pub fn persist_messages(chats: &mut ChatsState, saves: Vec<ChatSave>) {
     });
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::spawn(move || {
-        let host = crate::rune_transcript::DEFAULT_API_HOST;
+        let host = crate::rune_transcript::api_host();
+        let host = host.as_str();
         let port = crate::rune_transcript::api_port();
         for save in &saves {
             let path = format!(

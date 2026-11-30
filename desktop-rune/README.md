@@ -138,9 +138,50 @@ of the surface that opened them.
 
 Canvas cards are small chat surfaces, not previews: each card dock owns its
 own attachment draft and send path, pending questions replace the dock with
-the compact Ask panel, and the latest bubbles carry copy and two-step rewind
-actions. Background cards poll Ask alongside the open transcript, so a
+the compact Ask panel, and the latest bubbles carry copy, fork and two-step
+rewind actions. Background cards poll Ask alongside the open transcript, so a
 question raised on the map is visible without opening the card.
+
+Session history is one sheet shared by the shell and every canvas card. Fork
+lists the chat's prompts newest-first and branches *before* the chosen prompt;
+the new chat opens with that prompt back in its composer, and the history above
+it is copied (message rows and the session transcript together). Checkpoints
+list the run snapshots captured while the agent wrote files and restore them
+with the same two-step confirm as rewind. The composer's queue pullout lists
+the prompts waiting behind the running turn; sending with text while a run is
+live steers it into that queue, and attachments wait for the next turn.
+
+Uploaded documents open in a full-window preview instead of leaving the app.
+DOCX paragraphs and XLSX rows are parsed from their Office zip parts by the
+server, PDFs reuse the same text extractor as the `read_pdf` tool, and source
+files render in a virtualized line view with a language label. Images and
+audio keep their existing lightbox/player; unknown binaries keep the download
+chip.
+
+The palette's **Open terminal** command starts a real PTY in the active
+workspace. The pane polls only new output, keeps the last 240 KB, strips ANSI
+cursor/colour sequences (Rune text has no terminal emulator), and sends input,
+Ctrl+C and stop through the server's `ProcessManager`. It is separate from
+agents' background jobs, and closing the pane kills its shell.
+
+**Open browser** previews the same `agent-browser` session the browser tool
+drives: type a URL, press Open, and the pane captures the real page with its
+title. Refresh recaptures; the desktop app shows the PNG in the native image
+cache. The web build explains that the screenshot path is desktop-only rather
+than trying to read a server-local file.
+
+**Switch server…** manages saved Stark backends in `servers.json` beside the
+desktop preferences. Choosing one probes `/api/health`, installs the endpoint
+for every client, drops the old chats/tabs/cards/projects/agents/terminal/
+browser state, and refreshes the session list from the new backend. The
+desktop app owns the switch; the web build keeps its build-time origin.
+
+Mermaid fences in markdown render through the vendored `rune-mermaid` parser
+and layout engine using the transcript's own surface, line and text colours.
+Supported flowcharts, sequence/state/class/ER diagrams, charts and the rest
+draw without JavaScript or a web view; unsupported diagram types and an
+unparseable fence fall back to the ordinary code card, and several diagrams
+in one transcript are keyed under their own parent.
 
 Installed builds run through `StarkRune.exe` (the launcher). It owns the
 bundled `stark-server`, starts the UI from `app/<version>`, and applies a
@@ -176,6 +217,20 @@ State is plain Rust. `TranscriptHost`, `CanvasHost`, `ProjectsHost`,
 `SettingsHost` and related traits let shared views resolve the active thread
 or panel without borrowing the whole app. Handlers capture stable IDs or
 keys, never row indices, because virtual rows and memo reuse can move a row.
+
+### Keyboard
+
+- `Ctrl+K` or `Ctrl+Shift+P` opens the command palette: shell actions, open
+  sessions and recent sessions, filtered as you type. `↑`/`↓` move, `Home`/
+  `End` jump, `Enter` runs and `Esc` closes.
+- `Ctrl+F` opens find over the active transcript. `Enter`/`↓` moves to the
+  next occurrence, `Shift+Enter`/`↑` to the previous one, and the active row
+  paints a temporary inset ring while the bar is open.
+- `Ctrl+Tab` and `Ctrl+Shift+Tab` cycle the open session tabs, scrolling the
+  active tab into view.
+- The palette's **Fork session…** and **Restore checkpoint…** commands open the
+  session-history sheet on their matching tab. A user message's branch action
+  forks from that prompt directly.
 
 `stark-theme` and the Rune layout primitives are the source of truth for
 colors, spacing, radii, type and timing. Where a CSS-like name describes

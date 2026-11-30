@@ -259,7 +259,7 @@ impl Default for SettingsState {
     fn default() -> Self {
         Self {
             open: false,
-            host: crate::rune_transcript::DEFAULT_API_HOST.to_string(),
+            host: crate::rune_transcript::api_host(),
             port: crate::rune_transcript::api_port(),
             active: String::new(),
             candidates: Vec::new(),

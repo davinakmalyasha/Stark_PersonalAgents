@@ -39,6 +39,7 @@ use stark_contract::{PlanItem, ToolSpecFile};
 use tokio_util::sync::CancellationToken;
 
 pub use approvals::ApprovalCache;
+pub use browser::browser_preview;
 pub use checkpoint::{Checkpoint, RestoreReport, SnapshotGroup};
 pub use codemode::worker::{WorkerManager, runtime_status as code_mode_runtime_status};
 pub use codemode::{
@@ -49,6 +50,7 @@ pub use codemode::{
         recover_notices as recover_code_mode_notices,
     },
 };
+pub use docs::preview_document;
 pub use house::{HouseStore, public_device, public_state};
 pub use images::{InlineImage, collect_inline_images, is_image_mime, mime_for_ext};
 pub use inventory::{

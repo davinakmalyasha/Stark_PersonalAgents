@@ -1120,23 +1120,76 @@ impl CanvasState {
         self.select_card(&card_id);
     }
 
+    /// Open a chat the server just created for a fork. The chat is not in a
+    /// sessions snapshot yet, so register its row locally before laying the
+    /// map out; the fork's prompt returns to the new tab's composer, exactly
+    /// like the reference `SessionFork.open` effect.
+    pub fn open_forked_chat(&mut self, fork: &crate::session_history::ForkOk) {
+        self.open_local_chat(
+            &fork.workspace_id,
+            &fork.chat_id,
+            &fork.title,
+            &fork.prompt,
+            fork.attachments.clone(),
+        );
+    }
+
     /// Open the workspace + first chat a finished `NewProjectDialog` created.
     /// The chat is not in a server snapshot yet, so register its workspace and
     /// row locally before laying the map out; the next chats poll reconciles.
     pub fn open_created_chat(&mut self, created: &crate::projects::NewProjectCreated) {
-        let workspace = created.workspace.clone();
-        if !self.workspaces.iter().any(|w| w.id == workspace.id) {
-            self.workspaces.push(workspace.clone());
+        if !self.workspaces.iter().any(|w| w.id == created.workspace.id) {
+            self.workspaces.push(created.workspace.clone());
         }
-        let key = format!("{}:{}", workspace.id, created.chat_id);
+        self.open_local_chat(
+            &created.workspace.id,
+            &created.chat_id,
+            &created.chat_title,
+            &created.prompt,
+            Vec::new(),
+        );
+    }
+
+    /// Shared registration for a server-created chat that has no sessions
+    /// snapshot yet: workspace row, tab, card, thread identity and composer
+    /// draft. Fork and project creation both land here, so there is one place
+    /// that knows how a new chat joins the open tab set.
+    fn open_local_chat(
+        &mut self,
+        workspace_id: &str,
+        chat_id: &str,
+        title: &str,
+        prompt: &str,
+        attachments: Vec<crate::chats::ChatAttachment>,
+    ) {
+        if workspace_id.trim().is_empty() || chat_id.trim().is_empty() {
+            return;
+        }
+        if !self.workspaces.iter().any(|w| w.id == workspace_id) {
+            self.workspaces.push(crate::chats::ChatWorkspace {
+                id: workspace_id.to_string(),
+                name: workspace_id.trim_start_matches("ws-").to_string(),
+                kind: "project".to_string(),
+                path: String::new(),
+                chat_count: 0,
+                exists: true,
+            });
+        }
+        let workspace = self
+            .workspaces
+            .iter()
+            .find(|w| w.id == workspace_id)
+            .cloned()
+            .unwrap_or_default();
+        let key = format!("{workspace_id}:{chat_id}");
         if !self.chat_rows.iter().any(|chat| chat.key() == key) {
             let at = crate::rune_transcript::now_iso();
             self.chat_rows.push(crate::chats::ChatSummary {
-                id: created.chat_id.clone(),
-                workspace_id: workspace.id.clone(),
+                id: chat_id.to_string(),
+                workspace_id: workspace_id.to_string(),
                 workspace_name: workspace.name.clone(),
                 workspace_kind: workspace.kind.clone(),
-                title: created.chat_title.clone(),
+                title: title.to_string(),
                 updated_at: at.clone(),
                 created_at: at,
                 ..crate::chats::ChatSummary::default()
@@ -1147,20 +1200,22 @@ impl CanvasState {
         }
         self.active_tab = key.clone();
         self.sync_graph_cards();
-        self.open_chat_row(&workspace.id, &created.chat_id);
         let card_id = format!("chat:{key}");
-        // The new card is already on the map, so `open_chat_row` selects it
-        // without touching its thread; get-or-create the thread here.
+        self.pending_chat_fetches
+            .push((workspace_id.to_string(), chat_id.to_string()));
         let thread = self.thread_mut(&card_id);
-        thread.title = created.chat_title.clone();
-        thread.workspace_id = workspace.id.clone();
-        thread.chat_id = created.chat_id.clone();
+        thread.title = title.to_string();
+        thread.workspace_id = workspace_id.to_string();
+        thread.chat_id = chat_id.to_string();
         thread.chat_ready = true;
-        if !created.prompt.is_empty() {
-            thread.edit.text = created.prompt.clone();
-            thread.edit.anchor = thread.edit.text.len();
-            thread.edit.focus = thread.edit.text.len();
-        }
+        thread.rows.clear();
+        thread.live = false;
+        thread.aborting = false;
+        thread.edit = rune::TextEdit::new(prompt);
+        thread.edit.focus = prompt.len();
+        thread.edit.anchor = prompt.len();
+        thread.draft_attachments = attachments;
+        thread.refresh_list = true;
         self.manual_cards.insert(card_id.clone());
         self.select_card(&card_id);
     }
@@ -1443,6 +1498,47 @@ impl CanvasState {
     pub fn sheet_thread_mut(&mut self) -> Option<&mut crate::rune_transcript::RuneTranscriptState> {
         let id = self.sessions.sheet.clone()?;
         self.sessions.threads.get_mut(&id)
+    }
+
+    /// Drop every server-owned surface before opening another backend. The
+    /// rail survives; chats, tabs, threads, cards, projects and agents do not.
+    pub fn reset_for_server(&mut self) {
+        let rail = self.rail;
+        self.cards.clear();
+        self.edges.clear();
+        self.active_id.clear();
+        self.sessions = Sessions::default();
+        self.cam = Default::default();
+        self.cam_live = rune::Live::new([0.0, 0.0]);
+        self.cam_scale_live = rune::Live::new(1.0);
+        self.grid_live = rune::Live::new([0.0, 0.0]);
+        self.hover = crate::motion::HoverSet::default();
+        self.cam_auto = true;
+        self.cam_fitted = false;
+        self.layout_meta.clear();
+        self.projects = Default::default();
+        self.agents = Default::default();
+        self.inputs.clear();
+        self.card_attachments.clear();
+        self.card_attachment_errors.clear();
+        self.card_drop = None;
+        self.agents_open = None;
+        self.kind_open = false;
+        self.add_open = false;
+        self.add_tab = String::new();
+        self.add_search = rune::TextEdit::new("");
+        self.closed.clear();
+        self.chat_rows.clear();
+        self.workspaces.clear();
+        self.open_tabs.clear();
+        self.active_tab.clear();
+        self.known_chats.clear();
+        self.pending_chat_fetches.clear();
+        self.hydrated_chats.clear();
+        self.running_tab = None;
+        self.real = false;
+        self.manual_cards.clear();
+        self.rail = rail;
     }
 
     /// New session: card (current kind, cascaded) + thread + select.
@@ -4034,7 +4130,7 @@ fn chevron_down(size: f32, color: rune::Color) -> Shape {
 }
 
 /// Search glyph (Lucide `Search`: 8pt lens + angled handle).
-fn search_icon(color: rune::Color) -> Shape {
+pub(crate) fn search_icon(color: rune::Color) -> Shape {
     const K: f32 = 4.418;
     let p = Path::new()
         .move_to([19.0, 11.0])
@@ -5775,6 +5871,44 @@ mod tests {
             "a removed row would animate again if it returned"
         );
         assert_eq!(thread.rows.len(), 1);
+    }
+
+    #[test]
+    fn forked_chat_opens_its_tab_with_the_prompt_in_the_composer() {
+        let mut s = CanvasState::map();
+        s.real = true;
+        let fork = crate::session_history::ForkOk {
+            workspace_id: "_general".to_string(),
+            chat_id: "chat-fork".to_string(),
+            title: "Source (fork)".to_string(),
+            prompt: "Edit this prompt".to_string(),
+            attachments: vec![crate::chats::ChatAttachment {
+                id: "a1".to_string(),
+                name: "notes.txt".to_string(),
+                ..crate::chats::ChatAttachment::default()
+            }],
+        };
+        s.open_forked_chat(&fork);
+        assert!(s.open_tabs.iter().any(|key| key == "_general:chat-fork"));
+        assert_eq!(s.active_tab, "_general:chat-fork");
+        let id = "chat:_general:chat-fork";
+        assert_eq!(
+            s.card(id).map(|card| card.title.as_str()),
+            Some("Source (fork)"),
+            "the fork lands as a canvas card"
+        );
+        let thread = s.thread_mut(id);
+        assert_eq!(thread.chat_id, "chat-fork");
+        assert_eq!(thread.title, "Source (fork)");
+        assert_eq!(thread.edit.text, "Edit this prompt");
+        assert_eq!(thread.edit.focus, "Edit this prompt".len());
+        assert_eq!(thread.draft_attachments.len(), 1);
+        assert!(
+            s.chat_rows
+                .iter()
+                .any(|chat| chat.key() == "_general:chat-fork"),
+            "the local sidebar row exists before the next snapshot"
+        );
     }
 
     #[test]

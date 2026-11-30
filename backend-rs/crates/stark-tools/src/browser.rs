@@ -10,6 +10,70 @@ use crate::{ToolContext, ToolErrorClass, ToolOutcome};
 const MAX_SNAPSHOT_CHARS: usize = MAX_TOOL_BYTES;
 const DEFAULT_WAIT_MS: u64 = 5_000;
 
+/// Open a URL in the agent's browser and capture the visible page for the UI
+/// pane. This is the same CLI the `browser_act` tool drives, so the screenshot
+/// is the real browser state an agent would see. Local UI use allows loopback
+/// previews; the tool's own SSRF guard still applies to model-driven actions.
+pub async fn browser_preview(harness_root: &Path, url: &str) -> Result<Value, String> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Err("Enter a URL to open.".to_string());
+    }
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err("Only http:// and https:// URLs can be previewed.".to_string());
+    }
+    let open = raw_command(&["open", url], Duration::from_secs(30)).await;
+    if let Some(error) = command_message(&open) {
+        return Err(error);
+    }
+    // Give the page a beat to paint after the CLI reports the navigation.
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    let directory = harness_root.join(".deep_agents").join("scratch");
+    std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+    let path = directory.join(format!(
+        "browser_{}.png",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    ));
+    let shot = raw_command(
+        &["screenshot", "--full", path.to_string_lossy().as_ref()],
+        Duration::from_secs(20),
+    )
+    .await;
+    if let Some(error) = command_message(&shot) {
+        return Err(error);
+    }
+    if !path.is_file() {
+        return Err("The browser did not produce a screenshot.".to_string());
+    }
+    let title = raw_command(&["get", "title"], Duration::from_secs(5)).await;
+    let title = if command_message(&title).is_some()
+        || title.to_lowercase().contains("empty")
+        || title.to_lowercase().contains("error")
+    {
+        String::new()
+    } else {
+        title
+    };
+    let bytes = std::fs::metadata(&path)
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    Ok(serde_json::json!({
+        "url": url,
+        "title": title,
+        "path": path.to_string_lossy(),
+        "bytes": bytes,
+    }))
+}
+
+fn command_message(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.starts_with("(timed out") || raw.starts_with("(error") {
+        Some(raw.to_string())
+    } else {
+        None
+    }
+}
+
 pub async fn browser_act(ctx: &ToolContext, args: &Value) -> ToolOutcome {
     let action = args
         .get("action")
@@ -520,6 +584,22 @@ mod tests {
         .await;
         assert!(invalid.is_error);
         assert!(invalid.content.contains("invalid record_action"));
+    }
+
+    #[tokio::test]
+    async fn preview_rejects_empty_and_non_http_urls_before_spawning() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(browser_preview(dir.path(), "").await.is_err());
+        assert!(
+            browser_preview(dir.path(), "file:///etc/passwd")
+                .await
+                .is_err()
+        );
+        assert!(
+            browser_preview(dir.path(), "javascript:alert(1)")
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

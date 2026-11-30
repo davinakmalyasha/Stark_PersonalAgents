@@ -815,6 +815,18 @@ pub struct RuneTranscriptState {
     pub rewind_armed: std::collections::HashMap<String, u64>,
     /// Blocking `/rewind` + history fetch running for this thread.
     pub rewind_inbox: Option<std::sync::mpsc::Receiver<Result<RewindOk, String>>>,
+    /// Blocking `/fork` running for this thread (message key).
+    pub fork_busy: Option<String>,
+    /// Last fork failure, shown in the session-history sheet.
+    pub fork_error: Option<String>,
+    /// A finished fork the shell opens on its next poll.
+    pub fork_open: Option<crate::session_history::ForkOk>,
+    /// In-flight fork request. `None` on clone.
+    pub fork_inbox:
+        Option<std::sync::mpsc::Receiver<Result<crate::session_history::ForkOk, String>>>,
+    /// Prompts queued behind the active run (`/api/inbox`) and the composer's
+    /// steer request.
+    pub queue: crate::session_history::SessionQueue,
     /// Composer deck: local picks (`id` empty) and restored uploads.
     pub draft_attachments: Vec<ChatAttachment>,
     /// Amber line under the input (`20 MB`/`8 files`/picker failures).
@@ -823,6 +835,8 @@ pub struct RuneTranscriptState {
     pub attachments_dragging: bool,
     /// Full-viewport image preview (`message-lightbox`).
     pub attachment_preview: Option<ChatAttachment>,
+    /// Full-window Office/text attachment preview and its request.
+    pub document: crate::document_preview::AttachmentDocumentState,
     /// Session-keyed drill view (`SubagentSessionView`): `Some` replaces the
     /// transcript body with the child chat + back header.
     pub active_subagent: Option<SubagentDrill>,
@@ -879,10 +893,16 @@ impl std::fmt::Debug for RuneTranscriptState {
             .field("copied_messages", &self.copied_messages.len())
             .field("rewind_armed", &self.rewind_armed.len())
             .field("rewind_inbox", &self.rewind_inbox.is_some())
+            .field("fork_busy", &self.fork_busy)
+            .field("fork_error", &self.fork_error)
+            .field("fork_open", &self.fork_open.is_some())
+            .field("fork_inbox", &self.fork_inbox.is_some())
+            .field("queue", &self.queue)
             .field("active_subagent", &self.active_subagent)
             .field("drill_inbox", &self.drill_inbox.is_some())
             .field("draft_attachments", &self.draft_attachments.len())
             .field("attachment_preview", &self.attachment_preview.is_some())
+            .field("document", &self.document)
             .field("seen_rows", &self.seen_rows.len())
             .finish()
     }
@@ -945,6 +965,11 @@ impl Clone for RuneTranscriptState {
             copied_messages: self.copied_messages.clone(),
             rewind_armed: self.rewind_armed.clone(),
             rewind_inbox: None,
+            fork_busy: self.fork_busy.clone(),
+            fork_error: self.fork_error.clone(),
+            fork_open: self.fork_open.clone(),
+            fork_inbox: None,
+            queue: self.queue.clone(),
             active_subagent: self.active_subagent.clone(),
             drill_inbox: None,
             drill_key: self.drill_key.clone(),
@@ -952,6 +977,7 @@ impl Clone for RuneTranscriptState {
             attachments_error: self.attachments_error.clone(),
             attachments_dragging: false,
             attachment_preview: None,
+            document: self.document.clone(),
             refresh_list: self.refresh_list,
             pending_rekey: self.pending_rekey.clone(),
             seen_rows: self.seen_rows.clone(),
@@ -963,12 +989,55 @@ impl Clone for RuneTranscriptState {
 pub const DEFAULT_API_HOST: &str = "127.0.0.1";
 pub const DEFAULT_API_PORT: u16 = 8124;
 
-/// The port every client uses. `STARK_API_PORT` lets a dev build point at a
-/// fixture server without stopping the live one.
+/// The active backend selected by the server switcher. It overrides the env
+/// defaults for every call site that talks to "the server": chats, runs,
+/// presence, voice, terminal and the browser pane.
+static API_ENDPOINT: std::sync::OnceLock<std::sync::RwLock<Option<(String, u16)>>> =
+    std::sync::OnceLock::new();
+
+fn endpoint_override() -> Option<(String, u16)> {
+    API_ENDPOINT
+        .get()
+        .and_then(|lock| lock.read().ok().and_then(|guard| guard.clone()))
+}
+
+/// Switch every default endpoint. Hosts are trimmed; an empty host keeps
+/// loopback. Existing threads are updated by `shell::apply_server`.
+pub fn set_api_endpoint(host: &str, port: u16) {
+    let host = host.trim();
+    let host = if host.is_empty() {
+        DEFAULT_API_HOST.to_string()
+    } else {
+        host.to_string()
+    };
+    let lock = API_ENDPOINT.get_or_init(|| std::sync::RwLock::new(None));
+    if let Ok(mut guard) = lock.write() {
+        *guard = Some((host, port));
+    }
+}
+
+pub fn api_host() -> String {
+    endpoint_override()
+        .map(|(host, _)| host)
+        .or_else(|| {
+            std::env::var("STARK_API_HOST")
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        })
+        .unwrap_or_else(|| DEFAULT_API_HOST.to_string())
+}
+
+/// The port every client uses. The switcher override wins; `STARK_API_PORT`
+/// lets a dev build point at a fixture server without stopping the live one.
 pub fn api_port() -> u16 {
-    std::env::var("STARK_API_PORT")
-        .ok()
-        .and_then(|v| v.parse().ok())
+    endpoint_override()
+        .map(|(_, port)| port)
+        .or_else(|| {
+            std::env::var("STARK_API_PORT")
+                .ok()
+                .and_then(|v| v.parse().ok())
+        })
         .unwrap_or(DEFAULT_API_PORT)
 }
 
@@ -1009,7 +1078,7 @@ impl RuneTranscriptState {
             edit: TextEdit::new(""),
             model: "Automatic Fallback".to_string(),
             live: true,
-            api_host: DEFAULT_API_HOST.to_string(),
+            api_host: api_host(),
             api_port: api_port(),
             chat_id: crate::notes::mint_id("rune"),
             workspace_id: "_general".to_string(),
@@ -1051,6 +1120,11 @@ impl RuneTranscriptState {
             copied_messages: std::collections::HashMap::new(),
             rewind_armed: std::collections::HashMap::new(),
             rewind_inbox: None,
+            fork_busy: None,
+            fork_error: None,
+            fork_open: None,
+            fork_inbox: None,
+            queue: crate::session_history::SessionQueue::default(),
             active_subagent: None,
             drill_inbox: None,
             drill_key: None,
@@ -1058,6 +1132,7 @@ impl RuneTranscriptState {
             attachments_error: None,
             attachments_dragging: false,
             attachment_preview: None,
+            document: crate::document_preview::AttachmentDocumentState::default(),
             refresh_list: false,
             pending_rekey: None,
             seen_rows: std::collections::HashSet::new(),
@@ -1094,7 +1169,7 @@ impl RuneTranscriptState {
             edit: TextEdit::new(""),
             model: "Automatic Fallback".to_string(),
             live: false,
-            api_host: DEFAULT_API_HOST.to_string(),
+            api_host: api_host(),
             api_port: api_port(),
             chat_id: crate::notes::mint_id("rune"),
             workspace_id: "_general".to_string(),
@@ -1136,6 +1211,11 @@ impl RuneTranscriptState {
             copied_messages: std::collections::HashMap::new(),
             rewind_armed: std::collections::HashMap::new(),
             rewind_inbox: None,
+            fork_busy: None,
+            fork_error: None,
+            fork_open: None,
+            fork_inbox: None,
+            queue: crate::session_history::SessionQueue::default(),
             active_subagent: None,
             drill_inbox: None,
             drill_key: None,
@@ -1143,6 +1223,7 @@ impl RuneTranscriptState {
             attachments_error: None,
             attachments_dragging: false,
             attachment_preview: None,
+            document: crate::document_preview::AttachmentDocumentState::default(),
             refresh_list: false,
             pending_rekey: None,
             seen_rows: std::collections::HashSet::new(),
@@ -1354,8 +1435,24 @@ pub const MAX_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
 /// run's draft in place).
 pub fn stage_send(s: &mut RuneTranscriptState) -> bool {
     let prompt = s.edit.text.trim().to_string();
-    if (prompt.is_empty() && s.draft_attachments.is_empty()) || s.live || s.aborting {
+    if s.aborting || (prompt.is_empty() && s.draft_attachments.is_empty()) {
         return false;
+    }
+    // A running turn takes a text prompt through its steering queue (the
+    // reference queue pullout). Attachments need a fresh turn, so they wait.
+    if s.live {
+        if !s.draft_attachments.is_empty() {
+            s.queue.error = Some("Wait for this run to finish before attaching files.".to_string());
+            return false;
+        }
+        if prompt.is_empty() || !crate::session_history::start_queue_send(s, prompt) {
+            return false;
+        }
+        s.edit.text.clear();
+        s.edit.anchor = 0;
+        s.edit.focus = 0;
+        s.attachments_error = None;
+        return true;
     }
     let attachments = s.draft_attachments.clone();
     if stage_send_prompt_with_attachments(s, prompt, attachments) {
@@ -2952,6 +3049,7 @@ fn home_message_attachments<S: TranscriptHost + 'static>(
             continue;
         }
         let src = has_src;
+        let previewable = crate::document_preview::is_previewable(file);
         let open = attachment_open_url(t, file);
         let border = t.hover.border(
             format!("{key}-hover-border"),
@@ -2960,8 +3058,12 @@ fn home_message_attachments<S: TranscriptHost + 'static>(
         let set_border = border.clone();
         let mut chip = row()
             .key(key)
-            .role("link")
-            .label(format!("Download {}", file.name))
+            .role(if previewable { "button" } else { "link" })
+            .label(if previewable {
+                format!("Preview {}", file.name)
+            } else {
+                format!("Download {}", file.name)
+            })
             .items_center()
             .gap(5.0)
             .max_w(220.0)
@@ -2996,7 +3098,7 @@ fn home_message_attachments<S: TranscriptHost + 'static>(
                     .color(home_ink("#cdcdd4"))
                     .group_color(home_ink("#ffffff")),
             );
-        if src {
+        if src && !previewable {
             chip = chip.child(
                 rune::el()
                     .size(12.0, 12.0)
@@ -3005,7 +3107,14 @@ fn home_message_attachments<S: TranscriptHost + 'static>(
                     .shape(crate::lucide_download(12.0, home_ink("#cdcdd4"))),
             );
         }
-        if let Some(url) = open {
+        if previewable {
+            let file = file.clone();
+            chip = chip
+                .help(format!("Preview {}", file.name))
+                .on_press_enter(move |s: &mut S| {
+                    crate::document_preview::start(s.thread_mut(which), file.clone());
+                });
+        } else if let Some(url) = open {
             chip = chip.on_press_tx_enter(move |_: &mut S, tx: &mut rune::Tx| {
                 let _ = tx.open_url(&url);
             });
@@ -3656,6 +3765,7 @@ fn home_user_row<S: TranscriptHost + 'static>(s: &S, which: Thread, r: &RowData,
     let stamp = clock(&r.at);
     let copied = s.thread(which).copied_messages.contains_key(&r.key);
     let armed = s.thread(which).rewind_armed.contains_key(&r.key);
+    let forking = s.thread(which).fork_busy.as_deref() == Some(r.key.as_str());
     let mut bubble = col()
         .key(format!("{}-bubble", r.key))
         .radius(14.0)
@@ -3735,6 +3845,41 @@ fn home_user_row<S: TranscriptHost + 'static>(s: &S, which: Thread, r: &RowData,
                     home_icon_copy(12.0, home_ink("#d4d4d8")),
                 )
             }),
+    );
+    // Fork sits between copy and rewind, the reference timeline's order. It
+    // branches the chat before this prompt and returns the prompt to the new
+    // chat's composer; the shell opens it on the next poll.
+    let fork_key = r.key.clone();
+    actions = actions.child(
+        rune::el()
+            .key(format!("{}-fork", r.key))
+            .role("button")
+            .focusable(true)
+            .label(if forking {
+                "Forking session"
+            } else {
+                "Fork from this message"
+            })
+            .help(if forking {
+                "Forking…"
+            } else {
+                "Fork from this message"
+            })
+            .disabled(forking)
+            .size(24.0, 24.0)
+            .radius(6.0)
+            .center()
+            .opacity(if forking { 0.45 } else { 1.0 })
+            .hover(home_rgba(255.0, 255.0, 255.0, 0.07))
+            .hover_group()
+            .on_press_enter(move |s: &mut S| {
+                crate::session_history::start_fork(s.thread_mut(which), fork_key.clone());
+            })
+            .child(crate::motion::hover_icon(
+                12.0,
+                crate::icons::git_branch(12.0, home_ink("#52525b")),
+                crate::icons::git_branch(12.0, home_ink("#d4d4d8")),
+            )),
     );
     if armed {
         let rewind_key = r.key.clone();
@@ -6337,6 +6482,7 @@ fn transcript_body_with<S: TranscriptHost + crate::settings::SettingsHost + 'sta
             .pt(6.0)
             .pb(14.0)
     };
+    let ask_up = ask_batch.is_some();
     let dock_child = match ask_batch {
         Some(batch) => {
             // The home card's PromptDock renders the ask panel without the
@@ -6346,7 +6492,19 @@ fn transcript_body_with<S: TranscriptHost + crate::settings::SettingsHost + 'sta
         }
         None => composer_card.expect("composer built when no question is pending"),
     };
-    root = root.child(dock.child(dock_child));
+    // The queue pullout attaches to the top edge of the composer, matching
+    // the reference `SessionQueuePanel`. A pending question owns the dock, so
+    // the queue waits until it is answered.
+    let dock_stack = if ask_up {
+        dock_child
+    } else {
+        let mut stack = col().key("composer-dock-stack").w_full();
+        if let Some(panel) = super::session_history::queue_panel(s) {
+            stack = stack.child(panel);
+        }
+        stack.child(dock_child)
+    };
+    root = root.child(dock.child(dock_stack));
     if show_sheets {
         if s.settings.open {
             let (w, h) = transcript_window();
@@ -6390,6 +6548,15 @@ fn transcript_body_with<S: TranscriptHost + crate::settings::SettingsHost + 'sta
                 move |s: &mut S| {
                     s.thread_mut(which).attachment_preview = None;
                 },
+            ));
+        }
+        if s.document.is_open() {
+            let (w, h) = transcript_window();
+            root = root.child(super::document_preview::sheet::<S>(
+                &s.document,
+                which,
+                w,
+                h,
             ));
         }
     }
@@ -6816,6 +6983,7 @@ pub fn drain_run_inbox(s: &mut RuneTranscriptState, clock: f64, tx: &mut rune::T
     if s.drill_inbox.is_some() {
         tx.wake_after(std::time::Duration::from_millis(50));
     }
+    changed |= crate::document_preview::poll(s, tx);
     if poll_subagent(s) {
         changed = true;
     }
@@ -7004,8 +7172,10 @@ mod tests {
         assert!(rt.find("short-agent-copy").is_some(), "agent copy");
         assert!(rt.find("short-agent-retry").is_none(), "no agent retry");
         assert!(rt.find("short-agent-rewind").is_none(), "no agent rewind");
-        // Users keep copy and rewind.
+        assert!(rt.find("short-agent-fork").is_none(), "no agent fork");
+        // Users keep copy, fork and rewind.
         assert!(rt.find("short-user-copy").is_some(), "user copy");
+        assert!(rt.find("short-user-fork").is_some(), "user fork");
         assert!(rt.find("short-user-rewind").is_some(), "user rewind");
 
         // Agent copy gets the same 1.5s check confirmation as user copy.

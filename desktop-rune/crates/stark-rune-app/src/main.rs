@@ -28,16 +28,25 @@ mod ask;
 #[cfg(feature = "rune-real")]
 mod audio;
 #[cfg(feature = "rune-real")]
+mod browser_pane;
+#[cfg(feature = "rune-real")]
 mod chats;
 #[cfg(feature = "rune-real")]
 mod clock;
 #[cfg(feature = "rune-real")]
 mod cloud;
 #[cfg(feature = "rune-real")]
+mod command_palette;
+#[cfg(feature = "rune-real")]
 mod composer;
+#[cfg(feature = "rune-real")]
 #[cfg(feature = "rune-real")]
 #[path = "dictation_text.rs"]
 mod dictation_text;
+#[cfg(feature = "rune-real")]
+mod document_preview;
+#[cfg(feature = "rune-real")]
+mod find;
 #[cfg(feature = "rune-real")]
 #[path = "group/mod.rs"]
 mod group;
@@ -78,6 +87,10 @@ mod rune_transcript;
 #[cfg(feature = "rune-real")]
 mod screen;
 #[cfg(feature = "rune-real")]
+mod servers;
+#[cfg(feature = "rune-real")]
+mod session_history;
+#[cfg(feature = "rune-real")]
 mod settings;
 #[cfg(feature = "rune-real")]
 mod shell;
@@ -89,6 +102,8 @@ mod stream;
 mod stream_accum;
 #[cfg(feature = "rune-real")]
 mod stream_presentation;
+#[cfg(feature = "rune-real")]
+mod terminal;
 #[cfg(feature = "rune-real")]
 mod token_stats;
 #[cfg(feature = "rune-real")]
@@ -687,7 +702,8 @@ fn print_usage() {
     eprintln!("stark-rune --headless [--dump-tree <file>] [--golden <file>] [--script <type:<text>|mode:<Local|Cloud>|toggle:<chat_id>>]");
     eprintln!("stark-rune --rune-snap <png> [--rune-scene <screenshot|stress|settings|voice|attachments|ask>] [--rune-scale <n>]  (requires --features rune-real; real wgpu PNG)");
     eprintln!("stark-rune --rune-canvas-snap <png>  (1280x900 canvas map PNG)");
-    eprintln!("stark-rune --rune-shell-snap <png> [--rune-route <home|stream|trace|cloud|memory|attachments|attachments-lightbox|ask|voice|group|group-loading|settings>]  (single-page shell PNG; all scenes land on the one page)");
+    eprintln!("stark-rune --rune-shell-snap <png> [--rune-route <home|stream|trace|cloud|memory|attachments|attachments-lightbox|ask|voice|group|group-loading|settings|palette|find|mermaid|history-fork|history-checkpoints|queue|document-preview|terminal|servers>]  (single-page shell PNG; all scenes land on the one page)");
+    eprintln!("  shell keys: Ctrl+K palette, Ctrl+F find, Ctrl+Tab next session");
     eprintln!("stark-rune --replay-sse <file> [--prompt <text>]  (replay recorded SSE into transcript rows)");
     eprintln!("stark-rune --api-get <path> [--api-port <n>]  (live GET against stark-server)");
     eprintln!("stark-rune --background  (start in the system tray with only the Stark Island)");

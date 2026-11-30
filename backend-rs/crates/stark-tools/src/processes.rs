@@ -25,7 +25,7 @@ pub enum ProcessStatus {
 }
 
 impl ProcessStatus {
-    fn label(&self) -> String {
+    pub fn label(&self) -> String {
         match self {
             Self::Running => "running".to_string(),
             Self::Exited(Some(code)) => format!("exited({code})"),
@@ -680,6 +680,46 @@ impl ProcessManager {
         }
     }
 
+    /// Current status without consuming any output.
+    pub fn status(&self, target: &str) -> Result<ProcessStatus, String> {
+        let process = self.get(target)?;
+        process.refresh_status();
+        Ok(process.status.lock().unwrap().clone())
+    }
+
+    /// Write to stdin/PTY without reading or advancing output. The UI terminal
+    /// uses this so keystrokes and the output poll stay independent.
+    pub async fn write_input(&self, target: &str, input: &str) -> Result<(), String> {
+        if input.is_empty() {
+            return Ok(());
+        }
+        let process = self.get(target)?;
+        match process.io.as_ref() {
+            ProcessIo::Pipes(process) => {
+                let mut stdin = process.stdin.lock().await;
+                let Some(stdin) = stdin.as_mut() else {
+                    return Err(format!("process '{target}' has no stdin"));
+                };
+                stdin
+                    .write_all(input.as_bytes())
+                    .await
+                    .map_err(|error| format!("failed to write stdin: {error}"))?;
+                stdin
+                    .flush()
+                    .await
+                    .map_err(|error| format!("failed to flush stdin: {error}"))?;
+            }
+            ProcessIo::Pty(_) => {
+                let process = process.clone();
+                let input = input.to_string();
+                tokio::task::spawn_blocking(move || process.write_pty(&input))
+                    .await
+                    .map_err(|error| format!("failed to join PTY write: {error}"))??;
+            }
+        }
+        Ok(())
+    }
+
     pub async fn send(
         &self,
         target: &str,
@@ -687,31 +727,7 @@ impl ProcessManager {
         yield_ms: u64,
     ) -> Result<(ProcessStatus, String), String> {
         let process = self.get(target)?;
-        if !input.is_empty() {
-            match process.io.as_ref() {
-                ProcessIo::Pipes(process) => {
-                    let mut stdin = process.stdin.lock().await;
-                    let Some(stdin) = stdin.as_mut() else {
-                        return Err(format!("process '{target}' has no stdin"));
-                    };
-                    stdin
-                        .write_all(input.as_bytes())
-                        .await
-                        .map_err(|error| format!("failed to write stdin: {error}"))?;
-                    stdin
-                        .flush()
-                        .await
-                        .map_err(|error| format!("failed to flush stdin: {error}"))?;
-                }
-                ProcessIo::Pty(_) => {
-                    let process = process.clone();
-                    let input = input.to_string();
-                    tokio::task::spawn_blocking(move || process.write_pty(&input))
-                        .await
-                        .map_err(|error| format!("failed to join PTY write: {error}"))??;
-                }
-            }
-        }
+        self.write_input(target, input).await?;
 
         if yield_ms > 0 {
             let started = Instant::now();

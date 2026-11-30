@@ -196,6 +196,9 @@ pub struct UpdateState {
     pub version: String,
     pub message: String,
     pub restart_required: bool,
+    /// Whether the check was user-invoked. Automatic checks stay quiet: no
+    /// spinner and no "up to date" toast.
+    pub manual: bool,
     /// When the last event landed, so transient toasts hide after the reference UI's 6s.
     pub shown_at: Option<u64>,
 }
@@ -610,6 +613,7 @@ impl SettingsState {
             } else {
                 String::new()
             },
+            manual,
             ..UpdateState::default()
         };
         let (tx, rx) = mpsc::channel();

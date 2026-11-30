@@ -20,8 +20,8 @@ use crate::shell::ShellState;
 
 /// The native overlay is larger than any state it draws: the pill grows into
 /// it without a native resize, and the clear area stays click-through. The
-/// chat surface sets the width ceiling (552) and Overview / chat share the
-/// height ceiling (480), plus breathing room.
+/// chat surface sets the width ceiling (552) and the chat height ceiling
+/// (480); Overview is the compact 374 dashboard, plus breathing room.
 pub const ISLAND_WINDOW: (f32, f32) = (620.0, 560.0);
 
 const SHELF_W: f32 = 456.0;
@@ -29,9 +29,9 @@ const CHAT_W: f32 = 552.0;
 /// Compact on purpose: a scanner + composer, not a full-page chat. Longer
 /// transcripts scroll inside the body.
 const CHAT_H: f32 = 480.0;
-/// Overview shares the chat's height ceiling so switching panes never resizes
-/// the notch vertically.
-const OVERVIEW_H: f32 = 480.0;
+/// Overview is the glanceable dashboard: two compact rows, no dead middle.
+/// Chat keeps its own taller ceiling; switching panes may resize.
+const OVERVIEW_H: f32 = 374.0;
 const MODE_RAIL_W: f32 = 158.0;
 const MODE_TAB_W: f32 = 70.0;
 const OVERVIEW_TAB_W: f32 = 82.0;
@@ -3116,15 +3116,15 @@ fn overview_card(key: &str, label: &str, glyph: El) -> El {
     col()
         .key(key.to_string())
         .grow(1.0)
-        .h(201.0)
+        .h(152.0)
         .min_w(0.0)
-        .gap(5.0)
+        .gap(4.0)
         .radius(14.0)
         .fill(rgba(1.0, 1.0, 1.0, 0.025))
         .border(1.0, ink("#ffffff10"))
         .border_layout()
-        .px(14.0)
-        .py(13.0)
+        .px(12.0)
+        .py(10.0)
         .child(
             row()
                 .w_full()
@@ -3163,7 +3163,7 @@ fn overview_running_card(model: &IslandModel) -> El {
     .child(
         text(count.to_string())
             .font(crate::motion::tabular(rune::tok::TextStyle::new(
-                30.0, 600.0,
+                40.0, 600.0,
             )))
             .color(ink(TEXT)),
     )
@@ -3175,8 +3175,7 @@ fn overview_running_card(model: &IslandModel) -> El {
         })
         .font(rune::tok::TextStyle::new(9.0, 500.0))
         .color(ink(MUTED)),
-    )
-    .child(rune::el().grow(1.0));
+    );
     if count == 0 {
         card = card.child(
             text("All quiet".to_string())
@@ -3255,7 +3254,7 @@ fn overview_time_card(model: &IslandModel) -> El {
     .child(
         text(value)
             .font(crate::motion::tabular(rune::tok::TextStyle::new(
-                30.0, 600.0,
+                40.0, 600.0,
             )))
             .color(ink(TEXT)),
     )
@@ -3264,7 +3263,7 @@ fn overview_time_card(model: &IslandModel) -> El {
             .font(rune::tok::TextStyle::new(9.0, 500.0))
             .color(ink(MUTED)),
     )
-    .child(rune::el().grow(1.0));
+    .child(rune::el().grow(1.0).min_h(2.0));
     card = card.child(
         row()
             .w_full()
@@ -3335,7 +3334,7 @@ fn overview_needs_card(model: &IslandModel) -> El {
     .child(
         text(model.needs.max(attention.map_or(0, |_| 1)).to_string())
             .font(crate::motion::tabular(rune::tok::TextStyle::new(
-                30.0, 600.0,
+                40.0, 600.0,
             )))
             .color(ink(TEXT)),
     )
@@ -3347,8 +3346,7 @@ fn overview_needs_card(model: &IslandModel) -> El {
         })
         .font(rune::tok::TextStyle::new(9.0, 500.0))
         .color(ink(MUTED)),
-    )
-    .child(rune::el().grow(1.0));
+    );
     if let Some(attention) = attention {
         card = card.child(
             text(attention.title.clone())
@@ -3425,17 +3423,13 @@ fn overview_recent_card(model: &IslandModel) -> El {
             2.0,
             ink(MUTED),
         )),
-    )
-    .child(rune::el().grow(1.0));
+    );
     if model.recent.is_empty() {
-        card = card
-            .child(rune::el().grow(1.0))
-            .child(
-                text("No activity yet".to_string())
-                    .font(rune::tok::TextStyle::new(9.5, 400.0))
-                    .color(ink("#777782")),
-            )
-            .child(rune::el().grow(1.0));
+        card = card.child(rune::el().grow(1.0).min_h(2.0)).child(
+            text("No activity yet".to_string())
+                .font(rune::tok::TextStyle::new(9.5, 400.0))
+                .color(ink("#777782")),
+        );
     } else {
         for recent in model.recent.iter().take(3) {
             card = card.child(overview_recent_row(recent));
@@ -3452,22 +3446,20 @@ fn overview_body(model: &IslandModel) -> El {
         .min_h(0.0)
         .px(12.0)
         .pt(4.0)
-        .pb(12.0)
-        .gap(10.0)
+        .pb(10.0)
+        .gap(8.0)
         .transition(rune::Transition::blur_replace())
         .child(
             row()
                 .w_full()
-                .grow(1.0)
-                .gap(10.0)
+                .gap(8.0)
                 .child(overview_running_card(model))
                 .child(overview_time_card(model)),
         )
         .child(
             row()
                 .w_full()
-                .grow(1.0)
-                .gap(10.0)
+                .gap(8.0)
                 .child(overview_needs_card(model))
                 .child(overview_recent_card(model)),
         )
@@ -3709,6 +3701,26 @@ mod tests {
         );
         assert!(rt.find("island-overview-close").is_some());
         assert!(rt.find("island-overview-work").is_some());
+    }
+
+    #[test]
+    fn overview_is_compact_with_big_numbers() {
+        let rt = render(model(false, 2), true);
+        let (notch, _) = rt.presented("stark-island").expect("notch laid out");
+        assert!(notch[3] <= 380.0, "dashboard stays compact: h={}", notch[3]);
+        for key in [
+            "island-overview-running",
+            "island-overview-time",
+            "island-overview-needs",
+            "island-overview-recent",
+        ] {
+            let (rect, _) = rt.presented(key).expect("card laid out");
+            assert!(
+                (rect[3] - 152.0).abs() < 4.0,
+                "{key} fills its row: h={}",
+                rect[3]
+            );
+        }
     }
 
     #[test]

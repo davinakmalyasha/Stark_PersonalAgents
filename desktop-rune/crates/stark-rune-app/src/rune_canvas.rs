@@ -821,12 +821,24 @@ impl CanvasState {
         }
         // Spawned child cards are on the map without being tabs, so the boot
         // hydrate never touches them. Fetch each real chat's history once.
+        // A live run owns its tail: never queue a history fetch while its
+        // thread streams, or the landing page would replace the live rows
+        // and mute the stream (first-message ghost). History fills in after
+        // `done` finalizes.
         let mut fetches = std::mem::take(&mut self.pending_chat_fetches);
         for card in &self.cards {
             let Some(key) = card.id.strip_prefix("chat:") else {
                 continue;
             };
             if key.starts_with("local:") || self.hydrated_chats.contains(key) {
+                continue;
+            }
+            if self
+                .sessions
+                .threads
+                .get(&card.id)
+                .is_some_and(|t| t.live || t.aborting)
+            {
                 continue;
             }
             let Some(pair) = split_chat_key(key) else {
@@ -1116,7 +1128,10 @@ impl CanvasState {
         Some(format!("{}:{}", ws.id, run.chat_id))
     }
 
-    /// Fill one card's transcript from a per-chat history fetch.
+    /// Fill one card's transcript from a per-chat history fetch. A live run
+    /// owns its tail: landing history while it streams would replace the
+    /// live rows and mute the stream (first-message ghost), so live threads
+    /// keep their rows and only mark the key hydrated.
     pub fn apply_chat_messages(&mut self, key: &str, rows: &[crate::chats::ChatMsgRow]) -> bool {
         let card_id = format!("chat:{key}");
         if !self.sessions.threads.contains_key(&card_id) {
@@ -1131,6 +1146,9 @@ impl CanvasState {
         let Some(thread) = self.sessions.threads.get_mut(&card_id) else {
             return false;
         };
+        if thread.live || thread.aborting {
+            return true;
+        }
         // History refresh replaces the rows wholesale. Keep the seen set for
         // keys that survive, and drop the rest so a rewound/recreated row is
         // treated as a fresh mount again.
@@ -2238,6 +2256,28 @@ pub fn edge_cubic(parent: &MapCard, child: &MapCard) -> Path {
     Path::new()
         .move_to([sx, sy])
         .cubic_to([sx, sy + bend], [tx, ty - bend], [tx, ty])
+}
+
+/// Sampled point on the parent → child cubic at `t` (0 at the parent rim,
+/// 1 at the child rim). Geometry matches [`edge_cubic`] exactly; sampling
+/// lets connectors use segmented strokes and travelling dots without a
+/// shader fork.
+pub fn edge_point(parent: &MapCard, child: &MapCard, t: f32) -> [f32; 2] {
+    let (pw, ph) = parent.size();
+    let (cw, _) = child.size();
+    let sx = parent.x + pw / 2.0;
+    let sy = parent.y + ph;
+    let tx = child.x + cw / 2.0;
+    let ty = child.y;
+    let bend = 34.0f32.max((ty - sy) * 0.48);
+    let t = t.clamp(0.0, 1.0);
+    let u = 1.0 - t;
+    let x = u * u * u * sx + 3.0 * u * u * t * sx + 3.0 * u * t * t * tx + t * t * t * tx;
+    let y = u * u * u * sy
+        + 3.0 * u * u * t * (sy + bend)
+        + 3.0 * u * t * t * (ty - bend)
+        + t * t * t * ty;
+    [x, y]
 }
 
 /// Host access for views composed into a larger shell.
@@ -4075,12 +4115,59 @@ pub fn canvas_body<S: CanvasHost + crate::rune_transcript::TranscriptHost + 'sta
         }
         gy += DOT_STEP;
     }
-    // Bezier edges, inert so cards keep their drags.
+    // Parent → child connectors: a soft under-glow, a directional crisp
+    // line that brightens toward the child, and travelling flow dots. All
+    // paint-only and inert so cards keep their drags. Geometry still comes
+    // from `edge_cubic` (stark-kit parity); only the paint is layered.
     let mut shape = Shape::new();
+    let mut flow = rune::el()
+        .key("canvas-edge-flow")
+        .absolute(0.0, 0.0)
+        .size(vw, vh)
+        .inert();
     for (parent_id, child_id) in &s.edges {
-        if let (Some(p), Some(c)) = (s.card(parent_id), s.card(child_id)) {
-            let path = edge_cubic(p, c);
-            shape = shape.stroke_path(&path, 1.2, LineCap::Round, ink("#ffffff21"));
+        let (Some(p), Some(c)) = (s.card(parent_id), s.card(child_id)) else {
+            continue;
+        };
+        let active = p.id == s.active_id || c.id == s.active_id;
+        let path = edge_cubic(p, c);
+        // 1. Soft under-glow for the whole cubic.
+        shape = shape.stroke_path(&path, 4.5, LineCap::Round, rgba(255.0, 255.0, 255.0, 0.025));
+        // 2. Directional crisp line: five segments, alpha ramping parent → child.
+        let (low, high, width) = if active {
+            (0.10, 0.45, 1.4)
+        } else {
+            (0.04, 0.20, 1.2)
+        };
+        for i in 0..5 {
+            let mid = (i as f32 + 0.5) / 5.0;
+            let alpha = low + (high - low) * mid;
+            let mut pts = Vec::with_capacity(8);
+            for k in 0..8 {
+                let t = (i as f32 + k as f32 / 7.0) / 5.0;
+                pts.push(edge_point(p, c, t));
+            }
+            shape = shape.stroke(pts, width, rgba(255.0, 255.0, 255.0, alpha));
+        }
+        // 3. Flow dots: sampled points with staggered paint-only opacity loops.
+        for (n, (t, delay)) in [(0.22, 0.0), (0.48, 0.85), (0.74, 1.7)]
+            .into_iter()
+            .enumerate()
+        {
+            let [fx, fy] = edge_point(p, c, t);
+            let (dot_low, dot_high) = if active { (0.4, 1.0) } else { (0.15, 0.5) };
+            let mut dot = rune::el()
+                .key(format!("edge-flow-{parent_id}-{child_id}-{n}"))
+                .absolute(fx - 1.25, fy - 1.25)
+                .size(2.5, 2.5)
+                .radius(1.25)
+                .fill(ink("#ffffff"))
+                .looping(rune::LoopSpec::opacity(2.6, delay, dot_low, dot_high))
+                .inert();
+            if active {
+                dot = dot.shadow(0.0, 6.0, rgba(255.0, 255.0, 255.0, 0.5));
+            }
+            flow = flow.child(dot);
         }
     }
     world = world.child(
@@ -4091,6 +4178,7 @@ pub fn canvas_body<S: CanvasHost + crate::rune_transcript::TranscriptHost + 'sta
             .inert()
             .shape(shape),
     );
+    world = world.child(flow);
     for card in &s.cards {
         let blank = rune::TextEdit::new("");
         // Inputs are ensured in `seed_sessions`/`new_session`; the blank is
@@ -6275,6 +6363,9 @@ mod tests {
     fn history_refresh_keeps_seen_rows_and_drops_deleted_keys() {
         let mut canvas = CanvasState::map();
         let mut thread = crate::rune_transcript::RuneTranscriptState::screenshot();
+        // Settled history refresh: a streaming thread would own its tail.
+        thread.live = false;
+        thread.aborting = false;
         thread.seen_rows.insert("keep".to_string());
         thread.seen_rows.insert("gone".to_string());
         canvas
@@ -6940,6 +7031,105 @@ mod tests {
         // Card-1 bottom (36+420=456) vs card-3 top (480): 24pt gap, bend floor 34.
         assert!(d.starts_with("M 270 456 C 270 490,"), "kit path: {d}");
         let _ = edge_cubic(&s.cards[0], &s.cards[2]);
+    }
+
+    #[test]
+    fn edge_point_matches_cubic_endpoints_and_midpoint() {
+        let s = CanvasState::map();
+        let (p, c) = (&s.cards[0], &s.cards[2]);
+        let (pw, ph) = p.size();
+        let (cw, _) = c.size();
+        let start = [p.x + pw / 2.0, p.y + ph];
+        let end = [c.x + cw / 2.0, c.y];
+        for (actual, expected) in [(edge_point(p, c, 0.0), start), (edge_point(p, c, 1.0), end)] {
+            assert!(
+                (actual[0] - expected[0]).abs() < 1e-3 && (actual[1] - expected[1]).abs() < 1e-3,
+                "endpoint {actual:?} != {expected:?}"
+            );
+        }
+        let mid = edge_point(p, c, 0.5);
+        assert!(
+            (mid[0] - (start[0] + end[0]) / 2.0).abs() < 1.0,
+            "midpoint x centered: {mid:?}"
+        );
+        assert!(
+            mid[1] > start[1] && mid[1] < end[1],
+            "midpoint descends: {mid:?}"
+        );
+    }
+
+    #[test]
+    fn edge_flow_mounts_direction_and_travelling_dots() {
+        let env = Env::new(true, 1.0);
+        let mut rt = Runtime::new(CanvasState::map(), canvas_view, (MAP_W, MAP_H), env);
+        rt.frame(0.0);
+        assert!(rt.find("canvas-edges").is_some(), "edge layer mounts");
+        assert!(rt.find("canvas-edge-flow").is_some(), "flow layer mounts");
+        // Seeded scene nests chat-3 under chat-1: three travelling dots.
+        for n in 0..3 {
+            let key = format!("edge-flow-chat:ws-general:chat-1-chat:ws-general:chat-3-{n}");
+            assert!(rt.find(&key).is_some(), "{key} mounted");
+        }
+    }
+
+    #[test]
+    fn live_first_turn_survives_a_history_landing() {
+        use crate::stream::LIVE_ROW_KEY;
+        let mut s = CanvasState::map();
+        let card_id = "chat:ws-general:chat-1".to_string();
+        let thread = s.thread_mut(&card_id);
+        thread.live = true;
+        thread.rows = vec![
+            crate::rune_transcript::RowData {
+                key: "user-0".to_string(),
+                role: "user",
+                body: "hey".to_string(),
+                ..Default::default()
+            },
+            crate::rune_transcript::RowData {
+                key: LIVE_ROW_KEY.to_string(),
+                role: "agent",
+                is_streaming: true,
+                accum: Some(crate::stream_accum::StreamAccum::default()),
+                ..Default::default()
+            },
+        ];
+        // A history page landing mid-stream must not replace the live tail.
+        let history = vec![crate::chats::ChatMsgRow {
+            key: "user-0".to_string(),
+            role: "user".to_string(),
+            body: "hey".to_string(),
+            ..Default::default()
+        }];
+        assert!(s.apply_chat_messages("ws-general:chat-1", &history));
+        let thread = s.sessions.threads.get(&card_id).expect("thread");
+        assert!(thread.live, "run still streams");
+        assert!(
+            thread
+                .rows
+                .iter()
+                .any(|r| r.key == LIVE_ROW_KEY && r.is_streaming && r.accum.is_some()),
+            "live row survives the history landing"
+        );
+    }
+
+    #[test]
+    fn settled_history_still_lands_once_the_run_finishes() {
+        let mut s = CanvasState::map();
+        let card_id = "chat:ws-general:chat-1".to_string();
+        let thread = s.thread_mut(&card_id);
+        thread.live = false;
+        thread.aborting = false;
+        thread.rows.clear();
+        let history = vec![crate::chats::ChatMsgRow {
+            key: "user-0".to_string(),
+            role: "user".to_string(),
+            body: "hey".to_string(),
+            ..Default::default()
+        }];
+        assert!(s.apply_chat_messages("ws-general:chat-1", &history));
+        let thread = s.sessions.threads.get(&card_id).expect("thread");
+        assert_eq!(thread.rows.len(), 1, "settled history lands");
     }
 
     fn sidebar_state() -> CanvasState {

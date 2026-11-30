@@ -2241,10 +2241,17 @@ fn update_restart_safe(s: &ShellState) -> bool {
 }
 
 /// Global updater toast: matches the reference UI's `UpdateToast` placement and keeps the
-/// downloading/ready states visible until they resolve.
+/// downloading/ready states visible until they resolve. Automatic checks stay
+/// quiet: no empty spinner while checking, no "up to date" toast.
 fn update_toast(s: &ShellState, w: f32, h: f32, bottom_inset: f32) -> Option<El> {
     let update = &s.settings.update;
     if matches!(update.phase, UpdatePhase::Idle | UpdatePhase::Unsupported) {
+        return None;
+    }
+    if update.message.trim().is_empty() {
+        return None;
+    }
+    if !update.manual && matches!(update.phase, UpdatePhase::Checking | UpdatePhase::UpToDate) {
         return None;
     }
     if matches!(update.phase, UpdatePhase::Error | UpdatePhase::UpToDate)
@@ -3059,9 +3066,13 @@ fn poll_chats(s: &mut ShellState, clock: f64) -> bool {
                 if !s.canvas.apply_chat_messages(&key, &rows) {
                     // A new chat created from a local card has no matching
                     // card id yet; land its history on the visible thread
-                    // whose (workspace, chat) now matches.
+                    // whose (workspace, chat) now matches — unless that
+                    // thread is live, which owns its tail.
                     if let Some(thread) = s.canvas.sheet_thread_mut() {
-                        if format!("{}:{}", thread.workspace_id, thread.chat_id) == key {
+                        if format!("{}:{}", thread.workspace_id, thread.chat_id) == key
+                            && !thread.live
+                            && !thread.aborting
+                        {
                             thread.rows =
                                 rows.iter().map(crate::rune_canvas::row_from_chat).collect();
                             thread.sync_usage_from_rows();
@@ -3955,6 +3966,38 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("update-toast").is_some());
         assert!(rt.find("update-toast-restart").is_none());
+
+        // Automatic checks stay quiet: an empty checking spinner never mounts,
+        // and an automatic "up to date" toast never lingers.
+        for (phase, message, manual) in [
+            (UpdatePhase::Checking, String::new(), false),
+            (
+                UpdatePhase::UpToDate,
+                "Stark is up to date.".to_string(),
+                false,
+            ),
+        ] {
+            let env = Env::new(true, 1.0);
+            let mut state = ShellState::default();
+            state.settings.update.phase = phase;
+            state.settings.update.message = message;
+            state.settings.update.manual = manual;
+            let mut rt = Runtime::new(state, shell_view, (1280.0, 900.0), env);
+            rt.frame(0.0);
+            assert!(
+                rt.find("update-toast").is_none(),
+                "automatic {phase:?} stays quiet"
+            );
+        }
+        // A manual check still shows its spinner.
+        let env = Env::new(true, 1.0);
+        let mut state = ShellState::default();
+        state.settings.update.phase = UpdatePhase::Checking;
+        state.settings.update.message = "Checking for updates…".to_string();
+        state.settings.update.manual = true;
+        let mut rt = Runtime::new(state, shell_view, (1280.0, 900.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("update-toast").is_some());
     }
 
     #[test]

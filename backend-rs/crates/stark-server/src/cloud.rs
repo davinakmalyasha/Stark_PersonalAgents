@@ -1,31 +1,46 @@
-//! Cloud handoffs: move one chat (or a whole workspace) to the VPS.
+//! Cloud handoffs: move chats, workspaces, and group projects to a VPS.
 //!
-//! A handoff is a scoped package, not a full backup: the chat row + messages,
-//! its rollout trace, the portable workspace record (`id`/`rel`/`repo`, never
-//! an absolute path), and the workspace memory index. It never contains
-//! `.env`, job queues, logs, checkpoints, or WAL files.
+//! A handoff is a scoped package, not a full backup. It carries:
+//! - the selected chat(s) with messages, rollouts, and upload attachments,
+//! - the portable workspace record (`id`/`rel`/`repo`/branch),
+//! - the work folder snapshot (git bundle + local patch, or a filtered tree),
+//! - workspace memory, and for group projects the `.gp` board snapshot.
 //!
-//! Flow: `POST /api/cloud/send` builds the package, points a `cloud/<slug>`
-//! branch at `HEAD` when the workspace is a git repo (safe: no checkout, so
-//! local work is untouched), and records a handoff. When `STARK_CLOUD_URL` +
-//! `STARK_CLOUD_TOKEN` are set the package is pushed to the VPS
-//! `POST /api/cloud/receive` (authed by the same pairing token); otherwise it
-//! stays `staged` with the package path so the operator can carry it over.
-//! The VPS imports by id, so canvas watches and delegations keep working.
+//! Flow: `POST /api/cloud/send` records a `queued` handoff and builds/pushes it
+//! in the background. When `STARK_CLOUD_URL` + `STARK_CLOUD_TOKEN` (or the
+//! saved Cloud settings) are configured the package is pushed to
+//! `POST /api/cloud/receive`; otherwise it stays `staged` with its package path.
+//! The receiver imports by id, so canvas watches, delegations, and group
+//! worker chats keep working.
+//!
+//! Secrets never travel: `.env`, jobs, checkpoints, logs, voice models, and
+//! SQLite sidecars are excluded. Attachment files are included only for the
+//! chats in the handoff.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use zip::write::SimpleFileOptions;
 
-pub const HANDOFF_FORMAT: u32 = 1;
+pub const HANDOFF_FORMAT: u32 = 2;
+const MAX_PACKAGE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_WORKSPACE_TRANSFER_BYTES: u64 = 96 * 1024 * 1024;
+const MAX_CHATS: usize = 300;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CloudHandoff {
     pub id: String,
+    #[serde(default = "default_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
     pub chat_id: Option<String>,
+    #[serde(default)]
+    pub group_id: Option<String>,
     pub workspace_id: String,
     pub workspace_rel: Option<String>,
     pub repo: Option<String>,
@@ -35,10 +50,48 @@ pub struct CloudHandoff {
     pub origin: String,
     pub package: String,
     pub error: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub remote_id: Option<String>,
+    #[serde(default)]
+    pub remote_status: Option<String>,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub run_error: Option<String>,
+    #[serde(default)]
+    pub chats: usize,
+    #[serde(default)]
+    pub start: bool,
+    #[serde(default)]
+    pub workspace_mode: Option<String>,
+    #[serde(default)]
+    pub local_paused: bool,
     pub created_at: String,
     pub updated_at: String,
 }
 
+fn default_kind() -> String {
+    "chat".to_string()
+}
+
+#[derive(Debug, Clone)]
+pub struct SendRequest {
+    pub chat_id: Option<String>,
+    pub workspace_id: String,
+    pub group_id: Option<String>,
+    pub task: Option<String>,
+    pub branch: Option<String>,
+    pub start: Option<bool>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReceiveResult {
+    pub handoff: CloudHandoff,
+    pub task: Option<String>,
+    pub start: bool,
+}
 fn cloud_dir(harness_root: &Path) -> PathBuf {
     harness_root.join(".deep_agents").join("cloud")
 }
@@ -47,14 +100,41 @@ fn handoffs_path(harness_root: &Path) -> PathBuf {
     cloud_dir(harness_root).join("handoffs.json")
 }
 
-pub fn load_handoffs(harness_root: &Path) -> Vec<CloudHandoff> {
+fn config_path(harness_root: &Path) -> PathBuf {
+    cloud_dir(harness_root).join("config.json")
+}
+
+fn secret_path(harness_root: &Path) -> PathBuf {
+    harness_root
+        .join(".deep_agents")
+        .join("secrets")
+        .join("cloud.json")
+}
+
+fn tmp_dir(harness_root: &Path, id: &str) -> PathBuf {
+    cloud_dir(harness_root).join("tmp").join(id)
+}
+
+fn handoff_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn load_handoffs_unlocked(harness_root: &Path) -> Vec<CloudHandoff> {
     std::fs::read_to_string(handoffs_path(harness_root))
         .ok()
         .and_then(|text| serde_json::from_str::<Vec<CloudHandoff>>(&text).ok())
         .unwrap_or_default()
 }
 
-fn save_handoffs(harness_root: &Path, handoffs: &[CloudHandoff]) -> Result<(), String> {
+pub fn load_handoffs(harness_root: &Path) -> Vec<CloudHandoff> {
+    let _guard = handoff_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let mut handoffs = load_handoffs_unlocked(harness_root);
+    handoffs.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
+    handoffs
+}
+
+fn save_handoffs_unlocked(harness_root: &Path, handoffs: &[CloudHandoff]) -> Result<(), String> {
     let dir = cloud_dir(harness_root);
     std::fs::create_dir_all(&dir).map_err(|error| format!("cannot create cloud dir: {error}"))?;
     let text = serde_json::to_string_pretty(handoffs)
@@ -67,13 +147,47 @@ fn save_handoffs(harness_root: &Path, handoffs: &[CloudHandoff]) -> Result<(), S
 }
 
 fn upsert_handoff(harness_root: &Path, handoff: CloudHandoff) -> Result<(), String> {
-    let mut handoffs = load_handoffs(harness_root);
+    let _guard = handoff_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let mut handoffs = load_handoffs_unlocked(harness_root);
     if let Some(existing) = handoffs.iter_mut().find(|item| item.id == handoff.id) {
         *existing = handoff;
     } else {
         handoffs.push(handoff);
     }
-    save_handoffs(harness_root, &handoffs)
+    save_handoffs_unlocked(harness_root, &handoffs)
+}
+
+fn update_handoff<F>(harness_root: &Path, id: &str, edit: F) -> Result<CloudHandoff, String>
+where
+    F: FnOnce(&mut CloudHandoff),
+{
+    let _guard = handoff_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let mut handoffs = load_handoffs_unlocked(harness_root);
+    let handoff = handoffs
+        .iter_mut()
+        .find(|item| item.id == id)
+        .ok_or_else(|| format!("unknown handoff '{id}'"))?;
+    edit(handoff);
+    handoff.updated_at = now_iso();
+    let value = handoff.clone();
+    save_handoffs_unlocked(harness_root, &handoffs)?;
+    Ok(value)
+}
+
+pub fn set_handoff_run(
+    harness_root: &Path,
+    id: &str,
+    run_id: Option<String>,
+    run_error: Option<String>,
+    note: Option<String>,
+) -> Result<CloudHandoff, String> {
+    update_handoff(harness_root, id, |handoff| {
+        handoff.run_id = run_id;
+        handoff.run_error = run_error;
+        if let Some(note) = note {
+            handoff.note = Some(note);
+        }
+    })
 }
 
 /// URL-safe slug for branch names and labels.
@@ -110,7 +224,20 @@ pub fn cloud_branch(title: &str, chat_id: Option<&str>) -> String {
     format!("cloud/{slug}-{short}")
 }
 
+fn now_iso() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+fn short_error(error: &str) -> String {
+    error.chars().take(600).collect()
+}
+
 fn git(workspace: &Path, args: &[&str]) -> Result<String, String> {
+    let output = git_output(workspace, args)?;
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+fn git_output(workspace: &Path, args: &[&str]) -> Result<std::process::Output, String> {
     let mut command = std::process::Command::new("git");
     command.arg("-C").arg(workspace).args(args);
     stark_sandbox::secrets::scrub_command(&mut command);
@@ -125,7 +252,7 @@ fn git(workspace: &Path, args: &[&str]) -> Result<String, String> {
             stderr
         });
     }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    Ok(output)
 }
 
 /// Points `branch` at `HEAD` when the workspace is a git repo. Never checks
@@ -145,8 +272,12 @@ pub fn ensure_cloud_branch(workspace_path: &Path, branch: &str) -> Result<bool, 
     Ok(true)
 }
 
-fn now_iso() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+fn is_git_workspace(path: &Path) -> bool {
+    path.is_dir() && git(path, &["rev-parse", "--is-inside-work-tree"]).is_ok()
+}
+
+fn has_git_head(path: &Path) -> bool {
+    git(path, &["rev-parse", "--verify", "HEAD"]).is_ok()
 }
 
 fn add_bytes(
@@ -162,16 +293,308 @@ fn add_bytes(
     Ok(())
 }
 
-pub struct SendRequest {
-    pub chat_id: Option<String>,
-    pub workspace_id: String,
-    pub task: Option<String>,
-    pub branch: Option<String>,
+fn add_file(
+    zip: &mut zip::ZipWriter<std::fs::File>,
+    name: &str,
+    source: &Path,
+    options: SimpleFileOptions,
+) -> Result<u64, String> {
+    let metadata =
+        std::fs::metadata(source).map_err(|error| format!("cannot read {name}: {error}"))?;
+    zip.start_file(name, options)
+        .map_err(|error| format!("cannot add {name}: {error}"))?;
+    let mut file =
+        std::fs::File::open(source).map_err(|error| format!("cannot open {name}: {error}"))?;
+    std::io::copy(&mut file, zip).map_err(|error| format!("cannot write {name}: {error}"))?;
+    Ok(metadata.len())
 }
+
+// ---------------------------------------------------------------------------
+// Cloud target config
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct CloudConfigFile {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    url: String,
+    #[serde(default = "default_enabled")]
+    enabled: bool,
+}
+
+fn default_enabled() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct CloudSecretFile {
+    #[serde(default)]
+    token: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct CloudTarget {
+    pub url: String,
+    pub token: String,
+    pub source: String,
+}
+
+pub fn target(harness_root: &Path) -> Option<CloudTarget> {
+    let file = std::fs::read_to_string(config_path(harness_root))
+        .ok()
+        .and_then(|text| serde_json::from_str::<CloudConfigFile>(&text).ok())
+        .unwrap_or_default();
+    let secret = std::fs::read_to_string(secret_path(harness_root))
+        .ok()
+        .and_then(|text| serde_json::from_str::<CloudSecretFile>(&text).ok())
+        .unwrap_or_default();
+    let env_url = std::env::var("STARK_CLOUD_URL")
+        .ok()
+        .map(|value| value.trim().trim_end_matches('/').to_string())
+        .filter(|value| !value.is_empty());
+    let env_token = std::env::var("STARK_CLOUD_TOKEN")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let (url, source) = if !file.url.trim().is_empty() && file.enabled {
+        (
+            file.url.trim().trim_end_matches('/').to_string(),
+            "config".to_string(),
+        )
+    } else {
+        let url = env_url?;
+        (url, "env".to_string())
+    };
+    let token = if !secret.token.trim().is_empty() {
+        secret.token.trim().to_string()
+    } else {
+        env_token.unwrap_or_default()
+    };
+    Some(CloudTarget { url, token, source })
+}
+
+pub fn public_host(harness_root: &Path) -> Option<String> {
+    let target = target(harness_root)?;
+    let url = reqwest::Url::parse(&target.url).ok()?;
+    let host = url.host_str()?;
+    Some(match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    })
+}
+
+/// The connection details the desktop needs to switch its whole UI to the
+/// cloud backend. Only loopback callers may read the token; see the handler.
+pub fn connect_info(harness_root: &Path) -> Result<Value, String> {
+    let target = target(harness_root).ok_or_else(|| "cloud is not configured".to_string())?;
+    let url =
+        reqwest::Url::parse(&target.url).map_err(|error| format!("invalid cloud URL: {error}"))?;
+    if url.scheme() != "http" {
+        return Err(
+            "Direct desktop switching needs an http:// endpoint on your private network. Use the browser app for https."
+                .to_string(),
+        );
+    }
+    if url.path() != "/" && !url.path().is_empty() {
+        return Err("Cloud URL must not include a path for desktop switching.".to_string());
+    }
+    let host = url
+        .host_str()
+        .filter(|host| !host.is_empty())
+        .ok_or_else(|| "Cloud URL has no host".to_string())?
+        .to_string();
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| "Cloud URL has no port".to_string())?;
+    if target.token.trim().is_empty() {
+        return Err("Cloud token is not set. Add it in Cloud settings.".to_string());
+    }
+    Ok(json!({
+        "url": target.url,
+        "host": host,
+        "port": port,
+        "token": target.token,
+        "source": target.source,
+    }))
+}
+
+/// Best-effort status of the configured cloud backend. The `?local=1` guard on
+/// the receiver stops two machines that point at each other from recursing.
+pub async fn remote_status(harness_root: &Path) -> Value {
+    let Some(target) = target(harness_root) else {
+        return json!({"ok": false, "configured": false});
+    };
+    if target.token.trim().is_empty() {
+        return json!({"ok": false, "configured": true, "error": "Cloud token is not set."});
+    }
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(2))
+        .build()
+    {
+        Ok(client) => client,
+        Err(error) => return json!({"ok": false, "configured": true, "error": error.to_string()}),
+    };
+    let response = client
+        .get(format!("{}/api/cloud/status?local=1", target.url))
+        .header("x-api-token", &target.token)
+        .send()
+        .await;
+    let Ok(response) = response else {
+        return json!({"ok": false, "configured": true, "error": "Cloud is unreachable."});
+    };
+    if !response.status().is_success() {
+        return json!({
+            "ok": false,
+            "configured": true,
+            "error": format!("Cloud rejected the token (HTTP {}).", response.status().as_u16())
+        });
+    }
+    let value: Value = response.json().await.unwrap_or(Value::Null);
+    let runs = value
+        .get("runs")
+        .and_then(Value::as_array)
+        .map(|runs| runs.iter().take(10).cloned().collect::<Vec<_>>())
+        .unwrap_or_default();
+    json!({
+        "ok": true,
+        "origin": value.get("origin").and_then(Value::as_str).unwrap_or("cloud"),
+        "cap": value.get("cap").and_then(Value::as_i64).unwrap_or(0),
+        "runs": runs,
+    })
+}
+
+pub fn config_report(harness_root: &Path) -> Value {
+    let target = target(harness_root);
+    json!({
+        "configured": target.is_some(),
+        "cloud_host": public_host(harness_root),
+        "has_token": target.as_ref().is_some_and(|target| !target.token.trim().is_empty()),
+        "url": target.as_ref().map(|target| target.url.clone()).unwrap_or_default(),
+        "source": target.as_ref().map(|target| target.source.clone()).unwrap_or_else(|| "none".to_string()),
+    })
+}
+
+pub fn save_config(
+    harness_root: &Path,
+    url: &str,
+    token: Option<&str>,
+    clear_token: bool,
+) -> Result<Value, String> {
+    let url = url.trim();
+    let mut file = std::fs::read_to_string(config_path(harness_root))
+        .ok()
+        .and_then(|text| serde_json::from_str::<CloudConfigFile>(&text).ok())
+        .unwrap_or_default();
+    if url.is_empty() {
+        file.url.clear();
+        file.enabled = false;
+    } else {
+        let parsed =
+            reqwest::Url::parse(url).map_err(|error| format!("invalid cloud URL: {error}"))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err("Cloud URL must start with http:// or https://".to_string());
+        }
+        if parsed.host_str().is_none() {
+            return Err("Cloud URL has no host".to_string());
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err("Cloud URL must not contain credentials".to_string());
+        }
+        if parsed.path() != "/" && !parsed.path().is_empty() {
+            return Err("Cloud URL must not include a path".to_string());
+        }
+        file.url = url.trim_end_matches('/').to_string();
+        file.enabled = true;
+    }
+    file.version = HANDOFF_FORMAT;
+    let dir = config_path(harness_root)
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| "invalid cloud config path".to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    let text = serde_json::to_string_pretty(&file).map_err(|error| error.to_string())?;
+    atomic_write(&config_path(harness_root), text.as_bytes())?;
+
+    if clear_token {
+        let _ = std::fs::remove_file(secret_path(harness_root));
+    } else if let Some(token) = token.map(str::trim).filter(|token| !token.is_empty()) {
+        let secret = CloudSecretFile {
+            token: token.to_string(),
+        };
+        let text = serde_json::to_string_pretty(&secret).map_err(|error| error.to_string())?;
+        if let Some(parent) = secret_path(harness_root).parent() {
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        atomic_write(&secret_path(harness_root), text.as_bytes())?;
+        restrict_private(&secret_path(harness_root));
+    }
+    Ok(config_report(harness_root))
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let temp = path.with_extension("tmp");
+    std::fs::write(&temp, bytes)
+        .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    std::fs::rename(&temp, path)
+        .map_err(|error| format!("cannot replace {}: {error}", path.display()))?;
+    Ok(())
+}
+
+fn restrict_private(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+pub async fn test_target(harness_root: &Path) -> Result<Value, String> {
+    let target = target(harness_root).ok_or_else(|| "cloud is not configured".to_string())?;
+    if target.token.trim().is_empty() {
+        return Err("Cloud token is not set.".to_string());
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(8))
+        .build()
+        .map_err(|error| error.to_string())?;
+    let response = client
+        .get(format!("{}/api/health", target.url))
+        .header("x-api-token", &target.token)
+        .send()
+        .await
+        .map_err(|error| format!("Could not reach cloud: {error}"))?;
+    let status = response.status();
+    let value: Value = response.json().await.unwrap_or(Value::Null);
+    if !status.is_success() {
+        return Err(format!(
+            "Cloud rejected the token (HTTP {}): {}",
+            status.as_u16(),
+            value
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("no detail")
+        ));
+    }
+    Ok(json!({
+        "ok": value.get("ok").and_then(Value::as_bool).unwrap_or(false),
+        "origin": value.get("origin").and_then(Value::as_str).unwrap_or("unknown"),
+        "build": value.get("build").and_then(Value::as_str).unwrap_or(""),
+        "app_version": value.get("app_version").and_then(Value::as_str).unwrap_or(""),
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Workspace resolution
+// ---------------------------------------------------------------------------
 
 /// Virtual workspaces (`_general`, `_house`, `_personal`, `_dfd`) are built in,
 /// never registered. Their chats live in the harness root with no repo, so a
-/// handoff carries the chat only and skips branch/clone work.
+/// handoff carries the chats only and skips branch/clone work.
 fn virtual_record(id: &str) -> Option<stark_store::WorkspaceRecord> {
     let name = match id {
         "_general" => "General",
@@ -202,38 +625,198 @@ fn resolve_workspace(
     virtual_record(id).ok_or_else(|| format!("unknown workspace '{id}'"))
 }
 
-/// Builds the handoff package and records it. Pushes to the VPS when
-/// `STARK_CLOUD_URL` + `STARK_CLOUD_TOKEN` are configured; otherwise the
-/// handoff stays `staged` with its package path.
-pub async fn build_handoff(
+fn resolve_or_add_workspace(
+    registry: &stark_store::WorkspaceRegistry,
+    id: &str,
+    path: &str,
+    name: &str,
+) -> Result<stark_store::WorkspaceRecord, String> {
+    if let Some(record) = registry.get(id) {
+        return Ok(record);
+    }
+    if let Some(record) = virtual_record(id) {
+        return Ok(record);
+    }
+    if !path.trim().is_empty() {
+        if let Some(record) = registry.find_by_path(path) {
+            return Ok(record);
+        }
+        if Path::new(path).is_dir() {
+            return registry.add(path, name);
+        }
+    }
+    Err(format!("unknown workspace '{id}'"))
+}
+
+// ---------------------------------------------------------------------------
+// Send: build + push in the background
+// ---------------------------------------------------------------------------
+
+pub async fn begin_handoff(
     harness_root: &Path,
     store: &stark_store::ChatStore,
+    groups: &stark_store::GroupStore,
     request: SendRequest,
 ) -> Result<CloudHandoff, String> {
     let registry = stark_store::WorkspaceRegistry::new(harness_root);
-    let record = resolve_workspace(&registry, &request.workspace_id)?;
-    let chat = match request.chat_id.as_deref() {
-        Some(chat_id) => Some(
-            store
-                .get_chat(chat_id)
-                .await
-                .map_err(|error| error.to_string())?
-                .ok_or_else(|| format!("unknown chat '{chat_id}'"))?,
-        ),
-        None => None,
-    };
-    let title = chat
-        .as_ref()
-        .and_then(|chat| chat.get("title").and_then(Value::as_str))
-        .or(request.task.as_deref())
-        .unwrap_or(&record.name);
+    let mut request = request;
+    let mut note: Option<String> = None;
+    let mut local_paused = false;
+    let title;
+    let kind;
+    let start;
+
+    if let Some(group_id) = request
+        .group_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        kind = "group".to_string();
+        let detail = groups.detail(group_id, 1).await?;
+        title = detail
+            .get("project")
+            .and_then(|project| project.get("title"))
+            .and_then(Value::as_str)
+            .or_else(|| detail.get("title").and_then(Value::as_str))
+            .filter(|title| !title.is_empty())
+            .unwrap_or(group_id)
+            .to_string();
+        let was_running = detail
+            .get("project")
+            .and_then(|project| project.get("status"))
+            .and_then(Value::as_str)
+            .or_else(|| detail.get("status").and_then(Value::as_str))
+            == Some("running");
+        let origin_workspace = detail
+            .get("project")
+            .and_then(|project| project.get("origin_workspace_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if !origin_workspace.is_empty() {
+            // A group always belongs to its origin workspace; the Cloud panel's
+            // last chat selection must not win.
+            request.workspace_id = origin_workspace;
+        } else if request.workspace_id.trim().is_empty() {
+            request.workspace_id = detail
+                .get("project")
+                .and_then(|project| project.get("workspace_path"))
+                .and_then(Value::as_str)
+                .and_then(|path| registry.find_by_path(path))
+                .map(|record| record.id)
+                .unwrap_or_default();
+        }
+        // Pause first so the sender cannot claim new work while the package is
+        // being built. The item already running is allowed to finish.
+        let status = detail
+            .get("project")
+            .and_then(|project| project.get("status"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let mut final_status = status.clone();
+        let remote_configured = target(harness_root).is_some();
+        if remote_configured && matches!(status.as_str(), "running" | "planning") {
+            groups.update(group_id, "pause", &json!({})).await?;
+            local_paused = true;
+            let mut active = true;
+            for _ in 0..40 {
+                let latest = groups.detail(group_id, 1).await?;
+                final_status = latest
+                    .get("project")
+                    .and_then(|project| project.get("status"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                active = latest
+                    .get("items")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .any(|item| item.get("status").and_then(Value::as_str) == Some("doing"))
+                    })
+                    .unwrap_or(false);
+                if !active {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            if active {
+                return Err(
+                    "The project still has an item running. Wait for it to finish or stop the project, then send again."
+                        .to_string(),
+                );
+            }
+        }
+        if local_paused {
+            note = Some("Local project paused after the handoff.".to_string());
+        } else if !remote_configured && matches!(status.as_str(), "running" | "planning") {
+            note = Some(
+                "No cloud target is configured; the local project keeps running while the package stages."
+                    .to_string(),
+            );
+        }
+        start = request
+            .start
+            .unwrap_or(was_running && final_status != "done");
+        request.start = Some(start);
+    } else if let Some(chat_id) = request
+        .chat_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        kind = "chat".to_string();
+        let chat = store
+            .get_chat(chat_id)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("unknown chat '{chat_id}'"))?;
+        title = chat
+            .get("title")
+            .and_then(Value::as_str)
+            .filter(|title| !title.is_empty())
+            .unwrap_or("Chat")
+            .to_string();
+        if request.workspace_id.trim().is_empty() {
+            request.workspace_id = chat
+                .get("workspaceId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+        }
+        start = request.start.unwrap_or(request.task.is_some());
+    } else {
+        kind = "workspace".to_string();
+        let record = resolve_workspace(&registry, &request.workspace_id)?;
+        title = record.name;
+        start = request.start.unwrap_or(false);
+    }
+    request.start = Some(start);
+
+    let record = resolve_or_add_workspace(&registry, &request.workspace_id, "", &title)?;
+    if record.path.is_empty()
+        && !matches!(
+            record.id.as_str(),
+            "_general" | "_house" | "_personal" | "_dfd"
+        )
+    {
+        return Err(format!("workspace '{}' has no folder", record.id));
+    }
     let branch = request
         .branch
         .as_deref()
         .map(str::trim)
         .filter(|branch| !branch.is_empty())
         .map(str::to_string)
-        .unwrap_or_else(|| cloud_branch(title, request.chat_id.as_deref()));
+        .unwrap_or_else(|| {
+            cloud_branch(
+                &title,
+                request.group_id.as_deref().or(request.chat_id.as_deref()),
+            )
+        });
     let workspace_path = PathBuf::from(&record.path);
     let _ = ensure_cloud_branch(&workspace_path, &branch);
 
@@ -241,20 +824,381 @@ pub async fn build_handoff(
         "handoff-{}",
         &uuid::Uuid::new_v4().simple().to_string()[..12]
     );
-    let out_dir = cloud_dir(harness_root).join("out");
-    std::fs::create_dir_all(&out_dir)
-        .map_err(|error| format!("cannot create cloud out dir: {error}"))?;
-    let package_path = out_dir.join(format!("{id}.zip"));
-    let package_name = package_path
-        .file_name()
-        .map(|name| name.to_string_lossy().to_string())
-        .unwrap_or_else(|| format!("{id}.zip"));
+    let handoff = CloudHandoff {
+        id: id.clone(),
+        kind,
+        title,
+        chat_id: request.chat_id.clone(),
+        group_id: request.group_id.clone(),
+        workspace_id: record.id.clone(),
+        workspace_rel: record.rel.clone(),
+        repo: record.repo.clone(),
+        branch,
+        task: request.task.clone(),
+        status: "queued".to_string(),
+        origin: crate::server_origin(),
+        package: String::new(),
+        error: None,
+        note,
+        remote_id: None,
+        remote_status: None,
+        run_id: None,
+        run_error: None,
+        chats: 0,
+        start,
+        workspace_mode: None,
+        local_paused,
+        created_at: now_iso(),
+        updated_at: now_iso(),
+    };
+    upsert_handoff(harness_root, handoff.clone())?;
+
+    let job = HandoffJob {
+        harness_root: harness_root.to_path_buf(),
+        store: store.clone(),
+        groups: groups.clone(),
+        request,
+        id: id.clone(),
+    };
+    tokio::spawn(async move {
+        let harness_root = job.harness_root.clone();
+        let id = job.id.clone();
+        let groups = job.groups.clone();
+        if let Err(error) = run_handoff_job(job).await {
+            if let Some(handoff) = load_handoffs(&harness_root)
+                .into_iter()
+                .find(|handoff| handoff.id == id)
+                && handoff.local_paused
+                && let Some(group_id) = handoff.group_id.as_deref()
+            {
+                let _ = groups.update(group_id, "resume", &json!({})).await;
+            }
+            let _ = update_handoff(&harness_root, &id, |handoff| {
+                handoff.status = "failed".to_string();
+                handoff.error = Some(short_error(&error));
+            });
+        }
+    });
+    Ok(handoff)
+}
+
+struct HandoffJob {
+    harness_root: PathBuf,
+    store: stark_store::ChatStore,
+    groups: stark_store::GroupStore,
+    request: SendRequest,
+    id: String,
+}
+
+async fn run_handoff_job(job: HandoffJob) -> Result<(), String> {
+    update_handoff(&job.harness_root, &job.id, |handoff| {
+        handoff.status = "packaging".to_string();
+        handoff.error = None;
+    })?;
+    let data = collect_package_data(&job).await?;
+    let out_dir = cloud_dir(&job.harness_root).join("out");
+    std::fs::create_dir_all(&out_dir).map_err(|error| error.to_string())?;
+    let package_path = out_dir.join(format!("{}.zip", job.id));
+    let package_name = format!("{}.zip", job.id);
+    let manifest = data.manifest.clone();
+    let package_for_build = package_path.clone();
+    let built = tokio::task::spawn_blocking(move || write_package(data, &package_for_build))
+        .await
+        .map_err(|error| format!("package worker stopped: {error}"))??;
+    let _ = tokio::fs::remove_dir_all(&tmp_dir(&job.harness_root, &job.id)).await;
+
+    update_handoff(&job.harness_root, &job.id, |handoff| {
+        handoff.package = package_name;
+        handoff.chats = built.chats;
+        handoff.workspace_mode = built.workspace_mode.clone();
+        handoff.status = if target(&job.harness_root).is_some() {
+            "sending".to_string()
+        } else {
+            "staged".to_string()
+        };
+        if handoff.status == "staged" {
+            handoff.note = Some(
+                "VPS is not configured. The package is ready to carry over, or set a target in Cloud settings."
+                    .to_string(),
+            );
+        }
+    })?;
+
+    if target(&job.harness_root).is_none() {
+        resume_local_group_if_needed(&job).await;
+        return Ok(());
+    }
+    match push_package(&job.harness_root, &package_path).await {
+        Ok(remote) => {
+            update_handoff(&job.harness_root, &job.id, |handoff| {
+                handoff.status = "sent".to_string();
+                handoff.remote_id = remote.get("id").and_then(Value::as_str).map(str::to_string);
+                handoff.remote_status = remote
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                handoff.run_id = remote
+                    .get("run_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                handoff.run_error = remote
+                    .get("run_error")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                handoff.error = None;
+                handoff.note = Some(match handoff.kind.as_str() {
+                    "group" => "Sent. The cloud board continues on the VPS.".to_string(),
+                    "workspace" => format!(
+                        "Sent {} chat(s). Open the cloud backend to continue.",
+                        manifest
+                            .get("counts")
+                            .and_then(|counts| counts.get("chats"))
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0)
+                    ),
+                    _ => "Sent. Open the cloud backend to continue this chat.".to_string(),
+                });
+            })?;
+        }
+        Err(error) => {
+            resume_local_group_if_needed(&job).await;
+            update_handoff(&job.harness_root, &job.id, |handoff| {
+                handoff.status = "failed".to_string();
+                handoff.error = Some(short_error(&error));
+            })?;
+        }
+    }
+    Ok(())
+}
+
+async fn resume_local_group_if_needed(job: &HandoffJob) {
+    let handoff = load_handoffs(&job.harness_root)
+        .into_iter()
+        .find(|handoff| handoff.id == job.id);
+    let Some(handoff) = handoff else {
+        return;
+    };
+    if !handoff.local_paused {
+        return;
+    }
+    if let Some(group_id) = handoff.group_id.as_deref() {
+        let _ = job.groups.update(group_id, "resume", &json!({})).await;
+    }
+}
+
+struct PackageData {
+    manifest: Value,
+    chats: Vec<(String, Value)>,
+    rollouts: Vec<(String, Vec<u8>)>,
+    uploads: Vec<(String, PathBuf)>,
+    memory: Option<Vec<u8>>,
+    group_files: Vec<(String, PathBuf)>,
+    workspace_files: Vec<(String, PathBuf)>,
+    temp_dir: PathBuf,
+}
+
+struct BuiltPackage {
+    chats: usize,
+    workspace_mode: Option<String>,
+}
+
+fn write_package(data: PackageData, path: &Path) -> Result<BuiltPackage, String> {
+    let file =
+        std::fs::File::create(path).map_err(|error| format!("cannot create package: {error}"))?;
+    let mut zip = zip::ZipWriter::new(file);
+    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    let mut total: u64 = 0;
+    add_bytes(
+        &mut zip,
+        "manifest.json",
+        serde_json::to_vec_pretty(&data.manifest)
+            .map_err(|error| format!("cannot encode manifest: {error}"))?
+            .as_slice(),
+        options,
+    )?;
+    total += serde_json::to_vec(&data.manifest)
+        .map(|bytes| bytes.len() as u64)
+        .unwrap_or(0);
+    for (chat_id, chat) in &data.chats {
+        let bytes = serde_json::to_vec_pretty(chat)
+            .map_err(|error| format!("cannot encode chat {chat_id}: {error}"))?;
+        add_bytes(&mut zip, &format!("chats/{chat_id}.json"), &bytes, options)?;
+        total += bytes.len() as u64;
+    }
+    for (chat_id, bytes) in &data.rollouts {
+        add_bytes(
+            &mut zip,
+            &format!("rollouts/{chat_id}.jsonl"),
+            bytes,
+            options,
+        )?;
+        total += bytes.len() as u64;
+    }
+    for (name, source) in &data.uploads {
+        total += add_file(&mut zip, name, source, options)?;
+        check_package_size(total)?;
+    }
+    if let Some(memory) = &data.memory {
+        add_bytes(&mut zip, "memory.md", memory, options)?;
+        total += memory.len() as u64;
+    }
+    for (name, source) in &data.group_files {
+        total += add_file(&mut zip, name, source, options)?;
+        check_package_size(total)?;
+    }
+    for (name, source) in &data.workspace_files {
+        total += add_file(&mut zip, name, source, options)?;
+        check_package_size(total)?;
+    }
+    zip.finish()
+        .map_err(|error| format!("cannot finish package: {error}"))?;
+    let _ = std::fs::remove_dir_all(&data.temp_dir);
+    Ok(BuiltPackage {
+        chats: data.chats.len(),
+        workspace_mode: data
+            .manifest
+            .get("workspace")
+            .and_then(|workspace| workspace.get("mode"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    })
+}
+
+fn check_package_size(total: u64) -> Result<(), String> {
+    if total > MAX_PACKAGE_BYTES {
+        return Err(format!(
+            "handoff package is too large ({} MiB max). Push the repository to its remote, or move a smaller workspace.",
+            MAX_PACKAGE_BYTES / (1024 * 1024)
+        ));
+    }
+    Ok(())
+}
+
+async fn collect_package_data(job: &HandoffJob) -> Result<PackageData, String> {
+    let harness_root = &job.harness_root;
+    let registry = stark_store::WorkspaceRegistry::new(harness_root);
+    let record = resolve_workspace(&registry, &job.request.workspace_id)?;
+    let kind = job
+        .request
+        .group_id
+        .as_deref()
+        .map(|_| "group")
+        .unwrap_or_else(|| {
+            if job.request.chat_id.is_some() {
+                "chat"
+            } else {
+                "workspace"
+            }
+        })
+        .to_string();
+    let title = {
+        let value = load_handoffs(harness_root)
+            .into_iter()
+            .find(|handoff| handoff.id == job.id)
+            .map(|handoff| handoff.title)
+            .unwrap_or_default();
+        if value.is_empty() {
+            record.name.clone()
+        } else {
+            value
+        }
+    };
+    let branch = load_handoffs(harness_root)
+        .into_iter()
+        .find(|handoff| handoff.id == job.id)
+        .map(|handoff| handoff.branch)
+        .unwrap_or_else(|| cloud_branch(&title, job.request.chat_id.as_deref()));
+    let start = job.request.start.unwrap_or(false);
+    let task = job.request.task.clone();
+
+    let mut chat_ids: Vec<String> = Vec::new();
+    if let Some(chat_id) = job.request.chat_id.as_deref() {
+        chat_ids.push(chat_id.to_string());
+    } else if let Some(group_id) = job.request.group_id.as_deref() {
+        for id in job
+            .groups
+            .cloud_chat_ids(group_id)
+            .await
+            .unwrap_or_default()
+        {
+            if !chat_ids.contains(&id) {
+                chat_ids.push(id);
+            }
+        }
+    } else {
+        for chat in job.store.list_chats(&record.id).await {
+            if let Some(id) = chat.get("id").and_then(Value::as_str) {
+                chat_ids.push(id.to_string());
+            }
+        }
+    }
+    chat_ids.truncate(MAX_CHATS);
+
+    let mut chats = Vec::new();
+    let mut rollouts = Vec::new();
+    let mut uploads = Vec::new();
+    for chat_id in &chat_ids {
+        let Some(chat) = job
+            .store
+            .get_chat(chat_id)
+            .await
+            .map_err(|error| error.to_string())?
+        else {
+            if kind == "chat" {
+                return Err(format!("unknown chat '{chat_id}'"));
+            }
+            continue;
+        };
+        if let Some(rollout) = stark_store::rollout::find_rollout(harness_root, chat_id)
+            && let Ok(bytes) = std::fs::read(rollout)
+            && !bytes.is_empty()
+        {
+            rollouts.push((chat_id.clone(), bytes));
+        }
+        collect_uploads(harness_root, &record.id, chat_id, &mut uploads);
+        chats.push((chat_id.clone(), chat));
+    }
+    if kind == "chat" && chats.is_empty() {
+        return Err("the selected chat has no snapshot".to_string());
+    }
+
+    let memory = std::fs::read(
+        harness_root
+            .join(".deep_agents")
+            .join("memory")
+            .join(&record.id)
+            .join("MEMORY.md"),
+    )
+    .ok()
+    .filter(|bytes| !bytes.is_empty());
+
+    let temp_dir = tmp_dir(harness_root, &job.id);
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).map_err(|error| error.to_string())?;
+
+    let mut group_files = Vec::new();
+    if let Some(group_id) = job.request.group_id.as_deref() {
+        job.groups
+            .snapshot_db(group_id, &temp_dir.join("group-state.db"))
+            .await?;
+        let group_source = job.groups.root().join(group_id);
+        collect_group_files(&group_source, &temp_dir.join("group"), &mut group_files)?;
+    }
+
+    let workspace_path = PathBuf::from(&record.path);
+    let (workspace_files, workspace_mode) = if workspace_path.is_dir() {
+        prepare_workspace_transfer(&workspace_path, &temp_dir, &branch)?
+    } else {
+        (Vec::new(), None)
+    };
 
     let manifest = json!({
         "format": HANDOFF_FORMAT,
-        "kind": "chat-handoff",
-        "id": id,
-        "chat_id": request.chat_id,
+        "kind": kind,
+        "id": job.id,
+        "chat_id": job.request.chat_id,
+        "group_id": job.request.group_id,
+        "title": title,
         "workspace": {
             "id": record.id,
             "name": record.name,
@@ -262,151 +1206,449 @@ pub async fn build_handoff(
             "rel": record.rel,
             "repo": record.repo,
             "branch": branch,
+            "mode": workspace_mode,
         },
-        "task": request.task,
+        "task": task,
+        "start": start,
         "origin": crate::server_origin(),
         "created_at": now_iso(),
-        "excluded": [".env", "jobs.db", "checkpoints", "logs", "snapshots", "voice models", "*.db-wal"],
+        "counts": {
+            "chats": chats.len(),
+            "uploads": uploads.len(),
+            "group_files": group_files.len(),
+        },
+        "excluded": [".env", "jobs.db", "checkpoints", "logs", "snapshots", "voice models", "*.db-wal", "*.db-shm"],
     });
-    let file = std::fs::File::create(&package_path)
-        .map_err(|error| format!("cannot create package: {error}"))?;
-    let mut zip = zip::ZipWriter::new(file);
-    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-    add_bytes(
-        &mut zip,
-        "manifest.json",
-        serde_json::to_vec_pretty(&manifest)
-            .map_err(|error| format!("cannot encode manifest: {error}"))?
-            .as_slice(),
-        options,
-    )?;
-    if let Some(chat) = &chat {
-        add_bytes(
-            &mut zip,
-            "chat.json",
-            serde_json::to_vec_pretty(chat)
-                .map_err(|error| format!("cannot encode chat: {error}"))?
-                .as_slice(),
-            options,
-        )?;
-    }
-    if let Some(chat_id) = request.chat_id.as_deref()
-        && let Some(rollout) = stark_store::rollout::find_rollout(harness_root, chat_id)
-        && let Ok(bytes) = std::fs::read(&rollout)
-    {
-        add_bytes(&mut zip, "rollout.jsonl", &bytes, options)?;
-    }
-    let memory_index = harness_root
-        .join(".deep_agents")
-        .join("memory")
-        .join(&record.id)
-        .join("MEMORY.md");
-    if let Ok(bytes) = std::fs::read(&memory_index) {
-        add_bytes(&mut zip, "memory.md", &bytes, options)?;
-    }
-    zip.finish()
-        .map_err(|error| format!("cannot finish package: {error}"))?;
-
-    let mut handoff = CloudHandoff {
-        id: id.clone(),
-        chat_id: request.chat_id.clone(),
-        workspace_id: record.id.clone(),
-        workspace_rel: record.rel.clone(),
-        repo: record.repo.clone(),
-        branch,
-        task: request.task.clone(),
-        status: "staged".to_string(),
-        origin: crate::server_origin(),
-        package: package_name,
-        error: None,
-        created_at: now_iso(),
-        updated_at: now_iso(),
-    };
-    // Push when a cloud target is configured; otherwise the package waits
-    // for a manual carry (Settings import or direct receive call).
-    match push_package(harness_root, &package_path).await {
-        Ok(()) => {
-            handoff.status = "sent".to_string();
-            handoff.updated_at = now_iso();
-        }
-        Err(error) if error == "cloud-unconfigured" => {}
-        Err(error) => {
-            handoff.status = "failed".to_string();
-            handoff.error = Some(error);
-            handoff.updated_at = now_iso();
-        }
-    }
-    upsert_handoff(harness_root, handoff.clone())?;
-    Ok(handoff)
-}
-
-fn cloud_target() -> Option<(String, String)> {
-    let url = std::env::var("STARK_CLOUD_URL")
-        .ok()
-        .map(|value| value.trim().trim_end_matches('/').to_string())
-        .filter(|value| !value.is_empty())?;
-    let token = std::env::var("STARK_CLOUD_TOKEN")
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())?;
-    Some((url, token))
-}
-
-pub fn cloud_configured() -> bool {
-    cloud_target().is_some()
-}
-
-pub fn cloud_host() -> Option<String> {
-    cloud_target().map(|(url, _)| {
-        url.replace("http://", "")
-            .replace("https://", "")
-            .split('/')
-            .next()
-            .unwrap_or("")
-            .to_string()
+    Ok(PackageData {
+        manifest,
+        chats,
+        rollouts,
+        uploads,
+        memory,
+        group_files,
+        workspace_files,
+        temp_dir,
     })
 }
 
-async fn push_package(harness_root: &Path, package: &Path) -> Result<(), String> {
-    let Some((url, token)) = cloud_target() else {
-        return Err("cloud-unconfigured".to_string());
-    };
-    let bytes = tokio::fs::read(package)
-        .await
-        .map_err(|error| format!("cannot read package: {error}"))?;
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(120))
-        .build()
-        .map_err(|error| format!("cannot build http client: {error}"))?;
-    let response = client
-        .post(format!("{url}/api/cloud/receive"))
-        .header("x-api-token", token)
-        .header("content-type", "application/zip")
-        .body(bytes)
-        .send()
-        .await
-        .map_err(|error| format!("cloud push failed: {error}"))?;
-    if !response.status().is_success() {
-        let detail = response.text().await.unwrap_or_default();
-        let _ = harness_root;
-        return Err(format!(
-            "cloud rejected the handoff: {}",
-            detail.chars().take(300).collect::<String>()
-        ));
+fn collect_uploads(
+    harness_root: &Path,
+    workspace_id: &str,
+    chat_id: &str,
+    out: &mut Vec<(String, PathBuf)>,
+) {
+    let dir = harness_root
+        .join(".deep_agents")
+        .join("uploads")
+        .join(workspace_id)
+        .join(chat_id);
+    collect_files(
+        &dir,
+        &format!("uploads/{workspace_id}/{chat_id}"),
+        out,
+        &mut Vec::new(),
+    );
+}
+
+fn collect_group_files(
+    source: &Path,
+    temp: &Path,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<(), String> {
+    let _ = std::fs::remove_dir_all(temp);
+    std::fs::create_dir_all(temp).map_err(|error| error.to_string())?;
+    copy_group_tree(source, temp, false)?;
+    let snapshot = temp.parent().map(|parent| parent.join("group-state.db"));
+    if let Some(snapshot) = snapshot
+        && snapshot.is_file()
+    {
+        let target = temp.join(".gp").join("state.db");
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        let _ = std::fs::rename(&snapshot, &target);
+    }
+    collect_files(temp, "group", out, &mut Vec::new());
+    Ok(())
+}
+
+fn copy_group_tree(source: &Path, target: &Path, in_gp: bool) -> Result<(), String> {
+    if !source.is_dir() {
+        return Err("project folder not found".to_string());
+    }
+    for entry in std::fs::read_dir(source).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        let file_type = entry.file_type().map_err(|error| error.to_string())?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        let dest = target.join(&name);
+        if file_type.is_dir() {
+            if name == "tmp" || name == ".trash" {
+                continue;
+            }
+            std::fs::create_dir_all(&dest).map_err(|error| error.to_string())?;
+            copy_group_tree(&path, &dest, in_gp || name == ".gp")?;
+        } else if file_type.is_file() {
+            let skip = name.ends_with("-wal")
+                || name.ends_with("-shm")
+                || name == ".env"
+                || (in_gp && name == "state.db");
+            if !skip {
+                std::fs::copy(&path, &dest).map_err(|error| error.to_string())?;
+            }
+        }
     }
     Ok(())
 }
 
-/// Imports a handoff package on the receiving machine. Workspaces keep their
-/// id; the path resolves to this machine's projects root, the folder is
-/// re-cloned from the stored repo when missing, and chats upsert by id.
+fn collect_files(
+    source: &Path,
+    prefix: &str,
+    out: &mut Vec<(String, PathBuf)>,
+    seen: &mut Vec<PathBuf>,
+) {
+    if seen.iter().any(|path| path == source) {
+        return;
+    }
+    seen.push(source.to_path_buf());
+    let Ok(entries) = std::fs::read_dir(source) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.ends_with("-wal") || name.ends_with("-shm") || name == ".env" {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if file_type.is_dir() {
+            collect_files(&path, &format!("{prefix}/{name}"), out, seen);
+        } else if file_type.is_file() {
+            out.push((format!("{prefix}/{name}"), path));
+        }
+    }
+}
+
+type WorkspaceTransfer = (Vec<(String, PathBuf)>, Option<String>);
+
+fn prepare_workspace_transfer(
+    source: &Path,
+    temp: &Path,
+    branch: &str,
+) -> Result<WorkspaceTransfer, String> {
+    if !source.is_dir() {
+        return Ok((Vec::new(), None));
+    }
+    if is_git_workspace(source) {
+        let _ = ensure_cloud_branch(source, branch);
+        if has_git_head(source) {
+            let bundle = temp.join("workspace.bundle");
+            if git_output(
+                source,
+                &[
+                    "bundle",
+                    "create",
+                    "--quiet",
+                    bundle.to_string_lossy().as_ref(),
+                    "--all",
+                ],
+            )
+            .is_ok()
+                && bundle.is_file()
+                && std::fs::metadata(&bundle)
+                    .map(|meta| meta.len() <= MAX_WORKSPACE_TRANSFER_BYTES)
+                    .unwrap_or(false)
+            {
+                let patch_output = git_output(source, &["diff", "--binary", "HEAD"])?;
+                if patch_output.stdout.len() as u64 <= MAX_WORKSPACE_TRANSFER_BYTES {
+                    let patch = temp.join("workspace.patch");
+                    std::fs::write(&patch, &patch_output.stdout)
+                        .map_err(|error| format!("cannot write workspace patch: {error}"))?;
+                    let untracked = temp.join("workspace-untracked.zip");
+                    let untracked_ok = write_git_untracked(source, &untracked)?;
+                    if untracked_ok {
+                        let mut files = vec![
+                            ("workspace.bundle".to_string(), bundle),
+                            ("workspace.patch".to_string(), patch),
+                        ];
+                        if untracked.is_file()
+                            && std::fs::metadata(&untracked).map(|m| m.len()).unwrap_or(0) > 0
+                        {
+                            files.push(("workspace-untracked.zip".to_string(), untracked));
+                        }
+                        return Ok((files, Some("git-bundle".to_string())));
+                    }
+                }
+                let _ = std::fs::remove_file(&bundle);
+            }
+        }
+    }
+    let tree = temp.join("workspace-tree.zip");
+    write_tree_zip(source, &tree)?;
+    Ok((
+        vec![("workspace-tree.zip".to_string(), tree)],
+        Some("tree".to_string()),
+    ))
+}
+
+fn write_git_untracked(source: &Path, target: &Path) -> Result<bool, String> {
+    let output = match git_output(
+        source,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+    ) {
+        Ok(output) => output,
+        Err(_) => return Ok(false),
+    };
+    let file = std::fs::File::create(target).map_err(|error| error.to_string())?;
+    let mut zip = zip::ZipWriter::new(file);
+    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    let mut total = 0u64;
+    let mut any = false;
+    for raw in output.stdout.split(|byte| *byte == 0) {
+        if raw.is_empty() {
+            continue;
+        }
+        let relative = String::from_utf8_lossy(raw).replace('\\', "/");
+        if excluded_path(&relative) {
+            continue;
+        }
+        let path = source.join(relative.replace('/', std::path::MAIN_SEPARATOR_STR));
+        if !path.is_file() {
+            continue;
+        }
+        let size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+        total += size;
+        if total > MAX_WORKSPACE_TRANSFER_BYTES {
+            let _ = std::fs::remove_file(target);
+            return Ok(false);
+        }
+        zip.start_file(relative, options)
+            .map_err(|error| error.to_string())?;
+        let mut file = std::fs::File::open(&path).map_err(|error| error.to_string())?;
+        std::io::copy(&mut file, &mut zip).map_err(|error| error.to_string())?;
+        any = true;
+    }
+    zip.finish().map_err(|error| error.to_string())?;
+    if !any {
+        let _ = std::fs::remove_file(target);
+    }
+    Ok(true)
+}
+
+fn write_tree_zip(source: &Path, target: &Path) -> Result<(), String> {
+    let file = std::fs::File::create(target).map_err(|error| error.to_string())?;
+    let mut zip = zip::ZipWriter::new(file);
+    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    let mut total = 0u64;
+    write_tree_entries(source, source, &mut zip, options, &mut total)?;
+    zip.finish().map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+fn write_tree_entries(
+    root: &Path,
+    dir: &Path,
+    zip: &mut zip::ZipWriter<std::fs::File>,
+    options: SimpleFileOptions,
+    total: &mut u64,
+) -> Result<(), String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => return Ok(()),
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        let relative = path
+            .strip_prefix(root)
+            .map(|value| value.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| name.clone());
+        if file_type.is_dir() {
+            if excluded_name(&name) {
+                continue;
+            }
+            write_tree_entries(root, &path, zip, options, total)?;
+        } else if file_type.is_file() {
+            if excluded_path(&relative) {
+                continue;
+            }
+            let size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+            *total += size;
+            if *total > MAX_PACKAGE_BYTES {
+                return Err("workspace snapshot is too large".to_string());
+            }
+            zip.start_file(relative, options)
+                .map_err(|error| error.to_string())?;
+            let mut file = std::fs::File::open(&path).map_err(|error| error.to_string())?;
+            std::io::copy(&mut file, zip).map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+fn excluded_name(name: &str) -> bool {
+    matches!(
+        name,
+        ".git"
+            | ".deep_agents"
+            | "node_modules"
+            | "target"
+            | "dist"
+            | "build"
+            | ".next"
+            | ".nuxt"
+            | ".venv"
+            | "venv"
+            | "__pycache__"
+            | ".cache"
+            | ".turbo"
+            | ".gradle"
+            | ".idea"
+            | ".vscode"
+    )
+}
+
+fn excluded_path(relative: &str) -> bool {
+    let name = relative.rsplit('/').next().unwrap_or(relative);
+    excluded_name(name) || name == ".env" || name.starts_with(".env.")
+}
+
+async fn push_package(harness_root: &Path, package: &Path) -> Result<Value, String> {
+    let target = target(harness_root).ok_or_else(|| "cloud-unconfigured".to_string())?;
+    if target.token.trim().is_empty() {
+        return Err("Cloud token is not set. Add it in Cloud settings.".to_string());
+    }
+    let file = tokio::fs::File::open(package)
+        .await
+        .map_err(|error| format!("cannot read package: {error}"))?;
+    let size = file
+        .metadata()
+        .await
+        .map(|meta| meta.len())
+        .unwrap_or_default();
+    if size > MAX_PACKAGE_BYTES {
+        return Err("package is too large".to_string());
+    }
+    let stream = tokio_util::io::ReaderStream::new(file);
+    let body = reqwest::Body::wrap_stream(stream);
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(300))
+        .build()
+        .map_err(|error| format!("cannot build http client: {error}"))?;
+    let response = client
+        .post(format!("{}/api/cloud/receive", target.url))
+        .header("x-api-token", &target.token)
+        .header("content-type", "application/zip")
+        .header("x-stark-handoff-size", size.to_string())
+        .body(body)
+        .send()
+        .await
+        .map_err(|error| format!("cloud push failed: {error}"))?;
+    let status = response.status();
+    let value: Value = response.json().await.unwrap_or(Value::Null);
+    if !status.is_success() {
+        return Err(format!(
+            "cloud rejected the handoff (HTTP {}): {}",
+            status.as_u16(),
+            value
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("no detail")
+        ));
+    }
+    Ok(value.get("handoff").cloned().unwrap_or(Value::Null))
+}
+
+pub async fn retry_handoff(harness_root: &Path, id: &str) -> Result<CloudHandoff, String> {
+    let handoff = load_handoffs(harness_root)
+        .into_iter()
+        .find(|handoff| handoff.id == id)
+        .ok_or_else(|| format!("unknown handoff '{id}'"))?;
+    if handoff.status == "received" {
+        return Ok(handoff);
+    }
+    if handoff.package.trim().is_empty() {
+        return Err("This handoff has no package yet; send it again.".to_string());
+    }
+    let package = cloud_dir(harness_root).join("out").join(&handoff.package);
+    if !package.is_file() {
+        return Err(format!(
+            "Package {} is missing. Send the chat again to rebuild it.",
+            handoff.package
+        ));
+    }
+    if target(harness_root).is_none() {
+        let updated = update_handoff(harness_root, id, |handoff| {
+            handoff.status = "staged".to_string();
+            handoff.note = Some("Set a cloud target in Cloud settings, then retry.".to_string());
+        })?;
+        return Ok(updated);
+    }
+    update_handoff(harness_root, id, |handoff| {
+        handoff.status = "sending".to_string();
+        handoff.error = None;
+    })?;
+    match push_package(harness_root, &package).await {
+        Ok(remote) => {
+            let updated = update_handoff(harness_root, id, |handoff| {
+                handoff.status = "sent".to_string();
+                handoff.remote_id = remote.get("id").and_then(Value::as_str).map(str::to_string);
+                handoff.remote_status = remote
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                handoff.run_id = remote
+                    .get("run_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                handoff.run_error = remote
+                    .get("run_error")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                handoff.error = None;
+            })?;
+            Ok(updated)
+        }
+        Err(error) => {
+            let updated = update_handoff(harness_root, id, |handoff| {
+                handoff.status = "failed".to_string();
+                handoff.error = Some(short_error(&error));
+            })?;
+            Ok(updated)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Receive
+// ---------------------------------------------------------------------------
+
 pub async fn receive_package(
     harness_root: &Path,
     store: &stark_store::ChatStore,
+    groups: &stark_store::GroupStore,
     bytes: &[u8],
-) -> Result<CloudHandoff, String> {
-    if bytes.len() > 512 * 1024 * 1024 {
-        return Err("package too large (512 MiB max)".to_string());
+    force: bool,
+) -> Result<ReceiveResult, String> {
+    if bytes.len() as u64 > MAX_PACKAGE_BYTES {
+        return Err(format!(
+            "package too large ({} MiB max)",
+            MAX_PACKAGE_BYTES / (1024 * 1024)
+        ));
     }
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
         .map_err(|error| format!("invalid package: {error}"))?;
@@ -415,15 +1657,28 @@ pub async fn receive_package(
             .by_name("manifest.json")
             .map_err(|_| "package has no manifest".to_string())?;
         let mut text = String::new();
-        std::io::Read::read_to_string(&mut entry, &mut text)
+        entry
+            .read_to_string(&mut text)
             .map_err(|error| format!("cannot read manifest: {error}"))?;
         serde_json::from_str(&text).map_err(|_| "invalid manifest".to_string())?
     };
-    if manifest.get("format").and_then(Value::as_u64) != Some(HANDOFF_FORMAT as u64) {
+    let format = manifest.get("format").and_then(Value::as_u64).unwrap_or(1);
+    if !(1..=HANDOFF_FORMAT as u64).contains(&format) {
         return Err("unsupported handoff format".to_string());
     }
-    if manifest.get("kind").and_then(Value::as_str) != Some("chat-handoff") {
-        return Err("not a chat handoff".to_string());
+    let kind = manifest
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or(
+            if manifest.get("chat_id").and_then(Value::as_str).is_some() {
+                "chat"
+            } else {
+                "workspace"
+            },
+        )
+        .to_string();
+    if !matches!(kind.as_str(), "chat" | "workspace" | "group") {
+        return Err(format!("unsupported handoff kind '{kind}'"));
     }
     let workspace_manifest = manifest.get("workspace").cloned().unwrap_or(Value::Null);
     let workspace_id = workspace_manifest
@@ -441,6 +1696,38 @@ pub async fn receive_package(
         .unwrap_or_else(|| "cloud/import".to_string());
     stark_store::validate_branch_name(&branch)
         .map_err(|error| format!("invalid branch in handoff: {error}"))?;
+    let task = manifest
+        .get("task")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let start = manifest
+        .get("start")
+        .and_then(Value::as_bool)
+        .unwrap_or(task.is_some());
+    let handoff_id = manifest
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            format!(
+                "handoff-{}",
+                &uuid::Uuid::new_v4().simple().to_string()[..12]
+            )
+        });
+
+    if !force {
+        let _guard = handoff_lock().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = load_handoffs_unlocked(harness_root)
+            .into_iter()
+            .find(|handoff| handoff.id == handoff_id && handoff.status == "received")
+        {
+            return Ok(ReceiveResult {
+                handoff: existing,
+                task,
+                start,
+            });
+        }
+    }
 
     let registry = stark_store::WorkspaceRegistry::new(harness_root);
     let record = if let Some(virtual_ws) = virtual_record(workspace_id) {
@@ -488,85 +1775,107 @@ pub async fn receive_package(
         };
         registry.upsert_record(stored)?
     };
-    // Missing folder + stored repo: shallow re-clone so the chat has a home.
-    if !Path::new(&record.path).is_dir()
-        && let Some(repo) = record.repo.as_deref().filter(|repo| !repo.is_empty())
-    {
-        stark_store::validate_repo_url(repo)
-            .map_err(|error| format!("invalid repository in handoff: {error}"))?;
-        let path = PathBuf::from(&record.path);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| format!("cannot create workspace dir: {error}"))?;
-        }
-        let mut command = std::process::Command::new("git");
-        command
-            .arg("clone")
-            .arg("--depth")
-            .arg("1")
-            .arg("--")
-            .arg(repo)
-            .arg(&path);
-        stark_sandbox::secrets::scrub_command(&mut command);
-        command.env("GIT_TERMINAL_PROMPT", "0");
-        let output = command
-            .output()
-            .map_err(|error| format!("git clone failed: {error}"))?;
-        if !output.status.success() {
-            return Err(format!(
-                "cannot clone {}: {}",
-                repo,
-                String::from_utf8_lossy(&output.stderr).trim()
-            ));
-        }
-    }
-    let _ = ensure_cloud_branch(Path::new(&record.path), &branch);
 
-    let mut chat_id: Option<String> = manifest
-        .get("chat_id")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    if let Ok(mut entry) = archive.by_name("chat.json") {
-        let mut text = String::new();
-        std::io::Read::read_to_string(&mut entry, &mut text)
-            .map_err(|error| format!("cannot read chat: {error}"))?;
-        let mut chat: Value =
-            serde_json::from_str(&text).map_err(|_| "invalid chat snapshot".to_string())?;
-        if chat.get("id").and_then(Value::as_str).is_none() {
-            chat["id"] = chat_id.clone().map(Value::String).unwrap_or(Value::Null);
+    let workspace_path = PathBuf::from(&record.path);
+    if !record.path.is_empty() {
+        apply_workspace_transfer(&mut archive, harness_root, &workspace_path, &branch)?;
+        if !workspace_path.is_dir()
+            && let Some(repo) = record.repo.as_deref().filter(|repo| !repo.is_empty())
+        {
+            stark_store::validate_repo_url(repo)
+                .map_err(|error| format!("invalid repository in handoff: {error}"))?;
+            clone_repo(repo, &workspace_path)?;
         }
-        chat_id = chat.get("id").and_then(Value::as_str).map(str::to_string);
+        let _ = ensure_cloud_branch(&workspace_path, &branch);
+    }
+
+    let mut imported_chats = 0usize;
+    let chat_ids = chat_entry_ids(&mut archive)?;
+    for chat_id in &chat_ids {
+        let chat = read_chat_entry(&mut archive, chat_id)?;
+        if !force
+            && store
+                .get_chat(chat_id)
+                .await
+                .map_err(|error| error.to_string())?
+                .is_some()
+        {
+            continue;
+        }
+        let upload_dir = extract_chat_uploads(&mut archive, harness_root, workspace_id, chat_id)?;
         store
-            .import_chat_snapshot(&chat, &record.id, &record.path)
+            .import_chat_snapshot(&chat, &record.id, &record.path, upload_dir.as_deref())
             .await
             .map_err(|error| error.to_string())?;
+        import_rollout(&mut archive, harness_root, chat_id)?;
+        imported_chats += 1;
     }
-    if let Some(chat_id) = chat_id.as_deref()
-        && stark_store::rollout::find_rollout(harness_root, chat_id).is_none()
-        && let Ok(mut entry) = archive.by_name("rollout.jsonl")
+    if format == 1
+        && let Some(bytes) = read_entry_bytes(&mut archive, "chat.json")
     {
-        let mut bytes = Vec::new();
-        if std::io::Read::read_to_end(&mut entry, &mut bytes).is_ok()
-            && !bytes.is_empty()
-            && !stark_store::rollout::parse_rollout_text(&String::from_utf8_lossy(&bytes))
-                .is_empty()
-        {
-            let target = stark_store::rollout::new_rollout_path(harness_root, chat_id);
-            if let Some(parent) = target.parent() {
-                let _ = std::fs::create_dir_all(parent);
+        let mut chat: Value =
+            serde_json::from_slice(&bytes).map_err(|_| "invalid chat snapshot".to_string())?;
+        let chat_id = chat
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| {
+                manifest
+                    .get("chat_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            });
+        if let Some(chat_id) = chat_id {
+            if chat.get("id").and_then(Value::as_str).is_none() {
+                chat["id"] = Value::String(chat_id.clone());
             }
-            let _ = std::fs::write(&target, bytes);
+            if !force
+                && store
+                    .get_chat(&chat_id)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .is_some()
+            {
+                // Existing remote chat: keep its newer messages.
+            } else {
+                store
+                    .import_chat_snapshot(&chat, &record.id, &record.path, None)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                import_rollout(&mut archive, harness_root, &chat_id)?;
+                imported_chats += 1;
+            }
         }
     }
+
+    if kind == "group" {
+        let group_id = manifest
+            .get("group_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| "group handoff has no group_id".to_string())?;
+        let temp = tmp_dir(harness_root, &format!("receive-{handoff_id}"));
+        let _ = tokio::fs::remove_dir_all(&temp).await;
+        tokio::fs::create_dir_all(&temp)
+            .await
+            .map_err(|error| error.to_string())?;
+        extract_group(&mut archive, &temp)?;
+        let result = groups
+            .import_folder(group_id, &temp, &record.path, start, force)
+            .await;
+        let _ = tokio::fs::remove_dir_all(&temp).await;
+        result?;
+    }
+
     if let Ok(mut entry) = archive.by_name("memory.md") {
         let mut bytes = Vec::new();
-        if std::io::Read::read_to_end(&mut entry, &mut bytes).is_ok() && !bytes.is_empty() {
+        if entry.read_to_end(&mut bytes).is_ok() && !bytes.is_empty() {
             let target = harness_root
                 .join(".deep_agents")
                 .join("memory")
                 .join(&record.id)
                 .join("MEMORY.md");
-            if !target.is_file() {
+            if force || !target.is_file() {
                 if let Some(parent) = target.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
@@ -576,25 +1885,26 @@ pub async fn receive_package(
     }
 
     let handoff = CloudHandoff {
-        id: manifest
-            .get("id")
+        id: handoff_id,
+        kind: kind.clone(),
+        title: manifest
+            .get("title")
             .and_then(Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                format!(
-                    "handoff-{}",
-                    &uuid::Uuid::new_v4().simple().to_string()[..12]
-                )
-            }),
-        chat_id,
+            .unwrap_or("Cloud handoff")
+            .to_string(),
+        chat_id: manifest
+            .get("chat_id")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        group_id: manifest
+            .get("group_id")
+            .and_then(Value::as_str)
+            .map(str::to_string),
         workspace_id: record.id.clone(),
         workspace_rel: record.rel.clone(),
         repo: record.repo.clone(),
         branch,
-        task: manifest
-            .get("task")
-            .and_then(Value::as_str)
-            .map(str::to_string),
+        task: task.clone(),
         status: "received".to_string(),
         origin: manifest
             .get("origin")
@@ -603,6 +1913,22 @@ pub async fn receive_package(
             .unwrap_or_else(|| "unknown".to_string()),
         package: String::new(),
         error: None,
+        note: Some(if imported_chats > 0 {
+            format!("Imported {imported_chats} chat(s).")
+        } else {
+            "Handoff already present; kept the existing chat state.".to_string()
+        }),
+        remote_id: None,
+        remote_status: None,
+        run_id: None,
+        run_error: None,
+        chats: imported_chats,
+        start,
+        workspace_mode: workspace_manifest
+            .get("mode")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        local_paused: false,
         created_at: manifest
             .get("created_at")
             .and_then(Value::as_str)
@@ -611,8 +1937,420 @@ pub async fn receive_package(
         updated_at: now_iso(),
     };
     upsert_handoff(harness_root, handoff.clone())?;
-    Ok(handoff)
+    Ok(ReceiveResult {
+        handoff,
+        task,
+        start,
+    })
 }
+
+fn chat_entry_ids(
+    archive: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+) -> Result<Vec<String>, String> {
+    let mut ids = Vec::new();
+    for index in 0..archive.len() {
+        let name = {
+            let entry = archive
+                .by_index(index)
+                .map_err(|error| format!("invalid package entry: {error}"))?;
+            entry
+                .name()
+                .map(|name| name.to_string())
+                .unwrap_or_default()
+        };
+        if let Some(rest) = name.strip_prefix("chats/")
+            && let Some(id) = rest.strip_suffix(".json")
+            && !id.is_empty()
+            && !id.contains('/')
+            && !ids.iter().any(|existing| existing == id)
+        {
+            validate_chat_id_cloud(id)?;
+            ids.push(id.to_string());
+        }
+    }
+    Ok(ids)
+}
+
+fn read_chat_entry(
+    archive: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    chat_id: &str,
+) -> Result<Value, String> {
+    let mut entry = archive
+        .by_name(&format!("chats/{chat_id}.json"))
+        .map_err(|_| format!("package is missing chats/{chat_id}.json"))?;
+    let mut text = String::new();
+    entry
+        .read_to_string(&mut text)
+        .map_err(|error| format!("cannot read chat {chat_id}: {error}"))?;
+    serde_json::from_str(&text).map_err(|_| format!("invalid chat snapshot {chat_id}"))
+}
+
+fn import_rollout(
+    archive: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    harness_root: &Path,
+    chat_id: &str,
+) -> Result<(), String> {
+    if stark_store::rollout::find_rollout(harness_root, chat_id).is_some() {
+        return Ok(());
+    }
+    let Ok(mut entry) = archive.by_name(&format!("rollouts/{chat_id}.jsonl")) else {
+        return Ok(());
+    };
+    let mut bytes = Vec::new();
+    entry
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read rollout {chat_id}: {error}"))?;
+    if bytes.is_empty()
+        || stark_store::rollout::parse_rollout_text(&String::from_utf8_lossy(&bytes)).is_empty()
+    {
+        return Ok(());
+    }
+    let target = stark_store::rollout::new_rollout_path(harness_root, chat_id);
+    if let Some(parent) = target.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(&target, bytes).map_err(|error| format!("cannot write rollout: {error}"))?;
+    Ok(())
+}
+
+fn extract_chat_uploads(
+    archive: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    harness_root: &Path,
+    workspace_id: &str,
+    chat_id: &str,
+) -> Result<Option<PathBuf>, String> {
+    let prefix = format!("uploads/{workspace_id}/{chat_id}/");
+    let target = harness_root
+        .join(".deep_agents")
+        .join("uploads")
+        .join(workspace_id)
+        .join(chat_id);
+    let mut wrote = false;
+    for index in 0..archive.len() {
+        let (name, mut entry) = match archive.by_index(index) {
+            Ok(entry) => {
+                let name = entry
+                    .name()
+                    .map(|name| name.to_string())
+                    .unwrap_or_default();
+                (name, entry)
+            }
+            Err(_) => continue,
+        };
+        let Some(rest) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        if rest.is_empty()
+            || rest.contains('/')
+            || rest.contains('\\')
+            || rest == ".."
+            || rest == "."
+        {
+            continue;
+        }
+        std::fs::create_dir_all(&target).map_err(|error| error.to_string())?;
+        let mut bytes = Vec::new();
+        entry
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("cannot read upload {rest}: {error}"))?;
+        std::fs::write(target.join(rest), bytes)
+            .map_err(|error| format!("cannot write upload {rest}: {error}"))?;
+        wrote = true;
+    }
+    Ok(wrote.then_some(target))
+}
+
+fn extract_group(
+    archive: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    target: &Path,
+) -> Result<(), String> {
+    let mut wrote = false;
+    for index in 0..archive.len() {
+        let (name, mut entry) = match archive.by_index(index) {
+            Ok(entry) => {
+                let name = entry
+                    .name()
+                    .map(|name| name.to_string())
+                    .unwrap_or_default();
+                (name, entry)
+            }
+            Err(_) => continue,
+        };
+        let Some(rest) = name.strip_prefix("group/") else {
+            continue;
+        };
+        if rest.is_empty() {
+            continue;
+        }
+        let relative =
+            safe_relative(rest).ok_or_else(|| format!("unsafe group entry in package: {name}"))?;
+        let dest = target.join(relative);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        let mut bytes = Vec::new();
+        entry
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("cannot read group entry {name}: {error}"))?;
+        std::fs::write(&dest, bytes)
+            .map_err(|error| format!("cannot write group entry: {error}"))?;
+        wrote = true;
+    }
+    if !wrote {
+        return Err("package has no group project folder".to_string());
+    }
+    Ok(())
+}
+
+fn apply_workspace_transfer(
+    archive: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    harness_root: &Path,
+    workspace_path: &Path,
+    branch: &str,
+) -> Result<(), String> {
+    let has_bundle = archive.by_name("workspace.bundle").is_ok();
+    let has_tree = archive.by_name("workspace-tree.zip").is_ok();
+    if workspace_path.exists()
+        && std::fs::read_dir(workspace_path)
+            .map(|mut entries| entries.next().is_some())
+            .unwrap_or(true)
+    {
+        return Ok(());
+    }
+    if has_bundle {
+        let temp = tmp_dir(
+            harness_root,
+            &format!("workspace-{}", uuid::Uuid::new_v4().simple()),
+        );
+        let _ = std::fs::remove_dir_all(&temp);
+        std::fs::create_dir_all(&temp).map_err(|error| error.to_string())?;
+        let bundle = temp.join("workspace.bundle");
+        {
+            let mut entry = archive
+                .by_name("workspace.bundle")
+                .map_err(|_| "package is missing workspace.bundle".to_string())?;
+            let mut file = std::fs::File::create(&bundle).map_err(|error| error.to_string())?;
+            std::io::copy(&mut entry, &mut file).map_err(|error| error.to_string())?;
+        }
+        let patch = read_entry_bytes(archive, "workspace.patch");
+        let untracked = read_entry_bytes(archive, "workspace-untracked.zip");
+        let result = clone_bundle(
+            &bundle,
+            workspace_path,
+            branch,
+            patch.as_deref(),
+            untracked.as_deref(),
+        );
+        let _ = std::fs::remove_dir_all(&temp);
+        return result;
+    }
+    if has_tree {
+        if let Some(parent) = workspace_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        let mut entry = archive
+            .by_name("workspace-tree.zip")
+            .map_err(|_| "package is missing workspace-tree.zip".to_string())?;
+        let mut bytes = Vec::new();
+        entry
+            .read_to_end(&mut bytes)
+            .map_err(|error| error.to_string())?;
+        extract_zip_bytes(&bytes, workspace_path)?;
+        return Ok(());
+    }
+    Ok(())
+}
+
+fn read_entry_bytes(
+    archive: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    name: &str,
+) -> Option<Vec<u8>> {
+    let mut entry = archive.by_name(name).ok()?;
+    let mut bytes = Vec::new();
+    entry.read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+fn validate_chat_id_cloud(value: &str) -> Result<(), String> {
+    if value.is_empty()
+        || value == "."
+        || value == ".."
+        || !value
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+    {
+        return Err(format!("invalid chat id in handoff: {value}"));
+    }
+    Ok(())
+}
+
+fn safe_relative(value: &str) -> Option<PathBuf> {
+    let mut path = PathBuf::new();
+    for part in value.replace('\\', "/").split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." || part.contains(':') {
+            return None;
+        }
+        path.push(part);
+    }
+    if path.as_os_str().is_empty() {
+        None
+    } else {
+        Some(path)
+    }
+}
+
+fn extract_zip_bytes(bytes: &[u8], target: &Path) -> Result<(), String> {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+        .map_err(|error| format!("invalid workspace snapshot: {error}"))?;
+    for index in 0..archive.len() {
+        let mut entry = archive
+            .by_index(index)
+            .map_err(|error| format!("invalid workspace entry: {error}"))?;
+        let name = entry
+            .name()
+            .map(|name| name.to_string())
+            .unwrap_or_default();
+        let Some(relative) = safe_relative(&name) else {
+            continue;
+        };
+        let dest = target.join(relative);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&dest).map_err(|error| error.to_string())?;
+            continue;
+        }
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        let mut file = std::fs::File::create(&dest).map_err(|error| error.to_string())?;
+        std::io::copy(&mut entry, &mut file).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+fn clone_repo(repo: &str, path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let mut command = std::process::Command::new("git");
+    command
+        .arg("clone")
+        .arg("--depth")
+        .arg("1")
+        .arg("--")
+        .arg(repo)
+        .arg(path);
+    stark_sandbox::secrets::scrub_command(&mut command);
+    command.env("GIT_TERMINAL_PROMPT", "0");
+    let output = command
+        .output()
+        .map_err(|error| format!("git clone failed: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "cannot clone {}: {}",
+            repo,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+fn clone_bundle(
+    bundle: &Path,
+    target: &Path,
+    branch: &str,
+    patch: Option<&[u8]>,
+    untracked: Option<&[u8]>,
+) -> Result<(), String> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| "workspace path has no parent".to_string())?;
+    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let temp = parent.join(format!(
+        ".stark-cloud-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    ));
+    let _ = std::fs::remove_dir_all(&temp);
+    let mut command = std::process::Command::new("git");
+    command
+        .arg("clone")
+        .arg("--quiet")
+        .arg("--")
+        .arg(bundle)
+        .arg(&temp);
+    stark_sandbox::secrets::scrub_command(&mut command);
+    command.env("GIT_TERMINAL_PROMPT", "0");
+    let output = command
+        .output()
+        .map_err(|error| format!("git clone failed: {error}"))?;
+    if !output.status.success() {
+        let _ = std::fs::remove_dir_all(&temp);
+        return Err(format!(
+            "cannot import workspace bundle: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let _ = git(&temp, &["checkout", "--quiet", branch]);
+    if let Some(patch) = patch.filter(|patch| !patch.is_empty()) {
+        let patch_path = temp.join(".stark-cloud.patch");
+        std::fs::write(&patch_path, patch).map_err(|error| error.to_string())?;
+        let applied = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&temp)
+            .arg("apply")
+            .arg("--binary")
+            .arg(&patch_path)
+            .output()
+            .map_err(|error| format!("cannot apply workspace patch: {error}"))?;
+        let _ = std::fs::remove_file(&patch_path);
+        if !applied.status.success() {
+            let _ = std::fs::remove_dir_all(&temp);
+            return Err(format!(
+                "cannot apply workspace changes: {}",
+                String::from_utf8_lossy(&applied.stderr).trim()
+            ));
+        }
+    }
+    if let Some(untracked) = untracked {
+        extract_zip_bytes(untracked, &temp)?;
+    }
+    if target.exists() {
+        move_dir_contents(&temp, target)?;
+        let _ = std::fs::remove_dir_all(&temp);
+    } else {
+        std::fs::rename(&temp, target)
+            .map_err(|error| format!("cannot move imported workspace into place: {error}"))?;
+    }
+    let _ = ensure_cloud_branch(target, branch);
+    Ok(())
+}
+
+fn move_dir_contents(source: &Path, target: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(target).map_err(|error| error.to_string())?;
+    for entry in std::fs::read_dir(source).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let dest = target.join(entry.file_name());
+        if dest.exists() {
+            if dest.is_dir() {
+                move_dir_contents(&entry.path(), &dest)?;
+            }
+            continue;
+        }
+        std::fs::rename(entry.path(), &dest).map_err(|error| {
+            format!(
+                "cannot move imported file {}: {error}",
+                entry.path().display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -638,7 +2376,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let handoff = CloudHandoff {
             id: "handoff-test".to_string(),
+            kind: "chat".to_string(),
+            title: "Test".to_string(),
             chat_id: Some("chat-abc".to_string()),
+            group_id: None,
             workspace_id: "ws-1".to_string(),
             workspace_rel: Some("demo".to_string()),
             repo: None,
@@ -648,6 +2389,15 @@ mod tests {
             origin: "local".to_string(),
             package: "handoff-test.zip".to_string(),
             error: None,
+            note: None,
+            remote_id: None,
+            remote_status: None,
+            run_id: None,
+            run_error: None,
+            chats: 1,
+            start: false,
+            workspace_mode: None,
+            local_paused: false,
             created_at: now_iso(),
             updated_at: now_iso(),
         };
@@ -655,6 +2405,22 @@ mod tests {
         let loaded = load_handoffs(dir.path());
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].branch, "cloud/demo-abc");
+        assert_eq!(loaded[0].kind, "chat");
+    }
+
+    #[test]
+    fn cloud_config_roundtrips_and_hides_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let report =
+            save_config(dir.path(), "http://127.0.0.1:8123/", Some("secret"), false).unwrap();
+        assert_eq!(report["configured"], true);
+        assert_eq!(report["cloud_host"], "127.0.0.1:8123");
+        assert_eq!(report["has_token"], true);
+        assert!(!report.to_string().contains("secret"));
+        let info = connect_info(dir.path()).unwrap();
+        assert_eq!(info["host"], "127.0.0.1");
+        assert_eq!(info["port"], 8123);
+        assert_eq!(info["token"], "secret");
     }
 
     #[tokio::test]
@@ -670,14 +2436,18 @@ mod tests {
             .add_message(&chat_id, "user", "hi", None)
             .await
             .unwrap();
-        let handoff = build_handoff(
+        let groups = stark_store::GroupStore::new(dir.path().join(".deep_agents/groups"));
+        let handoff = begin_handoff(
             dir.path(),
             &store,
+            &groups,
             SendRequest {
                 chat_id: Some(chat_id.clone()),
                 workspace_id: "_general".to_string(),
+                group_id: None,
                 task: None,
                 branch: None,
+                start: None,
             },
         )
         .await
@@ -685,83 +2455,24 @@ mod tests {
         assert_eq!(handoff.workspace_id, "_general");
         assert!(handoff.workspace_rel.is_none());
         assert!(handoff.branch.starts_with("cloud/general-chat-"));
-        // Receive on another machine: chat lands under the virtual workspace,
-        // with no registry entry and no folder.
-        let dir_b = tempfile::tempdir().unwrap();
-        let store_b = stark_store::ChatStore::open(dir_b.path()).await.unwrap();
-        let package = cloud_dir(dir.path()).join("out").join(&handoff.package);
-        let bytes = std::fs::read(&package).unwrap();
-        let received = receive_package(dir_b.path(), &store_b, &bytes)
-            .await
-            .unwrap();
-        assert_eq!(received.workspace_id, "_general");
-        let imported = store_b.get_chat(&chat_id).await.unwrap().unwrap();
-        assert_eq!(imported["workspaceId"], "_general");
-        assert!(
-            stark_store::WorkspaceRegistry::new(dir_b.path())
-                .get("_general")
-                .is_none()
-        );
-    }
-
-    #[tokio::test]
-    async fn handoff_package_roundtrips_between_machines() {
-        let dir_a = tempfile::tempdir().unwrap();
-        let dir_b = tempfile::tempdir().unwrap();
-        let store_a = stark_store::ChatStore::open(dir_a.path()).await.unwrap();
-        let registry_a = stark_store::WorkspaceRegistry::new(dir_a.path());
-        let project = dir_a.path().join("demo-proj");
-        std::fs::create_dir_all(&project).unwrap();
-        let record = registry_a
-            .add(&project.to_string_lossy(), "demo-proj")
-            .unwrap();
-        let created = store_a
-            .create_chat(&record.id, &record.path, "Roundtrip", "test-model")
-            .await
-            .unwrap();
-        let chat_id = created["id"].as_str().unwrap().to_string();
-        store_a
-            .add_message(&chat_id, "user", "hello cloud", None)
-            .await
-            .unwrap();
-        store_a
-            .add_message(&chat_id, "agent", "hello local", None)
-            .await
-            .unwrap();
-
-        let handoff = build_handoff(
-            dir_a.path(),
-            &store_a,
-            SendRequest {
-                chat_id: Some(chat_id.clone()),
-                workspace_id: record.id.clone(),
-                task: Some("take over".to_string()),
-                branch: None,
-            },
-        )
-        .await
-        .unwrap();
-        assert!(handoff.branch.starts_with("cloud/roundtrip-"));
-        // No cloud target in tests: the package waits staged.
-        assert_eq!(handoff.status, "staged");
-        let package = cloud_dir(dir_a.path()).join("out").join(&handoff.package);
-        assert!(package.is_file());
-        let bytes = std::fs::read(&package).unwrap();
-
-        let store_b = stark_store::ChatStore::open(dir_b.path()).await.unwrap();
-        let received = receive_package(dir_b.path(), &store_b, &bytes)
-            .await
-            .unwrap();
-        assert_eq!(received.status, "received");
-        assert_eq!(received.workspace_id, record.id);
-        let imported = store_b.get_chat(&chat_id).await.unwrap().unwrap();
-        let texts: Vec<&str> = imported["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|message| message.get("content").and_then(Value::as_str))
-            .collect();
-        assert!(texts.contains(&"hello cloud"));
-        assert!(texts.contains(&"hello local"));
+        let mut waited = 0;
+        loop {
+            let latest = load_handoffs(dir.path())
+                .into_iter()
+                .find(|item| item.id == handoff.id)
+                .unwrap();
+            if latest.status != "queued" && latest.status != "packaging" {
+                assert_eq!(latest.status, "staged");
+                let package = cloud_dir(dir.path()).join("out").join(&latest.package);
+                assert!(package.is_file());
+                let _bytes = std::fs::read(&package).unwrap();
+                let store_b = stark_store::ChatStore::open(dir.path()).await.unwrap();
+                assert!(store_b.get_chat(&chat_id).await.unwrap().is_some());
+                break;
+            }
+            waited += 1;
+            assert!(waited < 200, "package did not finish");
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
     }
 }

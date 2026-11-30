@@ -19,7 +19,8 @@ use crate::keys::EnterPress;
 use serde_json::Value;
 use std::borrow::Cow;
 
-use rune::{col, row, text, AppSpec, Cx, El, GrowthSpec, ScrollSpec, TextEdit};
+use rune::{col, row, text, AppSpec, Cx, El, GrowthSpec, ScrollFade, ScrollSpec, TextEdit};
+use rune_kit::{ScrollBar, ScrollBarStyle};
 use stark_kit::transcript::{TranscriptRow, ESTIMATED_ROW_H};
 
 use crate::chats::{ChatAttachment, ChatMsgRow};
@@ -688,11 +689,156 @@ pub struct SubagentDrill {
     pub rows: Vec<RowData>,
     pub loading: bool,
     pub error: Option<String>,
+    /// When the drill opened (`clock::now_millis`), for the status bar's
+    /// elapsed time. A child that was already done shows its reply duration.
+    pub started_ms: u64,
 }
 
 impl SubagentDrill {
     pub fn key(&self) -> String {
         format!("{}:{}", self.workspace_id, self.child_id)
+    }
+}
+
+/// Each row's drawn rect, by row key.
+type RowRects =
+    std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, rune::Live<[f32; 4]>>>>;
+
+/// Where one thread's timeline was last read, so switching away and back
+/// lands on the same row instead of snapping to the newest message.
+///
+/// Mirrors opencode-rune's `recall.rs`: the viewport and each row publish their
+/// drawn rect through `El::drawn_rect_into`; `on_visible_rows` records which
+/// rows the frame showed; the place is the first visible row and how far below
+/// the viewport's top it sat. A restore is handed to `Tx::scroll_key_to` on the
+/// next poll, which lands the row even when the virtual list has not mounted it.
+pub struct ScrollPlace {
+    /// The transcript viewport's drawn rect.
+    pub viewport: rune::Live<[f32; 4]>,
+    /// Each row's drawn rect, by row key.
+    pub rows: RowRects,
+    /// Keys of the rows the last frame showed, in order.
+    pub visible: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+    /// The viewport is at (or within a point of) its bottom. `at_end_live`
+    /// is written by `on_scroll_offset` on every frame; `at_end` is the copy
+    /// the place reader uses after the visible-range report.
+    pub at_end: bool,
+    /// 1 at the bottom, 0 otherwise; the paint-only scroll callback's copy.
+    pub at_end_live: rune::Live<f32>,
+    /// The place read before the thread was last hidden.
+    pub last: Option<(String, f32)>,
+    /// A place waiting for the next poll to land.
+    pub restore: Option<(String, f32)>,
+    /// A place is landing: the viewport must not stick to the bottom until
+    /// the reader reaches it again.
+    pub restoring: bool,
+}
+
+impl Default for ScrollPlace {
+    fn default() -> Self {
+        Self {
+            viewport: rune::Live::new([0.0; 4]),
+            rows: std::rc::Rc::new(std::cell::RefCell::new(std::collections::HashMap::new())),
+            visible: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+            at_end: true,
+            at_end_live: rune::Live::new(1.0),
+            last: None,
+            restore: None,
+            restoring: false,
+        }
+    }
+}
+
+impl Clone for ScrollPlace {
+    fn clone(&self) -> Self {
+        let rows = self
+            .rows
+            .borrow()
+            .iter()
+            .map(|(key, rect)| (key.clone(), rune::Live::new(rect.get())))
+            .collect();
+        Self {
+            viewport: rune::Live::new(self.viewport.get()),
+            rows: std::rc::Rc::new(std::cell::RefCell::new(rows)),
+            visible: std::rc::Rc::new(std::cell::RefCell::new(self.visible.borrow().clone())),
+            at_end: self.at_end,
+            at_end_live: rune::Live::new(self.at_end_live.get()),
+            last: self.last.clone(),
+            restore: self.restore.clone(),
+            restoring: self.restoring,
+        }
+    }
+}
+
+impl std::fmt::Debug for ScrollPlace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScrollPlace")
+            .field("at_end", &self.at_end)
+            .field("at_end_live", &self.at_end_live.get())
+            .field("last", &self.last)
+            .field("restore", &self.restore)
+            .field("restoring", &self.restoring)
+            .field("visible", &self.visible.borrow().len())
+            .finish()
+    }
+}
+
+impl ScrollPlace {
+    /// The stable live rect for row `key`; a row that mounts again reuses it.
+    pub fn row(&self, key: &str) -> rune::Live<[f32; 4]> {
+        let mut rows = self.rows.borrow_mut();
+        rows.entry(key.to_string())
+            .or_insert_with(|| rune::Live::new([0.0; 4]))
+            .clone()
+    }
+
+    /// Record the rows the frame showed. The visible list changes only when
+    /// the window does, so a scroll that keeps the same rows allocates nothing.
+    pub fn shown<'a>(&self, keys: impl Iterator<Item = &'a str> + Clone) {
+        let mut visible = self.visible.borrow_mut();
+        if visible.iter().map(String::as_str).eq(keys.clone()) {
+            return;
+        }
+        visible.clear();
+        visible.extend(keys.map(str::to_owned));
+    }
+
+    /// The first row showing under the viewport's top and how far below that
+    /// top it starts. `None` while the thread follows its end.
+    pub fn place(&self) -> Option<(String, f32)> {
+        if self.at_end {
+            return None;
+        }
+        let [_, top, _, h] = self.viewport.get();
+        if h <= 0.0 {
+            return None;
+        }
+        let rows = self.rows.borrow();
+        self.visible.borrow().iter().find_map(|key| {
+            let [_, y, _, rh] = rows.get(key)?.get();
+            (rh > 0.0 && y + rh > top + 0.5).then(|| (key.clone(), y - top))
+        })
+    }
+
+    /// Remember where the reader is; called after each visible-range report.
+    pub fn capture(&mut self) {
+        // A scroll that left the end wins; never force `at_end` back on from
+        // a stale live value. `on_at_bottom_if` is the authority for true.
+        if self.at_end_live.get() <= 0.5 {
+            self.at_end = false;
+        }
+        self.last = self.place();
+    }
+
+    /// Ask the next poll to land the saved place.
+    pub fn request_restore(&mut self) {
+        self.restore = self.last.clone();
+        self.restoring = self.restore.is_some();
+    }
+
+    /// Take the pending place for `Tx::scroll_key_to`.
+    pub fn take_restore(&mut self) -> Option<(String, f32)> {
+        self.restore.take()
     }
 }
 
@@ -858,6 +1004,12 @@ pub struct RuneTranscriptState {
     /// remounts from animating again. The reference UI animates a message once,
     /// on arrival, and never again.
     pub seen_rows: std::collections::HashSet<String>,
+    /// Where this thread was last read. Canvas tab switches restore it so a
+    /// long chat opens where it was left, not at the newest message.
+    pub scroll_place: ScrollPlace,
+    /// The open image preview's zoom/pan. A new preview resets it; clones get
+    /// their own so a snapshot can never move the live image.
+    pub image_zoom: rune_kit::ImageZoom,
     /// Bumped whenever code-copy or diff-expand state changes. Markdown bodies
     /// are memoized on this, so a check icon or an expanded diff rebuilds the
     /// block without rebuilding every other message body.
@@ -906,6 +1058,8 @@ impl std::fmt::Debug for RuneTranscriptState {
             .field("attachment_preview", &self.attachment_preview.is_some())
             .field("document", &self.document)
             .field("seen_rows", &self.seen_rows.len())
+            .field("scroll_place", &self.scroll_place)
+            .field("image_zoomed", &self.image_zoom.zoomed())
             .finish()
     }
 }
@@ -983,6 +1137,8 @@ impl Clone for RuneTranscriptState {
             refresh_list: self.refresh_list,
             pending_rekey: self.pending_rekey.clone(),
             seen_rows: self.seen_rows.clone(),
+            scroll_place: self.scroll_place.clone(),
+            image_zoom: rune_kit::ImageZoom::new(),
             body_rev: self.body_rev,
         }
     }
@@ -1145,6 +1301,8 @@ impl RuneTranscriptState {
             refresh_list: false,
             pending_rekey: None,
             seen_rows: std::collections::HashSet::new(),
+            scroll_place: ScrollPlace::default(),
+            image_zoom: rune_kit::ImageZoom::new(),
             body_rev: 0,
         }
     }
@@ -1236,6 +1394,8 @@ impl RuneTranscriptState {
             refresh_list: false,
             pending_rekey: None,
             seen_rows: std::collections::HashSet::new(),
+            scroll_place: ScrollPlace::default(),
+            image_zoom: rune_kit::ImageZoom::new(),
             body_rev: 0,
         }
     }
@@ -1399,6 +1559,16 @@ fn bg() -> rune::Color {
     rune::color::hex("#0a0a0a").unwrap_or(rune::Color::BLACK)
 }
 
+/// Rune Kit's neutral tokens, for the few Rune-Kit widgets that ask for a
+/// `Kit` (radar spinner, odometer, image preview). Their colours are passed
+/// explicitly, so only structural defaults come from here.
+pub(crate) fn with_kit<R>(f: impl FnOnce(&rune_kit::Kit) -> R) -> R {
+    thread_local! {
+        static KIT: rune_kit::Kit = rune_kit::Kit::neutral(true);
+    }
+    KIT.with(f)
+}
+
 /// Standalone window size (the shell has its own static): keeps the
 /// full-viewport lightbox at the reference UI's 92vw/86vh without threading dimensions
 /// through every transcript builder.
@@ -1445,6 +1615,15 @@ pub const MAX_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
 pub fn stage_send(s: &mut RuneTranscriptState) -> bool {
     let prompt = s.edit.text.trim().to_string();
     if s.aborting || (prompt.is_empty() && s.draft_attachments.is_empty()) {
+        return false;
+    }
+    if s.run_target == "cloud" {
+        if stage_cloud_send(s, prompt) {
+            s.edit.text.clear();
+            s.edit.anchor = 0;
+            s.edit.focus = 0;
+            return true;
+        }
         return false;
     }
     // A running turn takes a text prompt through its steering queue (the
@@ -1960,6 +2139,138 @@ fn drive_chat_run_native(
     }
 }
 
+/// Native follower for a chat whose run was started elsewhere (for example a
+/// cloud handoff). It starts with the live feed, whose `server.connected`
+/// event carries the durable watermark, and recovers through `/log` on EOF.
+#[cfg(not(target_arch = "wasm32"))]
+fn drive_attach_native(
+    host: String,
+    port: u16,
+    chat_id: String,
+    tx: std::sync::mpsc::Sender<crate::stream::SseFrame>,
+) {
+    use crate::stream::SseFrame;
+    let events_path = format!("/api/chats/{chat_id}/events");
+    let state_path = format!("/api/state?chat_id={chat_id}");
+    let active_path = format!("/api/runs/active?chat_id={chat_id}");
+    let mut cursor = 0u64;
+    let mut attempts = 0u32;
+    loop {
+        let mut done = false;
+        let mut dead = false;
+        let mut on_event = |frame: SseFrame| -> bool {
+            if frame.event == "server.connected" {
+                if let Some(seq) = frame.data.get("seq").and_then(Value::as_u64) {
+                    cursor = cursor.max(seq);
+                }
+                let running = frame
+                    .data
+                    .get("running")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if !running {
+                    if let Ok(state) = crate::transport::get_json(&host, port, &state_path) {
+                        let _ = tx.send(SseFrame::new("state", state));
+                    }
+                    let _ = tx.send(run_done_frame("complete"));
+                    done = true;
+                    return false;
+                }
+                if let Ok(state) = crate::transport::get_json(&host, port, &state_path) {
+                    if tx.send(SseFrame::new("state", state)).is_err() {
+                        dead = true;
+                        return false;
+                    }
+                }
+                return true;
+            }
+            let terminal = frame.event == "done" || frame.event == "error";
+            let sent = tx.send(frame).is_ok();
+            done = terminal;
+            if !sent {
+                dead = true;
+            }
+            sent && !terminal
+        };
+        let result = crate::transport::get_sse(&host, port, &events_path, &mut on_event);
+        if dead || done {
+            return;
+        }
+        if let Err(message) = result {
+            if crate::transport::is_locked_error(&message) {
+                let _ = tx.send(run_error_frame(message));
+                return;
+            }
+        }
+        let active = crate::transport::get_json(&host, port, &active_path).ok();
+        if active
+            .as_ref()
+            .and_then(|value| value.get("running").and_then(Value::as_bool))
+            == Some(false)
+        {
+            if let Ok(state) = crate::transport::get_json(&host, port, &state_path) {
+                let had_error = state_error_message(&state).is_some();
+                let aborted = state_was_aborted(&state);
+                if tx.send(SseFrame::new("state", state)).is_err() {
+                    return;
+                }
+                if had_error {
+                    return;
+                }
+                let _ = tx.send(run_done_frame(if aborted { "aborted" } else { "complete" }));
+            }
+            return;
+        }
+        attempts += 1;
+        if attempts > RUN_RECOVERY_ATTEMPTS {
+            let _ = tx.send(run_error_frame(
+                "Lost the run feed and could not confirm whether the run finished. Reopen the chat to refresh.",
+            ));
+            return;
+        }
+        let log_path = format!("/api/chats/{chat_id}/log?after={cursor}&follow=1");
+        let mut replay = Vec::new();
+        let mut synced = false;
+        let mut replay_cursor = cursor;
+        let mut on_log = |frame: SseFrame| -> bool {
+            if frame.event == "log.synced" {
+                if let Some(seq) = frame.seq {
+                    replay_cursor = replay_cursor.max(seq);
+                }
+                synced = true;
+                return false;
+            }
+            if let Some(seq) = frame.seq {
+                replay_cursor = replay_cursor.max(seq);
+            }
+            if let Some(frame) = crate::stream::durable_ui_frame(frame) {
+                replay.push(frame);
+            }
+            true
+        };
+        let _ = crate::transport::get_sse(&host, port, &log_path, &mut on_log);
+        if !synced {
+            std::thread::sleep(std::time::Duration::from_millis(
+                RUN_RECOVERY_BASE_MS * u64::from(attempts.min(8)),
+            ));
+            continue;
+        }
+        cursor = replay_cursor;
+        if tx
+            .send(SseFrame::new("delta", serde_json::json!({"kind": "reset"})))
+            .is_err()
+        {
+            return;
+        }
+        for frame in replay {
+            if tx.send(frame).is_err() {
+                return;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(RUN_RECOVERY_BASE_MS));
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 async fn sleep_ms(ms: i32) {
     let promise = js_sys::Promise::new(&mut |resolve, _reject| {
@@ -2159,6 +2470,102 @@ async fn drive_chat_run_wasm(
 /// Stage an explicit prompt (map dock sends land here with the dock's text).
 pub fn stage_send_prompt(s: &mut RuneTranscriptState, prompt: String) {
     let _ = stage_send_prompt_with_attachments(s, prompt, Vec::new());
+}
+
+/// Attach to a run that is already in flight (for example a cloud handoff
+/// started before this desktop opened the chat). History is already loaded;
+/// this follows only new events and recovers through the durable log on EOF.
+pub fn attach_live_run(s: &mut RuneTranscriptState) -> bool {
+    if s.live || s.aborting || s.chat_id.trim().is_empty() {
+        return false;
+    }
+    s.live = true;
+    s.aborting = false;
+    s.run_started_ms = Some(crate::clock::monotonic_millis());
+    if !s
+        .rows
+        .iter()
+        .any(|row| row.key == crate::stream::LIVE_ROW_KEY)
+    {
+        s.rows.push(RowData {
+            key: crate::stream::LIVE_ROW_KEY.to_string(),
+            role: "agent",
+            at: now_iso(),
+            duration: "active".to_string(),
+            agent_name: "Stark".to_string(),
+            is_streaming: true,
+            accum: Some(StreamAccum::default()),
+            ..RowData::default()
+        });
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    s.inbox = Some(rx);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let host = s.api_host.clone();
+        let port = s.api_port;
+        let chat_id = s.chat_id.clone();
+        std::thread::spawn(move || drive_attach_native(host, port, chat_id, tx));
+        true
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (tx,);
+        s.inbox = None;
+        s.live = false;
+        false
+    }
+}
+
+/// Cloud target: create the local conversation when needed, then hand it to
+/// the cloud with this prompt as the task. The shell switches backends once the
+/// package lands.
+fn stage_cloud_send(s: &mut RuneTranscriptState, prompt: String) -> bool {
+    if prompt.is_empty() {
+        s.attachments_error = Some("Type a prompt before sending to the cloud.".to_string());
+        return false;
+    }
+    if !s.draft_attachments.is_empty() {
+        s.attachments_error = Some(
+            "Send attachments in a local chat first, then move the chat to the cloud.".to_string(),
+        );
+        return false;
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        s.attachments_error = Some("Switch to the cloud backend from the desktop app.".to_string());
+        return false;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if !s.chat_ready || s.chat_id.trim().is_empty() {
+            match crate::transport::create_chat(
+                &s.api_host,
+                s.api_port,
+                &s.workspace_id,
+                &chat_title(&prompt),
+            ) {
+                Ok(id) => {
+                    s.chat_id = id.clone();
+                    s.chat_ready = true;
+                    s.pending_rekey = Some((s.workspace_id.clone(), id));
+                    s.refresh_list = true;
+                }
+                Err(_) => {
+                    s.attachments_error = Some("Could not create a conversation.".to_string());
+                    return false;
+                }
+            }
+        }
+        s.attachments_error = None;
+        crate::cloud::queue_composer_send(
+            s.api_host.clone(),
+            s.api_port,
+            s.workspace_id.clone(),
+            s.chat_id.clone(),
+            prompt,
+        )
+    }
 }
 
 /// Stage a send with its dock attachments. Restored files already have ids;
@@ -3146,103 +3553,121 @@ fn home_message_attachments<S: TranscriptHost + 'static>(
     Some(deck)
 }
 
-/// `message-lightbox`: fixed full-viewport preview, blurred backdrop, and a
-/// close button. Any press dismisses it, matching the reference UI's backdrop handler.
-pub fn attachment_lightbox<S: 'static>(
+/// `message-lightbox`: fixed full-viewport preview with Rune-Kit's zoom/pan
+/// stage (pinch, Ctrl-wheel, wheel-pan, double-click, Escape, close). The
+/// image grows out of the thumbnail through the shared `message-lightbox-image`
+/// key, as upstream's `image-preview` does.
+#[allow(clippy::too_many_arguments)]
+pub fn attachment_lightbox<S: TranscriptHost + 'static>(
     file: &ChatAttachment,
     window_w: f32,
     window_h: f32,
     workspace_id: &str,
     chat_id: &str,
+    which: Thread,
+    zoom: &rune_kit::ImageZoom,
     close: impl Fn(&mut S) + 'static,
 ) -> El {
     let close = std::rc::Rc::new(close);
     let max_w = (window_w * 0.92).clamp(280.0, 1200.0);
     let max_h = (window_h * 0.86).clamp(220.0, 2400.0);
-    let mut content = rune::el()
-        .key("message-lightbox-image")
-        .max_w(max_w)
-        .max_h(max_h)
-        .radius(14.0)
-        .clip_rounded(14.0)
-        .shadow(
-            30.0,
-            90.0,
-            rune::Color {
-                r: 0.0,
-                g: 0.0,
-                b: 0.0,
-                a: 0.7,
-            },
-        );
     let image = crate::image_cache::attachment(file, max_w, workspace_id, chat_id);
-    match image {
-        Some(image) => {
-            if let Some([w, h]) = image.size() {
-                content = content
-                    .aspect_fit(w as f32 / h.max(1) as f32)
-                    .max_w(max_w)
-                    .max_h(max_h);
-            } else {
-                content = content.size((max_w * 0.62).min(760.0), (max_h * 0.62).min(520.0));
-            }
-            content = content.pixels_fit(image.pixels(), rune::SurfaceFit::Fit);
-        }
-        None => {
-            content = content
-                .w((max_w * 0.5).min(520.0))
-                .px(24.0)
-                .py(22.0)
-                .radius(14.0)
-                .border(1.0, home_rgba(255.0, 255.0, 255.0, 0.12))
-                .border_layout()
-                .fill(home_rgba(20.0, 20.0, 24.0, 0.96))
-                .child(
-                    text(file.name.clone())
-                        .font(rune::tok::TextStyle::new(13.5, 500.0))
-                        .color(home_ink("#f0f0f2")),
-                );
-        }
-    }
-    rune::el()
-        .key("message-lightbox")
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .fill(home_rgba(0.0, 0.0, 0.0, 0.82))
-        .backdrop_blur(10.0)
-        .center()
-        // `.message-lightbox { animation: file-drop-in .16s ease }`.
-        .transition(crate::motion::fade_in(rune::Spring::smooth(0.16, 0.0)))
-        .modal(true, {
-            let close = close.clone();
-            move |s: &mut S| close(s)
-        })
-        .child(
-            rune::el()
-                .key("message-lightbox-close")
-                .pin(None, Some(18.0), Some(18.0), None)
-                .role("button")
-                .focusable(true)
-                .label("Close image preview")
-                .size(34.0, 34.0)
-                .radius(10.0)
-                .border(1.0, home_rgba(255.0, 255.0, 255.0, 0.14))
-                .border_layout()
-                .fill(home_rgba(20.0, 20.0, 24.0, 0.8))
-                .center()
-                .hover(home_rgba(255.0, 255.0, 255.0, 0.12))
-                .on_press_enter({
-                    let close = close.clone();
-                    move |s: &mut S| close(s)
-                })
-                .child(rune::el().size(16.0, 16.0).inert().shape(crate::lucide_x(
-                    16.0,
-                    2.0,
-                    home_ink("#dddddd"),
-                ))),
-        )
-        .child(content)
+    let Some(image) = image else {
+        // No decodable pixels: keep a small named card so the attachment is
+        // still identifiable, with the same backdrop and close affordance.
+        return rune::el()
+            .key("message-lightbox")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .fill(home_rgba(0.0, 0.0, 0.0, 0.82))
+            .backdrop_blur(10.0)
+            .center()
+            .transition(crate::motion::fade_in(rune::Spring::smooth(0.16, 0.0)))
+            .modal(true, {
+                let close = close.clone();
+                move |s: &mut S| close(s)
+            })
+            .child(
+                col()
+                    .key("message-lightbox-missing")
+                    .w((max_w * 0.5).min(520.0))
+                    .px(24.0)
+                    .py(22.0)
+                    .radius(14.0)
+                    .border(1.0, home_rgba(255.0, 255.0, 255.0, 0.12))
+                    .border_layout()
+                    .fill(home_rgba(20.0, 20.0, 24.0, 0.96))
+                    .child(
+                        text(file.name.clone())
+                            .font(rune::tok::TextStyle::new(13.5, 500.0))
+                            .color(home_ink("#f0f0f2")),
+                    )
+                    .child(
+                        text("Preview unavailable".to_string())
+                            .font(rune::tok::TextStyle::new(11.5, 400.0))
+                            .color(home_ink("#8d8d96")),
+                    ),
+            )
+            .child(
+                rune::el()
+                    .key(rune_kit::image_zoom::CLOSE_KEY)
+                    .pin(None, Some(18.0), Some(18.0), None)
+                    .role("button")
+                    .focusable(true)
+                    .label("Close image preview")
+                    .size(34.0, 34.0)
+                    .radius(10.0)
+                    .border(1.0, home_rgba(255.0, 255.0, 255.0, 0.14))
+                    .border_layout()
+                    .fill(home_rgba(20.0, 20.0, 24.0, 0.8))
+                    .center()
+                    .hover(home_rgba(255.0, 255.0, 255.0, 0.12))
+                    .on_press_enter({
+                        let close = close.clone();
+                        move |s: &mut S| close(s)
+                    })
+                    .child(rune::el().size(16.0, 16.0).inert().shape(crate::lucide_x(
+                        16.0,
+                        2.0,
+                        home_ink("#dddddd"),
+                    ))),
+            );
+    };
+    let natural = image
+        .size()
+        .map(|[w, h]| [w as f32, h.max(1) as f32])
+        .unwrap_or([max_w, (max_h * 0.62).min(520.0)]);
+    let picture = rune::el()
+        .key("message-lightbox-image")
+        .pixels_fit(image.pixels(), rune::SurfaceFit::Fit);
+    let preview = rune_kit::Preview::new(
+        move |s: &mut S| &mut s.thread_mut(which).image_zoom,
+        natural,
+        picture,
+    )
+    .on_close({
+        let close = close.clone();
+        move |s: &mut S, _tx: &mut rune::Tx| close(s)
+    })
+    .labels("Zoom out", "Fit image", "Zoom in", "Close image preview");
+    with_kit(|kit| {
+        rune::el()
+            .key("message-lightbox")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .child(
+                rune::el()
+                    .key("message-lightbox-scrim")
+                    .absolute(0.0, 0.0)
+                    .w_full()
+                    .h_full()
+                    .fill(home_rgba(0.0, 0.0, 0.0, 0.82))
+                    .backdrop_blur(10.0),
+            )
+            .child(preview.build(zoom, kit, [window_w, window_h], false))
+    })
 }
 
 /// `MessageBubble.copyMessage`: write the row's raw text and hold the
@@ -3452,6 +3877,7 @@ pub fn open_subagent(
         rows: Vec::new(),
         loading: true,
         error: None,
+        started_ms: crate::clock::now_millis(),
     });
     #[cfg(target_arch = "wasm32")]
     {
@@ -4029,8 +4455,6 @@ fn home_agent_row<S: TranscriptHost + 'static>(
             group = group.child(activity::activity_timeline::<S>(
                 s, which, &r.key, &activity, true, r,
             ));
-        } else if final_text.trim().is_empty() && retry.is_none() {
-            group = group.child(activity::thinking_placeholder(&r.key));
         }
         if let Some(cards) =
             activity::live_delegation_cards::<S>(which, r, &activity, &s.thread(which).hover)
@@ -4103,25 +4527,12 @@ fn home_agent_row<S: TranscriptHost + 'static>(
         }
     }
 
-    if live && r.accum.is_none() {
-        // Legacy/demo live row (no accumulator): keep the 3-dot typing
-        // bounce under the visible body, as `canvas-bubble-typing` does.
-        let mut dots = row()
-            .key(format!("{}-typing", r.key))
-            .items_center()
-            .gap(3.0)
-            .pt(4.0);
-        for (n, delay) in [0.0, 0.14, 0.28].into_iter().enumerate() {
-            dots = dots.child(
-                rune::el()
-                    .key(format!("{}-typing-{n}", r.key))
-                    .size(3.0, 3.0)
-                    .radius(1.5)
-                    .fill(home_ink("#9b9ba5"))
-                    .looping(rune::LoopSpec::opacity(1.1, delay, 0.35, 1.0)),
-            );
-        }
-        group = group.child(dots);
+    // One status lane for the whole live turn: radar + Working / Thinking /
+    // Waiting for output / Delegating agent / Retrying / Compacting, with a
+    // paint-only shimmer. Legacy demo rows without an accumulator get
+    // "Working" too.
+    if streaming || live {
+        group = group.child(activity::live_status_lane(r));
     }
 
     if !streaming {
@@ -5354,7 +5765,8 @@ fn home_row<S: TranscriptHost + 'static>(
         // Seen bookkeeping runs once for the whole visible range on the list.
         group = group.transition(entrance);
     }
-    root.child(group)
+    let rect = s.thread(which).scroll_place.row(&r.key);
+    root.child(group).drawn_rect_into(&rect)
 }
 
 /// One-line preview for the rail card: collapse whitespace and clip.
@@ -5601,6 +6013,160 @@ fn subagent_composer<S: TranscriptHost + 'static>(s: &RuneTranscriptState, chat:
                     .child(rune::el().size(13.0, 13.0).inert().shape(glyph)),
             ),
     )
+}
+
+/// A quiet status strip above a subagent's composer, like upstream's
+/// `subagent-bar`: run state, elapsed time, agent and the way back. The
+/// header still owns the breadcrumb and close button; this fills the slot a
+/// heavy "Session aborted" divider used to dominate.
+fn subagent_status_line<S: TranscriptHost + 'static>(
+    s: &RuneTranscriptState,
+    drill: &SubagentDrill,
+    chat: Option<Thread>,
+    which: Thread,
+) -> El {
+    let child_rows: &[RowData] = chat
+        .map(|chat| s.thread(chat).rows.as_slice())
+        .filter(|rows| !rows.is_empty())
+        .unwrap_or(&drill.rows);
+    let running = drill.loading || chat.is_some_and(|chat| s.thread(chat).live);
+    let status = if drill.loading {
+        "Opening"
+    } else if drill.error.is_some() {
+        "Unavailable"
+    } else if running {
+        "Running"
+    } else if child_rows.iter().any(|row| row.stopped) {
+        "Interrupted"
+    } else if child_rows.is_empty() {
+        "No transcript"
+    } else {
+        "Completed"
+    };
+    let color = match status {
+        "Running" | "Opening" => home_ink("#e4e4e7"),
+        "Unavailable" => home_ink("#fca5a5"),
+        "Interrupted" => home_ink("#e4c46a"),
+        "Completed" => home_ink("#86efac"),
+        _ => home_ink("#8d8d96"),
+    };
+    let mark = match status {
+        "Opening" | "Running" => rune::el()
+            .key("subagent-status-dot")
+            .size(6.0, 6.0)
+            .radius(3.0)
+            .fill(color)
+            .looping(rune::LoopSpec::opacity(1.6, 0.0, 0.55, 1.0)),
+        "Unavailable" => rune::el()
+            .size(11.0, 11.0)
+            .inert()
+            .shape(crate::lucide_x(11.0, 2.0, color)),
+        "Interrupted" => rune::el()
+            .size(11.0, 11.0)
+            .center()
+            .inert()
+            .child(crate::lucide_square_filled(11.0, color)),
+        "Completed" => rune::el()
+            .size(11.0, 11.0)
+            .inert()
+            .shape(crate::lucide_check(11.0, 2.0, color)),
+        _ => rune::el()
+            .key("subagent-status-dot")
+            .size(6.0, 6.0)
+            .radius(3.0)
+            .fill(color),
+    };
+    let duration = child_rows.iter().rev().find_map(|row| {
+        (!row.duration.is_empty() && row.duration != "active").then(|| row.duration.clone())
+    });
+    let elapsed = if running {
+        live_elapsed(drill.started_ms)
+    } else {
+        duration.unwrap_or_else(|| live_elapsed(drill.started_ms))
+    };
+    let agent = child_rows
+        .iter()
+        .rev()
+        .find_map(|row| (!row.agent_name.trim().is_empty()).then(|| row.agent_name.clone()))
+        .or_else(|| (!drill.label.trim().is_empty()).then(|| drill.label.clone()))
+        .unwrap_or_else(|| "Subagent".to_string());
+    let mut bar = row()
+        .key("subagent-status-bar")
+        .w_full()
+        .h(28.0)
+        .items_center()
+        .gap(7.0)
+        .px(2.0)
+        .pb(5.0)
+        .child(mark)
+        .child(
+            text(status.to_string())
+                .font(rune::tok::TextStyle::new(11.5, 500.0))
+                .color(color),
+        );
+    if !elapsed.is_empty() {
+        bar = bar
+            .child(
+                text("·".to_string())
+                    .font(rune::tok::TextStyle::new(11.0, 400.0))
+                    .color(home_ink("#5f5f68")),
+            )
+            .child(
+                text(elapsed)
+                    .font({
+                        let mut style = rune::tok::TextStyle::new(10.5, 400.0).mono();
+                        style.line_height = 14.0;
+                        style
+                    })
+                    .color(home_ink("#8d8d96")),
+            );
+    }
+    let model = chat
+        .map(|chat| s.thread(chat).model.clone())
+        .filter(|model| !model.trim().is_empty() && model != "Automatic Fallback");
+    let who = match model {
+        Some(model) => format!("{agent} · {model}"),
+        None => agent,
+    };
+    bar.child(rune::spacer())
+        .child(
+            text(who)
+                .max_w(170.0)
+                .truncate()
+                .shrink()
+                .min_w(0.0)
+                .font(rune::tok::TextStyle::new(11.0, 400.0))
+                .color(home_ink("#8d8d96")),
+        )
+        .child(
+            text("Main session".to_string())
+                .key("subagent-status-back")
+                .role("button")
+                .focusable(true)
+                .label("Back to main session")
+                .font(rune::tok::TextStyle::new(10.5, 500.0))
+                .color(home_ink("#b9bcc4"))
+                .px(5.0)
+                .py(3.0)
+                .radius(5.0)
+                .hover(home_rgba(255.0, 255.0, 255.0, 0.08))
+                .on_press_enter(move |s: &mut S| close_subagent(s.thread_mut(which))),
+        )
+}
+
+/// "12s", "1m 05s", "1h 02m" from the drill's open time.
+fn live_elapsed(started_ms: u64) -> String {
+    if started_ms == 0 {
+        return String::new();
+    }
+    let seconds = crate::clock::now_millis()
+        .saturating_sub(started_ms)
+        .saturating_div(1000);
+    match seconds {
+        0..60 => format!("{seconds}s"),
+        60..3600 => format!("{}m {:02}s", seconds / 60, seconds % 60),
+        _ => format!("{}h {:02}m", seconds / 3600, seconds % 3600 / 60),
+    }
 }
 
 /// Rows shown in a drill: the live child card thread wins (it streams and
@@ -5891,6 +6457,7 @@ fn subagent_drill_view<S: TranscriptHost + crate::settings::SettingsHost + 'stat
             .px(12.0)
             .pt(8.0)
             .pb(10.0)
+            .child(subagent_status_line::<S>(s, drill, Some(chat), which))
             .child(subagent_composer::<S>(s, chat)),
         None => col()
             .key("subagent-view-dock")
@@ -5898,11 +6465,15 @@ fn subagent_drill_view<S: TranscriptHost + crate::settings::SettingsHost + 'stat
             .border_sides([0.0, 1.0, 0.0, 0.0], home_rgba(255.0, 255.0, 255.0, 0.07))
             .border_layout()
             .fill(home_ink("#0b0b0b"))
+            .px(12.0)
+            .pt(8.0)
+            .pb(10.0)
+            .child(subagent_status_line::<S>(s, drill, None, which))
             .child(
                 text("This child session cannot be messaged from here.".to_string())
                     .key("subagent-view-nodock")
-                    .px(16.0)
-                    .py(12.0)
+                    .px(4.0)
+                    .py(6.0)
                     .font(rune::tok::TextStyle::new(11.0, 400.0))
                     .color(home_ink("#777982")),
             ),
@@ -6286,11 +6857,13 @@ fn transcript_body_with<S: TranscriptHost + crate::settings::SettingsHost + 'sta
                                 ),
                         )
                         .child(bubble);
-                    if r.role == "user" {
+                    let rect = s.thread(which).scroll_place.row(&r.key);
+                    let message = if r.role == "user" {
                         message.justify_end()
                     } else {
                         message
-                    }
+                    };
+                    message.drawn_rect_into(&rect)
                 },
             )
             // Skip the per-row key calls when the key sequence cannot have
@@ -6319,12 +6892,25 @@ fn transcript_body_with<S: TranscriptHost + crate::settings::SettingsHost + 'sta
             // made long chats stutter while scrolling.
             .on_visible_rows(move |s: &mut S, range| {
                 let t = s.thread_mut(which);
+                t.scroll_place.shown(
+                    range
+                        .clone()
+                        .filter_map(|i| t.rows.get(i).map(|row| row.key.as_str())),
+                );
+                // The bottom's own callback and the scroll offset are the
+                // authority; this is the fallback for frames where the
+                // visible window ends before the last row.
+                if range.end < t.rows.len() {
+                    t.scroll_place.at_end = false;
+                    t.scroll_place.at_end_live.set(0.0);
+                }
                 for i in range {
                     let Some(row) = t.rows.get(i) else { continue };
                     if !t.seen_rows.contains(&row.key) {
                         t.seen_rows.insert(row.key.clone());
                     }
                 }
+                t.scroll_place.capture();
                 false
             })
     };
@@ -6332,19 +6918,58 @@ fn transcript_body_with<S: TranscriptHost + crate::settings::SettingsHost + 'sta
     // free space between title and composer instead of pushing the composer
     // off-screen (an `h_full` viewport in an auto-height column does that).
     let pill = s.scroll_pill.clone();
+    let end_live = s.scroll_place.at_end_live.clone();
     let viewport = col()
         .key("transcript-viewport")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .scroll(ScrollSpec { stick_bottom: true })
+        // While a saved place is landing, do not stick to the bottom: the
+        // restore puts the row where the reader left it, and only reaching
+        // the end again resumes following.
+        .scroll(ScrollSpec {
+            stick_bottom: !s.scroll_place.restoring,
+        })
         .on_scroll_offset(move |at| {
             // The reference UI shows the pill past 120pt from the bottom; fade it in
             // over the following 40pt so it never pops.
             let distance = (at.max[1] - at.offset[1]).max(0.0);
             pill.set(((distance - 120.0) / 40.0).clamp(0.0, 1.0));
+            // `on_visible_rows` uses this on the same frame: capture() copies
+            // it into the place reader, so a text-only wheel that leaves the
+            // end is not mistaken for following it.
+            end_live.set(if distance <= 1.0 { 1.0 } else { 0.0 });
         })
-        .child(stack);
+        // The place reader: at the end there is no place to remember, and
+        // `on_visible_rows` captures one whenever the window moves.
+        .on_at_bottom_if(move |s: &mut S, at| {
+            let place = &mut s.thread_mut(which).scroll_place;
+            place.at_end = at;
+            place.at_end_live.set(if at { 1.0 } else { 0.0 });
+            if at {
+                place.restoring = false;
+            }
+            false
+        })
+        // Desktop's 20px four-stop bottom mask (`index.css:96-107`). Only
+        // the bottom fades: the top meets the card edge.
+        .scroll_fade(
+            ScrollFade::strength(20.0)
+                .stops(&[(0.25, 0.16), (0.5, 0.5), (0.75, 0.84)])
+                .end_only(),
+        )
+        .drawn_rect_into(&s.scroll_place.viewport)
+        .child(stack)
+        // Chromium's 8pt gutter bar: a 4pt pill that shows while the pointer
+        // is over the transcript. It wraps the viewport *after* its stack, so
+        // the virtual rows still see the scroll ancestor Rune requires.
+        .scroll_bar_styled(
+            ScrollBarStyle::native(
+                home_rgba(255.0, 255.0, 255.0, 0.10),
+                home_rgba(255.0, 255.0, 255.0, 0.28),
+            )
+            .inside(),
+        );
     let mut root = col()
         .key("stark-transcript")
         .w_full()
@@ -6407,13 +7032,16 @@ fn transcript_body_with<S: TranscriptHost + crate::settings::SettingsHost + 'sta
     if let Some(rail) = conversation_rail::<S>(s, which) {
         view = view.child(rail);
     }
-    // Jump-to-latest pill (`.scroll-bottom-pill`). Always mounted with a
-    // live opacity so parity captures at the bottom stay byte-identical.
+    // Jump-to-latest lane (opencode-rune `jump-lane`): a reserved row under
+    // the viewport, above the composer, so the pill never covers the last
+    // message. The lane keeps its height while the pill is hidden, so the
+    // transcript does not jump when it fades in.
     view = view.child(
         row()
-            .key("scroll-pill-row")
+            .key("jump-lane")
             .w_full()
-            .pin(Some(0.0), None, Some(0.0), Some(14.0))
+            .h(40.0)
+            .items_center()
             .justify_center()
             .child(
                 row()
@@ -6572,6 +7200,8 @@ fn transcript_body_with<S: TranscriptHost + crate::settings::SettingsHost + 'sta
                 h,
                 &s.workspace_id,
                 &s.chat_id,
+                which,
+                &s.image_zoom,
                 move |s: &mut S| {
                     s.thread_mut(which).attachment_preview = None;
                 },
@@ -6973,6 +7603,21 @@ pub fn set_frame_millis(ms: u64) {
 pub fn drain_run_inbox(s: &mut RuneTranscriptState, clock: f64, tx: &mut rune::Tx) -> bool {
     set_frame_millis((clock.max(0.0) * 1000.0) as u64);
     let mut changed = false;
+    // A canvas tab that opens again lands where it was left. `scroll_key_to`
+    // resolves the virtual row even when the list has not mounted it yet.
+    if let Some((row, at)) = s.scroll_place.take_restore() {
+        if s.rows.iter().any(|message| message.key == row) {
+            tx.scroll_key_to(row, at);
+            changed = true;
+        } else {
+            // The row the reader was on left (rewind, delete): follow the
+            // end again instead of opening a detached empty viewport.
+            s.scroll_place.restoring = false;
+            changed = true;
+        }
+    }
+    // The image preview's zoom/pan glide runs on the app poll, like upstream.
+    changed |= s.image_zoom.poll(clock, tx);
     changed |= crate::settings::poll_settings(&mut s.settings);
     if s.settings.loading || s.settings.busy || s.settings.backup_busy {
         tx.wake_after(std::time::Duration::from_millis(50));
@@ -7378,6 +8023,20 @@ mod tests {
         ] {
             assert!(rt.find(key).is_some(), "{key} mounted");
         }
+        let keys: Vec<String> = rt
+            .elements()
+            .into_iter()
+            .filter_map(|element| element.key)
+            .collect();
+        assert!(
+            keys.iter().any(|key| key.ends_with("-usage-value")),
+            "the usage number is a rolling text node"
+        );
+        assert!(
+            keys.iter()
+                .any(|key| key.starts_with("composer-provider-mark-")),
+            "the provider pill carries a mark"
+        );
     }
 
     #[test]
@@ -7887,6 +8546,8 @@ mod tests {
                 720.0,
                 &s.workspace_id,
                 &s.chat_id,
+                Thread::Main,
+                &s.image_zoom,
                 |s: &mut RuneTranscriptState| {
                     s.attachment_preview = None;
                 },
@@ -8014,13 +8675,37 @@ mod tests {
             Some("img-1")
         );
         assert!(rt.find("message-lightbox").is_some());
-        assert!(rt.find("message-lightbox-close").is_some());
-        let (x, y) = rt.find("message-lightbox-close").unwrap();
+        assert!(rt.find(rune_kit::image_zoom::CLOSE_KEY).is_some());
+        let (x, y) = rt.find(rune_kit::image_zoom::CLOSE_KEY).unwrap();
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.0);
         assert!(rt.state.attachment_preview.is_none());
         assert!(rt.find("message-lightbox").is_none());
+    }
+
+    #[test]
+    #[allow(clippy::redundant_closure)]
+    fn image_zoom_promotes_above_fit_and_returns() {
+        let mut zoom = rune_kit::ImageZoom::new();
+        let kit = rune_kit::Kit::neutral(true);
+        let preview = rune_kit::Preview::new(
+            |zoom: &mut rune_kit::ImageZoom| zoom,
+            [96.0, 72.0],
+            rune::el().key("zoom-test-image").size(96.0, 72.0),
+        );
+        let _ = preview.build(&zoom, &kit, [468.0, 720.0], true);
+        let mut tx = rune::Tx::default();
+        zoom.zoom_in(&mut tx);
+        for i in 0..40 {
+            zoom.poll(i as f64 * 0.02, &mut tx);
+        }
+        assert!(zoom.zoomed(), "zoom-in promotes the image above fit");
+        zoom.fit(&mut tx);
+        for i in 0..40 {
+            zoom.poll(0.8 + i as f64 * 0.02, &mut tx);
+        }
+        assert!(!zoom.zoomed(), "fit returns the image to its frame");
     }
 
     #[test]
@@ -8339,6 +9024,10 @@ mod tests {
         assert!(
             rt.find("subagent-panel-surface").is_some(),
             "drill panel mounted"
+        );
+        assert!(
+            rt.find("subagent-status-bar").is_some(),
+            "subagent status strip mounted above the composer"
         );
     }
 
@@ -8854,6 +9543,90 @@ mod tests {
     }
 
     #[test]
+    fn scrolling_up_records_a_place_for_the_next_open() {
+        let env = Env::new(true, 1.0);
+        let mut s = RuneTranscriptState::screenshot();
+        s.live = false;
+        s.rows = (0..240)
+            .map(|i| RowData {
+                key: format!("place-{i}"),
+                role: if i % 4 == 0 { "user" } else { "agent" },
+                body: format!("Place row {i} body text."),
+                raw_body: format!("Place row {i} body text."),
+                at: format!("2026-11-12T12:{:02}:00Z", i % 60),
+                ..RowData::default()
+            })
+            .collect();
+        s.mark_history_seen();
+        let mut rt = Runtime::new(s, home_test_view, (468.0, 720.0), env);
+        rt.frame(0.0);
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        for _ in 0..8 {
+            rt.wheel(234.0, 360.0, 120.0);
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            rt.state.scroll_place.at_end_live.get() < 0.5,
+            "the scroll offset left the end"
+        );
+        assert!(!rt.state.scroll_place.at_end, "the wheel left the end");
+        assert!(
+            rt.state.scroll_place.last.is_some(),
+            "the first visible row became the saved place"
+        );
+        rt.state.scroll_place.request_restore();
+        assert!(
+            rt.state.scroll_place.take_restore().is_some(),
+            "the saved place is handed to the next open"
+        );
+    }
+
+    #[test]
+    fn live_status_shimmer_does_not_rebuild_the_view() {
+        use crate::stream_accum::{StreamAccum, StreamSegment};
+        use std::cell::Cell;
+
+        let env = Env::new(true, 1.0);
+        let mut s = RuneTranscriptState::screenshot();
+        s.live = false;
+        s.rows = vec![RowData {
+            key: "live-status".to_string(),
+            role: "agent",
+            is_streaming: true,
+            accum: Some(StreamAccum {
+                text: "answer".to_string(),
+                segments: vec![StreamSegment::Text {
+                    text: "answer".to_string(),
+                    agent: None,
+                }],
+                ..StreamAccum::default()
+            }),
+            ..RowData::default()
+        }];
+        s.mark_history_seen();
+        let mut rt = Runtime::new(s, home_test_view, (468.0, 720.0), env);
+        rt.frame(0.0);
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            rt.find("live-status-status-lane").is_some(),
+            "the radar/shimmer lane mounted"
+        );
+        TRANSCRIPT_VIEW_BUILDS.with(|count| count.set(0));
+        for _ in 0..12 {
+            rt.frame(1.0 / 60.0);
+        }
+        let builds = TRANSCRIPT_VIEW_BUILDS.with(Cell::get);
+        assert_eq!(
+            builds, 0,
+            "radar and shimmer loops must paint, not rebuild the view"
+        );
+    }
+
+    #[test]
     fn a_new_user_row_slides_in_once_and_never_replays_on_remount() {
         let env = Env::new(true, 1.0);
         let mut s = RuneTranscriptState::screenshot();
@@ -9322,5 +10095,44 @@ mod tests {
                 .any(|row| row.role == "error" && row.body.contains("Lost the run feed")),
             "a dropped feed must surface an error, not a completed answer"
         );
+    }
+}
+
+#[cfg(test)]
+mod scroll_place_tests {
+    use super::ScrollPlace;
+
+    #[test]
+    fn place_is_the_first_row_under_the_viewport_top() {
+        let mut p = ScrollPlace::default();
+        p.viewport.set([0.0, 100.0, 0.0, 400.0]);
+        p.row("a").set([0.0, 0.0, 0.0, 80.0]);
+        p.row("b").set([0.0, 80.0, 0.0, 80.0]);
+        p.visible
+            .borrow_mut()
+            .extend(["a".to_string(), "b".to_string()]);
+        p.at_end = false;
+        assert_eq!(p.place(), Some(("b".to_string(), -20.0)));
+    }
+
+    #[test]
+    fn at_end_has_no_place_and_restore_copies_the_last_one() {
+        let mut p = ScrollPlace::default();
+        p.viewport.set([0.0, 100.0, 0.0, 400.0]);
+        p.row("a").set([0.0, 90.0, 0.0, 80.0]);
+        p.visible.borrow_mut().push("a".to_string());
+        p.at_end = false;
+        p.at_end_live.set(0.0);
+        assert_eq!(p.at_end_live.get(), 0.0, "end live is not at the end");
+        assert_eq!(
+            p.place(),
+            Some(("a".to_string(), -10.0)),
+            "place before capture"
+        );
+        p.capture();
+        assert_eq!(p.last, Some(("a".to_string(), -10.0)));
+        p.request_restore();
+        assert_eq!(p.take_restore(), Some(("a".to_string(), -10.0)));
+        assert!(p.take_restore().is_none());
     }
 }

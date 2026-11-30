@@ -329,6 +329,19 @@ pub struct ShellState {
     pub audio_rev: u64,
     /// Native Stark Island, tray, shortcuts and background presence.
     pub presence: crate::presence::PresenceState,
+    /// A cloud handoff waiting for the backend switch to finish, then opening
+    /// its chat or group project.
+    pending_cloud_open: Option<PendingCloudOpen>,
+    /// Run identity already attached per chat. Prevents reattaching the same
+    /// run every poll while the active-run endpoint catches up.
+    attached_runs: std::collections::HashMap<String, String>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingCloudOpen {
+    open: crate::cloud::CloudOpen,
+    profile: String,
+    since: f64,
 }
 
 impl Default for ShellState {
@@ -364,6 +377,8 @@ impl Default for ShellState {
             audio_owner: "main".to_string(),
             audio_rev: 0,
             presence: crate::presence::PresenceState::default(),
+            pending_cloud_open: None,
+            attached_runs: std::collections::HashMap::new(),
         }
     }
 }
@@ -1671,6 +1686,8 @@ fn active_chat_sheets(s: &ShellState) -> Vec<El> {
             h,
             &t.workspace_id,
             &t.chat_id,
+            Thread::Open,
+            &t.image_zoom,
             |s: &mut ShellState| {
                 s.thread_mut(Thread::Open).attachment_preview = None;
             },
@@ -2079,6 +2096,8 @@ pub fn shell_view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
             h,
             &s.transcript.workspace_id,
             &s.transcript.chat_id,
+            Thread::Main,
+            &s.transcript.image_zoom,
             |s: &mut ShellState| {
                 s.transcript.attachment_preview = None;
             },
@@ -2681,8 +2700,28 @@ pub fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
         tx.quit();
         return true;
     }
+    if let Some((workspace_id, chat_id)) = crate::cloud::take_panel_request() {
+        s.cloud.workspace_id = workspace_id;
+        s.cloud.chat_id = chat_id;
+        s.cloud.kind = crate::cloud::CloudKind::Chat;
+        s.canvas.rail = RailTab::Cloud;
+        s.panel_open = true;
+        crate::cloud::refresh_board(&mut s.cloud);
+        changed = true;
+    }
+    if let Some(group_id) = crate::cloud::take_group_request() {
+        s.cloud.group_id = group_id;
+        s.cloud.kind = crate::cloud::CloudKind::Group;
+        s.canvas.rail = RailTab::Cloud;
+        s.panel_open = true;
+        crate::cloud::refresh_board(&mut s.cloud);
+        changed = true;
+    }
     changed |= poll_cloud_state(&mut s.cloud, clock);
+    changed |= poll_cloud_target(s, clock);
+    changed |= poll_composer_cloud(s, clock);
     changed |= poll_chats(s, clock);
+    changed |= poll_attached_run(s);
     // Async results arrive on channels, not on input: keep polling until
     // every in-flight fetch has landed (otherwise a quiet screen can sit on
     // stale state until the next click).
@@ -3148,6 +3187,57 @@ fn poll_chats(s: &mut ShellState, clock: f64) -> bool {
     changed
 }
 
+/// Follow an already-running chat after it was opened (the cloud case: the run
+/// was started by the VPS handoff before this desktop switched backends).
+fn poll_attached_run(s: &mut ShellState) -> bool {
+    let Some(run) = s.chats.active_run.clone().filter(|run| run.running) else {
+        return false;
+    };
+    if run.chat_id.trim().is_empty() {
+        return false;
+    }
+    let stamp = if run.started_at.trim().is_empty() {
+        run.chat_id.clone()
+    } else {
+        run.started_at.clone()
+    };
+    if s.attached_runs.get(&run.chat_id) == Some(&stamp) {
+        return false;
+    }
+    let mut changed = false;
+    let mut attach = |thread: &mut RuneTranscriptState| {
+        if !thread.live && thread.inbox.is_none() {
+            changed |= crate::rune_transcript::attach_live_run(thread);
+        }
+    };
+    if s.transcript.chat_id == run.chat_id
+        && s.canvas
+            .hydrated_chats
+            .contains(&format!("{}:{}", s.transcript.workspace_id, run.chat_id))
+    {
+        attach(&mut s.transcript);
+    }
+    if s.personal.chat_id == run.chat_id
+        && s.canvas
+            .hydrated_chats
+            .contains(&format!("{}:{}", s.personal.workspace_id, run.chat_id))
+    {
+        attach(&mut s.personal);
+    }
+    for key in s.canvas.open_tabs.clone() {
+        if !key.ends_with(&format!(":{}", run.chat_id)) || !s.canvas.hydrated_chats.contains(&key) {
+            continue;
+        }
+        let card = format!("chat:{key}");
+        let thread = s.canvas.thread_mut(&card);
+        attach(thread);
+    }
+    if changed {
+        s.attached_runs.insert(run.chat_id, stamp);
+    }
+    changed
+}
+
 /// Map `/api/runs/active` to the open tab carrying the dot.
 fn sync_running_tab(s: &mut ShellState) -> bool {
     let running = s.canvas.running_tab_for(s.chats.active_run.as_ref());
@@ -3357,6 +3447,8 @@ fn init_shell() -> ShellState {
     // built, so their default endpoints point at the selected backend.
     let active = crate::servers::active_profile();
     crate::rune_transcript::set_api_endpoint(&active.host, active.port);
+    crate::transport::set_api_token(&active.token);
+    crate::transport::set_remote_backend(!active.token.trim().is_empty());
     // The real app entry (native window and browser) loads live chats; unit
     // tests construct `ShellState::default()` and stay offline.
     let mut shell = ShellState::default();
@@ -3378,6 +3470,157 @@ fn init_shell() -> ShellState {
     shell
 }
 
+/// Apply a cloud connection: add/update the backend profile, health-check it,
+/// then let the normal server switch reset the app. The pending open survives
+/// the reset so the imported chat or board opens once the new snapshot lands.
+fn activate_cloud_target(
+    s: &mut ShellState,
+    target: &crate::cloud::CloudConnect,
+    open: crate::cloud::CloudOpen,
+    clock: f64,
+) {
+    if target.host.trim().is_empty() {
+        s.cloud.error = Some("The cloud target has no host.".to_string());
+        return;
+    }
+    let name = format!("Cloud {}", target.host);
+    let id = crate::servers::upsert_remote(
+        &mut s.servers,
+        &name,
+        &target.host,
+        target.port,
+        &target.token,
+    );
+    s.pending_cloud_open = Some(PendingCloudOpen {
+        open,
+        profile: id.clone(),
+        since: clock,
+    });
+    s.cloud.config_note = Some("Cloud backend saved.".to_string());
+    crate::servers::use_profile(&mut s.servers, &id);
+}
+
+fn open_cloud_here(s: &mut ShellState, open: &crate::cloud::CloudOpen, clock: f64) -> bool {
+    match open.kind.as_str() {
+        "group" => {
+            if open.group_id.trim().is_empty() {
+                s.cloud.error = Some("This handoff has no group id.".to_string());
+                return false;
+            }
+            s.canvas.rail = RailTab::Group;
+            s.panel_open = true;
+            s.canvas.projects.group.pending_open = Some(open.group_id.clone());
+            true
+        }
+        "chat" => {
+            if open.workspace_id.trim().is_empty() || open.chat_id.trim().is_empty() {
+                s.cloud.error = Some("This handoff has no chat id.".to_string());
+                return false;
+            }
+            if !s
+                .canvas
+                .chat_rows
+                .iter()
+                .any(|row| row.workspace_id == open.workspace_id && row.id == open.chat_id)
+            {
+                s.pending_cloud_open = Some(PendingCloudOpen {
+                    open: open.clone(),
+                    profile: s.servers.active.clone(),
+                    since: clock,
+                });
+                return false;
+            }
+            s.canvas.rail = RailTab::Chats;
+            s.panel_open = true;
+            s.canvas.open_chat_row(&open.workspace_id, &open.chat_id);
+            true
+        }
+        _ => {
+            s.canvas.rail = RailTab::Chats;
+            s.panel_open = true;
+            true
+        }
+    }
+}
+
+fn poll_composer_cloud(s: &mut ShellState, clock: f64) -> bool {
+    let mut changed = false;
+    while let Some(item) = crate::cloud::take_composer_result() {
+        match item.result {
+            Ok((target, open)) => {
+                s.cloud.notice = Some(format!(
+                    "Moved this chat to {}. Continuing there…",
+                    target.url
+                ));
+                activate_cloud_target(s, &target, open, clock);
+            }
+            Err(message) => {
+                s.cloud.error = Some(message);
+                s.cloud.task_edit = rune::TextEdit::new(item.task);
+                s.cloud.workspace_id = item.workspace_id;
+                s.cloud.chat_id = item.chat_id;
+                s.canvas.rail = RailTab::Cloud;
+                s.panel_open = true;
+            }
+        }
+        changed = true;
+    }
+    changed
+}
+
+fn poll_cloud_target(s: &mut ShellState, clock: f64) -> bool {
+    let mut changed = false;
+    if let Some(open) = s.cloud.take_requested_open() {
+        changed |= open_cloud_here(s, &open, clock);
+    }
+    if let Some(target) = s.cloud.take_pending_connect() {
+        activate_cloud_target(s, &target.0, target.1, clock);
+        changed = true;
+    }
+    let Some(pending) = s.pending_cloud_open.clone() else {
+        return changed;
+    };
+    if clock - pending.since > 30.0 {
+        s.pending_cloud_open = None;
+        s.cloud.error = Some(
+            "The cloud backend did not load the handoff in time. Open Cloud and try again."
+                .to_string(),
+        );
+        return true;
+    }
+    if s.servers.active != pending.profile || s.servers.testing.is_some() {
+        return changed;
+    }
+    match pending.open.kind.as_str() {
+        "group" => {
+            s.pending_cloud_open = None;
+            s.canvas.rail = RailTab::Group;
+            s.panel_open = true;
+            s.canvas.projects.group.pending_open = Some(pending.open.group_id.clone());
+            changed = true;
+        }
+        "chat" => {
+            if s.canvas.chat_rows.iter().any(|row| {
+                row.workspace_id == pending.open.workspace_id && row.id == pending.open.chat_id
+            }) {
+                s.pending_cloud_open = None;
+                s.canvas.rail = RailTab::Chats;
+                s.panel_open = true;
+                s.canvas
+                    .open_chat_row(&pending.open.workspace_id, &pending.open.chat_id);
+                changed = true;
+            }
+        }
+        _ => {
+            s.pending_cloud_open = None;
+            s.canvas.rail = RailTab::Chats;
+            s.panel_open = true;
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Move every default endpoint and server-owned surface onto `profile`.
 /// Chats, open tabs, cards, projects, agents, terminal and browser belong to
 /// the old backend, so they are dropped before the new snapshot lands.
@@ -3385,6 +3628,8 @@ fn apply_server(s: &mut ShellState, profile: &crate::servers::ServerProfile) {
     let host = profile.host.clone();
     let port = profile.port;
     crate::rune_transcript::set_api_endpoint(&host, port);
+    crate::transport::set_api_token(&profile.token);
+    crate::transport::set_remote_backend(!profile.token.trim().is_empty());
     // Capture workers upload to the old endpoint; stop them before their
     // state is dropped. The web presence has no native screen share.
     #[cfg(not(target_arch = "wasm32"))]
@@ -3425,6 +3670,7 @@ fn apply_server(s: &mut ShellState, profile: &crate::servers::ServerProfile) {
     s.servers.open = false;
     s.palette.close();
     s.find.close();
+    s.attached_runs.clear();
     crate::chats::refresh(&mut s.chats);
 }
 
@@ -3435,6 +3681,51 @@ fn apply_home(s: &mut ShellState) {
 
 fn apply_panel_cloud(s: &mut ShellState) {
     s.canvas.rail = RailTab::Cloud;
+    s.panel_open = true;
+    s.cloud.status = Some(crate::cloud::CloudStatus {
+        origin: "desk".to_string(),
+        cap: 10,
+        configured: true,
+        cloud_host: "100.64.0.10:8123".to_string(),
+        has_token: true,
+        source: "config".to_string(),
+        url: "http://100.64.0.10:8123".to_string(),
+        runs: Vec::new(),
+        ..crate::cloud::CloudStatus::default()
+    });
+    s.cloud.workspaces = vec![crate::cloud::WorkspaceEntry {
+        id: "ws-demo".to_string(),
+        name: "game".to_string(),
+    }];
+    s.cloud.workspace_id = "ws-demo".to_string();
+    s.cloud.chats = vec![crate::cloud::ChatEntry {
+        id: "chat-demo".to_string(),
+        title: "Polish the game".to_string(),
+    }];
+    s.cloud.groups = vec![crate::cloud::GroupEntry {
+        id: "polish-the-game".to_string(),
+        title: "Polish the game".to_string(),
+        status: "paused".to_string(),
+        workspace_path: "D:/MyProject/Bet".to_string(),
+        active_item: String::new(),
+    }];
+    s.cloud.handoffs = vec![crate::cloud::CloudHandoff {
+        id: "handoff-demo".to_string(),
+        kind: "chat".to_string(),
+        title: "Polish the game".to_string(),
+        chat_id: "chat-demo".to_string(),
+        workspace_id: "ws-demo".to_string(),
+        branch: "cloud/polish-the-game-abc123".to_string(),
+        task: "finish the failing tests".to_string(),
+        status: "sent".to_string(),
+        origin: "desk".to_string(),
+        package: "handoff-demo.zip".to_string(),
+        note: "Sent. Open the cloud backend to continue this chat.".to_string(),
+        chats: 1,
+        workspace_mode: "git-bundle".to_string(),
+        updated: "2026-12-01T09:00:00Z".to_string(),
+        ..crate::cloud::CloudHandoff::default()
+    }];
 }
 
 fn open_demo_sheet(s: &mut ShellState, stream: bool) {
@@ -3664,6 +3955,7 @@ fn apply_servers(s: &mut ShellState) {
         name: "VPS".to_string(),
         host: "10.0.0.5".to_string(),
         port: 8124,
+        token: String::new(),
     };
     s.servers.profiles = vec![local, vps];
     s.servers.active = "local".to_string();
@@ -4724,6 +5016,100 @@ mod tests {
         ] {
             assert!(rt.find(key).is_some(), "{key} mounted");
         }
+    }
+
+    #[test]
+    fn cloud_panel_request_focuses_the_selected_chat() {
+        let env = Env::new(true, 1.0);
+        let mut state = ShellState::default();
+        state.cloud.auto = false;
+        crate::cloud::request_cloud_panel("_general", "chat-42");
+        let mut rt = Runtime::new(state, shell_view, (1280.0, 900.0), env);
+        rt.update(|s, tx| {
+            shell_poll(s, 0.0, tx);
+        });
+        assert_eq!(rt.state.cloud.workspace_id, "_general");
+        assert_eq!(rt.state.cloud.chat_id, "chat-42");
+        assert_eq!(rt.state.canvas.rail, RailTab::Cloud);
+    }
+
+    #[test]
+    fn cloud_switch_saves_the_token_and_applies_the_backend() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for _ in 0..40 {
+                let (mut sock, _) = match listener.accept() {
+                    Ok(pair) => pair,
+                    Err(_) => break,
+                };
+                let mut buf = [0u8; 4096];
+                let mut raw = Vec::new();
+                while let Ok(n) = sock.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&raw);
+                let body = if head.contains("/api/health") {
+                    r#"{"ok":true,"origin":"vps"}"#.to_string()
+                } else {
+                    "{}".to_string()
+                };
+                let _ = sock.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        let env = Env::new(true, 1.0);
+        let mut state = ShellState::default();
+        state.cloud.auto = false;
+        state.cloud.pending_connect = Some((
+            crate::cloud::CloudConnect {
+                url: format!("http://127.0.0.1:{port}"),
+                host: "127.0.0.1".to_string(),
+                port,
+                token: "cloud-token".to_string(),
+                source: "config".to_string(),
+            },
+            crate::cloud::CloudOpen {
+                kind: "workspace".to_string(),
+                ..crate::cloud::CloudOpen::default()
+            },
+        ));
+        let mut rt = Runtime::new(state, shell_view, (1280.0, 900.0), env);
+        let mut waited = 0;
+        while rt.state.servers.active == "local" && waited < 500 {
+            rt.update(|s, tx| {
+                shell_poll(s, 0.0, tx);
+            });
+            if rt.state.servers.active == "local" {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                waited += 1;
+            }
+        }
+        let active = rt.state.servers.active.clone();
+        assert_ne!(active, "local", "cloud profile became active");
+        let profile = rt
+            .state
+            .servers
+            .profiles
+            .iter()
+            .find(|profile| profile.id == active)
+            .expect("cloud profile");
+        assert_eq!(profile.port, port);
+        assert_eq!(profile.token, "cloud-token");
+        assert!(rt.state.pending_cloud_open.is_none());
     }
 
     #[test]

@@ -1064,6 +1064,7 @@ impl CanvasState {
     fn sync_active_card(&mut self, preserve_local: bool) {
         let want = format!("chat:{}", self.active_tab);
         let keep = preserve_local && self.card(&self.active_id).is_some();
+        let old = self.active_id.clone();
         self.active_id = if keep {
             self.active_id.clone()
         } else if self.card(&want).is_some() {
@@ -1071,6 +1072,10 @@ impl CanvasState {
         } else {
             self.sessions.order.first().cloned().unwrap_or_default()
         };
+        if old != self.active_id {
+            let active = self.active_id.clone();
+            self.request_scroll_restore(&active);
+        }
         self.sessions.sheet = if self.active_id.is_empty() {
             None
         } else {
@@ -1376,12 +1381,22 @@ impl CanvasState {
         self.cam_auto = false;
     }
 
+    /// Ask `id`'s thread to land its saved reading place on the next poll.
+    fn request_scroll_restore(&mut self, id: &str) {
+        if let Some(thread) = self.sessions.threads.get_mut(id) {
+            thread.scroll_place.request_restore();
+        }
+    }
+
     /// Select a session: active row + camera focus + home chat overlay.
     /// Selecting a spawned child auto-expands its parent group so the top
     /// bar never hides the active tab.
     pub fn select_card(&mut self, id: &str) {
         if self.card(id).is_none() {
             return;
+        }
+        if self.active_id != id {
+            self.request_scroll_restore(id);
         }
         self.active_id = id.to_string();
         self.ensure_tab_group_for(id);
@@ -1904,6 +1919,8 @@ impl CanvasState {
                 .or_else(|| self.sessions.order.first().cloned())
                 .or_else(|| self.cards.first().map(|c| c.id.clone()))
                 .unwrap_or_default();
+            let active = self.active_id.clone();
+            self.request_scroll_restore(&active);
         }
         // An expanded group whose parent closed (or emptied) collapses.
         if let Some(expanded) = self.sessions.expanded_tab_group.clone() {
@@ -4886,6 +4903,7 @@ fn sidebar_actions<S: CanvasHost + 'static>(
     if running {
         cloud_icon = cloud_icon.looping(rune::LoopSpec::opacity(2.0, 0.0, 0.5, 1.0));
     }
+    let cloud_sid = sid.to_string();
     cluster = cluster.child(
         rune::el()
             .key(format!("side-{card_id}-cloud"))
@@ -4905,9 +4923,14 @@ fn sidebar_actions<S: CanvasHost + 'static>(
             } else {
                 ink("#3f3f46")
             })
-            // Cloud pages are out of scope for the chats-only shell; the
-            // button still takes the press so it never opens the row.
-            .on_press_enter(|_: &mut S| {})
+            // Open the Cloud panel with this chat selected. The panel owns the
+            // send form, target settings, and handoff queue.
+            .on_press_enter(move |_: &mut S| {
+                let (workspace_id, chat_id) = cloud_sid
+                    .split_once(':')
+                    .unwrap_or(("", cloud_sid.as_str()));
+                crate::cloud::request_cloud_panel(workspace_id, chat_id);
+            })
             .child(cloud_icon),
     );
     let pin_sid = sid.to_string();

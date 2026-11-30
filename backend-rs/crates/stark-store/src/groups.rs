@@ -22,6 +22,11 @@ impl GroupStore {
         Self { root: root.into() }
     }
 
+    /// Root folder that holds every project (`<root>/<project_id>`).
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub fn default_root() -> Self {
         // One portable data root: group projects live inside the harness root
         // (`<harness>/.deep_agents/groups`) so a backup/import carries them.
@@ -1296,6 +1301,27 @@ impl GroupStore {
             released += 1;
         }
         Ok(released)
+    }
+
+    /// Every chat id referenced by the project's run history (worker chats),
+    /// plus the origin chat. Used by cloud handoffs so the receiving machine
+    /// can open the same worker transcripts.
+    pub async fn cloud_chat_ids(&self, project_id: &str) -> Result<Vec<String>, String> {
+        validate_id(project_id)?;
+        let pool = open_pool(&self.root.join(project_id), false).await?;
+        let mut ids: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT chat_id FROM group_runs WHERE project_id = ? AND chat_id IS NOT NULL AND chat_id != '' ORDER BY started_at ASC",
+        )
+        .bind(project_id)
+        .fetch_all(&pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        if let Some(origin) = read_origin_chat(&self.root.join(project_id)).await
+            && !ids.contains(&origin)
+        {
+            ids.insert(0, origin);
+        }
+        Ok(ids)
     }
 
     pub async fn active_runs(&self, project_id: &str) -> Result<Vec<Value>, String> {
@@ -3272,6 +3298,187 @@ impl GroupStore {
             .ok_or_else(|| format!("unknown project '{project_id}'"))
     }
 
+    /// Write a consistent snapshot of one project database to `dest`.
+    /// `VACUUM INTO` never copies WAL/SHM sidecars, so the snapshot is safe to
+    /// zip and import on another machine.
+    pub async fn snapshot_db(&self, project_id: &str, dest: &Path) -> Result<(), String> {
+        validate_id(project_id)?;
+        let pool = open_pool(&self.root.join(project_id), false).await?;
+        let _ = tokio::fs::remove_file(dest).await;
+        if let Some(parent) = dest.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        let dest_text = dest.to_string_lossy().replace('\'', "''");
+        let sql = format!("VACUUM INTO '{dest_text}'");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql.as_str()))
+            .execute(&pool)
+            .await
+            .map_err(|error| format!("cannot snapshot project database: {error}"))?;
+        pool.close().await;
+        if !dest.is_file() {
+            return Err("project snapshot was not written".to_string());
+        }
+        Ok(())
+    }
+
+    /// Import a cloud handoff folder as a project.
+    ///
+    /// `source` is a fully extracted project folder containing
+    /// `.gp/state.db`; it is validated before anything is moved into place.
+    /// The work folder is rebased to `workspace_path`, stale leases from the
+    /// sending machine are released, and `start` resumes the board through the
+    /// normal start path.
+    pub async fn import_folder(
+        &self,
+        project_id: &str,
+        source: &Path,
+        workspace_path: &str,
+        start: bool,
+        force: bool,
+    ) -> Result<(), String> {
+        validate_id(project_id)?;
+        if !source.is_dir() {
+            return Err("handoff has no project folder".to_string());
+        }
+        if !source.join(".gp").join("state.db").is_file() {
+            return Err("handoff project has no .gp/state.db".to_string());
+        }
+        let target = self.root.join(project_id);
+        if target.exists() {
+            if !force {
+                return Err(format!("project '{project_id}' already exists"));
+            }
+            self.trash(project_id).await?;
+        }
+        // Validate the untouched source before copying it into the live tree.
+        {
+            let pool = open_pool(source, false).await?;
+            let stored: Option<String> = sqlx::query_scalar("SELECT id FROM projects LIMIT 1")
+                .fetch_optional(&pool)
+                .await
+                .map_err(|error| format!("invalid project database: {error}"))?;
+            let integrity: String = sqlx::query_scalar("PRAGMA quick_check")
+                .fetch_one(&pool)
+                .await
+                .map_err(|error| format!("cannot check project database: {error}"))?;
+            pool.close().await;
+            if stored.as_deref() != Some(project_id) {
+                return Err(format!(
+                    "project id mismatch: package has '{}'",
+                    stored.unwrap_or_default()
+                ));
+            }
+            if !integrity.eq_ignore_ascii_case("ok") {
+                return Err(format!("project database is damaged: {integrity}"));
+            }
+        }
+        tokio::fs::create_dir_all(&self.root)
+            .await
+            .map_err(|error| error.to_string())?;
+        copy_dir(source, &target).await?;
+        if let Err(error) = self
+            .prepare_cloud_import(project_id, workspace_path, start)
+            .await
+        {
+            let _ = tokio::fs::remove_dir_all(&target).await;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Rebase an imported project onto this machine and release any work that
+    /// belonged to the sender. The project stays paused unless `start` is set.
+    pub async fn prepare_cloud_import(
+        &self,
+        project_id: &str,
+        workspace_path: &str,
+        start: bool,
+    ) -> Result<(), String> {
+        validate_id(project_id)?;
+        let path = workspace_path.trim();
+        if path.is_empty() {
+            return Err("imported project has no work folder".to_string());
+        }
+        let absolute = std::path::absolute(Path::new(path))
+            .map_err(|error| format!("invalid workspace path: {error}"))?;
+        if !absolute.is_dir() {
+            return Err(format!(
+                "workspace folder not found: {}",
+                absolute.display()
+            ));
+        }
+        let path_text = absolute.to_string_lossy().to_string();
+        let pool = open_pool(&self.root.join(project_id), false).await?;
+        let timestamp = now();
+        sqlx::query("UPDATE group_runs SET status = 'stopped', finished_at = ?, error = COALESCE(error, 'moved to cloud') WHERE project_id = ? AND status = 'running'")
+            .bind(timestamp)
+            .bind(project_id)
+            .execute(&pool)
+            .await
+            .map_err(|error| error.to_string())?;
+        sqlx::query("UPDATE items SET status = 'todo', lease_owner = NULL, lease_expires = NULL, started_at = NULL, updated_at = ? WHERE project_id = ? AND status = 'doing'")
+            .bind(timestamp)
+            .bind(project_id)
+            .execute(&pool)
+            .await
+            .map_err(|error| error.to_string())?;
+        sqlx::query("UPDATE projects SET workspace_path = ?, status = CASE WHEN status = 'running' THEN 'paused' ELSE status END, halt_reason = CASE WHEN halt_reason = 'workspace missing' THEN NULL ELSE halt_reason END, updated_at = ? WHERE id = ?")
+            .bind(&path_text)
+            .bind(timestamp)
+            .bind(project_id)
+            .execute(&pool)
+            .await
+            .map_err(|error| error.to_string())?;
+        pool.close().await;
+        let origin = self.root.join(project_id).join(".gp").join("origin.json");
+        let mut value = tokio::fs::read_to_string(&origin)
+            .await
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .unwrap_or_else(|| json!({}));
+        if let Some(object) = value.as_object_mut() {
+            object.insert("workspace_path".to_string(), json!(path_text));
+            object.insert("imported_at".to_string(), json!(timestamp));
+        }
+        tokio::fs::write(&origin, format!("{value}\n"))
+            .await
+            .map_err(|error| error.to_string())?;
+        let pool = open_pool(&self.root.join(project_id), false).await?;
+        append_event(
+            &pool,
+            project_id,
+            "project.cloud_imported",
+            "cloud",
+            None,
+            None,
+            json!({"workspace_path": path_text, "start": start}),
+        )
+        .await?;
+        pool.close().await;
+        if start {
+            let pool = open_pool(&self.root.join(project_id), false).await?;
+            let status: Option<String> =
+                sqlx::query_scalar("SELECT status FROM projects WHERE id = ?")
+                    .bind(project_id)
+                    .fetch_optional(&pool)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            pool.close().await;
+            match status.as_deref() {
+                Some("done") => {
+                    self.start_next_cycle(project_id).await?;
+                }
+                Some("running") | Some("planning") | None => {}
+                _ => {
+                    self.start_project(project_id).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub async fn set_workspace_path(&self, project_id: &str, path: &str) -> Result<(), String> {
         let path = path.trim();
         if path.is_empty() {
@@ -4869,6 +5076,39 @@ fn validate_trash_name(folder: &str) -> Result<(), String> {
         || trimmed.chars().any(char::is_control)
     {
         return Err("invalid trash entry".to_string());
+    }
+    Ok(())
+}
+
+async fn copy_dir(source: &Path, target: &Path) -> Result<(), String> {
+    tokio::fs::create_dir_all(target)
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut entries = tokio::fs::read_dir(source)
+        .await
+        .map_err(|error| error.to_string())?;
+    while let Some(entry) = entries
+        .next_entry()
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        let name = entry.file_name();
+        let path = entry.path();
+        let dest = target.join(&name);
+        let file_type = entry.file_type().await.map_err(|error| error.to_string())?;
+        if file_type.is_symlink() {
+            return Err(format!(
+                "project package contains a symlink: {}",
+                path.display()
+            ));
+        }
+        if file_type.is_dir() {
+            Box::pin(copy_dir(&path, &dest)).await?;
+        } else if file_type.is_file() {
+            tokio::fs::copy(&path, &dest)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
     }
     Ok(())
 }

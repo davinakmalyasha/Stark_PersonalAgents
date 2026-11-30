@@ -355,9 +355,57 @@ pub fn is_locked_error(message: &str) -> bool {
     message.contains("401")
 }
 
+/// Native API token for a remote backend profile. `shell::apply_server`
+/// installs the active profile's token; wasm keeps using localStorage below.
+static API_TOKEN: std::sync::OnceLock<std::sync::RwLock<String>> = std::sync::OnceLock::new();
+static REMOTE_BACKEND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_remote_backend(remote: bool) {
+    REMOTE_BACKEND.store(remote, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn is_remote_backend() -> bool {
+    REMOTE_BACKEND.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_api_token(token: &str) {
+    let lock = API_TOKEN.get_or_init(|| std::sync::RwLock::new(String::new()));
+    let token: String = token
+        .trim()
+        .chars()
+        .filter(|character| !character.is_control())
+        .collect();
+    if let Ok(mut guard) = lock.write() {
+        *guard = token;
+    }
+}
+
+pub fn api_token() -> String {
+    let override_token = API_TOKEN
+        .get()
+        .and_then(|lock| lock.read().ok().map(|token| token.clone()))
+        .filter(|token| !token.is_empty());
+    if let Some(token) = override_token {
+        return token;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::env::var("STARK_API_TOKEN")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_default()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        String::new()
+    }
+}
+
 /// Browser pairing state. The phone stores its token in localStorage and
 /// sends `X-API-Token` on every API request; a 401 raises this flag so the
 /// shell can show the pairing gate instead of a dead chat list.
+
 #[cfg(target_arch = "wasm32")]
 pub const PAIRING_TOKEN_KEY: &str = "stark.pairingToken";
 #[cfg(target_arch = "wasm32")]
@@ -1349,8 +1397,15 @@ fn open_response(
         .map_err(|e| e.to_string())?;
     sock.set_write_timeout(Some(Duration::from_secs(10)))
         .map_err(|e| e.to_string())?;
-    let http =
-        format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{headers}Connection: close\r\n\r\n");
+    let token = api_token();
+    let auth = if token.is_empty() {
+        String::new()
+    } else {
+        format!("X-API-Token: {token}\r\n")
+    };
+    let http = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{headers}{auth}Connection: close\r\n\r\n"
+    );
     sock.write_all(http.as_bytes())
         .map_err(|e| format!("write: {e}"))?;
     sock.write_all(body).map_err(|e| format!("write: {e}"))?;

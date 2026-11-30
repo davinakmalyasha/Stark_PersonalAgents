@@ -390,8 +390,9 @@ pub struct ComposerMeta<'a> {
 
 /// Run-target toggle (`radiogroup`): Local active is zinc-on-zinc-800,
 /// Cloud active is sky with a pulsing cloud; inactive sides are dim zinc.
-/// Flipping only re-marks the next prompt (the transfer lands next — sends
-/// behave identically either way, same as the reference UI).
+/// Sending from Cloud hands the chat to the VPS and switches the backend.
+/// Once the app is on a cloud backend the toggle becomes a static badge so a
+/// prompt cannot be handed to the same machine again.
 /// Lucide `CloudOff` / `Cloud` at a 12pt box for the run-target toggle.
 fn cloud_icon(off: bool, color: rune::Color) -> rune::Shape {
     if off {
@@ -406,6 +407,29 @@ fn target_toggle<S: 'static>(
     on_local: impl Fn(&mut S) + 'static,
     on_cloud: impl Fn(&mut S) + 'static,
 ) -> El {
+    if crate::transport::is_remote_backend() {
+        return row()
+            .key("composer-target-cloud-backend")
+            .items_center()
+            .gap(4.0)
+            .px(8.0)
+            .py(6.0)
+            .radius(8.0)
+            .fill(ink("#0c4a6e55"))
+            .border(1.0, ink("#0ea5e955"))
+            .border_layout()
+            .child(
+                rune::el()
+                    .size(12.0, 12.0)
+                    .inert()
+                    .shape(crate::icons::cloud(12.0, ink("#bae6fd"))),
+            )
+            .child(
+                text("Cloud backend".to_string())
+                    .font(rune::tok::TextStyle::new(10.5, 550.0))
+                    .color(ink("#bae6fd")),
+            );
+    }
     let cloud_active = target == "cloud";
     let mut cloud = rune::el()
         .key("composer-target-cloud-icon")
@@ -523,6 +547,7 @@ fn ring_fill(cx: f32, cy: f32, r_in: f32, r_out: f32) -> Vec<[f32; 2]> {
 /// into a 29pt box inset 1pt, so the drawn radius is 11.6 and the stroke
 /// 2.175. The progress arc is tessellated (round caps, 3px-equivalent).
 fn usage_orb<S: 'static>(
+    key: &str,
     usage: &super::rune_transcript::UsageTotals,
     on_usage: impl Fn(&mut S) + 'static,
 ) -> El {
@@ -565,12 +590,20 @@ fn usage_orb<S: 'static>(
         .hover_group()
         .on_press_enter(move |s: &mut S| on_usage(s))
         .child(
-            text(format!("{:.0}", pct))
-                .font(crate::motion::tabular(rune::tok::TextStyle::new(
-                    9.0, 400.0,
-                )))
-                .color(ink(number_ink))
-                .group_color(ink("#ffffff")),
+            rune::el()
+                .group_color(ink("#ffffff"))
+                .child(crate::rune_transcript::with_kit(|kit| {
+                    // A rolling number, not a static text node: a context
+                    // change rolls only the digits that changed, as the
+                    // SwiftUI odometer upstream does.
+                    rune_kit::RollingText::new(format!("{key}-usage-value"), format!("{:.0}", pct))
+                        .value(pct)
+                        .font(crate::motion::tabular(rune::tok::TextStyle::new(
+                            9.0, 400.0,
+                        )))
+                        .color(ink(number_ink))
+                        .build(kit)
+                })),
         );
     // Track ring (`.usage-ring-track`): always visible, even at 0%.
     orb = orb.child(
@@ -686,6 +719,43 @@ fn usage_popover<S: 'static>(
         )
 }
 
+/// A small provider mark: the gateway's initial in its family colour. Upstream
+/// draws brand SVGs from `provider_icons`; Stark keeps a compact tablet mark so
+/// the pill stays legible at 11pt and no extra icon crate is pulled in.
+fn provider_mark(label: &str) -> El {
+    let lower = label.to_ascii_lowercase();
+    let (bg, fg) = if lower.contains("anthropic") || lower.contains("claude") {
+        ("#3b2a20", "#f0b37e")
+    } else if lower.contains("openai") || lower.contains("gpt") {
+        ("#0f2b24", "#7ee0b5")
+    } else if lower.contains("google") || lower.contains("gemini") {
+        ("#1b243b", "#8fb4ff")
+    } else if lower.contains("openrouter") {
+        ("#2a1f3b", "#c4a7ff")
+    } else if lower.contains("local") || lower.contains("ollama") {
+        ("#222226", "#c9c9d1")
+    } else {
+        ("#1f2a24", "#9ad7b4")
+    };
+    let initial = label
+        .trim()
+        .chars()
+        .next()
+        .map(|c| c.to_ascii_uppercase())
+        .unwrap_or('P');
+    rune::el()
+        .key(format!("composer-provider-mark-{label}"))
+        .size(14.0, 14.0)
+        .radius(4.0)
+        .fill(ink(bg))
+        .center()
+        .child(
+            text(initial.to_string())
+                .font(rune::tok::TextStyle::new(8.5, 700.0))
+                .color(ink(fg)),
+        )
+}
+
 /// Provider pill (`provider-trigger`): live gateway label, amber when the
 /// key is missing or the provider reports an error. Opens the agents &
 /// providers modal, like the reference UI.
@@ -703,6 +773,7 @@ fn provider_pill<S: 'static>(
         .focusable(true)
         .label("Configure agents and providers")
         .items_center()
+        .gap(6.0)
         .px(8.0)
         .py(7.0)
         .radius(9.0)
@@ -743,6 +814,7 @@ fn provider_pill<S: 'static>(
             tx.live_only();
         })
         .on_press_enter(move |s: &mut S| on_config(s))
+        .child(provider_mark(label))
         .child(
             text(if label.is_empty() {
                 "Provider".to_string()
@@ -1334,10 +1406,18 @@ pub fn composer_card<S: 'static>(
                         .font(rune::tok::TextStyle::new(10.0, 400.0))
                         .color(ink("#52525b"))
                     })
-                    .child(usage_orb::<S>(meta.usage, {
-                        let usage = buttons.usage.clone();
-                        move |s: &mut S| usage(s)
-                    }))
+                    .child(usage_orb::<S>(
+                        if meta.chat_id.is_empty() {
+                            "composer"
+                        } else {
+                            meta.chat_id
+                        },
+                        meta.usage,
+                        {
+                            let usage = buttons.usage.clone();
+                            move |s: &mut S| usage(s)
+                        },
+                    ))
                     .child(provider_pill(
                         meta.provider_label,
                         meta.provider_warn,

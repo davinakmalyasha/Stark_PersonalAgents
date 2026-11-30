@@ -1783,11 +1783,15 @@ impl ChatStore {
     /// (same id on both machines, so canvas watches and delegations keep
     /// working) and replaces its messages, preserving timestamps, trace flags
     /// and metadata. The `chat` value is the shape `get_chat` returns.
+    ///
+    /// `upload_dir` rewrites attachment paths from the sender's absolute paths
+    /// to the receiver's upload folder.
     pub async fn import_chat_snapshot(
         &self,
         chat: &Value,
         workspace_id: &str,
         workspace_path: &str,
+        upload_dir: Option<&Path>,
     ) -> Result<(), StoreError> {
         let id = chat
             .get("id")
@@ -1851,12 +1855,31 @@ impl ChatStore {
                 .filter(|value| !value.trim().is_empty())
                 .map(str::to_string)
                 .unwrap_or_else(now_iso);
-            let metadata = message.get("metadata");
+            let mut metadata = message.get("metadata").cloned();
+            if let (Some(metadata), Some(dir)) = (metadata.as_mut(), upload_dir)
+                && let Some(attachments) = metadata
+                    .get_mut("attachments")
+                    .and_then(Value::as_array_mut)
+            {
+                for attachment in attachments {
+                    let Some(stored) = attachment
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                    else {
+                        continue;
+                    };
+                    attachment["path"] =
+                        Value::String(dir.join(stored).to_string_lossy().to_string());
+                }
+            }
             let is_trace = metadata
+                .as_ref()
                 .and_then(|metadata| metadata.get("isTrace"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let metadata_text = metadata
+                .as_ref()
                 .map(serde_json::to_string)
                 .transpose()
                 .map_err(|error| StoreError::Invalid(error.to_string()))?;

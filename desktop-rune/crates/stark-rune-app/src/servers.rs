@@ -20,6 +20,10 @@ pub struct ServerProfile {
     pub host: String,
     #[serde(default = "default_port")]
     pub port: u16,
+    /// Pairing token for a remote backend. Local profiles leave this empty.
+    /// The file is local-only and never part of chat exports.
+    #[serde(default)]
+    pub token: String,
 }
 
 fn default_port() -> u16 {
@@ -33,6 +37,7 @@ impl Default for ServerProfile {
             name: "Local".to_string(),
             host: crate::rune_transcript::api_host(),
             port: crate::rune_transcript::api_port(),
+            token: String::new(),
         }
     }
 }
@@ -136,6 +141,7 @@ pub struct ServersState {
     pub name: rune::TextEdit,
     pub host: rune::TextEdit,
     pub port: rune::TextEdit,
+    pub token: rune::TextEdit,
     pub error: Option<String>,
     pub notice: Option<String>,
     pub testing: Option<String>,
@@ -160,6 +166,7 @@ impl Default for ServersState {
             name: rune::TextEdit::new(""),
             host: rune::TextEdit::new(""),
             port: rune::TextEdit::new(crate::rune_transcript::DEFAULT_API_PORT.to_string()),
+            token: rune::TextEdit::new(""),
             error: None,
             notice: None,
             testing: None,
@@ -189,6 +196,7 @@ impl Clone for ServersState {
             name: self.name.clone(),
             host: self.host.clone(),
             port: self.port.clone(),
+            token: self.token.clone(),
             error: self.error.clone(),
             notice: self.notice.clone(),
             testing: self.testing.clone(),
@@ -210,6 +218,7 @@ pub fn open_servers(state: &mut ServersState) {
     state.refresh_from_disk();
     state.name = rune::TextEdit::new("");
     state.host = rune::TextEdit::new("");
+    state.token = rune::TextEdit::new("");
     let port = state
         .profiles
         .iter()
@@ -250,17 +259,55 @@ pub fn add_profile(state: &mut ServersState) {
         return;
     }
     let name = if name.is_empty() { host.clone() } else { name };
+    let token = state.token.text.trim().to_string();
     state.profiles.push(ServerProfile {
         id: crate::notes::mint_id("srv"),
         name,
         host,
         port,
+        token,
     });
     write_file(&state.profiles, &state.active);
     state.name = rune::TextEdit::new("");
     state.host = rune::TextEdit::new("");
+    state.token = rune::TextEdit::new("");
     state.error = None;
     state.notice = Some("Server added.".to_string());
+}
+
+/// Add or update a remote backend by address. Returns its profile id so the
+/// caller can wait for the health check and switch.
+pub fn upsert_remote(
+    state: &mut ServersState,
+    name: &str,
+    host: &str,
+    port: u16,
+    token: &str,
+) -> String {
+    state.refresh_from_disk();
+    if let Some(profile) = state
+        .profiles
+        .iter_mut()
+        .find(|profile| profile.host.eq_ignore_ascii_case(host) && profile.port == port)
+    {
+        profile.name = name.to_string();
+        if !token.trim().is_empty() {
+            profile.token = token.trim().to_string();
+        }
+        let id = profile.id.clone();
+        write_file(&state.profiles, &state.active);
+        return id;
+    }
+    let id = crate::notes::mint_id("srv");
+    state.profiles.push(ServerProfile {
+        id: id.clone(),
+        name: name.to_string(),
+        host: host.to_string(),
+        port,
+        token: token.trim().to_string(),
+    });
+    write_file(&state.profiles, &state.active);
+    id
 }
 
 pub fn remove_profile(state: &mut ServersState, id: &str) {
@@ -332,7 +379,11 @@ pub fn poll(state: &mut ServersState, tx: &mut rune::Tx) -> bool {
         Some(Ok(Err(message))) => {
             state.test_inbox = None;
             state.testing = None;
-            state.error = Some(format!("Could not connect: {message}"));
+            state.error = Some(if message.contains("401") {
+                "The remote server rejected the pairing token.".to_string()
+            } else {
+                format!("Could not connect: {message}")
+            });
             true
         }
         Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
@@ -372,8 +423,8 @@ pub fn overlay<S: ServersHost>(s: &S, width: f32, height: f32) -> El {
         return rune::el().key("servers-empty");
     }
     let card_w = 520.0_f32.min((width - 32.0).max(0.0));
-    let card_h = (270.0 + state.profiles.len() as f32 * 52.0)
-        .clamp(320.0, 460.0)
+    let card_h = (308.0 + state.profiles.len() as f32 * 52.0)
+        .clamp(360.0, 520.0)
         .min((height - 40.0).max(0.0));
     let head = row()
         .key("servers-head")
@@ -495,10 +546,14 @@ pub fn overlay<S: ServersHost>(s: &S, width: f32, height: f32) -> El {
                             .color(ink("#e4e4e7")),
                     )
                     .child(
-                        text(profile.address())
-                            .key(format!("server-address-{}", profile.id))
-                            .font(style(10.0, 400.0).mono())
-                            .color(ink("#71717a")),
+                        text(if profile.token.trim().is_empty() {
+                            profile.address()
+                        } else {
+                            format!("{} · token saved", profile.address())
+                        })
+                        .key(format!("server-address-{}", profile.id))
+                        .font(style(10.0, 400.0).mono())
+                        .color(ink("#71717a")),
                     ),
             );
         if testing {
@@ -625,6 +680,38 @@ pub fn overlay<S: ServersHost>(s: &S, width: f32, height: f32) -> El {
                             .on_press_enter(|s: &mut S| add_profile(s.servers_mut()))
                             .font(style(10.0, 600.0))
                             .color(ink("#0a0a0d")),
+                    ),
+            )
+            .child(
+                row()
+                    .key("servers-token-row")
+                    .w_full()
+                    .items_center()
+                    .gap(6.0)
+                    .child(
+                        text("Token".to_string())
+                            .w(42.0)
+                            .font(style(9.5, 550.0))
+                            .color(ink("#52525b")),
+                    )
+                    .child(
+                        text_input(&state.token, style(11.0, 400.0))
+                            .key("servers-token")
+                            .single_line()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .h(28.0)
+                            .px(8.0)
+                            .radius(7.0)
+                            .fill(rgba(1.0, 1.0, 1.0, 0.035))
+                            .placeholder("Remote pairing token (blank for local)", ink("#52525b"))
+                            .caret(ink("#f2f2f4"), crate::motion::TEXT_SELECTION)
+                            .on_edit(|s: &mut S| &mut s.servers_mut().token),
+                    )
+                    .child(
+                        text("Stored locally".to_string())
+                            .font(style(9.0, 400.0))
+                            .color(ink("#52525b")),
                     ),
             ),
     );
@@ -763,6 +850,7 @@ mod tests {
                         name: "VPS".to_string(),
                         host: "10.0.0.5".to_string(),
                         port: 8124,
+                        token: String::new(),
                     },
                 ],
                 ..Default::default()

@@ -221,6 +221,17 @@ fn header<S: ProjectsHost + 'static>(
     actions = actions
         .child(
             icon_action(
+                "gp-cloud",
+                "Send project to Cloud",
+                crate::icons::cloud(14.0, ink("#71717a")),
+            )
+            .on_press_enter({
+                let id = project_id.clone();
+                move |_: &mut S| crate::cloud::request_cloud_group(&id)
+            }),
+        )
+        .child(
+            icon_action(
                 "gp-notes",
                 "Open sticky notes",
                 crate::icons::sticky_note(14.0, ink("#71717a")),

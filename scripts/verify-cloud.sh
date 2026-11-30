@@ -36,6 +36,10 @@ curl -fsS "$BASE/pkg/stark_rune_web_bg.wasm" -o /dev/null
 curl -fsS "$BASE/manifest.webmanifest" | jq -e '.short_name == "Stark"' >/dev/null
 echo "web shell served"
 
+echo "==> cloud"
+curl -fsS "$BASE/api/cloud/status" | jq '{origin, cap, configured, cloud_host, has_token, source}'
+curl -fsS "$BASE/api/cloud/handoffs" | jq -r '"handoffs: \(.handoffs | length)"'
+
 echo "==> provider key (boolean only)"
 curl -fsS "$BASE/api/provider" | jq '{provider, base_url, has_key, legacy_env}'
 

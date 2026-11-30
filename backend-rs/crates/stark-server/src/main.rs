@@ -1027,10 +1027,20 @@ async fn main() -> anyhow::Result<()> {
             post(memory_pin_handler),
         )
         .route("/api/cloud/status", get(cloud_status_handler))
+        .route(
+            "/api/cloud/config",
+            get(cloud_config_handler).post(cloud_config_save_handler),
+        )
+        .route("/api/cloud/test", post(cloud_test_handler))
+        .route("/api/cloud/connect", get(cloud_connect_handler))
         .route("/api/cloud/handoffs", get(cloud_handoffs_handler))
         .route(
             "/api/cloud/handoffs/{handoff_id}",
             get(cloud_handoff_handler),
+        )
+        .route(
+            "/api/cloud/handoffs/{handoff_id}/retry",
+            post(cloud_retry_handler),
         )
         .route("/api/cloud/send", post(cloud_send_handler))
         .route(
@@ -3159,14 +3169,81 @@ async fn active_handler(
 /// configured (host only, never the token), the concurrency cap, and the
 /// currently running chats. Powers the Cloud runs view and the per-chat
 /// cloud badge.
-async fn cloud_status_handler(State(state): State<ServerState>) -> Json<Value> {
-    Json(json!({
+#[derive(Debug, Deserialize, Default)]
+struct CloudStatusQuery {
+    #[serde(default)]
+    local: Option<String>,
+}
+
+async fn cloud_status_handler(
+    State(state): State<ServerState>,
+    Query(query): Query<CloudStatusQuery>,
+) -> Json<Value> {
+    let config = cloud::config_report(&state.harness_root);
+    let mut value = json!({
         "origin": server_origin(),
         "cap": state.runs.limit(),
-        "configured": cloud::cloud_configured(),
-        "cloud_host": cloud::cloud_host(),
         "runs": state.runs.list_active(),
-    }))
+        "config": config,
+        "configured": config["configured"],
+        "cloud_host": config["cloud_host"],
+        "has_token": config["has_token"],
+        "source": config["source"],
+        "url": config["url"],
+    });
+    if !query_flag(query.local.as_deref()) {
+        value["remote"] = cloud::remote_status(&state.harness_root).await;
+    }
+    Json(value)
+}
+
+async fn cloud_config_handler(State(state): State<ServerState>) -> Json<Value> {
+    Json(json!({ "config": cloud::config_report(&state.harness_root) }))
+}
+
+#[derive(Debug, Deserialize)]
+struct CloudConfigRequest {
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(default)]
+    clear_token: bool,
+}
+
+async fn cloud_config_save_handler(
+    State(state): State<ServerState>,
+    Json(request): Json<CloudConfigRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    cloud::save_config(
+        &state.harness_root,
+        &request.url,
+        request.token.as_deref(),
+        request.clear_token,
+    )
+    .map(|config| Json(json!({ "config": config })))
+    .map_err(bad_request)
+}
+
+async fn cloud_test_handler(
+    State(state): State<ServerState>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    cloud::test_target(&state.harness_root)
+        .await
+        .map(|health| Json(json!({ "health": health })))
+        .map_err(bad_request)
+}
+
+async fn cloud_connect_handler(
+    State(state): State<ServerState>,
+    ConnectInfo(address): ConnectInfo<SocketAddr>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if !address.ip().is_loopback() {
+        return Err((StatusCode::FORBIDDEN, Json(json!({"error": "Local only"}))));
+    }
+    cloud::connect_info(&state.harness_root)
+        .map(|target| Json(json!({ "target": target })))
+        .map_err(bad_request)
 }
 
 async fn cloud_handoffs_handler(State(state): State<ServerState>) -> Json<Value> {
@@ -3184,6 +3261,16 @@ async fn cloud_handoff_handler(
     Ok(Json(json!({ "handoff": handoff })))
 }
 
+async fn cloud_retry_handler(
+    State(state): State<ServerState>,
+    Path(handoff_id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    cloud::retry_handoff(&state.harness_root, &handoff_id)
+        .await
+        .map(|handoff| Json(json!({ "handoff": handoff })))
+        .map_err(bad_request)
+}
+
 #[derive(Debug, Deserialize)]
 struct CloudSendRequest {
     #[serde(default)]
@@ -3191,52 +3278,168 @@ struct CloudSendRequest {
     #[serde(default)]
     workspace_id: String,
     #[serde(default)]
+    group_id: Option<String>,
+    #[serde(default)]
     task: Option<String>,
     #[serde(default)]
     branch: Option<String>,
+    #[serde(default)]
+    start: Option<bool>,
 }
 
 async fn cloud_send_handler(
     State(state): State<ServerState>,
     Json(request): Json<CloudSendRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    if request.workspace_id.trim().is_empty() {
+    if request.workspace_id.trim().is_empty()
+        && request
+            .group_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .is_none()
+    {
         return Err(bad_request("workspace_id is required".to_string()));
     }
-    match cloud::build_handoff(
-        &state.harness_root,
-        &state.store,
-        cloud::SendRequest {
-            chat_id: request
-                .chat_id
-                .map(|id| id.trim().to_string())
-                .filter(|id| !id.is_empty()),
-            workspace_id: request.workspace_id.trim().to_string(),
-            task: request
-                .task
-                .map(|task| task.trim().to_string())
-                .filter(|task| !task.is_empty()),
-            branch: request
-                .branch
-                .map(|branch| branch.trim().to_string())
-                .filter(|branch| !branch.is_empty()),
-        },
-    )
-    .await
+    let chat_id = request
+        .chat_id
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty());
+    let group_id = request
+        .group_id
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty());
+    if group_id.is_none()
+        && let Some(chat_id) = chat_id.as_deref()
+        && (state.runs.is_running(chat_id) || stark_core::child_run_active(chat_id))
     {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({"error": "Stop the chat before sending it to the cloud."})),
+        ));
+    }
+    if group_id.is_none() && chat_id.is_none() && !request.workspace_id.trim().is_empty() {
+        for chat in state.store.list_chats(request.workspace_id.trim()).await {
+            if let Some(id) = chat.get("id").and_then(Value::as_str)
+                && (state.runs.is_running(id) || stark_core::child_run_active(id))
+            {
+                return Err((
+                    StatusCode::CONFLICT,
+                    Json(
+                        json!({"error": "A chat in this workspace is still running. Stop it before sending the workspace."}),
+                    ),
+                ));
+            }
+        }
+    }
+    let send = cloud::SendRequest {
+        chat_id,
+        workspace_id: request.workspace_id.trim().to_string(),
+        group_id,
+        task: request
+            .task
+            .map(|task| task.trim().to_string())
+            .filter(|task| !task.is_empty()),
+        branch: request
+            .branch
+            .map(|branch| branch.trim().to_string())
+            .filter(|branch| !branch.is_empty()),
+        start: request.start,
+    };
+    match cloud::begin_handoff(&state.harness_root, &state.store, &state.groups, send).await {
         Ok(handoff) => Ok(Json(json!({ "handoff": handoff }))),
         Err(error) => Err(bad_request(error)),
     }
 }
 
+#[derive(Debug, Deserialize, Default)]
+struct CloudReceiveQuery {
+    #[serde(default)]
+    force: Option<String>,
+}
+
 async fn cloud_receive_handler(
     State(state): State<ServerState>,
+    Query(query): Query<CloudReceiveQuery>,
     body: axum::body::Bytes,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    match cloud::receive_package(&state.harness_root, &state.store, &body).await {
-        Ok(handoff) => Ok(Json(json!({ "handoff": handoff }))),
-        Err(error) => Err(bad_request(error)),
+    let result = cloud::receive_package(
+        &state.harness_root,
+        &state.store,
+        &state.groups,
+        &body,
+        query_flag(query.force.as_deref()),
+    )
+    .await
+    .map_err(bad_request)?;
+    let mut handoff = result.handoff.clone();
+    if handoff.kind == "group"
+        && let Some(task) = result
+            .task
+            .as_deref()
+            .map(str::trim)
+            .filter(|task| !task.is_empty())
+        && let Some(group_id) = handoff.group_id.as_deref()
+    {
+        let _ = state
+            .groups
+            .update(
+                group_id,
+                "message",
+                &json!({"body": task, "to": "all", "kind": "note"}),
+            )
+            .await;
     }
+    if handoff.kind != "group"
+        && result.start
+        && handoff.run_id.is_none()
+        && handoff.chat_id.is_some()
+        && let Some(task) = result
+            .task
+            .as_deref()
+            .map(str::trim)
+            .filter(|task| !task.is_empty())
+    {
+        let chat_id = handoff.chat_id.clone().unwrap_or_default();
+        let command = RunCommand {
+            prompt: task.to_string(),
+            chat_id: chat_id.clone(),
+            workspace_id: handoff.workspace_id.clone(),
+            ..RunCommand::default()
+        };
+        match start_run(&state, command).await {
+            Ok(started) => {
+                handoff = cloud::set_handoff_run(
+                    &state.harness_root,
+                    &handoff.id,
+                    Some(started.run_id),
+                    None,
+                    Some("Cloud run started.".to_string()),
+                )
+                .unwrap_or(handoff);
+            }
+            Err(error) => {
+                let (status, Json(body)) = error.into_http();
+                let detail = body
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown error");
+                let message = format!(
+                    "Handoff received, but the cloud run did not start (HTTP {}): {detail}",
+                    status.as_u16()
+                );
+                handoff = cloud::set_handoff_run(
+                    &state.harness_root,
+                    &handoff.id,
+                    None,
+                    Some(message.clone()),
+                    Some(message),
+                )
+                .unwrap_or(handoff);
+            }
+        }
+    }
+    Ok(Json(json!({ "handoff": handoff })))
 }
 
 async fn agents_handler(State(state): State<ServerState>) -> Json<Value> {

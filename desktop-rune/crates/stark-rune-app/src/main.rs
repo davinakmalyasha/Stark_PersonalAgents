@@ -692,7 +692,8 @@ fn xml_escape(s: &str) -> String {
 }
 
 /// Pinned Rune revision and app version, stamped into release builds.
-pub const RUNE_REV: &str = "a7f276c3630f85a06a0230295da4d2bd172d8d3b";
+/// Tracks `3592b1e33c4ffd62162c47ad71128a3109956df9` (opencode-rune pin).
+pub const RUNE_REV: &str = "3592b1e33c4ffd62162c47ad71128a3109956df9";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn print_usage() {

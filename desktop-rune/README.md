@@ -11,8 +11,15 @@ port relies on, and the architecture. The code is the source of truth.
 Pinned upstream revision:
 
 ```
-a7f276c3630f85a06a0230295da4d2bd172d8d3b
+3592b1e33c4ffd62162c47ad71128a3109956df9
 ```
+
+(opencode-rune pin; was `a7f276c3630f85a06a0230295da4d2bd172d8d3b`, ~2083 behind).
+Stark now uses git deps like opencode-rune (see `desktop-rune/Cargo.toml`
+`[patch.crates-io]`); `vendor/rune` is kept as `border_sweep` reference until
+the custom `KIND_BORDER_SWEEP` shader is forward-ported. Compat running ring is
+`border_gradient` + opacity pulse; see `opencode-rune/.../session-view/src/working.rs`
+(`LoopSpec::slide` + `clip_fade` sweep) for the reference sweep technique.
 
 The app depends on a vendored fork under `vendor/rune` whose only behavioural
 change is the `El::border_sweep` paint primitive (the running-card gradient

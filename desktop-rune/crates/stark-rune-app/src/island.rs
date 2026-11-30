@@ -629,9 +629,15 @@ impl IslandLink {
         self.handle.request_keys();
     }
 
-    pub fn set_activatable(&self, active: bool) {
-        self.handle.set_activatable(active);
-    }
+    // RUNE UPGRADE (3592b1e): upstream removed `OverlayHandle::set_activatable`
+    // + `OverlayOptions::activatable`. Windows overlays are now non-activating by
+    // default (`SW_SHOWNOACTIVATE`, `WS_EX_NOACTIVATE` via `KeyPolicy::OnDemand`;
+    // see `rune/src/platform/win32.rs:show()`), and `request_keys()` activates
+    // when the composer needs keys. Keep as no-op to preserve Stark Island
+    // behavior (pill clicks non-activating, chat composer takes keys).
+    // Reference: opencode-rune uses `KeyPolicy::OnDemand` + `request_keys`,
+    // no `set_activatable`. Remove `IslandCommand::SetActivatable` later.
+    pub fn set_activatable(&self, _active: bool) {}
 
     pub fn set_input(&self, input: rune::OverlayInput) {
         self.handle.set_input(input);
@@ -2877,9 +2883,10 @@ fn chat_surface(s: &IslandState, model: &IslandModel, target: &IslandTarget) -> 
             if key.key != rune::Key::Enter || key.mods.shift {
                 return false;
             }
+            // RUNE UPGRADE (3592b1e): `preedit` is now a method.
             if s.composers
                 .get(&submit_key)
-                .is_some_and(|edit| edit.preedit.is_some())
+                .is_some_and(|edit| edit.preedit().is_some())
             {
                 return false;
             }

@@ -307,7 +307,13 @@ fn voice_button<S: 'static>(
             // One dash plus its gap is about the ring's perimeter (≈103 pt),
             // so the loop wraps without a visible jump.
             .border_dash(32.0, 71.0)
-            .looping(rune::LoopSpec::border_sweep(1.6))
+            // RUNE UPGRADE (a7f276c -> 3592b1e): upstream has no
+            // `LoopSpec::border_sweep` (Stark custom paint-only loop). Compat:
+            // rotate the dashed ring so the dash orbits. Reference:
+            // `opencode-rune` uses `LoopSpec::slide(...).easing(LINEAR)` + `clip_fade`
+            // for sweeps (`session-view/src/working.rs`). Forward-port dash-orbit
+            // via `border_dash_phase` driven from clock later.
+            .looping(rune::LoopSpec::rotation(1.6))
             .inert();
         button = button.fill(ink("#ffffff")).child(bars).child(orbit);
     } else {
@@ -983,7 +989,9 @@ pub fn composer_card<S: 'static>(
             return false;
         }
         // A composition's Return belongs to the input method.
-        if key_edit(s).preedit.is_some() {
+        // RUNE UPGRADE (3592b1e): `TextEdit::preedit` is now `preedit()` method.
+        // Reference: `rune-edit/src/display.rs` uses `self.preedit()`.
+        if key_edit(s).preedit().is_some() {
             return false;
         }
         key_send(s);

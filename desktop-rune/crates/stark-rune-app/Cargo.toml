@@ -104,18 +104,22 @@ linux-desktop = ["rune?/dbus", "rune?/svg"]
 macos-desktop = ["rune?/metal-backend", "rune?/svg"]
 
 [dependencies.rune]
-path = "../../vendor/rune/crates/rune"
+git = "https://github.com/anomalyco/rune"
+rev = "3592b1e33c4ffd62162c47ad71128a3109956df9"
 package = "rune"
 default-features = false
 # embedded-fonts: web has no system-font discovery; bundle Inter + Plex Mono
 # so glyphs render in the browser (native keeps working unchanged).
-features = ["embedded-fonts"]
+# NOTE: opencode-rune drops this (1.25MB, app registers own faces); Stark keeps
+# it for now to preserve current design. Revisit when adopting rune-theme-opencode.
+features = ["embedded-fonts", "accessibility", "dbus", "metal-backend", "svg"]
 optional = true
 
 # OpenCode's syntax scanners and diff engine, reused without its skin or block
 # layout: Stark renders every margin/line box itself to match the reference layout exactly.
 [dependencies.rune-kit]
-path = "../../vendor/rune/crates/rune-kit"
+git = "https://github.com/anomalyco/rune"
+rev = "3592b1e33c4ffd62162c47ad71128a3109956df9"
 package = "rune-kit"
 default-features = false
 optional = true
@@ -123,12 +127,13 @@ optional = true
 # Native Mermaid diagrams: parsed and laid out in Rust, drawn with Rune shapes
 # and text. No JavaScript or web view; the transcript keeps its own surface.
 [dependencies.rune-mermaid]
-path = "../../vendor/rune/crates/rune-mermaid"
+git = "https://github.com/anomalyco/rune"
+rev = "3592b1e33c4ffd62162c47ad71128a3109956df9"
 package = "rune-mermaid"
 optional = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_UI_Shell", "Win32_System_Threading", "Win32_System_Registry"] }
+windows-sys = { version = "0.59", features = ["Win32_UI_Shell", "Win32_System_Threading", "Win32_System_Registry", "Win32_Security", "Win32_Foundation"] }
 
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
 # Live-mode display sharing. Windows uses Windows Graphics Capture so the

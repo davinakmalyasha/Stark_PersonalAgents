@@ -2666,23 +2666,19 @@ fn card_view<S: CanvasHost + crate::rune_transcript::TranscriptHost + 'static>(
     if card.running {
         // `canvas.css .canvas-card.is-running::before`: a 110° gradient over a
         // 220% background, swept from 140% to -80% over 2.6 s and masked to the
-        // 1 pt ring. Rune paints it fragment-by-fragment, so corners and AA are
-        // exact and no child overlay can cover the card's content.
-        view = view.border_sweep(rune::BorderSweep {
-            width: 1.0,
-            angle: 110.0f32.to_radians(),
-            color: rune::Color {
-                r: 1.0,
-                g: 1.0,
-                b: 1.0,
-                a: 0.48,
-            },
-            stops: [0.22, 0.47, 0.72],
-            size: [2.2, 1.0],
-            from: 140.0,
-            to: -80.0,
-            period: 2.6,
-        });
+        // 1 pt ring.
+        // RUNE UPGRADE (a7f276c -> 3592b1e, opencode-rune pin): upstream has no
+        // `El::border_sweep` / `LoopSpec::border_sweep` (Stark's custom
+        // `KIND_BORDER_SWEEP` shader). Temporary compat, preserving Stark design:
+        // static `border_gradient` ring + opacity pulse. Reference for proper
+        // sweep: `opencode-rune/crates/session-view/src/working.rs` (`LoopSpec::slide`
+        // + `clip_fade` sheen, no custom shader). Forward-port the shader later
+        // (see `desktop-rune/vendor/rune/UPSTREAM.md`) and restore sweep.
+        // Old: `border_sweep(BorderSweep { width:1.0, angle:110°, color:#ffffff7a,
+        //   stops:[0.22,0.47,0.72], size:[2.2,1.0], from:140, to:-80, period:2.6 })`.
+        view = view
+            .border_gradient(1.0, ink("#ffffff7a"), ink("#ffffff00"))
+            .looping(rune::LoopSpec::opacity(2.6, 0.0, 0.55, 1.0));
     }
     // Card status from the thread (`childStatus`): the run dot while live,
     // failed on an error tail, done once rows exist, idle otherwise. Queued
@@ -3849,25 +3845,38 @@ pub fn canvas_body<S: CanvasHost + crate::rune_transcript::TranscriptHost + 'sta
     if s.add_open {
         // Backdrop catcher (the reference UI's window pointerdown): anything outside
         // The menu closes it. Transparent, below the menu.
+        // RUNE UPGRADE (3592b1e): parent overlay holds `modal(true)` so menu rows
+        // are inside the modal scope (new `ModalScope` no longer treats later
+        // siblings as members; dismissing click must not also press sibling).
+        // Reference: opencode-rune OverlayStack + explicit backdrop close.
+        // Backdrop has explicit `on_press` close; menu rows press inside modal.
+        let backdrop = rune::el()
+            .key("canvas-add-backdrop")
+            .absolute(0.0, 0.0)
+            .size(vw, vh)
+            .fill(rune::Color {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            })
+            .role("button")
+            .focusable(true)
+            .label("Close add menu".to_string())
+            .on_press(move |s: &mut S| {
+                s.canvas_mut().add_open = false;
+            });
         canvas = canvas.child(
             rune::el()
-                .key("canvas-add-backdrop")
+                .key("canvas-add-overlay")
                 .absolute(0.0, 0.0)
                 .size(vw, vh)
-                .fill(rune::Color {
-                    r: 0.0,
-                    g: 0.0,
-                    b: 0.0,
-                    a: 0.0,
-                })
-                .role("button")
-                .focusable(true)
-                .label("Close add menu")
                 .modal(true, move |s: &mut S| {
                     s.canvas_mut().add_open = false;
-                }),
+                })
+                .child(backdrop)
+                .child(add_menu::<S>(s)),
         );
-        canvas = canvas.child(add_menu::<S>(s));
     }
     // Camera HUD (`CanvasStage` map controls): zoom out/in at the reference UI
     // 0.86/1.16 steps, fit-to-view, and layout reset. Fixed chrome — never
@@ -6486,9 +6495,10 @@ mod tests {
             rt.find(&format!("{run_id}-badge")).is_some(),
             "running badge mounted"
         );
-        // The sweep is a fragment-level border paint (`El::border_sweep`), not
-        // a child: a child would cover content and could not be clipped to the
-        // exact 1 pt ring.
+        // RUNE UPGRADE compat: running ring is now `border_gradient` + opacity
+        // pulse (no `El::border_sweep` upstream), still not a child: a child
+        // would cover content and could not be clipped to the exact 1 pt ring.
+        // Forward-port `KIND_BORDER_SWEEP` shader later (see UPSTREAM.md).
         assert!(
             rt.find(&format!("{run_id}-sheen")).is_none(),
             "the old full-card sheen child is gone"

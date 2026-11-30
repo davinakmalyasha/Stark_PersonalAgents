@@ -1896,7 +1896,6 @@ pub fn settings_sheet<S: SettingsHost + 'static>(s: &SettingsState, width: f32, 
             inset: false,
         })
         .hover_motion_within(crate::motion::HOVER, crate::motion::HOVER)
-        .modal(true, |s: &mut S| s.settings_mut().close())
         .child(head)
         .child(body);
     if card_h > 0.0 {
@@ -1910,6 +1909,10 @@ pub fn settings_sheet<S: SettingsHost + 'static>(s: &SettingsState, width: f32, 
 
     // Backdrop and panel are siblings, like the reference UI's two animated elements:
     // fading the full-screen container would fade the panel twice.
+    // RUNE UPGRADE (3592b1e): explicit backdrop press to close (opencode-rune
+    // OverlayStack pattern). New Rune's `point_in_modal` + `ModalScope` no longer
+    // reliably dismisses `modal(true)` via background presses behind a full-screen
+    // overlay; explicit close preserves Stark design.
     let backdrop = rune::el()
         .key("settings-backdrop")
         .absolute(0.0, 0.0)
@@ -1918,7 +1921,8 @@ pub fn settings_sheet<S: SettingsHost + 'static>(s: &SettingsState, width: f32, 
         .fill(rgba(0.0, 0.0, 0.0, 0.70))
         .backdrop_blur(12.0)
         // `.modal-backdrop-enter`: 200 ms opacity, instant on close.
-        .transition(crate::motion::backdrop_enter());
+        .transition(crate::motion::backdrop_enter())
+        .on_press(|s: &mut S| s.settings_mut().close());
     rune::el()
         .key("settings-overlay")
         .absolute(0.0, 0.0)
@@ -1927,6 +1931,9 @@ pub fn settings_sheet<S: SettingsHost + 'static>(s: &SettingsState, width: f32, 
         .center()
         .px(16.0)
         .py(16.0)
+        // RUNE UPGRADE: modal on overlay parent (not card) so backdrop+card are
+        // inside same scope; backdrop explicit close preserves Stark design.
+        .modal(true, |s: &mut S| s.settings_mut().close())
         .child(backdrop)
         .child(card)
 }

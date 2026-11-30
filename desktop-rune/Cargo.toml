@@ -14,7 +14,6 @@ default-members = [
     "crates/stark-kit",
     "crates/stark-rune-app",
 ]
-exclude = ["vendor"]
 
 [workspace.package]
 edition = "2021"
@@ -31,6 +30,6 @@ winit = { git = "https://github.com/anomalyco/rune", rev = "3592b1e33c4ffd62162c
 sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "3592b1e33c4ffd62162c47ad71128a3109956df9" }
 parley_engine = { git = "https://github.com/anomalyco/rune", rev = "3592b1e33c4ffd62162c47ad71128a3109956df9" }
 naga = { git = "https://github.com/anomalyco/rune", rev = "3592b1e33c4ffd62162c47ad71128a3109956df9" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "3592b1e33c4ffd62162c47ad71128a3109956df9" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "3592b1e33c4ffd62162c47ad71128a3109956df9" }
-accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "3592b1e33c4ffd62162c47ad71128a3109956df9" }
+# The accesskit patches (`accesskit_windows`, `accesskit_macos`,
+# `accesskit_atspi_common`) belong here too once the `accessibility` feature is
+# enabled; today Stark builds without it, so Cargo would report them unused.

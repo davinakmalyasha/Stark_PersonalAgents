@@ -2667,18 +2667,24 @@ fn card_view<S: CanvasHost + crate::rune_transcript::TranscriptHost + 'static>(
         // `canvas.css .canvas-card.is-running::before`: a 110° gradient over a
         // 220% background, swept from 140% to -80% over 2.6 s and masked to the
         // 1 pt ring.
-        // RUNE UPGRADE (a7f276c -> 3592b1e, opencode-rune pin): upstream has no
-        // `El::border_sweep` / `LoopSpec::border_sweep` (Stark's custom
-        // `KIND_BORDER_SWEEP` shader). Temporary compat, preserving Stark design:
-        // static `border_gradient` ring + opacity pulse. Reference for proper
-        // sweep: `opencode-rune/crates/session-view/src/working.rs` (`LoopSpec::slide`
-        // + `clip_fade` sheen, no custom shader). Forward-port the shader later
-        // (see `desktop-rune/vendor/rune/UPSTREAM.md`) and restore sweep.
-        // Old: `border_sweep(BorderSweep { width:1.0, angle:110°, color:#ffffff7a,
-        //   stops:[0.22,0.47,0.72], size:[2.2,1.0], from:140, to:-80, period:2.6 })`.
-        view = view
-            .border_gradient(1.0, ink("#ffffff7a"), ink("#ffffff00"))
-            .looping(rune::LoopSpec::opacity(2.6, 0.0, 0.55, 1.0));
+        //
+        // Upstream Rune has no ring-masked moving gradient (Stark's old custom
+        // `KIND_BORDER_SWEEP` paint is not in `3592b1e`). The honest no-fork
+        // version: an inert full-size ring child with the gradient ring and a
+        // paint-only opacity loop. Only the ring breathes; the card's content
+        // and fill never fade, and the renderer drives the loop without waking
+        // the app. If the exact travelling sweep is ever required, forward-port
+        // the shader patch deliberately (see git history before the upgrade).
+        view = view.child(
+            rune::el()
+                .key(format!("{id}-ring"))
+                .absolute(0.0, 0.0)
+                .size(w, h)
+                .radius(radius)
+                .border_gradient(1.0, ink("#ffffff7a"), ink("#ffffff00"))
+                .looping(rune::LoopSpec::opacity(2.6, 0.0, 0.55, 1.0))
+                .inert(),
+        );
     }
     // Card status from the thread (`childStatus`): the run dot while live,
     // failed on an error tail, done once rows exist, idle otherwise. Queued
@@ -6485,7 +6491,7 @@ mod tests {
     }
 
     #[test]
-    fn running_card_has_border_sweep_status_and_no_sheen_overlay() {
+    fn running_card_has_ring_status_and_no_sheen_overlay() {
         let env = Env::new(true, 1.0);
         let mut rt = Runtime::new(CanvasState::map(), canvas_view, (MAP_W, MAP_H), env);
         rt.frame(0.0);
@@ -6495,10 +6501,15 @@ mod tests {
             rt.find(&format!("{run_id}-badge")).is_some(),
             "running badge mounted"
         );
-        // RUNE UPGRADE compat: running ring is now `border_gradient` + opacity
-        // pulse (no `El::border_sweep` upstream), still not a child: a child
-        // would cover content and could not be clipped to the exact 1 pt ring.
-        // Forward-port `KIND_BORDER_SWEEP` shader later (see UPSTREAM.md).
+        // The running ring is an inert full-size child carrying the gradient
+        // border and a paint-only opacity loop; it paints only the 1 pt ring,
+        // so the card's content and fill never fade. The old full-card sheen
+        // child stays gone. (Upstream has no ring-masked moving gradient; see
+        // the comment in `card_view`.)
+        assert!(
+            rt.find(&format!("{run_id}-ring")).is_some(),
+            "running ring child mounted"
+        );
         assert!(
             rt.find(&format!("{run_id}-sheen")).is_none(),
             "the old full-card sheen child is gone"

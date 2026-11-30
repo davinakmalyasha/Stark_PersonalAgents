@@ -1046,8 +1046,14 @@ fn mermaid_block(key: &str, code: &str) -> Option<El> {
     style.max_width = 680.0;
     let style = style.min_scale(0.6);
 
-    let diagram =
-        rune_mermaid::render_streamed(code, &style, rune_mermaid::Hover::Edges, ink("#d4d4d8"))?;
+    let diagram = rune_mermaid::render_streamed(
+        code,
+        &style,
+        // Hovering a node lights its edges and the nodes they reach, as the
+        // transcript's diagrams do in the reference app.
+        rune_mermaid::Hover::Neighbours,
+        ink("#d4d4d8"),
+    )?;
     // The renderer keys its internal nodes `title`/`fit`/`diagram`; the
     // unique parent keeps several diagrams in one transcript apart.
     Some(col().key(format!("{key}-mermaid")).w_full().child(diagram))

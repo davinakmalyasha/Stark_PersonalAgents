@@ -15,18 +15,30 @@ Pinned upstream revision:
 ```
 
 (opencode-rune pin; was `a7f276c3630f85a06a0230295da4d2bd172d8d3b`, ~2083 behind).
-Stark now uses git deps like opencode-rune (see `desktop-rune/Cargo.toml`
-`[patch.crates-io]`); `vendor/rune` is kept as `border_sweep` reference until
-the custom `KIND_BORDER_SWEEP` shader is forward-ported. Compat running ring is
-`border_gradient` + opacity pulse; see `opencode-rune/.../session-view/src/working.rs`
-(`LoopSpec::slide` + `clip_fade` sweep) for the reference sweep technique.
 
-The app depends on a vendored fork under `vendor/rune` whose only behavioural
-change is the `El::border_sweep` paint primitive (the running-card gradient
-ring). It tracks that upstream revision; update the fork deliberately, not as
-a side effect of a Cargo refresh. `rune-kit` supplies the syntax scanners.
-The code is the authority for behavior; do not infer API shape from this
-document.
+Stark consumes Rune as a git dependency, the same way
+[`anomalyco/opencode-rune`](https://github.com/anomalyco/opencode-rune) does; the
+workspace `[patch.crates-io]` block pins the mandatory Rune forks (`wgpu-hal`,
+`winit`, `sctk-adwaita`, `parley_engine`, `naga`, `accesskit_*`) at the same rev.
+That repository is also the reference for how a feature is implemented on this
+Rune: its `session-view`, `opencode-ui` and feature crates are the tested
+patterns to follow. There is no vendored Rune copy in this tree.
+
+Two Stark effects used Rune's old custom `El::border_sweep`/`LoopSpec::border_sweep`
+paint, which upstream does not have. They now use upstream primitives:
+
+- The canvas running-card ring is an inert full-size ring child with
+  `border_gradient` and a paint-only `LoopSpec::opacity` pulse.
+- The live-mode voice orbit is an animated SVG icon (`stroke-dashoffset` SMIL),
+  rasterised in Rune's icon atlas, so the renderer advances the dash without an
+  app rebuild.
+
+The old `KIND_BORDER_SWEEP` shader patch remains in git history (before the
+Rune upgrade commit) if the exact travelling-gradient ring is ever wanted back;
+that would mean maintaining a Rune fork again.
+
+`rune-kit` supplies the syntax scanners. The code is the authority for behavior;
+do not infer API shape from this document.
 
 Rune builds a native element tree, lays it out, paints it, and owns motion,
 focus, text shaping, scrolling and accessibility. A Stark view is a function
@@ -43,7 +55,6 @@ tree. Layout, paint, animation and input stay inside Rune.
 - `crates/stark-rune-web` — wasm entry point; it mounts the same app.
 - `crates/stark-launcher` — stable supervisor: versioned installs, server
   lifecycle, pending-update application and rollback.
-- `vendor/rune` — pinned Rune fork, excluded from the app workspace.
 - `packaging/` — portable/versioned tree, updater payload and NSIS bootstrap.
 
 ## Rune capability map
@@ -86,9 +97,10 @@ over approximating a CSS property.
 - **Compositing** — `App::srgb_blend` is on by default, matching CSS alpha
   compositing over dark surfaces. `El::focus_within_flat` drops an element's
   shadows and hover fill while focus is inside it.
-- **Border sweep** — `El::border_sweep` samples the CSS linear gradient per
-  fragment and masks it with Rune's border-ring coverage. It is a paint-only
-  loop: no child overlay, no layout change, no per-frame app rebuild.
+- **Border ring and orbit** — the canvas running ring is an inert ring child
+  (`border_gradient` + paint-only opacity loop); the live-mode voice orbit is an
+  animated SVG icon (`stroke-dashoffset` SMIL) drawn in Rune's icon atlas. Both
+  advance inside the renderer: no layout change, no per-frame app rebuild.
 - **Audio** — `audio::AudioEngine` owns playback. Native uses rodio/cpal with
   Symphonia; web uses a hidden `HtmlAudioElement` fed by an authenticated
   Blob URL. The engine lives in the thread, so virtual rows can unmount
@@ -183,7 +195,7 @@ for every client, drops the old chats/tabs/cards/projects/agents/terminal/
 browser state, and refreshes the session list from the new backend. The
 desktop app owns the switch; the web build keeps its build-time origin.
 
-Mermaid fences in markdown render through the vendored `rune-mermaid` parser
+Mermaid fences in markdown render through Rune's `rune-mermaid` parser
 and layout engine using the transcript's own surface, line and text colours.
 Supported flowcharts, sequence/state/class/ER diagrams, charts and the rest
 draw without JavaScript or a web view; unsupported diagram types and an

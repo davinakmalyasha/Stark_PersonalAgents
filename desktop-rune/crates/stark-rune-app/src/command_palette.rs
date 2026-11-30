@@ -889,4 +889,21 @@ mod tests {
         assert!(rt.find("command-palette-row-command:settings").is_some());
         assert!(rt.find("command-palette-row-session:ws:one").is_none());
     }
+
+    #[test]
+    fn backdrop_press_dismisses_the_palette() {
+        // Upstream's modal scope changed in `3592b1e`: a press behind a
+        // full-screen overlay is matched by geometry, not just focus. The
+        // palette keeps its card as the modal root with the scrim as a
+        // sibling; clicking the scrim's corner must still dismiss.
+        let mut s = host();
+        s.palette.open();
+        let mut rt = Runtime::new(s, view, (1280.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("command-palette").is_some(), "palette mounted");
+        rt.pointer_down(8.0, 8.0);
+        rt.pointer_up(8.0, 8.0);
+        rt.frame(0.0);
+        assert!(!rt.state.palette.open, "backdrop press closes the palette");
+    }
 }

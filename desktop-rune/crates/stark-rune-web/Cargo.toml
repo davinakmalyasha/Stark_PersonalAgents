@@ -15,8 +15,9 @@ git = "https://github.com/anomalyco/rune"
 rev = "3592b1e33c4ffd62162c47ad71128a3109956df9"
 package = "rune"
 default-features = false
-# Web has no system-font discovery: bundle Inter + Plex Mono.
-features = ["embedded-fonts", "accessibility", "dbus", "svg"]
+# Web has no system-font discovery: bundle Inter + Plex Mono. `webgl` lets
+# browsers without WebGPU fall back to WebGL2 instead of failing to start.
+features = ["embedded-fonts", "webgl"]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "=0.2.129"

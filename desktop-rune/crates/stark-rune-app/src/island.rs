@@ -624,20 +624,20 @@ impl IslandLink {
     }
 
     /// macOS panels and layer-shell overlays need an explicit keyboard
-    /// request; Windows uses `set_activatable` instead.
+    /// request; Windows also keeps the island's non-activating style in step.
     pub fn request_keys(&self) {
         self.handle.request_keys();
     }
 
-    // RUNE UPGRADE (3592b1e): upstream removed `OverlayHandle::set_activatable`
-    // + `OverlayOptions::activatable`. Windows overlays are now non-activating by
-    // default (`SW_SHOWNOACTIVATE`, `WS_EX_NOACTIVATE` via `KeyPolicy::OnDemand`;
-    // see `rune/src/platform/win32.rs:show()`), and `request_keys()` activates
-    // when the composer needs keys. Keep as no-op to preserve Stark Island
-    // behavior (pill clicks non-activating, chat composer takes keys).
-    // Reference: opencode-rune uses `KeyPolicy::OnDemand` + `request_keys`,
-    // no `set_activatable`. Remove `IslandCommand::SetActivatable` later.
-    pub fn set_activatable(&self, _active: bool) {}
+    /// Rune 3592b1e removed `OverlayHandle::set_activatable`; a
+    /// `KeyPolicy::OnDemand` overlay is activatable by click. Stark's pills
+    /// should not steal focus until the in-overlay chat is open, so the island
+    /// toggles `WS_EX_NOACTIVATE` on its own window directly. `request_keys()`
+    /// still brings keys in when the composer needs them, and `island_poll`
+    /// re-applies the style after every show (Rune recomputes it there).
+    pub fn set_activatable(&self, active: bool) {
+        apply_activation_style(!active);
+    }
 
     pub fn set_input(&self, input: rune::OverlayInput) {
         self.handle.set_input(input);
@@ -648,7 +648,54 @@ impl IslandLink {
     }
 }
 
+/// Keep the island's native activation style in step with `keys_on`.
+///
+/// `no_activate` is true while the island is a pill: clicks must not take
+/// focus from the user's app. With the in-overlay chat open it is false, so
+/// `request_keys()` can activate the surface for typing. Rune recomputes the
+/// style from `KeyPolicy::OnDemand` on every show, so this is re-applied each
+/// poll; it only calls Win32 when the current style differs.
+#[cfg(windows)]
+fn apply_activation_style(no_activate: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_NOACTIVATE,
+    };
+    // The overlay's title is the `OverlaySpec` name.
+    let title: Vec<u16> = "Stark Island\0".encode_utf16().collect();
+    let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
+    if hwnd.is_null() {
+        return;
+    }
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+    let currently = style & WS_EX_NOACTIVATE as isize != 0;
+    if currently == no_activate {
+        return;
+    }
+    let next = if no_activate {
+        style | WS_EX_NOACTIVATE as isize
+    } else {
+        style & !(WS_EX_NOACTIVATE as isize)
+    };
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_activation_style(_no_activate: bool) {}
+
 pub fn island_poll(s: &mut IslandState, _clock: f64, tx: &mut Tx) -> bool {
+    apply_activation_style(!s.keys_on);
     let revision = s.shared.revision.load(Ordering::Relaxed);
     let mut changed = false;
     let model = s.shared.model.lock().map(|m| m.clone()).unwrap_or_default();

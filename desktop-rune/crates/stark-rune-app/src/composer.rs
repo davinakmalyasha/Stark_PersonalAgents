@@ -11,6 +11,31 @@ fn ink(hex: &'static str) -> rune::Color {
     rune::color::hex(hex).unwrap_or(rune::Color::BLACK)
 }
 
+/// The live-mode orbit: one dash travelling around the button's rounded square.
+///
+/// Drawn as an animated SVG icon so Rune's icon renderer advances the dash
+/// itself (`stroke-dashoffset` SMIL), in the glyph atlas. Paint-only: no app
+/// rebuild per frame, no `LoopSpec` workaround, and the stroke follows the
+/// exact rounded-rect path. `pathLength` keeps the old 32/71 period (≈103 pt)
+/// regardless of the 0.8 pt inset that keeps the 1.6 pt stroke inside the box.
+static VOICE_ORBIT: rune::Icon = rune::Icon {
+    name: "stark-voice-orbit",
+    view: 30.0,
+    body: r##"<rect x="0.8" y="0.8" width="28.4" height="28.4" rx="9.2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="butt" stroke-dasharray="32 71" pathLength="103"><animate attributeName="stroke-dashoffset" from="0" to="-103" dur="1.6s" repeatCount="indefinite"/></rect>"##,
+};
+
+#[cfg(test)]
+mod orbit_tests {
+    #[test]
+    fn voice_orbit_icon_has_ink() {
+        let coverage = rune::text::icon_coverage(&super::VOICE_ORBIT, 30);
+        assert!(
+            coverage.iter().any(|&v| v > 0),
+            "the orbit icon must rasterise a stroke"
+        );
+    }
+}
+
 /// Boxed press handler (keeps the card signature small).
 pub type Press<S> = std::rc::Rc<dyn Fn(&mut S)>;
 /// Boxed press handler that needs the transaction (file dialogs).
@@ -297,23 +322,16 @@ fn voice_button<S: 'static>(
         // it would blend into the dark dock). The gaps show white, so the
         // visible line is a border segment travelling around the rounded
         // square rather than a separate ring or dots.
-        let orbit = rune::el()
+        //
+        // The travel is Rune's own animated-icon support: an SVG
+        // `<animate attributeName="stroke-dashoffset">` rasterised in the icon
+        // atlas, so the renderer advances it without rebuilding the app and
+        // the segment follows the exact rounded-square path. (The old custom
+        // `LoopSpec::border_sweep` paint loop was removed upstream.)
+        let orbit = rune::icon(&VOICE_ORBIT, 30.0)
             .key("composer-voice-border")
             .absolute(1.0, 1.0)
-            .size(30.0, 30.0)
-            .radius(10.0)
-            .border(1.6, ink("#111113"))
-            .border_layout()
-            // One dash plus its gap is about the ring's perimeter (≈103 pt),
-            // so the loop wraps without a visible jump.
-            .border_dash(32.0, 71.0)
-            // RUNE UPGRADE (a7f276c -> 3592b1e): upstream has no
-            // `LoopSpec::border_sweep` (Stark custom paint-only loop). Compat:
-            // rotate the dashed ring so the dash orbits. Reference:
-            // `opencode-rune` uses `LoopSpec::slide(...).easing(LINEAR)` + `clip_fade`
-            // for sweeps (`session-view/src/working.rs`). Forward-port dash-orbit
-            // via `border_dash_phase` driven from clock later.
-            .looping(rune::LoopSpec::rotation(1.6))
+            .color(ink("#111113"))
             .inert();
         button = button.fill(ink("#ffffff")).child(bars).child(orbit);
     } else {

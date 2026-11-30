@@ -3829,8 +3829,13 @@ pub fn run_shell_headless(extra_args: Vec<String>) {
                 state.presence.app = Some(handle_for_init.clone());
                 state
             });
-            crate::tray::install(app_handle.clone());
-            crate::presence::install_reopen_listener(app_handle);
+            // Headless runs (`--snap`, `--script`, tests) don't own a desktop:
+            // no tray, no second-launch listener. `is_headless` reads the
+            // process arguments once, before the window is made.
+            if !rune::is_headless() {
+                crate::tray::install(app_handle.clone());
+                crate::presence::install_reopen_listener(app_handle);
+            }
         }
     }
 

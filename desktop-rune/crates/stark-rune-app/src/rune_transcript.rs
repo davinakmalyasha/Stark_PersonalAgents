@@ -851,10 +851,12 @@ pub struct RuneTranscriptState {
     /// `chat` SSE frame landed: the shell rekeys a `chat:local:*` card to the
     /// server id (`workspace`, `chat`).
     pub pending_rekey: Option<(String, String)>,
-    /// Row keys that have already appeared on screen. The virtual list unmounts
-    /// rows outside its window, so without this a scroll back would replay the
-    /// CSS entrance on rows the user has already seen. The reference UI animates a message
-    /// once, on mount, and never again.
+    /// Row keys that have already settled. A settled history page marks every
+    /// row here when it lands, so scrolling back through it never replays the
+    /// CSS entrance; rows a live run appends stay unseen until they show. The
+    /// virtual list unmounts rows outside its window, and the set keeps those
+    /// remounts from animating again. The reference UI animates a message once,
+    /// on arrival, and never again.
     pub seen_rows: std::collections::HashSet<String>,
     /// Bumped whenever code-copy or diff-expand state changes. Markdown bodies
     /// are memoized on this, so a check icon or an expanded diff rebuilds the
@@ -1042,6 +1044,13 @@ pub fn api_port() -> u16 {
 }
 
 impl RuneTranscriptState {
+    /// A settled history page is already "seen": its rows landed before this
+    /// view, so scrolling to them must not replay the entrance. Only rows a
+    /// live run appends after this point stay unseen and animate in once.
+    pub fn mark_history_seen(&mut self) {
+        self.seen_rows = self.rows.iter().map(|row| row.key.clone()).collect();
+    }
+
     /// A fresh, empty home thread: the always-mounted `HouseChat` card for an
     /// account with no chats. Same chrome as `screenshot`, no rows and no run.
     pub fn empty_home() -> Self {
@@ -2625,6 +2634,14 @@ struct HomeRows {
     retry_prompts: Vec<String>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Transcript view builds on this thread.
+    /// `scrolling_a_settled_home_transcript_does_not_rebuild_the_view` resets
+    /// it before a scroll and expects Rune to reuse every mounted row.
+    static TRANSCRIPT_VIEW_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn raw_of(row: &RowData) -> &str {
     if row.raw_body.is_empty() {
         &row.body
@@ -3374,11 +3391,10 @@ fn apply_rewind(s: &mut RuneTranscriptState, result: RewindOk) {
         .map(crate::rune_canvas::row_from_chat)
         .collect();
     s.sync_usage_from_rows();
-    // A rewound row is gone for good; if it ever comes back it is a fresh
-    // mount and should animate again.
-    let live: std::collections::HashSet<String> =
-        s.rows.iter().map(|row| row.key.clone()).collect();
-    s.seen_rows.retain(|key| live.contains(key));
+    // The rows kept by the rewind are history again: no entrance replay when
+    // they are scrolled back into view. The cut row is gone from the set, so
+    // it starts fresh if it ever returns through a live append.
+    s.mark_history_seen();
     s.edit.replace_text(result.prompt);
     s.draft_attachments = result.attachments;
     s.attachments_error = None;
@@ -6060,6 +6076,8 @@ fn transcript_body_with<S: TranscriptHost + crate::settings::SettingsHost + 'sta
     window_h: f32,
     folded: bool,
 ) -> El {
+    #[cfg(test)]
+    TRANSCRIPT_VIEW_BUILDS.with(|count| count.set(count.get() + 1));
     // Index-built rows: layout builds only the mounted window (viewport + up to
     // two viewports either side), so a 10k transcript commits in window time.
     // Handlers must find items by key, never by index (see `RowSource` docs).
@@ -6292,18 +6310,22 @@ fn transcript_body_with<S: TranscriptHost + crate::settings::SettingsHost + 'sta
                     s.chat_id.as_str(),
                 )
             })
-            // One callback for the visible range, instead of one handler per row:
-            // mark rows seen in a single pass and rerun only when a new key shows.
+            // One callback for the visible range, instead of one handler per row.
+            // Record only, as opencode-rune's timeline does (`on_visible_rows`
+            // returns false): a row that scrolls into view was built in this
+            // commit with its entrance, and the set keeps a remount from
+            // replaying it. Returning true here would make Rune re-run the whole
+            // transcript view in the same frame on every new row, which is what
+            // made long chats stutter while scrolling.
             .on_visible_rows(move |s: &mut S, range| {
                 let t = s.thread_mut(which);
-                let mut changed = false;
                 for i in range {
                     let Some(row) = t.rows.get(i) else { continue };
-                    if t.seen_rows.insert(row.key.clone()) {
-                        changed = true;
+                    if !t.seen_rows.contains(&row.key) {
+                        t.seen_rows.insert(row.key.clone());
                     }
                 }
-                changed
+                false
             })
     };
     // Bounded root (window height) + growing viewport: the viewport takes the
@@ -8778,20 +8800,57 @@ mod tests {
     }
 
     #[test]
-    fn history_reload_keeps_seen_keys_and_treats_them_as_settled() {
-        use std::collections::HashSet;
+    fn history_reload_marks_every_landed_row_seen() {
         let mut s = RuneTranscriptState::screenshot();
-        let first = s.rows[0].key.clone();
-        s.seen_rows.insert(first.clone());
-        // The same retain `apply_chat_messages` performs after replacing rows.
-        let live: HashSet<String> = s.rows.iter().map(|row| row.key.clone()).collect();
-        s.seen_rows.retain(|key| live.contains(key));
-        assert!(s.seen_rows.contains(&first));
-        assert!(row_entrance(&s.rows[0], &s.seen_rows).is_none());
+        let keys: Vec<String> = s.rows.iter().map(|row| row.key.clone()).collect();
+        // The same call `apply_chat_messages` makes after replacing rows.
+        s.mark_history_seen();
+        for key in &keys {
+            assert!(s.seen_rows.contains(key), "{key} landed as history");
+        }
+        assert!(
+            row_entrance(&s.rows[0], &s.seen_rows).is_none(),
+            "history appears as it is, not with a mount entrance"
+        );
     }
 
     fn home_test_view(s: &RuneTranscriptState, _: &mut rune::Cx<RuneTranscriptState>) -> El {
         home_transcript_body::<RuneTranscriptState>(s, Thread::Main, 468.0, 720.0, false)
+    }
+
+    #[test]
+    fn scrolling_a_settled_home_transcript_does_not_rebuild_the_view() {
+        use std::cell::Cell;
+
+        let env = Env::new(true, 1.0);
+        let mut s = RuneTranscriptState::screenshot();
+        s.live = false;
+        s.rows = (0..240)
+            .map(|i| RowData {
+                key: format!("scroll-{i}"),
+                role: if i % 4 == 0 { "user" } else { "agent" },
+                body: format!("Scroll row {i} body text."),
+                raw_body: format!("Scroll row {i} body text."),
+                at: format!("2026-11-12T12:{:02}:00Z", i % 60),
+                ..RowData::default()
+            })
+            .collect();
+        s.mark_history_seen();
+        let mut rt = Runtime::new(s, home_test_view, (468.0, 720.0), env);
+        rt.frame(0.0);
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        TRANSCRIPT_VIEW_BUILDS.with(|count| count.set(0));
+        for _ in 0..30 {
+            rt.wheel(234.0, 360.0, 120.0);
+            rt.frame(1.0 / 60.0);
+        }
+        let builds = TRANSCRIPT_VIEW_BUILDS.with(Cell::get);
+        assert_eq!(
+            builds, 0,
+            "scrolling a settled transcript must reuse mounted rows, not re-run the view"
+        );
     }
 
     #[test]

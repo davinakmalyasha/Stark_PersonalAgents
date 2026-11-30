@@ -1050,6 +1050,9 @@ impl CanvasState {
                 if let Some(rows) = snapshot.messages.get(&key) {
                     thread.rows = rows.iter().map(row_from_chat).collect();
                     thread.sync_usage_from_rows();
+                    // A boot snapshot is history: scrolling back through it
+                    // must not replay entrances.
+                    thread.mark_history_seen();
                 }
             }
         }
@@ -1149,13 +1152,12 @@ impl CanvasState {
         if thread.live || thread.aborting {
             return true;
         }
-        // History refresh replaces the rows wholesale. Keep the seen set for
-        // keys that survive, and drop the rest so a rewound/recreated row is
-        // treated as a fresh mount again.
-        let live: std::collections::HashSet<String> =
-            rows.iter().map(|row| row.key.clone()).collect();
-        thread.seen_rows.retain(|key| live.contains(key));
+        // History refresh replaces the rows wholesale. This page is settled
+        // (a live or aborting run returned above), so all of it is history:
+        // mark every key seen and let scrolling pass over it without replaying
+        // entrances or re-running the transcript view.
         thread.rows = rows.iter().map(row_from_chat).collect();
+        thread.mark_history_seen();
         thread.sync_usage_from_rows();
         thread.live = false;
         thread.aborting = false;
@@ -6360,7 +6362,7 @@ mod tests {
     }
 
     #[test]
-    fn history_refresh_keeps_seen_rows_and_drops_deleted_keys() {
+    fn history_refresh_marks_landed_rows_seen_and_drops_deleted_keys() {
         let mut canvas = CanvasState::map();
         let mut thread = crate::rune_transcript::RuneTranscriptState::screenshot();
         // Settled history refresh: a streaming thread would own its tail.
@@ -6372,21 +6374,31 @@ mod tests {
             .sessions
             .threads
             .insert("chat:ws:chat-1".to_string(), thread);
-        let rows = vec![crate::chats::ChatMsgRow {
-            key: "keep".to_string(),
-            ..Default::default()
-        }];
+        let rows = vec![
+            crate::chats::ChatMsgRow {
+                key: "keep".to_string(),
+                ..Default::default()
+            },
+            crate::chats::ChatMsgRow {
+                key: "landed".to_string(),
+                ..Default::default()
+            },
+        ];
         assert!(canvas.apply_chat_messages("ws:chat-1", &rows));
         let thread = &canvas.sessions.threads["chat:ws:chat-1"];
         assert!(
             thread.seen_rows.contains("keep"),
-            "a surviving row keeps its settled entrance"
+            "a surviving row stays settled"
+        );
+        assert!(
+            thread.seen_rows.contains("landed"),
+            "a settled history row lands seen, so scrolling to it does not animate"
         );
         assert!(
             !thread.seen_rows.contains("gone"),
-            "a removed row would animate again if it returned"
+            "a removed row is dropped from the set"
         );
-        assert_eq!(thread.rows.len(), 1);
+        assert_eq!(thread.rows.len(), 2);
     }
 
     #[test]

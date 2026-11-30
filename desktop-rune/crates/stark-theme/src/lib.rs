@@ -3,7 +3,7 @@
 //! Sources (`:root`, premium surfaces, send button, house and canvas layout):
 //! - index tokens and `.premium-surface` / `.send-button`
 //! - `.house-root`, hairlines, dock and cards
-//! - canvas stage, grid, cards `468x420` / compact `384x392`
+//! - canvas stage, grid, cards `468x420` / compact `468x420` (same footprint)
 //!
 //! Rune mapping: these become `rune::Theme::from_json` + `rune-kit Kit`
 //! (`Palette/Elevation/Type/Radius/Motion/Glyphs`). No raw literals in app code.
@@ -42,10 +42,11 @@ pub mod layout {
     pub const CARD_W: f32 = 468.0;
     /// Full chat card height (`.is-chat` fixed).
     pub const CARD_H: f32 = 420.0;
-    /// Compact (child depth>0) card width.
-    pub const CARD_COMPACT_W: f32 = 384.0;
+    /// Compact (child depth>0) card width. Matches the parent so long agent
+    /// replies get the same text width; compact styling stays in radius/type.
+    pub const CARD_COMPACT_W: f32 = 468.0;
     /// Compact card height.
-    pub const CARD_COMPACT_H: f32 = 392.0;
+    pub const CARD_COMPACT_H: f32 = 420.0;
     /// Card radius / compact radius.
     pub const CARD_RADIUS: f32 = 18.0;
     pub const CARD_RADIUS_COMPACT: f32 = 16.0;
@@ -154,8 +155,8 @@ mod tests {
         assert_eq!(color::SIDEBAR_BG, "#0f0f0f");
         assert_eq!(layout::CARD_W, 468.0);
         assert_eq!(layout::CARD_H, 420.0);
-        assert_eq!(layout::CARD_COMPACT_W, 384.0);
-        assert_eq!(layout::CARD_COMPACT_H, 392.0);
+        assert_eq!(layout::CARD_COMPACT_W, 468.0);
+        assert_eq!(layout::CARD_COMPACT_H, 420.0);
         assert_eq!(layout::CARD_RADIUS, 18.0);
         assert_eq!(layout::ZOOM_MIN, 0.45);
         assert_eq!(layout::ZOOM_MAX, 1.8);

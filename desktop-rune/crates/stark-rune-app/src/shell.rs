@@ -216,7 +216,7 @@ pub(crate) fn icon_settings(size: f32, color: rune::Color) -> Shape {
 fn rail_icon(tab: RailTab, size: f32, color: rune::Color) -> Shape {
     match tab {
         RailTab::Chats => icon_home(size, color),
-        RailTab::Group => icon_live(size, color),
+        RailTab::Group => crate::icons::folder_kanban(size, color),
         RailTab::Cloud => icon_cloud(size, color),
         // Not in the reference UI's rail (single-page: chats, projects, cloud only);
         // mapped for completeness if a panel reuses the helper.
@@ -600,7 +600,7 @@ impl PaletteHost for ShellState {
                 "command:rail-group",
                 "Group projects",
                 "Actions",
-                PaletteIcon::Users,
+                PaletteIcon::FolderKanban,
                 PaletteAction::OpenRail(RailTab::Group),
             )
             .subtitle("Switch the side panel to group projects")
@@ -950,7 +950,17 @@ fn cycle_session(s: &mut ShellState, delta: isize) {
 
 /// One session tab: card title + close. Press activates the chat (the reference UI
 /// `SessionTabs`: the active tab drives the home chat card).
-fn session_tab(s: &ShellState, id: &str, width: f32) -> El {
+/// Grouped: spawned children nest under their parent — no `↳ ` prefix, Bot
+/// glyph marks the child, and a parent with spawned chats carries a child
+/// count + chevron that expands the group inline.
+fn session_tab(
+    s: &ShellState,
+    id: &str,
+    width: f32,
+    child_count: usize,
+    expanded: bool,
+    is_child: bool,
+) -> El {
     let title = s
         .canvas
         .card(id)
@@ -962,23 +972,20 @@ fn session_tab(s: &ShellState, id: &str, width: f32) -> El {
         .card(id)
         .map(|c| c.kind.clone())
         .unwrap_or_else(|| "Main".to_string());
-    // `isSpawnedChat`: a chat row with a parent gets the Bot glyph and the
-    // `↳ ` title prefix (the reference UI `SessionTabs`).
-    let spawned = s
-        .canvas
-        .chat_rows
-        .iter()
-        .find(|c| c.card_id() == id)
-        .is_some_and(|c| c.parent_chat_id.is_some());
+    // `isSpawnedChat`: a chat row with a parent gets the Bot glyph. Grouped
+    // tabs read the hierarchy too, so a child without a server row yet still
+    // shows as a child.
+    let spawned = is_child
+        || s.canvas
+            .chat_rows
+            .iter()
+            .find(|c| c.card_id() == id)
+            .is_some_and(|c| c.parent_chat_id.is_some());
     let active = s.canvas.active_id == id;
     let running = s.canvas.card(id).map(|c| c.running).unwrap_or(false);
     let select = id.to_string();
     let close = id.to_string();
-    let title_text = if spawned {
-        format!("↳ {title}")
-    } else {
-        title
-    };
+    let title_text = title;
     let mut title_style = rune::tok::TextStyle::new(12.0, 400.0);
     title_style.line_height = 12.0;
     // Rune measures text to whole points (`measure` rounds up); the reference UI keeps
@@ -1040,6 +1047,50 @@ fn session_tab(s: &ShellState, id: &str, width: f32) -> El {
                 title.group_color(ink("#e4e4e7"))
             }
         });
+    if child_count > 0 {
+        // Parent group badge: child count + chevron. The chevron is its own
+        // press target so expanding never also re-selects the parent.
+        let toggle = id.to_string();
+        let chevron_color = ink(if active { "#e4e4e7" } else { "#71717a" });
+        el = el.child(
+            rune::el()
+                .key(format!("session-{id}-group"))
+                .role("button")
+                .focusable(true)
+                .label(if expanded {
+                    "Collapse child sessions".to_string()
+                } else {
+                    format!("Expand {child_count} child sessions")
+                })
+                .h(18.0)
+                .items_center()
+                .gap(2.0)
+                .px(4.0)
+                .radius(6.0)
+                .hover(rgba(1.0, 1.0, 1.0, 0.08))
+                .hover_group()
+                .on_press_enter(move |s: &mut ShellState| {
+                    s.canvas.toggle_tab_group(&toggle);
+                })
+                .child(
+                    text(child_count.to_string())
+                        .key(format!("session-{id}-count"))
+                        .font(rune::tok::TextStyle::new(10.0, 600.0))
+                        .color(ink(if active { "#e4e4e7" } else { "#71717a" })),
+                )
+                .child(
+                    rune::el()
+                        .key(format!("session-{id}-chev"))
+                        .size(10.0, 10.0)
+                        .inert()
+                        .shape(if expanded {
+                            crate::icons::chevron_down(10.0, chevron_color)
+                        } else {
+                            crate::icons::chevron_right(10.0, chevron_color)
+                        }),
+                ),
+        );
+    }
     if running {
         // `session-run-dot` (6pt, breathing glow) between title and close.
         el = el.child(
@@ -1657,8 +1708,11 @@ fn shell_topbar(s: &ShellState, cx: &mut Cx<ShellState>, w: f32) -> El {
     };
 
     // Give tabs equal shares of the visible strip, like the reference UI:
-    // 210pt with room, shrinking to 96pt before the strip scrolls.
-    let tabs_n = s.canvas.sessions.order.len();
+    // 210pt with room, shrinking to 96pt before the strip scrolls. Only
+    // roots + the one expanded group show; `sessions.order` stays the full
+    // tab set so canvas order and Ctrl+Tab keep working.
+    let visible: Vec<String> = s.canvas.visible_tabs();
+    let tabs_n = visible.len();
     // `+`, both outer gutters and the gap; the rest is the tab strip. The
     // caption reservation is part of the trailing gutter.
     let fixed = 8.0 + 6.0 + chrome.trailing;
@@ -1696,10 +1750,16 @@ fn shell_topbar(s: &ShellState, cx: &mut Cx<ShellState>, w: f32) -> El {
         .label("Sessions")
         .focus_group();
     let mut previous_active = false;
-    for (index, id) in s.canvas.sessions.order.clone().iter().enumerate() {
+    // Child tabs sit directly after their parent with no divider; they read
+    // as one group instead of flat siblings.
+    let parent_map = s.canvas.tab_parent_map();
+    let is_child = |id: &String| parent_map.get(id).is_some_and(|p| visible.contains(p));
+    for (index, id) in visible.iter().enumerate() {
         let active = s.canvas.active_id == *id;
-        // A divider between two quiet tabs; the active pill separates itself.
-        if index > 0 && !active && !previous_active {
+        let child = is_child(id);
+        // A divider between two quiet tabs; the active pill separates itself,
+        // and a child never separates from its parent.
+        if index > 0 && !active && !previous_active && !child {
             tabs = tabs.child(
                 rune::el()
                     .key(format!("tab-sep-{index}"))
@@ -1710,7 +1770,9 @@ fn shell_topbar(s: &ShellState, cx: &mut Cx<ShellState>, w: f32) -> El {
                     .inert(),
             );
         }
-        tabs = tabs.child(session_tab(s, id, tab_w));
+        let child_count = s.canvas.tab_children(id).len();
+        let expanded = s.canvas.sessions.expanded_tab_group.as_deref() == Some(id.as_str());
+        tabs = tabs.child(session_tab(s, id, tab_w, child_count, expanded, child));
         previous_active = active;
     }
 
@@ -4338,7 +4400,9 @@ mod tests {
         assert!(tab[0] >= 0.0, "tab inside the strip");
 
         // Quiet tabs are separated by a hairline; the active pill is not.
-        let ids = rt.state.canvas.sessions.order.clone();
+        // Grouped children hide by default, so separators follow the visible
+        // strip — never the full tab order.
+        let ids = rt.state.canvas.visible_tabs();
         let active = rt.state.canvas.active_id.clone();
         let mut saw_separator = false;
         for index in 1..ids.len() {
@@ -4350,6 +4414,63 @@ mod tests {
             }
         }
         assert!(saw_separator, "open tabs show dividers");
+    }
+
+    #[test]
+    fn top_bar_nests_spawned_tabs_under_their_parent() {
+        let env = Env::new(true, 1.0);
+        let mut rt = Runtime::new(ShellState::default(), shell_view, (1280.0, 900.0), env);
+        rt.frame(0.0);
+        // The seeded scene nests one spawned tab: roots show, the child hides.
+        let order = rt.state.canvas.sessions.order.clone();
+        assert!(order.len() >= 3, "seeded tabs exist");
+        let visible = rt.state.canvas.visible_tabs();
+        assert!(
+            visible.len() < order.len(),
+            "spawned child hidden by default"
+        );
+        let parent = rt
+            .state
+            .canvas
+            .sessions
+            .order
+            .iter()
+            .find(|id| !rt.state.canvas.tab_children(id).is_empty())
+            .expect("a parent tab")
+            .clone();
+        let child = rt.state.canvas.tab_children(&parent)[0].clone();
+        assert!(
+            rt.find(&format!("session-{child}")).is_none(),
+            "child tab hidden until expanded"
+        );
+        // Parent carries the group badge; the child title has no `↳ ` prefix.
+        assert!(
+            rt.find(&format!("session-{parent}-group")).is_some(),
+            "parent shows child count + chevron"
+        );
+        assert!(
+            rt.find(&format!("session-{parent}-count")).is_some(),
+            "parent shows the child count"
+        );
+        // Chevron expands the child inline; no divider splits the group.
+        let (x, y) = rt
+            .find(&format!("session-{parent}-group"))
+            .expect("chevron placed");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(
+            rt.find(&format!("session-{child}")).is_some(),
+            "expanded child mounts"
+        );
+        let visible = rt.state.canvas.visible_tabs();
+        let parent_ix = visible.iter().position(|id| id == &parent).expect("parent");
+        let child_ix = visible.iter().position(|id| id == &child).expect("child");
+        assert_eq!(
+            child_ix,
+            parent_ix + 1,
+            "child sits directly after its parent"
+        );
     }
 
     #[test]

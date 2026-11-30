@@ -1270,7 +1270,7 @@ async fn fetch_snapshot_wasm() -> Result<ChatSnapshot, String> {
 // ── Canvas layout (`canvasGraph.ts`) ──────────────────────────────────────
 
 const ROOT_WIDTH: f32 = 468.0;
-const CHILD_WIDTH: f32 = 384.0;
+const CHILD_WIDTH: f32 = 468.0;
 const ROOT_GAP: f32 = 120.0;
 const CHILD_GAP: f32 = 64.0;
 const LEVEL_GAP: f32 = 470.0;

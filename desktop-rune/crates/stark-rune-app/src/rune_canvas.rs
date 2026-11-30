@@ -5,9 +5,11 @@
 //! Rune mapping:
 //! - dotted grid: 26pt dot `el`s (the browser's radial-gradient tile has no
 //!   single-primitive equivalent; one element per dot keeps the look exact).
-//! - cards: `absolute(x, y)` in the canvas box, `468x420` / compact `384x392`,
-//!   18/16px radius, `#0b0b0e` fill, hairline border. Drag is on the header row
-//!   only — body clicks must stay clicks (`CanvasStage.tsx onPointerDown`).
+//! - cards: `absolute(x, y)` in the canvas box, `468x420` (children share the
+//!   parent footprint so long replies get the same text width; compact styling
+//!   stays in radius/type only), 18/16px radius, `#0b0b0e` fill, hairline
+//!   border. Drag is on the header row only — body clicks must stay clicks
+//!   (`CanvasStage.tsx onPointerDown`).
 //! - edges: one inert full-canvas overlay with `Shape::stroke_path` cubics,
 //!   parent bottom-centre → child top-centre, same bend floor as
 //!   `stark-kit::edge_path` (34pt, 0.48 factor). Inert so it never steals drags.
@@ -296,6 +298,10 @@ pub struct Sessions {
     /// Visible top-level rows in the Main filter (`generalLimit`),
     /// defaulting to `GENERAL_PAGE` (15). Grows by 15 per Load more press.
     pub general_limit: usize,
+    /// Top-bar tab group that is expanded inline. One open group at a time:
+    /// `Some(parent_card_id)` shows that parent's spawned children directly
+    /// after it; `None` shows roots only. Mirrors the sidebar nest.
+    pub expanded_tab_group: Option<String>,
 }
 
 impl std::fmt::Debug for Sessions {
@@ -313,6 +319,7 @@ impl std::fmt::Debug for Sessions {
             .field("spawn_expanded", &self.spawn_expanded)
             .field("collapsed_ws", &self.collapsed_ws)
             .field("general_limit", &self.general_limit)
+            .field("expanded_tab_group", &self.expanded_tab_group)
             .finish()
     }
 }
@@ -335,6 +342,7 @@ impl Clone for Sessions {
             collapsed_ws: self.collapsed_ws.clone(),
             project_limits: self.project_limits.clone(),
             general_limit: self.general_limit,
+            expanded_tab_group: self.expanded_tab_group.clone(),
         }
     }
 }
@@ -357,6 +365,7 @@ impl Default for Sessions {
             collapsed_ws: std::collections::HashSet::new(),
             project_limits: std::collections::HashMap::new(),
             general_limit: GENERAL_PAGE,
+            expanded_tab_group: None,
         }
     }
 }
@@ -372,6 +381,30 @@ impl Sessions {
         .into_iter()
         .flatten()
         .min()
+    }
+}
+
+/// Hamburger menu on a canvas chat card: rename + delete live in a
+/// fixed-chrome canvas overlay anchored under the card header, not in the
+/// card flow (so it is never clipped by the card or its scroll).
+#[derive(Debug, Clone)]
+pub struct CardMenu {
+    pub card_id: String,
+    pub renaming: bool,
+    pub draft: rune::TextEdit,
+}
+
+impl CardMenu {
+    pub fn new(card_id: &str, title: &str) -> Self {
+        let mut draft = rune::TextEdit::new(title);
+        draft.anchor = 0;
+        draft.focus = draft.text.len();
+        draft.focused = true;
+        Self {
+            card_id: card_id.to_string(),
+            renaming: false,
+            draft,
+        }
     }
 }
 
@@ -440,8 +473,9 @@ pub struct CanvasState {
     pub card_attachment_errors: std::collections::HashMap<String, String>,
     /// Card currently showing the compact file-drop ring.
     pub card_drop: Option<String>,
-    /// Card id whose connected-agents menu is open (single open at a time).
-    pub agents_open: Option<String>,
+    /// Hamburger menu on a chat card (single open at a time). Fixed-chrome
+    /// overlay anchored under the header; holds rename + delete.
+    pub card_menu: Option<CardMenu>,
     /// Kind dropdown open in the chats panel.
     pub kind_open: bool,
     /// Add menu (`CanvasAddMenu`): open flag, tab, live search.
@@ -537,7 +571,7 @@ impl Clone for CanvasState {
             card_attachments: self.card_attachments.clone(),
             card_attachment_errors: self.card_attachment_errors.clone(),
             card_drop: self.card_drop.clone(),
-            agents_open: self.agents_open.clone(),
+            card_menu: self.card_menu.clone(),
         }
     }
 }
@@ -645,7 +679,7 @@ impl CanvasState {
             card_attachments: std::collections::HashMap::new(),
             card_attachment_errors: std::collections::HashMap::new(),
             card_drop: None,
-            agents_open: None,
+            card_menu: None,
         };
         state.seed_sessions();
         state
@@ -763,6 +797,28 @@ impl CanvasState {
         self.layout_meta = layout_meta;
         self.edges = edges;
         self.sessions.order = self.cards.iter().map(|c| c.id.clone()).collect();
+        // A snapshot that drops cards also drops their menu and their tab
+        // group; a surviving active child keeps its group open.
+        if let Some(menu) = self.card_menu.clone() {
+            if !self.cards.iter().any(|c| c.id == menu.card_id) {
+                self.card_menu = None;
+            }
+        }
+        if let Some(expanded) = self.sessions.expanded_tab_group.clone() {
+            let still_open = self.sessions.order.contains(&expanded);
+            let map = self.tab_parent_map();
+            let still_has_kids = self
+                .sessions
+                .order
+                .iter()
+                .any(|oid| map.get(oid).is_some_and(|p| p == &expanded));
+            if !still_open || !still_has_kids {
+                self.sessions.expanded_tab_group = None;
+            }
+        }
+        if !self.active_id.is_empty() {
+            self.ensure_tab_group_for(&self.active_id.clone());
+        }
         // Spawned child cards are on the map without being tabs, so the boot
         // hydrate never touches them. Fetch each real chat's history once.
         let mut fetches = std::mem::take(&mut self.pending_chat_fetches);
@@ -807,6 +863,8 @@ impl CanvasState {
             self.card_attachments.clear();
             self.card_attachment_errors.clear();
             self.card_drop = None;
+            self.card_menu = None;
+            self.sessions.expanded_tab_group = None;
             self.known_chats.clear();
             self.hydrated_chats.clear();
             self.running_tab = None;
@@ -1299,11 +1357,14 @@ impl CanvasState {
     }
 
     /// Select a session: active row + camera focus + home chat overlay.
+    /// Selecting a spawned child auto-expands its parent group so the top
+    /// bar never hides the active tab.
     pub fn select_card(&mut self, id: &str) {
         if self.card(id).is_none() {
             return;
         }
         self.active_id = id.to_string();
+        self.ensure_tab_group_for(id);
         if self.real {
             if let Some(key) = id.strip_prefix("chat:") {
                 if key.contains(':') && !key.starts_with("local:") {
@@ -1313,6 +1374,142 @@ impl CanvasState {
         }
         self.sessions.sheet = Some(id.to_string());
         self.focus_card(id);
+    }
+
+    /// Parent → child card ids from the layout (`parentItemId`, edges as
+    /// fallback so the seeded scene groups too).
+    pub fn tab_parent_map(&self) -> std::collections::HashMap<String, String> {
+        let mut map = std::collections::HashMap::new();
+        for (child, meta) in &self.layout_meta {
+            if let Some(parent) = &meta.parent_item_id {
+                map.insert(child.clone(), parent.clone());
+            }
+        }
+        for (parent, child) in &self.edges {
+            map.entry(child.clone()).or_insert_with(|| parent.clone());
+        }
+        map
+    }
+
+    /// Direct children of a parent card, in tab order.
+    pub fn tab_children(&self, parent_id: &str) -> Vec<String> {
+        let map = self.tab_parent_map();
+        self.sessions
+            .order
+            .iter()
+            .filter(|id| map.get(*id).is_some_and(|p| p == parent_id))
+            .cloned()
+            .collect()
+    }
+
+    /// Root ancestor of a tab: walk up while the parent is itself an open
+    /// tab. A tab whose parent is closed (or missing) reads as a root.
+    pub fn tab_root(&self, id: &str) -> String {
+        let map = self.tab_parent_map();
+        let mut cur = id.to_string();
+        while let Some(parent) = map.get(&cur).cloned() {
+            if !self.sessions.order.contains(&parent) {
+                break;
+            }
+            if parent == cur {
+                break;
+            }
+            cur = parent;
+        }
+        cur
+    }
+
+    /// Tabs the top bar shows: roots always, plus the full subtree of the
+    /// one expanded group, children inline directly after their parent.
+    /// `sessions.order` is untouched — this only derives the visible strip.
+    pub fn visible_tabs(&self) -> Vec<String> {
+        let map = self.tab_parent_map();
+        let is_root = |id: &String| map.get(id).is_none_or(|p| !self.sessions.order.contains(p));
+        let roots: Vec<String> = self
+            .sessions
+            .order
+            .iter()
+            .filter(|id| is_root(id))
+            .cloned()
+            .collect();
+        let Some(expanded) = self.sessions.expanded_tab_group.clone() else {
+            return roots;
+        };
+        if !roots.contains(&expanded) {
+            return roots;
+        }
+        let mut out = Vec::new();
+        for root in roots {
+            out.push(root.clone());
+            if root == expanded {
+                // Full subtree of the expanded root, in tab order, so a
+                // child never renders stranded between unrelated tabs.
+                for id in &self.sessions.order {
+                    if id != &root && self.tab_root(id) == expanded {
+                        out.push(id.clone());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Auto-expand the group a tab belongs to (no-op for roots).
+    pub fn ensure_tab_group_for(&mut self, id: &str) {
+        let root = self.tab_root(id);
+        if root != id {
+            self.sessions.expanded_tab_group = Some(root);
+        }
+    }
+
+    /// Chevron toggle for a parent tab.
+    pub fn toggle_tab_group(&mut self, parent_id: &str) {
+        if self.sessions.expanded_tab_group.as_deref() == Some(parent_id) {
+            self.sessions.expanded_tab_group = None;
+        } else {
+            self.sessions.expanded_tab_group = Some(parent_id.to_string());
+        }
+    }
+
+    /// Commit the card hamburger menu's rename draft. Optimistic local
+    /// rename; the caller fires the server `PUT …/title` for real chats.
+    pub fn commit_card_menu(&mut self) -> Option<(String, String, String)> {
+        let menu = self.card_menu.take()?;
+        let title = menu.draft.text.trim().to_string();
+        let card_id = menu.card_id.clone();
+        let renaming = menu.renaming;
+        if !renaming || title.is_empty() {
+            // Not a rename submit (menu dismissed or empty): restore the
+            // menu without the rename flag so Escape/empty never renames.
+            if !renaming {
+                self.card_menu = Some(CardMenu {
+                    renaming: false,
+                    ..menu
+                });
+            }
+            return None;
+        }
+        let key = card_id.strip_prefix("chat:")?.to_string();
+        let (workspace_id, chat_id) = key.split_once(':')?;
+        if workspace_id.is_empty() || chat_id.is_empty() {
+            return None;
+        }
+        let previous = self.card(&card_id).map(|c| c.title.clone());
+        if previous.as_deref() == Some(title.as_str()) {
+            self.card_menu = Some(CardMenu {
+                renaming: false,
+                ..menu
+            });
+            return None;
+        }
+        self.rename_chat_local(workspace_id, chat_id, &title);
+        // Keep the menu open on the renamed card so delete stays reachable.
+        self.card_menu = Some(CardMenu {
+            card_id,
+            renaming: false,
+            draft: rune::TextEdit::new(&title),
+        });
+        Some((workspace_id.to_string(), chat_id.to_string(), title))
     }
 
     /// Get-or-create the transcript thread for a card.
@@ -1522,7 +1719,7 @@ impl CanvasState {
         self.card_attachments.clear();
         self.card_attachment_errors.clear();
         self.card_drop = None;
-        self.agents_open = None;
+        self.card_menu = None;
         self.kind_open = false;
         self.add_open = false;
         self.add_tab = String::new();
@@ -1605,37 +1802,100 @@ impl CanvasState {
 
     /// Close a session: the card and tab go, but the thread stays — reopening
     /// from the Add menu restores its history (closing a tab never deletes
-    /// The chat, like the reference UI). Selection and sheet fall back to the first
-    /// remaining session.
+    /// The chat, like the reference UI). Closing a parent closes its whole
+    /// spawned subtree. Closing the active child falls back to its parent.
     pub fn close_session(&mut self, id: &str) {
-        if let Some(card) = self.cards.iter().find(|c| c.id == id) {
-            if card.item == MapCardItem::Chat && !self.closed.iter().any(|(cid, _)| cid == id) {
-                self.closed.push((id.to_string(), card.title.clone()));
+        // Subtree closure: the tab plus every open tab rooted under it.
+        let mut to_close = vec![id.to_string()];
+        let map = self.tab_parent_map();
+        let mut grew = true;
+        while grew {
+            grew = false;
+            for oid in self.sessions.order.clone() {
+                if to_close.contains(&oid) {
+                    continue;
+                }
+                let mut cur = oid.clone();
+                while let Some(parent) = map.get(&cur).cloned() {
+                    if to_close.contains(&parent) {
+                        to_close.push(oid.clone());
+                        grew = true;
+                        break;
+                    }
+                    if parent == cur {
+                        break;
+                    }
+                    cur = parent;
+                }
             }
+        }
+        // Remember the active child's parent before anything is removed.
+        let active_parent = if to_close.contains(&self.active_id) {
+            map.get(&self.active_id)
+                .cloned()
+                .filter(|p| !to_close.contains(p) && self.sessions.order.contains(p))
+        } else {
+            None
+        };
+        for cid in &to_close {
+            if let Some(card) = self.cards.iter().find(|c| c.id == *cid) {
+                if card.item == MapCardItem::Chat
+                    && !self.closed.iter().any(|(closed_id, _)| closed_id == cid)
+                {
+                    self.closed.push((cid.clone(), card.title.clone()));
+                }
+            }
+            self.manual_cards.remove(cid);
+            self.clear_card_draft(cid);
         }
         // Closing a real tab drops it from the open set; the graph relayout
         // also removes children that were only visible under it.
-        if let Some(key) = id.strip_prefix("chat:") {
-            if self.open_tabs.iter().any(|k| k == key) {
-                self.open_tabs.retain(|k| k != key);
-                self.sync_graph_cards();
+        let mut tabs_changed = false;
+        for cid in &to_close {
+            if let Some(key) = cid.strip_prefix("chat:") {
+                if self.open_tabs.iter().any(|k| k == key) {
+                    self.open_tabs.retain(|k| k != key);
+                    tabs_changed = true;
+                }
             }
         }
-        self.cards.retain(|c| c.id != id);
-        self.manual_cards.remove(id);
-        self.clear_card_draft(id);
-        self.sessions.order.retain(|o| o != id);
-        if self.sessions.sheet.as_deref() == Some(id) {
+        if tabs_changed {
+            self.sync_graph_cards();
+        }
+        self.cards.retain(|c| !to_close.contains(&c.id));
+        self.sessions.order.retain(|o| !to_close.contains(o));
+        if let Some(menu) = self.card_menu.clone() {
+            if to_close.contains(&menu.card_id) {
+                self.card_menu = None;
+            }
+        }
+        if self
+            .sessions
+            .sheet
+            .as_ref()
+            .is_some_and(|s| to_close.contains(s))
+        {
             self.sessions.sheet = None;
         }
-        if self.active_id == id {
-            self.active_id = self
+        if to_close.contains(&self.active_id) {
+            // An active child falls back to its surviving parent; otherwise
+            // the first remaining session (the reference UI `closeTab` pick).
+            self.active_id = active_parent
+                .or_else(|| self.sessions.order.first().cloned())
+                .or_else(|| self.cards.first().map(|c| c.id.clone()))
+                .unwrap_or_default();
+        }
+        // An expanded group whose parent closed (or emptied) collapses.
+        if let Some(expanded) = self.sessions.expanded_tab_group.clone() {
+            let still_open = self.sessions.order.contains(&expanded);
+            let still_has_kids = self
                 .sessions
                 .order
-                .first()
-                .or_else(|| self.cards.first().map(|c| &c.id))
-                .cloned()
-                .unwrap_or_default();
+                .iter()
+                .any(|oid| map.get(oid).is_some_and(|p| p == &expanded));
+            if !still_open || !still_has_kids {
+                self.sessions.expanded_tab_group = None;
+            }
         }
         // Closing a tab never leaves the map without its home chat card:
         // selection falls through to the first remaining session.
@@ -1658,6 +1918,10 @@ impl CanvasState {
             self.active_tab = key.to_string();
         } else if !self.open_tabs.contains(&self.active_tab) {
             self.active_tab = self.open_tabs.first().cloned().unwrap_or_default();
+        }
+        // A surviving active child keeps its group open across the relayout.
+        if !self.active_id.is_empty() {
+            self.ensure_tab_group_for(&self.active_id.clone());
         }
     }
 
@@ -2600,8 +2864,6 @@ fn card_view<S: CanvasHost + crate::rune_transcript::TranscriptHost + 'static>(
     files: &[crate::chats::ChatAttachment],
     files_error: Option<&str>,
     drop_active: bool,
-    kids: &[(String, String)],
-    menu_open: bool,
     hover: &crate::motion::HoverSet,
 ) -> El {
     if card.item == MapCardItem::Project {
@@ -2740,11 +3002,13 @@ fn card_view<S: CanvasHost + crate::rune_transcript::TranscriptHost + 'static>(
     };
     let open_id = id.clone();
     let close_id = id.clone();
-    let menu_id = id.clone();
+    let menu_card_id = id.clone();
+    let menu_card_title = card.title.clone();
     // Header (`canvas-card-head`): grip (the drag handle), type icon, linked
-    // title + subtitle, status, agents menu, close. The title opens the chat
+    // title + subtitle, status, card menu, close. The title opens the chat
     // (`titleOpen`); close removes the card (`onRemove` — same as tab × here,
-    // local scene state only).
+    // local scene state only). The hamburger opens the card menu overlay
+    // (rename + delete); the × only closes, history stays.
     let head = row()
         .key(format!("{id}-head"))
         .w_full()
@@ -2840,41 +3104,38 @@ fn card_view<S: CanvasHost + crate::rune_transcript::TranscriptHost + 'static>(
                 ),
         )
         .child(badge)
-        .child({
-            let mut agents_btn = row()
-                .key(format!("{id}-agents"))
+        .child(
+            rune::el()
+                .key(format!("{id}-menu"))
                 .size(26.0, 26.0)
                 .radius(8.0)
                 .center()
-                .gap(3.0)
                 .role("button")
                 .focusable(true)
-                .label(format!("Connected agents ({})", kids.len()))
+                .label(format!("Chat actions for {}", card.title))
+                .help("Rename or delete this chat")
+                .hover(ink("#ffffff12"))
+                .hover_group()
                 .on_press_enter(move |s: &mut S| {
                     let c = s.canvas_mut();
-                    if c.agents_open.as_deref() == Some(menu_id.as_str()) {
-                        c.agents_open = None;
+                    if c.card_menu
+                        .as_ref()
+                        .is_some_and(|m| m.card_id == menu_card_id)
+                    {
+                        c.card_menu = None;
                     } else {
-                        c.agents_open = Some(menu_id.clone());
+                        c.card_menu = Some(CardMenu::new(&menu_card_id, &menu_card_title));
+                        c.add_open = false;
                     }
                 })
                 .child(
                     rune::el()
-                        .key(format!("{id}-agents-icon"))
+                        .key(format!("{id}-menu-icon"))
                         .size(14.0, 14.0)
                         .inert()
-                        .shape(network_icon(ink("#7c7c85"))),
-                );
-            if !kids.is_empty() {
-                agents_btn = agents_btn.child(
-                    text(kids.len().to_string())
-                        .key(format!("{id}-agents-count"))
-                        .font(rune::tok::TextStyle::new(9.0, 600.0))
-                        .color(ink("#a1a1aa")),
-                );
-            }
-            agents_btn
-        })
+                        .shape(menu_icon(ink("#7c7c85"))),
+                ),
+        )
         .child(
             rune::el()
                 .key(format!("{id}-close"))
@@ -2883,6 +3144,7 @@ fn card_view<S: CanvasHost + crate::rune_transcript::TranscriptHost + 'static>(
                 .role("button")
                 .focusable(true)
                 .label(format!("Close {}", card.title))
+                .help("Close card — history stays")
                 .child(rune::el().size(14.0, 14.0).inert().shape(crate::lucide_x(
                     14.0,
                     2.0,
@@ -2893,8 +3155,10 @@ fn card_view<S: CanvasHost + crate::rune_transcript::TranscriptHost + 'static>(
                 }),
         );
     // Conversation (`canvas-card-conversation`): the reference UI shows the latest user
-    // and agent rows, top-aligned in a flex-1 scroll area (2/16/14 padding,
-    // 14pt gap). It must grow, or the dock rides up under the content.
+    // and agent rows in a flex-1 scroll area (2/16/14 padding, 14pt gap).
+    // It must grow, or the dock rides up under the content. Sticks to the
+    // bottom so a long agent reply opens on its tail instead of cropping
+    // mid-message; the card still scrolls for the full preview.
     let convo = {
         let base = col()
             .key(format!("{id}-convo"))
@@ -2905,9 +3169,7 @@ fn card_view<S: CanvasHost + crate::rune_transcript::TranscriptHost + 'static>(
             .px(16.0)
             .pt(2.0)
             .pb(14.0)
-            .scroll(rune::ScrollSpec {
-                stick_bottom: false,
-            });
+            .scroll(rune::ScrollSpec { stick_bottom: true });
         match thread {
             Some(t) if !t.rows.is_empty() => {
                 let mut idxs: Vec<usize> = Vec::new();
@@ -2951,58 +3213,6 @@ fn card_view<S: CanvasHost + crate::rune_transcript::TranscriptHost + 'static>(
         }
     };
     view = view.child(head);
-    // Connected-agents menu (`canvas-card-agent-menu`): child chats of this
-    // card; a press selects the child.
-    if menu_open {
-        let mut menu = col()
-            .key(format!("{id}-agents-menu"))
-            .w_full()
-            .gap(2.0)
-            .transition(crate::motion::menu_enter())
-            .px(14.0)
-            .child(
-                text("Connected agents".to_string())
-                    .font(rune::tok::TextStyle::new(9.0, 600.0))
-                    .color(ink("#52525b")),
-            );
-        if kids.is_empty() {
-            menu = menu.child(
-                text("No connected agents.".to_string())
-                    .font(rune::tok::TextStyle::new(10.0, 400.0))
-                    .color(ink("#52525b")),
-            );
-        }
-        for (kid_id, kid_title) in kids {
-            let target = kid_id.clone();
-            menu = menu.child(
-                row()
-                    .key(format!("{id}-agent-{kid_id}"))
-                    .w_full()
-                    .items_center()
-                    .gap(8.0)
-                    .radius(6.0)
-                    .px(8.0)
-                    .py(5.0)
-                    .role("button")
-                    .focusable(true)
-                    .label(format!("Open {kid_title}"))
-                    .hover(ink("#ffffff0a"))
-                    .hover_group()
-                    .on_press_enter(move |s: &mut S| {
-                        let c = s.canvas_mut();
-                        c.agents_open = None;
-                        c.select_card(&target);
-                    })
-                    .child(
-                        text(kid_title.clone())
-                            .font(rune::tok::TextStyle::new(11.0, 500.0))
-                            .color(ink("#d4d4d8"))
-                            .group_color(ink("#ffffff")),
-                    ),
-            );
-        }
-        view = view.child(menu);
-    }
     view = view.child(convo);
     // Canvas card dock. Pending questions replace the prompt dock with the
     // compact Ask panel on every card except the active one (whose full
@@ -3303,6 +3513,235 @@ fn card_view<S: CanvasHost + crate::rune_transcript::TranscriptHost + 'static>(
                 .inert(),
         );
     view
+}
+
+/// Commit the hamburger menu's rename draft and fire the server write.
+/// Local drafts only rename locally; real chats also `PUT …/title`.
+pub fn commit_card_menu_rename<S: CanvasHost + 'static>(s: &mut S) {
+    let res = s.canvas_mut().commit_card_menu();
+    let Some((workspace_id, chat_id, title)) = res else {
+        return;
+    };
+    if workspace_id == "local" {
+        return;
+    }
+    if let Some(chats) = s.chats_mut() {
+        crate::chats::rename_chat(chats, &workspace_id, &chat_id, &title);
+    }
+}
+
+/// Hamburger menu overlay for a chat card: rename + delete in a fixed-chrome
+/// panel anchored under the card header. Transparent backdrop closes (and
+/// cancels a rename); the panel itself is modal so a backdrop press never
+/// also presses a card. Clamped to the viewport, never clipped by the card.
+pub fn card_menu_overlay<S: CanvasHost + 'static>(s: &CanvasState) -> Option<El> {
+    let menu = s.card_menu.clone()?;
+    let card = s.card(&menu.card_id)?;
+    let (w, _) = card.size();
+    let k = s.cam.scale.max(0.45);
+    let vw = s.view_w.max(1.0);
+    let vh = s.view_h.max(1.0);
+    let menu_w = 220.0;
+    let menu_h = if menu.renaming { 150.0 } else { 110.0 };
+    let sx = card.x * k + s.cam.x;
+    let sy = card.y * k + s.cam.y;
+    let x = (sx + w * k - menu_w - 10.0).clamp(8.0, (vw - menu_w - 8.0).max(8.0));
+    let y = (sy + 54.0).clamp(8.0, (vh - menu_h - 8.0).max(8.0));
+    let card_id = menu.card_id.clone();
+    let key = menu
+        .card_id
+        .strip_prefix("chat:")
+        .unwrap_or(&menu.card_id)
+        .to_string();
+    let sid = key.clone();
+    let sid_is_local = sid.starts_with("local:");
+    let confirming = !sid_is_local && s.delete_confirming(&sid);
+    let close_id = card_id.clone();
+    let rename_id = card_id.clone();
+    let delete_id = card_id.clone();
+    let mut panel = col()
+        .key(format!("{card_id}-cardmenu"))
+        .w(menu_w)
+        .radius(10.0)
+        .fill(ink("#121317fa"))
+        .border(1.0, ink("#ffffff17"))
+        .shadow(
+            0.0,
+            70.0,
+            rune::Color {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.55,
+            },
+        )
+        .px(8.0)
+        .pt(6.0)
+        .pb(6.0)
+        .gap(4.0)
+        .transition(crate::motion::menu_enter());
+    if menu.renaming {
+        panel = panel.child(
+            text_input(&menu.draft, rune::tok::TextStyle::new(12.0, 400.0))
+                .key(format!("{card_id}-cardmenu-input"))
+                .w_full()
+                .h(28.0)
+                .px(8.0)
+                .radius(6.0)
+                .border(1.0, ink("#ffffff40"))
+                .border_layout()
+                .fill(rune::Color {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.4,
+                })
+                .caret(ink("#f2f2f4"), crate::motion::TEXT_SELECTION)
+                .on_edit(move |s: &mut S| {
+                    let canvas = s.canvas_mut();
+                    match canvas.card_menu.as_mut() {
+                        Some(m) => &mut m.draft,
+                        None => &mut canvas.sessions.rename_spare,
+                    }
+                })
+                .on_submit(|s: &mut S, tx: &mut rune::Tx| {
+                    commit_card_menu_rename(s);
+                    tx.blur();
+                })
+                .on_input_key(|s: &mut S, key: &rune::KeyEvent, tx: &mut rune::Tx| {
+                    if key.key != rune::Key::Escape {
+                        return false;
+                    }
+                    if let Some(m) = s.canvas_mut().card_menu.as_mut() {
+                        m.renaming = false;
+                    }
+                    tx.blur();
+                    true
+                }),
+        );
+        panel = panel.child(
+            text("Enter to save · Esc to cancel".to_string())
+                .key(format!("{card_id}-cardmenu-hint"))
+                .font(rune::tok::TextStyle::new(9.0, 400.0))
+                .color(ink("#52525b")),
+        );
+    } else {
+        panel = panel.child(
+            row()
+                .key(format!("{card_id}-cardmenu-rename"))
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .radius(6.0)
+                .px(8.0)
+                .py(6.0)
+                .role("button")
+                .focusable(true)
+                .label(format!("Rename {}", card.title))
+                .hover(ink("#ffffff0a"))
+                .hover_group()
+                .on_press_enter(move |s: &mut S| {
+                    if let Some(m) = s.canvas_mut().card_menu.as_mut() {
+                        if m.card_id == rename_id {
+                            m.renaming = true;
+                        }
+                    }
+                })
+                .child(
+                    rune::el()
+                        .size(12.0, 12.0)
+                        .inert()
+                        .shape(crate::icons::pencil(12.0, ink("#a1a1aa"))),
+                )
+                .child(
+                    text("Rename".to_string())
+                        .font(rune::tok::TextStyle::new(11.0, 500.0))
+                        .color(ink("#d4d4d8"))
+                        .group_color(ink("#ffffff")),
+                ),
+        );
+    }
+    let delete_label = if confirming {
+        "Click again to delete".to_string()
+    } else {
+        "Delete".to_string()
+    };
+    panel = panel.child(
+        row()
+            .key(format!("{card_id}-cardmenu-delete"))
+            .w_full()
+            .items_center()
+            .gap(8.0)
+            .radius(6.0)
+            .px(8.0)
+            .py(6.0)
+            .role("button")
+            .focusable(true)
+            .label(delete_label.clone())
+            .hover(ink(if confirming { "#ef444426" } else { "#ffffff0a" }))
+            .hover_group()
+            .fill(ink(if confirming { "#ef444426" } else { "#00000000" }))
+            .on_press_enter(move |s: &mut S| {
+                if sid_is_local {
+                    s.canvas_mut().close_session(&delete_id);
+                    return;
+                }
+                let was = s.canvas_mut().delete_confirming(&sid);
+                s.canvas_mut().press_delete(&sid);
+                if was {
+                    s.canvas_mut().card_menu = None;
+                }
+            })
+            .child(rune::el().size(12.0, 12.0).inert().shape(if confirming {
+                crate::lucide_check(12.0, 2.0, ink("#f87171"))
+            } else {
+                crate::icons::trash(12.0, ink("#a1a1aa"))
+            }))
+            .child(
+                text(delete_label)
+                    .font(rune::tok::TextStyle::new(11.0, 500.0))
+                    .color(ink(if confirming { "#f87171" } else { "#d4d4d8" }))
+                    .group_color(ink(if confirming { "#fca5a5" } else { "#ffffff" })),
+            ),
+    );
+    let backdrop = rune::el()
+        .key(format!("{card_id}-cardmenu-backdrop"))
+        .absolute(0.0, 0.0)
+        .size(vw, vh)
+        .fill(rune::Color {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.0,
+        })
+        .role("button")
+        .focusable(true)
+        .label("Close chat actions".to_string())
+        .on_press(move |s: &mut S| {
+            s.canvas_mut().card_menu = None;
+        });
+    Some(
+        rune::el()
+            .key("canvas-cardmenu-overlay")
+            .absolute(0.0, 0.0)
+            .size(vw, vh)
+            .modal(true, move |s: &mut S| {
+                if s.canvas_mut()
+                    .card_menu
+                    .as_ref()
+                    .is_some_and(|m| m.card_id == close_id)
+                {
+                    s.canvas_mut().card_menu = None;
+                }
+            })
+            .child(backdrop)
+            .child(
+                rune::el()
+                    .key(format!("{}-cardmenu-anchor", menu.card_id))
+                    .absolute(x, y)
+                    .child(panel),
+            ),
+    )
 }
 
 /// Add menu (`CanvasAddMenu`): search + Chats/Projects/Addons tabs with
@@ -3653,12 +4092,6 @@ pub fn canvas_body<S: CanvasHost + crate::rune_transcript::TranscriptHost + 'sta
             .shape(shape),
     );
     for card in &s.cards {
-        let kids: Vec<(String, String)> = s
-            .edges
-            .iter()
-            .filter(|(p, _)| p == &card.id)
-            .filter_map(|(_, c)| s.card(c).map(|k| (k.id.clone(), k.title.clone())))
-            .collect();
         let blank = rune::TextEdit::new("");
         // Inputs are ensured in `seed_sessions`/`new_session`; the blank is
         // a borrow-safe fallback that never renders (every card has one).
@@ -3678,8 +4111,6 @@ pub fn canvas_body<S: CanvasHost + crate::rune_transcript::TranscriptHost + 'sta
             s.card_attachments(&card.id),
             s.card_attachment_errors.get(&card.id).map(String::as_str),
             s.card_drop.as_deref() == Some(card.id.as_str()),
-            &kids,
-            s.agents_open.as_deref() == Some(card.id.as_str()),
             &s.hover,
         ));
     }
@@ -3729,7 +4160,9 @@ pub fn canvas_body<S: CanvasHost + crate::rune_transcript::TranscriptHost + 'sta
                             tx.live_only();
                         })
                         .on_press_enter(move |s: &mut S| {
-                            s.canvas_mut().add_open = true;
+                            let c = s.canvas_mut();
+                            c.add_open = true;
+                            c.card_menu = None;
                         })
                         .child(
                             rune::el()
@@ -3813,7 +4246,9 @@ pub fn canvas_body<S: CanvasHost + crate::rune_transcript::TranscriptHost + 'sta
                 .focusable(true)
                 .label("Add to canvas")
                 .on_press_enter(move |s: &mut S| {
-                    s.canvas_mut().add_open = true;
+                    let c = s.canvas_mut();
+                    c.add_open = true;
+                    c.card_menu = None;
                 })
                 .child(
                     rune::el()
@@ -3883,6 +4318,9 @@ pub fn canvas_body<S: CanvasHost + crate::rune_transcript::TranscriptHost + 'sta
                 .child(backdrop)
                 .child(add_menu::<S>(s)),
         );
+    }
+    if let Some(menu) = card_menu_overlay::<S>(s) {
+        canvas = canvas.child(menu);
     }
     // Camera HUD (`CanvasStage` map controls): zoom out/in at the reference UI
     // 0.86/1.16 steps, fit-to-view, and layout reset. Fixed chrome — never
@@ -4100,37 +4538,9 @@ fn kind_icon(kind: &str, color: rune::Color) -> Shape {
     }
 }
 
-/// Network: three nodes wired together (14pt connected-agents button).
-fn network_icon(color: rune::Color) -> Shape {
-    let square = |x: f32, y: f32| {
-        Path::new()
-            .move_to([x, y])
-            .line_to([x + 6.0, y])
-            .line_to([x + 6.0, y + 6.0])
-            .line_to([x, y + 6.0])
-            .close()
-    };
-    let p = square(9.0, 2.0)
-        .move_to([5.0, 16.0])
-        .line_to([5.0, 12.0])
-        .line_to([19.0, 12.0])
-        .line_to([19.0, 16.0])
-        .move_to([12.0, 12.0])
-        .line_to([12.0, 8.0]);
-    let p = p
-        .move_to([2.0, 16.0])
-        .line_to([8.0, 16.0])
-        .line_to([8.0, 22.0])
-        .line_to([2.0, 22.0])
-        .close()
-        .move_to([16.0, 16.0])
-        .line_to([22.0, 16.0])
-        .line_to([22.0, 22.0])
-        .line_to([16.0, 22.0])
-        .close();
-    Shape::new()
-        .stroke_path(&p, crate::lucide_stroke(14.0), LineCap::Round, color)
-        .view_box(24.0, 24.0)
+/// Hamburger (Lucide `Menu`): the card header's chat-actions button.
+fn menu_icon(color: rune::Color) -> Shape {
+    crate::icons::lucide(&["M4 6h16", "M4 12h16", "M4 18h16"], 14.0, 2.0, color)
 }
 
 /// Chevron down (Lucide, 14pt) for the sidebar mode switcher.
@@ -6109,10 +6519,10 @@ mod tests {
         ] {
             assert!(rt.find(&key).is_some(), "{key} mounted");
         }
-        // Header chrome: badge (done ✓), agents menu, close.
+        // Header chrome: badge (done ✓), hamburger menu, close.
         for key in [
             format!("{card}-badge"),
-            format!("{card}-agents"),
+            format!("{card}-menu"),
             format!("{card}-close"),
         ] {
             assert!(rt.find(&key).is_some(), "{key} mounted");
@@ -6414,7 +6824,7 @@ mod tests {
         }
         assert!(rt.state.cam_auto, "reset returns the camera to auto-fit");
         assert!(
-            (rt.state.cam.scale - 0.84033614).abs() < 0.01,
+            (rt.state.cam.scale - 0.8064516).abs() < 0.01,
             "reset fits the stock board: {}",
             rt.state.cam.scale
         );
@@ -6985,5 +7395,173 @@ mod tests {
                 "{kind} drafts in {expected}"
             );
         }
+    }
+
+    #[test]
+    fn child_cards_share_the_parent_footprint() {
+        // Lower agents get the same text width as the parent: long replies
+        // no longer crop inside a narrower card. Compact styling stays in
+        // radius/type only.
+        for compact in [false, true] {
+            let card = MapCard {
+                id: "chat:ws:c".to_string(),
+                title: "Child".to_string(),
+                subtitle: "General".to_string(),
+                kind: "Main".to_string(),
+                x: 0.0,
+                y: 0.0,
+                compact,
+                item: MapCardItem::Chat,
+                project: None,
+                running: false,
+            };
+            assert_eq!(card.size(), (468.0, 420.0), "compact={compact}");
+        }
+    }
+
+    #[test]
+    fn card_menu_mounts_rename_and_delete() {
+        fn menu_only(s: &CanvasState, _: &mut rune::Cx<CanvasState>) -> El {
+            col()
+                .key("menu-test-root")
+                .w_full()
+                .h_full()
+                .child(canvas_body::<CanvasState>(s))
+        }
+        let env = Env::new(true, 1.0);
+        let mut rt = Runtime::new(CanvasState::map(), menu_only, (MAP_W, MAP_H), env);
+        rt.frame(0.0);
+        let card = "chat:ws-general:chat-1";
+        // Hamburger opens the overlay; rename + delete mount inside it.
+        let (x, y) = rt.find(&format!("{card}-menu")).expect("menu button");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(rt
+            .state
+            .card_menu
+            .as_ref()
+            .is_some_and(|m| m.card_id == card));
+        for key in [
+            format!("{card}-cardmenu"),
+            format!("{card}-cardmenu-rename"),
+            format!("{card}-cardmenu-delete"),
+        ] {
+            assert!(rt.find(&key).is_some(), "{key} mounted");
+        }
+        // Rename arms the inline input.
+        let (x, y) = rt
+            .find(&format!("{card}-cardmenu-rename"))
+            .expect("rename row");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(
+            rt.state.card_menu.as_ref().is_some_and(|m| m.renaming),
+            "rename arms"
+        );
+        assert!(
+            rt.find(&format!("{card}-cardmenu-input")).is_some(),
+            "rename input mounted"
+        );
+        // No in-flow agents menu remains on the card.
+        assert!(
+            rt.find(&format!("{card}-agents")).is_none(),
+            "connected-agents button gone"
+        );
+    }
+
+    #[test]
+    fn card_menu_rename_commits_locally() {
+        let mut s = CanvasState::map();
+        let card = "chat:ws-general:chat-1".to_string();
+        let before = s.card(&card).expect("card").title.clone();
+        assert_ne!(before, "Renamed title");
+        s.card_menu = Some(CardMenu {
+            card_id: card.clone(),
+            renaming: true,
+            draft: rune::TextEdit::new("Renamed title"),
+        });
+        let write = s.commit_card_menu().expect("rename commits");
+        assert_eq!(write.2, "Renamed title");
+        assert_eq!(s.card(&card).expect("card").title, "Renamed title");
+        assert!(
+            s.card_menu.as_ref().is_some_and(|m| !m.renaming),
+            "menu stays open after rename"
+        );
+    }
+
+    #[test]
+    fn top_bar_groups_spawned_tabs_under_their_parent() {
+        // The seeded scene already nests chat-3 under chat-1.
+        let mut s = CanvasState::map();
+        let roots = vec![
+            "chat:ws-general:chat-1".to_string(),
+            "chat:ws-general:chat-2".to_string(),
+            "chat:ws-general:chat-4".to_string(),
+        ];
+        assert_eq!(s.visible_tabs(), roots, "children hidden by default");
+        assert_eq!(
+            s.tab_children("chat:ws-general:chat-1"),
+            vec!["chat:ws-general:chat-3".to_string()],
+            "parent reports its child"
+        );
+        // Chevron expands the child inline directly after the parent.
+        s.toggle_tab_group("chat:ws-general:chat-1");
+        assert_eq!(
+            s.visible_tabs(),
+            vec![
+                "chat:ws-general:chat-1".to_string(),
+                "chat:ws-general:chat-3".to_string(),
+                "chat:ws-general:chat-2".to_string(),
+                "chat:ws-general:chat-4".to_string(),
+            ],
+            "child sits right after its parent"
+        );
+        // Selecting a child auto-expands its group.
+        s.sessions.expanded_tab_group = None;
+        s.select_card("chat:ws-general:chat-3");
+        assert_eq!(
+            s.sessions.expanded_tab_group.as_deref(),
+            Some("chat:ws-general:chat-1"),
+            "active child opens its group"
+        );
+        assert!(
+            s.visible_tabs()
+                .contains(&"chat:ws-general:chat-3".to_string()),
+            "active child stays visible"
+        );
+        // Closing the active child falls back to its parent.
+        s.close_session("chat:ws-general:chat-3");
+        assert_eq!(
+            s.active_id, "chat:ws-general:chat-1",
+            "active child falls back to its parent"
+        );
+    }
+
+    #[test]
+    fn closing_a_parent_closes_its_subtree() {
+        let mut s = CanvasState::map();
+        s.toggle_tab_group("chat:ws-general:chat-1");
+        assert!(s
+            .visible_tabs()
+            .contains(&"chat:ws-general:chat-3".to_string()));
+        s.close_session("chat:ws-general:chat-1");
+        assert!(
+            !s.sessions
+                .order
+                .contains(&"chat:ws-general:chat-1".to_string()),
+            "parent closed"
+        );
+        assert!(
+            !s.sessions
+                .order
+                .contains(&"chat:ws-general:chat-3".to_string()),
+            "child closes with its parent"
+        );
+        assert!(
+            s.sessions.expanded_tab_group.is_none(),
+            "emptied group collapses"
+        );
     }
 }

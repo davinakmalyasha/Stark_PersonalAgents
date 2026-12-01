@@ -5318,6 +5318,67 @@ mod tests {
     }
 
     #[test]
+    fn new_project_dialog_keeps_actions_visible_in_a_short_window() {
+        let env = Env::new(true, 1.0);
+        let mut state = ShellState::default();
+        state.canvas.rail = RailTab::Group;
+        state.canvas.projects.auto = false;
+        state.canvas.projects.dialog.open = true;
+        state.canvas.projects.dialog.step = 2;
+        state.canvas.projects.dialog.path.text = "C:/work/team".to_string();
+        state.canvas.projects.dialog.task.text = "Build the thing".to_string();
+        let mut rt = Runtime::new(state, shell_view, (1280.0, 720.0), env);
+        rt.frame(0.0);
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+        }
+        // A 720pt window cannot fit the whole group form: the middle scrolls,
+        // but Close, Back and Create must stay inside the window.
+        for key in [
+            "new-project-close",
+            "new-project-back",
+            "new-project-create",
+        ] {
+            let (_, y) = rt.find(key).unwrap_or_else(|| panic!("{key} is missing"));
+            assert!(
+                (0.0..=720.0).contains(&y),
+                "{key} is outside the 720pt window at y={y}"
+            );
+        }
+    }
+
+    #[test]
+    fn new_project_dialog_scrolls_its_step_body() {
+        let env = Env::new(true, 1.0);
+        let mut state = ShellState::default();
+        state.canvas.rail = RailTab::Group;
+        state.canvas.projects.auto = false;
+        state.canvas.projects.dialog.open = true;
+        state.canvas.projects.dialog.step = 2;
+        state.canvas.projects.dialog.path.text = "C:/work/team".to_string();
+        state.canvas.projects.dialog.task.text = "Build the thing".to_string();
+        let mut rt = Runtime::new(state, shell_view, (1280.0, 720.0), env);
+        rt.frame(0.0);
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+        }
+        let before = rt.find("new-project-summary").expect("summary").1;
+        let (x, y) = rt.find("new-project-body-2").expect("body");
+        // Positive wheel deltas move toward the top; a negative delta scrolls the
+        // overflowing step body down, like a browser's negative deltaY.
+        rt.pointer_move(x, y);
+        rt.wheel(x, y, -160.0);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        let after = rt.find("new-project-summary").expect("summary").1;
+        assert!(
+            after < before - 10.0,
+            "the step body did not scroll: {before} -> {after}"
+        );
+    }
+
+    #[test]
     fn group_settings_sheet_mounts_and_team_tab_has_amount_controls() {
         let env = Env::new(true, 1.0);
         let mut state = ShellState::default();

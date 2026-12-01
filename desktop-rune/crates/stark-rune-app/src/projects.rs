@@ -1619,21 +1619,23 @@ fn team_picker<S: ProjectsHost + 'static>(s: &ProjectsState, d: &NewProjectDialo
         s.agents.iter().filter(|a| a.valid).cloned().collect()
     };
     let total: u32 = d.team.values().copied().sum();
-    let mut list = col().w_full().gap(3.0);
+    let mut tiles: Vec<El> = Vec::new();
     for agent in agents {
         let amount = d.team.get(&agent.key).copied().unwrap_or(0);
         let add_key = agent.key.clone();
         let sub_key = agent.key.clone();
-        list = list.child(
+        let selected = amount > 0;
+        tiles.push(
             row()
                 .key(format!("new-project-agent-{}", agent.key))
-                .w_full()
+                .grow(1.0)
+                .min_w(0.0)
                 .items_center()
-                .gap(7.0)
+                .gap(6.0)
                 .padding(7.0)
                 .radius(7.0)
-                .fill(ink(if amount > 0 { "#ffffff0c" } else { "#ffffff04" }))
-                .border(1.0, ink(if amount > 0 { "#ffffff20" } else { "#ffffff0c" }))
+                .fill(ink(if selected { "#ffffff0c" } else { "#ffffff04" }))
+                .border(1.0, ink(if selected { "#ffffff20" } else { "#ffffff0c" }))
                 .border_layout()
                 .child(
                     col()
@@ -1642,6 +1644,7 @@ fn team_picker<S: ProjectsHost + 'static>(s: &ProjectsState, d: &NewProjectDialo
                         .gap(1.0)
                         .child(
                             text(agent.display.clone())
+                                .truncate()
                                 .font(rune::tok::TextStyle::new(10.5, 600.0))
                                 .color(ink("#e4e4e7")),
                         )
@@ -1653,57 +1656,77 @@ fn team_picker<S: ProjectsHost + 'static>(s: &ProjectsState, d: &NewProjectDialo
                         ),
                 )
                 .child(
-                    text("−".to_string())
-                        .key(format!("new-project-agent-minus-{}", agent.key))
-                        .size(22.0, 22.0)
-                        .center()
-                        .radius(5.0)
-                        .fill(ink("#ffffff08"))
-                        .font(rune::tok::TextStyle::new(12.0, 700.0))
-                        .color(ink("#a1a1aa"))
-                        .role("button")
-                        .label(format!("Remove {}", agent.display))
-                        .focusable(true)
-                        .on_press_enter(move |s: &mut S| {
-                            let team = &mut s.projects_mut().dialog.team;
-                            let next = team.get(&sub_key).copied().unwrap_or(0).saturating_sub(1);
-                            if next == 0 {
-                                team.remove(&sub_key);
-                            } else {
-                                team.insert(sub_key.clone(), next);
-                            }
-                        }),
-                )
-                .child(
-                    text(amount.to_string())
-                        .w(20.0)
-                        .center()
-                        .font(rune::tok::TextStyle::new(10.5, 700.0))
-                        .color(ink(if amount > 0 { "#f4f4f5" } else { "#52525b" })),
-                )
-                .child(
-                    text("+".to_string())
-                        .key(format!("new-project-agent-plus-{}", agent.key))
-                        .size(22.0, 22.0)
-                        .center()
-                        .radius(5.0)
-                        .fill(ink("#ffffff12"))
-                        .font(rune::tok::TextStyle::new(12.0, 700.0))
-                        .color(ink("#e4e4e7"))
-                        .role("button")
-                        .label(format!("Add {}", agent.display))
-                        .focusable(true)
-                        .on_press_enter(move |s: &mut S| {
-                            let team = &mut s.projects_mut().dialog.team;
-                            let total: u32 = team.values().copied().sum();
-                            if total < 12 {
-                                let next = team.get(&add_key).copied().unwrap_or(0) + 1;
-                                team.insert(add_key.clone(), next.min(8));
-                            }
-                        }),
+                    row()
+                        .items_center()
+                        .gap(2.0)
+                        .child(
+                            text("−".to_string())
+                                .key(format!("new-project-agent-minus-{}", agent.key))
+                                .size(20.0, 20.0)
+                                .center()
+                                .radius(5.0)
+                                .fill(ink("#ffffff08"))
+                                .font(rune::tok::TextStyle::new(11.0, 700.0))
+                                .color(ink("#a1a1aa"))
+                                .role("button")
+                                .label(format!("Remove {}", agent.display))
+                                .focusable(true)
+                                .on_press_enter(move |s: &mut S| {
+                                    let team = &mut s.projects_mut().dialog.team;
+                                    let next =
+                                        team.get(&sub_key).copied().unwrap_or(0).saturating_sub(1);
+                                    if next == 0 {
+                                        team.remove(&sub_key);
+                                    } else {
+                                        team.insert(sub_key.clone(), next);
+                                    }
+                                }),
+                        )
+                        .child(
+                            text(amount.to_string())
+                                .w(16.0)
+                                .center()
+                                .font(rune::tok::TextStyle::new(10.5, 700.0))
+                                .color(ink(if selected { "#f4f4f5" } else { "#52525b" })),
+                        )
+                        .child(
+                            text("+".to_string())
+                                .key(format!("new-project-agent-plus-{}", agent.key))
+                                .size(20.0, 20.0)
+                                .center()
+                                .radius(5.0)
+                                .fill(ink("#ffffff12"))
+                                .font(rune::tok::TextStyle::new(11.0, 700.0))
+                                .color(ink("#e4e4e7"))
+                                .role("button")
+                                .label(format!("Add {}", agent.display))
+                                .focusable(true)
+                                .on_press_enter(move |s: &mut S| {
+                                    let team = &mut s.projects_mut().dialog.team;
+                                    let total: u32 = team.values().copied().sum();
+                                    if total < 12 {
+                                        let next = team.get(&add_key).copied().unwrap_or(0) + 1;
+                                        team.insert(add_key.clone(), next.min(8));
+                                    }
+                                }),
+                        ),
                 ),
         );
     }
+
+    // Two compact columns keep the whole roster visible without a nested
+    // scroll area inside the dialog's own scroll viewport.
+    let mut grid = col().w_full().gap(4.0);
+    let mut tiles = tiles.into_iter();
+    while let Some(first) = tiles.next() {
+        let mut line = row().w_full().gap(4.0).items_stretch().child(first);
+        line = match tiles.next() {
+            Some(second) => line.child(second),
+            None => line.child(rune::el().grow(1.0).min_w(0.0)),
+        };
+        grid = grid.child(line);
+    }
+
     col()
         .w_full()
         .gap(6.0)
@@ -1723,13 +1746,54 @@ fn team_picker<S: ProjectsHost + 'static>(s: &ProjectsState, d: &NewProjectDialo
                         .color(ink("#71717a")),
                 ),
         )
-        .child(list.max_h(220.0).scroll(rune::ScrollSpec {
-            stick_bottom: false,
-        }))
+        .child(grid)
         .child(
             text("Each unit is a separate slot with its own assignments and usage.".to_string())
                 .font(rune::tok::TextStyle::new(8.5, 400.0))
                 .color(ink("#52525b")),
+        )
+}
+
+fn toggle_row<S: ProjectsHost + 'static>(
+    key: &str,
+    label: &str,
+    value: bool,
+    on_press: impl Fn(&mut S) + 'static,
+) -> El {
+    row()
+        .key(key)
+        .w_full()
+        .items_center()
+        .gap(6.0)
+        .py(2.0)
+        .radius(5.0)
+        .role("switch")
+        .focusable(true)
+        .label(label)
+        .hover(ink("#ffffff06"))
+        .on_press_enter(on_press)
+        .child(
+            text(label.to_string())
+                .grow(1.0)
+                .font(rune::tok::TextStyle::new(9.5, 500.0))
+                .color(ink("#a1a1aa")),
+        )
+        .child(
+            text(if value { "On" } else { "Off" }.to_string())
+                .px(7.0)
+                .py(2.0)
+                .radius(5.0)
+                .font(rune::tok::TextStyle::new(8.5, 700.0))
+                .color(if value {
+                    ink("#e4e4e7")
+                } else {
+                    ink("#71717a")
+                })
+                .fill(if value {
+                    ink("#ffffff14")
+                } else {
+                    ink("#ffffff06")
+                }),
         )
 }
 
@@ -1761,6 +1825,7 @@ fn schedule_picker<S: ProjectsHost + 'static>(d: &NewProjectDialog) -> El {
                     ink("#ffffff04")
                 })
                 .role("radio")
+                .label(label)
                 .focusable(true)
                 .focus_selected(active)
                 .on_press_enter(move |s: &mut S| {
@@ -1820,6 +1885,7 @@ fn schedule_picker<S: ProjectsHost + 'static>(d: &NewProjectDialog) -> El {
                     ink("#ffffff04")
                 })
                 .role("radio")
+                .label(label)
                 .focusable(true)
                 .focus_selected(active)
                 .on_press_enter(move |s: &mut S| {
@@ -1846,81 +1912,32 @@ fn schedule_picker<S: ProjectsHost + 'static>(d: &NewProjectDialog) -> El {
             rune::el().size(0.0, 0.0).inert()
         })
         .child(repeat_row)
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(6.0)
-                .child(
-                    text("Draft the plan with the orchestrator".to_string())
-                        .key("new-project-auto-plan")
-                        .grow(1.0)
-                        .font(rune::tok::TextStyle::new(9.5, 500.0))
-                        .color(ink("#a1a1aa")),
-                )
-                .child(
-                    text(if auto { "On" } else { "Off" }.to_string())
-                        .px(7.0)
-                        .py(2.0)
-                        .radius(5.0)
-                        .font(rune::tok::TextStyle::new(8.5, 700.0))
-                        .color(if auto { ink("#e4e4e7") } else { ink("#71717a") })
-                        .fill(if auto {
-                            ink("#ffffff14")
-                        } else {
-                            ink("#ffffff06")
-                        })
-                        .role("switch")
-                        .focusable(true)
-                        .on_press_enter(|s: &mut S| {
-                            let d = &mut s.projects_mut().dialog;
-                            d.auto_plan = !d.auto_plan;
-                        }),
-                ),
-        )
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(6.0)
-                .child(
-                    text("Review the plan before work starts".to_string())
-                        .key("new-project-review-plan")
-                        .grow(1.0)
-                        .font(rune::tok::TextStyle::new(9.5, 500.0))
-                        .color(ink("#a1a1aa")),
-                )
-                .child(
-                    text(if review { "On" } else { "Off" }.to_string())
-                        .px(7.0)
-                        .py(2.0)
-                        .radius(5.0)
-                        .font(rune::tok::TextStyle::new(8.5, 700.0))
-                        .color(if review {
-                            ink("#e4e4e7")
-                        } else {
-                            ink("#71717a")
-                        })
-                        .fill(if review {
-                            ink("#ffffff14")
-                        } else {
-                            ink("#ffffff06")
-                        })
-                        .role("switch")
-                        .focusable(true)
-                        .on_press_enter(|s: &mut S| {
-                            let d = &mut s.projects_mut().dialog;
-                            d.review_plan = !d.review_plan;
-                        }),
-                ),
-        )
+        .child(toggle_row::<S>(
+            "new-project-auto-plan",
+            "Draft the plan with the orchestrator",
+            auto,
+            |s: &mut S| {
+                let d = &mut s.projects_mut().dialog;
+                d.auto_plan = !d.auto_plan;
+            },
+        ))
+        .child(toggle_row::<S>(
+            "new-project-review-plan",
+            "Review the plan before work starts",
+            review,
+            |s: &mut S| {
+                let d = &mut s.projects_mut().dialog;
+                d.review_plan = !d.review_plan;
+            },
+        ))
 }
 
 /// The live New Project dialog from the original design:
-/// a 390 pt two-step card over a 60% blurred backdrop. Step 1 creates
+/// a 460 pt two-step card over a 60% blurred backdrop. Step 1 creates
 /// nothing; step 2 registers the workspace, creates its first chat, and (in
-/// group mode) the durable team board.
-pub fn new_project_dialog<S: ProjectsHost + 'static>(s: &ProjectsState, w: f32, _h: f32) -> El {
+/// group mode) the durable team board. The card never exceeds the window:
+/// its body scrolls while the head and actions stay pinned.
+pub fn new_project_dialog<S: ProjectsHost + 'static>(s: &ProjectsState, w: f32, h: f32) -> El {
     let d = &s.dialog;
     if !d.open {
         return col().key("new-project-empty");
@@ -1928,6 +1945,12 @@ pub fn new_project_dialog<S: ProjectsHost + 'static>(s: &ProjectsState, w: f32, 
     let busy = d.busy;
     let step = d.step.clamp(1, 2);
     let panel_w = 460.0f32.min((w - 32.0).max(0.0));
+    // Keep the sheet inside the window. The head and progress stay pinned at
+    // the top, the actions stay pinned at the bottom, and only the middle
+    // scrolls — a short window must never hide Close / Back / Create.
+    let max_card_h = (h - 32.0).max(300.0);
+    let error_h = if d.error.is_some() { 30.0 } else { 0.0 };
+    let body_cap = (max_card_h - 120.0 - error_h).max(120.0);
     let path = d.path.text.trim().to_string();
     let path_empty = path.is_empty();
     let task_empty = d.task.text.trim().is_empty();
@@ -2048,6 +2071,7 @@ pub fn new_project_dialog<S: ProjectsHost + 'static>(s: &ProjectsState, w: f32, 
         // `focus:border-white/25`, drawn inside the border like the CSS box.
         .focus_within_ring(1.0, -1.0, ink("#ffffff40"))
         .placeholder("Project name", ink("#52525b"))
+        .label("Project name")
         .caret(ink("#e4e4e7"), crate::motion::TEXT_SELECTION)
         .on_edit(|s: &mut S| &mut s.projects_mut().dialog.name)
         .on_submit(|s: &mut S, _tx: &mut rune::Tx| new_project_next(s.projects_mut()));
@@ -2063,6 +2087,7 @@ pub fn new_project_dialog<S: ProjectsHost + 'static>(s: &ProjectsState, w: f32, 
         .border_layout()
         .focus_within_ring(1.0, -1.0, ink("#ffffff40"))
         .placeholder("Or paste a folder path", ink("#52525b"))
+        .label("Project folder")
         .caret(ink("#e4e4e7"), crate::motion::TEXT_SELECTION)
         .on_edit(|s: &mut S| &mut s.projects_mut().dialog.path)
         .on_submit(|s: &mut S, _tx: &mut rune::Tx| new_project_next(s.projects_mut()));
@@ -2170,7 +2195,7 @@ pub fn new_project_dialog<S: ProjectsHost + 'static>(s: &ProjectsState, w: f32, 
         next = next.on_press_enter(|s: &mut S| new_project_next(s.projects_mut()));
     }
 
-    let mut step_one = col()
+    let step_one = col()
         .key("new-project-step-1")
         .w_full()
         .gap(10.0)
@@ -2180,28 +2205,6 @@ pub fn new_project_dialog<S: ProjectsHost + 'static>(s: &ProjectsState, w: f32, 
         .child(name)
         .child(browse)
         .child(path_input);
-    if let Some(error) = &d.error {
-        step_one = step_one.child(
-            text(error.clone())
-                .key("new-project-error")
-                .role("alert")
-                .live_region(rune::LiveRegion::Assertive)
-                .wrap()
-                .font(dialog_style(11.0, 400.0))
-                .color(ink("#f87171e6")),
-        );
-    }
-    step_one = step_one.child(
-        row()
-            .key("new-project-step-1-actions")
-            .w_full()
-            .items_center()
-            .justify_end()
-            .gap(8.0)
-            .pt(2.0)
-            .child(if busy { cancel.opacity(0.4) } else { cancel })
-            .child(next),
-    );
 
     let mode_button = |mode: NewProjectMode, key: &str| {
         let selected = d.mode == mode;
@@ -2301,33 +2304,53 @@ pub fn new_project_dialog<S: ProjectsHost + 'static>(s: &ProjectsState, w: f32, 
         .child(mode_button(NewProjectMode::Group, "new-project-mode-group"))
         .child(mode_button(NewProjectMode::Solo, "new-project-mode-solo"));
 
-    let summary = col()
+    let summary = row()
         .key("new-project-summary")
         .w_full()
-        .gap(0.0)
+        .items_center()
+        .gap(9.0)
         .radius(8.0)
         .border(1.0, ink("#ffffff12"))
         .border_layout()
         .fill(ink("#ffffff06"))
-        .px(12.0)
+        .px(10.0)
         .py(8.0)
         .child(
-            text(if d.name.text.trim().is_empty() {
-                "Untitled project".to_string()
-            } else {
-                d.name.text.trim().to_string()
-            })
-            .key("new-project-summary-name")
-            .truncate()
-            .font(dialog_style(12.0, 500.0))
-            .color(ink("#e4e4e7")),
+            rune::el()
+                .key("new-project-summary-icon")
+                .size(26.0, 26.0)
+                .radius(7.0)
+                .border(1.0, ink("#ffffff10"))
+                .border_layout()
+                .fill(ink("#ffffff06"))
+                .center()
+                .inert()
+                .shape(crate::icons::folder_open(12.0, ink("#a1a1aa"))),
         )
         .child(
-            text(path.clone())
-                .key("new-project-summary-path")
-                .truncate()
-                .font(dialog_style(9.5, 400.0).mono())
-                .color(ink("#52525b")),
+            col()
+                .key("new-project-summary-copy")
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(0.0)
+                .child(
+                    text(if d.name.text.trim().is_empty() {
+                        "Untitled project".to_string()
+                    } else {
+                        d.name.text.trim().to_string()
+                    })
+                    .key("new-project-summary-name")
+                    .truncate()
+                    .font(dialog_style(12.0, 500.0))
+                    .color(ink("#e4e4e7")),
+                )
+                .child(
+                    text(path.clone())
+                        .key("new-project-summary-path")
+                        .truncate()
+                        .font(dialog_style(9.5, 400.0).mono())
+                        .color(ink("#52525b")),
+                ),
         );
 
     let mut task_style = dialog_style(12.0, 400.0);
@@ -2335,7 +2358,7 @@ pub fn new_project_dialog<S: ProjectsHost + 'static>(s: &ProjectsState, w: f32, 
     let task = rune::text_input(&d.task, task_style)
         .key("new-project-task")
         .w_full()
-        .h(119.5)
+        .h(104.0)
         .radius(8.0)
         .px(12.0)
         .py(10.0)
@@ -2351,8 +2374,36 @@ pub fn new_project_dialog<S: ProjectsHost + 'static>(s: &ProjectsState, w: f32, 
             },
             ink("#52525b"),
         )
+        .label(if group {
+            "What should the team build?"
+        } else {
+            "What should Stark work on?"
+        })
         .caret(ink("#e4e4e7"), crate::motion::TEXT_SELECTION)
         .on_edit(|s: &mut S| &mut s.projects_mut().dialog.task);
+    let task_field = col()
+        .key("new-project-task-field")
+        .w_full()
+        .gap(5.0)
+        .child(
+            row()
+                .key("new-project-task-head")
+                .w_full()
+                .items_center()
+                .gap(6.0)
+                .child(
+                    text("WHAT TO BUILD".to_string())
+                        .grow(1.0)
+                        .font(rune::tok::TextStyle::new(9.0, 700.0))
+                        .color(ink("#71717a")),
+                )
+                .child(
+                    text(if group { "Required" } else { "Optional" }.to_string())
+                        .font(rune::tok::TextStyle::new(8.5, 500.0))
+                        .color(ink("#52525b")),
+                ),
+        )
+        .child(task);
     let info = text(
         if group {
             "The board is created in this folder. The team plans milestones, runs them, and pings you for approvals."
@@ -2448,7 +2499,7 @@ pub fn new_project_dialog<S: ProjectsHost + 'static>(s: &ProjectsState, w: f32, 
         create = create.on_press_enter(|s: &mut S| create_new_project(s.projects_mut()));
     }
 
-    let mut step_two = col()
+    let step_two = col()
         .key("new-project-step-2")
         .w_full()
         .gap(10.0)
@@ -2462,39 +2513,57 @@ pub fn new_project_dialog<S: ProjectsHost + 'static>(s: &ProjectsState, w: f32, 
         } else {
             rune::el().size(0.0, 0.0).inert()
         })
-        .child(task)
+        .child(task_field)
         .child(if group {
             schedule_picker::<S>(d)
         } else {
             rune::el().size(0.0, 0.0).inert()
         })
         .child(info);
-    if let Some(error) = &d.error {
-        step_two = step_two.child(
-            text(error.clone())
-                .key("new-project-error")
-                .role("alert")
-                .live_region(rune::LiveRegion::Assertive)
-                .wrap()
-                .font(dialog_style(11.0, 400.0))
-                .color(ink("#f87171e6")),
-        );
-    }
-    step_two = step_two.child(
-        row()
-            .key("new-project-step-2-actions")
+
+    let body = col()
+        .key(format!("new-project-body-{step}"))
+        .w_full()
+        .min_h(0.0)
+        .max_h(body_cap)
+        .scroll(rune::ScrollSpec {
+            stick_bottom: false,
+        })
+        .scroll_fade(rune::ScrollFade::strength(16.0))
+        .child(if step == 1 { step_one } else { step_two });
+
+    let footer_row = |key: &str, spread: bool| {
+        let mut bar = row()
+            .key(key)
             .w_full()
             .items_center()
-            .justify_between()
             .gap(8.0)
-            .pt(2.0)
+            .px(16.0)
+            .pt(10.0)
+            .pb(14.0)
+            .border_sides([1.0, 0.0, 0.0, 0.0], ink("#ffffff10"))
+            .border_layout();
+        if spread {
+            bar = bar.justify_between();
+        } else {
+            bar = bar.justify_end();
+        }
+        bar
+    };
+    let footer = if step == 1 {
+        footer_row("new-project-step-1-actions", false)
+            .child(if busy { cancel.opacity(0.4) } else { cancel })
+            .child(next)
+    } else {
+        footer_row("new-project-step-2-actions", true)
             .child(back)
-            .child(create),
-    );
+            .child(create)
+    };
 
-    let card = col()
+    let mut card = col()
         .key("new-project-card")
         .w(panel_w)
+        .max_h(max_card_h)
         .radius(16.0)
         .fill(ink("#141419f2"))
         .border(1.0, ink("#ffffff14"))
@@ -2519,7 +2588,23 @@ pub fn new_project_dialog<S: ProjectsHost + 'static>(s: &ProjectsState, w: f32, 
         .modal(true, |s: &mut S| close_new_project(s.projects_mut()))
         .child(head)
         .child(progress)
-        .child(if step == 1 { step_one } else { step_two });
+        .child(body);
+    if let Some(error) = &d.error {
+        // Outside the scroll viewport so a failed create is never hidden.
+        card = card.child(
+            text(error.clone())
+                .key("new-project-error")
+                .role("alert")
+                .live_region(rune::LiveRegion::Assertive)
+                .w_full()
+                .wrap()
+                .px(16.0)
+                .pb(8.0)
+                .font(dialog_style(11.0, 400.0))
+                .color(ink("#f87171e6")),
+        );
+    }
+    card = card.child(footer);
 
     rune::el()
         .key("new-project-backdrop")

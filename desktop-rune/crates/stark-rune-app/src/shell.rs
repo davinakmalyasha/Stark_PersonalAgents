@@ -4989,7 +4989,10 @@ mod tests {
         // `rt.update` (not direct `rt.state` mutation) commits the tree —
         // direct mutation leaves a stale commit behind.
         let mut waited = 0;
-        while (rt.state.cloud.active.is_none() || rt.state.cloud.status.is_none()) && waited < 500 {
+        // 20s ceiling: the mock answers in milliseconds, but the full test
+        // suite runs many Rune runtimes in parallel and can starve the worker.
+        while (rt.state.cloud.active.is_none() || rt.state.cloud.status.is_none()) && waited < 2000
+        {
             rt.update(|s, tx| {
                 shell_poll(s, 0.0, tx);
             });

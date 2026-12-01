@@ -3879,6 +3879,19 @@ fn apply_trace(s: &mut ShellState) {
     open_demo_sheet(s, false);
 }
 
+fn apply_trace_multirun(s: &mut ShellState) {
+    s.canvas.rail = RailTab::Chats;
+    let id = s
+        .canvas
+        .cards
+        .iter()
+        .find(|card| card.id.starts_with("chat:"))
+        .map(|card| card.id.clone());
+    let Some(id) = id else { return };
+    *s.canvas.thread_mut(&id) = RuneTranscriptState::trace_multirun_demo();
+    s.canvas.sessions.sheet = Some(id);
+}
+
 fn apply_shell_attachments(s: &mut ShellState) {
     s.canvas.rail = RailTab::Chats;
     let id = s
@@ -4210,6 +4223,7 @@ pub fn shell_spec() -> AppSpec<ShellState> {
         ("home", apply_home),
         ("stream", apply_stream),
         ("trace", apply_trace),
+        ("trace-multirun", apply_trace_multirun),
         ("attachments", apply_shell_attachments),
         ("attachments-lightbox", apply_shell_attachments_lightbox),
         ("ask", apply_ask),

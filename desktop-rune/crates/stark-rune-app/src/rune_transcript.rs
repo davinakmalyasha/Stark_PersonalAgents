@@ -1740,6 +1740,82 @@ impl RuneTranscriptState {
         state
     }
 
+    /// Parity scene: one user turn whose parent ran twice after the child
+    /// reported, expanded so the single `Worked for 10s` trace shows both
+    /// runs' thoughts, the opencode subagent event row, the earlier answer as
+    /// a text block, and no synthetic Update row.
+    pub fn trace_multirun_demo() -> Self {
+        let mut state = Self::screenshot();
+        state.title = "Trace".to_string();
+        state.live = false;
+        let delegate = StreamSegment::Tool {
+            ev: crate::stream_accum::LiveToolEvent {
+                id: "delegate-78".to_string(),
+                name: "delegate".to_string(),
+                args: Some(
+                    r#"{"items":[{"agent":"Developer","title":"1+1 · Dev","task":"how much is 1+1?"}]}"#
+                        .to_string(),
+                ),
+                status: crate::stream_accum::ToolStatus::Done,
+                ok: Some(true),
+                ms: None,
+                preview: None,
+                agent: None,
+                children: vec![crate::stream_accum::ChildRef {
+                    chat_id: "del-78ce63e531".to_string(),
+                    agent_name: Some("Developer".to_string()),
+                    label: Some("1+1 · Dev".to_string()),
+                    ..crate::stream_accum::ChildRef::default()
+                }],
+            },
+        };
+        let first = "I've called Dev with the question — it's queued now (`del-78ce63e531`). I'll relay its answer as soon as it reports back.";
+        let answer = "Dev came back: **1 + 1 = 2**. Anything else you want it to handle?";
+        state.rows = vec![
+            RowData {
+                key: "trace-multirun-user".to_string(),
+                role: "user",
+                body: "hey, call dev and ask how much is 1+1".to_string(),
+                ..RowData::default()
+            },
+            RowData {
+                key: "trace-multirun-agent".to_string(),
+                role: "agent",
+                body: answer.to_string(),
+                final_text: answer.to_string(),
+                duration: "10s".to_string(),
+                show_trace: true,
+                trace_open: true,
+                turn_runs: vec![
+                    TurnRun {
+                        activity: vec![
+                            StreamSegment::Reasoning {
+                                text: "The user wants me to call Developer and ask how much 1+1 is. Delegate to Developer."
+                                    .to_string(),
+                                agent: None,
+                                ms: Some(6_065),
+                            },
+                            delegate,
+                        ],
+                        final_text: first.to_string(),
+                        ..TurnRun::default()
+                    },
+                    TurnRun {
+                        activity: vec![StreamSegment::Reasoning {
+                            text: "Relay briefly.".to_string(),
+                            agent: None,
+                            ms: Some(1_500),
+                        }],
+                        final_text: answer.to_string(),
+                        ..TurnRun::default()
+                    },
+                ],
+                ..RowData::default()
+            },
+        ];
+        state
+    }
+
     pub fn transcript_rows(&self) -> Vec<TranscriptRow> {
         use stark_kit::Role;
         self.rows

@@ -270,6 +270,7 @@ fn log_line(root: &Path, line: &str) {
 }
 
 #[cfg(target_arch = "wasm32")]
+#[allow(dead_code)]
 fn log_line(_root: &Path, _line: &str) {}
 
 /// The installed tree root. `stark-launcher` sets this; a manual run from a

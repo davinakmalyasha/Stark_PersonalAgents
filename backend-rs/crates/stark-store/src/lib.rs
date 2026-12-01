@@ -190,6 +190,85 @@ const CHAT_MIGRATIONS: &[migrate::Migration] = &[migrate::Migration {
     columns: &[],
 }];
 
+/// (normalized reasoning prefix, took_ms) for each reasoning item in a
+/// rollout, in order. The boundary is the turn start or the preceding tool
+/// output; the reasoning line's timestamp is its completion.
+fn reasoning_timings(lines: &[crate::rollout::RolloutLine]) -> Vec<(String, u64)> {
+    use crate::rollout::{EventMsgPayload, ResponseItemPayload, RolloutItem};
+    let millis = |stamp: &str| {
+        chrono::DateTime::parse_from_rfc3339(stamp)
+            .ok()
+            .map(|value| value.timestamp_millis())
+    };
+    let mut boundary = None;
+    let mut out = Vec::new();
+    for line in lines {
+        match &line.item {
+            RolloutItem::EventMsg {
+                payload: EventMsgPayload::TurnStarted { .. },
+            } => boundary = millis(&line.timestamp),
+            RolloutItem::ResponseItem {
+                payload:
+                    ResponseItemPayload::Reasoning {
+                        summary, content, ..
+                    },
+                ..
+            } => {
+                let text = content
+                    .clone()
+                    .filter(|text| !text.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        summary
+                            .iter()
+                            .map(|part| part.text.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    });
+                let completed = millis(&line.timestamp);
+                if let (Some(start), Some(end), false) =
+                    (boundary, completed, text.trim().is_empty())
+                {
+                    out.push((reasoning_prefix(&text), (end - start).max(0) as u64));
+                }
+                boundary = completed;
+            }
+            RolloutItem::ResponseItem {
+                payload:
+                    ResponseItemPayload::FunctionCall { .. }
+                    | ResponseItemPayload::FunctionCallOutput { .. }
+                    | ResponseItemPayload::Message { .. },
+                ..
+            } => boundary = millis(&line.timestamp),
+            RolloutItem::EventMsg {
+                payload: EventMsgPayload::TurnComplete { .. } | EventMsgPayload::TurnAborted { .. },
+            } => boundary = millis(&line.timestamp),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn reasoning_prefix(text: &str) -> String {
+    text.chars()
+        .filter(|ch| !ch.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .take(96)
+        .collect()
+}
+
+/// The next rollout reasoning item matching `body`, or the next in order when
+/// the text was normalized differently by the projection.
+fn match_timing(timings: &[(String, u64)], cursor: usize, body: &str) -> usize {
+    let target = reasoning_prefix(body);
+    for (index, timing) in timings.iter().enumerate().skip(cursor) {
+        let candidate = &timing.0;
+        if !target.is_empty() && (candidate.starts_with(&target) || target.starts_with(candidate)) {
+            return index;
+        }
+    }
+    cursor.min(timings.len().saturating_sub(1))
+}
+
 #[derive(Clone)]
 pub struct ChatStore {
     pool: SqlitePool,
@@ -470,6 +549,92 @@ impl ChatStore {
         .await;
         migrate::baseline(&self.pool, "chats").await?;
         migrate::apply(&self.pool, "chats", CHAT_MIGRATIONS).await?;
+        self.backfill_reasoning_timings().await?;
+        Ok(())
+    }
+
+    /// One-time recovery of per-thought timing for rows written before the
+    /// client persisted `ms`. The rollout JSONL is the canonical trace and
+    /// still has each reasoning item's timestamp, so this fills the existing
+    /// `liveTimeline` reasoning segments without inventing a duration.
+    async fn backfill_reasoning_timings(&self) -> Result<(), StoreError> {
+        const VERSION: i64 = 3;
+        let applied: Option<i64> = sqlx::query_scalar(
+            "SELECT version FROM _stark_migrations WHERE namespace = 'chats' AND version = ?",
+        )
+        .bind(VERSION)
+        .fetch_optional(&self.pool)
+        .await?;
+        if applied.is_some() {
+            return Ok(());
+        }
+        let rollouts = sqlx::query("SELECT chat_id, path FROM rollouts")
+            .fetch_all(&self.pool)
+            .await?;
+        for rollout in rollouts {
+            let chat_id: String = rollout.try_get("chat_id").unwrap_or_default();
+            let path: String = rollout.try_get("path").unwrap_or_default();
+            if chat_id.is_empty() || path.is_empty() {
+                continue;
+            }
+            let lines = crate::rollout::read_rollout(&self.harness_root.join(path));
+            let timings = reasoning_timings(&lines);
+            if timings.is_empty() {
+                continue;
+            }
+            let messages = sqlx::query(
+                "SELECT id, metadata_json FROM messages WHERE chat_id = ? AND metadata_json IS NOT NULL ORDER BY timestamp ASC, rowid ASC",
+            )
+            .bind(&chat_id)
+            .fetch_all(&self.pool)
+            .await?;
+            let mut cursor = 0usize;
+            for message in messages {
+                let id: String = message.try_get("id").unwrap_or_default();
+                let text: String = message.try_get("metadata_json").unwrap_or_default();
+                let Ok(mut metadata) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                let Some(timeline) = metadata
+                    .get_mut("liveTimeline")
+                    .and_then(Value::as_array_mut)
+                else {
+                    continue;
+                };
+                let mut changed = false;
+                for segment in timeline {
+                    if segment.get("type").and_then(Value::as_str) != Some("reasoning") {
+                        continue;
+                    }
+                    let Some(body) = segment.get("text").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    if cursor >= timings.len() {
+                        break;
+                    }
+                    let index = match_timing(&timings, cursor, body);
+                    cursor = index + 1;
+                    if segment.get("ms").is_none() {
+                        segment["ms"] = json!(timings[index].1);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    let _ = sqlx::query("UPDATE messages SET metadata_json = ? WHERE id = ?")
+                        .bind(metadata.to_string())
+                        .bind(&id)
+                        .execute(&self.pool)
+                        .await;
+                }
+            }
+        }
+        let _ = sqlx::query(
+            "INSERT OR IGNORE INTO _stark_migrations (namespace, version, name, applied_at) VALUES ('chats', ?, 'reasoning_timings', ?)",
+        )
+        .bind(VERSION)
+        .bind(Utc::now().to_rfc3339())
+        .execute(&self.pool)
+        .await;
         Ok(())
     }
 
@@ -2405,6 +2570,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn legacy_reasoning_gets_rollout_timings() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChatStore::open(dir.path()).await.unwrap();
+        let chat = store
+            .create_chat("_general", &dir.path().to_string_lossy(), "Timing", "model")
+            .await
+            .unwrap();
+        let chat_id = chat["id"].as_str().unwrap().to_string();
+        let relative = ".deep_agents/rollouts/2026/12/01/rollout-timing.jsonl";
+        let path = dir.path().join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let lines = [
+            json!({"timestamp":"2026-12-01T17:11:56.220Z","type":"event_msg","payload":{"type":"turn_started","turn_id":"t1"}}),
+            json!({"timestamp":"2026-12-01T17:12:02.285Z","type":"response_item","payload":{"type":"reasoning","summary":[{"text":"Weigh the options"}],"content":"Weigh the options"}}),
+            json!({"timestamp":"2026-12-01T17:12:03.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"c1","name":"delegate","output":"ok","is_error":false}}),
+            json!({"timestamp":"2026-12-01T17:12:04.500Z","type":"response_item","payload":{"type":"reasoning","summary":[{"text":"Relay briefly"}],"content":"Relay briefly"}}),
+            json!({"timestamp":"2026-12-01T17:12:05.000Z","type":"event_msg","payload":{"type":"turn_complete","turn_id":"t1"}}),
+        ];
+        let text = lines
+            .iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&path, text).unwrap();
+        store
+            .record_rollout(&chat_id, relative, 5, None)
+            .await
+            .unwrap();
+        store
+            .append_message_with_metadata(
+                &chat_id,
+                "agent",
+                "answer",
+                false,
+                Some(&json!({"liveTimeline":[
+                    {"type":"reasoning","text":"Weigh the options"},
+                    {"type":"tool","ev":{"id":"t","name":"delegate","status":"done"}},
+                    {"type":"reasoning","text":"Relay briefly"},
+                    {"type":"text","text":"answer"}
+                ]})),
+            )
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM _stark_migrations WHERE namespace = 'chats' AND version = 3")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        store.backfill_reasoning_timings().await.unwrap();
+        let metadata: String = sqlx::query_scalar(
+            "SELECT metadata_json FROM messages WHERE chat_id = ? ORDER BY rowid DESC LIMIT 1",
+        )
+        .bind(&chat_id)
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        let metadata: Value = serde_json::from_str(&metadata).unwrap();
+        let timeline = metadata["liveTimeline"].as_array().unwrap();
+        assert_eq!(timeline[0]["ms"], json!(6065));
+        assert_eq!(timeline[2]["ms"], json!(1500));
+    }
+
+    #[tokio::test]
     async fn fork_chat_copies_messages_and_transcript() {
         let dir = tempfile::tempdir().unwrap();
         let store = ChatStore::open(dir.path()).await.unwrap();
@@ -3159,7 +3386,7 @@ mod tests {
         .fetch_one(&store.pool)
         .await
         .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
         let title: String = sqlx::query_scalar("SELECT title FROM chats WHERE id = 'chat-old'")
             .fetch_one(&store.pool)
             .await

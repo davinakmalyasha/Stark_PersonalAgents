@@ -5,13 +5,16 @@ machine to a paired VPS. The local copy is never deleted. The VPS imports by id
 so chats, canvas watches, delegations, and group worker chats keep the same
 identities.
 
-The feature has two parts:
+The feature has three parts:
 
 1. **Transfer** — `POST /api/cloud/send` builds a scoped zip and pushes it to
    `POST /api/cloud/receive`.
 2. **Continue** — the desktop can switch its whole API surface to the cloud
    backend (`GET /api/cloud/connect`), or the VPS can run the imported work on
    its own (a chat task or a group board).
+3. **Return** — `POST /api/cloud/handoffs/{id}/pull` asks the receiver for the
+   current result and brings it back. Chats merge by message id, workspace
+   changes land in a review worktree, and a group board is imported paused.
 
 ## Package contents
 
@@ -60,15 +63,20 @@ package is built in the background. Statuses:
 ```text
 queued -> packaging -> staged | sending -> sent | failed
                                          received (VPS)
+sender view: queued | preparing | uploading | staged | failed |
+             imported | running | paused | done | returned | stopped
 ```
 
 `staged` means no cloud target is configured; the package path is ready to carry
 over. `failed` keeps the error on the handoff and can be retried with
 `POST /api/cloud/handoffs/{id}/retry` once the target/token is fixed.
+`remote_state` on the sender carries the receiver's live state; `returned` is
+set after a pull.
 
 Whole-workspace sends (`chat_id` and `group_id` omitted) package every chat in
 the workspace. A chat or workspace send is refused while one of its chats is
-running.
+running. A workspace send with a task creates a new cloud chat in that
+workspace and starts the task there; without a task it is a transfer only.
 
 ### Group safety
 
@@ -108,6 +116,29 @@ X-API-Token: <pairing token>
   board. The handoff records `run_id`/`run_error`, so retries do not start a
   second run.
 
+## Returning work
+
+`POST /api/cloud/handoffs/{id}/pull` is the explicit return step. It fetches
+`GET /api/cloud/handoffs/{id}/export` from the receiver (token-authenticated),
+then applies the result locally:
+
+- **Chat** — remote messages are merged by id. Local-only messages are kept;
+  a same-id difference is reported as a conflict. `{"replace":true}` replaces
+  the local history with the cloud copy.
+- **Workspace** — the receiver's branch, patch, and untracked files are imported
+  into a new local review branch and worktree under
+  `.deep_agents/worktrees/`. The live working tree is never modified. The
+  handoff records `return_branch`, `return_path`, and a short `return_stat`.
+- **Group** — the cloud board is imported on the returned review worktree and
+  the previous local board moves to Trash. A running local board refuses the
+  return until it is stopped.
+
+Pulls are refused while the receiver still reports an active chat run or group
+board. The handoff records `pulled_at`, `return_branch`, `return_path`, and a
+short `return_note` summary. `POST /api/cloud/handoffs/{id}/apply` is a
+separate, explicit merge of that review branch into the live checkout; it
+refuses a dirty tree and leaves conflicts in the checkout for the user.
+
 ## Target configuration and auth
 
 The server resolves the cloud target in this order:
@@ -126,11 +157,22 @@ POST /api/cloud/config   {"url":"http://100.x:8123","token":"…"}
 POST /api/cloud/test
 GET  /api/cloud/connect  (loopback only)
 GET  /api/cloud/handoffs
+GET  /api/cloud/handoffs?sync=1
 GET  /api/cloud/handoffs/{id}
 POST /api/cloud/handoffs/{id}/retry
+GET  /api/cloud/handoffs/{id}/export  (receiver; returns a zip)
+POST /api/cloud/handoffs/{id}/pull    {"replace":false}
+POST /api/cloud/handoffs/{id}/apply   (merge a returned branch into the live tree)
+POST /api/cloud/handoffs/{id}/stop    (stop the remote chat run or board)
 POST /api/cloud/send
 POST /api/cloud/receive
 ```
+
+`?sync=1` refreshes local handoff records from the receiver before returning
+them. Remote state is reported as `remote_state` (`running`, `paused`,
+`finished`, `done`, `failed`, `imported`) plus `remote_run` and
+`remote_checked_at`. A `sync_error` is returned separately so a stale status
+does not hide the local handoff list.
 
 Non-loopback API calls require `X-API-Token`. Native builds send the active
 server profile's token on every API, SSE, and upload request. The token is kept
@@ -138,16 +180,23 @@ in the local `servers.json` preferences (never exported).
 
 ## Desktop
 
-- **Cloud panel** — target settings and test, chat/workspace or group picker,
-  task, `Start on cloud`, handoff cards, retry, and open actions.
+- **Cloud panel** — connection card, one-click send for the current chat,
+  workspace, or group, active handoffs, and recent history. Setup, workspace /
+  chat / group picking, and handoff details live in wide sheets.
+- **Return** — the handoff detail sheet offers `Bring back` and `Replace local`
+  for chats; returned workspaces expose their review branch and path.
 - **Open on cloud** — adds/updates a `Cloud <host>` server profile with the
   loopback token, health-checks it through the existing server switcher, then
   opens the imported chat or group board.
+- **Back to local** — the same Cloud panel returns to the saved local profile
+  when the desktop is currently on the cloud backend. Sending is disabled
+  while the cloud backend itself is active.
 - **Composer Cloud target** — hands the chat plus the prompt to the cloud and
   switches the backend. Once on a cloud backend the toggle becomes a static
   “Cloud backend” badge.
 - **Sidebar cloud badge** opens the panel focused on that chat. The group modal
-  cloud action opens the panel focused on that project.
+  cloud action opens the panel focused on that project. The rail shows an
+  active / needs-attention dot from the current handoff list.
 - **Running chat attach** — opening a chat whose run is already active follows
   `/events`, then recovers through `/log` on a disconnect, so VPS work started
   before the desktop connected stays live.
@@ -159,8 +208,10 @@ processes with separate harness/projects roots and a mock provider. It covers:
 
 - chat + attachments + git bundle/patch + untracked files,
 - the handoff task actually running on the receiver,
+- returning the finished chat (remote messages merge into the local copy),
+- returning workspace changes into a review worktree without touching the live tree,
 - whole-workspace handoff,
-- group import, workspace rebase, local pause, and VPS completion,
+- group import, workspace rebase, local pause, VPS completion, and return,
 - non-loopback auth with a bad token, then retry after fixing the token.
 
 Run it with:

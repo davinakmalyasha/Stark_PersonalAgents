@@ -212,6 +212,17 @@ async fn wait_handoff(base: &str, id: &str, wanted: &[&str]) -> Value {
     }
 }
 
+async fn wait_run_idle(base: &str, chat_id: &str) {
+    for _ in 0..200 {
+        let value = get(base, &format!("/api/runs/active?chat_id={chat_id}")).await;
+        if !value["running"].as_bool().unwrap_or(false) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("chat {chat_id} did not finish before the return");
+}
+
 async fn wait_chat_message(base: &str, workspace_id: &str, chat_id: &str, needle: &str) -> Value {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
@@ -483,6 +494,41 @@ async fn cloud_handoffs_move_chat_workspace_and_group_between_real_servers() {
 
     // The handoff task actually runs on B.
     wait_chat_message(&b.base, &workspace_id, &chat_id, "Cloud task complete").await;
+    wait_run_idle(&b.base, &chat_id).await;
+
+    // Bring the finished chat back. The local copy keeps its messages and the
+    // new cloud reply joins it by id. A sync first proves the receiver's live
+    // state reaches the sender without switching backends.
+    let synced = get(&a.base, "/api/cloud/handoffs?sync=1").await;
+    let synced_handoff = synced["handoffs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == handoff_id)
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(synced_handoff["remote_state"], "finished");
+    let pulled = post(
+        &a.base,
+        &format!("/api/cloud/handoffs/{handoff_id}/pull"),
+        json!({}),
+    )
+    .await;
+    assert!(
+        pulled["handoff"]["pulled_at"].as_str().is_some(),
+        "pull did not mark the handoff: {pulled}"
+    );
+    let chat_a = get(
+        &a.base,
+        &format!("/api/workspaces/{workspace_id}/chats/{chat_id}"),
+    )
+    .await;
+    let text_a = chat_a["messages"].to_string();
+    assert!(text_a.contains("move this chat"));
+    assert!(
+        text_a.contains("Cloud task complete"),
+        "returned chat: {text_a}"
+    );
 
     // Whole workspace: a second chat arrives with no chat_id on the handoff.
     let chat2 = post(
@@ -515,6 +561,58 @@ async fn cloud_handoffs_move_chat_workspace_and_group_between_real_servers() {
             .iter()
             .any(|item| item["id"] == chat2_id)
     );
+    // A workspace return lands in an isolated review worktree, never in the
+    // live checkout. Write a new file on B first so the return is observable.
+    std::fs::write(imported_work.join("cloud-return.txt"), "from vps\n").unwrap();
+    let pulled_work = post(
+        &a.base,
+        &format!("/api/cloud/handoffs/{whole_id}/pull"),
+        json!({}),
+    )
+    .await;
+    let return_path = pulled_work["path"].as_str().unwrap_or("");
+    assert!(
+        !return_path.is_empty() && std::path::Path::new(return_path).is_dir(),
+        "workspace return path missing: {pulled_work}"
+    );
+    assert!(
+        std::fs::read_to_string(std::path::Path::new(return_path).join("cloud-return.txt"))
+            .map(|text| text.replace("\r\n", "\n") == "from vps\n")
+            .unwrap_or(false),
+        "returned worktree is missing the cloud file: {pulled_work}"
+    );
+    assert!(
+        pulled_work["handoff"]["return_stat"]
+            .as_str()
+            .unwrap_or("")
+            .contains("cloud-return.txt"),
+        "return stat is missing the changed file: {pulled_work}"
+    );
+    assert!(
+        !work.join("cloud-return.txt").exists(),
+        "the live workspace must not be modified by a return"
+    );
+
+    // A workspace send with a task creates a fresh cloud chat and runs there.
+    let tasked = post(
+        &a.base,
+        "/api/cloud/send",
+        json!({
+            "workspace_id": workspace_id,
+            "task": "workspace-level task",
+            "start": true
+        }),
+    )
+    .await;
+    let tasked_id = tasked["handoff"]["id"].as_str().unwrap().to_string();
+    let tasked_handoff = wait_handoff(&a.base, &tasked_id, &["sent"]).await;
+    let tasked_chat = tasked_handoff["chat_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .expect("workspace task did not create a cloud chat")
+        .to_string();
+    wait_chat_message(&b.base, &workspace_id, &tasked_chat, "Cloud task complete").await;
+    wait_run_idle(&b.base, &tasked_chat).await;
 
     // Non-git workspace: filtered tree fallback.
     let plain = projects_a.join("plain");
@@ -603,6 +701,8 @@ async fn cloud_handoffs_move_chat_workspace_and_group_between_real_servers() {
     let group_handoff_id = sent["handoff"]["id"].as_str().unwrap().to_string();
     let group_handoff = wait_handoff(&a.base, &group_handoff_id, &["sent"]).await;
     assert_eq!(group_handoff["kind"], "group");
+    let paused_a = get(&a.base, &format!("/api/groups/{group_id}")).await;
+    assert_eq!(paused_a["project"]["status"], "paused");
     let group_b = get(&b.base, &format!("/api/groups/{group_id}")).await;
     assert_eq!(
         group_b["workspace_path"],
@@ -617,6 +717,18 @@ async fn cloud_handoffs_move_chat_workspace_and_group_between_real_servers() {
             .is_file()
     );
     wait_group_done(&b.base, &group_id).await;
+    let pulled_group = post(
+        &a.base,
+        &format!("/api/cloud/handoffs/{group_handoff_id}/pull"),
+        json!({}),
+    )
+    .await;
+    assert!(
+        pulled_group["handoff"]["pulled_at"].as_str().is_some(),
+        "group return did not record: {pulled_group}"
+    );
+    let group_a = get(&a.base, &format!("/api/groups/{group_id}")).await;
+    assert_eq!(group_a["project"]["status"], "done");
 
     // Auth: a bad token fails on A and the retry succeeds after fixing config.
     if lan.is_some() {
@@ -657,7 +769,7 @@ async fn cloud_handoffs_move_chat_workspace_and_group_between_real_servers() {
     // Local group is paused after the successful send, so it cannot duplicate
     // the VPS work.
     let group_a = get(&a.base, &format!("/api/groups/{group_id}")).await;
-    assert_eq!(group_a["project"]["status"], "paused");
+    assert_eq!(group_a["project"]["status"], "done");
 
     let _ = a.child.kill();
     let log = std::fs::read_to_string(&a.log).unwrap_or_default();

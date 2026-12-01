@@ -68,6 +68,26 @@ pub struct CloudHandoff {
     pub workspace_mode: Option<String>,
     #[serde(default)]
     pub local_paused: bool,
+    /// Last state observed on the receiving server (`running`, `paused`,
+    /// `finished`, `failed`, ...). Refreshed by `/api/cloud/handoffs?sync=1`.
+    #[serde(default)]
+    pub remote_state: Option<String>,
+    /// True while the receiving server still reports an active run.
+    #[serde(default)]
+    pub remote_run: bool,
+    #[serde(default)]
+    pub remote_checked_at: Option<String>,
+    /// Set after the receiver's work has been brought back locally.
+    #[serde(default)]
+    pub pulled_at: Option<String>,
+    #[serde(default)]
+    pub return_branch: Option<String>,
+    #[serde(default)]
+    pub return_path: Option<String>,
+    #[serde(default)]
+    pub return_note: Option<String>,
+    #[serde(default)]
+    pub return_stat: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -190,6 +210,17 @@ pub fn set_handoff_run(
     })
 }
 
+/// Attach the chat a workspace handoff started on the receiver.
+pub fn set_handoff_chat(
+    harness_root: &Path,
+    id: &str,
+    chat_id: &str,
+) -> Result<CloudHandoff, String> {
+    update_handoff(harness_root, id, |handoff| {
+        handoff.chat_id = Some(chat_id.to_string());
+    })
+}
+
 /// URL-safe slug for branch names and labels.
 pub fn slugify(title: &str) -> String {
     let mut slug = String::new();
@@ -224,7 +255,7 @@ pub fn cloud_branch(title: &str, chat_id: Option<&str>) -> String {
     format!("cloud/{slug}-{short}")
 }
 
-fn now_iso() -> String {
+pub(crate) fn now_iso() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
@@ -435,11 +466,13 @@ pub async fn remote_status(harness_root: &Path) -> Value {
         Ok(client) => client,
         Err(error) => return json!({"ok": false, "configured": true, "error": error.to_string()}),
     };
+    let started = std::time::Instant::now();
     let response = client
         .get(format!("{}/api/cloud/status?local=1", target.url))
         .header("x-api-token", &target.token)
         .send()
         .await;
+    let latency_ms = started.elapsed().as_millis() as u64;
     let Ok(response) = response else {
         return json!({"ok": false, "configured": true, "error": "Cloud is unreachable."});
     };
@@ -460,6 +493,9 @@ pub async fn remote_status(harness_root: &Path) -> Value {
         "ok": true,
         "origin": value.get("origin").and_then(Value::as_str).unwrap_or("cloud"),
         "cap": value.get("cap").and_then(Value::as_i64).unwrap_or(0),
+        "build": value.get("build").and_then(Value::as_str).unwrap_or(""),
+        "app_version": value.get("app_version").and_then(Value::as_str).unwrap_or(""),
+        "latency_ms": latency_ms,
         "runs": runs,
     })
 }
@@ -848,6 +884,14 @@ pub async fn begin_handoff(
         start,
         workspace_mode: None,
         local_paused,
+        remote_state: None,
+        remote_run: false,
+        remote_checked_at: None,
+        pulled_at: None,
+        return_branch: None,
+        return_path: None,
+        return_note: None,
+        return_stat: None,
         created_at: now_iso(),
         updated_at: now_iso(),
     };
@@ -933,18 +977,22 @@ async fn run_handoff_job(job: HandoffJob) -> Result<(), String> {
             update_handoff(&job.harness_root, &job.id, |handoff| {
                 handoff.status = "sent".to_string();
                 handoff.remote_id = remote.get("id").and_then(Value::as_str).map(str::to_string);
+                if handoff.chat_id.is_none() {
+                    handoff.chat_id = remote
+                        .get("chat_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                }
                 handoff.remote_status = remote
                     .get("status")
                     .and_then(Value::as_str)
                     .map(str::to_string);
-                handoff.run_id = remote
-                    .get("run_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                handoff.run_error = remote
-                    .get("run_error")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
+                if let Some(run_id) = remote.get("run_id").and_then(Value::as_str) {
+                    handoff.run_id = Some(run_id.to_string());
+                }
+                if let Some(run_error) = remote.get("run_error").and_then(Value::as_str) {
+                    handoff.run_error = Some(run_error.to_string());
+                }
                 handoff.error = None;
                 handoff.note = Some(match handoff.kind.as_str() {
                     "group" => "Sent. The cloud board continues on the VPS.".to_string(),
@@ -1573,6 +1621,59 @@ async fn push_package(harness_root: &Path, package: &Path) -> Result<Value, Stri
     Ok(value.get("handoff").cloned().unwrap_or(Value::Null))
 }
 
+/// Stop the active remote run or group board for a handoff.
+pub async fn stop_handoff(harness_root: &Path, id: &str) -> Result<CloudHandoff, String> {
+    let handoff = load_handoffs(harness_root)
+        .into_iter()
+        .find(|handoff| handoff.id == id)
+        .ok_or_else(|| format!("unknown handoff '{id}'"))?;
+    let target = target(harness_root).ok_or_else(|| "Cloud is not configured.".to_string())?;
+    if target.token.trim().is_empty() {
+        return Err("Cloud token is not set.".to_string());
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|error| error.to_string())?;
+    let (url, body) = if let Some(group_id) = handoff.group_id.as_deref() {
+        (
+            format!("{}/api/groups/{group_id}/stop", target.url),
+            json!({}),
+        )
+    } else if let Some(chat_id) = handoff.chat_id.as_deref() {
+        (
+            format!("{}/api/abort", target.url),
+            json!({"chat_id": chat_id}),
+        )
+    } else {
+        return Err("This handoff has no chat or board to stop.".to_string());
+    };
+    let response = client
+        .post(url)
+        .header("x-api-token", &target.token)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|error| format!("Could not reach the cloud: {error}"))?;
+    if !response.status().is_success() {
+        let status = response.status().as_u16();
+        let value: Value = response.json().await.unwrap_or(Value::Null);
+        return Err(format!(
+            "Cloud rejected the stop (HTTP {status}): {}",
+            value
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("no detail")
+        ));
+    }
+    update_handoff(harness_root, id, |handoff| {
+        handoff.remote_state = Some("stopped".to_string());
+        handoff.remote_run = false;
+        handoff.note = Some("Stopped on the cloud.".to_string());
+        handoff.remote_checked_at = Some(now_iso());
+    })
+}
+
 pub async fn retry_handoff(harness_root: &Path, id: &str) -> Result<CloudHandoff, String> {
     let handoff = load_handoffs(harness_root)
         .into_iter()
@@ -1607,18 +1708,22 @@ pub async fn retry_handoff(harness_root: &Path, id: &str) -> Result<CloudHandoff
             let updated = update_handoff(harness_root, id, |handoff| {
                 handoff.status = "sent".to_string();
                 handoff.remote_id = remote.get("id").and_then(Value::as_str).map(str::to_string);
+                if handoff.chat_id.is_none() {
+                    handoff.chat_id = remote
+                        .get("chat_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                }
                 handoff.remote_status = remote
                     .get("status")
                     .and_then(Value::as_str)
                     .map(str::to_string);
-                handoff.run_id = remote
-                    .get("run_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                handoff.run_error = remote
-                    .get("run_error")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
+                if let Some(run_id) = remote.get("run_id").and_then(Value::as_str) {
+                    handoff.run_id = Some(run_id.to_string());
+                }
+                if let Some(run_error) = remote.get("run_error").and_then(Value::as_str) {
+                    handoff.run_error = Some(run_error.to_string());
+                }
                 handoff.error = None;
             })?;
             Ok(updated)
@@ -1634,8 +1739,582 @@ pub async fn retry_handoff(harness_root: &Path, id: &str) -> Result<CloudHandoff
 }
 
 // ---------------------------------------------------------------------------
-// Receive
+// Receive / return
 // ---------------------------------------------------------------------------
+
+/// Refresh the local handoff records with what the receiver currently reports.
+/// The remote is best-effort: a failed sync keeps the last known state and
+/// returns an error for the panel, but never blocks the local board.
+pub async fn sync_handoffs(harness_root: &Path) -> (Vec<CloudHandoff>, Option<String>) {
+    let current = || load_handoffs(harness_root);
+    let Some(target) = target(harness_root) else {
+        return (current(), None);
+    };
+    if target.token.trim().is_empty() {
+        return (current(), Some("Cloud token is not set.".to_string()));
+    }
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+    {
+        Ok(client) => client,
+        Err(error) => return (current(), Some(error.to_string())),
+    };
+    let response = client
+        .get(format!("{}/api/cloud/handoffs?live=1", target.url))
+        .header("x-api-token", &target.token)
+        .send()
+        .await;
+    let response = match response {
+        Ok(response) if response.status().is_success() => response,
+        Ok(response) => {
+            return (
+                current(),
+                Some(format!(
+                    "Cloud rejected the status refresh (HTTP {}).",
+                    response.status().as_u16()
+                )),
+            );
+        }
+        Err(_) => return (current(), Some("Cloud is unreachable.".to_string())),
+    };
+    let value: Value = response.json().await.unwrap_or(Value::Null);
+    let Some(list) = value.get("handoffs").and_then(Value::as_array) else {
+        return (
+            current(),
+            Some("Cloud returned no handoff list.".to_string()),
+        );
+    };
+    let mut remote = std::collections::HashMap::new();
+    for item in list {
+        if let Some(id) = item.get("id").and_then(Value::as_str) {
+            remote.insert(id.to_string(), item.clone());
+        }
+    }
+    // Re-read under the handoff lock. A send may have completed while the HTTP
+    // request was in flight; saving the pre-fetch snapshot would drop it.
+    let _guard = handoff_lock()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut updated = load_handoffs_unlocked(harness_root);
+    let mut changed = false;
+    for handoff in &mut updated {
+        let key = handoff
+            .remote_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .unwrap_or(&handoff.id);
+        let Some(remote) = remote.get(key) else {
+            continue;
+        };
+        let status = remote
+            .get("status")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let state = remote
+            .get("remote_state")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let running = remote
+            .get("remote_run")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if handoff.chat_id.is_none()
+            && let Some(chat_id) = remote.get("chat_id").and_then(Value::as_str)
+        {
+            handoff.chat_id = Some(chat_id.to_string());
+            changed = true;
+        }
+        if handoff.run_id.is_none()
+            && let Some(run_id) = remote.get("run_id").and_then(Value::as_str)
+        {
+            handoff.run_id = Some(run_id.to_string());
+            changed = true;
+        }
+        if handoff.run_error.is_none()
+            && let Some(run_error) = remote.get("run_error").and_then(Value::as_str)
+        {
+            handoff.run_error = Some(run_error.to_string());
+            changed = true;
+        }
+        if handoff.remote_status != status
+            || handoff.remote_state != state
+            || handoff.remote_run != running
+        {
+            handoff.remote_status = status;
+            handoff.remote_state = state;
+            handoff.remote_run = running;
+            handoff.remote_checked_at = Some(now_iso());
+            changed = true;
+        }
+    }
+    if changed && let Err(error) = save_handoffs_unlocked(harness_root, &updated) {
+        return (updated, Some(error));
+    }
+    (updated, None)
+}
+
+/// Build a return package for a handoff that was received on this server.
+/// The package is the same scoped shape as a normal handoff, marked with
+/// `return_of`, so the sender can merge it without a special-case format.
+pub async fn export_handoff(
+    harness_root: &Path,
+    store: &stark_store::ChatStore,
+    groups: &stark_store::GroupStore,
+    id: &str,
+) -> Result<Vec<u8>, String> {
+    let handoff = load_handoffs(harness_root)
+        .into_iter()
+        .find(|handoff| handoff.id == id)
+        .ok_or_else(|| format!("unknown handoff '{id}'"))?;
+    let request = SendRequest {
+        chat_id: handoff.chat_id.clone(),
+        workspace_id: handoff.workspace_id.clone(),
+        group_id: handoff.group_id.clone(),
+        task: None,
+        branch: Some(handoff.branch.clone()),
+        start: Some(false),
+    };
+    let job = HandoffJob {
+        harness_root: harness_root.to_path_buf(),
+        store: store.clone(),
+        groups: groups.clone(),
+        request,
+        id: handoff.id.clone(),
+    };
+    let mut data = collect_package_data(&job).await?;
+    if let Some(object) = data.manifest.as_object_mut() {
+        object.insert("return_of".to_string(), json!(handoff.id));
+        object.insert("return".to_string(), json!(true));
+        object.insert("return_branch".to_string(), json!(handoff.branch));
+    }
+    let out = cloud_dir(harness_root).join("out").join(format!(
+        "return-{id}-{}.zip",
+        &uuid::Uuid::new_v4().simple().to_string()[..6]
+    ));
+    std::fs::create_dir_all(out.parent().unwrap_or(harness_root))
+        .map_err(|error| error.to_string())?;
+    let path = out.clone();
+    tokio::task::spawn_blocking(move || write_package(data, &path))
+        .await
+        .map_err(|error| format!("return package worker stopped: {error}"))??;
+    let bytes = std::fs::read(&out).map_err(|error| error.to_string())?;
+    let _ = std::fs::remove_file(&out);
+    Ok(bytes)
+}
+
+#[derive(Debug, Clone, Default)]
+struct WorkspacePull {
+    branch: Option<String>,
+    path: Option<String>,
+    note: Option<String>,
+    stat: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ChatPullReport {
+    inserted: usize,
+    updated: usize,
+    skipped: usize,
+    conflicts: usize,
+}
+
+impl ChatPullReport {
+    fn add(&mut self, report: stark_store::ChatMergeReport) {
+        self.inserted += report.inserted;
+        self.updated += report.updated;
+        self.skipped += report.skipped;
+        self.conflicts += report.conflicts;
+    }
+}
+
+/// Bring a received handoff back to this machine.
+///
+/// Chats are merged by message id (or replaced when `replace` is true). A git
+/// workspace is always checked out into a fresh review worktree, never into
+/// the live working tree. A group board is imported paused and the previous
+/// local board is moved to Trash by the normal group import path.
+pub async fn pull_handoff(
+    harness_root: &Path,
+    store: &stark_store::ChatStore,
+    groups: &stark_store::GroupStore,
+    id: &str,
+    replace: bool,
+) -> Result<Value, String> {
+    let handoff = load_handoffs(harness_root)
+        .into_iter()
+        .find(|handoff| handoff.id == id)
+        .ok_or_else(|| format!("unknown handoff '{id}'"))?;
+    let target = target(harness_root).ok_or_else(|| "Cloud is not configured.".to_string())?;
+    if target.token.trim().is_empty() {
+        return Err("Cloud token is not set.".to_string());
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(300))
+        .build()
+        .map_err(|error| error.to_string())?;
+    let response = client
+        .get(format!("{}/api/cloud/handoffs/{id}/export", target.url))
+        .header("x-api-token", &target.token)
+        .send()
+        .await
+        .map_err(|error| format!("Could not reach the cloud: {error}"))?;
+    let status = response.status();
+    let bytes = response.bytes().await.unwrap_or_default();
+    if !status.is_success() {
+        let detail = serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| String::from_utf8_lossy(&bytes).chars().take(300).collect());
+        return Err(format!(
+            "Cloud rejected the return (HTTP {}): {detail}",
+            status.as_u16()
+        ));
+    }
+    if bytes.len() as u64 > MAX_PACKAGE_BYTES {
+        return Err("The return package is larger than 256 MiB.".to_string());
+    }
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes.as_ref()))
+        .map_err(|error| format!("invalid return package: {error}"))?;
+    let manifest = {
+        let mut entry = archive
+            .by_name("manifest.json")
+            .map_err(|_| "return package has no manifest".to_string())?;
+        let mut text = String::new();
+        entry
+            .read_to_string(&mut text)
+            .map_err(|error| format!("cannot read return manifest: {error}"))?;
+        serde_json::from_str::<Value>(&text).map_err(|_| "invalid return manifest".to_string())?
+    };
+    if let Some(return_of) = manifest.get("return_of").and_then(Value::as_str)
+        && return_of != id
+    {
+        return Err("The cloud returned a different handoff.".to_string());
+    }
+    let registry = stark_store::WorkspaceRegistry::new(harness_root);
+    let record = resolve_workspace(&registry, &handoff.workspace_id)?;
+    let mut chats = ChatPullReport::default();
+    for chat_id in chat_entry_ids(&mut archive)? {
+        let chat = read_chat_entry(&mut archive, &chat_id)?;
+        let upload_dir = extract_chat_uploads(&mut archive, harness_root, &record.id, &chat_id)?;
+        let report = store
+            .merge_chat_snapshot(
+                &chat,
+                &record.id,
+                &record.path,
+                upload_dir.as_deref(),
+                replace,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        chats.add(report);
+        import_rollout(&mut archive, harness_root, &chat_id)?;
+    }
+
+    let mut workspace = WorkspacePull::default();
+    let mut group_note = None;
+    match handoff.kind.as_str() {
+        "workspace" => {
+            workspace = pull_workspace_package(harness_root, &record, &mut archive, &manifest)?;
+        }
+        "group" => {
+            let group_id = handoff
+                .group_id
+                .as_deref()
+                .filter(|id| !id.trim().is_empty())
+                .ok_or_else(|| "This handoff has no group id.".to_string())?;
+            let detail = groups.detail(group_id, 1).await?;
+            let status = detail
+                .get("project")
+                .and_then(|project| project.get("status"))
+                .and_then(Value::as_str)
+                .or_else(|| detail.get("status").and_then(Value::as_str))
+                .unwrap_or("");
+            if matches!(status, "running" | "planning") {
+                return Err(
+                    "Stop the local board before bringing the cloud board back.".to_string()
+                );
+            }
+            if record.path.trim().is_empty() {
+                return Err("This group has no local work folder.".to_string());
+            }
+            // Return the board and the work it produced together. The board is
+            // rebased onto the returned review worktree so its items point at
+            // the files the cloud actually changed.
+            workspace = pull_workspace_package(harness_root, &record, &mut archive, &manifest)?;
+            let group_workspace = workspace
+                .path
+                .as_deref()
+                .filter(|path| !path.trim().is_empty())
+                .unwrap_or(&record.path)
+                .to_string();
+            let temp = tmp_dir(harness_root, &format!("return-{id}-group"));
+            let _ = std::fs::remove_dir_all(&temp);
+            std::fs::create_dir_all(&temp).map_err(|error| error.to_string())?;
+            extract_group(&mut archive, &temp)?;
+            let result = groups
+                .import_folder(group_id, &temp, &group_workspace, false, true)
+                .await;
+            let _ = std::fs::remove_dir_all(&temp);
+            result.map_err(|error| format!("Could not import the cloud board: {error}"))?;
+            group_note = Some(
+                "Board returned on the review worktree. The previous local board is in Trash."
+                    .to_string(),
+            );
+        }
+        _ => {}
+    }
+
+    let returned_at = now_iso();
+    let note = group_note
+        .or_else(|| workspace.note.clone())
+        .unwrap_or_else(|| {
+            format!(
+                "Returned {} chat(s): {} new, {} skipped, {} conflict(s).",
+                chats.inserted + chats.skipped + chats.conflicts,
+                chats.inserted,
+                chats.skipped,
+                chats.conflicts
+            )
+        });
+    let return_branch = workspace.branch.clone();
+    let return_path = workspace.path.clone();
+    let pulled_at = returned_at.clone();
+    let updated = update_handoff(harness_root, id, |handoff| {
+        handoff.pulled_at = Some(pulled_at.clone());
+        handoff.return_branch = return_branch.clone();
+        handoff.return_path = return_path.clone();
+        handoff.return_note = Some(note.clone());
+        handoff.return_stat = workspace.stat.clone();
+        handoff.remote_state = Some("returned".to_string());
+        handoff.remote_run = false;
+        handoff.remote_checked_at = Some(returned_at.clone());
+    })?;
+    Ok(json!({
+        "handoff": updated,
+        "summary": note,
+        "branch": workspace.branch,
+        "path": workspace.path,
+        "chats": {
+            "inserted": chats.inserted,
+            "updated": chats.updated,
+            "skipped": chats.skipped,
+            "conflicts": chats.conflicts,
+        }
+    }))
+}
+
+fn pull_workspace_package(
+    harness_root: &Path,
+    record: &stark_store::WorkspaceRecord,
+    archive: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    manifest: &Value,
+) -> Result<WorkspacePull, String> {
+    if record.path.trim().is_empty() {
+        return Err("This handoff has no work folder to bring back.".to_string());
+    }
+    let workspace = PathBuf::from(&record.path);
+    let branch = manifest
+        .get("workspace")
+        .and_then(|workspace| workspace.get("branch"))
+        .and_then(Value::as_str)
+        .filter(|branch| !branch.is_empty())
+        .unwrap_or("HEAD")
+        .to_string();
+    let bundle = read_entry_bytes(archive, "workspace.bundle");
+    let tree = read_entry_bytes(archive, "workspace-tree.zip");
+    let patch = read_entry_bytes(archive, "workspace.patch");
+    let untracked = read_entry_bytes(archive, "workspace-untracked.zip");
+    if let Some(bundle) = bundle {
+        let repo = stark_core::worktree::detect_repo(&workspace)
+            .map_err(|error| format!("The work folder is not a git repository: {error}"))?;
+        let short = &uuid::Uuid::new_v4().simple().to_string()[..6];
+        let temp = tmp_dir(
+            harness_root,
+            &format!("return-{}-{short}", slugify(&record.name)),
+        );
+        let _ = std::fs::remove_dir_all(&temp);
+        std::fs::create_dir_all(&temp).map_err(|error| error.to_string())?;
+        let bundle_path = temp.join("workspace.bundle");
+        std::fs::write(&bundle_path, bundle).map_err(|error| error.to_string())?;
+        let return_branch = format!("cloud/return-{}-{short}", slugify(&record.name));
+        stark_store::validate_branch_name(&return_branch)
+            .map_err(|error| format!("invalid return branch: {error}"))?;
+        git(
+            &repo.root,
+            &[
+                "fetch",
+                "--force",
+                bundle_path.to_string_lossy().as_ref(),
+                &format!("{branch}:refs/heads/{return_branch}"),
+            ],
+        )
+        .map_err(|error| format!("Could not import the cloud branch: {error}"))?;
+        let repo_name = repo
+            .root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("repo");
+        let worktree = harness_root
+            .join(".deep_agents")
+            .join("worktrees")
+            .join(format!("{repo_name}-cloud-{short}"));
+        if let Some(parent) = worktree.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        git(
+            &repo.root,
+            &[
+                "worktree",
+                "add",
+                "--force",
+                worktree.to_string_lossy().as_ref(),
+                &return_branch,
+            ],
+        )
+        .map_err(|error| format!("Could not create the review worktree: {error}"))?;
+        let mut warnings = Vec::new();
+        if let Some(patch) = patch.filter(|patch| !patch.is_empty()) {
+            let patch_path = temp.join("workspace.patch");
+            std::fs::write(&patch_path, patch).map_err(|error| error.to_string())?;
+            if git(
+                &worktree,
+                &["apply", "--binary", patch_path.to_string_lossy().as_ref()],
+            )
+            .is_err()
+            {
+                warnings.push(
+                    "The cloud patch did not apply cleanly; the branch is checked out without it."
+                        .to_string(),
+                );
+            }
+        }
+        if let Some(untracked) = untracked {
+            extract_zip_bytes(&untracked, &worktree)?;
+        }
+        let stat = git(&worktree, &["status", "--short"])
+            .ok()
+            .filter(|text| !text.trim().is_empty())
+            .map(|text| text.chars().take(600).collect::<String>());
+        let _ = std::fs::remove_dir_all(&temp);
+        let mut note = format!("Returned branch {return_branch}.");
+        if !warnings.is_empty() {
+            note.push(' ');
+            note.push_str(&warnings.join(" "));
+        }
+        return Ok(WorkspacePull {
+            branch: Some(return_branch),
+            path: Some(worktree.to_string_lossy().to_string()),
+            note: Some(note),
+            stat,
+        });
+    }
+    if let Some(tree) = tree {
+        let target = harness_root
+            .join(".deep_agents")
+            .join("returns")
+            .join(format!(
+                "{}-{}",
+                slugify(&record.name),
+                &uuid::Uuid::new_v4().simple().to_string()[..8]
+            ));
+        std::fs::create_dir_all(&target).map_err(|error| error.to_string())?;
+        extract_zip_bytes(&tree, &target)?;
+        return Ok(WorkspacePull {
+            branch: None,
+            path: Some(target.to_string_lossy().to_string()),
+            note: Some(format!(
+                "Returned a folder snapshot at {}.",
+                target.display()
+            )),
+            stat: None,
+        });
+    }
+    Err("The cloud return has no workspace payload.".to_string())
+}
+
+/// Merge a returned workspace branch into the live working tree. This is the
+/// only operation that intentionally changes the live checkout, so it refuses
+/// a dirty tree and leaves conflict resolution to the user.
+pub fn apply_handoff_return(harness_root: &Path, id: &str) -> Result<Value, String> {
+    let handoff = load_handoffs(harness_root)
+        .into_iter()
+        .find(|handoff| handoff.id == id)
+        .ok_or_else(|| format!("unknown handoff '{id}'"))?;
+    let branch = handoff
+        .return_branch
+        .as_deref()
+        .filter(|branch| !branch.trim().is_empty())
+        .ok_or_else(|| "This return has no branch to merge.".to_string())?;
+    let return_path = handoff
+        .return_path
+        .as_deref()
+        .filter(|path| !path.trim().is_empty())
+        .ok_or_else(|| "This return has no worktree path.".to_string())?;
+    let registry = stark_store::WorkspaceRegistry::new(harness_root);
+    let record = resolve_workspace(&registry, &handoff.workspace_id)?;
+    if record.path.trim().is_empty() {
+        return Err("This handoff has no live work folder.".to_string());
+    }
+    let repo = stark_core::worktree::detect_repo(Path::new(&record.path))
+        .map_err(|error| format!("The live work folder is not a git repository: {error}"))?;
+    let status = git(&repo.root, &["status", "--porcelain"])?;
+    if !status.trim().is_empty() {
+        return Err(
+            "The live working tree has uncommitted changes. Commit or stash them before merging the cloud return."
+                .to_string(),
+        );
+    }
+    // Fold the patch/untracked files from the return worktree into its branch
+    // before merging. A commit is created only when there is something to add.
+    let _ = git(Path::new(return_path), &["add", "-A"]);
+    let commit = git(
+        Path::new(return_path),
+        &[
+            "-c",
+            "user.name=Stark",
+            "-c",
+            "user.email=cloud@stark.local",
+            "commit",
+            "-m",
+            &format!("Cloud return {id}"),
+        ],
+    );
+    if let Err(error) = commit
+        && !error.contains("nothing to commit")
+        && !error.contains("no changes added")
+    {
+        return Err(format!("Could not commit the returned work: {error}"));
+    }
+    if let Err(error) = git(
+        &repo.root,
+        &[
+            "-c",
+            "user.name=Stark",
+            "-c",
+            "user.email=cloud@stark.local",
+            "merge",
+            "--no-ff",
+            branch,
+            "-m",
+            &format!("Merge cloud return {id}"),
+        ],
+    ) {
+        return Err(format!(
+            "Could not merge {branch} into the live tree: {error}. The return worktree is still available."
+        ));
+    }
+    let note = format!("Merged {branch} into the live working tree.");
+    let updated = update_handoff(harness_root, id, |handoff| {
+        handoff.return_note = Some(note.clone());
+    })?;
+    Ok(json!({ "handoff": updated, "summary": note }))
+}
 
 pub async fn receive_package(
     harness_root: &Path,
@@ -1929,6 +2608,14 @@ pub async fn receive_package(
             .and_then(Value::as_str)
             .map(str::to_string),
         local_paused: false,
+        remote_state: None,
+        remote_run: false,
+        remote_checked_at: None,
+        pulled_at: None,
+        return_branch: None,
+        return_path: None,
+        return_note: None,
+        return_stat: None,
         created_at: manifest
             .get("created_at")
             .and_then(Value::as_str)
@@ -2398,6 +3085,14 @@ mod tests {
             start: false,
             workspace_mode: None,
             local_paused: false,
+            remote_state: None,
+            remote_run: false,
+            remote_checked_at: None,
+            pulled_at: None,
+            return_branch: None,
+            return_path: None,
+            return_note: None,
+            return_stat: None,
             created_at: now_iso(),
             updated_at: now_iso(),
         };

@@ -1042,6 +1042,22 @@ async fn main() -> anyhow::Result<()> {
             "/api/cloud/handoffs/{handoff_id}/retry",
             post(cloud_retry_handler),
         )
+        .route(
+            "/api/cloud/handoffs/{handoff_id}/stop",
+            post(cloud_stop_handler),
+        )
+        .route(
+            "/api/cloud/handoffs/{handoff_id}/export",
+            get(cloud_export_handler),
+        )
+        .route(
+            "/api/cloud/handoffs/{handoff_id}/pull",
+            post(cloud_pull_handler),
+        )
+        .route(
+            "/api/cloud/handoffs/{handoff_id}/apply",
+            post(cloud_apply_handler),
+        )
         .route("/api/cloud/send", post(cloud_send_handler))
         .route(
             "/api/cloud/receive",
@@ -3185,6 +3201,8 @@ async fn cloud_status_handler(
     let mut value = json!({
         "origin": server_origin(),
         "cap": state.runs.limit(),
+        "build": std::env::var("STARK_BUILD_SHA").unwrap_or_default(),
+        "app_version": std::env::var("STARK_APP_VERSION").unwrap_or_default(),
         "runs": state.runs.list_active(),
         "config": config,
         "configured": config["configured"],
@@ -3248,8 +3266,31 @@ async fn cloud_connect_handler(
         .map_err(bad_request)
 }
 
-async fn cloud_handoffs_handler(State(state): State<ServerState>) -> Json<Value> {
-    Json(json!({ "handoffs": cloud::load_handoffs(&state.harness_root) }))
+#[derive(Debug, Deserialize, Default)]
+struct CloudHandoffsQuery {
+    #[serde(default)]
+    sync: Option<String>,
+    #[serde(default)]
+    live: Option<String>,
+}
+
+async fn cloud_handoffs_handler(
+    State(state): State<ServerState>,
+    Query(query): Query<CloudHandoffsQuery>,
+) -> Json<Value> {
+    let (handoffs, sync_error) = if query_flag(query.sync.as_deref()) {
+        cloud::sync_handoffs(&state.harness_root).await
+    } else {
+        (cloud::load_handoffs(&state.harness_root), None)
+    };
+    if query_flag(query.live.as_deref()) {
+        let mut values = Vec::with_capacity(handoffs.len());
+        for handoff in handoffs {
+            values.push(cloud_handoff_view(&state, handoff).await);
+        }
+        return Json(json!({ "handoffs": values, "sync_error": sync_error }));
+    }
+    Json(json!({ "handoffs": handoffs, "sync_error": sync_error }))
 }
 
 async fn cloud_handoff_handler(
@@ -3261,6 +3302,152 @@ async fn cloud_handoff_handler(
         .find(|item| item.id == handoff_id)
         .ok_or_else(|| not_found(format!("unknown handoff '{handoff_id}'")))?;
     Ok(Json(json!({ "handoff": handoff })))
+}
+
+/// Extra live fields for a handoff stored on a receiver. Local handoff records
+/// keep the values synced by `sync_handoffs`; the receiver derives them from
+/// its own run/group state on every read.
+async fn cloud_handoff_view(state: &ServerState, handoff: cloud::CloudHandoff) -> Value {
+    let mut value = serde_json::to_value(&handoff).unwrap_or_else(|_| json!({}));
+    let (run_state, running) = match handoff.kind.as_str() {
+        "chat" | "workspace" => {
+            let running = handoff
+                .chat_id
+                .as_deref()
+                .is_some_and(|id| state.runs.is_running(id) || stark_core::child_run_active(id));
+            let run_error = handoff
+                .run_error
+                .as_deref()
+                .is_some_and(|error| !error.trim().is_empty());
+            let state = if running {
+                "running"
+            } else if run_error {
+                "failed"
+            } else if handoff.run_id.is_some() {
+                "finished"
+            } else {
+                "imported"
+            };
+            (state, running)
+        }
+        "group" => {
+            let mut status = "imported";
+            let mut running = false;
+            if let Some(group_id) = handoff.group_id.as_deref()
+                && let Ok(detail) = state.groups.detail(group_id, 1).await
+            {
+                let project = detail.get("project").unwrap_or(&detail);
+                let value = project.get("status").and_then(Value::as_str).unwrap_or("");
+                (status, running) = match value {
+                    "running" | "planning" => ("running", true),
+                    "paused" => ("paused", false),
+                    "done" => ("done", false),
+                    "failed" => ("failed", false),
+                    _ => ("imported", false),
+                };
+            }
+            (status, running)
+        }
+        _ => ("imported", false),
+    };
+    value["remote_state"] = json!(run_state);
+    value["remote_run"] = json!(running);
+    value["remote_checked_at"] = json!(cloud::now_iso());
+    value
+}
+
+async fn cloud_export_handler(
+    State(state): State<ServerState>,
+    Path(handoff_id): Path<String>,
+) -> Result<Response, (StatusCode, Json<Value>)> {
+    let handoff = cloud::load_handoffs(&state.harness_root)
+        .into_iter()
+        .find(|item| item.id == handoff_id)
+        .ok_or_else(|| not_found(format!("unknown handoff '{handoff_id}'")))?;
+    if let Some(chat_id) = handoff.chat_id.as_deref()
+        && (state.runs.is_running(chat_id) || stark_core::child_run_active(chat_id))
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({"error": "Stop the cloud run before bringing the work back."})),
+        ));
+    }
+    if let Some(group_id) = handoff.group_id.as_deref()
+        && let Ok(detail) = state.groups.detail(group_id, 1).await
+    {
+        let status = detail
+            .get("project")
+            .and_then(|project| project.get("status"))
+            .and_then(Value::as_str)
+            .or_else(|| detail.get("status").and_then(Value::as_str))
+            .unwrap_or("");
+        if matches!(status, "running" | "planning") {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(json!({"error": "Stop the cloud board before bringing it back."})),
+            ));
+        }
+    }
+    let bytes = cloud::export_handoff(
+        &state.harness_root,
+        &state.store,
+        &state.groups,
+        &handoff_id,
+    )
+    .await
+    .map_err(bad_request)?;
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/zip")
+        .body(Body::from(bytes))
+        .map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": error.to_string()})),
+            )
+        })
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct CloudPullRequest {
+    #[serde(default)]
+    replace: Option<bool>,
+}
+
+async fn cloud_apply_handler(
+    State(state): State<ServerState>,
+    Path(handoff_id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    cloud::apply_handoff_return(&state.harness_root, &handoff_id)
+        .map(Json)
+        .map_err(bad_request)
+}
+
+async fn cloud_stop_handler(
+    State(state): State<ServerState>,
+    Path(handoff_id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    cloud::stop_handoff(&state.harness_root, &handoff_id)
+        .await
+        .map(|handoff| Json(json!({ "handoff": handoff })))
+        .map_err(bad_request)
+}
+
+async fn cloud_pull_handler(
+    State(state): State<ServerState>,
+    Path(handoff_id): Path<String>,
+    Json(request): Json<CloudPullRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    cloud::pull_handoff(
+        &state.harness_root,
+        &state.store,
+        &state.groups,
+        &handoff_id,
+        request.replace.unwrap_or(false),
+    )
+    .await
+    .map(Json)
+    .map_err(bad_request)
 }
 
 async fn cloud_retry_handler(
@@ -3395,49 +3582,95 @@ async fn cloud_receive_handler(
     if handoff.kind != "group"
         && result.start
         && handoff.run_id.is_none()
-        && handoff.chat_id.is_some()
         && let Some(task) = result
             .task
             .as_deref()
             .map(str::trim)
             .filter(|task| !task.is_empty())
     {
-        let chat_id = handoff.chat_id.clone().unwrap_or_default();
-        let command = RunCommand {
-            prompt: task.to_string(),
-            chat_id: chat_id.clone(),
-            workspace_id: handoff.workspace_id.clone(),
-            ..RunCommand::default()
-        };
-        match start_run(&state, command).await {
-            Ok(started) => {
-                handoff = cloud::set_handoff_run(
-                    &state.harness_root,
-                    &handoff.id,
-                    Some(started.run_id),
-                    None,
-                    Some("Cloud run started.".to_string()),
-                )
-                .unwrap_or(handoff);
+        let chat_id = match handoff.chat_id.clone() {
+            Some(chat_id) => Some(chat_id),
+            None => {
+                // A whole-workspace handoff with a task gets a fresh cloud chat
+                // in that workspace, so the task is not silently dropped.
+                let path = state
+                    .registry
+                    .get(&handoff.workspace_id)
+                    .map(|record| record.path)
+                    .unwrap_or_default();
+                let title: String = task.chars().take(60).collect();
+                match state
+                    .store
+                    .create_chat(&handoff.workspace_id, &path, &title, "")
+                    .await
+                {
+                    Ok(chat) => {
+                        let chat_id = chat
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        if chat_id.is_empty() {
+                            None
+                        } else {
+                            handoff =
+                                cloud::set_handoff_chat(&state.harness_root, &handoff.id, &chat_id)
+                                    .unwrap_or(handoff);
+                            Some(chat_id)
+                        }
+                    }
+                    Err(error) => {
+                        let message = format!("Could not create the cloud chat: {error}");
+                        handoff = cloud::set_handoff_run(
+                            &state.harness_root,
+                            &handoff.id,
+                            None,
+                            Some(message.clone()),
+                            Some(message),
+                        )
+                        .unwrap_or(handoff);
+                        None
+                    }
+                }
             }
-            Err(error) => {
-                let (status, Json(body)) = error.into_http();
-                let detail = body
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown error");
-                let message = format!(
-                    "Handoff received, but the cloud run did not start (HTTP {}): {detail}",
-                    status.as_u16()
-                );
-                handoff = cloud::set_handoff_run(
-                    &state.harness_root,
-                    &handoff.id,
-                    None,
-                    Some(message.clone()),
-                    Some(message),
-                )
-                .unwrap_or(handoff);
+        };
+        if let Some(chat_id) = chat_id {
+            let command = RunCommand {
+                prompt: task.to_string(),
+                chat_id: chat_id.clone(),
+                workspace_id: handoff.workspace_id.clone(),
+                ..RunCommand::default()
+            };
+            match start_run(&state, command).await {
+                Ok(started) => {
+                    handoff = cloud::set_handoff_run(
+                        &state.harness_root,
+                        &handoff.id,
+                        Some(started.run_id),
+                        None,
+                        Some("Cloud run started.".to_string()),
+                    )
+                    .unwrap_or(handoff);
+                }
+                Err(error) => {
+                    let (status, Json(body)) = error.into_http();
+                    let detail = body
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown error");
+                    let message = format!(
+                        "Handoff received, but the cloud run did not start (HTTP {}): {detail}",
+                        status.as_u16()
+                    );
+                    handoff = cloud::set_handoff_run(
+                        &state.harness_root,
+                        &handoff.id,
+                        None,
+                        Some(message.clone()),
+                        Some(message),
+                    )
+                    .unwrap_or(handoff);
+                }
             }
         }
     }

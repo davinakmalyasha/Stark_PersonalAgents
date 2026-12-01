@@ -276,6 +276,15 @@ pub struct ChatStore {
     jobs: JobStore,
 }
 
+/// Outcome of merging a cloud chat snapshot into an existing local chat.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ChatMergeReport {
+    pub inserted: usize,
+    pub updated: usize,
+    pub skipped: usize,
+    pub conflicts: usize,
+}
+
 /// True when `path` is a structurally sound SQLite database. A crashed
 /// `VACUUM INTO` can leave a file with a valid header but missing pages;
 /// `PRAGMA quick_check(1)` catches that before the snapshot is trusted.
@@ -2051,7 +2060,7 @@ impl ChatStore {
             let msg_id = message
                 .get("id")
                 .and_then(Value::as_str)
-                .filter(|value| value.starts_with("msg-"))
+                .filter(|value| !value.trim().is_empty())
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("msg-{}", Uuid::new_v4().simple()));
             sqlx::query(
@@ -2077,6 +2086,160 @@ impl ChatStore {
         .await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Merge a cloud chat snapshot into the local copy. New remote messages are
+    /// inserted by id; existing messages keep the local text unless `replace`
+    /// is true. This is the safe default for "bring back" because both sides
+    /// may have appended messages while the handoff was in flight.
+    pub async fn merge_chat_snapshot(
+        &self,
+        chat: &Value,
+        workspace_id: &str,
+        workspace_path: &str,
+        upload_dir: Option<&Path>,
+        replace: bool,
+    ) -> Result<ChatMergeReport, StoreError> {
+        let id = chat
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| StoreError::Invalid("chat snapshot has no id".to_string()))?;
+        validate_chat_id(id)?;
+        let exists: Option<String> = sqlx::query_scalar("SELECT id FROM chats WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        let empty = Vec::new();
+        let messages = chat
+            .get("messages")
+            .and_then(Value::as_array)
+            .unwrap_or(&empty);
+        if exists.is_none() || replace {
+            self.import_chat_snapshot(chat, workspace_id, workspace_path, upload_dir)
+                .await?;
+            return Ok(ChatMergeReport {
+                inserted: messages.len(),
+                ..ChatMergeReport::default()
+            });
+        }
+
+        let title = chat
+            .get("title")
+            .and_then(Value::as_str)
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or("New Chat");
+        let model = chat.get("model").and_then(Value::as_str).unwrap_or("");
+        let mut tx = begin_immediate(&self.pool).await?;
+        sqlx::query(
+            "UPDATE chats SET title = ?, model = ?, workspace_id = ?, workspace_path = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(title)
+        .bind(model)
+        .bind(workspace_id)
+        .bind(workspace_path)
+        .bind(now_iso())
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+
+        let rows = sqlx::query(
+            "SELECT id, role, content, timestamp, is_trace, metadata_json FROM messages WHERE chat_id = ?",
+        )
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut existing = std::collections::HashMap::<String, (String, String)>::new();
+        for row in rows {
+            existing.insert(
+                row.get::<String, _>("id"),
+                (
+                    row.get::<String, _>("role"),
+                    row.get::<String, _>("content"),
+                ),
+            );
+        }
+
+        let mut report = ChatMergeReport::default();
+        for message in messages {
+            let role = message
+                .get("role")
+                .and_then(Value::as_str)
+                .unwrap_or("user");
+            let content = message.get("content").and_then(Value::as_str).unwrap_or("");
+            let timestamp = message
+                .get("timestamp")
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(now_iso);
+            let mut metadata = message.get("metadata").cloned();
+            if let (Some(metadata), Some(dir)) = (metadata.as_mut(), upload_dir)
+                && let Some(attachments) = metadata
+                    .get_mut("attachments")
+                    .and_then(Value::as_array_mut)
+            {
+                for attachment in attachments {
+                    let Some(stored) = attachment
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|stored| !stored.is_empty())
+                    else {
+                        continue;
+                    };
+                    attachment["path"] =
+                        Value::String(dir.join(stored).to_string_lossy().to_string());
+                }
+            }
+            let is_trace = metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get("isTrace"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let metadata_text = metadata
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(|error| StoreError::Invalid(error.to_string()))?;
+            let msg_id = message
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("msg-{}", Uuid::new_v4().simple()));
+            if let Some((existing_role, existing_content)) = existing.get(&msg_id) {
+                if existing_role == role && existing_content == content {
+                    report.skipped += 1;
+                } else {
+                    report.conflicts += 1;
+                }
+                continue;
+            }
+            sqlx::query(
+                "INSERT INTO messages (id, chat_id, role, content, timestamp, is_trace, metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&msg_id)
+            .bind(id)
+            .bind(role)
+            .bind(content)
+            .bind(&timestamp)
+            .bind(if is_trace { 1 } else { 0 })
+            .bind(metadata_text)
+            .execute(&mut *tx)
+            .await?;
+            existing.insert(msg_id, (role.to_string(), content.to_string()));
+            report.inserted += 1;
+        }
+        sqlx::query(
+            "UPDATE chats SET message_count = (SELECT COUNT(*) FROM messages WHERE chat_id = ?), updated_at = ? WHERE id = ?",
+        )
+        .bind(id)
+        .bind(now_iso())
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(report)
     }
 
     pub async fn messages_from(
@@ -3443,6 +3606,65 @@ mod tests {
             task.await.unwrap();
         }
         assert_eq!(store.history(&chat_id, 200).await.unwrap().len(), 80);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn merge_chat_snapshot_keeps_local_messages_and_reports_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChatStore::open(dir.path()).await.unwrap();
+        let workspace = dir.path().to_string_lossy().to_string();
+        let chat = store
+            .create_chat("_general", &workspace, "Merge", "model")
+            .await
+            .unwrap();
+        let chat_id = chat["id"].as_str().unwrap().to_string();
+        store
+            .append_message(&chat_id, "user", "local only", false)
+            .await
+            .unwrap();
+        let mut snapshot = store.get_chat(&chat_id).await.unwrap().unwrap();
+        let messages = snapshot["messages"].as_array_mut().unwrap();
+        messages.push(json!({
+            "id": "msg-cloud1",
+            "role": "agent",
+            "content": "cloud reply",
+            "timestamp": "2026-12-02T00:00:00Z"
+        }));
+        let report = store
+            .merge_chat_snapshot(&snapshot, "_general", &workspace, None, false)
+            .await
+            .unwrap();
+        assert_eq!(report.inserted, 1);
+        let merged = store.get_chat(&chat_id).await.unwrap().unwrap();
+        let text = merged["messages"].to_string();
+        assert!(text.contains("local only"));
+        assert!(text.contains("cloud reply"));
+
+        let mut conflicting = merged.clone();
+        conflicting["messages"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|message| message["id"] == "msg-cloud1")
+            .unwrap()["content"] = json!("changed on cloud");
+        let report = store
+            .merge_chat_snapshot(&conflicting, "_general", &workspace, None, false)
+            .await
+            .unwrap();
+        assert_eq!(report.conflicts, 1);
+        let unchanged = store.get_chat(&chat_id).await.unwrap().unwrap();
+        assert!(unchanged["messages"].to_string().contains("cloud reply"));
+        store
+            .merge_chat_snapshot(&conflicting, "_general", &workspace, None, true)
+            .await
+            .unwrap();
+        let replaced = store.get_chat(&chat_id).await.unwrap().unwrap();
+        assert!(
+            replaced["messages"]
+                .to_string()
+                .contains("changed on cloud")
+        );
         store.close().await;
     }
 }

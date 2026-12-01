@@ -10,7 +10,10 @@
 use crate::keys::EnterPress;
 use rune::{col, row, text, text_input, AppSpec, Cx, El, LineCap, Path, Shape};
 
-use crate::cloud::{cloud_view, poll_cloud_state, CloudHost, CloudState};
+use crate::cloud::{
+    cloud_activity_sheet, cloud_picker_sheet, cloud_setup_sheet, cloud_view, poll_cloud_state,
+    CloudHost, CloudState,
+};
 use crate::command_palette::{
     CommandPaletteState, PaletteAction, PaletteEntry, PaletteHost, PaletteIcon,
 };
@@ -1387,6 +1390,23 @@ fn open_settings(s: &mut ShellState) {
 fn rail_button(s: &ShellState, tab: RailTab) -> El {
     let active = s.canvas.rail == tab;
     let color = ink(if active { "#fafafa" } else { "#71717a" });
+    let cloud_badge = if tab == RailTab::Cloud {
+        let active_count = s
+            .cloud
+            .handoffs
+            .iter()
+            .filter(|handoff| handoff.is_active())
+            .count();
+        let attention = s
+            .cloud
+            .handoffs
+            .iter()
+            .filter(|handoff| handoff.needs_attention())
+            .count();
+        (active_count, attention)
+    } else {
+        (0, 0)
+    };
     let mut el = rune::el()
         .key(format!("rail-{}", tab.label()))
         .role("button")
@@ -1398,6 +1418,23 @@ fn rail_button(s: &ShellState, tab: RailTab) -> El {
         .center()
         .hover_group()
         .on_press_enter(move |s: &mut ShellState| {
+            if tab == RailTab::Cloud {
+                // Opening the Cloud panel defaults to the chat the user was
+                // already looking at, so sending does not require a second
+                // picker pass.
+                if let Some((workspace, chat)) = s.canvas.active_tab.split_once(':') {
+                    if !workspace.is_empty()
+                        && !chat.is_empty()
+                        && s.canvas.workspaces.iter().any(|item| item.id == workspace)
+                    {
+                        s.cloud.workspace_id = workspace.to_string();
+                        s.cloud.chat_id = chat.to_string();
+                        s.cloud.kind = crate::cloud::CloudKind::Chat;
+                        crate::cloud::refresh_cloud(&mut s.cloud);
+                        crate::cloud::refresh_board(&mut s.cloud);
+                    }
+                }
+            }
             s.canvas.rail = tab;
             // Picking a destination always brings its panel back into view;
             // the rail itself never moves.
@@ -1434,6 +1471,21 @@ fn rail_button(s: &ShellState, tab: RailTab) -> El {
             }
             icon
         });
+    if cloud_badge.0 > 0 || cloud_badge.1 > 0 {
+        let badge_color = if cloud_badge.1 > 0 {
+            "#fbbf24"
+        } else {
+            "#7dd3fc"
+        };
+        el = el.child(
+            rune::el()
+                .key("rail-cloud-badge")
+                .size(6.0, 6.0)
+                .radius(3.0)
+                .absolute(23.0, 4.0)
+                .fill(ink(badge_color)),
+        );
+    }
     if active {
         el = el.fill(rune::Color {
             r: 1.0,
@@ -2197,6 +2249,15 @@ pub fn shell_view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     if s.servers.open {
         root = root.child(crate::servers::overlay::<ShellState>(s, w, h));
     }
+    if s.cloud.settings_open {
+        root = root.child(cloud_setup_sheet::<ShellState>(&s.cloud, w, h));
+    }
+    if s.cloud.activity_open {
+        root = root.child(cloud_activity_sheet::<ShellState>(&s.cloud, w, h));
+    }
+    if s.cloud.picker_open {
+        root = root.child(cloud_picker_sheet::<ShellState>(&s.cloud, w, h));
+    }
     if s.palette.open {
         root = root.child(crate::command_palette::palette_overlay::<ShellState>(
             s, w, h,
@@ -2831,6 +2892,7 @@ pub fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
         s.cloud.kind = crate::cloud::CloudKind::Chat;
         s.canvas.rail = RailTab::Cloud;
         s.panel_open = true;
+        crate::cloud::refresh_cloud(&mut s.cloud);
         crate::cloud::refresh_board(&mut s.cloud);
         changed = true;
     }
@@ -2839,6 +2901,7 @@ pub fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
         s.cloud.kind = crate::cloud::CloudKind::Group;
         s.canvas.rail = RailTab::Cloud;
         s.panel_open = true;
+        crate::cloud::refresh_cloud(&mut s.cloud);
         crate::cloud::refresh_board(&mut s.cloud);
         changed = true;
     }
@@ -2874,6 +2937,16 @@ pub fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
         || s.history.restoring.is_some();
     if busy {
         tx.wake_after(std::time::Duration::from_millis(100));
+    }
+    if s.cloud.auto {
+        let active = s.cloud.handoffs.iter().any(|handoff| handoff.is_active());
+        let interval = if active { 2.0 } else { 10.0 };
+        let left = if s.cloud.last_ok <= 0.0 {
+            0.1
+        } else {
+            (interval - (clock - s.cloud.last_ok)).max(0.1)
+        };
+        tx.wake_after(std::time::Duration::from_secs_f64(left));
     }
     if s.chats.auto {
         // Keep the 2.5s run poll (and the 30s sessions poll) ticking on an
@@ -3636,9 +3709,18 @@ fn open_cloud_here(s: &mut ShellState, open: &crate::cloud::CloudOpen, clock: f6
             s.canvas.projects.group.pending_open = Some(open.group_id.clone());
             true
         }
-        "chat" => {
-            if open.workspace_id.trim().is_empty() || open.chat_id.trim().is_empty() {
+        "chat" | "workspace" => {
+            if open.chat_id.trim().is_empty() {
+                if open.kind == "workspace" {
+                    s.canvas.rail = RailTab::Chats;
+                    s.panel_open = true;
+                    return true;
+                }
                 s.cloud.error = Some("This handoff has no chat id.".to_string());
+                return false;
+            }
+            if open.workspace_id.trim().is_empty() {
+                s.cloud.error = Some("This handoff has no workspace id.".to_string());
                 return false;
             }
             if !s
@@ -3694,6 +3776,11 @@ fn poll_composer_cloud(s: &mut ShellState, clock: f64) -> bool {
 
 fn poll_cloud_target(s: &mut ShellState, clock: f64) -> bool {
     let mut changed = false;
+    if s.cloud.take_back_to_local() {
+        s.cloud.notice = Some("Returning to the local backend…".to_string());
+        crate::servers::use_profile(&mut s.servers, "local");
+        changed = true;
+    }
     if let Some(open) = s.cloud.take_requested_open() {
         changed |= open_cloud_here(s, &open, clock);
     }
@@ -3723,8 +3810,13 @@ fn poll_cloud_target(s: &mut ShellState, clock: f64) -> bool {
             s.canvas.projects.group.pending_open = Some(pending.open.group_id.clone());
             changed = true;
         }
-        "chat" => {
-            if s.canvas.chat_rows.iter().any(|row| {
+        "chat" | "workspace" => {
+            if pending.open.chat_id.trim().is_empty() {
+                s.pending_cloud_open = None;
+                s.canvas.rail = RailTab::Chats;
+                s.panel_open = true;
+                changed = true;
+            } else if s.canvas.chat_rows.iter().any(|row| {
                 row.workspace_id == pending.open.workspace_id && row.id == pending.open.chat_id
             }) {
                 s.pending_cloud_open = None;
@@ -3814,7 +3906,12 @@ fn apply_panel_cloud(s: &mut ShellState) {
         has_token: true,
         source: "config".to_string(),
         url: "http://100.64.0.10:8123".to_string(),
-        runs: Vec::new(),
+        build: "9059993".to_string(),
+        remote_ok: true,
+        remote_origin: "vps".to_string(),
+        remote_cap: 10,
+        remote_build: "9059993".to_string(),
+        remote_latency_ms: 34,
         ..crate::cloud::CloudStatus::default()
     });
     s.cloud.workspaces = vec![crate::cloud::WorkspaceEntry {
@@ -3822,6 +3919,8 @@ fn apply_panel_cloud(s: &mut ShellState) {
         name: "game".to_string(),
     }];
     s.cloud.workspace_id = "ws-demo".to_string();
+    s.cloud.chat_id = "chat-demo".to_string();
+    s.cloud.task_edit = rune::TextEdit::new("finish the failing tests");
     s.cloud.chats = vec![crate::cloud::ChatEntry {
         id: "chat-demo".to_string(),
         title: "Polish the game".to_string(),
@@ -5088,6 +5187,8 @@ mod tests {
 
     #[test]
     fn cloud_refresh_loads_active_run() {
+        let _guard = crate::transport::test_backend_lock();
+        crate::transport::set_remote_backend(false);
         use std::io::{Read, Write};
         use std::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -5117,7 +5218,7 @@ mod tests {
                 let body = if head.contains("/api/runs/active") {
                     r#"{"running":true,"workspace_path":"D:/proj","chat_id":"c9","started_at":"2026-11-09T00:00:00Z"}"#.to_string()
                 } else if head.contains("/api/cloud/status") {
-                    r#"{"origin":"desk","cap":4,"configured":false,"runs":[]}"#.to_string()
+                    r#"{"origin":"desk","cap":4,"configured":true,"cloud_host":"vps","has_token":true,"source":"config","url":"http://vps:8123","runs":[],"remote":{"ok":true,"origin":"vps","cap":4,"build":"abc123","runs":[]}}"#.to_string()
                 } else if head.contains("/api/cloud/handoffs") {
                     r#"{"handoffs":[{"id":"h1","chat_id":"c9","workspace_id":"ws1","branch":"cloud/x","task":"fix","status":"staged","origin":"desk","package":"p.zip","updated_at":"2026-11-09T14:30:00Z"}]}"#.to_string()
                 } else if head.contains("/api/workspaces") {
@@ -5168,7 +5269,7 @@ mod tests {
         assert!(active.running);
         assert_eq!(active.workspace_path, "D:/proj");
         assert!(!rt.state.cloud.loading);
-        // Board: status grid, staged handoff chip, unconfigured hint.
+        // Board: status grid, staged handoff chip, and the send picker.
         // Settle frames: the handoff subtree commits a frame behind the
         // section shell (headless hit-testing lags one commit).
         for _ in 0..5 {
@@ -5178,7 +5279,7 @@ mod tests {
             "cloud-grid",
             "cloud-handoffs",
             "cloud-handoff-h1-status",
-            "cloud-unconfigured",
+            "cloud-picker-open",
         ] {
             assert!(rt.find(key).is_some(), "{key} mounted");
         }
@@ -5186,6 +5287,8 @@ mod tests {
 
     #[test]
     fn cloud_panel_request_focuses_the_selected_chat() {
+        let _guard = crate::transport::test_backend_lock();
+        crate::transport::set_remote_backend(false);
         let env = Env::new(true, 1.0);
         let mut state = ShellState::default();
         state.cloud.auto = false;
@@ -5201,6 +5304,8 @@ mod tests {
 
     #[test]
     fn cloud_switch_saves_the_token_and_applies_the_backend() {
+        let _guard = crate::transport::test_backend_lock();
+        crate::transport::set_remote_backend(false);
         use std::io::{Read, Write};
         use std::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -5276,6 +5381,7 @@ mod tests {
         assert_eq!(profile.port, port);
         assert_eq!(profile.token, "cloud-token");
         assert!(rt.state.pending_cloud_open.is_none());
+        crate::transport::set_remote_backend(false);
     }
 
     #[test]

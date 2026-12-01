@@ -206,7 +206,6 @@ pub(crate) fn coalesce_agent_turns(rows: &mut Vec<RowData>) {
         let mut earlier_run_usage = RunUsage::default();
         let mut has_earlier_usage = false;
         let mut artifacts = None;
-        let mut stopped = false;
         for &index in &agents[..agents.len() - 1] {
             let row = &rows[index];
             merged.extend(row_segments(row));
@@ -225,7 +224,6 @@ pub(crate) fn coalesce_agent_turns(rows: &mut Vec<RowData>) {
             if artifacts.is_none() {
                 artifacts = row.artifacts.clone();
             }
-            stopped |= row.stopped;
         }
         merged.extend(row_segments(&rows[owner]));
         if let Some(extra) = artifacts {
@@ -246,7 +244,6 @@ pub(crate) fn coalesce_agent_turns(rows: &mut Vec<RowData>) {
                 earlier_run_usage.cost,
             );
         }
-        rows[owner].stopped = rows[owner].stopped || stopped;
         rows[owner].show_trace = true;
         let duration = turn_duration(&rows[user].at, &rows[owner].at, &agents, rows)
             .or_else(|| Some(rows[owner].duration.clone()).filter(|d| !d.is_empty()))

@@ -1842,6 +1842,7 @@ fn shell_topbar(s: &ShellState, cx: &mut Cx<ShellState>, w: f32) -> El {
                 .hover_group()
                 .on_press_tx_enter(move |s: &mut ShellState, tx: &mut rune::Tx| {
                     if !update_restart_safe(s) {
+                        s.settings.update.dismissed_version.clear();
                         s.settings.update.message =
                             "Finish the current run or send the draft before restarting."
                                 .to_string();
@@ -2465,6 +2466,7 @@ fn update_toast(s: &ShellState, w: f32, h: f32, bottom_inset: f32) -> Option<El>
                     .hover_group()
                     .on_press_tx_enter(move |s: &mut ShellState, tx: &mut rune::Tx| {
                         if !update_restart_safe(s) {
+                            s.settings.update.dismissed_version.clear();
                             s.settings.update.message =
                                 "Finish the current run or send the draft before restarting."
                                     .to_string();

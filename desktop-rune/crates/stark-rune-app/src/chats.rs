@@ -732,9 +732,15 @@ pub(crate) fn parse_messages(v: &serde_json::Value) -> Vec<ChatMsgRow> {
                         let presentation = crate::stream_presentation::present_stream(
                             &timeline, &raw_body, false, &steps,
                         );
+                        // A completed agent turn always offers its "Worked for …"
+                        // summary when we know how long it ran, even if the run
+                        // recorded no timeline (older rows, text-only turns).
+                        // The activity body can be empty; the header is still the
+                        // way back into whatever the run did record.
                         let show_trace = is_trace
-                            && (!presentation.activity.is_empty()
-                                || steps.iter().any(|step| step.renderable()));
+                            || !duration.is_empty()
+                            || !presentation.activity.is_empty()
+                            || steps.iter().any(|step| step.renderable());
                         (presentation.final_text, presentation.activity, show_trace)
                     } else if role == "user" {
                         (
@@ -1632,6 +1638,28 @@ mod tests {
         assert_eq!(row.tokens_in, 12);
         assert_eq!(row.tokens_out, 3);
         assert_eq!(row.timeline.len(), 3);
+    }
+
+    #[test]
+    fn duration_only_trace_keeps_the_worked_for_header() {
+        let payload = serde_json::json!({"messages": [{
+            "id": "m-duration",
+            "role": "assistant",
+            "content": "Done.",
+            "timestamp": "2026-11-12T12:00:00Z",
+            "metadata": {
+                "isTrace": true,
+                "duration": "10s"
+            }
+        }]});
+        let rows = parse_messages(&payload);
+        let row = &rows[0];
+        assert_eq!(row.role, "agent");
+        assert_eq!(row.duration, "10s");
+        // No timeline was recorded, but the run still has a duration. The
+        // header must mount so the turn can be opened and accounted for.
+        assert!(row.activity.is_empty());
+        assert!(row.show_trace);
     }
 
     #[test]

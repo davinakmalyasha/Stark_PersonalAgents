@@ -270,6 +270,28 @@ fn group_activity<'a>(segments: &'a [StreamSegment]) -> Vec<Entry<'a>> {
     entries
 }
 
+/// A quiet label above one activity row, matching the reference timeline's
+/// per-step headings. A live step pulses; a settled one is still.
+fn activity_heading(key: &str, words: &str, live: bool, color: rune::Color) -> El {
+    let mut dot = rune::el().size(6.0, 6.0).radius(3.0).fill(color);
+    if live {
+        dot = dot.looping(rune::LoopSpec::opacity(1.6, 0.0, 0.55, 1.0));
+    }
+    row()
+        .key(key.to_string())
+        .w_full()
+        .items_center()
+        .gap(6.0)
+        .pl(13.0)
+        .pb(3.0)
+        .child(dot)
+        .child(
+            text(words.to_string())
+                .font(style(11.0, 500.0))
+                .color(color),
+        )
+}
+
 /// `ActivityTimeline`.
 pub(super) fn activity_timeline<S: TranscriptHost + 'static>(
     s: &S,
@@ -289,6 +311,11 @@ pub(super) fn activity_timeline<S: TranscriptHost + 'static>(
     }
 
     let entries = group_activity(segments);
+    // Only the most recent thought can still be streaming while the turn is
+    // live; everything before it has settled.
+    let last_reasoning = entries
+        .iter()
+        .rposition(|entry| matches!(entry, Entry::Reasoning(_)));
     let mut list = col()
         .key(format!("{row_key}-activity"))
         .w_full()
@@ -366,6 +393,24 @@ pub(super) fn activity_timeline<S: TranscriptHost + 'static>(
                             .color(home_ink("#777b85")),
                     );
                 }
+                // The reference timeline keeps the live status on the turn,
+                // but every action row still says what state it is in. The
+                // group header names the work; this names its state.
+                let any_running = tools.iter().any(|event| event.status.is_running());
+                let any_failed = tools.iter().any(|event| event.ok == Some(false));
+                let (state, state_ink) = if any_running {
+                    ("Running", home_ink("#b8bdc4"))
+                } else if any_failed {
+                    ("Failed", home_ink("#fca5a5"))
+                } else {
+                    ("Completed", home_ink("#747781"))
+                };
+                header = header.child(
+                    text(state.to_string())
+                        .key(format!("{row_key}-{group_key}-state"))
+                        .font(style(11.0, 400.0))
+                        .color(state_ink),
+                );
                 let mut header = header.child(rotating_chevron(
                     14.0,
                     open,
@@ -410,6 +455,12 @@ pub(super) fn activity_timeline<S: TranscriptHost + 'static>(
                                         .w_full()
                                         .transition(crate::motion::fade_in(crate::motion::FADE))
                                         .py(4.0)
+                                        .child(
+                                            text("Update".to_string())
+                                                .font(style(10.5, 500.0))
+                                                .color(home_ink("#6f727b"))
+                                                .pb(2.0),
+                                        )
                                         .child(md_render::render_body_compact::<S>(
                                             s,
                                             which,
@@ -427,6 +478,14 @@ pub(super) fn activity_timeline<S: TranscriptHost + 'static>(
                 list = list.child(group);
             }
             Entry::Reasoning(note) => {
+                let live = is_active && Some(index) == last_reasoning;
+                let (label, ink) = if live {
+                    ("Thinking", home_ink("#b9bcc4"))
+                } else {
+                    // Upstream settles a thought as "Thought"; only the row
+                    // still being written reads "Thinking".
+                    ("Thought", home_ink("#787b84"))
+                };
                 list = list.child(
                     col()
                         .key(format!("{row_key}-reasoning-{index}"))
@@ -434,15 +493,20 @@ pub(super) fn activity_timeline<S: TranscriptHost + 'static>(
                         .max_w(820.0)
                         .transition(crate::motion::fade_in(crate::motion::FADE))
                         .py(5.0)
-                        .pl(13.0)
-                        .child(md_render::render_body_compact::<S>(
+                        .child(activity_heading(
+                            &format!("{row_key}-reasoning-{index}-label"),
+                            label,
+                            live,
+                            ink,
+                        ))
+                        .child(col().pl(13.0).child(md_render::render_body_compact::<S>(
                             s,
                             which,
                             &format!("{row_key}-reasoning-{index}"),
                             note,
                             "#a1a1aa",
                             12.5,
-                        )),
+                        ))),
                 );
             }
             Entry::Text(note) => {
@@ -453,14 +517,20 @@ pub(super) fn activity_timeline<S: TranscriptHost + 'static>(
                         .max_w(820.0)
                         .transition(crate::motion::fade_in(crate::motion::FADE))
                         .my(5.0)
-                        .child(md_render::render_body_compact::<S>(
+                        .child(activity_heading(
+                            &format!("{row_key}-status-{index}-label"),
+                            "Update",
+                            false,
+                            home_ink("#6f727b"),
+                        ))
+                        .child(col().pl(13.0).child(md_render::render_body_compact::<S>(
                             s,
                             which,
                             &format!("{row_key}-status-{index}"),
                             note,
                             "#a1a1aa",
                             12.5,
-                        )),
+                        ))),
                 );
             }
         }
@@ -567,6 +637,18 @@ fn tool_event_detail<S: TranscriptHost + 'static>(
         icon_box(13.0, check_circle(13.0, home_ink("#b8bdc4")))
     };
     title = title.child(status_icon);
+    let status_ink = if event.status.is_running() {
+        home_ink("#b8bdc4")
+    } else if event.ok == Some(false) {
+        home_ink("#fca5a5")
+    } else {
+        home_ink("#747781")
+    };
+    title = title.child(
+        text(status_label.to_string())
+            .font(style(11.0, 400.0))
+            .color(status_ink),
+    );
     if !event.status.is_running() && event.ms.is_some_and(|ms| ms > 0) {
         let ms = event.ms.unwrap_or(0);
         title = title.child(
@@ -1265,6 +1347,18 @@ pub(super) fn trace_accordion<S: TranscriptHost + 'static>(
             body = body.child(activity_timeline::<S>(
                 s, which, &r.key, &timeline, false, r,
             ));
+        } else {
+            // The header is the affordance; never open onto an unexplained
+            // blank. Older rows and text-only runs can have a duration but no
+            // recorded timeline.
+            body = body.child(
+                text("No activity details were recorded for this run.".to_string())
+                    .key(format!("{}-trace-empty", r.key))
+                    .font(style(11.5, 400.0))
+                    .color(home_ink("#8d8d96"))
+                    .px(13.0)
+                    .py(8.0),
+            );
         }
         let cards = delegation_fallback(&r.steps, &timeline);
         if !cards.is_empty() {

@@ -2854,7 +2854,11 @@ pub fn finalize_run(s: &mut RuneTranscriptState, error: Option<String>, stopped:
         row.final_text = final_text.clone();
         row.timeline = accum.segments.clone();
         row.activity = activity.clone();
-        row.show_trace = !activity.is_empty();
+        // Every finished agent turn keeps its "Worked for …" summary. The
+        // activity body may be empty (a text-only run, or an older row whose
+        // timeline was not recorded); the header still tells the reader how
+        // long it ran and opens whatever details we do have.
+        row.show_trace = !activity.is_empty() || duration.is_some();
         row.hide_body = final_text.trim().is_empty();
         row.duration = duration.clone().unwrap_or_default();
         row.at = now_iso();
@@ -4530,8 +4534,13 @@ fn home_agent_row<S: TranscriptHost + 'static>(
     // One status lane for the whole live turn: radar + Working / Thinking /
     // Waiting for output / Delegating agent / Retrying / Compacting, with a
     // paint-only shimmer. Legacy demo rows without an accumulator get
-    // "Working" too.
-    if streaming || live {
+    // "Working" too. While the turn's last row is a thought, that row owns
+    // "Thinking"; upstream suppresses the lane there instead of saying it
+    // twice.
+    let live_thought = activity
+        .last()
+        .is_some_and(|segment| matches!(segment, StreamSegment::Reasoning { .. }));
+    if (streaming || live) && !live_thought {
         group = group.child(activity::live_status_lane(r));
     }
 
@@ -9623,6 +9632,62 @@ mod tests {
         assert_eq!(
             builds, 0,
             "radar and shimmer loops must paint, not rebuild the view"
+        );
+    }
+
+    #[test]
+    fn live_reasoning_and_tool_rows_carry_their_own_labels() {
+        let env = Env::new(true, 1.0);
+        let mut s = RuneTranscriptState::stream_demo();
+        s.mark_history_seen();
+        let mut rt = Runtime::new(s, home_test_view, (468.0, 720.0), env);
+        rt.frame(0.0);
+        for _ in 0..6 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            rt.find("stream-live-reasoning-0-label").is_some(),
+            "the reasoning row says Thinking"
+        );
+        let tool_id = rt.state.rows[1]
+            .accum
+            .as_ref()
+            .and_then(|accum| {
+                accum.segments.iter().find_map(|segment| match segment {
+                    crate::stream_accum::StreamSegment::Tool { ev } => Some(ev.id.clone()),
+                    _ => None,
+                })
+            })
+            .expect("stream demo has a tool");
+        assert!(
+            rt.find(&format!("stream-live-tools-{tool_id}-state"))
+                .is_some(),
+            "the tool group says whether it is running or completed"
+        );
+    }
+
+    #[test]
+    fn duration_only_trace_mounts_the_worked_for_header() {
+        let env = Env::new(true, 1.0);
+        let mut s = RuneTranscriptState::trace_demo();
+        s.mark_history_seen();
+        let row = &mut s.rows[1];
+        row.activity.clear();
+        row.timeline.clear();
+        row.show_trace = true;
+        row.trace_open = true;
+        let mut rt = Runtime::new(s, home_test_view, (468.0, 720.0), env);
+        rt.frame(0.0);
+        for _ in 0..8 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            rt.find("trace-agent-trace-head").is_some(),
+            "Worked for header mounts even without a saved timeline"
+        );
+        assert!(
+            rt.find("trace-agent-trace-empty").is_some(),
+            "an empty trace explains itself instead of opening blank"
         );
     }
 

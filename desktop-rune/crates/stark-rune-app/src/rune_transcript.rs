@@ -111,6 +111,22 @@ pub struct RowData {
     /// Persisted file summary (`metadata.artifacts`); live rows read the
     /// accumulator's copy instead. `None` renders no panel.
     pub artifacts: Option<crate::chats::RunArtifacts>,
+    /// Every run in this user turn, in order. Only the turn owner carries
+    /// them; one run is left empty and built from this row's activity/text.
+    pub turn_runs: Vec<TurnRun>,
+}
+
+/// One run's work inside a turn, kept whole so commentary and the answer stay
+/// in the places opencode-rune's `fold_with` puts them. A durable agent can
+/// wake for a child result and run again inside the same user turn; each run
+/// keeps its own answer, but the turn shows one `Worked for …` header.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TurnRun {
+    pub activity: Vec<StreamSegment>,
+    pub final_text: String,
+    pub duration: String,
+    pub agent_name: String,
+    pub stopped: bool,
 }
 
 /// Fold every run between two user prompts into one opencode-style turn.
@@ -126,6 +142,19 @@ fn trace_run(row: &RowData) -> bool {
         || !row.duration.is_empty()
         || !row.activity.is_empty()
         || !row.timeline.is_empty()
+}
+
+pub(crate) fn turn_runs_of(row: &RowData) -> Vec<TurnRun> {
+    if !row.turn_runs.is_empty() {
+        return row.turn_runs.clone();
+    }
+    vec![TurnRun {
+        activity: row_segments(row),
+        final_text: row.final_text.trim().to_string(),
+        duration: row.duration.clone(),
+        agent_name: row.agent_name.clone(),
+        stopped: row.stopped,
+    }]
 }
 
 fn row_segments(row: &RowData) -> Vec<StreamSegment> {
@@ -201,20 +230,25 @@ pub(crate) fn coalesce_agent_turns(rows: &mut Vec<RowData>) {
             .find(|&&index| trace_run(&rows[index]))
             .unwrap();
         let agents: Vec<usize> = agents.into_iter().filter(|&index| index <= owner).collect();
-        let mut merged: Vec<StreamSegment> = Vec::new();
+        let turn_runs: Vec<TurnRun> = agents
+            .iter()
+            .map(|&index| {
+                let row = &rows[index];
+                TurnRun {
+                    activity: row_segments(row),
+                    final_text: row.final_text.trim().to_string(),
+                    duration: row.duration.clone(),
+                    agent_name: row.agent_name.clone(),
+                    stopped: row.stopped,
+                }
+            })
+            .collect();
         let mut earlier_usage = (0u64, 0u64);
         let mut earlier_run_usage = RunUsage::default();
         let mut has_earlier_usage = false;
         let mut artifacts = None;
         for &index in &agents[..agents.len() - 1] {
             let row = &rows[index];
-            merged.extend(row_segments(row));
-            if !row.final_text.trim().is_empty() {
-                merged.push(StreamSegment::Text {
-                    text: row.final_text.trim().to_string(),
-                    agent: Some(row.agent_name.clone()).filter(|name| !name.is_empty()),
-                });
-            }
             earlier_usage.0 = earlier_usage.0.saturating_add(row.tokens_in);
             earlier_usage.1 = earlier_usage.1.saturating_add(row.tokens_out);
             if let Some(usage) = &row.run_usage {
@@ -225,13 +259,12 @@ pub(crate) fn coalesce_agent_turns(rows: &mut Vec<RowData>) {
                 artifacts = row.artifacts.clone();
             }
         }
-        merged.extend(row_segments(&rows[owner]));
         if let Some(extra) = artifacts {
             if rows[owner].artifacts.is_none() {
                 rows[owner].artifacts = Some(extra);
             }
         }
-        rows[owner].activity = merged;
+        rows[owner].turn_runs = turn_runs;
         rows[owner].tokens_in = rows[owner].tokens_in.saturating_add(earlier_usage.0);
         rows[owner].tokens_out = rows[owner].tokens_out.saturating_add(earlier_usage.1);
         rows[owner].has_usage |= rows[owner].tokens_in > 0 || rows[owner].tokens_out > 0;
@@ -4631,8 +4664,15 @@ fn home_agent_row<S: TranscriptHost + 'static>(
             group = group.child(activity::live_compaction_status(&r.key, status));
         }
         if !activity.is_empty() {
-            group = group.child(activity::activity_timeline::<S>(
-                s, which, &r.key, &activity, true, r,
+            let runs = vec![TurnRun {
+                activity: activity.clone(),
+                final_text: String::new(),
+                duration: "active".to_string(),
+                agent_name: r.agent_name.clone(),
+                stopped: false,
+            }];
+            group = group.child(activity::turn_timeline::<S>(
+                s, which, &r.key, &runs, true, r,
             ));
         }
         if let Some(cards) =
@@ -4645,7 +4685,7 @@ fn home_agent_row<S: TranscriptHost + 'static>(
     }
 
     if !final_text.trim().is_empty() && !r.hide_body {
-        if !streaming && !activity.is_empty() {
+        if !streaming && r.show_trace {
             group = group.child(
                 text("FINAL RESPONSE".to_string())
                     .key(format!("{}-kicker", r.key))
@@ -9147,6 +9187,103 @@ mod tests {
     }
 
     #[test]
+    fn turn_projection_keeps_each_runs_tools_visible() {
+        use crate::stream_accum::{LiveToolEvent, ToolStatus};
+        let reasoning = |text: &str| StreamSegment::Reasoning {
+            text: text.to_string(),
+            agent: None,
+            ms: Some(300),
+        };
+        let tool = |id: &str, name: &str, children: Vec<crate::stream_accum::ChildRef>| {
+            StreamSegment::Tool {
+                ev: LiveToolEvent {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    args: Some(r#"{"id":"x"}"#.to_string()),
+                    status: ToolStatus::Done,
+                    ok: Some(true),
+                    ms: Some(12),
+                    preview: Some("ok".to_string()),
+                    agent: None,
+                    children,
+                },
+            }
+        };
+        let mut s = RuneTranscriptState::screenshot();
+        s.live = false;
+        s.rows = vec![
+            RowData {
+                key: "u".to_string(),
+                role: "user",
+                body: "call dev".to_string(),
+                ..RowData::default()
+            },
+            RowData {
+                key: "turn".to_string(),
+                role: "agent",
+                body: "final".to_string(),
+                final_text: "final".to_string(),
+                duration: "12s".to_string(),
+                show_trace: true,
+                trace_open: true,
+                tool_open: std::collections::HashMap::from([("tools-status-1".to_string(), true)]),
+                turn_runs: vec![
+                    TurnRun {
+                        activity: vec![
+                            reasoning("dispatch"),
+                            tool(
+                                "delegate-1",
+                                "delegate",
+                                vec![crate::stream_accum::ChildRef {
+                                    chat_id: "child-1".to_string(),
+                                    label: Some("1+1".to_string()),
+                                    agent_name: Some("Developer".to_string()),
+                                    ..crate::stream_accum::ChildRef::default()
+                                }],
+                            ),
+                            reasoning("wait"),
+                            tool("status-1", "delegation_status", Vec::new()),
+                            reasoning("check again"),
+                            tool("status-2", "delegation_status", Vec::new()),
+                        ],
+                        final_text: "dispatched".to_string(),
+                        ..TurnRun::default()
+                    },
+                    TurnRun {
+                        activity: vec![reasoning("relay")],
+                        final_text: "final".to_string(),
+                        ..TurnRun::default()
+                    },
+                ],
+                ..RowData::default()
+            },
+        ];
+        let env = Env::new(true, 2.0);
+        let mut rt = Runtime::new(s, home_test_view, (468.0, 720.0), env);
+        rt.frame(0.0);
+        assert!(
+            rt.find("turn-tools-status-1-head").is_some(),
+            "tool group header"
+        );
+        assert!(
+            rt.find("turn-call-status-1-row").is_some(),
+            "first delegation_status call survives"
+        );
+        assert!(
+            rt.find("turn-call-status-2-row").is_some(),
+            "second delegation_status call survives"
+        );
+        assert!(
+            rt.find("delegate-1-delegation-0").is_some(),
+            "the delegate is its own subagent card"
+        );
+        assert!(
+            !rt.find("turn-update").is_some(),
+            "no synthetic Update row exists"
+        );
+    }
+
+    #[test]
     fn tapping_delegation_card_opens_drill() {
         use crate::stream_accum::{ChildRef, LiveToolEvent, StreamSegment, ToolStatus};
         fn home_view(s: &RuneTranscriptState, _cx: &mut Cx<RuneTranscriptState>) -> El {
@@ -10381,8 +10518,9 @@ mod tests {
         assert_eq!(rows[1].key, "b");
         assert_eq!(rows[1].duration, "10s");
         assert_eq!(rows[1].final_text, "answer");
+        assert_eq!(rows[1].turn_runs.len(), 2, "both runs stay in the turn");
         assert_eq!(
-            rows[1]
+            rows[1].turn_runs[0]
                 .activity
                 .iter()
                 .filter_map(|segment| match segment {
@@ -10390,9 +10528,14 @@ mod tests {
                     _ => None,
                 })
                 .collect::<Vec<_>>(),
-            vec!["I called Dev", "queued"],
-            "the earlier run's activity and interim answer stay inside the one trace"
+            vec!["I called Dev"],
+            "the earlier run's activity stays in its own run"
         );
+        assert_eq!(
+            rows[1].turn_runs[0].final_text, "queued",
+            "the earlier answer is a text block, not commentary"
+        );
+        assert_eq!(rows[1].turn_runs[1].final_text, "answer");
     }
 
     #[test]

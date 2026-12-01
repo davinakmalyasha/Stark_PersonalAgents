@@ -1,13 +1,16 @@
-//! `ActivityTimeline.tsx` + `TraceAccordion.tsx` for the home transcript.
+//! OpenCode's turn projection for the home transcript.
 //!
-//! One visual language for reasoning, tool calls and intermediate updates.
-//! The DOM/CSS values are ported literally from `index.css`; geometry follows
-//! The same flex/gap/padding rules as the reference UI components.
+//! `fold_turn_runs` mirrors `session-view::turns::fold_with` with its default
+//! Compact detail: thoughts and ordinary calls group, subagent calls stand
+//! alone, and commentary/answers are separate text blocks. `TraceAccordion`
+//! supplies the one Stark `Worked for …` header around the whole turn.
 
 use crate::keys::EnterPress;
 use rune::{col, row, text, Easing, El, TextStyle};
 
-use super::{home_icon_copy, home_ink, home_rgba, md_render, RowData, Thread, TranscriptHost};
+use super::{
+    home_icon_copy, home_ink, home_rgba, md_render, RowData, Thread, TranscriptHost, TurnRun,
+};
 use crate::stream_accum::{
     LiveToolEvent, RetryNotice, RunStatusNotice, StreamSegment, ToolStatus, TraceStep,
 };
@@ -226,59 +229,139 @@ fn toggle_tool<S: TranscriptHost + 'static>(
     }
 }
 
-/// One child of an activity group: a call, or the commentary the model
-/// wrote before a later call in the same turn. Upstream folds that text into
-/// the group (`turns::commentary`), so a turn reads as one activity block
-/// instead of two groups with the same label.
-enum ToolChild<'a> {
+/// One step of an opencode-style turn. The turn projects these into
+/// `BlockView`s exactly as `session-view::turns::fold_with` does with its
+/// default Compact detail: thoughts and ordinary calls group, subagent calls
+/// stand alone, and commentary/answers are text blocks.
+enum StepView<'a> {
+    Thought {
+        text: &'a str,
+        ms: Option<u64>,
+        live: bool,
+        index: usize,
+    },
     Tool(&'a LiveToolEvent),
-    Text(&'a str),
 }
 
-enum Entry<'a> {
-    Tools(Vec<ToolChild<'a>>),
-    Reasoning { text: &'a str, ms: Option<u64> },
-    Text(&'a str),
+enum BlockView<'a> {
+    Group {
+        key: String,
+        steps: Vec<StepView<'a>>,
+    },
+    Text {
+        key: String,
+        text: &'a str,
+    },
+    Subagent {
+        event: &'a LiveToolEvent,
+        child: Option<&'a crate::stream_accum::ChildRef>,
+        index: usize,
+    },
 }
 
-/// Group the stream into activity blocks. A text segment before a later tool
-/// joins the open tools block; the final answer is already split out by
-/// `stream_presentation`, and a trailing note stays a note.
-fn group_activity<'a>(segments: &'a [StreamSegment]) -> Vec<Entry<'a>> {
-    let mut entries: Vec<Entry<'a>> = Vec::new();
-    for (index, segment) in segments.iter().enumerate() {
-        match segment {
-            StreamSegment::Tool { ev } => {
-                if let Some(Entry::Tools(events)) = entries.last_mut() {
-                    events.push(ToolChild::Tool(ev));
-                } else {
-                    entries.push(Entry::Tools(vec![ToolChild::Tool(ev)]));
+fn flush_group<'a>(
+    out: &mut Vec<BlockView<'a>>,
+    group: &mut Vec<StepView<'a>>,
+    key: &mut Option<String>,
+) {
+    if group.is_empty() {
+        *key = None;
+        return;
+    }
+    let key = key.take().unwrap_or_else(|| "group".to_string());
+    out.push(BlockView::Group {
+        key,
+        steps: std::mem::take(group),
+    });
+}
+
+/// Project the runs of one user turn into opencode-rune's default timeline
+/// blocks. Text that `present_stream` left in `activity` is commentary before
+/// the run's last call; `final_text` is the run's answer. Commentary and
+/// answers are separate text blocks; they are never relabelled as "Update".
+fn fold_turn_runs<'a>(row_key: &str, runs: &'a [TurnRun], is_active: bool) -> Vec<BlockView<'a>> {
+    let mut out = Vec::new();
+    let mut group: Vec<StepView<'a>> = Vec::new();
+    let mut group_key: Option<String> = None;
+    let mut block_index = 0usize;
+    let mut thought_index = 0usize;
+    let last_run = runs.len().saturating_sub(1);
+    for (run_index, run) in runs.iter().enumerate() {
+        let owner = run_index == last_run;
+        for (step_index, segment) in run.activity.iter().enumerate() {
+            match segment {
+                StreamSegment::Reasoning { text, ms, .. } => {
+                    let live = is_active
+                        && owner
+                        && step_index + 1 == run.activity.len()
+                        && run.final_text.trim().is_empty();
+                    group.push(StepView::Thought {
+                        text,
+                        ms: *ms,
+                        live,
+                        index: thought_index,
+                    });
+                    thought_index += 1;
                 }
-            }
-            StreamSegment::Reasoning { text, ms, .. } => {
-                entries.push(Entry::Reasoning { text, ms: *ms })
-            }
-            StreamSegment::Text { text, .. } => {
-                let before_later_tool = segments[index + 1..]
-                    .iter()
-                    .any(|segment| matches!(segment, StreamSegment::Tool { .. }));
-                if before_later_tool {
-                    if let Some(Entry::Tools(events)) = entries.last_mut() {
-                        events.push(ToolChild::Text(text));
+                StreamSegment::Tool { ev } if tool_labels::is_delegation(&ev.name) => {
+                    flush_group(&mut out, &mut group, &mut group_key);
+                    if ev.children.is_empty() {
+                        out.push(BlockView::Subagent {
+                            event: ev,
+                            child: None,
+                            index: block_index,
+                        });
+                        block_index += 1;
                     } else {
-                        entries.push(Entry::Tools(vec![ToolChild::Text(text)]));
+                        for child in &ev.children {
+                            out.push(BlockView::Subagent {
+                                event: ev,
+                                child: Some(child),
+                                index: block_index,
+                            });
+                            block_index += 1;
+                        }
                     }
-                } else {
-                    entries.push(Entry::Text(text));
+                }
+                StreamSegment::Tool { ev } => {
+                    if group_key.is_none() {
+                        group_key = Some(format!("tools-{}", ev.id));
+                    }
+                    group.push(StepView::Tool(ev));
+                }
+                StreamSegment::Text { text, .. } => {
+                    flush_group(&mut out, &mut group, &mut group_key);
+                    out.push(BlockView::Text {
+                        key: format!("{row_key}-text-{block_index}"),
+                        text,
+                    });
+                    block_index += 1;
                 }
             }
         }
+        // The owner's answer is the turn's final response and stays outside
+        // this trace. Earlier runs keep their own answer, exactly like
+        // opencode-rune's `Entry::Idle` runs.
+        if !owner && !run.final_text.trim().is_empty() {
+            flush_group(&mut out, &mut group, &mut group_key);
+            out.push(BlockView::Text {
+                key: format!("{row_key}-text-{block_index}"),
+                text: run.final_text.as_str(),
+            });
+            block_index += 1;
+        }
     }
-    entries
+    flush_group(&mut out, &mut group, &mut group_key);
+    out
 }
 
-/// A quiet label above one activity row, matching the reference timeline's
-/// per-step headings. A live step pulses; a settled one is still.
+fn all_thoughts(steps: &[StepView<'_>]) -> bool {
+    !steps.is_empty()
+        && steps
+            .iter()
+            .all(|step| matches!(step, StepView::Thought { .. }))
+}
+
 /// "4s", "1m 5s": the thought row's own duration, like opencode-rune's
 /// `turns::elapsed` for the turn header.
 fn thought_duration(ms: u64) -> String {
@@ -290,322 +373,350 @@ fn thought_duration(ms: u64) -> String {
     }
 }
 
-fn activity_heading(key: &str, words: &str, live: bool, color: rune::Color) -> El {
-    let mut dot = rune::el().size(6.0, 6.0).radius(3.0).fill(color);
-    if live {
-        dot = dot.looping(rune::LoopSpec::opacity(1.6, 0.0, 0.55, 1.0));
-    }
-    row()
-        .key(key.to_string())
-        .w_full()
-        .items_center()
-        .gap(6.0)
-        .pl(13.0)
-        .pb(3.0)
-        .child(dot)
-        .child(
-            text(words.to_string())
-                .font(style(11.0, 500.0))
-                .color(color),
-        )
-}
-
-/// `ActivityTimeline`.
-pub(super) fn activity_timeline<S: TranscriptHost + 'static>(
+#[allow(clippy::too_many_arguments)]
+fn thought_row<S: TranscriptHost + 'static>(
     s: &S,
     which: Thread,
     row_key: &str,
-    segments: &[StreamSegment],
+    body: &str,
+    ms: Option<u64>,
+    live: bool,
+    index: usize,
+    data: &RowData,
+) -> El {
+    let key = format!("{row_key}-reasoning-{index}");
+    let default_open = live;
+    let open = data.tool_open.get(&key).copied().unwrap_or(default_open);
+    let header_key = format!("{key}-label");
+    let label = if live {
+        "Thinking".to_string()
+    } else if let Some(ms) = ms {
+        format!("Thought for {}", thought_duration(ms))
+    } else {
+        "Thought".to_string()
+    };
+    let label_style = TextStyle::new(13.0, 500.0).lh(20.0);
+    let mut header = row()
+        .key(header_key.clone())
+        .role("button")
+        .focusable(true)
+        .expanded(open)
+        .label(label.clone())
+        .focus_ring(1.0, 2.0, home_rgba(255.0, 255.0, 255.0, 0.7))
+        .w_full()
+        .min_w(0.0)
+        .h(28.0)
+        .items_center()
+        .gap(6.0)
+        .radius(4.0)
+        .hover(home_rgba(255.0, 255.0, 255.0, 0.045))
+        .hover_group()
+        .on_press_tx_enter({
+            let row_key = row_key.to_string();
+            let item_key = key.clone();
+            move |s: &mut S, tx: &mut rune::Tx| {
+                toggle_tool(s, which, &row_key, &item_key, default_open);
+                tx.keep_on_screen(header_key.clone());
+            }
+        });
+    header = if live {
+        header.child(shimmer_label(
+            &format!("{key}-thinking"),
+            "Thinking",
+            label_style,
+        ))
+    } else {
+        header.child(
+            text(label)
+                .font(label_style)
+                .color(home_ink("#b9bcc4"))
+                .group_color(home_ink("#e4e4e7")),
+        )
+    };
+    header = header.child(rotating_chevron(
+        13.0,
+        open,
+        home_ink("#6f727b"),
+        home_ink("#c9cbd2"),
+    ));
+    let mut thought = col()
+        .key(format!("{row_key}-reasoning-{index}"))
+        .w_full()
+        .max_w(820.0)
+        .transition(crate::motion::fade_in(crate::motion::FADE))
+        .py(3.0)
+        .child(header);
+    if open {
+        thought = thought.child(
+            col()
+                .key(format!("{row_key}-reasoning-{index}-body"))
+                .mt(2.0)
+                .pb(4.0)
+                .child(md_render::render_body_compact::<S>(
+                    s,
+                    which,
+                    &format!("{row_key}-reasoning-{index}"),
+                    body,
+                    "#a1a1aa",
+                    12.5,
+                )),
+        );
+    }
+    thought
+}
+
+fn thoughts_block<S: TranscriptHost + 'static>(
+    s: &S,
+    which: Thread,
+    row_key: &str,
+    steps: &[StepView<'_>],
+    data: &RowData,
+) -> El {
+    let mut parts = Vec::new();
+    let mut ms = 0u64;
+    let mut timed = true;
+    let mut live = false;
+    let mut first = 0usize;
+    for step in steps {
+        let StepView::Thought {
+            text,
+            ms: took,
+            live: streaming,
+            index: thought_index,
+        } = step
+        else {
+            continue;
+        };
+        if parts.is_empty() {
+            first = *thought_index;
+        }
+        parts.push(*text);
+        match took {
+            Some(took) => ms = ms.saturating_add(*took),
+            None => timed = false,
+        }
+        live |= *streaming;
+    }
+    let body = parts.join("\n\n");
+    thought_row(
+        s,
+        which,
+        row_key,
+        &body,
+        timed.then_some(ms),
+        live,
+        first,
+        data,
+    )
+}
+
+fn text_block<S: TranscriptHost + 'static>(s: &S, which: Thread, key: &str, text: &str) -> El {
+    col()
+        .key(key.to_string())
+        .w_full()
+        .max_w(820.0)
+        .py(4.0)
+        .child(md_render::render_body_compact::<S>(
+            s, which, key, text, "#c9cbd2", 13.0,
+        ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tool_group<S: TranscriptHost + 'static>(
+    s: &S,
+    which: Thread,
+    row_key: &str,
+    group_key: &str,
+    steps: &[StepView<'_>],
+    data: &RowData,
+    is_active: bool,
+) -> El {
+    let tools: Vec<&LiveToolEvent> = steps
+        .iter()
+        .filter_map(|step| match step {
+            StepView::Tool(event) => Some(*event),
+            _ => None,
+        })
+        .collect();
+    let names: Vec<&str> = tools.iter().map(|event| event.name.as_str()).collect();
+    let title = tool_labels::group_title(&names);
+    let title = if title.trim().is_empty() {
+        "Activity".to_string()
+    } else {
+        title
+    };
+    let default_open = is_active;
+    let open = data
+        .tool_open
+        .get(group_key)
+        .copied()
+        .unwrap_or(default_open);
+    let header_key = format!("{row_key}-{group_key}-head");
+    let mut header = row()
+        .key(header_key.clone())
+        .role("button")
+        .focusable(true)
+        .label(format!("{title} details"))
+        .focus_ring(1.0, 2.0, home_rgba(255.0, 255.0, 255.0, 0.7))
+        .w_full()
+        .items_center()
+        .gap(7.0)
+        .px(7.0)
+        .py(7.0)
+        .radius(7.0)
+        .hover(home_rgba(255.0, 255.0, 255.0, 0.045))
+        .hover_group()
+        .on_press_tx_enter({
+            let row_key = row_key.to_string();
+            let item_key = group_key.to_string();
+            let header_key = header_key.clone();
+            move |s: &mut S, tx: &mut rune::Tx| {
+                toggle_tool(s, which, &row_key, &item_key, default_open);
+                tx.keep_on_screen(header_key.clone());
+            }
+        })
+        .child(icon_box(
+            13.0,
+            tool_icon(tool_labels::IconKind::Wrench, 13.0, home_ink("#aeb1b9")),
+        ))
+        .child(
+            text(title)
+                .key(format!("{row_key}-{group_key}-title"))
+                .font(style(15.0, 600.0))
+                .color(home_ink("#d3d4d9"))
+                .group_color(home_ink("#e2e2e5"))
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        );
+    if tools.len() > 1 {
+        header = header.child(
+            text(format!("{} actions", tools.len()))
+                .font(style(11.0, 400.0))
+                .color(home_ink("#777b85")),
+        );
+    }
+    let any_running = tools.iter().any(|event| event.status.is_running());
+    let any_failed = tools.iter().any(|event| event.ok == Some(false));
+    let (state, state_ink) = if any_running {
+        ("Running", home_ink("#b8bdc4"))
+    } else if any_failed {
+        ("Failed", home_ink("#fca5a5"))
+    } else {
+        ("Completed", home_ink("#747781"))
+    };
+    header = header.child(
+        text(state.to_string())
+            .key(format!("{row_key}-{group_key}-state"))
+            .font(style(11.0, 400.0))
+            .color(state_ink),
+    );
+    header = header.child(rotating_chevron(
+        14.0,
+        open,
+        home_ink("#747781"),
+        home_ink("#c9cbd2"),
+    ));
+    if open {
+        header = header.sticky_top(0.0).fill(super::bg());
+    }
+    let mut group = col()
+        .key(format!("{row_key}-{group_key}"))
+        .min_w(0.0)
+        .transition(crate::motion::trace_group_enter())
+        .child(header);
+    if open {
+        let mut body = col()
+            .key(format!("{row_key}-{group_key}-body"))
+            .gap(2.0)
+            .mt(1.0)
+            .mb(5.0)
+            .ml(13.0)
+            .pl(14.0)
+            .py(2.0);
+        for step in steps {
+            match step {
+                StepView::Thought {
+                    text,
+                    ms,
+                    live,
+                    index: thought_index,
+                } => {
+                    body = body.child(thought_row(
+                        s,
+                        which,
+                        row_key,
+                        text,
+                        *ms,
+                        *live,
+                        *thought_index,
+                        data,
+                    ));
+                }
+                StepView::Tool(event) => {
+                    body = body.child(tool_event_detail::<S>(
+                        s,
+                        which,
+                        row_key,
+                        event,
+                        &data.tool_open,
+                        is_active,
+                    ));
+                }
+            }
+        }
+        group = group.child(body);
+    }
+    group
+}
+
+/// The turn timeline: one projection of every run between two user prompts,
+/// following opencode-rune's default Compact detail. The caller owns the one
+/// `Worked for …` header.
+pub(super) fn turn_timeline<S: TranscriptHost + 'static>(
+    s: &S,
+    which: Thread,
+    row_key: &str,
+    runs: &[TurnRun],
     is_active: bool,
     data: &RowData,
 ) -> El {
-    let segments = if is_active && segments.len() > 18 {
-        &segments[segments.len() - 18..]
-    } else {
-        segments
-    };
-    if segments.is_empty() {
+    let blocks = fold_turn_runs(row_key, runs, is_active);
+    if blocks.is_empty() {
         return col().key(format!("{row_key}-activity-empty"));
     }
-
-    let entries = group_activity(segments);
-    // Only the most recent thought can still be streaming while the turn is
-    // live; everything before it has settled.
-    let last_reasoning = entries
-        .iter()
-        .rposition(|entry| matches!(entry, Entry::Reasoning { .. }));
     let mut list = col()
         .key(format!("{row_key}-activity"))
         .w_full()
         .max_w(820.0)
         .gap(5.0)
         .mb(11.0);
-
-    for (index, entry) in entries.iter().enumerate() {
-        match entry {
-            Entry::Tools(items) => {
-                let tools: Vec<&LiveToolEvent> = items
-                    .iter()
-                    .filter_map(|item| match item {
-                        ToolChild::Tool(event) => Some(*event),
-                        ToolChild::Text(_) => None,
-                    })
-                    .collect();
-                let group_key = format!(
-                    "tools-{}",
-                    tools.first().map(|event| event.id.as_str()).unwrap_or("0")
-                );
-                let default_open = is_active;
-                let open = data
-                    .tool_open
-                    .get(&group_key)
-                    .copied()
-                    .unwrap_or(default_open);
-                let names: Vec<&str> = tools.iter().map(|event| event.name.as_str()).collect();
-                let title = tool_labels::group_title(&names);
-                let header_key = format!("{row_key}-{group_key}-head");
-                let mut header = row()
-                    .key(header_key.clone())
-                    .role("button")
-                    .focusable(true)
-                    .label(format!("{title} details"))
-                    .focus_ring(1.0, 2.0, home_rgba(255.0, 255.0, 255.0, 0.7))
-                    .w_full()
-                    .items_center()
-                    .gap(7.0)
-                    .px(7.0)
-                    .py(7.0)
-                    .radius(7.0)
-                    .hover(home_rgba(255.0, 255.0, 255.0, 0.045))
-                    .hover_group()
-                    .on_press_tx_enter({
-                        let row_key = row_key.to_string();
-                        let item_key = group_key.clone();
-                        let header_key = header_key.clone();
-                        move |s: &mut S, tx: &mut rune::Tx| {
-                            toggle_tool(s, which, &row_key, &item_key, default_open);
-                            // Keep the pressed header where it is while the
-                            // group folds open or shut, as upstream's
-                            // `disclosure::toggle_group` does.
-                            tx.keep_on_screen(header_key.clone());
-                        }
-                    })
-                    .child(icon_box(
-                        13.0,
-                        tool_icon(tool_labels::IconKind::Wrench, 13.0, home_ink("#aeb1b9")),
-                    ))
-                    .child(
-                        text(title)
-                            .key(format!("{row_key}-{group_key}-title"))
-                            .font(style(15.0, 600.0))
-                            .color(home_ink("#d3d4d9"))
-                            .group_color(home_ink("#e2e2e5"))
-                            .truncate()
-                            .grow(1.0)
-                            .min_w(0.0),
-                    );
-                if tools.len() > 1 {
-                    header = header.child(
-                        text(format!("{} actions", tools.len()))
-                            .font(style(11.0, 400.0))
-                            .color(home_ink("#777b85")),
-                    );
-                }
-                // The reference timeline keeps the live status on the turn,
-                // but every action row still says what state it is in. The
-                // group header names the work; this names its state.
-                let any_running = tools.iter().any(|event| event.status.is_running());
-                let any_failed = tools.iter().any(|event| event.ok == Some(false));
-                let (state, state_ink) = if any_running {
-                    ("Running", home_ink("#b8bdc4"))
-                } else if any_failed {
-                    ("Failed", home_ink("#fca5a5"))
-                } else {
-                    ("Completed", home_ink("#747781"))
-                };
-                header = header.child(
-                    text(state.to_string())
-                        .key(format!("{row_key}-{group_key}-state"))
-                        .font(style(11.0, 400.0))
-                        .color(state_ink),
-                );
-                let mut header = header.child(rotating_chevron(
-                    14.0,
-                    open,
-                    home_ink("#747781"),
-                    home_ink("#c9cbd2"),
-                ));
-                if open {
-                    // The open label is a sticky strip: the calls under it
-                    // scroll beneath it instead of over it.
-                    header = header.sticky_top(0.0).fill(super::bg());
-                }
-                let mut group = col()
-                    .key(format!("{row_key}-{group_key}"))
-                    .min_w(0.0)
-                    .transition(crate::motion::trace_group_enter())
-                    .child(header);
-                if open {
-                    let mut body = col()
-                        .key(format!("{row_key}-{group_key}-body"))
-                        .gap(2.0)
-                        .mt(1.0)
-                        .mb(5.0)
-                        .ml(13.0)
-                        .pl(14.0)
-                        .py(2.0);
-                    for (child_index, child) in items.iter().enumerate() {
-                        match child {
-                            ToolChild::Tool(event) => {
-                                body = body.child(tool_event_detail::<S>(
-                                    s,
-                                    which,
-                                    row_key,
-                                    event,
-                                    &data.tool_open,
-                                    is_active,
-                                ));
-                            }
-                            ToolChild::Text(note) => {
-                                body = body.child(
-                                    col()
-                                        .key(format!("{row_key}-{group_key}-note-{child_index}"))
-                                        .w_full()
-                                        .transition(crate::motion::fade_in(crate::motion::FADE))
-                                        .py(4.0)
-                                        .child(
-                                            text("Update".to_string())
-                                                .font(style(10.5, 500.0))
-                                                .color(home_ink("#6f727b"))
-                                                .pb(2.0),
-                                        )
-                                        .child(md_render::render_body_compact::<S>(
-                                            s,
-                                            which,
-                                            &format!("{row_key}-{group_key}-note-{child_index}"),
-                                            note,
-                                            "#a1a1aa",
-                                            12.5,
-                                        )),
-                                );
-                            }
-                        }
-                    }
-                    group = group.child(body);
-                }
-                list = list.child(group);
+    for block in &blocks {
+        match block {
+            BlockView::Group { steps, .. } if all_thoughts(steps) => {
+                list = list.child(thoughts_block::<S>(s, which, row_key, steps, data));
             }
-            Entry::Reasoning { text: note, ms } => {
-                let live = is_active && Some(index) == last_reasoning && index + 1 == entries.len();
-                let item_key = format!("reasoning-{index}");
-                let default_open = live;
-                let open = data
-                    .tool_open
-                    .get(&item_key)
-                    .copied()
-                    .unwrap_or(default_open);
-                let header_key = format!("{row_key}-reasoning-{index}-label");
-                let label = if live {
-                    "Thinking".to_string()
-                } else if let Some(ms) = ms {
-                    format!("Thought for {}", thought_duration(*ms))
-                } else {
-                    "Thought".to_string()
-                };
-                let label_style = TextStyle::new(13.0, 500.0).lh(20.0);
-                let mut header = row()
-                    .key(header_key.clone())
-                    .role("button")
-                    .focusable(true)
-                    .expanded(open)
-                    .label(label.clone())
-                    .focus_ring(1.0, 2.0, home_rgba(255.0, 255.0, 255.0, 0.7))
-                    .w_full()
-                    .min_w(0.0)
-                    .h(28.0)
-                    .items_center()
-                    .gap(6.0)
-                    .radius(4.0)
-                    .hover(home_rgba(255.0, 255.0, 255.0, 0.045))
-                    .hover_group()
-                    .on_press_tx_enter({
-                        let row_key = row_key.to_string();
-                        let item_key = item_key.clone();
-                        let header_key = header_key.clone();
-                        move |s: &mut S, tx: &mut rune::Tx| {
-                            toggle_tool(s, which, &row_key, &item_key, default_open);
-                            tx.keep_on_screen(header_key.clone());
-                        }
-                    });
-                header = if live {
-                    header.child(shimmer_label(
-                        &format!("{row_key}-reasoning-{index}-thinking"),
-                        "Thinking",
-                        label_style,
-                    ))
-                } else {
-                    header.child(
-                        text(label)
-                            .font(label_style)
-                            .color(home_ink("#b9bcc4"))
-                            .group_color(home_ink("#e4e4e7")),
-                    )
-                };
-                header = header.child(rune::el().grow(1.0)).child(rotating_chevron(
-                    13.0,
-                    open,
-                    home_ink("#6f727b"),
-                    home_ink("#c9cbd2"),
+            BlockView::Group { key, steps } => {
+                list = list.child(tool_group::<S>(
+                    s, which, row_key, key, steps, data, is_active,
                 ));
-                let mut thought = col()
-                    .key(format!("{row_key}-reasoning-{index}"))
-                    .w_full()
-                    .max_w(820.0)
-                    .transition(crate::motion::fade_in(crate::motion::FADE))
-                    .py(3.0)
-                    .child(header);
-                if open {
-                    thought = thought.child(
-                        col()
-                            .key(format!("{row_key}-reasoning-{index}-body"))
-                            .pl(0.0)
-                            .mt(2.0)
-                            .pb(4.0)
-                            .child(md_render::render_body_compact::<S>(
-                                s,
-                                which,
-                                &format!("{row_key}-reasoning-{index}"),
-                                note,
-                                "#a1a1aa",
-                                12.5,
-                            )),
-                    );
-                }
-                list = list.child(thought);
             }
-            Entry::Text(note) => {
-                list = list.child(
-                    col()
-                        .key(format!("{row_key}-status-{index}"))
-                        .w_full()
-                        .max_w(820.0)
-                        .transition(crate::motion::fade_in(crate::motion::FADE))
-                        .my(5.0)
-                        .child(activity_heading(
-                            &format!("{row_key}-status-{index}-label"),
-                            "Update",
-                            false,
-                            home_ink("#6f727b"),
-                        ))
-                        .child(col().pl(13.0).child(md_render::render_body_compact::<S>(
-                            s,
-                            which,
-                            &format!("{row_key}-status-{index}"),
-                            note,
-                            "#a1a1aa",
-                            12.5,
-                        ))),
-                );
+            BlockView::Text { key, text } => {
+                list = list.child(text_block::<S>(s, which, key, text));
+            }
+            BlockView::Subagent {
+                event,
+                child,
+                index,
+            } => {
+                list = list.child(delegation_card::<S>(
+                    which,
+                    event,
+                    *child,
+                    is_active,
+                    *index,
+                    &s.thread(which).hover,
+                ));
             }
         }
     }
@@ -697,11 +808,9 @@ fn tool_event_detail<S: TranscriptHost + 'static>(
                 .color(home_ink("#969aa4"))
                 .group_color(home_ink("#ededf0"))
                 .truncate()
-                .grow(1.0)
+                .shrink()
                 .min_w(0.0),
         );
-    } else {
-        title = title.child(rune::spacer());
     }
     let status_icon = if event.status.is_running() {
         icon_box(13.0, loader(13.0, home_ink("#b8bdc4"))).looping(rune::LoopSpec::rotation(1.0))
@@ -1396,11 +1505,11 @@ pub(super) fn trace_accordion<S: TranscriptHost + 'static>(
         );
     }
     if open || closing {
-        let timeline: Vec<StreamSegment> = if !r.activity.is_empty() {
-            r.activity.clone()
-        } else {
-            project_steps(&r.steps)
-        };
+        let runs = super::turn_runs_of(r);
+        let has_details = runs.iter().enumerate().any(|(index, run)| {
+            !run.activity.is_empty()
+                || (index + 1 < runs.len() && !run.final_text.trim().is_empty())
+        });
         // `.trace-collapsible { opacity:0; transition: opacity .18s }`.
         // The parent growth stack supplies the height glide; this wrapper
         // supplies the child fade so the body does not pop in at full ink.
@@ -1417,10 +1526,8 @@ pub(super) fn trace_accordion<S: TranscriptHost + 'static>(
             .clip_rounded(0.0)
             .transition(rune::Transition::none())
             .fold_glide(crate::motion::TRACE_FOLD);
-        if !timeline.is_empty() {
-            body = body.child(activity_timeline::<S>(
-                s, which, &r.key, &timeline, false, r,
-            ));
+        if has_details {
+            body = body.child(turn_timeline::<S>(s, which, &r.key, &runs, false, r));
         } else {
             // The header is the affordance; never open onto an unexplained
             // blank. Older rows and text-only runs can have a duration but no
@@ -1434,6 +1541,10 @@ pub(super) fn trace_accordion<S: TranscriptHost + 'static>(
                     .py(8.0),
             );
         }
+        let timeline: Vec<StreamSegment> = runs
+            .iter()
+            .flat_map(|run| run.activity.iter().cloned())
+            .collect();
         let cards = delegation_fallback(&r.steps, &timeline);
         if !cards.is_empty() {
             let mut list = col()
@@ -2049,41 +2160,103 @@ mod tests {
         }
     }
 
-    #[test]
-    fn commentary_between_calls_folds_into_one_group() {
-        let segments = vec![
-            tool("a", "grep"),
-            StreamSegment::Text {
-                text: "checking the delegation id".to_string(),
-                agent: None,
-            },
-            tool("b", "read"),
-        ];
-        let entries = group_activity(&segments);
-        assert_eq!(entries.len(), 1, "one turn, one activity group");
-        match &entries[0] {
-            Entry::Tools(items) => {
-                assert_eq!(items.len(), 3);
-                assert!(matches!(items[0], ToolChild::Tool(_)));
-                assert!(matches!(items[1], ToolChild::Text(_)));
-                assert!(matches!(items[2], ToolChild::Tool(_)));
-            }
-            _ => panic!("expected a tools group"),
+    fn reasoning(text: &str, ms: Option<u64>) -> StreamSegment {
+        StreamSegment::Reasoning {
+            text: text.to_string(),
+            agent: None,
+            ms,
+        }
+    }
+
+    fn run(activity: Vec<StreamSegment>, final_text: &str) -> TurnRun {
+        TurnRun {
+            activity,
+            final_text: final_text.to_string(),
+            ..TurnRun::default()
         }
     }
 
     #[test]
-    fn trailing_note_stays_outside_the_group() {
-        let segments = vec![
-            tool("a", "grep"),
-            StreamSegment::Text {
-                text: "final answer".to_string(),
-                agent: None,
-            },
+    fn commentary_is_a_separate_text_block_never_update() {
+        let runs = vec![run(
+            vec![
+                tool("a", "grep"),
+                StreamSegment::Text {
+                    text: "checking the delegation id".to_string(),
+                    agent: None,
+                },
+                tool("b", "read"),
+            ],
+            "answer",
+        )];
+        let blocks = fold_turn_runs("r", &runs, false);
+        assert_eq!(blocks.len(), 3, "group, commentary, group");
+        assert!(matches!(blocks[0], BlockView::Group { .. }));
+        match &blocks[1] {
+            BlockView::Text { text, .. } => assert_eq!(*text, "checking the delegation id"),
+            _ => panic!("commentary is a text block, not a group child"),
+        }
+        assert!(matches!(blocks[2], BlockView::Group { .. }));
+    }
+
+    #[test]
+    fn the_owner_answer_stays_outside_the_trace_but_earlier_answers_do_not() {
+        let runs = vec![
+            run(vec![tool("a", "grep")], "queued"),
+            run(vec![reasoning("Relay.", Some(900))], "answer"),
         ];
-        let entries = group_activity(&segments);
-        assert_eq!(entries.len(), 2);
-        assert!(matches!(entries[1], Entry::Text(_)));
+        let blocks = fold_turn_runs("r", &runs, false);
+        assert_eq!(
+            blocks.len(),
+            3,
+            "group, earlier answer, owner thought group"
+        );
+        assert!(matches!(&blocks[1], BlockView::Text { text, .. } if *text == "queued"));
+        assert!(
+            blocks
+                .iter()
+                .all(|block| !matches!(block, BlockView::Text { text, .. } if *text == "answer")),
+            "the owner's answer is the turn's final response, not a trace block"
+        );
+    }
+
+    #[test]
+    fn every_tool_across_runs_stays_in_the_turn_projection() {
+        let runs = vec![
+            run(
+                vec![
+                    reasoning("first", Some(300)),
+                    tool("delegate-1", "delegate"),
+                    reasoning("status one", Some(300)),
+                    tool("status-1", "delegation_status"),
+                    reasoning("status two", Some(300)),
+                    tool("status-2", "delegation_status"),
+                ],
+                "dispatched",
+            ),
+            run(vec![], "final"),
+        ];
+        let blocks = fold_turn_runs("r", &runs, false);
+        let mut tools = Vec::new();
+        let mut subagents = 0;
+        for block in &blocks {
+            match block {
+                BlockView::Group { steps, .. } => {
+                    tools.extend(steps.iter().filter_map(|step| match step {
+                        StepView::Tool(event) => Some(event.id.as_str()),
+                        _ => None,
+                    }));
+                }
+                BlockView::Subagent { .. } => subagents += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(subagents, 1, "delegate is a subagent row");
+        assert_eq!(
+            tools,
+            vec!["status-1", "status-2"],
+            "no parent tool is dropped"
+        );
     }
 }
 

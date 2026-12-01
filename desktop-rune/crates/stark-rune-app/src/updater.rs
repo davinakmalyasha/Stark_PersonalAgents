@@ -3,12 +3,14 @@
 //! The app never replaces a running executable. It checks a small manifest,
 //! downloads the release zip, verifies its SHA-256 and minisign signature,
 //! extracts it into a versioned install tree, validates the staged binaries,
-//! then writes `pending.json`. `stark-launcher` applies that pending version
-//! after the UI exits and rolls back if the new build fails to start.
+//! then writes `ready.json`. The person chooses Restart or Later; Restart
+//! writes `pending.json` and `stark-launcher` applies it after the UI exits,
+//! rolling back if the new build fails to start. Later leaves the staged build
+//! in `ready.json` for the next launch, exactly like opencode-rune.
 //!
 //! The default feed is the master channel: every push to `master` publishes a
-//! signed build there, and installed builds check it on launch and every five
-//! minutes. Tests can point `STARK_UPDATE_URL` at a local fixture and
+//! signed build there, and installed builds check it ten seconds after launch
+//! and every ten minutes. Tests can point `STARK_UPDATE_URL` at a local fixture and
 //! `STARK_INSTALL_ROOT` at a temporary tree.
 
 use std::fs;
@@ -30,11 +32,14 @@ use crate::settings::{UpdatePhase, UpdateState};
 pub const DEFAULT_MANIFEST_URL: &str =
     "https://github.com/davinakmalyasha/Stark_Rune_Releases/releases/latest/download/latest-rune.json";
 
-/// Installed builds check the master feed on launch and every five minutes.
-/// The feed changes only when a master build finishes, so this is frequent
-/// enough to follow `master` without a manual check and well inside GitHub's
-/// request limits.
-pub const AUTO_CHECK_SECONDS: f64 = 5.0 * 60.0;
+/// The first check waits ten seconds after launch, so it never competes with
+/// the first frame (`feed::INITIAL_DELAY` in opencode-rune).
+pub const AUTO_CHECK_INITIAL_SECONDS: f64 = 10.0;
+
+/// Then every ten minutes, matching opencode-rune's updater schedule. The
+/// feed changes only when a master build finishes; ten minutes is frequent
+/// enough to follow `master` and well inside GitHub's request limits.
+pub const AUTO_CHECK_SECONDS: f64 = 10.0 * 60.0;
 
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
@@ -88,6 +93,184 @@ pub fn platform_key() -> &'static str {
 pub fn current_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
+
+/// The version a previous run downloaded, verified, and staged. `Restart`
+/// turns this into `pending.json`; `Later` leaves it here for the next launch
+/// (and for the titlebar pill), exactly like opencode-rune's staged release.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Ready {
+    pub version: String,
+    #[serde(default)]
+    pub staged_at: u64,
+}
+
+/// Where a verified build waits until Restart. Keeping it under `updates/`
+/// means the installed launcher's version cleanup can never remove it while
+/// the person has chosen "Later"; it moves to `app/<version>` only when the
+/// restart handoff is written.
+#[cfg(not(target_arch = "wasm32"))]
+fn staged_dir(root: &Path, version: &str) -> PathBuf {
+    root.join("updates").join(format!("{version}.staged"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn app_dir(root: &Path, version: &str) -> PathBuf {
+    root.join("app").join(version)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn ready_dir(root: &Path, version: &str) -> Option<PathBuf> {
+    let staged = staged_dir(root, version);
+    if validate_ready_dir(&staged, version).is_ok() {
+        return Some(staged);
+    }
+    let app = app_dir(root, version);
+    if validate_ready_dir(&app, version).is_ok() {
+        return Some(app);
+    }
+    None
+}
+
+/// The staged build recorded by `ready.json`, if it is still newer than the
+/// running app and its binaries are present.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn ready_update() -> Option<String> {
+    ready_update_at(&install_root()?)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn ready_update_at(root: &Path) -> Option<String> {
+    let text = fs::read_to_string(root.join("ready.json")).ok()?;
+    let ready: Ready = match serde_json::from_str(&text) {
+        Ok(ready) => ready,
+        Err(_) => {
+            let _ = fs::remove_file(root.join("ready.json"));
+            return None;
+        }
+    };
+    let version = ready.version.trim().to_string();
+    if version.is_empty()
+        || !version_is_newer(&version, current_version())
+        || blocked_version(root).as_deref() == Some(version.as_str())
+    {
+        let _ = fs::remove_file(root.join("ready.json"));
+        let _ = fs::remove_dir_all(staged_dir(root, &version));
+        return None;
+    }
+    if ready_dir(root, &version).is_none() {
+        let _ = fs::remove_file(root.join("ready.json"));
+        return None;
+    }
+    Some(version)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn ready_update() -> Option<String> {
+    None
+}
+
+/// Record `version` as staged. It is not applied until [`request_restart`].
+#[cfg(not(target_arch = "wasm32"))]
+fn write_ready(root: &Path, version: &str) -> Result<(), String> {
+    let path = root.join("ready.json");
+    let temp = root.join("ready.json.tmp");
+    let value = Ready {
+        version: version.to_string(),
+        staged_at: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+    };
+    fs::write(&temp, serde_json::to_vec_pretty(&value).unwrap_or_default())
+        .map_err(|error| format!("cannot write ready update: {error}"))?;
+    fs::rename(&temp, &path).map_err(|error| format!("cannot save ready update: {error}"))
+}
+
+/// Turn a staged build into the launcher's pending handoff. The UI calls this
+/// only when the person presses Restart (or the titlebar pill), never on a
+/// background timer.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn request_restart(version: &str) -> Result<(), String> {
+    let root = install_root().ok_or_else(|| {
+        "This copy is not a versioned install; download the installer to update.".to_string()
+    })?;
+    request_restart_at(&root, version)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn request_restart_at(root: &Path, version: &str) -> Result<(), String> {
+    let version = sanitize_version(version)?;
+    let source = ready_dir(root, &version)
+        .ok_or_else(|| format!("Staged Stark {version} is not available."))?;
+    let target = app_dir(root, &version);
+    if source != target {
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+        }
+        let _ = fs::remove_dir_all(&target);
+        move_staging(&source, &target)?;
+        log_line(
+            root,
+            &format!("{version} moved from updates into app for the restart"),
+        );
+    }
+    write_pending(root, &version, "restart")?;
+    log_line(
+        root,
+        &format!("restart requested for {version}; pending.json written"),
+    );
+    Ok(())
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn request_restart(_version: &str) -> Result<(), String> {
+    Err("Web build — updates arrive when the server deploys.".to_string())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn validate_ready_dir(dir: &Path, version: &str) -> Result<(), String> {
+    let app = dir.join("stark-rune.exe");
+    let server = dir.join("stark-server.exe");
+    if !app.is_file() {
+        return Err(format!("Staged Stark {version} is missing stark-rune.exe."));
+    }
+    if !server.is_file() {
+        return Err(format!(
+            "Staged Stark {version} is missing stark-server.exe."
+        ));
+    }
+    if let Ok(stamp) = fs::read_to_string(dir.join("VERSION.txt")) {
+        if !stamp.contains(version) {
+            return Err(format!(
+                "Staged Stark {version} has a mismatched VERSION.txt."
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Append one diagnostic line to `runtime/updater.log`. The launcher starts
+/// the UI with stderr discarded, so this is the only durable record of an
+/// automatic check, download, verification, or failure.
+#[cfg(not(target_arch = "wasm32"))]
+fn log_line(root: &Path, line: &str) {
+    use std::io::Write as _;
+    let dir = root.join("runtime");
+    let _ = fs::create_dir_all(&dir);
+    let stamp = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%.3f%:z");
+    if let Ok(mut file) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("updater.log"))
+    {
+        let _ = writeln!(file, "[{stamp}] {line}");
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn log_line(_root: &Path, _line: &str) {}
 
 /// The installed tree root. `stark-launcher` sets this; a manual run from a
 /// versioned install also recognises the `current.json` beside the exe.
@@ -157,7 +340,21 @@ pub fn spawn_check(manual: bool, tx: Sender<UpdateEvent>) {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn run_check(manual: bool, tx: &Sender<UpdateEvent>) {
+    let root = install_root();
+    if let Some(root) = &root {
+        log_line(
+            root,
+            &format!(
+                "check started (manual={manual}) version={} url={}",
+                current_version(),
+                manifest_url()
+            ),
+        );
+    }
     if let Err(error) = check_inner(manual, tx) {
+        if let Some(root) = &root {
+            log_line(root, &format!("check failed: {error}"));
+        }
         let _ = tx.send(UpdateEvent::Error(error));
     }
 }
@@ -167,25 +364,38 @@ fn check_inner(manual: bool, tx: &Sender<UpdateEvent>) -> Result<(), String> {
     let url = manifest_url();
     let body = match fetch_manifest(&url) {
         Ok(body) => body,
-        Err(_error) if !manual => {
-            let _ = tx.send(UpdateEvent::Quiet);
-            return Ok(());
+        Err(error) => {
+            if let Some(root) = install_root() {
+                log_line(&root, &format!("manifest fetch failed: {error}"));
+            }
+            if !manual {
+                let _ = tx.send(UpdateEvent::Quiet);
+                return Ok(());
+            }
+            return Err(error);
         }
-        Err(error) => return Err(error),
     };
     let manifest: Manifest = match serde_json::from_slice(&body) {
         Ok(manifest) => manifest,
-        Err(_error) if !manual => {
-            let _ = tx.send(UpdateEvent::Quiet);
-            return Ok(());
+        Err(error) => {
+            if let Some(root) = install_root() {
+                log_line(&root, &format!("manifest is not valid JSON: {error}"));
+            }
+            if !manual {
+                let _ = tx.send(UpdateEvent::Quiet);
+                return Ok(());
+            }
+            return Err(format!("Update feed is not valid JSON: {error}"));
         }
-        Err(error) => return Err(format!("Update feed is not valid JSON: {error}")),
     };
     if manifest.schema != 0 && manifest.schema != 1 {
         let error = format!(
             "Update feed schema {} is newer than this app understands.",
             manifest.schema
         );
+        if let Some(root) = install_root() {
+            log_line(&root, &error);
+        }
         if manual {
             return Err(error);
         }
@@ -193,7 +403,17 @@ fn check_inner(manual: bool, tx: &Sender<UpdateEvent>) -> Result<(), String> {
         return Ok(());
     }
     if !version_is_newer(&manifest.version, current_version()) {
-        // A five-minute poll must stay invisible; only an explicit check
+        if let Some(root) = install_root() {
+            log_line(
+                &root,
+                &format!(
+                    "feed version {} is not newer than {}",
+                    manifest.version,
+                    current_version()
+                ),
+            );
+        }
+        // A ten-minute poll must stay invisible; only an explicit check
         // reports "up to date".
         let _ = tx.send(if manual {
             UpdateEvent::UpToDate
@@ -209,13 +429,29 @@ fn check_inner(manual: bool, tx: &Sender<UpdateEvent>) -> Result<(), String> {
             ));
         }
     }
-    if let Some(blocked) = install_root().and_then(|root| blocked_version(&root)) {
+    let Some(root) = install_root() else {
+        // A development run can inspect the feed but must not mutate the tree.
+        return Err(
+            "This copy is not a versioned install; download the installer to update.".to_string(),
+        );
+    };
+    log_line(
+        &root,
+        &format!(
+            "feed version {} is available (running {})",
+            manifest.version,
+            current_version()
+        ),
+    );
+    if let Some(blocked) = blocked_version(&root) {
         if blocked == manifest.version {
+            let error = format!(
+                "Stark {} failed to start and was rolled back. Install the full installer or wait for a newer build.",
+                manifest.version
+            );
+            log_line(&root, &format!("blocked: {error}"));
             if manual {
-                return Err(format!(
-                    "Stark {} failed to start and was rolled back. Install the full installer or wait for a newer build.",
-                    manifest.version
-                ));
+                return Err(error);
             }
             let _ = tx.send(UpdateEvent::Quiet);
             return Ok(());
@@ -223,36 +459,43 @@ fn check_inner(manual: bool, tx: &Sender<UpdateEvent>) -> Result<(), String> {
     }
     let Some(platform) = manifest.platforms.get(platform_key()) else {
         let error = format!("No {} build in the update feed.", platform_key());
+        log_line(&root, &error);
         if manual {
             return Err(error);
         }
         let _ = tx.send(UpdateEvent::Quiet);
         return Ok(());
     };
-    let _ = tx.send(UpdateEvent::Available {
-        version: manifest.version.clone(),
-    });
-
-    let Some(root) = install_root() else {
-        // A development run can inspect the feed but must not mutate the tree.
-        return Err(
-            "This copy is not a versioned install; download the installer to update.".to_string(),
-        );
-    };
     let version = sanitize_version(&manifest.version)?;
     let updates = root.join("updates");
-    let target = root.join("app").join(&version);
+    let target = app_dir(&root, &version);
+    let staged = staged_dir(&root, &version);
     fs::create_dir_all(&updates)
         .map_err(|error| format!("cannot create {}: {error}", updates.display()))?;
     let part = updates.join(format!("{version}.zip.part"));
     let complete = updates.join(format!("{version}.zip"));
     let staging = updates.join(format!("{version}.staging"));
 
-    if target.join("stark-rune.exe").is_file() && target.join("stark-server.exe").is_file() {
-        validate_staged(&target, &version)?;
-        write_pending(&root, &version, "already-staged")?;
+    if staged.join("stark-rune.exe").is_file()
+        && staged.join("stark-server.exe").is_file()
+        && validate_staged(&staged, &version).is_ok()
+    {
+        write_ready(&root, &version)?;
+        log_line(&root, &format!("{version} is already staged for Later"));
         let _ = tx.send(UpdateEvent::Ready { version });
         return Ok(());
+    }
+    if target.join("stark-rune.exe").is_file() && target.join("stark-server.exe").is_file() {
+        if validate_staged(&target, &version).is_ok() {
+            write_ready(&root, &version)?;
+            log_line(
+                &root,
+                &format!("{version} was already in app; ready.json refreshed"),
+            );
+            let _ = tx.send(UpdateEvent::Ready { version });
+            return Ok(());
+        }
+        let _ = fs::remove_dir_all(&target);
     }
     // A previous attempt may have extracted and validated the payload but
     // lost the final directory rename to a transient Windows file lock
@@ -260,7 +503,7 @@ fn check_inner(manual: bool, tx: &Sender<UpdateEvent>) -> Result<(), String> {
     // downloading the payload again.
     if staging.join("stark-rune.exe").is_file() && staging.join("stark-server.exe").is_file() {
         if validate_staged(&staging, &version).is_ok() {
-            install_staged(&root, &staging, &target, &version)?;
+            install_staged(&root, &staging, &version)?;
             let _ = fs::remove_file(&complete);
             let _ = tx.send(UpdateEvent::Ready { version });
             return Ok(());
@@ -271,7 +514,19 @@ fn check_inner(manual: bool, tx: &Sender<UpdateEvent>) -> Result<(), String> {
         let _ = fs::remove_dir_all(&target);
     }
 
+    let _ = tx.send(UpdateEvent::Available {
+        version: version.clone(),
+    });
+    log_line(
+        &root,
+        &format!(
+            "downloading {version} ({} bytes, sha256 {})",
+            platform.size.unwrap_or(0),
+            platform.sha256
+        ),
+    );
     let downloaded = download(platform, &part, &version, tx)?;
+    log_line(&root, &format!("downloaded {version} ({downloaded} bytes)"));
     if let Some(expected) = platform.size {
         if downloaded != expected {
             let _ = fs::remove_file(&part);
@@ -281,27 +536,42 @@ fn check_inner(manual: bool, tx: &Sender<UpdateEvent>) -> Result<(), String> {
         }
     }
     verify_sha256(&part, &platform.sha256)?;
+    log_line(&root, &format!("{version} sha256 verified"));
     verify_signature(&part, &platform.signature, root.as_path())?;
+    log_line(&root, &format!("{version} signature verified"));
     fs::rename(&part, &complete).map_err(|error| format!("cannot finalise download: {error}"))?;
 
     let _ = fs::remove_dir_all(&staging);
     extract_zip(&complete, &staging)?;
     validate_staged(&staging, &version)?;
-    install_staged(&root, &staging, &target, &version)?;
+    install_staged(&root, &staging, &version)?;
     let _ = fs::remove_file(&complete);
     let _ = tx.send(UpdateEvent::Ready { version });
     Ok(())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn install_staged(root: &Path, staging: &Path, target: &Path, version: &str) -> Result<(), String> {
+fn install_staged(root: &Path, staging: &Path, version: &str) -> Result<(), String> {
+    let target = staged_dir(root, version);
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)
             .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
     }
-    let _ = fs::remove_dir_all(target);
-    move_staging(staging, target)?;
-    write_pending(root, version, "staged")
+    let _ = fs::remove_dir_all(&target);
+    move_staging(staging, &target)?;
+    // One staged build is enough; a newer one replaces it and older ones are
+    // dead weight under updates/.
+    if let Ok(entries) = fs::read_dir(root.join("updates")) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".staged") && name != format!("{version}.staged") {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+    write_ready(root, version)?;
+    log_line(root, &format!("{version} staged at {}", target.display()));
+    Ok(())
 }
 
 /// Windows can keep a handle on a just-executed image for a moment. Retry the
@@ -652,12 +922,19 @@ pub fn apply_event(state: &mut UpdateState, event: UpdateEvent) -> bool {
             downloaded,
             total,
         } => {
-            let percent = total
+            if state.version != version {
+                state.dismissed_version.clear();
+            }
+            let progress = total
                 .filter(|total| *total > 0)
-                .map(|total| (downloaded.min(total) * 100 / total) as u32);
+                .map(|total| (downloaded.min(total) as f64 / total as f64).clamp(0.0, 1.0));
+            let percent = progress.map(|progress| (progress * 100.0).round() as u32);
             state.phase = UpdatePhase::Downloading;
             state.version = version.clone();
-            state.restart_required = false;
+            state.downloaded = downloaded;
+            state.total = total;
+            state.progress = progress;
+            state.restart_required = !state.ready_version.is_empty();
             state.message = match percent {
                 Some(percent) => format!("Downloading Stark {version}… {percent}%"),
                 None => format!(
@@ -668,50 +945,68 @@ pub fn apply_event(state: &mut UpdateState, event: UpdateEvent) -> bool {
             true
         }
         UpdateEvent::UpToDate => {
-            state.phase = UpdatePhase::UpToDate;
-            state.message = "Stark is up to date.".to_string();
-            state.restart_required = false;
+            if !state.ready_version.is_empty() {
+                state.phase = UpdatePhase::Ready;
+                state.version = state.ready_version.clone();
+                state.restart_required = true;
+                state.message = format!("Stark {} is ready to install.", state.ready_version);
+            } else {
+                state.phase = UpdatePhase::UpToDate;
+                state.message = "Stark is up to date.".to_string();
+                state.restart_required = false;
+            }
+            state.progress = None;
             true
         }
         UpdateEvent::Available { version } => {
+            if state.version != version {
+                state.dismissed_version.clear();
+            }
             state.phase = UpdatePhase::Downloading;
             state.version = version.clone();
             state.message = format!("Stark {version} is available — preparing download…");
+            state.progress = None;
+            state.downloaded = 0;
+            state.total = None;
+            state.restart_required = !state.ready_version.is_empty();
             true
         }
         UpdateEvent::Ready { version } => {
+            if state.ready_version != version {
+                state.dismissed_version.clear();
+            }
             state.phase = UpdatePhase::Ready;
             state.version = version.clone();
+            state.ready_version = version.clone();
             state.restart_required = true;
-            state.message =
-                format!("Stark {version} is ready — it will restart when this run finishes.");
+            state.progress = None;
+            state.downloaded = 0;
+            state.total = None;
+            state.message = format!("Stark {version} is ready to install.");
             true
         }
         UpdateEvent::Error(error) => {
             state.phase = UpdatePhase::Error;
             state.message = error;
-            state.restart_required = false;
+            state.restart_required = !state.ready_version.is_empty();
+            state.progress = None;
             true
         }
         UpdateEvent::Quiet => {
-            state.phase = UpdatePhase::Idle;
-            state.message.clear();
-            state.restart_required = false;
+            if !state.ready_version.is_empty() {
+                state.phase = UpdatePhase::Ready;
+                state.version = state.ready_version.clone();
+                state.restart_required = true;
+                state.message = format!("Stark {} is ready to install.", state.ready_version);
+            } else {
+                state.phase = UpdatePhase::Idle;
+                state.message.clear();
+                state.restart_required = false;
+            }
+            state.progress = None;
             true
         }
     }
-}
-
-/// Automatic check at launch and every [`AUTO_CHECK_SECONDS`]. Installed
-/// builds only; a dev checkout never reaches the feed.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn auto_check_due(last: Option<f64>, now: f64) -> bool {
-    install_root().is_some() && last.is_none_or(|last| now - last >= AUTO_CHECK_SECONDS)
-}
-
-#[cfg(target_arch = "wasm32")]
-pub fn auto_check_due(_last: Option<f64>, _now: f64) -> bool {
-    false
 }
 
 #[cfg(test)]
@@ -790,8 +1085,9 @@ mod tests {
         assert_eq!(state.phase, UpdatePhase::Ready);
         assert!(state.restart_required);
         assert!(apply_event(&mut state, UpdateEvent::Quiet));
-        assert_eq!(state.phase, UpdatePhase::Idle);
-        assert!(state.message.is_empty());
+        assert_eq!(state.phase, UpdatePhase::Ready);
+        assert!(state.message.contains("ready"));
+        assert!(state.restart_required);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -847,6 +1143,68 @@ QtKMXWyYcwdpZAlPF7tE2ENJkRd1ujvKjlj1m9RtHTBnZPa5WKU5uWRs5GoP5M/VqE81QFuMKI5k/SfN
         assert!(target.join("marker").is_file());
         assert!(!staging.exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn ready_survives_a_launch_from_updates() {
+        let root =
+            std::env::temp_dir().join(format!("stark-updater-resume-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let version = "2.7.1-master.99.1";
+        let dir = root.join("updates").join(format!("{version}.staged"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("stark-rune.exe"), b"app").unwrap();
+        fs::write(dir.join("stark-server.exe"), b"server").unwrap();
+        fs::write(dir.join("VERSION.txt"), version).unwrap();
+        write_ready(&root, version).unwrap();
+        assert_eq!(ready_update_at(&root).as_deref(), Some(version));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn staging_writes_ready_and_restart_is_the_only_pending_handoff() {
+        let root = std::env::temp_dir().join(format!("stark-updater-ready-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let version = "2.7.1-master.99.1";
+        let staging = root.join("updates").join(format!("{version}.staging"));
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(staging.join("stark-rune.exe"), b"app").unwrap();
+        fs::write(staging.join("stark-server.exe"), b"server").unwrap();
+        fs::write(staging.join("VERSION.txt"), version).unwrap();
+
+        install_staged(&root, &staging, version).unwrap();
+        assert!(root
+            .join("updates")
+            .join(format!("{version}.staged"))
+            .is_dir());
+        assert!(root.join("ready.json").is_file());
+        assert!(
+            !root.join("pending.json").exists(),
+            "staging alone never asks the launcher to swap"
+        );
+        assert!(
+            !root.join("app").join(version).exists(),
+            "Later keeps the build under updates/, where launcher cleanup cannot delete it"
+        );
+        let ready: Ready =
+            serde_json::from_slice(&fs::read(root.join("ready.json")).unwrap()).unwrap();
+        assert_eq!(ready.version, version);
+
+        request_restart_at(&root, version).unwrap();
+        assert!(
+            root.join("app")
+                .join(version)
+                .join("stark-rune.exe")
+                .is_file(),
+            "Restart moves the staged build into app before the launcher handoff"
+        );
+        let pending: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("pending.json")).unwrap()).unwrap();
+        assert_eq!(pending["version"], version);
+        assert_eq!(pending["reason"], "restart");
+        let _ = fs::remove_dir_all(root);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

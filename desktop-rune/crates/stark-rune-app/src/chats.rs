@@ -714,6 +714,7 @@ pub(crate) fn parse_messages(v: &serde_json::Value) -> Vec<ChatMsgRow> {
                         timeline.push(crate::stream_accum::StreamSegment::Reasoning {
                             text: thinking.clone(),
                             agent: None,
+                            ms: None,
                         });
                     }
                     let steps = meta

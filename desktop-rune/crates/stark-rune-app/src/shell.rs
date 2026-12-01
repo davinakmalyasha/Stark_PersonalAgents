@@ -1730,9 +1730,13 @@ fn shell_topbar(s: &ShellState, cx: &mut Cx<ShellState>, w: f32) -> El {
     // tab set so canvas order and Ctrl+Tab keep working.
     let visible: Vec<String> = s.canvas.visible_tabs();
     let tabs_n = visible.len();
+    // The ready pill sits between the strip and the caption buttons, like
+    // opencode-rune's titlebar Update item.
+    let update_ready = s.settings.update_restart_ready();
+    let update_w = if update_ready { 96.0 } else { 0.0 };
     // `+`, both outer gutters and the gap; the rest is the tab strip. The
     // caption reservation is part of the trailing gutter.
-    let fixed = 8.0 + 6.0 + chrome.trailing;
+    let fixed = 8.0 + 6.0 + chrome.trailing + update_w;
     let strip_w = (w - chrome.leading - fixed).max(120.0);
     // Each inactive pair carries a hairline divider (1pt + its two gaps).
     let sep_total = 1.0 + TAB_GAP * 2.0;
@@ -1812,6 +1816,57 @@ fn shell_topbar(s: &ShellState, cx: &mut Cx<ShellState>, w: f32) -> El {
         .instant_changes()
         .window_drag()
         .child(tabs)
+        .child(rune::el().key("shell-update-spacer").grow(1.0))
+        .children(update_ready.then(|| {
+            let version = s
+                .settings
+                .update_restart_version()
+                .unwrap_or_default()
+                .to_string();
+            row()
+                .key("shell-update-pill")
+                .role("button")
+                .focusable(true)
+                .label("Update ready — restart to install")
+                .help("Restart to update")
+                .h(26.0)
+                .px(8.0)
+                .ml(6.0)
+                .radius(7.0)
+                .items_center()
+                .gap(5.0)
+                .border(1.0, ink("#ffffff1a"))
+                .border_layout()
+                .fill(ink("#ffffff0d"))
+                .hover(ink("#ffffff1a"))
+                .hover_group()
+                .on_press_tx_enter(move |s: &mut ShellState, tx: &mut rune::Tx| {
+                    if !update_restart_safe(s) {
+                        s.settings.update.message =
+                            "Finish the current run or send the draft before restarting."
+                                .to_string();
+                        return;
+                    }
+                    if crate::updater::request_restart(&version).is_ok() {
+                        tx.quit();
+                    } else {
+                        s.settings.update.phase = UpdatePhase::Error;
+                        s.settings.update.message =
+                            "Could not prepare the restart. Check runtime/updater.log.".to_string();
+                    }
+                })
+                .child(
+                    rune::el()
+                        .size(12.0, 12.0)
+                        .inert()
+                        .shape(icon_refresh(12.0, ink("#e4e4e7"))),
+                )
+                .child(
+                    text("Update".to_string())
+                        .font(rune::tok::TextStyle::new(10.5, 600.0))
+                        .color(ink("#e4e4e7")),
+                )
+        }))
 }
 
 pub fn shell_view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
@@ -2273,6 +2328,14 @@ fn update_toast(s: &ShellState, w: f32, h: f32, bottom_inset: f32) -> Option<El>
     if !update.manual && matches!(update.phase, UpdatePhase::Checking | UpdatePhase::UpToDate) {
         return None;
     }
+    if update.phase == UpdatePhase::Ready
+        && !update.ready_version.is_empty()
+        && update.dismissed_version == update.ready_version
+    {
+        // "Later" keeps the ready build and the titlebar pill; only this
+        // offer hides until the titlebar asks for it again.
+        return None;
+    }
     if matches!(update.phase, UpdatePhase::Error | UpdatePhase::UpToDate)
         && update
             .shown_at
@@ -2285,7 +2348,7 @@ fn update_toast(s: &ShellState, w: f32, h: f32, bottom_inset: f32) -> Option<El>
         UpdatePhase::UpToDate => "#a1a1aa",
         _ => "#e4e4e7",
     };
-    let width = 320.0_f32.min((w - 24.0).max(220.0));
+    let width = 360.0_f32.min((w - 24.0).max(220.0));
     let x = (w - width - 12.0).max(12.0);
     let y = (h - 12.0 - 44.0 - bottom_inset).max(12.0);
     let mut toast = row()
@@ -2294,9 +2357,9 @@ fn update_toast(s: &ShellState, w: f32, h: f32, bottom_inset: f32) -> Option<El>
         .w(width)
         .min_h(40.0)
         .items_center()
-        .gap(8.0)
+        .gap(9.0)
         .px(12.0)
-        .py(8.0)
+        .py(9.0)
         .radius(12.0)
         .border(1.0, ink("#ffffff1a"))
         .border_layout()
@@ -2316,6 +2379,7 @@ fn update_toast(s: &ShellState, w: f32, h: f32, bottom_inset: f32) -> Option<El>
         UpdatePhase::Downloading => icon_refresh(13.0, ink(tone)),
         UpdatePhase::UpToDate => crate::icons::circle_check(13.0, ink(tone)),
         UpdatePhase::Error => crate::icons::triangle_alert(13.0, ink(tone)),
+        UpdatePhase::Ready => crate::icons::circle_check(13.0, ink("#86efac")),
         _ => icon_refresh(13.0, ink(tone)),
     };
     if update.phase == UpdatePhase::Downloading {
@@ -2329,36 +2393,99 @@ fn update_toast(s: &ShellState, w: f32, h: f32, bottom_inset: f32) -> Option<El>
     } else {
         toast = toast.child(rune::el().size(13.0, 13.0).inert().shape(glyph));
     }
-    toast = toast.child(
+    let mut words = col().grow(1.0).min_w(0.0).gap(5.0).child(
         text(update.message.clone())
             .key("update-toast-message")
-            .grow(1.0)
-            .min_w(0.0)
+            .w_full()
             .font(rune::tok::TextStyle::new(11.5, 400.0))
             .wrap()
             .color(ink(tone)),
     );
+    if update.phase == UpdatePhase::Downloading {
+        if let Some(progress) = update.progress {
+            words = words.child(
+                row()
+                    .key("update-toast-progress-track")
+                    .w_full()
+                    .h(3.0)
+                    .radius(1.5)
+                    .fill(ink("#ffffff14"))
+                    .child(
+                        rune::el()
+                            .key("update-toast-progress-fill")
+                            .w((width - 58.0) * progress.clamp(0.0, 1.0) as f32)
+                            .h(3.0)
+                            .radius(1.5)
+                            .fill(ink("#e4e4e7")),
+                    ),
+            );
+        }
+    }
+    toast = toast.child(words);
     if update.phase == UpdatePhase::Ready {
-        toast = toast.child(
-            rune::el()
-                .key("update-toast-restart")
-                .role("button")
-                .focusable(true)
-                .label("Restart now")
-                .help("Restart now")
-                .h(24.0)
-                .px(8.0)
-                .radius(6.0)
-                .center()
-                .hover(ink("#ffffff14"))
-                .hover_group()
-                .on_press_tx_enter(|_s: &mut ShellState, tx: &mut rune::Tx| tx.quit())
-                .child(
-                    text("Restart")
-                        .font(rune::tok::TextStyle::new(10.5, 600.0))
-                        .color(ink("#e4e4e7")),
-                ),
-        );
+        let version = s
+            .settings
+            .update_restart_version()
+            .unwrap_or_default()
+            .to_string();
+        toast = toast
+            .child(
+                rune::el()
+                    .key("update-toast-later")
+                    .role("button")
+                    .focusable(true)
+                    .label("Later")
+                    .help("Restart later")
+                    .h(26.0)
+                    .px(8.0)
+                    .radius(7.0)
+                    .center()
+                    .hover(ink("#ffffff14"))
+                    .hover_group()
+                    .on_press_enter(|s: &mut ShellState| s.settings.dismiss_update())
+                    .child(
+                        text("Later".to_string())
+                            .font(rune::tok::TextStyle::new(10.5, 500.0))
+                            .color(ink("#a1a1aa")),
+                    ),
+            )
+            .child(
+                rune::el()
+                    .key("update-toast-restart")
+                    .role("button")
+                    .focusable(true)
+                    .label("Restart now")
+                    .help("Restart now")
+                    .h(26.0)
+                    .px(9.0)
+                    .radius(7.0)
+                    .center()
+                    .fill(ink("#e4e4e7"))
+                    .hover(ink("#ffffff"))
+                    .hover_group()
+                    .on_press_tx_enter(move |s: &mut ShellState, tx: &mut rune::Tx| {
+                        if !update_restart_safe(s) {
+                            s.settings.update.message =
+                                "Finish the current run or send the draft before restarting."
+                                    .to_string();
+                            return;
+                        }
+                        if crate::updater::request_restart(&version).is_ok() {
+                            tx.quit();
+                        } else {
+                            s.settings.update.phase = UpdatePhase::Error;
+                            s.settings.update.message =
+                                "Could not prepare the restart. Check runtime/updater.log."
+                                    .to_string();
+                            s.settings.update.progress = None;
+                        }
+                    })
+                    .child(
+                        text("Restart".to_string())
+                            .font(rune::tok::TextStyle::new(10.5, 650.0))
+                            .color(ink("#0a0a0d")),
+                    ),
+            );
     }
     Some(toast)
 }
@@ -2694,12 +2821,8 @@ pub fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
         tx.wake_after(std::time::Duration::from_millis(250));
         changed = true;
     }
-    if s.settings.update_restart_ready() && update_restart_safe(s) {
-        // The launcher sees `pending.json`, applies it while this process
-        // exits, then starts the new UI and server together.
-        tx.quit();
-        return true;
-    }
+    // A ready update waits for the person's Restart. `Later` leaves the
+    // staged build in `ready.json`; nothing auto-quits or auto-applies.
     if let Some((workspace_id, chat_id)) = crate::cloud::take_panel_request() {
         s.cloud.workspace_id = workspace_id;
         s.cloud.chat_id = chat_id;
@@ -3112,8 +3235,7 @@ fn poll_chats(s: &mut ShellState, clock: f64) -> bool {
                             && !thread.live
                             && !thread.aborting
                         {
-                            thread.rows =
-                                rows.iter().map(crate::rune_canvas::row_from_chat).collect();
+                            thread.rows = crate::rune_canvas::rows_from_chat(&rows);
                             thread.sync_usage_from_rows();
                             // This is a settled history page, not a live tail.
                             thread.mark_history_seen();
@@ -4245,20 +4367,43 @@ mod tests {
         let env = Env::new(true, 1.0);
         let mut state = ShellState::default();
         state.settings.update.phase = UpdatePhase::Ready;
+        state.settings.update.version = "2.7.0".to_string();
+        state.settings.update.ready_version = "2.7.0".to_string();
         state.settings.update.restart_required = true;
         state.settings.update.message = "Stark 2.7.0 is ready.".to_string();
         let mut rt = Runtime::new(state, shell_view, (1280.0, 900.0), env);
         rt.frame(0.0);
         assert!(rt.find("update-toast").is_some());
         assert!(rt.find("update-toast-restart").is_some());
+        assert!(rt.find("update-toast-later").is_some());
+        assert!(
+            rt.find("shell-update-pill").is_some(),
+            "the titlebar keeps the offer after Later"
+        );
+
+        // Later hides the toast but keeps the staged build and the titlebar pill.
+        let (x, y) = rt.find("update-toast-later").expect("Later button");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(
+            rt.state.settings.update.dismissed_version, "2.7.0",
+            "Later records the dismissed offer"
+        );
+        assert!(rt.find("update-toast").is_none());
+        assert!(rt.find("shell-update-pill").is_some());
 
         let env = Env::new(true, 1.0);
         let mut state = ShellState::default();
         state.settings.update.phase = UpdatePhase::Downloading;
         state.settings.update.message = "Downloading Stark 2.7.0… 40%".to_string();
+        state.settings.update.progress = Some(0.4);
         let mut rt = Runtime::new(state, shell_view, (390.0, 844.0), env);
         rt.frame(0.0);
         assert!(rt.find("update-toast").is_some());
+        assert!(rt.find("update-toast-progress-fill").is_some());
         assert!(rt.find("update-toast-restart").is_none());
 
         // Automatic checks stay quiet: an empty checking spinner never mounts,

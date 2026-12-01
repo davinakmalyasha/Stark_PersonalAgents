@@ -41,6 +41,29 @@ struct Pending {
     reason: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Ready {
+    version: String,
+    #[serde(default)]
+    staged_at: u64,
+}
+
+fn ready_version(root: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(root.join("ready.json")).ok()?;
+    let ready: Ready = serde_json::from_str(&text).ok()?;
+    let version = ready.version.trim().to_string();
+    (!version.is_empty()).then_some(version)
+}
+
+fn blocked_version(root: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(root.join("blocked.json")).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    value
+        .get("version")
+        .and_then(|version| version.as_str())
+        .map(str::to_string)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if let Some(pos) = args.iter().position(|arg| arg == "--version-file") {
@@ -233,12 +256,19 @@ fn supervise(root: &Path, background: bool) -> Result<(), String> {
 /// Keep the running version and the one rollback target. Everything else is a
 /// superseded payload and safe to remove now that no UI is running.
 fn cleanup_versions(root: &Path, current: &Current) {
+    let blocked = blocked_version(root);
+    let ready = ready_version(root).filter(|version| {
+        root.join("app").join(version).is_dir() && blocked.as_deref() != Some(version.as_str())
+    });
     let Ok(entries) = std::fs::read_dir(root.join("app")) else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name == current.version || current.previous.as_deref() == Some(name.as_str()) {
+        if name == current.version
+            || current.previous.as_deref() == Some(name.as_str())
+            || ready.as_deref() == Some(name.as_str())
+        {
             continue;
         }
         if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
@@ -287,6 +317,9 @@ fn apply_pending(root: &Path, previous: Option<&Current>) -> Result<String, Stri
         .map(|current| current.version.clone())
         .or_else(|| read_current(root).ok().map(|current| current.version));
     write_current(root, &pending.version, previous.as_deref())?;
+    // The staged build is now current; a leftover ready record would offer it
+    // again on the next launch.
+    let _ = std::fs::remove_file(root.join("ready.json"));
     Ok(pending.version)
 }
 
@@ -688,6 +721,40 @@ mod tests {
         std::fs::write(root.join("pending.json"), br#"{"version":"9.9.9"}"#).unwrap();
         assert!(apply_pending(&root, None).is_err());
         assert_eq!(read_current(&root).unwrap().version, "1.0.0");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cleanup_keeps_a_ready_build_for_restart_later() {
+        let root = root("ready");
+        version(&root, "1.0.0");
+        version(&root, "2.0.0");
+        version(&root, "3.0.0");
+        write_current(&root, "1.0.0", None).unwrap();
+        std::fs::write(root.join("ready.json"), br#"{"version":"2.0.0"}"#).unwrap();
+        cleanup_versions(&root, &read_current(&root).unwrap());
+        assert!(
+            root.join("app/2.0.0").is_dir(),
+            "the staged build survives cleanup so Later can restart into it"
+        );
+        assert!(
+            !root.join("app/3.0.0").exists(),
+            "an unrelated old build is still removed"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn applying_a_pending_build_clears_ready() {
+        let root = root("ready-apply");
+        version(&root, "1.0.0");
+        version(&root, "2.0.0");
+        write_current(&root, "1.0.0", None).unwrap();
+        std::fs::write(root.join("ready.json"), br#"{"version":"2.0.0"}"#).unwrap();
+        std::fs::write(root.join("pending.json"), br#"{"version":"2.0.0"}"#).unwrap();
+        apply_pending(&root, None).unwrap();
+        assert!(!root.join("ready.json").exists());
+        assert_eq!(read_current(&root).unwrap().version, "2.0.0");
         let _ = std::fs::remove_dir_all(root);
     }
 

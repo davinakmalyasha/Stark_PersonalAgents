@@ -548,6 +548,7 @@ mod tests {
         StreamSegment::Reasoning {
             text: t.to_string(),
             agent: None,
+            ms: None,
         }
     }
 

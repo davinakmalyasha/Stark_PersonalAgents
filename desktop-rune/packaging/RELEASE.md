@@ -109,23 +109,30 @@ deploy script writes `STARK_BUILD_SHA` into the service environment, and
 
 ## How the desktop updates
 
-`updater.rs` checks `latest-rune.json` on launch and every five minutes. A
-newer version is downloaded, checked against its size and SHA-256, verified
-with the embedded minisign public key, extracted under `app/<version>`, and
-validated before `pending.json` is written.
+`updater.rs` checks `latest-rune.json` ten seconds after launch and every ten
+minutes, following opencode-rune's updater. A newer version is downloaded,
+checked against its size and SHA-256, verified with the embedded minisign
+public key, extracted under `updates/<version>.staged`, and validated before
+`ready.json` is written. The app keeps checking while a build is ready, so a
+newer master release replaces the older staged one.
 
-The app restarts when it is safe (no live run or draft); the launcher then
-switches `current.json`, starts the new server and UI, and rolls back to the
-previous version if the new UI exits within 20 seconds. `blocked.json` records
-a version that failed to start so it is not retried.
+The toast offers **Restart now** and **Later**; the titlebar keeps a small
+Update pill after Later. Restart moves the staged build into `app/<version>`
+and writes `pending.json`. The launcher then switches `current.json`, starts
+the new server and UI, and rolls back to the previous version if the new UI
+exits within 20 seconds. `blocked.json` records a version that failed to start
+so it is not retried. Nothing auto-quits, and Later survives a normal quit
+because the staged build sits under `updates/`, outside launcher cleanup.
 
-The updater payload contains only `app/<version>`. Changes to the launcher,
-the installer icon or the shortcut identity need one new Setup run; after that
-the normal five-minute master updates continue.
+The updater payload contains only the staged build and `app/<version>`.
+Changes to the launcher, the installer icon or the shortcut identity need one
+new Setup run; after that the normal ten-minute master updates continue.
+`runtime/updater.log` records every check, download, verification, stage and
+failure.
 
-The update row in Settings shows the current version and status. Updates apply
-automatically; there is no manual check button. The browser build reports that
-web updates arrive with the server deploy.
+The update row in Settings shows the current version, status, **Check now**
+and **Restart** when a build is ready. The browser build reports that web
+updates arrive with the server deploy.
 
 ## Installing
 

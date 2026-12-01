@@ -113,6 +113,177 @@ pub struct RowData {
     pub artifacts: Option<crate::chats::RunArtifacts>,
 }
 
+/// Fold every run between two user prompts into one opencode-style turn.
+///
+/// A durable agent can be woken again by a child result (`[AGENT RESULT]`),
+/// which creates a second persisted assistant row for the same request. The
+/// transcript keeps one `Worked for …` header for that turn: the last run owns
+/// the header and final answer, its activity is prefixed with the earlier runs,
+/// and their interim replies become `Update` rows inside the trace. The last
+/// run's own final response is left untouched.
+fn trace_run(row: &RowData) -> bool {
+    row.show_trace
+        || !row.duration.is_empty()
+        || !row.activity.is_empty()
+        || !row.timeline.is_empty()
+}
+
+fn row_segments(row: &RowData) -> Vec<StreamSegment> {
+    if !row.activity.is_empty() {
+        row.activity.clone()
+    } else if !row.timeline.is_empty() {
+        row.timeline.clone()
+    } else {
+        activity::project_steps(&row.steps)
+    }
+}
+
+fn empty_agent(row: &RowData) -> bool {
+    row.role == "agent"
+        && row.event.is_empty()
+        && !row.is_streaming
+        && !row.show_trace
+        && row.duration.is_empty()
+        && row.body.trim().is_empty()
+        && row.final_text.trim().is_empty()
+        && row.activity.is_empty()
+        && row.timeline.is_empty()
+}
+
+pub(crate) fn coalesce_agent_turns(rows: &mut Vec<RowData>) {
+    // The server also persists a `kind=aborted` divider with its own Retry.
+    // The red error row is the one notice the transcript keeps.
+    rows.retain(|row| row.event != "aborted");
+
+    let mut user = 0;
+    while user < rows.len() {
+        if rows[user].role != "user" {
+            user += 1;
+            continue;
+        }
+        let start = user + 1;
+        let mut end = start;
+        while end < rows.len() && rows[end].role != "user" {
+            end += 1;
+        }
+        let agents: Vec<usize> = (start..end)
+            .filter(|&index| {
+                let row = &rows[index];
+                row.role == "agent"
+                    && !row.is_streaming
+                    && row.accum.is_none()
+                    && row.event.is_empty()
+            })
+            .collect();
+        let traced = agents
+            .iter()
+            .filter(|&&index| trace_run(&rows[index]))
+            .count();
+        if traced < 2 {
+            // A stopped turn has a traced partial plus an empty assistant
+            // copy and the error row. Remove only the empty copy; never touch
+            // isolated history rows that simply carry no body.
+            let has_error = rows[start..end].iter().any(|row| row.role == "error");
+            if traced == 1 || has_error {
+                for &index in agents.iter().rev() {
+                    if empty_agent(&rows[index]) {
+                        rows.remove(index);
+                    }
+                }
+            }
+            user += 1;
+            continue;
+        }
+
+        let owner = *agents
+            .iter()
+            .rev()
+            .find(|&&index| trace_run(&rows[index]))
+            .unwrap();
+        let agents: Vec<usize> = agents.into_iter().filter(|&index| index <= owner).collect();
+        let mut merged: Vec<StreamSegment> = Vec::new();
+        let mut earlier_usage = (0u64, 0u64);
+        let mut earlier_run_usage = RunUsage::default();
+        let mut has_earlier_usage = false;
+        let mut artifacts = None;
+        let mut stopped = false;
+        for &index in &agents[..agents.len() - 1] {
+            let row = &rows[index];
+            merged.extend(row_segments(row));
+            if !row.final_text.trim().is_empty() {
+                merged.push(StreamSegment::Text {
+                    text: row.final_text.trim().to_string(),
+                    agent: Some(row.agent_name.clone()).filter(|name| !name.is_empty()),
+                });
+            }
+            earlier_usage.0 = earlier_usage.0.saturating_add(row.tokens_in);
+            earlier_usage.1 = earlier_usage.1.saturating_add(row.tokens_out);
+            if let Some(usage) = &row.run_usage {
+                has_earlier_usage = true;
+                earlier_run_usage.add(usage.input, usage.output, usage.cache_hit, usage.cost);
+            }
+            if artifacts.is_none() {
+                artifacts = row.artifacts.clone();
+            }
+            stopped |= row.stopped;
+        }
+        merged.extend(row_segments(&rows[owner]));
+        if let Some(extra) = artifacts {
+            if rows[owner].artifacts.is_none() {
+                rows[owner].artifacts = Some(extra);
+            }
+        }
+        rows[owner].activity = merged;
+        rows[owner].tokens_in = rows[owner].tokens_in.saturating_add(earlier_usage.0);
+        rows[owner].tokens_out = rows[owner].tokens_out.saturating_add(earlier_usage.1);
+        rows[owner].has_usage |= rows[owner].tokens_in > 0 || rows[owner].tokens_out > 0;
+        if has_earlier_usage {
+            let usage = rows[owner].run_usage.get_or_insert_default();
+            usage.add(
+                earlier_run_usage.input,
+                earlier_run_usage.output,
+                earlier_run_usage.cache_hit,
+                earlier_run_usage.cost,
+            );
+        }
+        rows[owner].stopped = rows[owner].stopped || stopped;
+        rows[owner].show_trace = true;
+        let duration = turn_duration(&rows[user].at, &rows[owner].at, &agents, rows)
+            .or_else(|| Some(rows[owner].duration.clone()).filter(|d| !d.is_empty()))
+            .unwrap_or_default();
+        rows[owner].duration = duration;
+        for &index in agents[..agents.len() - 1].iter().rev() {
+            rows.remove(index);
+        }
+        user += 1;
+    }
+}
+
+fn turn_duration(
+    user_at: &str,
+    owner_at: &str,
+    agents: &[usize],
+    rows: &[RowData],
+) -> Option<String> {
+    let mut secs = 0u64;
+    for &index in agents {
+        let Some(text) = rows.get(index).map(|row| row.duration.trim()) else {
+            continue;
+        };
+        if let Some(value) = text.strip_suffix('s').and_then(|v| v.parse::<u64>().ok()) {
+            secs = secs.saturating_add(value);
+        }
+    }
+    if secs > 0 {
+        return Some(format!("{secs}s"));
+    }
+    if let (Some(start), Some(end)) = (iso_epoch_secs(user_at), iso_epoch_secs(owner_at)) {
+        let secs = (end - start).max(1) as u64;
+        return Some(format!("{secs}s"));
+    }
+    None
+}
+
 /// Accumulated usage for one thread (`combinedTokenUsage` in `useChat.ts`):
 /// totals grow from `delta kind:"usage"` frames (`input/output`,
 /// `cached_tokens?`, `cost?`); `active` is the last call's input and drives
@@ -1489,6 +1660,7 @@ impl RuneTranscriptState {
         let reasoning = StreamSegment::Reasoning {
             text: "I checked the player state before answering.".to_string(),
             agent: Some("Orchestrator".to_string()),
+            ms: Some(3_000),
         };
         let tool = StreamSegment::Tool {
             ev: crate::stream_accum::LiveToolEvent {
@@ -2809,6 +2981,9 @@ pub fn finalize_run(s: &mut RuneTranscriptState, error: Option<String>, stopped:
         s.run_started_ms = None;
         return false;
     };
+    if let Some(accum) = s.rows[index].accum.as_mut() {
+        accum.close_reasoning(crate::clock::monotonic_millis() as u64);
+    }
     let Some(accum) = s.rows[index].accum.take() else {
         return false;
     };
@@ -2918,6 +3093,7 @@ pub fn finalize_run(s: &mut RuneTranscriptState, error: Option<String>, stopped:
         push_error_row(s, &message);
         queue_save(s, "error", message, serde_json::Value::Null);
     }
+    coalesce_agent_turns(&mut s.rows);
     s.live = false;
     s.run_started_ms = None;
     queued
@@ -3819,6 +3995,7 @@ fn apply_rewind(s: &mut RuneTranscriptState, result: RewindOk) {
         .iter()
         .map(crate::rune_canvas::row_from_chat)
         .collect();
+    coalesce_agent_turns(&mut s.rows);
     s.sync_usage_from_rows();
     // The rows kept by the rewind are history again: no entrance replay when
     // they are scrolled back into view. The cut row is gone from the set, so
@@ -3976,6 +4153,7 @@ pub fn poll_subagent(s: &mut RuneTranscriptState) -> bool {
         match result {
             Ok(msgs) => {
                 drill.rows = msgs.iter().map(drill_row_from_msg).collect();
+                coalesce_agent_turns(&mut drill.rows);
                 drill.loading = false;
                 drill.error = None;
             }
@@ -4469,10 +4647,6 @@ fn home_agent_row<S: TranscriptHost + 'static>(
         group = group.child(activity::trace_accordion::<S>(s, which, r));
     }
 
-    if r.stopped && !streaming {
-        group = group.child(activity::stopped_badge(&r.key));
-    }
-
     if !final_text.trim().is_empty() && !r.hide_body {
         if !streaming && !activity.is_empty() {
             group = group.child(
@@ -4726,14 +4900,18 @@ fn artifact_status_icon(status: crate::chats::ArtifactStatus, size: f32) -> El {
     }
 }
 
-/// A down chevron that springs to up when the file list expands.
+/// A right chevron that springs down when the file list expands.
 fn rotating_artifact_chevron(size: f32, expanded: bool, color: rune::Color) -> El {
     rune::el()
         .size(size, size)
         .inert()
-        .rotate(if expanded { std::f32::consts::PI } else { 0.0 })
+        .rotate(if expanded {
+            std::f32::consts::FRAC_PI_2
+        } else {
+            0.0
+        })
         .rotate_motion(crate::motion::ROTATE)
-        .shape(artifact_chevron(size, true, color))
+        .shape(artifact_chevron(size, false, color))
 }
 
 /// Disclosure chevron for "Show N more files" (rotates when expanded).
@@ -5739,6 +5917,11 @@ fn home_row<S: TranscriptHost + 'static>(
         // like the reference UI. The entrance belongs to the message group below, so the
         // day divider stays put and the row never leaves a fading ghost.
         .transition(rune::Transition::none());
+    if r.event == "aborted" {
+        // The red error row is the one abort notice; the persisted divider
+        // and the stopped badge are duplicates kept for old history only.
+        return root;
+    }
     if r.role == "user" {
         root = root.arrives_whole();
     } else if r.is_streaming {
@@ -10159,6 +10342,111 @@ mod tests {
                 .iter()
                 .any(|row| row.role == "error" && row.body.contains("Lost the run feed")),
             "a dropped feed must surface an error, not a completed answer"
+        );
+    }
+
+    #[test]
+    fn coalescing_one_user_turn_keeps_one_trace_and_folds_interim_reply() {
+        use super::*;
+        let mut rows = vec![
+            RowData {
+                key: "u".to_string(),
+                role: "user",
+                body: "ask dev".to_string(),
+                at: "2026-12-01T17:11:56Z".to_string(),
+                ..RowData::default()
+            },
+            RowData {
+                key: "a".to_string(),
+                role: "agent",
+                body: "queued".to_string(),
+                final_text: "queued".to_string(),
+                duration: "8s".to_string(),
+                show_trace: true,
+                activity: vec![StreamSegment::Text {
+                    text: "I called Dev".to_string(),
+                    agent: None,
+                }],
+                ..RowData::default()
+            },
+            RowData {
+                key: "b".to_string(),
+                role: "agent",
+                body: "answer".to_string(),
+                final_text: "answer".to_string(),
+                duration: "2s".to_string(),
+                show_trace: true,
+                ..RowData::default()
+            },
+        ];
+        coalesce_agent_turns(&mut rows);
+        assert_eq!(rows.len(), 2, "one user row and one owner row");
+        assert_eq!(rows[1].key, "b");
+        assert_eq!(rows[1].duration, "10s");
+        assert_eq!(rows[1].final_text, "answer");
+        assert_eq!(
+            rows[1]
+                .activity
+                .iter()
+                .filter_map(|segment| match segment {
+                    StreamSegment::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            vec!["I called Dev", "queued"],
+            "the earlier run's activity and interim answer stay inside the one trace"
+        );
+    }
+
+    #[test]
+    fn coalescing_stop_keeps_only_the_red_error_notice() {
+        use super::*;
+        let mut rows = vec![
+            RowData {
+                key: "u".to_string(),
+                role: "user",
+                body: "stop".to_string(),
+                ..RowData::default()
+            },
+            RowData {
+                key: "partial".to_string(),
+                role: "agent",
+                duration: "5s".to_string(),
+                show_trace: true,
+                stopped: true,
+                ..RowData::default()
+            },
+            RowData {
+                key: "empty".to_string(),
+                role: "agent",
+                ..RowData::default()
+            },
+            RowData {
+                key: "event".to_string(),
+                role: "agent",
+                event: "aborted".to_string(),
+                ..RowData::default()
+            },
+            RowData {
+                key: "err".to_string(),
+                role: "error",
+                body: "Run aborted.".to_string(),
+                ..RowData::default()
+            },
+        ];
+        coalesce_agent_turns(&mut rows);
+        assert!(
+            rows.iter().all(|row| row.event != "aborted"),
+            "the duplicate Session aborted divider is gone"
+        );
+        assert!(
+            rows.iter().all(|row| row.key != "empty"),
+            "the empty agent copy is gone"
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.role == "error" && row.body == "Run aborted."),
+            "the red error notice survives"
         );
     }
 }

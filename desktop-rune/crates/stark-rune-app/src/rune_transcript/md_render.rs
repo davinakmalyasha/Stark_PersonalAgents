@@ -1582,7 +1582,7 @@ fn diff<S: TranscriptHost + 'static>(s: &S, which: Thread, key: &str, raw: &str)
                 .border_sides([1.0, 0.0, 0.0, 0.0], ink("#27272a"))
                 .border_layout()
                 .child(rune::el().size(13.0, 13.0).inert().shape(icon_chevron(
-                    !expanded,
+                    expanded,
                     13.0,
                     ink("#6ee7b7"),
                 )))

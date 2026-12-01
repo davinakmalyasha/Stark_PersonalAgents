@@ -68,18 +68,23 @@ fn check_circle(size: f32, color: rune::Color) -> rune::Shape {
         .view_box(24.0, 24.0)
 }
 
-/// One down chevron, rotated up while open. CSS rotates the same glyph, so
-/// The disclosure keeps its shape and springs instead of swapping bitmaps.
+/// The disclosure triangle points right while shut and down while open,
+/// matching opencode-rune's `Collapsible.Arrow`. It is one glyph rotated a
+/// quarter turn, so opening and closing spring instead of swapping shapes.
 fn rotating_chevron(size: f32, open: bool, color: rune::Color, hover: rune::Color) -> El {
     rune::el()
         .size(size, size)
         .inert()
-        .rotate(if open { std::f32::consts::PI } else { 0.0 })
+        .rotate(if open {
+            std::f32::consts::FRAC_PI_2
+        } else {
+            0.0
+        })
         .rotate_motion(crate::motion::ROTATE)
         .child(crate::motion::hover_icon(
             size,
-            chevron(size, true, color),
-            chevron(size, true, hover),
+            chevron(size, false, color),
+            chevron(size, false, hover),
         ))
 }
 
@@ -232,7 +237,7 @@ enum ToolChild<'a> {
 
 enum Entry<'a> {
     Tools(Vec<ToolChild<'a>>),
-    Reasoning(&'a str),
+    Reasoning { text: &'a str, ms: Option<u64> },
     Text(&'a str),
 }
 
@@ -250,7 +255,9 @@ fn group_activity<'a>(segments: &'a [StreamSegment]) -> Vec<Entry<'a>> {
                     entries.push(Entry::Tools(vec![ToolChild::Tool(ev)]));
                 }
             }
-            StreamSegment::Reasoning { text, .. } => entries.push(Entry::Reasoning(text)),
+            StreamSegment::Reasoning { text, ms, .. } => {
+                entries.push(Entry::Reasoning { text, ms: *ms })
+            }
             StreamSegment::Text { text, .. } => {
                 let before_later_tool = segments[index + 1..]
                     .iter()
@@ -272,6 +279,17 @@ fn group_activity<'a>(segments: &'a [StreamSegment]) -> Vec<Entry<'a>> {
 
 /// A quiet label above one activity row, matching the reference timeline's
 /// per-step headings. A live step pulses; a settled one is still.
+/// "4s", "1m 5s": the thought row's own duration, like opencode-rune's
+/// `turns::elapsed` for the turn header.
+fn thought_duration(ms: u64) -> String {
+    let secs = ((ms as f64) / 1000.0).round().max(1.0) as u64;
+    if secs < 60 {
+        format!("{secs}s")
+    } else {
+        format!("{}m {}s", secs / 60, secs % 60)
+    }
+}
+
 fn activity_heading(key: &str, words: &str, live: bool, color: rune::Color) -> El {
     let mut dot = rune::el().size(6.0, 6.0).radius(3.0).fill(color);
     if live {
@@ -315,7 +333,7 @@ pub(super) fn activity_timeline<S: TranscriptHost + 'static>(
     // live; everything before it has settled.
     let last_reasoning = entries
         .iter()
-        .rposition(|entry| matches!(entry, Entry::Reasoning(_)));
+        .rposition(|entry| matches!(entry, Entry::Reasoning { .. }));
     let mut list = col()
         .key(format!("{row_key}-activity"))
         .w_full()
@@ -477,37 +495,93 @@ pub(super) fn activity_timeline<S: TranscriptHost + 'static>(
                 }
                 list = list.child(group);
             }
-            Entry::Reasoning(note) => {
-                let live = is_active && Some(index) == last_reasoning;
-                let (label, ink) = if live {
-                    ("Thinking", home_ink("#b9bcc4"))
+            Entry::Reasoning { text: note, ms } => {
+                let live = is_active && Some(index) == last_reasoning && index + 1 == entries.len();
+                let item_key = format!("reasoning-{index}");
+                let default_open = live;
+                let open = data
+                    .tool_open
+                    .get(&item_key)
+                    .copied()
+                    .unwrap_or(default_open);
+                let header_key = format!("{row_key}-reasoning-{index}-label");
+                let label = if live {
+                    "Thinking".to_string()
+                } else if let Some(ms) = ms {
+                    format!("Thought for {}", thought_duration(*ms))
                 } else {
-                    // Upstream settles a thought as "Thought"; only the row
-                    // still being written reads "Thinking".
-                    ("Thought", home_ink("#787b84"))
+                    "Thought".to_string()
                 };
-                list = list.child(
-                    col()
-                        .key(format!("{row_key}-reasoning-{index}"))
-                        .w_full()
-                        .max_w(820.0)
-                        .transition(crate::motion::fade_in(crate::motion::FADE))
-                        .py(5.0)
-                        .child(activity_heading(
-                            &format!("{row_key}-reasoning-{index}-label"),
-                            label,
-                            live,
-                            ink,
-                        ))
-                        .child(col().pl(13.0).child(md_render::render_body_compact::<S>(
-                            s,
-                            which,
-                            &format!("{row_key}-reasoning-{index}"),
-                            note,
-                            "#a1a1aa",
-                            12.5,
-                        ))),
-                );
+                let label_style = TextStyle::new(13.0, 500.0).lh(20.0);
+                let mut header = row()
+                    .key(header_key.clone())
+                    .role("button")
+                    .focusable(true)
+                    .expanded(open)
+                    .label(label.clone())
+                    .focus_ring(1.0, 2.0, home_rgba(255.0, 255.0, 255.0, 0.7))
+                    .w_full()
+                    .min_w(0.0)
+                    .h(28.0)
+                    .items_center()
+                    .gap(6.0)
+                    .radius(4.0)
+                    .hover(home_rgba(255.0, 255.0, 255.0, 0.045))
+                    .hover_group()
+                    .on_press_tx_enter({
+                        let row_key = row_key.to_string();
+                        let item_key = item_key.clone();
+                        let header_key = header_key.clone();
+                        move |s: &mut S, tx: &mut rune::Tx| {
+                            toggle_tool(s, which, &row_key, &item_key, default_open);
+                            tx.keep_on_screen(header_key.clone());
+                        }
+                    });
+                header = if live {
+                    header.child(shimmer_label(
+                        &format!("{row_key}-reasoning-{index}-thinking"),
+                        "Thinking",
+                        label_style,
+                    ))
+                } else {
+                    header.child(
+                        text(label)
+                            .font(label_style)
+                            .color(home_ink("#b9bcc4"))
+                            .group_color(home_ink("#e4e4e7")),
+                    )
+                };
+                header = header.child(rune::el().grow(1.0)).child(rotating_chevron(
+                    13.0,
+                    open,
+                    home_ink("#6f727b"),
+                    home_ink("#c9cbd2"),
+                ));
+                let mut thought = col()
+                    .key(format!("{row_key}-reasoning-{index}"))
+                    .w_full()
+                    .max_w(820.0)
+                    .transition(crate::motion::fade_in(crate::motion::FADE))
+                    .py(3.0)
+                    .child(header);
+                if open {
+                    thought = thought.child(
+                        col()
+                            .key(format!("{row_key}-reasoning-{index}-body"))
+                            .pl(0.0)
+                            .mt(2.0)
+                            .pb(4.0)
+                            .child(md_render::render_body_compact::<S>(
+                                s,
+                                which,
+                                &format!("{row_key}-reasoning-{index}"),
+                                note,
+                                "#a1a1aa",
+                                12.5,
+                            )),
+                    );
+                }
+                list = list.child(thought);
             }
             Entry::Text(note) => {
                 list = list.child(
@@ -1392,7 +1466,7 @@ pub(super) fn trace_accordion<S: TranscriptHost + 'static>(
     shell
 }
 
-fn project_steps(steps: &[TraceStep]) -> Vec<StreamSegment> {
+pub(super) fn project_steps(steps: &[TraceStep]) -> Vec<StreamSegment> {
     let mut out = Vec::new();
     for (index, step) in steps.iter().enumerate() {
         if step.child_id.is_some() {
@@ -1688,6 +1762,12 @@ fn shimmer_words(words: &str) -> El {
         style.line_height = 16.0;
         style
     };
+    shimmer_label("status-words", words, font)
+}
+
+/// The same sweep for one labelled thought row, keeping its own key so two
+/// live rows never share animation nodes.
+fn shimmer_label(key: &str, words: &str, font: TextStyle) -> El {
     let weak = home_ink("#8b8e97");
     let strong = home_ink("#e7e8eb");
     let w = rune::text::measure(words, &[], font, None).0.max(1.0);
@@ -1722,7 +1802,7 @@ fn shimmer_words(words: &str) -> El {
         .looping(spec(x0 / band, x1 / band))
         .child(lit);
     row()
-        .key("status-words")
+        .key(key)
         .items_center()
         .h(16.0)
         .child(text(words.to_string()).font(font).color(weak))
@@ -1947,25 +2027,6 @@ fn compact_tokens(value: u64) -> String {
     } else {
         value.to_string()
     }
-}
-
-/// `Stopped — partial response kept`.
-pub(super) fn stopped_badge(key: &str) -> El {
-    text("Stopped — partial response kept".to_string())
-        .key(format!("{key}-stopped"))
-        .font({
-            let mut st = TextStyle::new(11.0, 600.0);
-            st.line_height = 16.5;
-            st
-        })
-        .color(home_ink("#a1a1aa"))
-        .mt(6.0)
-        .px(8.0)
-        .py(2.0)
-        .radius(6.0)
-        .border(1.0, home_rgba(161.0, 161.0, 170.0, 0.2))
-        .border_layout()
-        .fill(home_rgba(161.0, 161.0, 170.0, 0.1))
 }
 
 #[cfg(test)]

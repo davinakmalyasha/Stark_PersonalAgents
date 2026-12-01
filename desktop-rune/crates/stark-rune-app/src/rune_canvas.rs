@@ -259,6 +259,16 @@ pub(crate) fn row_from_chat(r: &crate::chats::ChatMsgRow) -> crate::rune_transcr
     }
 }
 
+/// Chat payload rows into transcript rows, with every run between two user
+/// prompts folded into one opencode-style turn.
+pub(crate) fn rows_from_chat(
+    rows: &[crate::chats::ChatMsgRow],
+) -> Vec<crate::rune_transcript::RowData> {
+    let mut out: Vec<crate::rune_transcript::RowData> = rows.iter().map(row_from_chat).collect();
+    crate::rune_transcript::coalesce_agent_turns(&mut out);
+    out
+}
+
 /// Sessions: one transcript thread per chat card plus the sidebar's search
 /// and kind filter. Keyed by card id; `order` is the session tab order and
 /// `sheet` the open transcript sheet (none = canvas only).
@@ -1048,7 +1058,7 @@ impl CanvasState {
             thread.chat_id = chat_id;
             if !thread.live && !thread.aborting {
                 if let Some(rows) = snapshot.messages.get(&key) {
-                    thread.rows = rows.iter().map(row_from_chat).collect();
+                    thread.rows = rows_from_chat(rows);
                     thread.sync_usage_from_rows();
                     // A boot snapshot is history: scrolling back through it
                     // must not replay entrances.
@@ -1161,7 +1171,7 @@ impl CanvasState {
         // (a live or aborting run returned above), so all of it is history:
         // mark every key seen and let scrolling pass over it without replaying
         // entrances or re-running the transcript view.
-        thread.rows = rows.iter().map(row_from_chat).collect();
+        thread.rows = rows_from_chat(rows);
         thread.mark_history_seen();
         thread.sync_usage_from_rows();
         thread.live = false;

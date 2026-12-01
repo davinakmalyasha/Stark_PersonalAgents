@@ -116,11 +116,15 @@ over approximating a CSS property.
   the active key's 5-hour, weekly and monthly allowance from the official
   usage endpoint. Saved keys live in the harness secrets directory and take
   effect on the next run; the `.env` key remains a fallback.
-- **Updates** — `updater.rs` follows the master feed. It checks on launch and
-  every five minutes, downloads and verifies the signed payload, and stages it
-  under `app/<version>`; `stark-launcher` switches `current.json` after the UI
-  exits and rolls back on a failed launch. Every push to master publishes a
-  new signed version, so no tag or manual check is involved.
+- **Updates** — `updater.rs` follows the master feed, like opencode-rune: the
+  first check waits 10 seconds after launch, then runs every 10 minutes, and
+  keeps checking while a build is ready. A verified payload waits under
+  `updates/<version>.staged` with `ready.json`; the transcript offers
+  **Restart now** and **Later**. Restart moves it into `app/<version>` and
+  writes `pending.json`; `stark-launcher` applies it after the UI exits and
+  rolls back on a failed launch. Nothing auto-quits and Later survives a normal
+  quit. Every push to master publishes a new signed version, so no tag or
+  manual check is involved.
 - **Browser shell** — the wasm transport resolves the API origin from
   `__STARK_API_ORIGIN__` or the page origin, carries the pairing token on
   every request, and gates the app on a 401. The phone layout hides the rail,
@@ -205,18 +209,21 @@ in one transcript are keyed under their own parent.
 Installed builds run through `StarkRune.exe` (the launcher). It owns the
 bundled `stark-server`, starts the UI from `app/<version>`, and applies a
 staged update only after the UI exits. `current.json` is the atomic switch;
-`pending.json` is the handoff; `blocked.json` records a version that failed to
+`ready.json` is a downloaded build waiting for Restart/Later; `pending.json` is
+the explicit restart handoff; `blocked.json` records a version that failed to
 start. A failed new build rolls back to the previous version automatically.
+`runtime/updater.log` records every check, download, verification, stage and
+failure, because the UI's stderr is discarded.
 
 The launcher is a Windows GUI-subsystem binary, so the shortcut does not open a
 terminal. The launcher, UI and bundled server embed `stark.ico`; the shortcuts
 use it and carry the `com.stark.rune` AppUserModelID, and the Rune UI sets the
 same ID plus its live window icon. Launcher or shortcut changes are delivered
-by the Setup; the five-minute auto-update payload replaces only
+by the Setup; the automatic update payload replaces only the staged build and
 `app/<version>`.
 Every push to master publishes a signed build to the dedicated public feed
 repo (`davinakmalyasha/Stark_Rune_Releases`), and the installed app checks that
-feed on launch and every five minutes. The rolling `rune-master` release on the
+feed 10 seconds after launch and every 10 minutes. The rolling `rune-master` release on the
 main repo carries the matching installer. The VPS is deployed from the same
 commit by `build-linux`/`deploy-vps`, and its `/api/health` reports the
 revision in `build`.

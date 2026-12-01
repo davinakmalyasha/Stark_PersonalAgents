@@ -48,9 +48,19 @@ pub struct ChildRef {
 /// Ordered live timeline (`StreamSegment`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum StreamSegment {
-    Reasoning { text: String, agent: Option<String> },
-    Text { text: String, agent: Option<String> },
-    Tool { ev: LiveToolEvent },
+    Reasoning {
+        text: String,
+        agent: Option<String>,
+        /// How long the model spent in this thought, once it finished.
+        ms: Option<u64>,
+    },
+    Text {
+        text: String,
+        agent: Option<String>,
+    },
+    Tool {
+        ev: LiveToolEvent,
+    },
 }
 
 impl StreamSegment {
@@ -178,6 +188,9 @@ impl RateAccum {
 pub struct StreamAccum {
     pub text: String,
     pub reasoning: String,
+    /// Start of the current reasoning run, used to stamp its `ms` when the
+    /// next tool, commentary, or final answer arrives.
+    pub reasoning_since: Option<u64>,
     pub agent: String,
     pub segments: Vec<StreamSegment>,
     pub tool_events: Vec<LiveToolEvent>,
@@ -284,13 +297,35 @@ pub fn parse_status(v: &Value) -> Option<RunStatusNotice> {
 }
 
 impl StreamAccum {
+    /// Stamp the latest thought with the time it took once any other segment
+    /// follows it. The persisted `liveTimeline` carries this `ms`, so a
+    /// completed "Thought for 4s" survives history loads.
+    pub(crate) fn close_reasoning(&mut self, now: u64) {
+        let Some(start) = self.reasoning_since.take() else {
+            return;
+        };
+        if let Some(StreamSegment::Reasoning { ms, .. }) = self
+            .segments
+            .iter_mut()
+            .rev()
+            .find(|segment| matches!(segment, StreamSegment::Reasoning { .. }))
+        {
+            *ms = Some(now.saturating_sub(start));
+        }
+    }
+
     fn append_segment(&mut self, kind: SegmentKind, text: &str, agent: Option<&str>) {
         if text.is_empty() {
             return;
         }
         if let Some(last) = self.segments.last_mut() {
             match (last, kind) {
-                (StreamSegment::Reasoning { text: t, agent: a }, SegmentKind::Reasoning)
+                (
+                    StreamSegment::Reasoning {
+                        text: t, agent: a, ..
+                    },
+                    SegmentKind::Reasoning,
+                )
                 | (StreamSegment::Text { text: t, agent: a }, SegmentKind::Text) => {
                     t.push_str(text);
                     if let Some(agent) = agent {
@@ -306,6 +341,7 @@ impl StreamAccum {
             SegmentKind::Reasoning => StreamSegment::Reasoning {
                 text: text.to_string(),
                 agent,
+                ms: None,
             },
             SegmentKind::Text => StreamSegment::Text {
                 text: text.to_string(),
@@ -354,6 +390,7 @@ impl StreamAccum {
     pub fn reset(&mut self) {
         self.text.clear();
         self.reasoning.clear();
+        self.reasoning_since = None;
         self.agent.clear();
         self.segments.clear();
         self.tool_events.clear();
@@ -408,9 +445,15 @@ impl StreamAccum {
         {
             self.status = None;
         }
+        if delta.kind != "reasoning" {
+            self.close_reasoning(now);
+        }
         match delta.kind.as_str() {
             "reasoning" => {
                 self.retry = None;
+                if self.reasoning_since.is_none() {
+                    self.reasoning_since = Some(now);
+                }
                 self.reasoning.push_str(&delta.text);
                 self.append_segment(SegmentKind::Reasoning, &delta.text, delta.agent.as_deref());
             }
@@ -731,10 +774,13 @@ pub fn legacy_child_refs(text: &str) -> Vec<ChildRef> {
 /// Serialize one segment back to the persisted `liveTimeline` shape.
 pub fn segment_to_json(segment: &StreamSegment) -> Value {
     match segment {
-        StreamSegment::Reasoning { text, agent } => {
+        StreamSegment::Reasoning { text, agent, ms } => {
             let mut v = json!({"type": "reasoning", "text": text});
             if let Some(agent) = agent {
                 v["agent"] = json!(agent);
+            }
+            if let Some(ms) = ms {
+                v["ms"] = json!(ms);
             }
             v
         }
@@ -817,7 +863,11 @@ pub fn parse_segments(v: &Value) -> Vec<StreamSegment> {
                     .map(ToString::to_string);
                 segments.push(
                     if row.get("type").and_then(Value::as_str) == Some("reasoning") {
-                        StreamSegment::Reasoning { text, agent }
+                        StreamSegment::Reasoning {
+                            text,
+                            agent,
+                            ms: row.get("ms").and_then(Value::as_u64),
+                        }
                     } else {
                         StreamSegment::Text { text, agent }
                     },
@@ -1030,6 +1080,39 @@ mod tests {
         assert_eq!(refs[0].chat_id, "c1");
         assert_eq!(refs[0].job_id.as_deref(), Some("del-1"));
         assert_eq!(refs[1].chat_id, "c2");
+    }
+
+    #[test]
+    fn thought_duration_is_stamped_and_persisted() {
+        let mut acc = StreamAccum::default();
+        let mut rate = RateAccum::default();
+        acc.apply(
+            &mut rate,
+            &Delta {
+                kind: "reasoning".into(),
+                text: "weigh the options".into(),
+                ..Delta::default()
+            },
+            1_000,
+        );
+        acc.apply(
+            &mut rate,
+            &Delta {
+                kind: "text".into(),
+                text: "answer".into(),
+                ..Delta::default()
+            },
+            4_250,
+        );
+        let StreamSegment::Reasoning { ms, .. } = &acc.segments[0] else {
+            panic!("first segment is the thought");
+        };
+        assert_eq!(*ms, Some(3_250));
+        let json = segment_to_json(&acc.segments[0]);
+        assert_eq!(json["ms"], serde_json::json!(3_250));
+        let persisted =
+            serde_json::Value::Array(acc.segments.iter().map(segment_to_json).collect());
+        assert_eq!(parse_segments(&persisted), acc.segments);
     }
 
     #[test]

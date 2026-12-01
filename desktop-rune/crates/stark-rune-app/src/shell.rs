@@ -2169,6 +2169,13 @@ pub fn shell_view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
             h,
         ));
     }
+    if s.canvas.projects.show_trash {
+        root = root.child(crate::projects::trash_sheet::<ShellState>(
+            &s.canvas.projects,
+            w,
+            h,
+        ));
+    }
     if s.settings.open {
         root = root.child(crate::settings::settings_sheet::<ShellState>(
             &s.settings,
@@ -3491,6 +3498,16 @@ fn poll_memory(s: &mut ShellState, clock: f64) -> bool {
 /// with the board via [`poll_projects_state`] — one drain path everywhere.
 fn poll_projects(s: &mut ShellState, clock: f64) -> bool {
     let mut changed = poll_projects_state(&mut s.canvas.projects, clock);
+    // One trash load when the Group rail is first shown, so the footer count
+    // is real without polling the trash endpoint every 15s.
+    if s.canvas.projects.auto
+        && s.canvas.rail == RailTab::Group
+        && !s.canvas.projects.trash_loaded
+        && s.canvas.projects.trash_inbox.is_none()
+    {
+        crate::projects::refresh_trash(&mut s.canvas.projects);
+        changed = true;
+    }
     changed |= apply_created_project(s);
     changed |= resolve_pending_group(s);
     changed |= s.canvas.projects.group.poll(clock);
@@ -6050,6 +6067,7 @@ mod tests {
         state.canvas.projects.host = "127.0.0.1".to_string();
         state.canvas.projects.port = port;
         state.canvas.projects.auto = false;
+        state.canvas.projects.trash_loaded = true;
         state.canvas.rail = RailTab::Group;
         let mut rt = Runtime::new(state, shell_view, (1280.0, 900.0), env);
         rt.frame(0.0);
@@ -6075,10 +6093,148 @@ mod tests {
         for key in [
             "side-projects-p1-title",
             "side-projects-p1-bar",
+            "side-projects-p1-status",
             "side-projects-p2-title",
         ] {
             assert!(rt.find(key).is_some(), "{key} mounted");
         }
+    }
+
+    #[test]
+    fn projects_sidebar_redesign_exposes_header_empty_and_trash() {
+        let env = Env::new(true, 1.0);
+        let mut state = ShellState::default();
+        state.canvas.rail = RailTab::Group;
+        state.canvas.projects.auto = false;
+        state.canvas.projects.trash_loaded = true;
+        let mut rt = Runtime::new(state, shell_view, (1280.0, 900.0), env);
+        rt.frame(0.0);
+        for key in [
+            "side-projects-icon",
+            "side-projects-title",
+            "side-projects-count",
+            "side-projects-scope",
+            "side-projects-refresh",
+            "side-projects-refresh-icon",
+            "side-projects-new",
+            "side-projects-empty",
+            "side-projects-empty-icon",
+            "side-projects-trash-open",
+        ] {
+            assert!(rt.find(key).is_some(), "{key} mounted");
+        }
+        // The old subtitle, sticky toast and inline Trash block are gone.
+        assert!(rt.find("side-projects-trash-toggle").is_none());
+        assert!(rt.find("side-projects-toast").is_none());
+        let (_, footer_y) = rt.find("side-projects-trash-open").expect("trash footer");
+        assert!(
+            footer_y > 800.0,
+            "the Trash footer should be pinned to the bottom, got y={footer_y}"
+        );
+    }
+
+    #[test]
+    fn projects_sidebar_header_and_footer_fit_the_rail() {
+        let env = Env::new(true, 1.0);
+        let mut state = ShellState::default();
+        state.canvas.rail = RailTab::Group;
+        state.canvas.projects.auto = false;
+        state.canvas.projects.trash_loaded = true;
+        state.canvas.projects.scoped = true;
+        state.mobile_panel_open = true;
+        let mut rt = Runtime::new(state, shell_view, (240.0, 720.0), env);
+        rt.frame(0.0);
+        let panel = rt.presented("side-drawer").expect("drawer").0;
+        for key in ["side-projects-refresh", "side-projects-trash-open"] {
+            let rect = rt.presented(key).unwrap_or_else(|| panic!("{key}")).0;
+            assert!(
+                rect[0] >= panel[0] - 0.5 && rect[0] + rect[2] <= panel[0] + panel[2] + 0.5,
+                "{key} escapes the rail: {rect:?} vs {panel:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn projects_trash_footer_opens_the_sheet() {
+        let env = Env::new(true, 1.0);
+        let mut state = ShellState::default();
+        state.canvas.rail = RailTab::Group;
+        state.canvas.projects.auto = false;
+        state.canvas.projects.trash_loaded = true;
+        // Keep the test hermetic: the footer requests trash on open.
+        state.canvas.projects.host = "127.0.0.1".to_string();
+        state.canvas.projects.port = 1;
+        let mut rt = Runtime::new(state, shell_view, (1280.0, 900.0), env);
+        rt.frame(0.0);
+        let (x, y) = rt.find("side-projects-trash-open").expect("trash footer");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(rt.state.canvas.projects.show_trash);
+        assert!(rt.find("projects-trash-card").is_some());
+        assert!(rt.find("projects-trash-empty").is_some());
+    }
+
+    #[test]
+    fn projects_trash_sheet_shows_loading_before_first_load() {
+        let env = Env::new(true, 1.0);
+        let mut state = ShellState::default();
+        state.canvas.rail = RailTab::Group;
+        state.canvas.projects.auto = false;
+        state.canvas.projects.show_trash = true;
+        let mut rt = Runtime::new(state, shell_view, (1280.0, 900.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("projects-trash-loading").is_some());
+        assert!(rt.find("projects-trash-empty").is_none());
+    }
+
+    #[test]
+    fn projects_trash_sheet_lists_items_and_closes() {
+        let env = Env::new(true, 1.0);
+        let mut state = ShellState::default();
+        state.canvas.rail = RailTab::Group;
+        state.canvas.projects.auto = false;
+        state.canvas.projects.trash_loaded = true;
+        state.canvas.projects.show_trash = true;
+        state.canvas.projects.trash = vec![crate::projects::TrashProject {
+            folder: "deleted-folder".to_string(),
+            id: "p-old".to_string(),
+            title: "Old project".to_string(),
+            deleted_at: None,
+            workspace_path: "C:/work/old".to_string(),
+        }];
+        let mut rt = Runtime::new(state, shell_view, (1280.0, 900.0), env);
+        rt.frame(0.0);
+        for key in [
+            "projects-trash-card",
+            "projects-trash-title",
+            "projects-trash-count",
+            "projects-trash-item-deleted-folder-row",
+            "projects-trash-item-deleted-folder-restore",
+            "projects-trash-item-deleted-folder-delete",
+        ] {
+            assert!(rt.find(key).is_some(), "{key} mounted");
+        }
+        assert!(
+            rt.presented_focus_key()
+                .is_some_and(|key| key.starts_with("projects-trash")),
+            "focus should enter the sheet, got {:?}",
+            rt.presented_focus_key()
+        );
+        let (x, y) = rt.find("projects-trash-close").expect("close");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(!rt.state.canvas.projects.show_trash);
+        assert!(rt.find("projects-trash-card").is_none());
+
+        // The backdrop dismisses too, like the New project dialog.
+        rt.update(|s, _| s.canvas.projects.show_trash = true);
+        rt.frame(0.0);
+        rt.pointer_down(10.0, 10.0);
+        rt.pointer_up(10.0, 10.0);
+        rt.frame(0.0);
+        assert!(!rt.state.canvas.projects.show_trash);
     }
 
     #[test]

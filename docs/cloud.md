@@ -71,7 +71,8 @@ sender view: queued | preparing | uploading | staged | failed |
 over. `failed` keeps the error on the handoff and can be retried with
 `POST /api/cloud/handoffs/{id}/retry` once the target/token is fixed.
 `remote_state` on the sender carries the receiver's live state; `returned` is
-set after a pull.
+set after a pull. The local handoff outbox keeps the newest 12 packages and
+removes older zips automatically.
 
 Whole-workspace sends (`chat_id` and `group_id` omitted) package every chat in
 the workspace. A chat or workspace send is refused while one of its chats is
@@ -183,6 +184,11 @@ in the local `servers.json` preferences (never exported).
 - **Cloud panel** — connection card, one-click send for the current chat,
   workspace, or group, active handoffs, and recent history. Setup, workspace /
   chat / group picking, and handoff details live in wide sheets.
+- **One-click handoff** — a chat card’s menu and the command palette both offer
+  `Send current chat to cloud`; the send runs as soon as the cloud board is
+  available.
+- **Cloud activity** — filters for `All`, `Active`, `Needs attention`, and
+  `Returned`, with counts and per-handoff details.
 - **Return** — the handoff detail sheet offers `Bring back` and `Replace local`
   for chats; returned workspaces expose their review branch and path.
 - **Open on cloud** — adds/updates a `Cloud <host>` server profile with the

@@ -36,6 +36,7 @@ pub enum PaletteAction {
     OpenTerminal,
     OpenBrowser,
     SwitchServer,
+    SendChatToCloud,
     NextSession,
     PreviousSession,
     CloseSession,

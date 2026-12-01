@@ -415,6 +415,27 @@ pub enum CloudKind {
     Group,
 }
 
+/// Filter chips in the Cloud activity sheet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CloudActivityFilter {
+    #[default]
+    All,
+    Active,
+    Attention,
+    Returned,
+}
+
+impl CloudActivityFilter {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Active => "Active",
+            Self::Attention => "Needs attention",
+            Self::Returned => "Returned",
+        }
+    }
+}
+
 /// Where a handoff should open after switching to the cloud backend.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct CloudOpen {
@@ -553,6 +574,7 @@ pub struct CloudState {
     pub auto: bool,
     pub settings_open: bool,
     pub activity_open: bool,
+    pub activity_filter: CloudActivityFilter,
     pub picker_open: bool,
     pub picker_search: TextEdit,
     pub selected_handoff: Option<String>,
@@ -573,6 +595,8 @@ pub struct CloudState {
     pub retrying: Option<String>,
     pub pending_connect: Option<(CloudConnect, CloudOpen)>,
     pub requested_open: Option<CloudOpen>,
+    /// A chat action asked to send before the cloud board finished loading.
+    pub pending_send: Option<(String, String)>,
     pub inbox: Option<std::sync::mpsc::Receiver<CloudMsg>>,
     agent_tx: Option<std::sync::mpsc::Sender<CloudMsg>>,
 }
@@ -629,6 +653,7 @@ impl Clone for CloudState {
             auto: self.auto,
             settings_open: self.settings_open,
             activity_open: self.activity_open,
+            activity_filter: self.activity_filter,
             picker_open: self.picker_open,
             picker_search: self.picker_search.clone(),
             selected_handoff: self.selected_handoff.clone(),
@@ -649,6 +674,7 @@ impl Clone for CloudState {
             retrying: self.retrying.clone(),
             pending_connect: self.pending_connect.clone(),
             requested_open: self.requested_open.clone(),
+            pending_send: self.pending_send.clone(),
             inbox: None,
             agent_tx: None,
         }
@@ -689,6 +715,7 @@ impl Default for CloudState {
             auto: true,
             settings_open: false,
             activity_open: false,
+            activity_filter: CloudActivityFilter::All,
             picker_open: false,
             picker_search: TextEdit::new(""),
             selected_handoff: None,
@@ -709,6 +736,7 @@ impl Default for CloudState {
             retrying: None,
             pending_connect: None,
             requested_open: None,
+            pending_send: None,
             inbox: None,
             agent_tx: None,
         }
@@ -1323,6 +1351,27 @@ pub fn take_panel_request() -> Option<(String, String)> {
         .take()
 }
 
+fn send_queue() -> &'static std::sync::Mutex<Option<(String, String)>> {
+    static QUEUE: std::sync::OnceLock<std::sync::Mutex<Option<(String, String)>>> =
+        std::sync::OnceLock::new();
+    QUEUE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// One-click handoff requested from a chat card or the command palette.
+pub fn request_cloud_send(workspace_id: &str, chat_id: &str) {
+    *send_queue()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) =
+        Some((workspace_id.to_string(), chat_id.to_string()));
+}
+
+pub fn take_cloud_send() -> Option<(String, String)> {
+    send_queue()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take()
+}
+
 fn group_panel_queue() -> &'static std::sync::Mutex<Option<String>> {
     static QUEUE: std::sync::OnceLock<std::sync::Mutex<Option<String>>> =
         std::sync::OnceLock::new();
@@ -1571,6 +1620,23 @@ pub fn poll_cloud_state(s: &mut CloudState, clock: f64) -> bool {
                     }
                 }
                 s.error = None;
+                if let Some((workspace_id, chat_id)) = s.pending_send.clone() {
+                    if crate::transport::is_remote_backend() {
+                        s.pending_send = None;
+                        s.error =
+                            Some("Return to local before sending another handoff.".to_string());
+                    } else if s.status.as_ref().is_some_and(|status| status.configured) {
+                        s.pending_send = None;
+                        s.workspace_id = workspace_id;
+                        s.chat_id = chat_id;
+                        s.kind = CloudKind::Chat;
+                        s.task_edit = TextEdit::new("");
+                        send_cloud(s);
+                    } else if s.status.is_some() {
+                        s.pending_send = None;
+                        s.settings_open = true;
+                    }
+                }
                 s.board_loading = false;
                 s.board_loading_since = 0.0;
                 s.last_ok = clock;
@@ -1578,6 +1644,9 @@ pub fn poll_cloud_state(s: &mut CloudState, clock: f64) -> bool {
             }
             CloudMsg::Board(Err(message)) => {
                 s.error = Some(message);
+                if s.pending_send.take().is_some() {
+                    s.settings_open = true;
+                }
                 s.board_loading = false;
                 s.board_loading_since = 0.0;
                 changed = true;
@@ -2313,7 +2382,10 @@ fn scope_button<S: CloudHost + 'static>(
         .radius(7.0)
         .role("button")
         .focusable(true)
-        .label(label.to_string())
+        .label(format!(
+            "{label}{}",
+            if selected { " (selected)" } else { "" }
+        ))
         .on_press_enter(move |s: &mut S| {
             let c = s.cloud_mut();
             c.kind = kind;
@@ -2405,7 +2477,10 @@ fn picker_row<S: CloudHost + 'static>(
         .border_layout()
         .role("button")
         .focusable(true)
-        .label(title.clone())
+        .label(format!(
+            "{title}{}",
+            if selected { " (selected)" } else { "" }
+        ))
         .hover(ink("#ffffff0a"))
         .on_press_enter(move |s: &mut S| {
             let c = s.cloud_mut();
@@ -2575,6 +2650,7 @@ fn quick_send<S: CloudHost + 'static>(s: &CloudState) -> El {
                 "#00000000"
             }))
             .role("switch")
+            .checked(s.start_after && start_available)
             .focusable(start_available)
             .label(if s.kind == CloudKind::Group {
                 "Resume the cloud board after import"
@@ -3096,6 +3172,7 @@ pub fn cloud_view<S: CloudHost + 'static>(s: &CloudState) -> El {
         body = body.child(
             text(format!("Live status: {error}"))
                 .key("cloud-sync-error")
+                .role("status")
                 .wrap()
                 .font(rune::tok::TextStyle::new(8.5, 400.0))
                 .color(ink("#fbbf24")),
@@ -3145,6 +3222,9 @@ fn sheet_backdrop<S: CloudHost + 'static>(close: impl Fn(&mut S) + 'static) -> E
         })
         .backdrop_blur(10.0)
         .transition(crate::motion::backdrop_enter())
+        .role("button")
+        .focusable(true)
+        .label("Close dialog")
         .on_press_enter(close)
 }
 
@@ -3616,6 +3696,8 @@ fn handoff_detail<S: CloudHost + 'static>(s: &CloudState, h: &CloudHandoff) -> E
         body = body.child(
             text(note.clone())
                 .key("cloud-pull-notice")
+                .role("status")
+                .live_region(rune::LiveRegion::Polite)
                 .wrap()
                 .font(rune::tok::TextStyle::new(9.0, 400.0))
                 .color(ink("#6ee7b7")),
@@ -3860,6 +3942,52 @@ fn handoff_detail<S: CloudHost + 'static>(s: &CloudState, h: &CloudHandoff) -> E
     body
 }
 
+fn filter_matches(filter: CloudActivityFilter, handoff: &CloudHandoff) -> bool {
+    match filter {
+        CloudActivityFilter::All => true,
+        CloudActivityFilter::Active => handoff.is_active(),
+        CloudActivityFilter::Attention => handoff.needs_attention(),
+        CloudActivityFilter::Returned => !handoff.pulled_at.is_empty(),
+    }
+}
+
+fn activity_filter_chip<S: CloudHost + 'static>(
+    s: &CloudState,
+    filter: CloudActivityFilter,
+    key: &str,
+) -> El {
+    let selected = s.activity_filter == filter;
+    let count = s
+        .handoffs
+        .iter()
+        .filter(|handoff| filter_matches(filter, handoff))
+        .count();
+    let label = if filter == CloudActivityFilter::All {
+        filter.label().to_string()
+    } else {
+        format!("{} {count}", filter.label())
+    };
+    text(label.clone())
+        .key(key.to_string())
+        .role("tab")
+        .focusable(true)
+        .label(format!(
+            "Filter cloud activity: {label}{}",
+            if selected { " (selected)" } else { "" }
+        ))
+        .px(7.0)
+        .py(4.0)
+        .radius(6.0)
+        .font(rune::tok::TextStyle::new(9.0, 550.0))
+        .fill(ink(if selected { "#ffffff14" } else { "#00000000" }))
+        .border(1.0, ink(if selected { "#ffffff1f" } else { "#00000000" }))
+        .border_layout()
+        .color(ink(if selected { "#f4f4f5" } else { "#71717a" }))
+        .on_press_enter(move |s: &mut S| {
+            s.cloud_mut().activity_filter = filter;
+        })
+}
+
 fn fact_row(label: &str, value: String) -> El {
     row()
         .w_full()
@@ -3896,33 +4024,76 @@ pub fn cloud_activity_sheet<S: CloudHost + 'static>(s: &CloudState, width: f32, 
             );
         }
     } else {
+        let filtered_count = s
+            .handoffs
+            .iter()
+            .filter(|handoff| filter_matches(s.activity_filter, handoff))
+            .count();
         body = body.child(
             row()
+                .key("cloud-activity-filters")
                 .w_full()
                 .items_center()
-                .gap(6.0)
-                .child(section_text("All handoffs"))
+                .gap(2.0)
+                .child(activity_filter_chip::<S>(
+                    s,
+                    CloudActivityFilter::All,
+                    "cloud-filter-all",
+                ))
+                .child(activity_filter_chip::<S>(
+                    s,
+                    CloudActivityFilter::Active,
+                    "cloud-filter-active",
+                ))
+                .child(activity_filter_chip::<S>(
+                    s,
+                    CloudActivityFilter::Attention,
+                    "cloud-filter-attention",
+                ))
+                .child(activity_filter_chip::<S>(
+                    s,
+                    CloudActivityFilter::Returned,
+                    "cloud-filter-returned",
+                ))
                 .child(rune::el().grow(1.0))
                 .child(
-                    text(s.handoffs.len().to_string())
+                    text(format!("{filtered_count} / {}", s.handoffs.len()))
+                        .key("cloud-filter-count")
                         .font(rune::tok::TextStyle::new(9.0, 500.0))
                         .color(ink("#71717a")),
                 ),
         );
-        let active: Vec<&CloudHandoff> = s.handoffs.iter().filter(|h| h.is_active()).collect();
-        let recent: Vec<&CloudHandoff> = s.handoffs.iter().filter(|h| !h.is_active()).collect();
-        if active.is_empty() && recent.is_empty() {
+        let active: Vec<&CloudHandoff> = s
+            .handoffs
+            .iter()
+            .filter(|handoff| s.activity_filter == CloudActivityFilter::All && handoff.is_active())
+            .collect();
+        let recent: Vec<&CloudHandoff> = s
+            .handoffs
+            .iter()
+            .filter(|handoff| match s.activity_filter {
+                CloudActivityFilter::All => !handoff.is_active(),
+                filter => filter_matches(filter, handoff),
+            })
+            .collect();
+        let empty = active.is_empty() && recent.is_empty();
+        if empty {
             body = body.child(
                 col()
+                    .key("cloud-activity-empty")
                     .w_full()
                     .items_center()
                     .gap(5.0)
                     .py(20.0)
                     .child(icon_el(24.0, crate::icons::cloud(24.0, ink("#3f3f46"))))
                     .child(
-                        text("No cloud activity yet".to_string())
-                            .font(rune::tok::TextStyle::new(10.5, 600.0))
-                            .color(ink("#a1a1aa")),
+                        text(if s.handoffs.is_empty() {
+                            "No cloud activity yet".to_string()
+                        } else {
+                            "No handoffs in this filter".to_string()
+                        })
+                        .font(rune::tok::TextStyle::new(10.5, 600.0))
+                        .color(ink("#a1a1aa")),
                     )
                     .child(
                         text("Your handoffs will appear here.".to_string())
@@ -3931,14 +4102,21 @@ pub fn cloud_activity_sheet<S: CloudHost + 'static>(s: &CloudState, width: f32, 
                     ),
             );
         }
-        if !active.is_empty() {
-            body = body.child(section_text("Active"));
-            for handoff in active {
-                body = body.child(handoff_card::<S>(s, handoff));
+        if s.activity_filter == CloudActivityFilter::All {
+            if !active.is_empty() {
+                body = body.child(section_text("Active"));
+                for handoff in active {
+                    body = body.child(handoff_card::<S>(s, handoff));
+                }
             }
-        }
-        if !recent.is_empty() {
-            body = body.child(section_text("Recent"));
+            if !recent.is_empty() {
+                body = body.child(section_text("Recent"));
+                for handoff in recent {
+                    body = body.child(handoff_card::<S>(s, handoff));
+                }
+            }
+        } else if !empty {
+            body = body.child(section_text(s.activity_filter.label()));
             for handoff in recent {
                 body = body.child(handoff_card::<S>(s, handoff));
             }
@@ -4322,6 +4500,66 @@ mod tests {
         assert!(s.active.is_some(), "active run did not load");
         assert!(s.status.is_some(), "status did not load");
         assert!(!s.loading && !s.board_loading);
+    }
+
+    #[test]
+    fn activity_sheet_offers_filters_and_narrows_the_list() {
+        struct T {
+            cloud: CloudState,
+        }
+        impl CloudHost for T {
+            fn cloud_mut(&mut self) -> &mut CloudState {
+                &mut self.cloud
+            }
+        }
+        let env = rune::Env::new(true, 1.0);
+        let cloud = CloudState {
+            handoffs: vec![
+                CloudHandoff {
+                    id: "running".to_string(),
+                    status: "sent".to_string(),
+                    remote_state: "running".to_string(),
+                    remote_run: true,
+                    ..CloudHandoff::default()
+                },
+                CloudHandoff {
+                    id: "failed".to_string(),
+                    status: "failed".to_string(),
+                    ..CloudHandoff::default()
+                },
+                CloudHandoff {
+                    id: "returned".to_string(),
+                    status: "sent".to_string(),
+                    pulled_at: "2026-12-02T00:00:00Z".to_string(),
+                    ..CloudHandoff::default()
+                },
+            ],
+            ..CloudState::default()
+        };
+        let mut rt = rune::Runtime::new(
+            T { cloud },
+            |s: &T, _: &mut rune::Cx<T>| cloud_activity_sheet::<T>(&s.cloud, 1280.0, 900.0),
+            (1280.0, 900.0),
+            env,
+        );
+        rt.frame(0.0);
+        for key in [
+            "cloud-filter-all",
+            "cloud-filter-active",
+            "cloud-filter-attention",
+            "cloud-filter-returned",
+        ] {
+            assert!(rt.find(key).is_some(), "{key} mounted");
+        }
+        rt.update(|s, _| s.cloud.activity_filter = CloudActivityFilter::Attention);
+        rt.frame(0.0);
+        assert!(rt.find("cloud-handoff-failed").is_some());
+        assert!(rt.find("cloud-handoff-running").is_none());
+        assert!(rt.find("cloud-handoff-returned").is_none());
+        rt.update(|s, _| s.cloud.activity_filter = CloudActivityFilter::Returned);
+        rt.frame(0.0);
+        assert!(rt.find("cloud-handoff-returned").is_some());
+        assert!(rt.find("cloud-handoff-failed").is_none());
     }
 
     #[test]

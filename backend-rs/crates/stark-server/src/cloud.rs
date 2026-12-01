@@ -29,6 +29,7 @@ pub const HANDOFF_FORMAT: u32 = 2;
 const MAX_PACKAGE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_WORKSPACE_TRANSFER_BYTES: u64 = 96 * 1024 * 1024;
 const MAX_CHATS: usize = 300;
+const MAX_OUT_PACKAGES: usize = 12;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CloudHandoff {
@@ -129,6 +130,36 @@ fn secret_path(harness_root: &Path) -> PathBuf {
         .join(".deep_agents")
         .join("secrets")
         .join("cloud.json")
+}
+
+/// Keep the handoff outbox bounded. Sends and returns can create large zips;
+/// old ones are only useful for diagnostics or retry, so retain the newest
+/// dozen and remove the rest.
+fn prune_out_packages(harness_root: &Path) {
+    let dir = cloud_dir(harness_root).join("out");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let mut files: Vec<(std::time::SystemTime, String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !path.is_file() {
+                return None;
+            }
+            let modified = entry
+                .metadata()
+                .ok()
+                .and_then(|meta| meta.modified().ok())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            let name = entry.file_name().to_string_lossy().to_string();
+            Some((modified, name, path))
+        })
+        .collect();
+    files.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| right.1.cmp(&left.1)));
+    for (_, _, path) in files.into_iter().skip(MAX_OUT_PACKAGES) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 fn tmp_dir(harness_root: &Path, id: &str) -> PathBuf {
@@ -970,6 +1001,7 @@ async fn run_handoff_job(job: HandoffJob) -> Result<(), String> {
 
     if target(&job.harness_root).is_none() {
         resume_local_group_if_needed(&job).await;
+        prune_out_packages(&job.harness_root);
         return Ok(());
     }
     match push_package(&job.harness_root, &package_path).await {
@@ -1016,6 +1048,7 @@ async fn run_handoff_job(job: HandoffJob) -> Result<(), String> {
             })?;
         }
     }
+    prune_out_packages(&job.harness_root);
     Ok(())
 }
 
@@ -1703,7 +1736,7 @@ pub async fn retry_handoff(harness_root: &Path, id: &str) -> Result<CloudHandoff
         handoff.status = "sending".to_string();
         handoff.error = None;
     })?;
-    match push_package(harness_root, &package).await {
+    let result = match push_package(harness_root, &package).await {
         Ok(remote) => {
             let updated = update_handoff(harness_root, id, |handoff| {
                 handoff.status = "sent".to_string();
@@ -1735,7 +1768,9 @@ pub async fn retry_handoff(harness_root: &Path, id: &str) -> Result<CloudHandoff
             })?;
             Ok(updated)
         }
-    }
+    };
+    prune_out_packages(harness_root);
+    result
 }
 
 // ---------------------------------------------------------------------------
@@ -3101,6 +3136,19 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].branch, "cloud/demo-abc");
         assert_eq!(loaded[0].kind, "chat");
+    }
+
+    #[test]
+    fn outbox_keeps_only_the_newest_dozen_packages() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = cloud_dir(dir.path()).join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        for index in 0..15 {
+            std::fs::write(out.join(format!("handoff-{index}.zip")), b"zip").unwrap();
+        }
+        prune_out_packages(dir.path());
+        let count = std::fs::read_dir(&out).unwrap().flatten().count();
+        assert_eq!(count, MAX_OUT_PACKAGES);
     }
 
     #[test]

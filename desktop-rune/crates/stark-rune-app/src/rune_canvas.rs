@@ -3611,7 +3611,7 @@ pub fn card_menu_overlay<S: CanvasHost + 'static>(s: &CanvasState) -> Option<El>
     let vw = s.view_w.max(1.0);
     let vh = s.view_h.max(1.0);
     let menu_w = 220.0;
-    let menu_h = if menu.renaming { 150.0 } else { 110.0 };
+    let menu_h = if menu.renaming { 150.0 } else { 142.0 };
     let sx = card.x * k + s.cam.x;
     let sy = card.y * k + s.cam.y;
     let x = (sx + w * k - menu_w - 10.0).clamp(8.0, (vw - menu_w - 8.0).max(8.0));
@@ -3729,6 +3729,55 @@ pub fn card_menu_overlay<S: CanvasHost + 'static>(s: &CanvasState) -> Option<El>
                         .group_color(ink("#ffffff")),
                 ),
         );
+    }
+    if !crate::transport::is_remote_backend() && matches!(&card.item, MapCardItem::Chat) {
+        if let Some((workspace_id, chat_id)) = card
+            .id
+            .strip_prefix("chat:")
+            .and_then(|key| key.split_once(':'))
+        {
+            let workspace_id = workspace_id.to_string();
+            let chat_id = chat_id.to_string();
+            let close_id = card_id.clone();
+            panel = panel.child(
+                row()
+                    .key(format!("{card_id}-cardmenu-cloud"))
+                    .w_full()
+                    .items_center()
+                    .gap(8.0)
+                    .radius(6.0)
+                    .px(8.0)
+                    .py(6.0)
+                    .role("button")
+                    .focusable(true)
+                    .label(format!("Send {} to cloud", card.title))
+                    .hover(ink("#ffffff0a"))
+                    .hover_group()
+                    .on_press_enter(move |s: &mut S| {
+                        crate::cloud::request_cloud_send(&workspace_id, &chat_id);
+                        let closes = s
+                            .canvas_mut()
+                            .card_menu
+                            .as_ref()
+                            .is_some_and(|menu| menu.card_id == close_id);
+                        if closes {
+                            s.canvas_mut().card_menu = None;
+                        }
+                    })
+                    .child(
+                        rune::el()
+                            .size(12.0, 12.0)
+                            .inert()
+                            .shape(crate::icons::cloud(12.0, ink("#a1a1aa"))),
+                    )
+                    .child(
+                        text("Send to cloud".to_string())
+                            .font(rune::tok::TextStyle::new(11.0, 500.0))
+                            .color(ink("#d4d4d8"))
+                            .group_color(ink("#ffffff")),
+                    ),
+            );
+        }
     }
     let delete_label = if confirming {
         "Click again to delete".to_string()
@@ -7655,7 +7704,9 @@ mod tests {
     }
 
     #[test]
-    fn card_menu_mounts_rename_and_delete() {
+    fn card_menu_mounts_cloud_rename_and_delete() {
+        let _guard = crate::transport::test_backend_lock();
+        crate::transport::set_remote_backend(false);
         fn menu_only(s: &CanvasState, _: &mut rune::Cx<CanvasState>) -> El {
             col()
                 .key("menu-test-root")
@@ -7679,6 +7730,7 @@ mod tests {
             .is_some_and(|m| m.card_id == card));
         for key in [
             format!("{card}-cardmenu"),
+            format!("{card}-cardmenu-cloud"),
             format!("{card}-cardmenu-rename"),
             format!("{card}-cardmenu-delete"),
         ] {

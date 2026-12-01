@@ -633,6 +633,15 @@ impl PaletteHost for ShellState {
             .subtitle("Switch the side panel to cloud handoffs")
             .keywords("remote handoff"),
             PaletteEntry::new(
+                "command:send-cloud",
+                "Send current chat to cloud",
+                "Actions",
+                PaletteIcon::Cloud,
+                PaletteAction::SendChatToCloud,
+            )
+            .subtitle("Hand off the active chat to the VPS")
+            .keywords("cloud send handoff upload vps remote"),
+            PaletteEntry::new(
                 "command:rail-memory",
                 "Memory",
                 "Actions",
@@ -829,6 +838,24 @@ impl PaletteHost for ShellState {
             }
             PaletteAction::SwitchServer => {
                 crate::servers::open_servers(&mut self.servers);
+            }
+            PaletteAction::SendChatToCloud => {
+                let thread = self.canvas.sheet_thread().unwrap_or(&self.transcript);
+                let workspace_id = thread.workspace_id.clone();
+                let chat_id = thread.chat_id.clone();
+                if workspace_id.is_empty() || chat_id.is_empty() {
+                    self.cloud.error =
+                        Some("Open a chat before sending it to the cloud.".to_string());
+                    self.canvas.rail = RailTab::Cloud;
+                    self.panel_open = true;
+                } else if crate::transport::is_remote_backend() {
+                    self.cloud.error =
+                        Some("Return to local before sending another handoff.".to_string());
+                    self.canvas.rail = RailTab::Cloud;
+                    self.panel_open = true;
+                } else {
+                    crate::cloud::request_cloud_send(&workspace_id, &chat_id);
+                }
             }
             PaletteAction::NextSession => cycle_session(self, 1),
             PaletteAction::PreviousSession => cycle_session(self, -1),
@@ -2894,6 +2921,32 @@ pub fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
         s.panel_open = true;
         crate::cloud::refresh_cloud(&mut s.cloud);
         crate::cloud::refresh_board(&mut s.cloud);
+        changed = true;
+    }
+    if let Some((workspace_id, chat_id)) = crate::cloud::take_cloud_send() {
+        s.cloud.workspace_id = workspace_id;
+        s.cloud.chat_id = chat_id;
+        s.cloud.kind = crate::cloud::CloudKind::Chat;
+        s.cloud.task_edit = rune::TextEdit::new("");
+        s.canvas.rail = RailTab::Cloud;
+        s.panel_open = true;
+        if crate::transport::is_remote_backend() {
+            s.cloud.error = Some("Return to local before sending another handoff.".to_string());
+        } else if s
+            .cloud
+            .status
+            .as_ref()
+            .is_some_and(|status| status.configured)
+        {
+            crate::cloud::send_cloud(&mut s.cloud);
+        } else if s.cloud.status.is_none() {
+            s.cloud.pending_send = Some((s.cloud.workspace_id.clone(), s.cloud.chat_id.clone()));
+            s.cloud.notice = Some("Checking the cloud connection…".to_string());
+            crate::cloud::refresh_cloud(&mut s.cloud);
+            crate::cloud::refresh_board(&mut s.cloud);
+        } else {
+            s.cloud.settings_open = true;
+        }
         changed = true;
     }
     if let Some(group_id) = crate::cloud::take_group_request() {
@@ -5283,6 +5336,20 @@ mod tests {
         ] {
             assert!(rt.find(key).is_some(), "{key} mounted");
         }
+    }
+
+    #[test]
+    fn palette_offers_a_one_click_chat_cloud_handoff() {
+        let _guard = crate::transport::test_backend_lock();
+        crate::transport::set_remote_backend(false);
+        let state = ShellState::default();
+        let entries = state.palette_entries();
+        let entry = entries
+            .iter()
+            .find(|entry| entry.action == PaletteAction::SendChatToCloud)
+            .expect("send-to-cloud command");
+        assert_eq!(entry.title, "Send current chat to cloud");
+        assert!(entry.keywords.contains("cloud"));
     }
 
     #[test]

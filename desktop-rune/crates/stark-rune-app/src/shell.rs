@@ -4933,8 +4933,10 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
             // Serve the active read and the board status read; anything else
-            // gets an empty handoffs-shaped 404 (best-effort pickers).
-            for _ in 0..4 {
+            // gets an empty body (best-effort pickers). Extra slots keep this
+            // stable when a panel request left by a parallel test triggers a
+            // second board refresh.
+            for _ in 0..32 {
                 let (mut sock, _) = match listener.accept() {
                     Ok(pair) => pair,
                     Err(_) => break,

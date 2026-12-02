@@ -184,28 +184,6 @@ fn tool_icon(kind: tool_labels::IconKind, size: f32, color: rune::Color) -> rune
     crate::icons::lucide(paths, size, 2.0, color)
 }
 
-fn bot(size: f32, color: rune::Color) -> rune::Shape {
-    let p = rune::Path::new()
-        .move_to([12.0, 8.0])
-        .line_to([12.0, 4.0])
-        .move_to([8.0, 8.0])
-        .line_to([16.0, 8.0])
-        .cubic_to([17.1, 8.0], [18.0, 8.9], [18.0, 10.0])
-        .line_to([18.0, 18.0])
-        .cubic_to([18.0, 19.1], [17.1, 20.0], [16.0, 20.0])
-        .line_to([8.0, 20.0])
-        .cubic_to([6.9, 20.0], [6.0, 19.1], [6.0, 18.0])
-        .line_to([6.0, 10.0])
-        .cubic_to([6.0, 8.9], [6.9, 8.0], [8.0, 8.0])
-        .move_to([9.0, 13.0])
-        .line_to([9.01, 13.0])
-        .move_to([15.0, 13.0])
-        .line_to([15.01, 13.0]);
-    rune::Shape::new()
-        .stroke_path(&p, crate::lucide_stroke(size), rune::LineCap::Round, color)
-        .view_box(24.0, 24.0)
-}
-
 fn toggle_tool<S: TranscriptHost + 'static>(
     s: &mut S,
     which: Thread,
@@ -709,14 +687,7 @@ pub(super) fn turn_timeline<S: TranscriptHost + 'static>(
                 child,
                 index,
             } => {
-                list = list.child(delegation_card::<S>(
-                    which,
-                    event,
-                    *child,
-                    is_active,
-                    *index,
-                    &s.thread(which).hover,
-                ));
+                list = list.child(subagent_row::<S>(which, event, *child, is_active, *index));
             }
         }
     }
@@ -733,20 +704,19 @@ fn tool_event_detail<S: TranscriptHost + 'static>(
 ) -> El {
     if tool_labels::is_delegation(&event.name) {
         if event.children.is_empty() {
-            return delegation_card::<S>(which, event, None, is_active, 0, &s.thread(which).hover);
+            return subagent_row::<S>(which, event, None, is_active, 0);
         }
         let mut cards = col()
             .key(format!("{row_key}-{}", event.id))
-            .gap(6.0)
+            .gap(2.0)
             .w_full();
         for (index, child) in event.children.iter().enumerate() {
-            cards = cards.child(delegation_card::<S>(
+            cards = cards.child(subagent_row::<S>(
                 which,
                 event,
                 Some(child),
                 is_active,
                 index,
-                &s.thread(which).hover,
             ));
         }
         return cards;
@@ -1239,170 +1209,122 @@ fn tool_output(key: &str, output: &str, running: bool) -> El {
         )
 }
 
-fn open_label<S: 'static>(key: String, hover: &crate::motion::HoverSet) -> El {
-    let offset = hover.offset(key, [0.0, 0.0]);
-    let set_offset = offset.clone();
-    text("Open".to_string())
-        .font(style(10.0, 650.0))
-        .color(home_ink("#d6d8de"))
-        .live_offset(offset.smooth(crate::motion::HOVER_SPRING))
-        .on_hover_change(move |_s: &mut S, inside, tx| {
-            set_offset.set(if inside { [1.0, 0.0] } else { [0.0, 0.0] });
-            tx.live_only();
-        })
-}
-
-fn delegation_card<S: TranscriptHost + 'static>(
+/// One subagent event, exactly as opencode-rune's `event_row::subagent` draws it:
+/// a 28 pt line with a 3×10 status bar, the status word in the state's colour,
+/// the agent name in muted text, and the task when one is named. It is not a
+/// bordered card. A clickable row opens the child session.
+fn subagent_row<S: TranscriptHost + 'static>(
     which: Thread,
     event: &LiveToolEvent,
-    step: Option<&crate::stream_accum::ChildRef>,
+    child: Option<&crate::stream_accum::ChildRef>,
     is_active: bool,
     index: usize,
-    hover: &crate::motion::HoverSet,
 ) -> El {
-    let (name, task) = if let Some(step) = step {
+    let (agent, title) = if let Some(child) = child {
         (
-            step.agent_name
+            child
+                .agent_name
                 .clone()
-                .unwrap_or_else(|| "Subagent".to_string()),
-            step.label
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| "Agent".to_string()),
+            child
+                .label
                 .clone()
-                .unwrap_or_else(|| "Delegated task".to_string()),
+                .filter(|label| !label.trim().is_empty())
+                .unwrap_or_default(),
         )
     } else {
-        let (name, task) = tool_labels::delegation_target(event.args.as_deref());
-        let name = if name.is_empty() {
-            "Subagent".to_string()
+        let (agent, task) = tool_labels::delegation_target(event.args.as_deref());
+        let agent = if agent.trim().is_empty() {
+            "Agent".to_string()
         } else {
-            name
+            agent
         };
-        let task = if task.is_empty() {
-            let arg = tool_labels::primary_arg(event.args.as_deref());
-            if arg.is_empty() {
-                "Delegated task".to_string()
-            } else {
-                arg
-            }
+        let title = if task.trim().is_empty() {
+            tool_labels::primary_arg(event.args.as_deref())
         } else {
             task
         };
-        (name, task)
+        (agent, title)
     };
-    // Session-keyed drill (`structuredDelegationSteps`): a live child with a
-    // chat id opens the child session. Static cards keep the current visual
-    // with no press (the reference UI `is-static`).
-    let drill = step.filter(|c| !c.chat_id.trim().is_empty()).map(|c| {
-        (
-            c.chat_id.clone(),
-            c.label
-                .clone()
-                .filter(|l| !l.is_empty())
-                .unwrap_or_else(|| task.clone()),
-            c.workspace_id.clone(),
-        )
-    });
+    let name = if agent.trim().eq_ignore_ascii_case("agent") {
+        "Agent".to_string()
+    } else {
+        format!("{} Agent", agent.trim())
+    };
     let running = is_active || event.status.is_running();
     let failed = event.ok == Some(false);
-    let status = if running {
-        "Working"
-    } else if failed {
-        "Failed"
+    let (status, ink) = if failed {
+        ("Failed", home_ink("#fca5a5"))
+    } else if running {
+        ("Started", home_ink("#8b8e97"))
     } else {
-        "Completed"
+        ("Completed", home_ink("#86efac"))
     };
-    let mut status_row = row().items_center().gap(4.0);
-    status_row = status_row.child(if running {
-        spinner(12.0, home_ink("#989da5"), 1.6)
-    } else if failed {
-        icon_box(12.0, crate::lucide_x(12.0, 2.0, home_ink("#a1a1aa")))
-    } else {
-        icon_box(12.0, check_circle(12.0, home_ink("#989da5")))
-    });
-    status_row = status_row.child(text(status.to_string()).font(style(10.0, 400.0)).color(
-        if failed {
-            home_ink("#a1a1aa")
-        } else {
-            home_ink("#989da5")
-        },
-    ));
-    if drill.is_some() {
-        // The reference UI `activity-delegation-open`: 650-weight zinc prompt, and a
-        // 1 pt hover slide (`.subagent-open:hover`).
-        status_row = status_row.child(open_label::<S>(
-            format!("{}-delegation-open-{index}", event.id),
-            hover,
-        ));
-    }
-    let mut card = row()
-        .w_full()
-        .min_h(54.0)
-        .items_center()
-        .gap(11.0)
-        .px(13.0)
-        .py(11.0)
-        .radius(11.0)
-        .border(1.0, home_rgba(255.0, 255.0, 255.0, 0.09))
-        .border_layout()
-        .fill(home_rgba(255.0, 255.0, 255.0, 0.028))
+    let said = [status, name.as_str(), title.as_str()]
+        .iter()
+        .filter(|word| !word.is_empty())
+        .copied()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut line = row()
+        .key(format!("{}-delegation-{index}", event.id))
+        .h(28.0)
+        .gap(8.0)
+        .center_y()
+        .shrink()
+        .min_w(0.0)
+        .label(said)
         .child(
-            rune::el()
-                .size(29.0, 29.0)
-                .radius(9.0)
-                .fill(home_rgba(255.0, 255.0, 255.0, 0.07))
-                .center()
-                .child(icon_box(15.0, bot(15.0, home_ink("#c9cbd2")))),
-        )
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(2.0)
+            row()
+                .key("status")
+                .gap(6.0)
+                .center_y()
+                .child(rune::el().key("bar").size(3.0, 10.0).radius(1.5).fill(ink))
                 .child(
-                    row()
-                        .items_center()
-                        .gap(4.0)
-                        .child(
-                            text(name.clone())
-                                .font(style(12.5, 650.0))
-                                .color(home_ink("#e4e5e8")),
-                        )
-                        .child(
-                            text("subagent".to_string())
-                                .font(style(10.0, 500.0))
-                                .color(home_ink("#888b95")),
-                        ),
-                )
-                .child(
-                    text(task.clone())
-                        .font(style(11.5, 400.0))
-                        .color(home_ink("#a7a9b0"))
-                        .truncate(),
+                    text(status.to_string())
+                        .key("word")
+                        .font(style(12.0, 500.0))
+                        .color(ink),
                 ),
         )
-        .child(status_row);
-    // Rune `collapsible` trigger rule: the pressable card is a button with a
-    // label; the static card carries no press. Hover matches the reference UI's
-    // border/fill lift (no translate animation in Rune).
-    if let Some((child_id, label, workspace)) = drill {
-        card = card
-            .role("button")
+        .child(
+            text(name.clone())
+                .key("subagent-agent")
+                .font(style(13.0, 400.0))
+                .color(home_ink("#a1a1aa")),
+        );
+    if !title.trim().is_empty() {
+        line = line.child(
+            text(title.clone())
+                .key("title")
+                .font(style(13.0, 400.0))
+                .color(home_ink("#e4e4e7"))
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        );
+    }
+    if let Some(child) = child.filter(|child| !child.chat_id.trim().is_empty()) {
+        let child_id = child.chat_id.clone();
+        let label = if title.trim().is_empty() {
+            name.clone()
+        } else {
+            title.clone()
+        };
+        let workspace = child.workspace_id.clone();
+        line = line
+            .role("link")
             .focusable(true)
-            .label(format!("Open {name} subagent session"))
-            .focus_ring(1.0, 2.0, home_rgba(255.0, 255.0, 255.0, 0.7))
-            .hover(home_rgba(255.0, 255.0, 255.0, 0.06))
+            .radius(4.0)
+            .focus_ring(1.0, 2.0, home_rgba(255.0, 255.0, 255.0, 0.65))
             .on_press_enter(move |s: &mut S| {
-                // Workspace hint resolves inside `open_subagent` (explicit
-                // hint wins, else the parent thread's workspace).
                 super::open_subagent(s.thread_mut(which), &child_id, &label, workspace.as_deref());
             });
+    } else {
+        line = line.role("group");
     }
-    row()
-        .key(format!("{}-delegation-{index}", event.id))
-        .w_full()
-        .max_w(620.0)
-        .transition(crate::motion::delegation_enter())
-        .my(4.0)
-        .child(card)
+    row().w_full().child(line)
 }
 
 /// Completed trace accordion. Live rows render no completed shell.
@@ -1640,98 +1562,43 @@ fn delegation_fallback<'a>(
 fn delegation_step_card<S: TranscriptHost + 'static>(
     which: Thread,
     step: &TraceStep,
-    hover: &crate::motion::HoverSet,
+    _hover: &crate::motion::HoverSet,
 ) -> El {
-    let name = step
-        .child_name
-        .clone()
-        .unwrap_or_else(|| "Subagent".to_string());
-    let task = step
-        .label
-        .clone()
-        .or_else(|| Some(step.title.clone()))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "Delegated task".to_string());
-    let drill = step
+    let child_id = step
         .child_id
         .as_deref()
         .map(str::trim)
         .filter(|id| !id.is_empty())
-        .map(|id| {
-            (
-                id.to_string(),
-                step.label
-                    .clone()
-                    .filter(|l| !l.is_empty())
-                    .unwrap_or_else(|| task.clone()),
-                step.child_workspace.clone(),
-            )
+        .map(str::to_string);
+    let child = child_id
+        .as_ref()
+        .map(|chat_id| crate::stream_accum::ChildRef {
+            chat_id: chat_id.clone(),
+            agent_name: step.child_name.clone(),
+            label: step
+                .label
+                .clone()
+                .or_else(|| Some(step.title.clone()))
+                .filter(|label| !label.trim().is_empty()),
+            workspace_id: step.child_workspace.clone(),
+            ..crate::stream_accum::ChildRef::default()
         });
-    let mut status_row = row().items_center().gap(4.0).child(
-        text("Completed".to_string())
-            .font(style(10.0, 400.0))
-            .color(home_ink("#989da5")),
-    );
-    if drill.is_some() {
-        status_row = status_row.child(open_label::<S>(
-            format!("{}-delegation-step-open", step.id),
-            hover,
-        ));
-    }
-    let mut card = row()
-        .w_full()
-        .min_h(54.0)
-        .items_center()
-        .gap(11.0)
-        .px(13.0)
-        .py(11.0)
-        .radius(11.0)
-        .border(1.0, home_rgba(255.0, 255.0, 255.0, 0.09))
-        .border_layout()
-        .fill(home_rgba(255.0, 255.0, 255.0, 0.028))
-        .child(
-            rune::el()
-                .size(29.0, 29.0)
-                .radius(9.0)
-                .fill(home_rgba(255.0, 255.0, 255.0, 0.07))
-                .center()
-                .child(icon_box(15.0, bot(15.0, home_ink("#c9cbd2")))),
-        )
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(2.0)
-                .child(
-                    text(name.clone())
-                        .font(style(12.5, 650.0))
-                        .color(home_ink("#e4e5e8")),
-                )
-                .child(
-                    text(task.clone())
-                        .font(style(11.5, 400.0))
-                        .color(home_ink("#a7a9b0"))
-                        .truncate(),
-                ),
-        )
-        .child(status_row);
-    if let Some((child_id, label, workspace)) = drill {
-        card = card
-            .role("button")
-            .focusable(true)
-            .label(format!("Open {name} subagent session"))
-            .focus_ring(1.0, 2.0, home_rgba(255.0, 255.0, 255.0, 0.7))
-            .hover(home_rgba(255.0, 255.0, 255.0, 0.06))
-            .on_press_enter(move |s: &mut S| {
-                super::open_subagent(s.thread_mut(which), &child_id, &label, workspace.as_deref());
-            });
-    }
-    row()
-        .key(format!("{}-delegation-step", step.id))
-        .w_full()
-        .max_w(620.0)
-        .transition(crate::motion::delegation_enter())
-        .child(card)
+    let event = LiveToolEvent {
+        id: if step.id.is_empty() {
+            "delegation-step".to_string()
+        } else {
+            step.id.clone()
+        },
+        name: "delegate".to_string(),
+        args: None,
+        status: ToolStatus::Done,
+        ok: Some(!step.is_error),
+        ms: None,
+        preview: None,
+        agent: None,
+        children: child.iter().cloned().collect(),
+    };
+    subagent_row::<S>(which, &event, child.as_ref(), false, 0)
 }
 
 /// Live `TraceAccordion` fallback: only unclaimed child sessions, rendered

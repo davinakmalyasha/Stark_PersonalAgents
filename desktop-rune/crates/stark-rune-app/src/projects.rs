@@ -428,9 +428,11 @@ pub struct ProjectsState {
     pub confirm_delete: Option<String>,
     pub action_busy: Option<String>,
     pub action_inbox: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
-    pub toast: Option<String>,
     pub trash: Vec<TrashProject>,
+    /// Trash sheet open (`projects-trash-*` overlay).
     pub show_trash: bool,
+    /// One initial `/api/groups/trash` load per session, so the footer count is real.
+    pub trash_loaded: bool,
     pub trash_inbox: Option<std::sync::mpsc::Receiver<Result<Vec<TrashProject>, String>>>,
     pub agents: Vec<ProjectAgentOption>,
     pub agents_loaded: bool,
@@ -467,9 +469,9 @@ impl Clone for ProjectsState {
             confirm_delete: self.confirm_delete.clone(),
             action_busy: self.action_busy.clone(),
             action_inbox: None,
-            toast: self.toast.clone(),
             trash: self.trash.clone(),
             show_trash: self.show_trash,
+            trash_loaded: self.trash_loaded,
             trash_inbox: None,
             agents: self.agents.clone(),
             agents_loaded: self.agents_loaded,
@@ -498,9 +500,9 @@ impl Default for ProjectsState {
             confirm_delete: None,
             action_busy: None,
             action_inbox: None,
-            toast: None,
             trash: Vec::new(),
             show_trash: false,
+            trash_loaded: false,
             trash_inbox: None,
             agents: Vec::new(),
             agents_loaded: false,
@@ -619,6 +621,18 @@ fn parse_trash(value: &serde_json::Value) -> Vec<TrashProject> {
         .and_then(|x| x.as_array())
         .map(|projects| projects.iter().map(TrashProject::from_json).collect())
         .unwrap_or_default()
+}
+
+/// Open the Trash sheet and refresh its list. Used by the pinned sidebar
+/// footer; the sheet stays open while items are restored or deleted.
+pub fn open_trash(s: &mut ProjectsState) {
+    s.show_trash = true;
+    s.error = None;
+    refresh_trash(s);
+}
+
+pub fn close_trash(s: &mut ProjectsState) {
+    s.show_trash = false;
 }
 
 /// Start/pause/stop/trash one project without opening its modal.
@@ -826,8 +840,7 @@ pub fn poll_projects_state(s: &mut ProjectsState, clock: f64) -> bool {
     for result in actions {
         s.action_busy = None;
         match result {
-            Ok(message) => {
-                s.toast = Some(message);
+            Ok(_) => {
                 refresh_projects(s);
                 refresh_trash(s);
             }
@@ -837,13 +850,17 @@ pub fn poll_projects_state(s: &mut ProjectsState, clock: f64) -> bool {
     }
     let (trash, dead_trash) = crate::rooms::drain_results(&mut s.trash_inbox);
     for result in trash {
+        s.trash_loaded = true;
         match result {
             Ok(projects) => s.trash = projects,
             Err(error) => s.error = Some(error),
         }
         changed = true;
     }
-    let _ = dead_trash;
+    if dead_trash {
+        s.trash_loaded = true;
+        changed = true;
+    }
     if s.auto && !s.loading && clock - s.last_ok > 15.0 {
         refresh_projects(s);
         changed = true;
@@ -1286,8 +1303,132 @@ pub fn projects_section<S: ProjectsHost + 'static>(s: &ProjectsState) -> El {
         2.0,
         ink(if s.loading { "#52525b" } else { "#a1a1aa" }),
     );
-    let mut body = col()
-        .key("side-projects")
+    let mut refresh_icon = rune::el()
+        .key("side-projects-refresh-icon")
+        .size(13.0, 13.0)
+        .inert()
+        .shape(refresh_glyph);
+    if s.loading {
+        // One quiet turn per second, like the dialog's create loader.
+        refresh_icon = refresh_icon.looping(rune::LoopSpec::rotation(1.0));
+    }
+    let scope_label = if s.scoped { "Scoped" } else { "All" };
+    let scope_help = if s.scoped {
+        "Scoped to this workspace"
+    } else {
+        "Showing all projects"
+    };
+    let header = row()
+        .key("side-projects-head")
+        .w_full()
+        .items_center()
+        .gap(6.0)
+        .child(
+            rune::el()
+                .key("side-projects-icon")
+                .size(24.0, 24.0)
+                .radius(7.0)
+                .border(1.0, ink("#ffffff10"))
+                .border_layout()
+                .fill(ink("#ffffff08"))
+                .center()
+                .inert()
+                .child(
+                    rune::el()
+                        .size(12.0, 12.0)
+                        .inert()
+                        .shape(crate::icons::folder_kanban(12.0, ink("#a1a1aa"))),
+                ),
+        )
+        .child(
+            text("Projects".to_string())
+                .key("side-projects-title")
+                .font(rune::tok::TextStyle::new(12.5, 650.0))
+                .color(ink("#f4f4f5")),
+        )
+        .child(
+            text(count.to_string())
+                .key("side-projects-count")
+                .font(rune::tok::TextStyle::new(9.0, 650.0))
+                .px(5.0)
+                .py(1.0)
+                .radius(5.0)
+                .fill(ink("#ffffff0d"))
+                .color(ink("#a1a1aa")),
+        )
+        .child(rune::el().grow(1.0))
+        .child(
+            row()
+                .key("side-projects-scope")
+                .items_center()
+                .gap(3.0)
+                .px(6.0)
+                .py(2.0)
+                .radius(5.0)
+                .fill(ink("#ffffff06"))
+                .border(1.0, ink("#ffffff10"))
+                .border_layout()
+                .help(scope_help)
+                .child(
+                    rune::el()
+                        .size(9.0, 9.0)
+                        .inert()
+                        .shape(crate::icons::globe(9.0, ink("#71717a"))),
+                )
+                .child(
+                    text(scope_label.to_string())
+                        .font(rune::tok::TextStyle::new(8.5, 600.0))
+                        .color(ink("#71717a")),
+                ),
+        )
+        .child(
+            rune::el()
+                .key("side-projects-refresh")
+                .role("button")
+                .focusable(true)
+                .label("Refresh projects")
+                .help("Refresh projects")
+                .size(24.0, 24.0)
+                .radius(6.0)
+                .center()
+                .hover(ink("#ffffff10"))
+                .on_press_enter(|s: &mut S| {
+                    refresh_projects(s.projects_mut());
+                })
+                .child(refresh_icon),
+        );
+
+    let new_button = row()
+        .key("side-projects-new")
+        .w_full()
+        .items_center()
+        .justify_center()
+        .gap(7.0)
+        .py(9.0)
+        .radius(9.0)
+        .fill(ink("#ffffff0d"))
+        .border(1.0, ink("#ffffff1f"))
+        .border_layout()
+        .role("button")
+        .focusable(true)
+        .label("New project")
+        .help("New group project")
+        .hover(ink("#ffffff16"))
+        .on_press_enter(|s: &mut S| open_new_project(s.projects_mut()))
+        .child(
+            rune::el()
+                .size(12.0, 12.0)
+                .inert()
+                .shape(crate::icons::plus(12.0, ink("#e4e4e7"))),
+        )
+        .child(
+            text("New project".to_string())
+                .font(rune::tok::TextStyle::new(11.0, 600.0))
+                .color(ink("#e4e4e7")),
+        );
+
+    let mut list = col()
+        .key("side-projects-list")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -1295,101 +1436,32 @@ pub fn projects_section<S: ProjectsHost + 'static>(s: &ProjectsState) -> El {
         .scroll(rune::ScrollSpec {
             stick_bottom: false,
         })
-        .child(
-            row()
-                .key("side-projects-head")
-                .w_full()
-                .items_center()
-                .gap(6.0)
-                .child(
-                    text("Projects".to_string())
-                        .key("side-projects-title")
-                        .font(rune::tok::TextStyle::new(12.5, 650.0))
-                        .color(ink("#f4f4f5")),
-                )
-                .child(
-                    text(count.to_string())
-                        .key("side-projects-count")
-                        .font(rune::tok::TextStyle::new(9.0, 650.0))
-                        .px(5.0)
-                        .py(1.0)
-                        .radius(5.0)
-                        .fill(ink("#ffffff0d"))
-                        .color(ink("#a1a1aa")),
-                )
-                .child(rune::el().grow(1.0))
-                .child(
-                    text(if s.scoped { "Scoped" } else { "All" }.to_string())
-                        .key("side-projects-scope")
-                        .font(rune::tok::TextStyle::new(8.5, 600.0))
-                        .color(ink("#52525b")),
-                )
-                .child(
-                    rune::el()
-                        .key("side-projects-refresh")
-                        .role("button")
-                        .focusable(true)
-                        .label("Refresh projects")
-                        .help("Refresh projects")
-                        .size(22.0, 22.0)
-                        .radius(6.0)
-                        .center()
-                        .hover(ink("#ffffff10"))
-                        .on_press_enter(|s: &mut S| {
-                            refresh_projects(s.projects_mut());
-                        })
-                        .child(rune::el().size(13.0, 13.0).inert().shape(refresh_glyph)),
-                ),
-        )
-        .child(
-            text("Split work across agents.".to_string())
-                .font(rune::tok::TextStyle::new(10.5, 400.0))
-                .color(ink("#71717a")),
-        )
-        .child(
-            row()
-                .key("side-projects-new")
-                .w_full()
-                .items_center()
-                .justify_center()
-                .gap(7.0)
-                .py(9.0)
-                .radius(10.0)
-                .fill(ink("#ffffff0a"))
-                .border(1.0, ink("#ffffff1a"))
-                .border_layout()
-                .role("button")
-                .focusable(true)
-                .label("New project")
-                .help("New group project")
-                .hover(ink("#ffffff14"))
-                .on_press_enter(|s: &mut S| open_new_project(s.projects_mut()))
-                .child(
-                    rune::el()
-                        .size(12.0, 12.0)
-                        .inert()
-                        .shape(crate::icons::plus(12.0, ink("#e4e4e7"))),
-                )
-                .child(
-                    text("New project".to_string())
-                        .font(rune::tok::TextStyle::new(11.0, 600.0))
-                        .color(ink("#e4e4e7")),
-                ),
-        );
+        .scroll_fade(rune::ScrollFade::strength(14.0));
 
     if s.projects.is_empty() && !s.loading {
-        body = body.child(
+        list = list.child(
             col()
                 .key("side-projects-empty")
                 .w_full()
                 .items_center()
-                .gap(6.0)
-                .py(18.0)
+                .gap(7.0)
+                .py(22.0)
                 .child(
                     rune::el()
-                        .size(22.0, 22.0)
+                        .key("side-projects-empty-icon")
+                        .size(36.0, 36.0)
+                        .radius(10.0)
+                        .border(1.0, ink("#ffffff0f"))
+                        .border_layout()
+                        .fill(ink("#ffffff06"))
+                        .center()
                         .inert()
-                        .shape(crate::icons::bot(22.0, ink("#3f3f46"))),
+                        .child(
+                            rune::el()
+                                .size(17.0, 17.0)
+                                .inert()
+                                .shape(crate::icons::folder_kanban(17.0, ink("#52525b"))),
+                        ),
                 )
                 .child(
                     text("No projects yet".to_string())
@@ -1398,12 +1470,14 @@ pub fn projects_section<S: ProjectsHost + 'static>(s: &ProjectsState) -> El {
                 )
                 .child(
                     text("Create one to hand a goal to a team.".to_string())
+                        .w_full()
+                        .align(rune::Align::Center)
                         .font(rune::tok::TextStyle::new(9.5, 400.0))
                         .color(ink("#52525b")),
                 ),
         );
     } else if !s.projects.is_empty() {
-        body = body.child(
+        list = list.child(
             text("ACTIVE".to_string())
                 .font(rune::tok::TextStyle::new(8.5, 700.0))
                 .color(ink("#52525b")),
@@ -1414,126 +1488,18 @@ pub fn projects_section<S: ProjectsHost + 'static>(s: &ProjectsState) -> El {
     let mut ordered: Vec<&GroupProject> = s.projects.iter().collect();
     ordered.sort_by_key(|p| std::cmp::Reverse(p.waiting));
     for p in ordered {
-        body = body.child(project_card::<S>("side-projects", p, true, s));
+        list = list.child(project_card::<S>("side-projects", p, true, s));
     }
     if p_waiting_note(s) {
-        body = body.child(
+        list = list.child(
             text("Waiting on your approval".to_string())
                 .key("side-projects-waiting")
                 .font(rune::tok::TextStyle::new(9.5, 500.0))
                 .color(ink("#a1a1aa")),
         );
     }
-    if let Some(toast) = &s.toast {
-        body = body.child(
-            text(toast.clone())
-                .key("side-projects-toast")
-                .role("status")
-                .live_region(rune::LiveRegion::Polite)
-                .font(rune::tok::TextStyle::new(9.5, 500.0))
-                .color(ink("#a1a1aa")),
-        );
-    }
-    body = body.child(
-        row()
-            .w_full()
-            .items_center()
-            .gap(5.0)
-            .child(
-                text("Trash".to_string())
-                    .grow(1.0)
-                    .font(rune::tok::TextStyle::new(9.0, 600.0))
-                    .color(ink("#71717a")),
-            )
-            .child(
-                text(format!("{}", s.trash.len()))
-                    .font(rune::tok::TextStyle::new(8.5, 600.0))
-                    .color(ink("#52525b")),
-            )
-            .child(
-                text(if s.show_trash { "Hide" } else { "Show" }.to_string())
-                    .key("side-projects-trash-toggle")
-                    .px(6.0)
-                    .py(2.0)
-                    .radius(5.0)
-                    .font(rune::tok::TextStyle::new(8.5, 600.0))
-                    .color(ink("#a1a1aa"))
-                    .fill(ink("#ffffff08"))
-                    .role("button")
-                    .focusable(true)
-                    .on_press_enter(|s: &mut S| {
-                        let projects = s.projects_mut();
-                        projects.show_trash = !projects.show_trash;
-                        if projects.show_trash {
-                            refresh_trash(projects);
-                        }
-                    }),
-            ),
-    );
-    if s.show_trash {
-        if s.trash.is_empty() {
-            body = body.child(
-                text("Trash is empty.".to_string())
-                    .font(rune::tok::TextStyle::new(9.5, 400.0))
-                    .color(ink("#52525b")),
-            );
-        }
-        for project in &s.trash {
-            let folder = project.folder.clone();
-            let folder_delete = project.folder.clone();
-            body = body.child(
-                col()
-                    .key(format!("side-trash-{}", project.folder))
-                    .w_full()
-                    .gap(3.0)
-                    .padding(8.0)
-                    .radius(8.0)
-                    .fill(ink("#ffffff05"))
-                    .border(1.0, ink("#ffffff10"))
-                    .border_layout()
-                    .child(
-                        text(project.title.clone())
-                            .truncate()
-                            .font(rune::tok::TextStyle::new(10.0, 600.0))
-                            .color(ink("#d4d4d8")),
-                    )
-                    .child(
-                        row()
-                            .w_full()
-                            .gap(6.0)
-                            .child(
-                                text("Restore".to_string())
-                                    .px(5.0)
-                                    .py(2.0)
-                                    .radius(4.0)
-                                    .font(rune::tok::TextStyle::new(8.5, 600.0))
-                                    .color(ink("#a1a1aa"))
-                                    .fill(ink("#ffffff08"))
-                                    .role("button")
-                                    .focusable(true)
-                                    .on_press_enter(move |s: &mut S| {
-                                        restore_trash(s.projects_mut(), &folder);
-                                    }),
-                            )
-                            .child(
-                                text("Delete forever".to_string())
-                                    .px(5.0)
-                                    .py(2.0)
-                                    .radius(4.0)
-                                    .font(rune::tok::TextStyle::new(8.5, 600.0))
-                                    .color(ink("#fda4af"))
-                                    .role("button")
-                                    .focusable(true)
-                                    .on_press_enter(move |s: &mut S| {
-                                        delete_trash(s.projects_mut(), &folder_delete);
-                                    }),
-                            ),
-                    ),
-            );
-        }
-    }
     if let Some(err) = &s.error {
-        body = body.child(
+        list = list.child(
             text(err.clone())
                 .key("side-projects-error")
                 .role("alert")
@@ -1542,7 +1508,358 @@ pub fn projects_section<S: ProjectsHost + 'static>(s: &ProjectsState) -> El {
                 .color(ink("#f87171")),
         );
     }
-    body
+
+    // Pinned footer: the old inline Trash block and its sticky status line
+    // are replaced by one compact action that opens the Trash sheet.
+    col()
+        .key("side-projects")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(8.0)
+        .pb(12.0)
+        .child(header)
+        .child(new_button)
+        .child(list)
+        .child(
+            row()
+                .key("side-projects-trash-open")
+                .w_full()
+                .items_center()
+                .gap(7.0)
+                .px(8.0)
+                .py(7.0)
+                .radius(8.0)
+                .fill(ink("#ffffff05"))
+                .border(1.0, ink("#ffffff10"))
+                .border_layout()
+                .role("button")
+                .focusable(true)
+                .label("Open Trash")
+                .help("Open Trash")
+                .hover(ink("#ffffff0a"))
+                .on_press_enter(|s: &mut S| open_trash(s.projects_mut()))
+                .child(
+                    rune::el()
+                        .size(12.0, 12.0)
+                        .inert()
+                        .shape(crate::icons::trash(12.0, ink("#71717a"))),
+                )
+                .child(
+                    text("Trash".to_string())
+                        .grow(1.0)
+                        .font(rune::tok::TextStyle::new(9.5, 600.0))
+                        .color(ink("#a1a1aa")),
+                )
+                .child(
+                    text(s.trash.len().to_string())
+                        .font(rune::tok::TextStyle::new(8.5, 600.0))
+                        .px(5.0)
+                        .py(1.0)
+                        .radius(4.0)
+                        .fill(ink("#ffffff08"))
+                        .color(ink(if s.trash.is_empty() {
+                            "#52525b"
+                        } else {
+                            "#a1a1aa"
+                        })),
+                ),
+        )
+}
+
+/// Trash sheet opened from the sidebar footer. Deleted projects keep their
+/// restore/delete actions here instead of expanding inside the rail.
+pub fn trash_sheet<S: ProjectsHost + 'static>(s: &ProjectsState, w: f32, h: f32) -> El {
+    if !s.show_trash {
+        return col().key("projects-trash-empty");
+    }
+    let panel_w = 460.0f32.min((w - 32.0).max(0.0));
+    let max_card_h = (h - 32.0).max(260.0);
+    let body_cap = (max_card_h - 66.0).max(120.0);
+    let close = rune::el()
+        .key("projects-trash-close")
+        .size(24.0, 24.0)
+        .radius(6.0)
+        .center()
+        .role("button")
+        .focusable(true)
+        .label("Close Trash")
+        .hover(ink("#ffffff14"))
+        .on_press_enter(|s: &mut S| close_trash(s.projects_mut()))
+        .child(
+            rune::el()
+                .size(13.0, 13.0)
+                .inert()
+                .shape(crate::icons::x(13.0, ink("#71717a"))),
+        );
+    let head = row()
+        .key("projects-trash-head")
+        .w_full()
+        .items_center()
+        .gap(9.0)
+        .px(16.0)
+        .pt(14.0)
+        .pb(10.0)
+        .child(
+            rune::el()
+                .key("projects-trash-icon")
+                .size(28.0, 28.0)
+                .radius(8.0)
+                .border(1.0, ink("#ffffff10"))
+                .border_layout()
+                .fill(ink("#ffffff08"))
+                .center()
+                .inert()
+                .child(
+                    rune::el()
+                        .size(13.0, 13.0)
+                        .inert()
+                        .shape(crate::icons::trash(13.0, ink("#a1a1aa"))),
+                ),
+        )
+        .child(
+            col()
+                .key("projects-trash-head-copy")
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(1.0)
+                .child(
+                    row()
+                        .key("projects-trash-title-row")
+                        .items_center()
+                        .gap(6.0)
+                        .child(
+                            text("Trash".to_string())
+                                .key("projects-trash-title")
+                                .font(rune::tok::TextStyle::new(14.0, 650.0))
+                                .color(ink("#f4f4f5")),
+                        )
+                        .child(
+                            text(s.trash.len().to_string())
+                                .key("projects-trash-count")
+                                .font(rune::tok::TextStyle::new(9.0, 650.0))
+                                .px(5.0)
+                                .py(1.0)
+                                .radius(5.0)
+                                .fill(ink("#ffffff0d"))
+                                .color(ink("#a1a1aa")),
+                        ),
+                )
+                .child(
+                    text("Restore deleted projects or remove them forever.".to_string())
+                        .font(rune::tok::TextStyle::new(9.5, 400.0))
+                        .color(ink("#71717a")),
+                ),
+        )
+        .child(close);
+
+    let mut body = col()
+        .key("projects-trash-body")
+        .w_full()
+        .min_h(0.0)
+        .max_h(body_cap)
+        .gap(8.0)
+        .px(16.0)
+        .pb(16.0)
+        .scroll(rune::ScrollSpec {
+            stick_bottom: false,
+        })
+        .scroll_fade(rune::ScrollFade::strength(16.0));
+
+    if !s.trash_loaded {
+        body = body.child(
+            row()
+                .key("projects-trash-loading")
+                .w_full()
+                .items_center()
+                .justify_center()
+                .py(24.0)
+                .child(
+                    text("Loading Trash…".to_string())
+                        .font(rune::tok::TextStyle::new(10.0, 400.0))
+                        .color(ink("#52525b")),
+                ),
+        );
+    } else if s.trash.is_empty() {
+        body = body.child(
+            col()
+                .key("projects-trash-empty")
+                .w_full()
+                .items_center()
+                .gap(6.0)
+                .py(26.0)
+                .child(
+                    rune::el()
+                        .size(38.0, 38.0)
+                        .radius(11.0)
+                        .border(1.0, ink("#ffffff0f"))
+                        .border_layout()
+                        .fill(ink("#ffffff06"))
+                        .center()
+                        .inert()
+                        .child(
+                            rune::el()
+                                .size(18.0, 18.0)
+                                .inert()
+                                .shape(crate::icons::trash(18.0, ink("#3f3f46"))),
+                        ),
+                )
+                .child(
+                    text("Trash is empty".to_string())
+                        .font(rune::tok::TextStyle::new(11.5, 600.0))
+                        .color(ink("#a1a1aa")),
+                )
+                .child(
+                    text("Projects you move to Trash appear here.".to_string())
+                        .w_full()
+                        .align(rune::Align::Center)
+                        .font(rune::tok::TextStyle::new(9.5, 400.0))
+                        .color(ink("#52525b")),
+                ),
+        );
+    } else {
+        for project in &s.trash {
+            let stem = if project.folder.is_empty() {
+                format!("projects-trash-item-{}", project.title)
+            } else {
+                format!("projects-trash-item-{}", project.folder)
+            };
+            let folder = project.folder.clone();
+            let folder_delete = project.folder.clone();
+            let busy = s.action_busy.is_some();
+            let path = if project.workspace_path.is_empty() {
+                project.folder.clone()
+            } else {
+                project.workspace_path.clone()
+            };
+            let mut restore = text("Restore".to_string())
+                .key(format!("{stem}-restore"))
+                .px(9.0)
+                .py(4.0)
+                .radius(6.0)
+                .font(rune::tok::TextStyle::new(9.0, 600.0))
+                .color(ink("#d4d4d8"))
+                .fill(ink("#ffffff0a"))
+                .border(1.0, ink("#ffffff14"))
+                .border_layout()
+                .role("button")
+                .focusable(!busy)
+                .label(format!("Restore {}", project.title));
+            if !busy {
+                restore = restore.on_press_enter(move |s: &mut S| {
+                    restore_trash(s.projects_mut(), &folder);
+                });
+            }
+            let mut delete = text("Delete forever".to_string())
+                .key(format!("{stem}-delete"))
+                .px(9.0)
+                .py(4.0)
+                .radius(6.0)
+                .font(rune::tok::TextStyle::new(9.0, 600.0))
+                .color(ink("#fda4af"))
+                .fill(ink("#ffffff05"))
+                .border(1.0, ink("#ffffff10"))
+                .border_layout()
+                .role("button")
+                .focusable(!busy)
+                .label(format!("Delete {} forever", project.title));
+            if !busy {
+                delete = delete.on_press_enter(move |s: &mut S| {
+                    delete_trash(s.projects_mut(), &folder_delete);
+                });
+            }
+            body = body.child(
+                col()
+                    .key(format!("{stem}-row"))
+                    .w_full()
+                    .gap(7.0)
+                    .padding(10.0)
+                    .radius(9.0)
+                    .fill(ink("#ffffff05"))
+                    .border(1.0, ink("#ffffff10"))
+                    .border_layout()
+                    .opacity(if busy { 0.6 } else { 1.0 })
+                    .child(
+                        col()
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                text(project.title.clone())
+                                    .truncate()
+                                    .font(rune::tok::TextStyle::new(11.5, 600.0))
+                                    .color(ink("#e4e4e7")),
+                            )
+                            .child(
+                                text(path)
+                                    .truncate()
+                                    .font(rune::tok::TextStyle::new(9.0, 400.0).mono())
+                                    .color(ink("#52525b")),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .items_center()
+                            .gap(6.0)
+                            .child(restore)
+                            .child(delete)
+                            .child(rune::el().grow(1.0)),
+                    ),
+            );
+        }
+    }
+    if let Some(error) = &s.error {
+        body = body.child(
+            text(error.clone())
+                .key("projects-trash-error")
+                .role("alert")
+                .live_region(rune::LiveRegion::Assertive)
+                .w_full()
+                .wrap()
+                .font(rune::tok::TextStyle::new(10.0, 400.0))
+                .color(ink("#f87171")),
+        );
+    }
+
+    let card = col()
+        .key("projects-trash-card")
+        .w(panel_w)
+        .max_h(max_card_h)
+        .radius(16.0)
+        .fill(ink("#141419f2"))
+        .border(1.0, ink("#ffffff14"))
+        .border_layout()
+        .clip_rounded(16.0)
+        .backdrop_blur(24.0)
+        .box_shadow(rune::Shadow {
+            x: 0.0,
+            y: 25.0,
+            blur: 50.0,
+            spread: -12.0,
+            color: rgba(0.0, 0.0, 0.0, 0.25),
+            inset: false,
+        })
+        .transition(crate::motion::session_flow_enter())
+        .hover_motion_within(crate::motion::HOVER, crate::motion::HOVER)
+        .role("dialog")
+        .label("Trash")
+        .modal(true, |s: &mut S| close_trash(s.projects_mut()))
+        .child(head)
+        .child(body);
+
+    rune::el()
+        .key("projects-trash-backdrop")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .fill(rgba(0.0, 0.0, 0.0, 0.60))
+        .backdrop_blur(4.0)
+        .center()
+        .px(16.0)
+        .py(16.0)
+        .transition(crate::motion::backdrop_enter())
+        .child(card)
 }
 
 fn dialog_style(size: f32, weight: f32) -> rune::tok::TextStyle {
@@ -2669,6 +2986,29 @@ fn project_card<S: ProjectsHost + 'static>(
         "paused" => "#fcd34d",
         _ => "#52525b",
     };
+    let status_label = match status.as_str() {
+        "running" | "doing" | "active" | "planning" => "running",
+        "done" | "complete" | "completed" => "done",
+        "plan_ready" => "plan ready",
+        "scheduled" => "scheduled",
+        "failed" | "error" | "blocked" => "failed",
+        "paused" => "paused",
+        _ if p.status.trim().is_empty() => "idle",
+        _ => p.status.as_str(),
+    };
+    let status_color = if p.typing {
+        "#7ee0a8"
+    } else {
+        match status.as_str() {
+            "running" | "doing" | "active" | "planning" => "#7dd3fc",
+            "done" | "complete" | "completed" => "#6ee7b7",
+            "plan_ready" => "#c4b5fd",
+            "scheduled" => "#93c5fd",
+            "failed" | "error" | "blocked" => "#f87171",
+            "paused" => "#fcd34d",
+            _ => "#a1a1aa",
+        }
+    };
     let waiting = p.waiting > 0;
     let menu_open = s.menu.as_deref() == Some(p.id.as_str());
     let busy = s
@@ -2747,16 +3087,6 @@ fn project_card<S: ProjectsHost + 'static>(
                         };
                         projects.confirm_delete = None;
                     }),
-                )
-                .child(
-                    text(if p.typing {
-                        "replying".to_string()
-                    } else {
-                        p.status.clone()
-                    })
-                    .key(format!("{prefix}-{id}-status", id = p.id))
-                    .font(rune::tok::TextStyle::new(9.0, 600.0))
-                    .color(ink(if p.typing { "#7ee0a8" } else { "#71717a" })),
                 ),
         )
         .child(progress_bar(
@@ -2771,7 +3101,7 @@ fn project_card<S: ProjectsHost + 'static>(
                 .gap(6.0)
                 .child(
                     text(if p.total == 0 {
-                        "not started".to_string()
+                        "No items yet".to_string()
                     } else {
                         format!("{} of {} items", p.done, p.total)
                     })
@@ -2779,6 +3109,24 @@ fn project_card<S: ProjectsHost + 'static>(
                     .grow(1.0)
                     .font(rune::tok::TextStyle::new(9.5, 400.0))
                     .color(ink("#71717a")),
+                )
+                .child(
+                    text(if p.typing {
+                        "replying".to_string()
+                    } else {
+                        status_label.to_string()
+                    })
+                    .key(format!("{prefix}-{id}-status", id = p.id))
+                    .px(5.0)
+                    .py(1.0)
+                    .radius(4.0)
+                    .font(rune::tok::TextStyle::new(8.5, 600.0))
+                    .color(ink(status_color))
+                    .fill(ink(if p.typing {
+                        "#6ee7b714"
+                    } else {
+                        "#ffffff08"
+                    })),
                 )
                 .child(
                     text(format!("{}%", (p.fraction() * 100.0).round() as i64))

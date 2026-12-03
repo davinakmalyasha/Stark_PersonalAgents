@@ -5,12 +5,12 @@ use std::collections::{HashMap, HashSet};
 
 use rune::{col, row, text, El};
 
-use super::data::{GroupDetail, GroupItem};
+use super::data::{GroupDetail, GroupItem, GroupMessage};
 use super::ui::{
     actor_label, avatar, avatar_tone, chat_entries, initials, is_owner, is_supervisor,
     participant_names, same_actor, short_time, target_label, ChatEntry,
 };
-use super::{GroupState, Menu};
+use super::{GroupLive, GroupState, Menu};
 use crate::projects::ProjectsHost;
 
 fn ink(hex: &'static str) -> rune::Color {
@@ -131,16 +131,164 @@ fn live_chip(status: &str, typing: usize) -> El {
         .child(
             text(if typing > 0 {
                 format!("{typing} replying")
+            } else if status == "plan_ready" {
+                "Plan ready".to_string()
             } else if live {
                 "Live".to_string()
             } else if status.is_empty() {
                 "Offline".to_string()
             } else {
-                status.to_string()
+                status.replace('_', " ")
             })
             .font(rune::tok::TextStyle::new(9.0, 650.0))
             .color(if live { ink("#86efac") } else { ink("#6f727b") }),
         )
+}
+
+fn typing_dots(key: &str) -> El {
+    let mut dots = row().items_center().gap(3.0).pt(2.0);
+    for (n, delay) in [0.0, 0.14, 0.28].into_iter().enumerate() {
+        dots = dots.child(
+            rune::el()
+                .key(format!("{key}-dot-{n}"))
+                .size(3.5, 3.5)
+                .radius(1.75)
+                .fill(ink("#9b9ba5"))
+                .looping(rune::LoopSpec::opacity(1.1, delay, 0.3, 1.0)),
+        );
+    }
+    dots
+}
+
+fn pending_entry(message: &GroupMessage) -> ChatEntry {
+    ChatEntry {
+        id: "gp-pending-send".to_string(),
+        seq: None,
+        kind: "message".to_string(),
+        ts: message.ts,
+        from: message.from.clone(),
+        to: message.to.clone(),
+        body: message.body.clone(),
+        message_kind: message.kind.clone(),
+        intent: message.intent.clone(),
+        item_id: None,
+        reply_to: message.reply_to.map(|seq| seq as i64),
+        error: None,
+        derived: false,
+    }
+}
+
+fn live_preview(text: &str) -> String {
+    const LIMIT: usize = 4_000;
+    let count = text.chars().count();
+    if count <= LIMIT {
+        return text.to_string();
+    }
+    let tail: String = text.chars().skip(count - LIMIT).collect();
+    format!("…{tail}")
+}
+
+fn typing_bubble(label: &str, live: Option<&GroupLive>, key: &str) -> El {
+    let name = actor_label(label);
+    let finished = live.is_some_and(|live| live.finished);
+    let mut head = row()
+        .w_full()
+        .items_center()
+        .gap(6.0)
+        .child(
+            text(name)
+                .font(rune::tok::TextStyle::new(10.5, 650.0))
+                .color(ink("#dedee2")),
+        )
+        .child(
+            text(if finished { "posted" } else { "live" }.to_string())
+                .font(rune::tok::TextStyle::new(8.0, 700.0))
+                .px(5.0)
+                .py(1.0)
+                .radius(4.0)
+                .fill(if finished {
+                    rgba(255.0, 255.0, 255.0, 0.05)
+                } else {
+                    rgba(126.0, 224.0, 168.0, 0.1)
+                })
+                .color(if finished {
+                    ink("#71717a")
+                } else {
+                    ink("#86efac")
+                }),
+        );
+    if !finished {
+        head = head.child(typing_dots(key));
+    }
+    let mut card = col()
+        .key(format!("{key}-card"))
+        .w_full()
+        .gap(4.0)
+        .px(12.0)
+        .py(9.0)
+        .radius(11.0)
+        .border(1.0, rgba(126.0, 224.0, 168.0, 0.14))
+        .border_layout()
+        .fill(ink("#141414"));
+    if let Some(live) = live {
+        if !live.text.trim().is_empty() {
+            card = card.child(crate::rune_transcript::render_markdown_in_group(
+                &format!("{key}-md"),
+                &live_preview(&live.text),
+                "#d6d7dc",
+                {
+                    let mut style = rune::tok::TextStyle::new(12.0, 400.0);
+                    style.line_height = 19.0;
+                    style
+                },
+            ));
+        } else if !live.reasoning.trim().is_empty() {
+            card = card.child(
+                text("Thinking".to_string())
+                    .font(rune::tok::TextStyle::new(9.5, 650.0))
+                    .color(ink("#71717a")),
+            );
+            card = card.child(crate::rune_transcript::render_markdown_in_group(
+                &format!("{key}-reasoning"),
+                &live_preview(&live.reasoning),
+                "#8d8d96",
+                {
+                    let mut style = rune::tok::TextStyle::new(11.0, 400.0);
+                    style.line_height = 17.0;
+                    style
+                },
+            ));
+        }
+        if !live.activity.trim().is_empty() {
+            card = card.child(
+                text(live.activity.clone())
+                    .font(rune::tok::TextStyle::new(9.5, 400.0))
+                    .color(ink("#71717a")),
+            );
+        }
+        if !finished && live.text.trim().is_empty() && live.reasoning.trim().is_empty() {
+            card = card.child(
+                text("Waiting for the first token…".to_string())
+                    .font(rune::tok::TextStyle::new(10.0, 400.0))
+                    .color(ink("#5f626b")),
+            );
+        }
+    } else {
+        card = card.child(
+            text("Working…".to_string())
+                .font(rune::tok::TextStyle::new(10.5, 400.0))
+                .color(ink("#8d8d96")),
+        );
+    }
+    row()
+        .key(key.to_string())
+        .w_full()
+        .items_start()
+        .gap(10.0)
+        .max_w(724.0)
+        .transition(crate::motion::fade_in(crate::motion::FADE))
+        .child(avatar(label, false, false))
+        .child(col().grow(1.0).min_w(0.0).gap(0.0).child(head).child(card))
 }
 
 fn approval_card<S: ProjectsHost + 'static>(item: &GroupItem, busy: bool) -> El {
@@ -466,7 +614,8 @@ fn message_entry<S: ProjectsHost + 'static>(
         .w_full()
         .items_start()
         .gap(10.0)
-        .max_w(724.0);
+        .max_w(724.0)
+        .transition(crate::motion::fade_in(crate::motion::FADE));
     if !continuation {
         row = row.child(avatar(&entry.from, false, is_owner(&entry.from)));
     } else {
@@ -553,9 +702,16 @@ pub fn chat_panel<S: ProjectsHost + 'static>(
         .filter(|entry| match g.filter.as_str() {
             "everyone" => true,
             "you" => is_owner(&entry.from) || is_owner(&entry.to),
+            "orchestrator" => is_supervisor(&entry.from) || is_supervisor(&entry.to),
             name => same_actor(&entry.from, name) || same_actor(&entry.to, name),
         })
         .collect();
+    let orchestrator_count = entries
+        .iter()
+        .filter(|entry| {
+            entry.kind == "message" && (is_supervisor(&entry.from) || is_supervisor(&entry.to))
+        })
+        .count();
 
     let mut counts: HashMap<String, usize> = HashMap::new();
     for entry in &entries {
@@ -627,30 +783,41 @@ pub fn chat_panel<S: ProjectsHost + 'static>(
                         .child(
                             row()
                                 .items_center()
-                                .gap(6.0)
+                                .gap(7.0)
                                 .child(icon(
-                                    12.0,
-                                    crate::icons::message_square(12.0, ink("#a1a1aa")),
+                                    14.0,
+                                    crate::icons::message_square(14.0, ink("#a1a1aa")),
                                 ))
                                 .child(
-                                    text("GROUP CONVERSATION".to_string())
+                                    text(detail.project.display_title())
+                                        .min_w(0.0)
+                                        .truncate()
                                         .font({
-                                            let mut style = rune::tok::TextStyle::new(10.0, 700.0);
-                                            style.line_height = 15.0;
-                                            style.tracking = 1.2;
+                                            let mut style = rune::tok::TextStyle::new(12.5, 650.0);
+                                            style.line_height = 18.0;
+                                            style.tracking = -0.1;
                                             style
                                         })
-                                        .color(ink("#a1a1aa")),
+                                        .color(ink("#f4f4f5")),
                                 ),
                         )
                         .child(
                             text(if detail.messages.is_empty() && !entries.is_empty() {
                                 "Activity from the project event log".to_string()
+                            } else if detail.typing_runs().is_empty() {
+                                format!(
+                                    "{} participants · assignments, reports and replies",
+                                    participants.len()
+                                )
                             } else {
-                                "Messages from Stark and the project members".to_string()
+                                format!(
+                                    "{} participants · {} working",
+                                    participants.len(),
+                                    detail.typing_runs().len()
+                                )
                             })
                             .font(rune::tok::TextStyle::new(10.5, 400.0))
-                            .color(ink("#52525b"))
+                            .color(ink("#71717a"))
                             .mt(3.0),
                         ),
                 )
@@ -683,7 +850,28 @@ pub fn chat_panel<S: ProjectsHost + 'static>(
                                         .color(ink("#a1a1aa")),
                                 )
                         })
-                        .child(live_chip(&status, detail.typing().len())),
+                        .child(if detail.project.is_plan_ready() {
+                            let busy = g.op_busy.as_deref().is_some_and(|op| {
+                                matches!(op, "approve_plan" | "start" | "resume")
+                            });
+                            let mut start = super::modal::action_button(
+                                if busy { "Starting…" } else { "Start team" },
+                                false,
+                                Some(crate::icons::play(11.0, ink("#d4d4d8"))),
+                            )
+                            .key("gp-start-team");
+                            if busy {
+                                start = start.opacity(0.65);
+                            } else {
+                                start = start.on_press_enter(|s: &mut S| {
+                                    s.projects_mut().group.start_team();
+                                });
+                            }
+                            start
+                        } else {
+                            rune::el().size(0.0, 0.0).inert()
+                        })
+                        .child(live_chip(&status, detail.typing_runs().len())),
                 ),
         )
         .child(
@@ -723,6 +911,25 @@ pub fn chat_panel<S: ProjectsHost + 'static>(
                             s.projects_mut().group.filter = "you".to_string();
                         }),
                 )
+                .child(
+                    filter_button(
+                        "Orchestrator",
+                        g.filter == "orchestrator",
+                        None,
+                        Some(orchestrator_count),
+                        Some(crate::icons::sparkles(
+                            11.0,
+                            if g.filter == "orchestrator" {
+                                ink("#f4f4f5")
+                            } else {
+                                ink("#71717a")
+                            },
+                        )),
+                    )
+                    .on_press_enter(|s: &mut S| {
+                        s.projects_mut().group.filter = "orchestrator".to_string();
+                    }),
+                )
                 .children(participants.iter().map(|name| {
                     let count = counts
                         .get(&super::ui::raw_name(name).to_lowercase())
@@ -752,7 +959,23 @@ pub fn chat_panel<S: ProjectsHost + 'static>(
         .pb(28.0)
         // One group across every message body, as the DOM selects a chat.
         .selection_group(true);
-    let show_empty = filtered.is_empty() && pending.is_empty();
+    let typing_runs = detail.typing_runs();
+    let has_live = !g.live.is_empty() || !typing_runs.is_empty();
+    let pending_visible = g
+        .pending_send
+        .as_ref()
+        .is_some_and(|pending| match g.filter.as_str() {
+            "everyone" | "you" => true,
+            "orchestrator" => false,
+            _ => {
+                same_actor(&pending.to, &g.filter)
+                    || pending
+                        .to_labels
+                        .iter()
+                        .any(|label| same_actor(label, &g.filter))
+            }
+        });
+    let show_empty = filtered.is_empty() && pending.is_empty() && !pending_visible && !has_live;
     if show_empty {
         let title = if g.filter == "you" {
             "No messages from you yet".to_string()
@@ -871,6 +1094,65 @@ pub fn chat_panel<S: ProjectsHost + 'static>(
                 item,
                 g.busy_item.as_deref() == Some(item.id.as_str()),
             ));
+        }
+        if pending_visible {
+            if let Some(pending) = &g.pending_send {
+                let entry = pending_entry(pending);
+                let previous = filtered.last().copied();
+                scroll_list =
+                    scroll_list.child(message_entry::<S>(g, &entry, previous).opacity(0.72));
+            }
+        }
+        let mut live_entries: Vec<&GroupLive> = g.live.values().collect();
+        live_entries.sort_by(|left, right| {
+            left.started_at
+                .partial_cmp(&right.started_at)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let live_chats: HashSet<String> = live_entries
+            .iter()
+            .map(|live| live.chat_id.clone())
+            .collect();
+        for live in live_entries {
+            let visible = match g.filter.as_str() {
+                "everyone" => true,
+                "you" => false,
+                "orchestrator" => is_supervisor(&live.label),
+                name => same_actor(&live.label, name),
+            };
+            if visible {
+                scroll_list = scroll_list.child(typing_bubble(
+                    &live.label,
+                    Some(live),
+                    &format!("gp-live-{}", live.chat_id),
+                ));
+            }
+        }
+        for run in typing_runs {
+            let Some(chat_id) = run.chat_id.as_deref() else {
+                continue;
+            };
+            if live_chats.contains(chat_id) {
+                continue;
+            }
+            let label = if matches!(run.kind.as_str(), "supervisor" | "standup") {
+                "Orchestrator".to_string()
+            } else {
+                run.member
+                    .clone()
+                    .or_else(|| run.agent_key.clone())
+                    .unwrap_or_else(|| "Member".to_string())
+            };
+            let visible = match g.filter.as_str() {
+                "everyone" => true,
+                "you" => false,
+                "orchestrator" => is_supervisor(&label),
+                name => same_actor(&label, name),
+            };
+            if visible {
+                scroll_list =
+                    scroll_list.child(typing_bubble(&label, None, &format!("gp-typing-{chat_id}")));
+            }
         }
     }
 
@@ -1300,7 +1582,7 @@ pub fn chat_panel<S: ProjectsHost + 'static>(
             .px(2.0)
             .child(icon(10.0, crate::icons::bot(10.0, ink("#4f525a"))))
             .child(
-                text("Addressed agents wake up; replies land here.".to_string())
+                text("Enter to send · @ to mention · replies appear live.".to_string())
                     .font(rune::tok::TextStyle::new(9.0, 400.0))
                     .color(ink("#4f525a")),
             ),

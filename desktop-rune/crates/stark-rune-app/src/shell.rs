@@ -3033,7 +3033,9 @@ pub fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
     }
     if s.canvas.projects.group.is_open() {
         let g = &s.canvas.projects.group;
-        let wait = if g.loading || g.sending || g.busy_item.is_some() || g.op_busy.is_some() {
+        let wait = if g.live_animating() {
+            50
+        } else if g.loading || g.sending || g.busy_item.is_some() || g.op_busy.is_some() {
             100
         } else {
             1000

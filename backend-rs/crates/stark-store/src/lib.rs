@@ -269,6 +269,68 @@ fn match_timing(timings: &[(String, u64)], cursor: usize, body: &str) -> usize {
     cursor.min(timings.len().saturating_sub(1))
 }
 
+fn metadata_value_missing(metadata: &serde_json::Map<String, Value>, key: &str) -> bool {
+    match metadata.get(key) {
+        None | Some(Value::Null) => true,
+        Some(Value::String(text)) => text.trim().is_empty(),
+        Some(Value::Array(values)) => values.is_empty(),
+        Some(Value::Object(values)) => values.is_empty(),
+        _ => false,
+    }
+}
+
+/// Duplicate trace rows for one agent turn are written in stages: a
+/// reasoning-only projection, a duration/timeline row, and finally a
+/// usage-only row. The UI dedupes them by content, so keep every useful
+/// metadata field from the dropped row instead of losing the reasoning.
+fn merge_trace_metadata(previous: &Value, current: &mut Value) {
+    let Some(previous) = previous.get("metadata").and_then(Value::as_object) else {
+        return;
+    };
+    if current.get("metadata").is_none() {
+        current["metadata"] = Value::Object(serde_json::Map::new());
+    }
+    let Some(metadata) = current.get_mut("metadata").and_then(Value::as_object_mut) else {
+        return;
+    };
+    for (key, value) in previous {
+        match key.as_str() {
+            "thinking" | "duration" => {
+                if metadata_value_missing(metadata, key) {
+                    metadata.insert(key.clone(), value.clone());
+                }
+            }
+            "liveTimeline" => {
+                let previous_len = value.as_array().map_or(0, Vec::len);
+                let current_len = metadata
+                    .get(key)
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                if current_len == 0 || previous_len > current_len {
+                    metadata.insert(key.clone(), value.clone());
+                }
+            }
+            "steps" | "usage" | "artifacts" => {
+                if metadata_value_missing(metadata, key) {
+                    metadata.insert(key.clone(), value.clone());
+                }
+            }
+            "isTrace" | "stopped" => {
+                if value.as_bool() == Some(true) {
+                    metadata.insert(key.clone(), Value::Bool(true));
+                } else if !metadata.contains_key(key) {
+                    metadata.insert(key.clone(), value.clone());
+                }
+            }
+            _ => {
+                if !metadata.contains_key(key) {
+                    metadata.insert(key.clone(), value.clone());
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ChatStore {
     pool: SqlitePool,
@@ -1811,14 +1873,14 @@ impl ChatStore {
             .collect();
 
         let mut deduped: Vec<Value> = Vec::with_capacity(messages.len());
-        for message in messages {
+        for mut message in messages {
             let duplicate = deduped.last().is_some_and(|previous| {
                 previous["role"] == "agent"
                     && message["role"] == "agent"
                     && previous["content"] == message["content"]
             });
-            if duplicate {
-                deduped.pop();
+            if duplicate && let Some(previous) = deduped.pop() {
+                merge_trace_metadata(&previous, &mut message);
             }
             deduped.push(message);
         }
@@ -3429,6 +3491,88 @@ mod tests {
         let history = store.history("chat-meta", 10).await.unwrap();
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].content, "partial");
+    }
+
+    #[tokio::test]
+    async fn duplicate_agent_rows_merge_reasoning_timeline_and_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChatStore::open(dir.path()).await.unwrap();
+        store
+            .ensure_chat(
+                "chat-merge",
+                "_general",
+                dir.path().to_string_lossy().as_ref(),
+                "mock",
+                "Merge",
+            )
+            .await
+            .unwrap();
+        store
+            .append_message_with_metadata(
+                "chat-merge",
+                "assistant",
+                "Hey — Orchestrator here.",
+                false,
+                Some(&json!({
+                    "thinking": "Bare liveness probe; answer briefly."
+                })),
+            )
+            .await
+            .unwrap();
+        store
+            .append_message_with_metadata(
+                "chat-merge",
+                "assistant",
+                "Hey — Orchestrator here.",
+                false,
+                Some(&json!({
+                    "duration": "3s",
+                    "liveTimeline": [{
+                        "type": "reasoning",
+                        "text": "Bare liveness probe; answer briefly."
+                    }],
+                    "thinking": "Bare liveness probe; answer briefly."
+                })),
+            )
+            .await
+            .unwrap();
+        store
+            .append_message_with_metadata(
+                "chat-merge",
+                "assistant",
+                "Hey — Orchestrator here.",
+                true,
+                Some(&json!({
+                    "isTrace": true,
+                    "steps": [],
+                    "usage": {"total_input_tokens": 10, "total_output_tokens": 4}
+                })),
+            )
+            .await
+            .unwrap();
+
+        let chat = store.get_chat("chat-merge").await.unwrap().unwrap();
+        let messages = chat["messages"].as_array().cloned().unwrap_or_default();
+        assert_eq!(
+            messages.len(),
+            1,
+            "duplicate rows should collapse: {messages:?}"
+        );
+        let metadata = &messages[0]["metadata"];
+        assert_eq!(
+            metadata["thinking"],
+            json!("Bare liveness probe; answer briefly.")
+        );
+        assert_eq!(metadata["duration"], json!("3s"));
+        assert_eq!(
+            metadata["liveTimeline"]
+                .as_array()
+                .map(Vec::len)
+                .unwrap_or_default(),
+            1
+        );
+        assert_eq!(metadata["usage"]["total_input_tokens"], json!(10));
+        assert_eq!(metadata["isTrace"], json!(true));
     }
 
     #[tokio::test]

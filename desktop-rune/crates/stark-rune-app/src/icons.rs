@@ -453,7 +453,8 @@ pub(crate) fn terminal(size: f32, color: rune::Color) -> Shape {
     lucide(&["M12 19h8", "m4 17 6-6-6-6"], size, 2.0, color)
 }
 
-/// Lucide `Info` (runtime notice).
+/// Lucide `Info`.
+#[allow(dead_code)]
 pub(crate) fn info(size: f32, color: rune::Color) -> Shape {
     lucide(
         &[

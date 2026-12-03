@@ -381,9 +381,10 @@ async fn ensure_supervisor_chat(
 
 fn board_digest(detail: &Value) -> String {
     let mut lines = vec![format!(
-        "Project: {} — status {}",
+        "Project: {} — status {} / plan {}",
         detail["project"]["title"].as_str().unwrap_or("Project"),
-        detail["project"]["status"].as_str().unwrap_or("unknown")
+        detail["project"]["status"].as_str().unwrap_or("unknown"),
+        detail["project"]["plan_status"].as_str().unwrap_or("none")
     )];
     lines.push("Milestones:".to_string());
     for milestone in detail["milestones"].as_array().into_iter().flatten() {
@@ -454,7 +455,7 @@ fn group_chat_prompt(
         "You are in the group chat, not working a board item. Answer the sender, ask a precise question if you need one, and use group_send when you need to reach another teammate. Do not do item work and do not edit files."
     };
     format!(
-        "You are {display}, a participant in the group project \"{project}\".\n\n{role}\n\n{board}\n\nRecent group room (oldest first):\n{recent}\n\nMessages addressed to you since your last turn:\n{unread}\n\nRules:\n- Reply briefly and concretely. Do not claim work you did not do.\n- Your final message is posted to the group chat automatically unless you already sent with group_send.\n- Use group_send(to=[...], intent=ask|handoff|inform) to message a teammate or the owner.\n- If this is FYI and no reply is needed, answer exactly [SILENT].\n- Never message yourself. Keep the conversation moving; do not repeat the same status.",
+        "You are {display}, a participant in the group project \"{project}\".\n\n{role}\n\n{board}\n\nRecent group room (oldest first):\n{recent}\n\nMessages addressed to you since your last turn:\n{unread}\n\nRules:\n- Reply briefly and concretely. Do not claim work you did not do.\n- If the project status is plan_ready, the plan is parked until the owner starts it. Never say work is underway, never promise \"final polish\", and never invent another plan. Tell the owner to press Start team (or type start).\n- Your final message is posted to the group chat automatically unless you already sent with group_send.\n- Use group_send(to=[...], intent=ask|handoff|inform) to message a teammate or the owner.\n- If this is FYI and no reply is needed, answer exactly [SILENT].\n- Never message yourself. Keep the conversation moving; do not repeat the same status.",
         project = detail["project"]["title"].as_str().unwrap_or("Project"),
         board = board_digest(detail),
         recent = message_lines(recent, 12),
@@ -544,8 +545,6 @@ pub(crate) fn group_item_runtime(
     group_member_runtime(registry, owner, detail)
         .ok_or_else(|| format!("owner_member '{owner}' does not match an agent"))
 }
-
-pub(crate) const GROUP_RUNTIME_NOTICE: &str = "Group projects run in their project folder. Members can message each other, tag one or several teammates, and propose milestones. Direct and Everyone messages wake the recipients; the Orchestrator runs a 30-minute standup by default. Items tagged needs-approval (or flagged requires_approval) park for approval.";
 
 pub(crate) async fn run_group_item(
     state: ServerState,
@@ -1191,6 +1190,9 @@ pub(crate) async fn run_group_chat(
     let follow_up = Arc::new(Mutex::new(VecDeque::new()));
     let agent_run_id = Checkpoint::next_run_id();
     let latest = Arc::new(Mutex::new(None));
+    let _ = groups
+        .set_run_agent_run_id(&project_id, &group_run_id, &agent_run_id)
+        .await;
     if let Err(error) = state.runs.claim(
         &chat_id,
         RunClaim {
@@ -1474,6 +1476,9 @@ pub(crate) async fn run_group_supervisor(
     let follow_up = Arc::new(Mutex::new(VecDeque::new()));
     let agent_run_id = Checkpoint::next_run_id();
     let latest = Arc::new(Mutex::new(None));
+    let _ = groups
+        .set_run_agent_run_id(&project_id, &group_run_id, &agent_run_id)
+        .await;
     if let Err(error) = state.runs.claim(
         &chat_id,
         RunClaim {
@@ -1755,6 +1760,11 @@ async fn deliver_pending_notices(state: &ServerState, groups: &GroupStore) {
 
 /// Turn unread mail and due standups into bounded runs. The scheduler owns
 /// this; agents never start each other directly.
+pub(crate) fn member_can_answer_chat(candidate: &Value) -> bool {
+    let agent_key = candidate["agent_key"].as_str().unwrap_or("");
+    !agent_key.eq_ignore_ascii_case("orchestrator")
+}
+
 pub(crate) async fn dispatch_group_chat(state: &ServerState, groups: &GroupStore, project: &Value) {
     let Some(project_id) = project["id"].as_str().map(str::to_string) else {
         return;
@@ -1817,6 +1827,12 @@ pub(crate) async fn dispatch_group_chat(state: &ServerState, groups: &GroupStore
     for candidate in candidates
         .into_iter()
         .filter(|candidate| candidate["wake"].as_bool().unwrap_or(false))
+        .filter(|candidate| {
+            // The supervisor is the Orchestrator. A legacy orchestrator
+            // member woke too and produced a second "Orchestrator" reply for
+            // the same owner message.
+            member_can_answer_chat(candidate)
+        })
         .take(4)
     {
         let Some(member_id) = candidate["member_id"].as_str().map(str::to_string) else {
@@ -1853,6 +1869,12 @@ pub(crate) async fn dispatch_group_chat(state: &ServerState, groups: &GroupStore
 
 pub(crate) async fn group_loop(state: ServerState, shutdown: CancellationToken) {
     let groups = state.groups.clone();
+    let removed = groups.deactivate_duplicate_planner_members().await;
+    if removed > 0 {
+        tracing::info!(
+            "deactivated {removed} redundant planner member(s) in legacy group projects"
+        );
+    }
     match groups.recover_doing_items().await {
         Ok(count) if count > 0 => tracing::info!("recovered {count} interrupted group item(s)"),
         Ok(_) => {}

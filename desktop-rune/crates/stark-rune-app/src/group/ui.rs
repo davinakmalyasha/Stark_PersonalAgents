@@ -27,7 +27,7 @@ fn rgba(r: f32, g: f32, b: f32, a: f32) -> rune::Color {
 
 pub const OWNER_NAMES: [&str; 4] = ["owner", "human", "you", "user"];
 pub const SUPERVISOR_NAMES: [&str; 3] = ["supervisor", "stark", "orchestrator"];
-pub const NON_PARTICIPANTS: [&str; 9] = [
+pub const NON_PARTICIPANTS: [&str; 10] = [
     "all",
     "everyone",
     "group",
@@ -37,6 +37,7 @@ pub const NON_PARTICIPANTS: [&str; 9] = [
     "user",
     "supervisor",
     "stark",
+    "orchestrator",
 ];
 
 pub fn raw_name(value: &str) -> String {
@@ -581,6 +582,15 @@ pub fn participant_names(entries: &[ChatEntry], members: &[GroupMember]) -> Vec<
         if NON_PARTICIPANTS.contains(&lower.as_str()) {
             return;
         }
+        // Older member-addressed rows can expose the raw member id when the
+        // target-label join had no row. The member's display name is added
+        // below; never render the id as a second participant.
+        if members
+            .iter()
+            .any(|member| member.id.eq_ignore_ascii_case(&name))
+        {
+            return;
+        }
         if !out.iter().any(|existing| existing.to_lowercase() == lower) {
             out.push(name);
         }
@@ -613,6 +623,60 @@ mod tests {
         assert_eq!(money(0.5), "$0.5000");
         assert_eq!(money(2.0), "$2.00");
         assert_eq!(iso_from_secs(0), "1970-01-01T00:00:00Z");
+    }
+
+    #[test]
+    fn participant_names_skip_raw_member_ids_and_duplicate_orchestrators() {
+        let entries = vec![
+            ChatEntry {
+                id: "1".to_string(),
+                seq: Some(1),
+                kind: "message".to_string(),
+                ts: 1,
+                from: "owner".to_string(),
+                to: "member-developer-1".to_string(),
+                body: "hi".to_string(),
+                message_kind: "note".to_string(),
+                intent: "ask".to_string(),
+                item_id: None,
+                reply_to: None,
+                error: None,
+                derived: false,
+            },
+            ChatEntry {
+                id: "2".to_string(),
+                seq: Some(2),
+                kind: "message".to_string(),
+                ts: 2,
+                from: "Developer".to_string(),
+                to: "owner".to_string(),
+                body: "hello".to_string(),
+                message_kind: "reply".to_string(),
+                intent: "ask".to_string(),
+                item_id: None,
+                reply_to: None,
+                error: None,
+                derived: false,
+            },
+        ];
+        let members = vec![
+            GroupMember {
+                id: "member-developer-1".to_string(),
+                name: "Developer".to_string(),
+                display: "Developer".to_string(),
+                agent_key: "developer".to_string(),
+                ..GroupMember::default()
+            },
+            GroupMember {
+                id: "member-orchestrator-1".to_string(),
+                name: "Orchestrator".to_string(),
+                display: "Orchestrator".to_string(),
+                agent_key: "orchestrator".to_string(),
+                ..GroupMember::default()
+            },
+        ];
+        let names = participant_names(&entries, &members);
+        assert_eq!(names, vec!["Developer".to_string()]);
     }
 
     #[test]

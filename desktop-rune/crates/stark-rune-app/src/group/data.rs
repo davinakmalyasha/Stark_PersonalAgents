@@ -429,6 +429,7 @@ pub struct GroupMessage {
     pub intent: String,
     pub item_id: Option<String>,
     pub run_id: Option<String>,
+    pub from_member_id: Option<String>,
     pub reply_to: Option<u64>,
     pub thread_root: Option<u64>,
     pub reply_all: bool,
@@ -448,6 +449,7 @@ impl GroupMessage {
             intent: str_of(v, "intent"),
             item_id: opt_str(v, "item_id"),
             run_id: opt_str(v, "run_id"),
+            from_member_id: opt_str(v, "from_member_id"),
             reply_to: v.get("reply_to").and_then(Value::as_u64),
             thread_root: v.get("thread_root").and_then(Value::as_u64),
             reply_all: bool_of(v, "reply_all"),
@@ -514,7 +516,6 @@ pub struct GroupDetail {
     pub path: String,
     pub workspace_path: String,
     pub workspace_missing: bool,
-    pub runtime_notice: Option<String>,
     pub shell_enabled: bool,
     pub current_cycle: i64,
     pub plan_status: String,
@@ -541,7 +542,6 @@ impl GroupDetail {
             path: str_of(v, "path"),
             workspace_path: str_of(v, "workspace_path"),
             workspace_missing: bool_of(v, "workspace_missing"),
-            runtime_notice: opt_str(v, "runtime_notice"),
             shell_enabled: bool_of(v, "shell_enabled"),
             current_cycle: i64_of(v, "current_cycle"),
             plan_status: str_of(v, "plan_status"),
@@ -579,8 +579,30 @@ impl GroupDetail {
             .collect()
     }
 
+    #[allow(dead_code)]
     pub fn typing(&self) -> Vec<&GroupMember> {
         self.members.iter().filter(|member| member.typing).collect()
+    }
+
+    /// Runs that can post into the group room. Item workers show in the rail,
+    /// not as chat typing bubbles.
+    pub fn typing_runs(&self) -> Vec<&GroupRun> {
+        let mut runs: Vec<&GroupRun> = self
+            .runs
+            .iter()
+            .filter(|run| {
+                run.status == "running"
+                    && matches!(run.kind.as_str(), "chat" | "supervisor" | "standup")
+                    && run.chat_id.as_deref().is_some_and(|id| !id.is_empty())
+            })
+            .collect();
+        runs.sort_by(|left, right| {
+            left.started_at
+                .unwrap_or(0.0)
+                .partial_cmp(&right.started_at.unwrap_or(0.0))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        runs
     }
 
     pub fn item(&self, id: &str) -> Option<&GroupItem> {
@@ -621,7 +643,7 @@ mod tests {
         let v: Value = serde_json::from_str(
             r#"{
               "id":"p1","path":"C:/meta","workspace_path":"C:/work","shell_enabled":true,
-              "runtime_notice":"tick","current_cycle":2,"plan_status":"ready",
+              "current_cycle":2,"plan_status":"ready",
               "project":{"id":"p1","title":"Ship it","status":"running","goal":"Ship it","cycle":2,
                 "spent_usd":1.5,"budget_usd":4,"deadline":123,"max_parallel":2,
                 "schedule":{"start_mode":"scheduled","recurrence":"daily","repeat_active":true,"next_run_at":999},
@@ -670,7 +692,13 @@ mod tests {
             ],
             "messages":[{"seq":5,"ts":99,"from":"Developer 1","to":"Developer 1, UI 1",
                 "to_labels":["Developer 1","UI 1"],"body":"ping","kind":"note","intent":"ask",
-                "reply_to":4,"thread_root":3,"reply_all":true}]
+                "reply_to":4,"thread_root":3,"reply_all":true,"run_id":"run-1"}],
+            "runs":[
+                {"id":"gr1","kind":"chat","status":"running","chat_id":"chat-1",
+                 "member":"Developer 1","agent_key":"developer","started_at":1.0,"run_id":"run-1"},
+                {"id":"gr2","kind":"item","status":"running","chat_id":"chat-2",
+                 "member":"Developer 1","agent_key":"developer","started_at":2.0}
+            ]
         });
         let d = GroupDetail::from_json(&v);
         assert_eq!(d.project.standup_minutes, 30);
@@ -683,7 +711,12 @@ mod tests {
         assert_eq!(d.messages[0].intent, "ask");
         assert_eq!(d.messages[0].reply_to, Some(4));
         assert_eq!(d.messages[0].thread_root, Some(3));
+        assert_eq!(d.messages[0].run_id.as_deref(), Some("run-1"));
         assert!(d.messages[0].reply_all);
+        let typing = d.typing_runs();
+        assert_eq!(typing.len(), 1);
+        assert_eq!(typing[0].chat_id.as_deref(), Some("chat-1"));
+        assert_eq!(typing[0].run_id.as_deref(), Some("run-1"));
     }
 
     #[test]

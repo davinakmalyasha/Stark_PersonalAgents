@@ -109,7 +109,7 @@ fn shell_badge() -> El {
         )
 }
 
-fn action_button(label: &str, primary: bool, glyph: Option<rune::Shape>) -> El {
+pub(super) fn action_button(label: &str, primary: bool, glyph: Option<rune::Shape>) -> El {
     let mut style = rune::tok::TextStyle::new(11.0, 550.0);
     style.line_height = 16.5;
     let fg = if primary {
@@ -546,21 +546,6 @@ pub fn group_modal<S: ProjectsHost + 'static>(g: &GroupState, w: f32, h: f32) ->
                 .color(ink("#a1a1aa")),
         );
     }
-    if let Some(runtime) = detail.and_then(|d| d.runtime_notice.as_ref()) {
-        has_notice = true;
-        notice = notice.child(
-            row()
-                .items_center()
-                .gap(5.0)
-                .child(icon(12.0, crate::icons::info(12.0, ink("#a1a1aa"))))
-                .child(
-                    text(runtime.clone())
-                        .font(rune::tok::TextStyle::new(10.5, 400.0))
-                        .color(ink("#a1a1aa")),
-                ),
-        );
-    }
-
     let mut card = col()
         .key("gp-modal")
         .w(panel_w)
@@ -622,7 +607,7 @@ pub fn group_modal<S: ProjectsHost + 'static>(g: &GroupState, w: f32, h: f32) ->
                     )
                     .child(
                         action_button(
-                            "Approve & start",
+                            "Start team",
                             true,
                             Some(crate::icons::play(11.0, ink("#0a0a0d"))),
                         )

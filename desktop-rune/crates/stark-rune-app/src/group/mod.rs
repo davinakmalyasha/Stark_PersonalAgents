@@ -9,9 +9,9 @@ pub mod rail;
 pub mod settings;
 pub mod ui;
 
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, Sender};
 
-use data::{GroupDetail, GroupItem};
+use data::{GroupDetail, GroupItem, GroupMessage};
 
 /// The three rail tabs (`GroupProjectRail.tsx`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -33,9 +33,33 @@ pub enum Menu {
 
 struct GroupMsg {
     detail: Result<GroupDetail, String>,
-    /// An action (approval/op/message) rather than the 3 s poll. Errors keep
-    /// the visible detail and show the notice line.
+    /// An action (approval/op/message) rather than the periodic poll. Errors
+    /// keep the visible detail and show the notice line.
     action: bool,
+}
+
+/// One in-flight agent's live chat draft. Fed by the same SSE feed the main
+/// transcript uses, so the group room can show words before the final message
+/// is posted.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GroupLive {
+    pub chat_id: String,
+    pub run_id: String,
+    pub label: String,
+    pub started_at: f64,
+    pub text: String,
+    pub reasoning: String,
+    pub activity: String,
+    pub finished: bool,
+    updated_at_ms: f64,
+}
+
+struct GroupLiveMsg {
+    chat_id: String,
+    run_id: String,
+    label: String,
+    started_at: f64,
+    frame: crate::stream::SseFrame,
 }
 
 /// All group-modal state. Owned by `ProjectsState` so the rail, board and
@@ -73,6 +97,11 @@ pub struct GroupState {
     pub draft: rune::TextEdit,
     pub sending: bool,
     pub send_error: Option<String>,
+    /// The owner's message is painted immediately; the server detail replaces
+    /// it once the POST lands.
+    pub pending_send: Option<GroupMessage>,
+    /// Live token drafts keyed by chat id.
+    pub live: std::collections::HashMap<String, GroupLive>,
     pub settings: settings::GroupSettingsState,
     pub activity_filter: String,
     pub show_past_cycles: bool,
@@ -90,7 +119,13 @@ pub struct GroupState {
     pub notes: crate::notes::NotesState,
     last_ok: f64,
     last_try: f64,
+    /// Periodic detail fetch. Kept separate from `inbox` so a slow send or
+    /// approval cannot freeze live chat updates.
+    poll_inbox: Option<Receiver<GroupMsg>>,
     inbox: Option<Receiver<GroupMsg>>,
+    live_inbox: Option<Receiver<GroupLiveMsg>>,
+    live_tx: Option<Sender<GroupLiveMsg>>,
+    live_threads: std::collections::HashSet<String>,
 }
 
 impl std::fmt::Debug for GroupState {
@@ -133,6 +168,8 @@ impl Clone for GroupState {
             draft: self.draft.clone(),
             sending: self.sending,
             send_error: self.send_error.clone(),
+            pending_send: self.pending_send.clone(),
+            live: self.live.clone(),
             settings: self.settings.clone(),
             activity_filter: self.activity_filter.clone(),
             show_past_cycles: self.show_past_cycles,
@@ -150,7 +187,11 @@ impl Clone for GroupState {
             notes: self.notes.clone(),
             last_ok: self.last_ok,
             last_try: self.last_try,
+            poll_inbox: None,
             inbox: None,
+            live_inbox: None,
+            live_tx: None,
+            live_threads: self.live_threads.clone(),
         }
     }
 }
@@ -184,6 +225,8 @@ impl Default for GroupState {
             draft: rune::TextEdit::new(""),
             sending: false,
             send_error: None,
+            pending_send: None,
+            live: std::collections::HashMap::new(),
             settings: settings::GroupSettingsState::default(),
             activity_filter: "all".to_string(),
             show_past_cycles: false,
@@ -201,7 +244,11 @@ impl Default for GroupState {
             notes: crate::notes::NotesState::default(),
             last_ok: 0.0,
             last_try: 0.0,
+            poll_inbox: None,
             inbox: None,
+            live_inbox: None,
+            live_tx: None,
+            live_threads: std::collections::HashSet::new(),
         }
     }
 }
@@ -239,6 +286,12 @@ impl GroupState {
         self.expanded.clear();
         self.draft.text.clear();
         self.send_error = None;
+        self.pending_send = None;
+        self.live.clear();
+        self.live_threads.clear();
+        self.live_inbox = None;
+        self.live_tx = None;
+        self.poll_inbox = None;
         self.notes.host = self.host.clone();
         self.notes.port = port;
         self.settings = settings::GroupSettingsState::default();
@@ -278,18 +331,24 @@ impl GroupState {
         self.op_busy = None;
         self.sending = false;
         self.send_error = None;
+        self.pending_send = None;
         self.reply_to = None;
         self.reply_preview = None;
+        self.poll_inbox = None;
         self.inbox = None;
+        self.live.clear();
+        self.live_threads.clear();
+        self.live_inbox = None;
+        self.live_tx = None;
         self.notes.open = false;
         self.settings.open = false;
         self.selected_run = None;
     }
 
-    fn spawn_detail(&mut self, id: String, action: bool) {
+    fn spawn_detail(&mut self, id: String, _action: bool) {
         self.last_try = crate::clock::now_millis() as f64 / 1000.0;
         let (tx, rx) = std::sync::mpsc::channel();
-        self.inbox = Some(rx);
+        self.poll_inbox = Some(rx);
         #[cfg(not(target_arch = "wasm32"))]
         let (host, port) = (self.host.clone(), self.port);
         #[cfg(target_arch = "wasm32")]
@@ -300,17 +359,25 @@ impl GroupState {
                     Ok(v) => Ok(GroupDetail::from_json(&v)),
                     Err(e) => Err(e),
                 };
-                let _ = tx.send(GroupMsg { detail, action });
+                let _ = tx.send(GroupMsg {
+                    detail,
+                    action: false,
+                });
             });
         }
         #[cfg(not(target_arch = "wasm32"))]
         std::thread::spawn(move || {
             let detail = fetch_detail(&host, port, &id);
-            let _ = tx.send(GroupMsg { detail, action });
+            let _ = tx.send(GroupMsg {
+                detail,
+                action: false,
+            });
         });
     }
 
-    /// Drain one snapshotted request and keep the 3 s detail poll alive.
+    /// Drain live drafts and both request channels, then schedule the next
+    /// detail fetch. Polling is independent of actions so a slow send cannot
+    /// freeze the room.
     pub fn poll(&mut self, clock: f64) -> bool {
         if let Some(rx) = self.trash_inbox.take() {
             match rx.try_recv() {
@@ -333,75 +400,321 @@ impl GroupState {
                 }
             }
         }
-        let Some(rx) = self.inbox.take() else {
-            if self.open_id.is_some()
-                && clock - self.last_ok >= 3.0
-                && clock - self.last_try >= 3.0
-                && !self.loading
-            {
-                let id = self.open_id.clone().unwrap_or_default();
-                self.spawn_detail(id, false);
-            }
-            return false;
-        };
-        let mut changed = false;
-        match rx.try_recv() {
-            Ok(msg) => {
-                let finished_op = self.op_busy.take();
-                let was_sending = self.sending;
-                self.loading = false;
-                self.sending = false;
-                self.busy_item = None;
-                match msg.detail {
-                    Ok(detail) => {
-                        self.detail = Some(detail);
-                        if self.pending_settings {
-                            self.pending_settings = false;
-                            crate::group::settings::open(self);
-                        }
-                        self.error = None;
-                        self.action_error = None;
-                        self.last_ok = clock;
-                        if let Some(op) = finished_op {
-                            let verb = match op.as_str() {
-                                "close" => "Close",
-                                "pause" => "Pause",
-                                "resume" => "Resume",
-                                other => other,
-                            };
-                            self.queued = Some(format!("{verb} queued — applies within ~15s."));
-                        }
-                    }
-                    Err(error) => {
-                        if was_sending {
-                            self.send_error = Some(error);
-                        } else if msg.action && self.detail.is_some() {
-                            self.action_error = Some(error);
-                        } else {
-                            self.error = Some(error);
-                        }
-                    }
+        let mut changed = self.poll_live();
+        if let Some(rx) = self.poll_inbox.take() {
+            match rx.try_recv() {
+                Ok(msg) => changed |= self.apply_group_msg(msg, clock),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.poll_inbox = Some(rx);
                 }
-                changed = true;
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.loading = false;
+                    changed = true;
+                }
             }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {
-                self.inbox = Some(rx);
-            }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.loading = false;
-                changed = true;
+        }
+        if let Some(rx) = self.inbox.take() {
+            match rx.try_recv() {
+                Ok(msg) => changed |= self.apply_group_msg(msg, clock),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.inbox = Some(rx);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.loading = false;
+                    changed = true;
+                }
             }
         }
         if self.open_id.is_some()
-            && clock - self.last_ok >= 3.0
-            && clock - self.last_try >= 3.0
+            && clock - self.last_ok >= 1.0
+            && clock - self.last_try >= 1.0
             && !self.loading
-            && self.inbox.is_none()
+            && self.poll_inbox.is_none()
         {
             let id = self.open_id.clone().unwrap_or_default();
             self.spawn_detail(id, false);
         }
         changed
+    }
+
+    fn apply_group_msg(&mut self, msg: GroupMsg, clock: f64) -> bool {
+        let action = msg.action;
+        let finished_op = if action { self.op_busy.take() } else { None };
+        let was_sending = action && self.sending;
+        self.loading = false;
+        if action {
+            self.sending = false;
+            self.busy_item = None;
+        }
+        match msg.detail {
+            Ok(detail) => {
+                let pending_landed = was_sending
+                    && self.pending_send.as_ref().is_some_and(|pending| {
+                        detail.messages.iter().any(|message| {
+                            message.from.eq_ignore_ascii_case("owner")
+                                && message.body == pending.body
+                                && message.seq > 0
+                        })
+                    });
+                if pending_landed {
+                    self.pending_send = None;
+                }
+                self.detail = Some(detail);
+                self.sync_live_streams();
+                if self.pending_settings {
+                    self.pending_settings = false;
+                    crate::group::settings::open(self);
+                }
+                self.error = None;
+                self.action_error = None;
+                self.last_ok = clock;
+                if let Some(op) = finished_op {
+                    let label = match op.as_str() {
+                        "approve_plan" => "Plan approved — starting the team.".to_string(),
+                        "start" => "Team started.".to_string(),
+                        "resume" => "Team resumed.".to_string(),
+                        "pause" => "Pause requested — current work may finish.".to_string(),
+                        "stop" => "Stop requested.".to_string(),
+                        "close" => "Project closed.".to_string(),
+                        other => format!("{other} requested."),
+                    };
+                    self.queued = Some(label);
+                }
+            }
+            Err(error) => {
+                if was_sending {
+                    self.send_error = Some(error);
+                    if let Some(pending) = self.pending_send.take() {
+                        self.draft.text = pending.body;
+                    }
+                } else if action && self.detail.is_some() {
+                    self.action_error = Some(error);
+                } else {
+                    self.error = Some(error);
+                }
+            }
+        }
+        true
+    }
+
+    /// True while a live draft is still growing. The shell wakes faster so
+    /// token text lands on screen instead of waiting for the 1 s poll.
+    pub fn live_animating(&self) -> bool {
+        let now = crate::clock::now_millis() as f64;
+        self.live.values().any(|live| {
+            !live.finished
+                && now - live.updated_at_ms < 600.0
+                && (!live.text.is_empty() || !live.reasoning.is_empty())
+        })
+    }
+
+    fn sync_live_streams(&mut self) {
+        let (active, active_chats, final_runs) = {
+            let Some(detail) = self.detail.as_ref() else {
+                return;
+            };
+            let active: Vec<(String, String, String, f64)> = detail
+                .typing_runs()
+                .into_iter()
+                .filter_map(|run| {
+                    let chat_id = run.chat_id.clone()?;
+                    let label = if matches!(run.kind.as_str(), "supervisor" | "standup") {
+                        "Orchestrator".to_string()
+                    } else {
+                        run.member
+                            .clone()
+                            .or_else(|| run.agent_key.clone())
+                            .unwrap_or_else(|| "Member".to_string())
+                    };
+                    let run_id = run.run_id.clone().unwrap_or_else(|| run.id.clone());
+                    Some((chat_id, run_id, label, run.started_at.unwrap_or(0.0)))
+                })
+                .collect();
+            let active_chats: std::collections::HashSet<String> =
+                active.iter().map(|(chat_id, ..)| chat_id.clone()).collect();
+            let final_runs: std::collections::HashSet<String> = detail
+                .messages
+                .iter()
+                .filter_map(|message| message.run_id.clone())
+                .collect();
+            (active, active_chats, final_runs)
+        };
+        #[cfg(target_arch = "wasm32")]
+        let _ = active;
+        self.live.retain(|chat_id, live| {
+            if !active_chats.contains(chat_id) {
+                return false;
+            }
+            !(live.finished && final_runs.contains(&live.run_id))
+        });
+        self.live_threads
+            .retain(|chat_id| active_chats.contains(chat_id));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            for (chat_id, run_id, label, started_at) in active {
+                if self.live_threads.contains(&chat_id) {
+                    continue;
+                }
+                self.spawn_live_stream(chat_id.clone(), run_id.clone(), label.clone(), started_at);
+                self.live_threads.insert(chat_id.clone());
+                self.live.entry(chat_id.clone()).or_insert(GroupLive {
+                    chat_id,
+                    run_id,
+                    label,
+                    started_at,
+                    ..GroupLive::default()
+                });
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn spawn_live_stream(
+        &mut self,
+        chat_id: String,
+        run_id: String,
+        label: String,
+        started_at: f64,
+    ) {
+        if self.live_tx.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.live_tx = Some(tx);
+            self.live_inbox = Some(rx);
+        }
+        let Some(tx) = self.live_tx.clone() else {
+            return;
+        };
+        let host = self.host.clone();
+        let port = self.port;
+        std::thread::spawn(move || {
+            let path = format!("/api/chats/{chat_id}/events");
+            let mut on_frame = |frame: crate::stream::SseFrame| -> bool {
+                if frame.event == "server.connected" {
+                    return true;
+                }
+                let terminal = frame.event == "done" || frame.event == "error";
+                let sent = tx
+                    .send(GroupLiveMsg {
+                        chat_id: chat_id.clone(),
+                        run_id: run_id.clone(),
+                        label: label.clone(),
+                        started_at,
+                        frame,
+                    })
+                    .is_ok();
+                sent && !terminal
+            };
+            let _ = crate::transport::get_sse(&host, port, &path, &mut on_frame);
+            let _ = tx.send(GroupLiveMsg {
+                chat_id,
+                run_id,
+                label,
+                started_at,
+                frame: crate::stream::SseFrame::new("closed", serde_json::json!({})),
+            });
+        });
+    }
+
+    fn poll_live(&mut self) -> bool {
+        let Some(rx) = self.live_inbox.take() else {
+            return false;
+        };
+        let mut changed = false;
+        loop {
+            match rx.try_recv() {
+                Ok(msg) => changed |= self.apply_live_frame(msg),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.live_inbox = Some(rx);
+                    break;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    break;
+                }
+            }
+        }
+        changed
+    }
+
+    fn apply_live_frame(&mut self, msg: GroupLiveMsg) -> bool {
+        let entry = self
+            .live
+            .entry(msg.chat_id.clone())
+            .or_insert_with(|| GroupLive {
+                chat_id: msg.chat_id.clone(),
+                run_id: msg.run_id.clone(),
+                label: msg.label.clone(),
+                started_at: msg.started_at,
+                ..GroupLive::default()
+            });
+        entry.updated_at_ms = crate::clock::now_millis() as f64;
+        let frame = msg.frame;
+        match frame.event.as_str() {
+            "delta" => {
+                let kind = frame
+                    .data
+                    .get("kind")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                let text = frame
+                    .data
+                    .get("text")
+                    .or_else(|| frame.data.get("preview"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                match kind {
+                    "text" | "text_snapshot" => {
+                        if !text.is_empty() {
+                            entry.text.push_str(text);
+                            cap_live_text(&mut entry.text);
+                        }
+                    }
+                    "reasoning" | "reasoning_snapshot" => {
+                        if !text.is_empty() {
+                            entry.reasoning.push_str(text);
+                            cap_live_text(&mut entry.reasoning);
+                        }
+                    }
+                    "tool_started" => {
+                        if let Some(tool) =
+                            frame.data.get("tool").and_then(serde_json::Value::as_str)
+                        {
+                            entry.activity = format!("Using {tool}");
+                        }
+                    }
+                    "tool_finished" => {
+                        entry.activity.clear();
+                    }
+                    "reset" => {
+                        entry.text.clear();
+                        entry.reasoning.clear();
+                        entry.activity.clear();
+                    }
+                    // Status frames (turn timing, token meters) are internal
+                    // bookkeeping. Only tool activity is useful in the room.
+                    _ => {}
+                }
+                true
+            }
+            "done" | "error" | "closed" => {
+                entry.finished = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn start_team(&mut self) {
+        let Some(detail) = self.detail.as_ref() else {
+            return;
+        };
+        if matches!(
+            detail.project.status.as_str(),
+            "plan_ready" | "paused" | "scheduled"
+        ) {
+            // The start op accepts a parked plan and a paused/scheduled run.
+            // The banner keeps the explicit plan-approval path.
+            self.op("start");
+        }
     }
 
     pub fn resolve(&mut self, item: &GroupItem, grant: bool) {
@@ -503,6 +816,30 @@ impl GroupState {
         self.draft.text.clear();
         let targets = self.targets.clone();
         let reply_to = self.reply_to;
+        let pending_to = if targets.iter().any(|target| target == "all") {
+            "all".to_string()
+        } else if targets.len() == 1 {
+            targets[0].clone()
+        } else {
+            targets.join(", ")
+        };
+        self.pending_send = Some(GroupMessage {
+            seq: 0,
+            ts: (crate::clock::now_millis() as f64 / 1000.0) as i64,
+            from: "owner".to_string(),
+            to: pending_to,
+            to_labels: targets.clone(),
+            body: body.clone(),
+            kind: "note".to_string(),
+            intent: "ask".to_string(),
+            item_id: None,
+            run_id: None,
+            from_member_id: None,
+            reply_to: reply_to.map(|seq| seq as u64),
+            thread_root: None,
+            reply_all: false,
+            deliver: true,
+        });
         self.reply_to = None;
         self.reply_preview = None;
         #[cfg(not(target_arch = "wasm32"))]
@@ -574,6 +911,7 @@ impl GroupState {
         };
         self.op_busy = Some("approve_plan".to_string());
         self.action_error = None;
+        self.queued = None;
         let (tx, rx) = std::sync::mpsc::channel();
         self.inbox = Some(rx);
         #[cfg(not(target_arch = "wasm32"))]
@@ -644,6 +982,15 @@ impl GroupState {
     pub fn set_path_note(&mut self, note: String) {
         self.path_note = Some(note);
     }
+}
+
+fn cap_live_text(text: &mut String) {
+    const LIMIT: usize = 12_000;
+    if text.chars().count() <= LIMIT {
+        return;
+    }
+    let skip = text.chars().count().saturating_sub(LIMIT);
+    *text = text.chars().skip(skip).collect();
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -755,6 +1102,11 @@ mod tests {
         g.draft.text = "ping".to_string();
         g.send();
         assert!(g.reply_to.is_none(), "reply target clears after send");
+        assert_eq!(
+            g.pending_send.as_ref().map(|message| message.body.as_str()),
+            Some("ping"),
+            "the owner message is painted optimistically"
+        );
 
         let started = Instant::now();
         while g.detail.is_none() && started.elapsed() < Duration::from_secs(5) {
@@ -770,5 +1122,70 @@ mod tests {
         assert_eq!(detail.messages[0].reply_to, Some(5));
         assert_eq!(detail.messages[0].to_labels.len(), 2);
         assert_eq!(detail.typing().len(), 1);
+        assert!(
+            g.pending_send.is_none(),
+            "server detail replaces the optimistic row"
+        );
+    }
+
+    #[test]
+    fn second_detail_snapshot_updates_the_chat_without_reopening() {
+        let detail = |seq: u64, body: &str| {
+            GroupDetail::from_json(&serde_json::json!({
+                "id": "p1",
+                "project": {"id": "p1", "title": "Chat", "status": "running"},
+                "messages": [{
+                    "seq": seq, "ts": seq, "from": "Orchestrator", "to": "owner",
+                    "body": body, "kind": "reply", "intent": "ask"
+                }]
+            }))
+        };
+        let mut g = GroupState {
+            open_id: Some("p1".to_string()),
+            ..GroupState::default()
+        };
+        assert!(g.apply_group_msg(
+            GroupMsg {
+                detail: Ok(detail(1, "first")),
+                action: false,
+            },
+            1.0
+        ));
+        assert_eq!(g.detail.as_ref().unwrap().messages.len(), 1);
+        assert!(g.apply_group_msg(
+            GroupMsg {
+                detail: Ok(detail(2, "second")),
+                action: false,
+            },
+            2.0
+        ));
+        let messages = &g.detail.as_ref().unwrap().messages;
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].body, "second");
+    }
+
+    #[test]
+    fn live_draft_frames_accumulate_and_finish() {
+        let mut g = GroupState::default();
+        let frame = |event: &str, kind: &str, text: &str| GroupLiveMsg {
+            chat_id: "chat-live".to_string(),
+            run_id: "run-live".to_string(),
+            label: "Developer".to_string(),
+            started_at: 1.0,
+            frame: crate::stream::SseFrame::new(
+                event,
+                serde_json::json!({"kind": kind, "text": text}),
+            ),
+        };
+        assert!(g.apply_live_frame(frame("delta", "reasoning", "Think.")));
+        assert!(g.apply_live_frame(frame("delta", "text", "Working")));
+        assert!(g.apply_live_frame(frame("delta", "text", " now.")));
+        let live = g.live.get("chat-live").expect("live draft");
+        assert_eq!(live.reasoning, "Think.");
+        assert_eq!(live.text, "Working now.");
+        assert!(g.live_animating());
+        assert!(g.apply_live_frame(frame("done", "", "")));
+        assert!(!g.live_animating());
+        assert!(g.live["chat-live"].finished);
     }
 }

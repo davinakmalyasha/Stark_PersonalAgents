@@ -58,7 +58,7 @@ mod schedule_runner;
 mod screen_routes;
 mod voice;
 use durable_agents::agent_loop;
-use group_runner::{GROUP_RUNTIME_NOTICE, group_loop};
+use group_runner::group_loop;
 use inbox_loop::inbox_loop;
 use pairing::PairingStore;
 use schedule_runner::schedule_loop;
@@ -6314,7 +6314,6 @@ async fn create_group_handler(
         "path": detail["path"],
         "workspace_path": detail["workspace_path"],
         "title": title,
-        "runtime_notice": GROUP_RUNTIME_NOTICE,
         "project": detail["project"],
         "members": detail["members"],
         "milestones": detail["milestones"],
@@ -6590,7 +6589,6 @@ async fn group_handler(
         detail["workspace_path"] = json!(workspace.path);
         detail["project"]["workspace_path"] = json!(workspace.path);
     }
-    detail["runtime_notice"] = json!(GROUP_RUNTIME_NOTICE);
     let workspace = detail["workspace_path"].as_str().unwrap_or("");
     detail["workspace_missing"] =
         json!(workspace.trim().is_empty() || !FsPath::new(workspace).is_dir());
@@ -6806,6 +6804,36 @@ fn message_targets(value: &Value) -> Vec<String> {
     }
 }
 
+/// Owner commands that should start a parked plan instead of waking the
+/// supervisor for another status message. Keep this deliberately exact so
+/// "let's start with the landing page" remains normal conversation.
+fn owner_start_command(body: &str) -> bool {
+    let normalized = body
+        .trim()
+        .trim_matches(|character: char| matches!(character, '"' | '\'' | '“' | '”' | '‘' | '’'))
+        .trim_end_matches(&['.', '!', '?', ',', ';', ':'][..])
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    matches!(
+        normalized.as_str(),
+        "start"
+            | "begin"
+            | "go"
+            | "approve"
+            | "run it"
+            | "start team"
+            | "start the team"
+            | "approve plan"
+            | "approve and start"
+            | "approve & start"
+            | "lets go"
+            | "let's go"
+            | "let us go"
+    )
+}
+
 async fn group_message_handler(
     State(state): State<ServerState>,
     Path(project_id): Path<String>,
@@ -6837,6 +6865,27 @@ async fn group_message_handler(
     } else {
         request.intent.trim()
     };
+    let mut started = false;
+    if owner_start_command(&body) {
+        let status = state
+            .groups
+            .detail(&project_id, 0)
+            .await
+            .ok()
+            .and_then(|detail| detail["project"]["status"].as_str().map(str::to_string))
+            .unwrap_or_default();
+        if matches!(status.as_str(), "plan_ready" | "paused" | "scheduled") {
+            // An explicit owner "start" means run now, even when the project
+            // had a future schedule. The banner keeps the scheduled approval
+            // path.
+            state
+                .groups
+                .update(&project_id, "start", &json!({}))
+                .await
+                .map_err(group_error)?;
+            started = true;
+        }
+    }
     let seq = state
         .groups
         .send_addressed(stark_store::NewGroupMessage {
@@ -6844,7 +6893,7 @@ async fn group_message_handler(
             body: &body,
             to: &to,
             kind,
-            intent,
+            intent: if started { "inform" } else { intent },
             from_kind: "owner",
             from_member_id: None,
             from_label: "owner",
@@ -6852,10 +6901,17 @@ async fn group_message_handler(
             run_id: None,
             reply_to: request.reply_to,
             reply_all: request.reply_all,
-            deliver: true,
+            deliver: !started,
         })
         .await
         .map_err(group_error)?;
+    if started {
+        // Starting the team is the answer. Do not also wake the supervisor
+        // for a duplicate "starting" reply.
+        return Ok(Json(
+            json!({"ok": true, "seq": seq, "to": to, "started": true}),
+        ));
+    }
     // Active runs get the message immediately. Idle recipients are woken by
     // the group loop; queued item work sees it at its next turn.
     let detail = state.groups.detail(&project_id, 0).await.ok();
@@ -9792,6 +9848,45 @@ mod tests {
         let trashed = state.groups.trash(&id).await.unwrap();
         assert!(trashed["folder"].as_str().is_some());
         assert!(work.join("endpoint-work").exists() || work.exists());
+    }
+
+    #[test]
+    fn owner_start_commands_are_exact_and_punctuation_tolerant() {
+        for command in [
+            "start",
+            "Start.",
+            " GO! ",
+            "start team",
+            "Start the team.",
+            "approve & start",
+            "let's go",
+            "Approve plan",
+        ] {
+            assert!(owner_start_command(command), "should start: {command:?}");
+        }
+        for chat in [
+            "let's start with the landing page",
+            "start by reading the folder",
+            "go ahead and final polish",
+            "approve the export button",
+            "hello",
+        ] {
+            assert!(!owner_start_command(chat), "should stay chat: {chat:?}");
+        }
+    }
+
+    #[test]
+    fn planner_members_cannot_duplicate_the_supervisor() {
+        let candidate = |key: &str| json!({"agent_key": key});
+        assert!(crate::group_runner::member_can_answer_chat(&candidate(
+            "developer"
+        )));
+        assert!(crate::group_runner::member_can_answer_chat(&candidate(
+            "lead"
+        )));
+        assert!(!crate::group_runner::member_can_answer_chat(&candidate(
+            "orchestrator"
+        )));
     }
 
     #[test]

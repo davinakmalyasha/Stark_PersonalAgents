@@ -2247,6 +2247,16 @@ fn schedule_picker<S: ProjectsHost + 'static>(d: &NewProjectDialog) -> El {
                 d.review_plan = !d.review_plan;
             },
         ))
+        .child(
+            text(if review {
+                "Plan review is on — the team waits for Start team before working."
+            } else {
+                "The team starts automatically when the plan is ready."
+            })
+            .w_full()
+            .font(rune::tok::TextStyle::new(9.0, 400.0))
+            .color(ink("#52525b")),
+        )
 }
 
 /// The live New Project dialog from the original design:
@@ -2272,6 +2282,7 @@ pub fn new_project_dialog<S: ProjectsHost + 'static>(s: &ProjectsState, w: f32, 
     let path_empty = path.is_empty();
     let task_empty = d.task.text.trim().is_empty();
     let group = d.mode == NewProjectMode::Group;
+    let review = d.review_plan;
 
     let step_icon = if step == 1 {
         crate::icons::folder_open(12.0, ink("#a1a1aa"))
@@ -2722,8 +2733,10 @@ pub fn new_project_dialog<S: ProjectsHost + 'static>(s: &ProjectsState, w: f32, 
         )
         .child(task);
     let info = text(
-        if group {
-            "The board is created in this folder. The team plans milestones, runs them, and pings you for approvals."
+        if group && review {
+            "The board is created in this folder. The team drafts the plan first, then waits for you to press Start team before any work begins."
+        } else if group {
+            "The board is created in this folder. The team starts working as soon as the plan is ready."
         } else {
             "Opens the workspace with a normal chat and this prompt already in the dock."
         }
@@ -2824,13 +2837,13 @@ pub fn new_project_dialog<S: ProjectsHost + 'static>(s: &ProjectsState, w: f32, 
         .pb(16.0)
         .transition(crate::motion::project_step_enter())
         .child(summary)
+        .child(task_field)
         .child(modes)
         .child(if group {
             team_picker::<S>(s, d)
         } else {
             rune::el().size(0.0, 0.0).inert()
         })
-        .child(task_field)
         .child(if group {
             schedule_picker::<S>(d)
         } else {

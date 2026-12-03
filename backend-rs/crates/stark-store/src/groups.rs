@@ -360,6 +360,109 @@ impl GroupStore {
         self.detail(&id, 60).await
     }
 
+    /// The supervisor is the Orchestrator. Older projects sometimes also had
+    /// an `orchestrator` member, which produced a second identical reply for
+    /// every owner message. Deactivate that redundant planner slot while
+    /// keeping its chat history. Open items are reassigned to a real worker.
+    pub async fn deactivate_duplicate_planner_members(&self) -> usize {
+        let Ok(mut entries) = tokio::fs::read_dir(&self.root).await else {
+            return 0;
+        };
+        let mut removed = 0;
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            if !entry.path().is_dir() || !project_db(&entry.path()).is_file() {
+                continue;
+            }
+            let Some(project_id) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if project_id == ".trash" {
+                continue;
+            }
+            if let Ok(count) = self.deactivate_duplicate_planner_member(&project_id).await {
+                removed += count;
+            }
+        }
+        removed
+    }
+
+    async fn deactivate_duplicate_planner_member(&self, project_id: &str) -> Result<usize, String> {
+        validate_id(project_id)?;
+        let pool = open_pool(&self.root.join(project_id), false).await?;
+        let rows = sqlx::query(
+            "SELECT id, agent_key, display FROM members WHERE project_id = ? AND status = 'active' ORDER BY slot_index ASC, created_at ASC, id ASC",
+        )
+        .bind(project_id)
+        .fetch_all(&pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        if rows.len() <= 1 {
+            return Ok(0);
+        }
+        let redundant = rows.iter().find(|row| {
+            let key = row.try_get::<String, _>("agent_key").unwrap_or_default();
+            key.eq_ignore_ascii_case("orchestrator")
+        });
+        let Some(redundant) = redundant else {
+            return Ok(0);
+        };
+        let member_id: String = redundant.try_get("id").map_err(|error| error.to_string())?;
+        let display: String = redundant
+            .try_get("display")
+            .unwrap_or_else(|_| "Orchestrator".to_string());
+        let running: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM group_runs WHERE project_id = ? AND member_id = ? AND status = 'running'",
+        )
+        .bind(project_id)
+        .bind(&member_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap_or(0);
+        if running > 0 {
+            return Ok(0);
+        }
+        let replacement: Option<String> = rows.iter().find_map(|row| {
+            let id = row.try_get::<String, _>("id").ok()?;
+            (id != member_id).then_some(id)
+        });
+        sqlx::query(
+            "UPDATE items SET owner_member_id = ?, updated_at = ? WHERE project_id = ? AND owner_member_id = ? AND status NOT IN ('done', 'cancelled')",
+        )
+        .bind(&replacement)
+        .bind(now())
+        .bind(project_id)
+        .bind(&member_id)
+        .execute(&pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        sqlx::query(
+            "UPDATE members SET status = 'removed', updated_at = ? WHERE project_id = ? AND id = ?",
+        )
+        .bind(now())
+        .bind(project_id)
+        .bind(&member_id)
+        .execute(&pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        append_event(
+            &pool,
+            project_id,
+            "member.removed",
+            "system",
+            None,
+            None,
+            json!({
+                "member_id": member_id,
+                "display": display,
+                "reason": "redundant_planner",
+                "replacement": replacement,
+            }),
+        )
+        .await?;
+        pool.close().await;
+        Ok(1)
+    }
+
     pub async fn list(&self) -> Vec<Value> {
         let Ok(mut entries) = tokio::fs::read_dir(&self.root).await else {
             return Vec::new();
@@ -474,6 +577,7 @@ impl GroupStore {
                 "status": map_project_status(&project.get::<String, _>("status")),
                 "cycle": cycle,
                 "plan_status": project.try_get::<String, _>("plan_status").unwrap_or_else(|_| "none".to_string()),
+                "planner_agent": project.try_get::<String, _>("planner_agent").unwrap_or_else(|_| "orchestrator".to_string()),
                 "plan_review": project.try_get::<i64, _>("plan_review").unwrap_or(1) != 0,
                 "recurrence": project.try_get::<String, _>("recurrence").unwrap_or_else(|_| "none".to_string()),
                 "repeat_active": project.try_get::<i64, _>("repeat_active").unwrap_or(0) != 0,
@@ -1769,6 +1873,25 @@ impl GroupStore {
         let pool = open_pool(&self.root.join(project_id), false).await?;
         sqlx::query("UPDATE group_runs SET chat_id = ? WHERE project_id = ? AND id = ?")
             .bind(chat_id)
+            .bind(project_id)
+            .bind(run_id)
+            .execute(&pool)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    /// Link the durable group run row to the agent run id. The live chat
+    /// bubble uses this to replace itself with the final message exactly.
+    pub async fn set_run_agent_run_id(
+        &self,
+        project_id: &str,
+        run_id: &str,
+        agent_run_id: &str,
+    ) -> Result<(), String> {
+        let pool = open_pool(&self.root.join(project_id), false).await?;
+        sqlx::query("UPDATE group_runs SET run_id = ? WHERE project_id = ? AND id = ?")
+            .bind(agent_run_id)
             .bind(project_id)
             .bind(run_id)
             .execute(&pool)
@@ -4436,7 +4559,7 @@ impl GroupStore {
         .map_err(|error| error.to_string())?
         .unwrap_or(0);
         let rows = sqlx::query(
-            "SELECT seq, ts, from_kind, from_member_id, from_label, to_kind, to_member_id, body, kind, intent, item_id, run_id, reply_to, thread_root FROM group_messages m WHERE project_id = ? AND seq > ? AND deliver = 1 AND COALESCE(from_member_id, '') != ? AND (to_kind = 'all' OR (to_kind = 'member' AND to_member_id = ?) OR (to_kind = 'members' AND EXISTS (SELECT 1 FROM group_message_targets t WHERE t.project_id = m.project_id AND t.seq = m.seq AND t.member_id = ?))) AND kind NOT IN ('assignment', 'verdict', 'report') ORDER BY seq ASC LIMIT ?",
+            "SELECT seq, ts, from_kind, from_member_id, from_label, to_kind, to_member_id, body, kind, intent, item_id, run_id, reply_to, thread_root FROM group_messages m WHERE project_id = ? AND seq > ? AND deliver = 1 AND COALESCE(from_member_id, '') != ? AND (to_kind = 'all' OR (to_kind = 'member' AND to_member_id = ?) OR (to_kind = 'members' AND EXISTS (SELECT 1 FROM group_message_targets t WHERE t.project_id = m.project_id AND t.seq = m.seq AND t.member_id = ?))) AND kind NOT IN ('assignment', 'verdict', 'report') AND NOT EXISTS (SELECT 1 FROM members mm WHERE mm.project_id = m.project_id AND mm.id = m.from_member_id AND mm.status = 'removed' AND mm.agent_key = 'orchestrator') ORDER BY seq ASC LIMIT ?",
         )
         .bind(project_id)
         .bind(cursor)
@@ -4470,7 +4593,7 @@ impl GroupStore {
         .map_err(|error| error.to_string())?
         .unwrap_or(0);
         let rows = sqlx::query(
-            "SELECT seq, ts, from_kind, from_member_id, from_label, to_kind, to_member_id, body, kind, intent, item_id, run_id, reply_to, thread_root FROM group_messages WHERE project_id = ? AND seq > ? AND deliver = 1 AND from_kind != 'supervisor' AND (to_kind IN ('supervisor', 'all')) AND kind NOT IN ('assignment', 'verdict') ORDER BY seq ASC LIMIT ?",
+            "SELECT seq, ts, from_kind, from_member_id, from_label, to_kind, to_member_id, body, kind, intent, item_id, run_id, reply_to, thread_root FROM group_messages m WHERE project_id = ? AND seq > ? AND deliver = 1 AND from_kind != 'supervisor' AND (to_kind IN ('supervisor', 'all')) AND kind NOT IN ('assignment', 'verdict') AND NOT EXISTS (SELECT 1 FROM members mm WHERE mm.project_id = m.project_id AND mm.id = m.from_member_id AND mm.status = 'removed' AND mm.agent_key = 'orchestrator') ORDER BY seq ASC LIMIT ?",
         )
         .bind(project_id)
         .bind(cursor)
@@ -5856,7 +5979,7 @@ async fn messages_for(
     limit: usize,
 ) -> Result<Vec<Value>, String> {
     let rows = sqlx::query(
-        "SELECT m.seq, m.ts, m.from_kind, m.from_member_id, m.from_label, m.to_kind, m.to_member_id, m.body, m.kind, m.intent, m.item_id, m.run_id, m.deliver, m.delivered_at, m.reply_to, m.thread_root, m.reply_all FROM group_messages m WHERE m.project_id = ? ORDER BY m.seq DESC LIMIT ?",
+        "SELECT m.seq, m.ts, m.from_kind, m.from_member_id, m.from_label, m.to_kind, m.to_member_id, m.body, m.kind, m.intent, m.item_id, m.run_id, m.deliver, m.delivered_at, m.reply_to, m.thread_root, m.reply_all FROM group_messages m WHERE m.project_id = ? AND NOT EXISTS (SELECT 1 FROM members mm WHERE mm.project_id = m.project_id AND mm.id = m.from_member_id AND mm.status = 'removed' AND mm.agent_key = 'orchestrator') ORDER BY m.seq DESC LIMIT ?",
     )
     .bind(project_id)
     .bind(limit as i64)
@@ -5976,7 +6099,7 @@ async fn events_for(
 
 async fn latest_message(pool: &SqlitePool, project_id: &str) -> Option<Value> {
     if let Ok(Some(row)) = sqlx::query(
-        "SELECT seq, ts, from_kind, from_member_id, from_label, to_kind, to_member_id, body, kind, item_id, run_id FROM group_messages WHERE project_id = ? ORDER BY seq DESC LIMIT 1",
+        "SELECT seq, ts, from_kind, from_member_id, from_label, to_kind, to_member_id, body, kind, item_id, run_id FROM group_messages m WHERE m.project_id = ? AND NOT EXISTS (SELECT 1 FROM members mm WHERE mm.project_id = m.project_id AND mm.id = m.from_member_id AND mm.status = 'removed' AND mm.agent_key = 'orchestrator') ORDER BY seq DESC LIMIT 1",
     )
     .bind(project_id)
     .fetch_optional(pool)
@@ -7079,6 +7202,85 @@ mod tests {
                 .await
                 .unwrap()
                 .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_orchestrator_member_is_deactivated_and_hidden() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = GroupStore::new(dir.path());
+        store
+            .create(
+                &json!({
+                    "id": "legacy-orchestrator",
+                    "goal": "Talk",
+                    "members": [
+                        {"agent_key": "developer"},
+                        {"agent_key": "orchestrator"}
+                    ],
+                    "milestones": [{"id": "m1", "title": "Build"}]
+                }),
+                "ws-1",
+            )
+            .await
+            .unwrap();
+        let detail = store.detail("legacy-orchestrator", 0).await.unwrap();
+        let orchestrator_id = detail["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|member| member["agent_key"] == "orchestrator")
+            .and_then(|member| member["id"].as_str())
+            .unwrap()
+            .to_string();
+        let developer_id = detail["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|member| member["agent_key"] == "developer")
+            .and_then(|member| member["id"].as_str())
+            .unwrap()
+            .to_string();
+        for (member_id, label, body) in [
+            (&orchestrator_id, "Orchestrator", "legacy duplicate"),
+            (&developer_id, "Developer", "developer reply"),
+        ] {
+            store
+                .send_addressed(NewGroupMessage {
+                    project_id: "legacy-orchestrator",
+                    body,
+                    to: &["owner".to_string()],
+                    kind: "reply",
+                    intent: "ask",
+                    from_kind: "member",
+                    from_member_id: Some(member_id),
+                    from_label: label,
+                    item_id: None,
+                    run_id: None,
+                    reply_to: None,
+                    reply_all: false,
+                    deliver: true,
+                })
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(store.deactivate_duplicate_planner_members().await, 1);
+        assert_eq!(store.deactivate_duplicate_planner_members().await, 0);
+        let detail = store.detail("legacy-orchestrator", 20).await.unwrap();
+        assert_eq!(detail["members"].as_array().unwrap().len(), 1);
+        assert_eq!(detail["members"][0]["agent_key"], "developer");
+        let messages = detail["messages"].as_array().unwrap();
+        assert!(
+            messages
+                .iter()
+                .all(|message| message["body"] != "legacy duplicate"),
+            "removed planner replies stay hidden: {messages:?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|message| message["body"] == "developer reply")
         );
     }
 

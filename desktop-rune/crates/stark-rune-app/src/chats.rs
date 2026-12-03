@@ -709,13 +709,26 @@ pub(crate) fn parse_messages(v: &serde_json::Value) -> Vec<ChatMsgRow> {
                         .and_then(|x| x.get("liveTimeline"))
                         .map(crate::stream_accum::parse_segments)
                         .unwrap_or_default();
-                    // Old messages only carry the flattened thinking string.
-                    if timeline.is_empty() && !thinking.trim().is_empty() {
-                        timeline.push(crate::stream_accum::StreamSegment::Reasoning {
-                            text: thinking.clone(),
-                            agent: None,
-                            ms: None,
-                        });
+                    // Older projections can carry the flattened reasoning
+                    // separately from a timeline that only contains tools or
+                    // the final text. Keep the reasoning visible in "Worked
+                    // for" whenever the row recorded it.
+                    if !thinking.trim().is_empty()
+                        && !timeline.iter().any(|segment| {
+                            matches!(
+                                segment,
+                                crate::stream_accum::StreamSegment::Reasoning { .. }
+                            )
+                        })
+                    {
+                        timeline.insert(
+                            0,
+                            crate::stream_accum::StreamSegment::Reasoning {
+                                text: thinking.clone(),
+                                agent: None,
+                                ms: None,
+                            },
+                        );
                     }
                     let steps = meta
                         .and_then(|x| x.get("steps"))
@@ -1688,6 +1701,41 @@ mod tests {
         assert_eq!(row.final_text, "");
         assert!(row.hide_body);
         assert!(row.show_trace);
+    }
+
+    #[test]
+    fn reasoning_is_added_when_the_timeline_only_has_work_and_text() {
+        let payload = serde_json::json!({"messages": [{
+            "id": "m-reasoning-gap",
+            "role": "assistant",
+            "content": "Answered.",
+            "timestamp": "2026-11-12T12:00:00Z",
+            "metadata": {
+                "isTrace": true,
+                "thinking": "Check the board first.",
+                "liveTimeline": [
+                    {"type": "tool", "ev": {"id": "1", "name": "grep", "status": "done", "ok": true}},
+                    {"type": "text", "text": "Answered."}
+                ]
+            }
+        }]});
+        let rows = parse_messages(&payload);
+        let timeline = &rows[0].timeline;
+        assert!(
+            matches!(
+                timeline.first(),
+                Some(crate::stream_accum::StreamSegment::Reasoning { text, .. })
+                    if text == "Check the board first."
+            ),
+            "reasoning should lead the timeline: {timeline:?}"
+        );
+        assert!(
+            rows[0].activity.iter().any(|segment| matches!(
+                segment,
+                crate::stream_accum::StreamSegment::Reasoning { .. }
+            )),
+            "the trace body should include the recovered reasoning"
+        );
     }
 
     #[test]

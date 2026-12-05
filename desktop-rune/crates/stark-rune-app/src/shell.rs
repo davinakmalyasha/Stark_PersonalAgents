@@ -4314,6 +4314,46 @@ fn apply_group(s: &mut ShellState) {
     crate::projects::refresh_projects(&mut s.canvas.projects);
 }
 
+/// Static rail pose for the refined project cards: three live-looking rows
+/// (running, done, plan-ready with an approval wait) and no network.
+fn apply_group_projects(s: &mut ShellState) {
+    use crate::projects::GroupProject;
+    s.canvas.rail = RailTab::Group;
+    s.canvas.projects.auto = false;
+    s.canvas.projects.loading = false;
+    s.canvas.projects.projects = vec![
+        GroupProject {
+            id: "p-bet".to_string(),
+            title: "bet".to_string(),
+            status: "running".to_string(),
+            done: 3,
+            total: 12,
+            participants: vec!["Developer".to_string(), "UI 1".to_string()],
+            last_from: "Developer".to_string(),
+            last_body: "Good question. Short version: you are the owner — you decide what ships."
+                .to_string(),
+            ..GroupProject::default()
+        },
+        GroupProject {
+            id: "p-docs".to_string(),
+            title: "Docs refresh".to_string(),
+            status: "done".to_string(),
+            done: 8,
+            total: 8,
+            ..GroupProject::default()
+        },
+        GroupProject {
+            id: "p-launch".to_string(),
+            title: "Launch checklist".to_string(),
+            status: "plan_ready".to_string(),
+            done: 0,
+            total: 5,
+            waiting: 2,
+            ..GroupProject::default()
+        },
+    ];
+}
+
 fn apply_group_loading(s: &mut ShellState) {
     s.canvas.rail = RailTab::Group;
     let g = &mut s.canvas.projects.group;
@@ -4400,6 +4440,7 @@ pub fn shell_spec() -> AppSpec<ShellState> {
         ("ask", apply_ask),
         ("voice", apply_voice),
         ("group", apply_group),
+        ("group-projects", apply_group_projects),
         ("group-loading", apply_group_loading),
         ("settings", apply_settings),
         ("palette", apply_palette),
@@ -6261,8 +6302,9 @@ mod tests {
         let mut rt = Runtime::new(state, shell_view, (1280.0, 900.0), env);
         rt.frame(0.0);
         assert!(rt.find("side-projects").is_some());
-        assert!(rt.find("side-projects-scope").is_some());
-        let (x, y) = rt.find("side-projects-refresh").unwrap();
+        // Opening the Group rail is the load gesture; the live board has no
+        // refresh button of its own.
+        let (x, y) = rt.find("rail-Group chats").expect("group rail");
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         for _ in 0..5 {
@@ -6283,10 +6325,14 @@ mod tests {
             "side-projects-p1-title",
             "side-projects-p1-bar",
             "side-projects-p1-status",
+            "side-projects-p1-meta",
             "side-projects-p2-title",
         ] {
             assert!(rt.find(key).is_some(), "{key} mounted");
         }
+        // The card ends at its progress metadata; it does not echo the last
+        // group-chat message any more.
+        assert!(rt.find("side-projects-p1-last").is_none());
     }
 
     #[test]
@@ -6302,9 +6348,6 @@ mod tests {
             "side-projects-icon",
             "side-projects-title",
             "side-projects-count",
-            "side-projects-scope",
-            "side-projects-refresh",
-            "side-projects-refresh-icon",
             "side-projects-new",
             "side-projects-empty",
             "side-projects-empty-icon",
@@ -6312,6 +6355,10 @@ mod tests {
         ] {
             assert!(rt.find(key).is_some(), "{key} mounted");
         }
+        // The board is live: no scope filter chip and no manual refresh.
+        assert!(rt.find("side-projects-scope").is_none());
+        assert!(rt.find("side-projects-refresh").is_none());
+        assert!(rt.find("side-projects-refresh-icon").is_none());
         // The old subtitle, sticky toast and inline Trash block are gone.
         assert!(rt.find("side-projects-trash-toggle").is_none());
         assert!(rt.find("side-projects-toast").is_none());
@@ -6334,7 +6381,7 @@ mod tests {
         let mut rt = Runtime::new(state, shell_view, (240.0, 720.0), env);
         rt.frame(0.0);
         let panel = rt.presented("side-drawer").expect("drawer").0;
-        for key in ["side-projects-refresh", "side-projects-trash-open"] {
+        for key in ["side-projects-head", "side-projects-trash-open"] {
             let rect = rt.presented(key).unwrap_or_else(|| panic!("{key}")).0;
             assert!(
                 rect[0] >= panel[0] - 0.5 && rect[0] + rect[2] <= panel[0] + panel[2] + 0.5,

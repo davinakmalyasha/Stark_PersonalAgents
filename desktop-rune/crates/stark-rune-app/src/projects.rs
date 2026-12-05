@@ -408,7 +408,9 @@ pub struct ProjectsState {
     /// Chats are the only type now, so this stays empty (global) — the field
     /// remains because the server still scopes when a caller sets it.
     pub workspace_id: String,
-    /// Last `scoped` flag the server reported (drives the rail badge).
+    /// Last `scoped` flag the server reported. The rail no longer renders a
+    /// scope badge (the board is live and the header is minimal); retained
+    /// because the API reports it.
     pub scoped: bool,
     pub projects: Vec<GroupProject>,
     pub loading: bool,
@@ -1292,37 +1294,17 @@ async fn complete_new_project_wasm(
 
 /// Projects sidebar section: the Group panel's project list.
 ///
-/// Scoped by `ProjectsState.workspace_id` (empty = global); the `scoped`
-/// badge shows what the server applied. Cards keep their live keys so the
-/// shell tests and hit targets stay stable.
+/// Scoped by `ProjectsState.workspace_id` (empty = global). The board is live
+/// (the shell polls it), so the header carries no scope badge or refresh
+/// control. Cards keep their live keys so the shell tests and hit targets
+/// stay stable.
 pub fn projects_section<S: ProjectsHost + 'static>(s: &ProjectsState) -> El {
     let count = s.projects.len();
-    let refresh_glyph = crate::icons::lucide(
-        &["M21 12a9 9 0 1 1-2.64-6.36", "M21 3v6h-6"],
-        13.0,
-        2.0,
-        ink(if s.loading { "#52525b" } else { "#a1a1aa" }),
-    );
-    let mut refresh_icon = rune::el()
-        .key("side-projects-refresh-icon")
-        .size(13.0, 13.0)
-        .inert()
-        .shape(refresh_glyph);
-    if s.loading {
-        // One quiet turn per second, like the dialog's create loader.
-        refresh_icon = refresh_icon.looping(rune::LoopSpec::rotation(1.0));
-    }
-    let scope_label = if s.scoped { "Scoped" } else { "All" };
-    let scope_help = if s.scoped {
-        "Scoped to this workspace"
-    } else {
-        "Showing all projects"
-    };
     let header = row()
         .key("side-projects-head")
         .w_full()
         .items_center()
-        .gap(6.0)
+        .gap(8.0)
         .child(
             rune::el()
                 .key("side-projects-icon")
@@ -1355,47 +1337,6 @@ pub fn projects_section<S: ProjectsHost + 'static>(s: &ProjectsState) -> El {
                 .radius(5.0)
                 .fill(ink("#ffffff0d"))
                 .color(ink("#a1a1aa")),
-        )
-        .child(rune::el().grow(1.0))
-        .child(
-            row()
-                .key("side-projects-scope")
-                .items_center()
-                .gap(3.0)
-                .px(6.0)
-                .py(2.0)
-                .radius(5.0)
-                .fill(ink("#ffffff06"))
-                .border(1.0, ink("#ffffff10"))
-                .border_layout()
-                .help(scope_help)
-                .child(
-                    rune::el()
-                        .size(9.0, 9.0)
-                        .inert()
-                        .shape(crate::icons::globe(9.0, ink("#71717a"))),
-                )
-                .child(
-                    text(scope_label.to_string())
-                        .font(rune::tok::TextStyle::new(8.5, 600.0))
-                        .color(ink("#71717a")),
-                ),
-        )
-        .child(
-            rune::el()
-                .key("side-projects-refresh")
-                .role("button")
-                .focusable(true)
-                .label("Refresh projects")
-                .help("Refresh projects")
-                .size(24.0, 24.0)
-                .radius(6.0)
-                .center()
-                .hover(ink("#ffffff10"))
-                .on_press_enter(|s: &mut S| {
-                    refresh_projects(s.projects_mut());
-                })
-                .child(refresh_icon),
         );
 
     let new_button = row()
@@ -1438,7 +1379,16 @@ pub fn projects_section<S: ProjectsHost + 'static>(s: &ProjectsState) -> El {
         })
         .scroll_fade(rune::ScrollFade::strength(14.0));
 
-    if s.projects.is_empty() && !s.loading {
+    if s.projects.is_empty() && s.loading {
+        // The live board has no refresh control; first load still needs a
+        // quiet, non-spinning presence so the rail does not look empty.
+        list = list.child(
+            text("Loading projects…".to_string())
+                .key("side-projects-loading")
+                .font(rune::tok::TextStyle::new(9.5, 400.0))
+                .color(ink("#52525b")),
+        );
+    } else if s.projects.is_empty() {
         list = list.child(
             col()
                 .key("side-projects-empty")
@@ -1476,7 +1426,7 @@ pub fn projects_section<S: ProjectsHost + 'static>(s: &ProjectsState) -> El {
                         .color(ink("#52525b")),
                 ),
         );
-    } else if !s.projects.is_empty() {
+    } else {
         list = list.child(
             text("ACTIVE".to_string())
                 .font(rune::tok::TextStyle::new(8.5, 700.0))
@@ -2983,9 +2933,9 @@ fn project_card<S: ProjectsHost + 'static>(
     s: &ProjectsState,
 ) -> El {
     let (pad_x, pad_y, title_size) = if compact {
-        (11.0, 10.0, 11.5)
+        (12.0, 11.0, 12.0)
     } else {
-        (14.0, 12.0, 13.0)
+        (14.0, 13.0, 13.5)
     };
     let open_id = p.id.clone();
     let menu_id = p.id.clone();
@@ -3031,19 +2981,19 @@ fn project_card<S: ProjectsHost + 'static>(
     let mut card = col()
         .key(format!("{prefix}-{id}", id = p.id))
         .w_full()
-        .gap(7.0)
-        .radius(11.0)
+        .gap(8.0)
+        .radius(10.0)
         .fill(ink(if menu_open || waiting {
-            "#ffffff0a"
+            "#ffffff0b"
         } else {
-            "#ffffff05"
+            "#ffffff06"
         }))
         .border(
             1.0,
             ink(if menu_open || waiting {
-                "#ffffff24"
+                "#ffffff26"
             } else {
-                "#ffffff10"
+                "#ffffff12"
             }),
         )
         .px(pad_x)
@@ -3064,7 +3014,7 @@ fn project_card<S: ProjectsHost + 'static>(
                 .key(format!("{prefix}-{id}-head", id = p.id))
                 .w_full()
                 .items_center()
-                .gap(7.0)
+                .gap(8.0)
                 .child(rune::el().size(6.0, 6.0).radius(3.0).fill(ink(dot)))
                 .child(
                     text(p.title.clone())
@@ -3082,11 +3032,11 @@ fn project_card<S: ProjectsHost + 'static>(
                         "⋯".to_string()
                     })
                     .key(format!("{prefix}-{id}-menu", id = p.id))
-                    .size(20.0, 20.0)
+                    .size(22.0, 22.0)
                     .center()
-                    .radius(5.0)
+                    .radius(6.0)
                     .font(rune::tok::TextStyle::new(13.0, 700.0))
-                    .color(ink("#a1a1aa"))
+                    .color(ink("#71717a"))
                     .hover(ink("#ffffff14"))
                     .role("button")
                     .label(format!("Manage {}", p.title))
@@ -3101,98 +3051,53 @@ fn project_card<S: ProjectsHost + 'static>(
                         projects.confirm_delete = None;
                     }),
                 ),
-        )
-        .child(progress_bar(
+        );
+    if p.total > 0 {
+        card = card.child(progress_bar(
             &format!("{prefix}-{id}", id = p.id),
             p.fraction(),
             dot,
-        ))
+        ));
+    }
+    let mut meta = row()
+        .key(format!("{prefix}-{id}-meta", id = p.id))
+        .w_full()
+        .items_center()
+        .gap(8.0)
         .child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(6.0)
-                .child(
-                    text(if p.total == 0 {
-                        "No items yet".to_string()
-                    } else {
-                        format!("{} of {} items", p.done, p.total)
-                    })
-                    .key(format!("{prefix}-{id}-counts", id = p.id))
-                    .grow(1.0)
-                    .font(rune::tok::TextStyle::new(9.5, 400.0))
-                    .color(ink("#71717a")),
-                )
-                .child(
-                    text(if p.typing {
-                        "replying".to_string()
-                    } else {
-                        status_label.to_string()
-                    })
-                    .key(format!("{prefix}-{id}-status", id = p.id))
-                    .px(5.0)
-                    .py(1.0)
-                    .radius(4.0)
-                    .font(rune::tok::TextStyle::new(8.5, 600.0))
-                    .color(ink(status_color))
-                    .fill(ink(if p.typing {
-                        "#6ee7b714"
-                    } else {
-                        "#ffffff08"
-                    })),
-                )
-                .child(
-                    text(format!("{}%", (p.fraction() * 100.0).round() as i64))
-                        .font(rune::tok::TextStyle::new(9.5, 600.0).mono())
-                        .color(ink("#a1a1aa")),
-                ),
+            text(if p.total == 0 {
+                "No items yet".to_string()
+            } else {
+                format!("{} of {} items", p.done, p.total)
+            })
+            .key(format!("{prefix}-{id}-counts", id = p.id))
+            .grow(1.0)
+            .font(rune::tok::TextStyle::new(9.5, 400.0))
+            .color(ink("#71717a")),
+        )
+        .child(
+            text(if p.typing {
+                "replying".to_string()
+            } else {
+                status_label.to_string()
+            })
+            .key(format!("{prefix}-{id}-status", id = p.id))
+            .px(6.0)
+            .py(1.5)
+            .radius(5.0)
+            .font(rune::tok::TextStyle::new(8.5, 650.0))
+            .color(ink(status_color))
+            .fill(ink(if p.typing { "#6ee7b714" } else { "#ffffff08" })),
         );
-    if !p.last_body.is_empty() {
-        let body: String = p.last_body.chars().take(94).collect();
-        let who = crate::group::ui::actor_label(&p.last_from);
-        let mut faces = row().items_center().gap(0.0);
-        for (index, name) in p.participants.iter().take(3).enumerate() {
-            let color = if index % 2 == 0 { "#1f2937" } else { "#27272a" };
-            faces = faces.child(
-                rune::el()
-                    .size(17.0, 17.0)
-                    .radius(9.0)
-                    .center()
-                    .fill(ink(color))
-                    .border(1.0, ink("#0a0a0d"))
-                    .border_layout()
-                    .child(
-                        text(crate::group::ui::initials(name))
-                            .font(rune::tok::TextStyle::new(7.0, 750.0))
-                            .color(ink("#d4d4d8")),
-                    ),
-            );
-        }
-        if p.participants.len() > 3 {
-            faces = faces.child(
-                text(format!("+{}", p.participants.len() - 3))
-                    .font(rune::tok::TextStyle::new(7.5, 650.0))
-                    .color(ink("#71717a"))
-                    .ml(3.0),
-            );
-        }
-        card = card.child(
-            row()
-                .key(format!("{prefix}-{id}-last", id = p.id))
-                .w_full()
-                .items_center()
-                .gap(6.0)
-                .child(faces)
-                .child(
-                    text(format!("{who}: {body}"))
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate()
-                        .font(rune::tok::TextStyle::new(9.0, 400.0))
-                        .color(ink("#71717a")),
-                ),
+    if p.total > 0 {
+        meta = meta.child(
+            text(format!("{}%", (p.fraction() * 100.0).round() as i64))
+                .key(format!("{prefix}-{id}-percent", id = p.id))
+                .font(rune::tok::TextStyle::new(9.5, 600.0).mono())
+                .color(ink("#a1a1aa")),
         );
     }
+    card = card.child(meta);
     if p.waiting > 0 {
         card = card.child(
             text(format!("{} waiting", p.waiting))
@@ -3209,6 +3114,7 @@ fn project_card<S: ProjectsHost + 'static>(
     if p.repeat_active {
         card = card.child(
             text(format!("{} · cycle {}", p.repeat_label(), p.cycle.max(1)))
+                .key(format!("{prefix}-{id}-repeat", id = p.id))
                 .font(rune::tok::TextStyle::new(8.5, 500.0))
                 .color(ink("#93c5fd")),
         );
@@ -3322,7 +3228,7 @@ fn p_waiting_note(s: &ProjectsState) -> bool {
     s.projects.iter().any(|p| p.waiting > 0)
 }
 
-/// 4pt progress track with a fractional fill. The fill width is a fraction of
+/// 3pt progress track with a fractional fill. The fill width is a fraction of
 /// The track: implemented as a row where the fill grows and a spacer takes
 /// The rest, so no absolute measuring is needed. `stem` is the full key stem
 /// (`projects-p1`, `side-projects-p1`) — the bar/fill/rest keys hang off it.
@@ -3331,14 +3237,14 @@ fn progress_bar(stem: &str, fraction: f32, color: &'static str) -> El {
     row()
         .key(format!("{stem}-bar"))
         .w_full()
-        .h(4.0)
-        .radius(2.0)
-        .fill(ink("#ffffff12"))
+        .h(3.0)
+        .radius(1.5)
+        .fill(ink("#ffffff10"))
         .child(
             rune::el()
                 .key(format!("{stem}-fill"))
                 .h_full()
-                .radius(2.0)
+                .radius(1.5)
                 .fill(ink(color))
                 // Fractional width via flex weight out of 1000.
                 .grow(fill.max(1.0))

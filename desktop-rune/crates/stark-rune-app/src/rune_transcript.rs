@@ -15,7 +15,6 @@
 //! - headless PNG: `stark-rune --rune-snap out.png [--rune-scene name]`
 //!   runs `rune::App` headless (`--snap`); tree via `--tree`.
 
-use crate::keys::EnterPress;
 use serde_json::Value;
 use std::borrow::Cow;
 
@@ -3264,6 +3263,7 @@ impl crate::settings::SettingsHost for RuneTranscriptState {
 }
 
 pub fn transcript_view(s: &RuneTranscriptState, cx: &mut Cx<RuneTranscriptState>) -> El {
+    cx.press_on_return();
     let (w, h) = cx
         .window_layout("stark-transcript")
         .map(|r| (r[2], r[3]))
@@ -3536,7 +3536,7 @@ fn home_audio_row<S: TranscriptHost + 'static>(
                 .hover_group()
                 .disabled(loading)
                 .opacity(if loading { 0.45 } else { 1.0 })
-                .on_press_enter(move |s: &mut S| {
+                .on_press(move |s: &mut S| {
                     if loading {
                         return;
                     }
@@ -3593,7 +3593,7 @@ fn home_audio_row<S: TranscriptHost + 'static>(
                     .center()
                     .hover(home_rgba(255.0, 255.0, 255.0, 0.08))
                     .hover_group()
-                    .on_press_tx_enter(move |_s: &mut S, tx: &mut rune::Tx| {
+                    .on_press_tx(move |_s: &mut S, tx: &mut rune::Tx| {
                         let _ = tx.open_url(&url);
                     })
                     .child(
@@ -3671,7 +3671,7 @@ fn home_audio_row<S: TranscriptHost + 'static>(
             .center()
             .hover(home_rgba(255.0, 255.0, 255.0, 0.075))
             .hover_group()
-            .on_press_enter(move |s: &mut S| {
+            .on_press(move |s: &mut S| {
                 let thread = s.thread_mut(which);
                 let muted = thread
                     .audio
@@ -3754,7 +3754,7 @@ fn home_message_attachments<S: TranscriptHost + 'static>(
                 );
             }
             let file = file.clone();
-            deck = deck.child(button.on_press_enter(move |s: &mut S| {
+            deck = deck.child(button.on_press(move |s: &mut S| {
                 s.thread_mut(which).attachment_preview = Some(file.clone());
             }));
             continue;
@@ -3826,11 +3826,11 @@ fn home_message_attachments<S: TranscriptHost + 'static>(
             let file = file.clone();
             chip = chip
                 .help(format!("Preview {}", file.name))
-                .on_press_enter(move |s: &mut S| {
+                .on_press(move |s: &mut S| {
                     crate::document_preview::start(s.thread_mut(which), file.clone());
                 });
         } else if let Some(url) = open {
-            chip = chip.on_press_tx_enter(move |_: &mut S, tx: &mut rune::Tx| {
+            chip = chip.on_press_tx(move |_: &mut S, tx: &mut rune::Tx| {
                 let _ = tx.open_url(&url);
             });
         }
@@ -3909,7 +3909,7 @@ pub fn attachment_lightbox<S: TranscriptHost + 'static>(
                     .fill(home_rgba(20.0, 20.0, 24.0, 0.8))
                     .center()
                     .hover(home_rgba(255.0, 255.0, 255.0, 0.12))
-                    .on_press_enter({
+                    .on_press({
                         let close = close.clone();
                         move |s: &mut S| close(s)
                     })
@@ -4565,7 +4565,7 @@ fn home_user_row<S: TranscriptHost + 'static>(s: &S, which: Thread, r: &RowData,
             .center()
             .hover(home_rgba(255.0, 255.0, 255.0, 0.07))
             .hover_group()
-            .on_press_tx_enter(move |s: &mut S, tx: &mut rune::Tx| {
+            .on_press_tx(move |s: &mut S, tx: &mut rune::Tx| {
                 copy_message(s, which, &copy_key, copy_text.clone(), tx);
             })
             .child(if copied {
@@ -4607,7 +4607,7 @@ fn home_user_row<S: TranscriptHost + 'static>(s: &S, which: Thread, r: &RowData,
             .opacity(if forking { 0.45 } else { 1.0 })
             .hover(home_rgba(255.0, 255.0, 255.0, 0.07))
             .hover_group()
-            .on_press_enter(move |s: &mut S| {
+            .on_press(move |s: &mut S| {
                 crate::session_history::start_fork(s.thread_mut(which), fork_key.clone());
             })
             .child(crate::motion::hover_icon(
@@ -4632,7 +4632,7 @@ fn home_user_row<S: TranscriptHost + 'static>(s: &S, which: Thread, r: &RowData,
                 .radius(6.0)
                 .fill(home_rgba(239.0, 68.0, 68.0, 0.15))
                 // The reference UI's confirm button has no hover state of its own.
-                .on_press_tx_enter(move |s: &mut S, _tx: &mut rune::Tx| {
+                .on_press_tx(move |s: &mut S, _tx: &mut rune::Tx| {
                     start_rewind(
                         s.thread_mut(which),
                         rewind_key.clone(),
@@ -4669,7 +4669,7 @@ fn home_user_row<S: TranscriptHost + 'static>(s: &S, which: Thread, r: &RowData,
                 .center()
                 .hover(home_rgba(239.0, 68.0, 68.0, 0.1))
                 .hover_group()
-                .on_press_tx_enter(move |s: &mut S, tx: &mut rune::Tx| {
+                .on_press_tx(move |s: &mut S, tx: &mut rune::Tx| {
                     arm_rewind(s, which, &rewind_key, tx);
                 })
                 .child(crate::motion::hover_icon(
@@ -5119,7 +5119,7 @@ fn artifact_panel<S: TranscriptHost + 'static>(
     if undo_enabled {
         undo_btn = undo_btn
             .hover(home_rgba(255.0, 255.0, 255.0, 0.06))
-            .on_press_enter(move |s: &mut S| {
+            .on_press(move |s: &mut S| {
                 start_artifact_undo(s.thread_mut(which), &undo_key, &undo_run);
             });
     }
@@ -5285,7 +5285,7 @@ fn artifact_panel<S: TranscriptHost + 'static>(
                                 .font(rune::tok::TextStyle::new(11.5, 500.0))
                                 .color(home_ink("#c7c8ce"))
                                 .hover(home_rgba(255.0, 255.0, 255.0, 0.06))
-                                .on_press_enter(move |s: &mut S| {
+                                .on_press(move |s: &mut S| {
                                     s.thread_mut(which).artifact_review = Some(review_key.clone());
                                 }),
                         ),
@@ -5311,7 +5311,7 @@ fn artifact_panel<S: TranscriptHost + 'static>(
                 .gap(4.0)
                 .py(8.0)
                 .hover(home_rgba(255.0, 255.0, 255.0, 0.045))
-                .on_press_enter(move |s: &mut S| {
+                .on_press(move |s: &mut S| {
                     let t = s.thread_mut(which);
                     if !t.expanded_artifacts.remove(&more_key) {
                         t.expanded_artifacts.insert(more_key.clone());
@@ -5557,7 +5557,7 @@ fn artifact_review_overlay<S: TranscriptHost + 'static>(
                                 .focusable(true)
                                 .label("Close review")
                                 .shape(crate::lucide_x(16.0, 2.0, home_ink("#8a8a93")))
-                                .on_press_enter(move |s: &mut S| {
+                                .on_press(move |s: &mut S| {
                                     s.thread_mut(which).artifact_review = None;
                                 }),
                         ),
@@ -5633,7 +5633,7 @@ fn agent_copy_action<S: TranscriptHost + 'static>(
         .center()
         .hover(home_ink("#27272a"))
         .hover_group()
-        .on_press_tx_enter(move |s: &mut S, tx: &mut rune::Tx| {
+        .on_press_tx(move |s: &mut S, tx: &mut rune::Tx| {
             copy_message(s, which, &copy_key, copy_text.clone(), tx);
         })
         .press_scale(0.96)
@@ -5718,7 +5718,7 @@ fn home_error_row<S: TranscriptHost + 'static>(
         .border(1.0, home_rgba(248.0, 113.0, 113.0, 0.15))
         .border_layout()
         .fill(home_rgba(248.0, 113.0, 113.0, 0.06))
-        .on_press_tx_enter(move |s: &mut S, _tx: &mut rune::Tx| {
+        .on_press_tx(move |s: &mut S, _tx: &mut rune::Tx| {
             stage_send_prompt(s.thread_mut(which), retry_prompt.clone());
         })
         .child(
@@ -5749,7 +5749,7 @@ fn home_error_row<S: TranscriptHost + 'static>(
         .py(4.0)
         .radius(6.0)
         .hover(home_rgba(255.0, 255.0, 255.0, 0.06))
-        .on_press_tx_enter(move |s: &mut S, tx: &mut rune::Tx| {
+        .on_press_tx(move |s: &mut S, tx: &mut rune::Tx| {
             copy_message(s, which, &copy_key, copy_text.clone(), tx);
         })
         .child(rune::el().size(10.0, 10.0).inert().shape(if copied {
@@ -5959,7 +5959,7 @@ fn home_session_event<S: TranscriptHost + 'static>(
                 .border_layout()
                 .fill(home_rgba(255.0, 255.0, 255.0, 0.04))
                 .hover(home_rgba(255.0, 255.0, 255.0, 0.1))
-                .on_press_tx_enter(move |s: &mut S, _tx: &mut rune::Tx| {
+                .on_press_tx(move |s: &mut S, _tx: &mut rune::Tx| {
                     stage_send_prompt(s.thread_mut(which), retry_prompt.clone());
                 })
                 .child(
@@ -6141,7 +6141,7 @@ fn conversation_rail<S: TranscriptHost + 'static>(
             .role("button")
             .focusable(true)
             .label("Jump to this message")
-            .on_press_tx_enter(move |_s: &mut S, tx: &mut rune::Tx| {
+            .on_press_tx(move |_s: &mut S, tx: &mut rune::Tx| {
                 tx.scroll_into_view(jump_key.clone());
             })
             .on_hover_change(move |s: &mut S, inside, _tx| {
@@ -6307,7 +6307,7 @@ fn subagent_composer<S: TranscriptHost + 'static>(s: &RuneTranscriptState, chat:
                         "#2b2b32"
                     }))
                     .hover(home_ink("#ffffff"))
-                    .on_press_enter(move |s: &mut S| {
+                    .on_press(move |s: &mut S| {
                         let thread = s.thread_mut(chat);
                         if thread.live && thread.edit.text.trim().is_empty() {
                             stage_abort(thread);
@@ -6455,7 +6455,7 @@ fn subagent_status_line<S: TranscriptHost + 'static>(
                 .py(3.0)
                 .radius(5.0)
                 .hover(home_rgba(255.0, 255.0, 255.0, 0.08))
-                .on_press_enter(move |s: &mut S| close_subagent(s.thread_mut(which))),
+                .on_press(move |s: &mut S| close_subagent(s.thread_mut(which))),
         )
 }
 
@@ -6542,7 +6542,7 @@ fn subagent_drill_view<S: TranscriptHost + crate::settings::SettingsHost + 'stat
                 .radius(8.0)
                 .center()
                 .hover(home_rgba(255.0, 255.0, 255.0, 0.07))
-                .on_press_enter(move |s: &mut S| close_subagent(s.thread_mut(which)))
+                .on_press(move |s: &mut S| close_subagent(s.thread_mut(which)))
                 .child(
                     rune::el()
                         .size(15.0, 15.0)
@@ -6568,7 +6568,7 @@ fn subagent_drill_view<S: TranscriptHost + crate::settings::SettingsHost + 'stat
                     .color(home_ink("#777982"))
                     .truncate()
                     .max_w(132.0)
-                    .on_press_enter(move |s: &mut S| close_subagent(s.thread_mut(which))),
+                    .on_press(move |s: &mut S| close_subagent(s.thread_mut(which))),
             )
             .child(
                 text("/".to_string())
@@ -6596,7 +6596,7 @@ fn subagent_drill_view<S: TranscriptHost + crate::settings::SettingsHost + 'stat
                 .radius(7.0)
                 .center()
                 .hover(home_rgba(255.0, 255.0, 255.0, 0.08))
-                .on_press_enter(move |s: &mut S| close_subagent(s.thread_mut(which)))
+                .on_press(move |s: &mut S| close_subagent(s.thread_mut(which)))
                 .child(rune::el().size(14.0, 14.0).inert().shape(crate::lucide_x(
                     14.0,
                     2.0,
@@ -6685,7 +6685,7 @@ fn subagent_drill_view<S: TranscriptHost + crate::settings::SettingsHost + 'stat
                     .label("Retry opening child chat")
                     .font(rune::tok::TextStyle::new(11.5, 400.0))
                     .color(home_ink("#c7c8ce"))
-                    .on_press_enter(move |s: &mut S| {
+                    .on_press(move |s: &mut S| {
                         let t = s.thread_mut(which);
                         // Re-open drops the error and restarts the fetch.
                         t.active_subagent = None;
@@ -6985,6 +6985,7 @@ fn transcript_body_with<S: TranscriptHost + crate::settings::SettingsHost + 'sta
     // content: speaking into an empty chat shows the interim bubble, not the
     // empty surface (the reference UI's `voice-live-input` is a real message).
     let voice_extra = usize::from(home && s.voice.live && !s.voice.live_text.trim().is_empty());
+    let row_total = s.rows.len() + voice_extra;
     let stack = if home && s.rows.is_empty() && voice_extra == 0 {
         stack.child(
             col()
@@ -7174,6 +7175,36 @@ fn transcript_body_with<S: TranscriptHost + crate::settings::SettingsHost + 'sta
             // Skip the per-row key calls when the key sequence cannot have
             // changed. The fingerprint catches appends, same-count
             // replacements and reorders; the chat id catches a thread swap.
+            // One screen of rows plus a small overscan, like the reference
+            // timeline: a single reply can be screens tall, and Rune's pinned
+            // default would mount 32 of them on every tab visit.
+            .virtual_overscan(0.5, 0.25)
+            // Seed unmounted rows with the same per-role/content estimate the
+            // pure transcript window uses, instead of one uniform 96 pt row.
+            // Mounted rows replace it with their real extent after layout.
+            .virtual_row_heights(move |s: &S, i| {
+                let t = s.thread(which);
+                let Some(row) = t.rows.get(i) else {
+                    return Some(ESTIMATED_ROW_H);
+                };
+                let role = match row.role {
+                    "user" => stark_kit::Role::User,
+                    "error" => stark_kit::Role::Error,
+                    "system" => stark_kit::Role::System,
+                    _ => stark_kit::Role::Agent,
+                };
+                Some(stark_kit::transcript::estimate_row_height(
+                    role,
+                    row.body.len(),
+                ))
+            })
+            .virtual_row_heights_version({
+                let total_body: usize = s.rows.iter().map(|row| row.body.len()).sum();
+                (row_total, row_keys_fingerprint(&s.rows), total_body)
+            })
+            // Assistive technology reads the mounted rows as one ordered set.
+            // The live dictation bubble is the last item while it exists.
+            .virtual_row_set_pos(move |i| (i < row_total).then_some((i + 1, Some(row_total))))
             .virtual_rows_version({
                 let thread = match &which {
                     Thread::Main => "main",
@@ -7235,6 +7266,10 @@ fn transcript_body_with<S: TranscriptHost + crate::settings::SettingsHost + 'sta
         .scroll(ScrollSpec {
             stick_bottom: !s.scroll_place.restoring,
         })
+        // Known virtual-row heights: keep the reader's proportion of the
+        // transcript across window and pane resizes instead of jumping to the
+        // old absolute offset.
+        .scroll_resize_proportion(true)
         .on_scroll_offset(move |at| {
             // The reference UI shows the pill past 120pt from the bottom; fade it in
             // over the following 40pt so it never pops.
@@ -7318,7 +7353,7 @@ fn transcript_body_with<S: TranscriptHost + crate::settings::SettingsHost + 'sta
                         .label("Open settings")
                         .font(rune::tok::TextStyle::new(11.0, 500.0))
                         .color(rune::color::hex("#8a8a93").unwrap_or(rune::Color::BLACK))
-                        .on_press_enter(move |s: &mut S| {
+                        .on_press(move |s: &mut S| {
                             let thread = s.thread_mut(which);
                             let (host, port) = (thread.api_host.clone(), thread.api_port);
                             thread.settings.open(host, port);
@@ -7373,7 +7408,7 @@ fn transcript_body_with<S: TranscriptHost + crate::settings::SettingsHost + 'sta
                         },
                     )
                     .live_opacity(&s.scroll_pill)
-                    .on_press_tx_enter(|_: &mut S, tx: &mut rune::Tx| {
+                    .on_press_tx(|_: &mut S, tx: &mut rune::Tx| {
                         tx.scroll_to_bottom("transcript-viewport");
                     })
                     .child(
@@ -7677,7 +7712,7 @@ pub fn voice_overlay<S: TranscriptHost + 'static>(s: &RuneTranscriptState, which
                                 .focusable(true)
                                 .label("Close voice input")
                                 .shape(crate::lucide_x(16.0, 2.0, ink("#8a8a93")))
-                                .on_press_enter(move |s: &mut S| {
+                                .on_press(move |s: &mut S| {
                                     let t = s.thread_mut(which);
                                     t.voice.cancel_capture();
                                     t.voice.note = None;
@@ -7713,7 +7748,7 @@ pub fn voice_overlay<S: TranscriptHost + 'static>(s: &RuneTranscriptState, which
                     .font(rune::tok::TextStyle::new(12.0, 600.0))
                     .color(ink("#0a0a0d"))
                     .fill(ink("#ffffff"))
-                    .on_press_enter(move |s: &mut S| {
+                    .on_press(move |s: &mut S| {
                         let t = s.thread_mut(which);
                         t.voice.stop_capture();
                         t.voice.note = None;
@@ -8033,7 +8068,9 @@ pub fn drain_run_inbox(s: &mut RuneTranscriptState, clock: f64, tx: &mut rune::T
     // after `drain` so this frame's final is staged immediately.
     if let Some(prompt) = s.voice.take_final() {
         if !prompt.trim().is_empty() {
-            s.edit.replace_text(prompt);
+            // Amend in place: the dictation lands with the caret at the end,
+            // shaping and undo history stay intact instead of a hard replace.
+            s.edit.amend_text(prompt);
         }
         changed = true;
     }

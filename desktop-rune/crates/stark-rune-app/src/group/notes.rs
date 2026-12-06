@@ -1,7 +1,6 @@
 //! Group-scope sticky notes over the project modal. The chat notes sheet is
 //! transcript-owned; this is the same card for `scope_type = "group"`.
 
-use crate::keys::EnterPress;
 use rune::{col, row, text, text_input, El};
 
 use crate::notes::{AgentNote, NotesOp, NotesState};
@@ -50,7 +49,7 @@ fn note_card<S: ProjectsHost + 'static>(note: &AgentNote, armed: bool) -> El {
                 .role("button")
                 .focusable(true)
                 .label(format!("Toggle {}", todo.text))
-                .on_press_enter(move |s: &mut S| {
+                .on_press(move |s: &mut S| {
                     crate::notes::dispatch_notes(
                         &mut s.projects_mut().group.notes,
                         NotesOp::ToggleTodo {
@@ -83,7 +82,7 @@ fn note_card<S: ProjectsHost + 'static>(note: &AgentNote, armed: bool) -> El {
                 .role("button")
                 .focusable(true)
                 .label(format!("Delete {}", note.title))
-                .on_press_enter(move |s: &mut S| {
+                .on_press(move |s: &mut S| {
                     let notes = &mut s.projects_mut().group.notes;
                     if notes.confirm_delete.as_deref() == Some(del.as_str()) {
                         notes.confirm_delete = None;
@@ -149,7 +148,7 @@ pub fn group_notes_sheet<S: ProjectsHost + 'static>(notes: &NotesState, project_
                         .role("button")
                         .focusable(true)
                         .label("Add note")
-                        .on_press_enter(|s: &mut S| {
+                        .on_press(|s: &mut S| {
                             let notes = &mut s.projects_mut().group.notes;
                             notes.adding = !notes.adding;
                         })
@@ -172,7 +171,7 @@ pub fn group_notes_sheet<S: ProjectsHost + 'static>(notes: &NotesState, project_
                         .role("button")
                         .focusable(true)
                         .label("Close notes")
-                        .on_press_enter(|s: &mut S| {
+                        .on_press(|s: &mut S| {
                             s.projects_mut().group.notes.open = false;
                         })
                         .child(icon(14.0, crate::lucide_x(14.0, 2.0, ink("#8a8a93")))),
@@ -226,7 +225,7 @@ pub fn group_notes_sheet<S: ProjectsHost + 'static>(notes: &NotesState, project_
                             .role("button")
                             .focusable(true)
                             .label("Cancel note")
-                            .on_press_enter(|s: &mut S| {
+                            .on_press(|s: &mut S| {
                                 s.projects_mut().group.notes.adding = false;
                             }),
                     )
@@ -241,7 +240,7 @@ pub fn group_notes_sheet<S: ProjectsHost + 'static>(notes: &NotesState, project_
                             .role("button")
                             .focusable(true)
                             .label("Save note")
-                            .on_press_enter(|s: &mut S| {
+                            .on_press(|s: &mut S| {
                                 let notes = &mut s.projects_mut().group.notes;
                                 let title = notes.title_edit.text.trim().to_string();
                                 let body = notes.body_edit.text.trim().to_string();

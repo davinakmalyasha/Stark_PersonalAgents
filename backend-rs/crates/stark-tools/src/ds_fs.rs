@@ -780,7 +780,9 @@ fn push_hit(
     line_no: usize,
     text: &str,
 ) {
-    let abs = root.join(path_part);
+    // `rg` in a directory root prints `./file` (and Windows prints `.\file`);
+    // normalize the `CurDir` component before making the path relative.
+    let abs = crate::paths::normalize(&root.join(path_part));
     let rel = relative_display(base, &abs);
     *total += 1;
     hits.entry(rel)

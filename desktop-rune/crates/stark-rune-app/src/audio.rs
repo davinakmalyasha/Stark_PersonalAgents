@@ -1,10 +1,10 @@
 //! Inline audio playback for transcript attachments.
 //!
-//! Native uses rodio (cpal output + Symphonia decoding) with one mixer and one
-//! `Player` per attachment. Web uses a hidden `HtmlAudioElement`, fetching
-//! authenticated API URLs into a Blob URL first. The transcript keeps the
-//! engine in its own state, so a virtual row can unmount and remount without
-//! stopping playback. Leaving the thread stops its clips.
+//! Native uses Rune's `AudioClipPlayer` (gapless decode, seek, volume, mute)
+//! with one player per attachment. Web uses a hidden `HtmlAudioElement`,
+//! fetching authenticated API URLs into a Blob URL first. The transcript keeps
+//! the engine in its own state, so a virtual row can unmount and remount
+//! without stopping playback. Leaving the thread stops its clips.
 
 use std::path::PathBuf;
 
@@ -61,16 +61,14 @@ mod native {
     use super::{AudioSnapshot, AudioSource, AudioStatus};
     use std::path::{Path, PathBuf};
 
-    /// The transcript's audio service. Clones share the same mixer and clips.
+    /// The transcript's audio service. Clones share one clip map; each clip
+    /// owns Rune's gapless [`rune::AudioClipPlayer`] and default output.
     #[derive(Clone)]
     pub struct AudioEngine {
         inner: std::sync::Arc<std::sync::Mutex<Inner>>,
     }
 
     struct Inner {
-        sink: Option<rodio::MixerDeviceSink>,
-        mixer: Option<rodio::mixer::Mixer>,
-        init_error: Option<String>,
         clips: std::collections::HashMap<String, Clip>,
         /// Bumped on asynchronous state changes so the shell repaints a
         /// finished/failed clip once without polling it forever.
@@ -78,7 +76,7 @@ mod native {
     }
 
     struct Clip {
-        player: Option<rodio::Player>,
+        player: Option<rune::AudioClipPlayer>,
         status: AudioStatus,
         duration: Option<f64>,
         volume: f32,
@@ -90,10 +88,9 @@ mod native {
 
     impl std::fmt::Debug for AudioEngine {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            let inner = self.inner.lock().unwrap();
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             f.debug_struct("AudioEngine")
                 .field("clips", &inner.clips.len())
-                .field("error", &inner.init_error)
                 .finish()
         }
     }
@@ -108,35 +105,9 @@ mod native {
         pub fn new() -> Self {
             Self {
                 inner: std::sync::Arc::new(std::sync::Mutex::new(Inner {
-                    sink: None,
-                    mixer: None,
-                    init_error: None,
                     clips: std::collections::HashMap::new(),
                     revision: 0,
                 })),
-            }
-        }
-
-        fn ensure_mixer(inner: &mut Inner) -> Result<rodio::mixer::Mixer, String> {
-            if let Some(error) = &inner.init_error {
-                return Err(error.clone());
-            }
-            if let Some(mixer) = &inner.mixer {
-                return Ok(mixer.clone());
-            }
-            match rodio::DeviceSinkBuilder::open_default_sink() {
-                Ok(mut sink) => {
-                    sink.log_on_drop(false);
-                    let mixer = sink.mixer().clone();
-                    inner.sink = Some(sink);
-                    inner.mixer = Some(mixer.clone());
-                    Ok(mixer)
-                }
-                Err(error) => {
-                    let message = format!("No audio output device: {error}");
-                    inner.init_error = Some(message.clone());
-                    Err(message)
-                }
             }
         }
 
@@ -144,14 +115,12 @@ mod native {
         pub fn play(&self, id: &str, source: AudioSource) {
             let generation;
             {
-                let mut inner = self.inner.lock().unwrap();
+                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(clip) = inner.clips.get_mut(id) {
                     if let Some(player) = &clip.player {
-                        if clip.status == AudioStatus::Ended {
-                            let _ = player.try_seek(std::time::Duration::ZERO);
-                        }
                         player.play();
                         clip.status = AudioStatus::Playing;
+                        clip.error = None;
                         return;
                     }
                     if clip.status == AudioStatus::Loading {
@@ -184,33 +153,27 @@ mod native {
         }
 
         fn load(&self, id: String, source: AudioSource, generation: u64) {
-            let result = (|| -> Result<(rodio::Player, Option<f64>), String> {
-                let path = match source {
+            let result = (|| -> Result<rune::AudioClipPlayer, String> {
+                let path: PathBuf = match source {
                     AudioSource::File(path) => path,
                     AudioSource::Url(url) => resolve_url(&url)?,
                 };
-                let file = std::fs::File::open(&path)
-                    .map_err(|error| format!("Cannot open {}: {error}", path.display()))?;
-                let decoder = rodio::Decoder::try_from(file)
+                let clip = rune::AudioClip::from_file(&path)
                     .map_err(|error| format!("Cannot decode this audio: {error}"))?;
-                let duration = rodio::Source::total_duration(&decoder).map(|d| d.as_secs_f64());
-                let mut inner = self.inner.lock().unwrap();
-                let (mixer, volume, muted) = {
-                    let mixer = Self::ensure_mixer(&mut inner)?;
-                    let clip = inner.clips.get(&id).ok_or("Audio clip was removed")?;
-                    (mixer, clip.volume, clip.muted)
-                };
-                let player = rodio::Player::connect_new(&mixer);
-                player.append(decoder);
-                player.set_volume(if muted { 0.0 } else { volume });
-                player.play();
-                let current = inner.clips.get(&id).map_or(0, |clip| clip.generation);
+                let player = rune::AudioClipPlayer::open(clip)
+                    .map_err(|error| format!("No audio output device: {error}"))?;
+                let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let clip = inner.clips.get(&id).ok_or("Audio clip was removed")?;
+                player.set_volume(clip.volume);
+                player.set_muted(clip.muted);
+                let current = clip.generation;
                 if current != generation {
                     return Err("Audio clip was replaced".to_string());
                 }
-                Ok((player, duration))
+                player.play();
+                Ok(player)
             })();
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let Some(clip) = inner.clips.get_mut(&id) else {
                 return;
             };
@@ -218,9 +181,9 @@ mod native {
                 return;
             }
             match result {
-                Ok((player, duration)) => {
+                Ok(player) => {
+                    clip.duration = Some(player.duration().as_secs_f64());
                     clip.player = Some(player);
-                    clip.duration = duration;
                     clip.status = AudioStatus::Playing;
                     clip.error = None;
                 }
@@ -233,7 +196,7 @@ mod native {
         }
 
         pub fn pause(&self, id: &str) {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(clip) = inner.clips.get_mut(id) {
                 if let Some(player) = &clip.player {
                     player.pause();
@@ -243,12 +206,9 @@ mod native {
         }
 
         pub fn resume(&self, id: &str) {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(clip) = inner.clips.get_mut(id) {
                 if let Some(player) = &clip.player {
-                    if clip.status == AudioStatus::Ended {
-                        let _ = player.try_seek(std::time::Duration::ZERO);
-                    }
                     player.play();
                     clip.status = AudioStatus::Playing;
                 }
@@ -256,7 +216,7 @@ mod native {
         }
 
         pub fn seek(&self, id: &str, seconds: f64) -> bool {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let Some(clip) = inner.clips.get_mut(id) else {
                 return false;
             };
@@ -268,51 +228,63 @@ mod native {
             } else {
                 0.0
             };
-            match player.try_seek(std::time::Duration::from_secs_f64(seconds)) {
-                Ok(()) => {
-                    clip.status = AudioStatus::Playing;
-                    true
+            player.seek(std::time::Duration::from_secs_f64(seconds));
+            clip.status = match player.state() {
+                rune::AudioOutputState::Playing | rune::AudioOutputState::Draining => {
+                    AudioStatus::Playing
                 }
-                Err(error) => {
-                    clip.error = Some(format!("Cannot seek this clip: {error}"));
-                    false
+                rune::AudioOutputState::Paused => AudioStatus::Paused,
+                rune::AudioOutputState::Ended => AudioStatus::Paused,
+                rune::AudioOutputState::DeviceLost(reason) => {
+                    clip.error = Some(format!("Audio output lost: {reason}"));
+                    AudioStatus::Failed
                 }
-            }
+                _ => clip.status,
+            };
+            clip.error.is_none()
         }
 
         pub fn set_muted(&self, id: &str, muted: bool) {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(clip) = inner.clips.get_mut(id) {
                 clip.muted = muted;
                 if let Some(player) = &clip.player {
-                    player.set_volume(if muted { 0.0 } else { clip.volume });
+                    player.set_muted(muted);
                 }
             }
         }
 
         pub fn stop_all(&self) {
-            let mut inner = self.inner.lock().unwrap();
-            for (_, mut clip) in inner.clips.drain() {
-                if let Some(player) = clip.player.take() {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            for (_, clip) in inner.clips.drain() {
+                if let Some(player) = clip.player {
                     player.stop();
                 }
             }
         }
 
         pub fn snapshot(&self, id: &str) -> Option<AudioSnapshot> {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let clip = inner.clips.get_mut(id)?;
             let mut status = clip.status;
             let mut position = 0.0;
             if let Some(player) = &clip.player {
-                position = player.get_pos().as_secs_f64();
-                if player.is_paused() {
-                    status = AudioStatus::Paused;
-                } else if player.empty() {
-                    status = AudioStatus::Ended;
-                    position = clip.duration.unwrap_or(position);
-                } else {
-                    status = AudioStatus::Playing;
+                let rate = player.sample_rate().max(1);
+                position = player.frame_position() as f64 / f64::from(rate);
+                match player.state() {
+                    rune::AudioOutputState::Playing | rune::AudioOutputState::Draining => {
+                        status = AudioStatus::Playing;
+                    }
+                    rune::AudioOutputState::Paused => status = AudioStatus::Paused,
+                    rune::AudioOutputState::Ended => {
+                        status = AudioStatus::Ended;
+                        position = clip.duration.unwrap_or(position);
+                    }
+                    rune::AudioOutputState::DeviceLost(reason) => {
+                        status = AudioStatus::Failed;
+                        clip.error = Some(format!("Audio output lost: {reason}"));
+                    }
+                    _ => {}
                 }
             }
             let status_changed = clip.status != status;
@@ -332,11 +304,14 @@ mod native {
         }
 
         pub fn revision(&self) -> u64 {
-            self.inner.lock().unwrap().revision
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .revision
         }
 
         pub fn has_active(&self) -> bool {
-            let inner = self.inner.lock().unwrap();
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner
                 .clips
                 .values()
@@ -503,10 +478,9 @@ mod native {
         #[test]
         fn wav_decodes_with_a_duration_without_an_output_device() {
             let path = wav_fixture();
-            let file = std::fs::File::open(&path).unwrap();
-            let decoder = rodio::Decoder::try_from(file).unwrap();
-            let duration = rodio::Source::total_duration(&decoder).unwrap();
-            assert!(duration.as_secs_f64() > 0.09 && duration.as_secs_f64() < 0.12);
+            let clip = rune::AudioClip::from_file(&path).unwrap();
+            let duration = clip.duration().as_secs_f64();
+            assert!(duration > 0.09 && duration < 0.12, "{duration}");
             let _ = std::fs::remove_file(path);
         }
 

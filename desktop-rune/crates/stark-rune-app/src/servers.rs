@@ -8,8 +8,6 @@
 use rune::{col, row, text, text_input, El, TextStyle};
 use serde::{Deserialize, Serialize};
 
-use crate::keys::EnterPress;
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerProfile {
     #[serde(default)]
@@ -494,7 +492,7 @@ pub fn overlay<S: ServersHost>(s: &S, width: f32, height: f32) -> El {
                 .radius(6.0)
                 .hover(rgba(1.0, 1.0, 1.0, 0.05))
                 .hover_group()
-                .on_press_enter(|s: &mut S| close_servers(s.servers_mut()))
+                .on_press(|s: &mut S| close_servers(s.servers_mut()))
                 .child(stack)
         });
 
@@ -578,7 +576,7 @@ pub fn overlay<S: ServersHost>(s: &S, width: f32, height: f32) -> El {
                     .border_layout()
                     .fill(rgba(1.0, 1.0, 1.0, 0.035))
                     .hover(rgba(1.0, 1.0, 1.0, 0.09))
-                    .on_press_enter(move |s: &mut S| use_profile(s.servers_mut(), &id))
+                    .on_press(move |s: &mut S| use_profile(s.servers_mut(), &id))
                     .font(style(10.0, 550.0))
                     .color(ink("#d4d4d8")),
             );
@@ -595,7 +593,7 @@ pub fn overlay<S: ServersHost>(s: &S, width: f32, height: f32) -> El {
                     .radius(6.0)
                     .center()
                     .hover(rgba(239.0 / 255.0, 68.0 / 255.0, 68.0 / 255.0, 0.1))
-                    .on_press_enter(move |s: &mut S| remove_profile(s.servers_mut(), &remove_id))
+                    .on_press(move |s: &mut S| remove_profile(s.servers_mut(), &remove_id))
                     .font(style(10.0, 500.0))
                     .color(ink("#a1a1aa")),
             );
@@ -629,6 +627,7 @@ pub fn overlay<S: ServersHost>(s: &S, width: f32, height: f32) -> El {
                     .child(
                         text_input(&state.name, style(11.5, 400.0))
                             .key("servers-name")
+                            .label("Server name")
                             .single_line()
                             .w(110.0)
                             .h(28.0)
@@ -642,6 +641,7 @@ pub fn overlay<S: ServersHost>(s: &S, width: f32, height: f32) -> El {
                     .child(
                         text_input(&state.host, style(11.5, 400.0))
                             .key("servers-host")
+                            .label("Server host")
                             .single_line()
                             .grow(1.0)
                             .min_w(0.0)
@@ -656,6 +656,7 @@ pub fn overlay<S: ServersHost>(s: &S, width: f32, height: f32) -> El {
                     .child(
                         text_input(&state.port, style(11.5, 400.0))
                             .key("servers-port")
+                            .label("Server port")
                             .single_line()
                             .w(64.0)
                             .h(28.0)
@@ -677,7 +678,7 @@ pub fn overlay<S: ServersHost>(s: &S, width: f32, height: f32) -> El {
                             .radius(7.0)
                             .center()
                             .fill(ink("#f4f4f5"))
-                            .on_press_enter(|s: &mut S| add_profile(s.servers_mut()))
+                            .on_press(|s: &mut S| add_profile(s.servers_mut()))
                             .font(style(10.0, 600.0))
                             .color(ink("#0a0a0d")),
                     ),
@@ -697,6 +698,7 @@ pub fn overlay<S: ServersHost>(s: &S, width: f32, height: f32) -> El {
                     .child(
                         text_input(&state.token, style(11.0, 400.0))
                             .key("servers-token")
+                            .label("Remote pairing token")
                             .single_line()
                             .grow(1.0)
                             .min_w(0.0)

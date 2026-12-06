@@ -10,17 +10,6 @@ pub const SAMPLE_RATE: u32 = 16_000;
 /// fallback; the app must not silently truncate the front of a long thought.
 pub const MAX_AUDIO_QUEUE: usize = 3_000;
 
-/// Downmix interleaved stereo/multichannel samples to mono.
-pub fn mono_mix(input: &[f32], channels: u16) -> Vec<f32> {
-    if channels <= 1 || input.is_empty() {
-        return input.to_vec();
-    }
-    input
-        .chunks_exact(channels as usize)
-        .map(|frame| frame.iter().sum::<f32>() / channels as f32)
-        .collect()
-}
-
 mod resampler {
     use rubato::audioadapter_buffers::direct::InterleavedSlice;
     use rubato::{Fft, FixedSync, Indexing, Resampler, WindowFunction};
@@ -109,12 +98,6 @@ pub use resampler::FftResampler;
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn mono_mix_averages_channels() {
-        assert_eq!(mono_mix(&[1.0, 0.0, 0.0, 1.0], 2), vec![0.5, 0.5]);
-        assert_eq!(mono_mix(&[0.25], 1), vec![0.25]);
-    }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]

@@ -1,6 +1,5 @@
 //! `GroupProjectChat`: participants, messages, approvals and the composer.
 
-use crate::keys::EnterPress;
 use std::collections::{HashMap, HashSet};
 
 use rune::{col, row, text, El};
@@ -325,7 +324,7 @@ fn approval_card<S: ProjectsHost + 'static>(item: &GroupItem, busy: bool) -> El 
             .color(ink("#0a0a0d")),
         );
     if !busy {
-        approve = approve.on_press_enter(move |s: &mut S| {
+        approve = approve.on_press(move |s: &mut S| {
             let g = &mut s.projects_mut().group;
             if let Some(item) = g.detail.as_ref().and_then(|d| d.item(&resolve_id).cloned()) {
                 g.resolve(&item, true);
@@ -354,7 +353,7 @@ fn approval_card<S: ProjectsHost + 'static>(item: &GroupItem, busy: bool) -> El 
                 .color(ink("#d4d4d8")),
         );
     if !busy {
-        reject = reject.on_press_enter(move |s: &mut S| {
+        reject = reject.on_press(move |s: &mut S| {
             let g = &mut s.projects_mut().group;
             if let Some(item) = g.detail.as_ref().and_then(|d| d.item(&reject_id).cloned()) {
                 g.resolve(&item, false);
@@ -464,7 +463,7 @@ fn message_head<S: ProjectsHost + 'static>(entry: &ChatEntry) -> El {
                 .label(format!("Reply to {}", actor_label(&from)))
                 .focusable(true)
                 .focus_ring(1.0, 1.0, rgba(255.0, 255.0, 255.0, 0.45))
-                .on_press_enter(move |s: &mut S| {
+                .on_press(move |s: &mut S| {
                     let g = &mut s.projects_mut().group;
                     g.reply_to = Some(seq);
                     g.reply_preview = Some((actor_label(&from), body.clone()));
@@ -590,7 +589,7 @@ fn message_body<S: ProjectsHost + 'static>(g: &GroupState, entry: &ChatEntry) ->
             })
             .focusable(true)
             .focus_ring(2.0, 2.0, rgba(255.0, 255.0, 255.0, 0.55))
-            .on_press_enter(move |s: &mut S| {
+            .on_press(move |s: &mut S| {
                 let g = &mut s.projects_mut().group;
                 if !g.expanded.remove(&id) {
                     g.expanded.insert(id.clone());
@@ -863,7 +862,7 @@ pub fn chat_panel<S: ProjectsHost + 'static>(
                             if busy {
                                 start = start.opacity(0.65);
                             } else {
-                                start = start.on_press_enter(|s: &mut S| {
+                                start = start.on_press(|s: &mut S| {
                                     s.projects_mut().group.start_team();
                                 });
                             }
@@ -901,15 +900,16 @@ pub fn chat_panel<S: ProjectsHost + 'static>(
                             },
                         )),
                     )
-                    .on_press_enter(|s: &mut S| {
+                    .on_press(|s: &mut S| {
                         s.projects_mut().group.filter = "everyone".to_string();
                     }),
                 )
                 .child(
-                    filter_button("You", g.filter == "you", Some("owner"), None, None)
-                        .on_press_enter(|s: &mut S| {
+                    filter_button("You", g.filter == "you", Some("owner"), None, None).on_press(
+                        |s: &mut S| {
                             s.projects_mut().group.filter = "you".to_string();
-                        }),
+                        },
+                    ),
                 )
                 .child(
                     filter_button(
@@ -926,7 +926,7 @@ pub fn chat_panel<S: ProjectsHost + 'static>(
                             },
                         )),
                     )
-                    .on_press_enter(|s: &mut S| {
+                    .on_press(|s: &mut S| {
                         s.projects_mut().group.filter = "orchestrator".to_string();
                     }),
                 )
@@ -941,7 +941,7 @@ pub fn chat_panel<S: ProjectsHost + 'static>(
                         count,
                         None,
                     )
-                    .on_press_enter({
+                    .on_press({
                         let name = name.clone();
                         move |s: &mut S| {
                             s.projects_mut().group.filter = name.clone();
@@ -1214,7 +1214,7 @@ pub fn chat_panel<S: ProjectsHost + 'static>(
                         .role("button")
                         .label("Cancel reply")
                         .focusable(true)
-                        .on_press_enter(|s: &mut S| {
+                        .on_press(|s: &mut S| {
                             let g = &mut s.projects_mut().group;
                             g.reply_to = None;
                             g.reply_preview = None;
@@ -1459,7 +1459,7 @@ pub fn chat_panel<S: ProjectsHost + 'static>(
                 .label("Choose message target")
                 .focusable(true)
                 .focus_ring(1.0, 1.0, rgba(255.0, 255.0, 255.0, 0.5))
-                .on_press_enter(move |s: &mut S| {
+                .on_press(move |s: &mut S| {
                     let g = &mut s.projects_mut().group;
                     g.menu = if g.menu == Menu::Target {
                         Menu::None
@@ -1500,7 +1500,7 @@ pub fn chat_panel<S: ProjectsHost + 'static>(
                         // The reference UI re-focuses the textarea after opening the @
                         // menu; keep the field's model focus.
                         .preserve_focus_on_press(true)
-                        .on_press_enter(|s: &mut S| {
+                        .on_press(|s: &mut S| {
                             let g = &mut s.projects_mut().group;
                             g.menu = Menu::Mention;
                             g.draft.focused = true;
@@ -1554,7 +1554,7 @@ pub fn chat_panel<S: ProjectsHost + 'static>(
                 .label("Send message")
                 .focusable(true)
                 .focus_ring(2.0, 2.0, rgba(255.0, 255.0, 255.0, 0.55))
-                .on_press_enter(move |s: &mut S| {
+                .on_press(move |s: &mut S| {
                     s.projects_mut().group.send();
                 })
                 .child(icon(

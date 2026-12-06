@@ -4,7 +4,7 @@
 //! [`VoiceMsg::Transcript`]. When no server is reachable capture degrades to
 //! meter-only levels with an honest note; there is no on-device model.
 //!
-//! Native: cpal default input streams RMS blocks into an `mpsc` channel the
+//! Native: Rune's `AudioInputStream` streams 16 kHz mono PCM into an `mpsc` channel the
 //! poll hook drains into `voice_level`. Web: `getUserMedia` binds later —
 //! The toggle owns the affordance, and capture reports honestly when there
 //! is no device. Pure math (`rms_f32`, `decay_level`, `lit_bars`) is tested;
@@ -17,9 +17,6 @@ use std::sync::{
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::AtomicU64;
-
-#[cfg(not(target_arch = "wasm32"))]
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
 /// Messages from the capture thread to the UI thread.
 #[derive(Debug, Clone, PartialEq)]
@@ -538,27 +535,22 @@ pub fn lit_bars(level: f32) -> usize {
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(dead_code)]
 pub fn probe_input() -> Option<String> {
-    cpal::default_host()
-        .default_input_device()
-        .and_then(|d| d.description().ok())
-        .map(|d| d.name().to_string())
-        .filter(|n| !n.trim().is_empty())
+    let devices = rune::list_audio_input_devices();
+    devices
+        .iter()
+        .find(|device| device.is_default())
+        .or_else(|| devices.first())
+        .map(|device| device.name().to_string())
+        .filter(|name| !name.trim().is_empty())
 }
 
 /// Every input device the OS reports, deduplicated by name in host order.
 /// Settings shows this list; the saved choice applies to the next capture.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn input_devices() -> Vec<String> {
-    let host = cpal::default_host();
     let mut names: Vec<String> = Vec::new();
-    let Ok(devices) = host.input_devices() else {
-        return names;
-    };
-    for device in devices {
-        let Ok(description) = device.description() else {
-            continue;
-        };
-        let name = description.name().trim().to_string();
+    for device in rune::list_audio_input_devices() {
+        let name = device.name().trim().to_string();
         if name.is_empty() || names.iter().any(|kept| kept.eq_ignore_ascii_case(&name)) {
             continue;
         }
@@ -567,128 +559,102 @@ pub fn input_devices() -> Vec<String> {
     names
 }
 
-/// Resolve the saved device, falling back to the system default when it is
-/// empty or no longer connected.
+/// Resolve the saved device name, falling back to the system default when it
+/// is empty or no longer connected. Rune exposes stable ids; the settings
+/// list still stores names, so match the name and pass the id to the stream.
 #[cfg(not(target_arch = "wasm32"))]
-fn selected_input(name: &str) -> Option<cpal::Device> {
-    let host = cpal::default_host();
+fn selected_input(name: &str) -> Option<rune::AudioInputDevice> {
+    let devices = rune::list_audio_input_devices();
     let name = name.trim();
     if !name.is_empty() {
-        if let Ok(devices) = host.input_devices() {
-            for device in devices {
-                let Ok(description) = device.description() else {
-                    continue;
-                };
-                if description.name().trim() == name {
-                    return Some(device);
-                }
-            }
+        if let Some(device) = devices.iter().find(|device| device.name().trim() == name) {
+            return Some(device.clone());
         }
     }
-    host.default_input_device()
+    devices
+        .iter()
+        .find(|device| device.is_default())
+        .or_else(|| devices.first())
+        .cloned()
 }
 
-/// 16 kHz capture mode for the STT frontend: the config plus whether the
-/// mono mixdown applies (stereo fallback). Mono F32/I16/U16 first, then
-/// stereo with downmix. When no exact mode exists the caller falls back to
-/// The device default rate and the FFT resampler convert to 16 kHz.
+/// Open one Rune input stream. The STT frontend wants 16 kHz mono; WASAPI
+/// shared mode converts through AUTOCONVERTPCM, and the other backends open
+/// the requested format directly. If a device refuses 16 kHz, reopen at its
+/// advertised rate and let [`crate::voice_audio::FftResampler`] convert.
 #[cfg(not(target_arch = "wasm32"))]
-fn prefer_16k(device: &cpal::Device) -> Option<(cpal::SupportedStreamConfig, bool)> {
-    let mut best: Option<(u8, cpal::SupportedStreamConfig, bool)> = None;
-    let Ok(ranges) = device.supported_input_configs() else {
-        return None;
+fn open_input(
+    device_name: &str,
+) -> Result<
+    (
+        rune::AudioInputStream,
+        u32,
+        Option<crate::voice_audio::FftResampler>,
+    ),
+    String,
+> {
+    let device = selected_input(device_name);
+    let open = |rate: u32| {
+        let mut config =
+            rune::AudioInputConfig::new(rate, 1).buffer_duration(std::time::Duration::from_secs(1));
+        if let Some(device) = &device {
+            config = config.device_id(device.id());
+        }
+        rune::AudioInputStream::open(config).map_err(|error| error.to_string())
     };
-    for range in ranges {
-        let channels = range.channels();
-        if channels != 1 && channels != 2 {
-            continue;
-        }
-        if range.min_sample_rate() > crate::voice_audio::SAMPLE_RATE
-            || range.max_sample_rate() < crate::voice_audio::SAMPLE_RATE
-        {
-            continue;
-        }
-        let rank = match (range.sample_format(), channels) {
-            (cpal::SampleFormat::F32, 1) => 0,
-            (cpal::SampleFormat::I16, 1) => 1,
-            (cpal::SampleFormat::U16, 1) => 2,
-            (cpal::SampleFormat::F32, _) => 3,
-            (cpal::SampleFormat::I16, _) => 4,
-            (cpal::SampleFormat::U16, _) => 5,
-            _ => continue,
-        };
-        let better = best
-            .as_ref()
-            .is_none_or(|(best_rank, _, _)| rank < *best_rank);
-        if better {
-            best = Some((
-                rank,
-                range.with_sample_rate(crate::voice_audio::SAMPLE_RATE),
-                channels == 2,
-            ));
-        }
-    }
-    best.map(|(_, config, stereo)| (config, stereo))
-}
 
-/// One capture block on its way to the server: pass-through when the device
-/// already runs at 16 kHz, FFT-resampled otherwise.
-#[cfg(not(target_arch = "wasm32"))]
-struct PcmForward {
-    tx: std::sync::mpsc::SyncSender<Vec<f32>>,
-    resampler: Option<crate::voice_audio::FftResampler>,
-    out: Vec<f32>,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl PcmForward {
-    fn new(tx: std::sync::mpsc::SyncSender<Vec<f32>>, rate: u32) -> Self {
-        Self {
-            tx,
-            resampler: crate::voice_audio::FftResampler::new(rate, crate::voice_audio::SAMPLE_RATE),
-            out: Vec::new(),
-        }
-    }
-
-    fn push(&mut self, mono: Vec<f32>) {
-        match self.resampler.as_mut() {
-            Some(resampler) => {
-                self.out.clear();
-                resampler.process(&mono, &mut self.out);
-                if !self.out.is_empty() {
-                    let out = std::mem::take(&mut self.out);
-                    let _ = self.tx.try_send(out);
-                }
-            }
-            None => {
-                let _ = self.tx.try_send(mono);
+    match open(crate::voice_audio::SAMPLE_RATE) {
+        Ok(stream) => Ok((stream, crate::voice_audio::SAMPLE_RATE, None)),
+        Err(first_error) => {
+            let fallback = device
+                .as_ref()
+                .map(|device| device.sample_rate())
+                .filter(|rate| *rate != crate::voice_audio::SAMPLE_RATE)
+                .unwrap_or(48_000);
+            match open(fallback) {
+                Ok(stream) => Ok((
+                    stream,
+                    fallback,
+                    crate::voice_audio::FftResampler::new(
+                        fallback,
+                        crate::voice_audio::SAMPLE_RATE,
+                    ),
+                )),
+                Err(second_error) => Err(format!(
+                    "{first_error} (fallback {fallback} Hz: {second_error})"
+                )),
             }
         }
     }
 }
 
+/// Forward one captured block to the voice WebSocket. The channel is a
+/// bounded drop-oldest lane; a slow server never grows the UI thread's queue.
 #[cfg(not(target_arch = "wasm32"))]
-impl Drop for PcmForward {
-    fn drop(&mut self) {
-        if let Some(resampler) = self.resampler.as_mut() {
-            self.out.clear();
-            resampler.flush(&mut self.out);
-            if !self.out.is_empty() {
-                let out = std::mem::take(&mut self.out);
-                let _ = self.tx.try_send(out);
+fn forward_pcm(
+    pcm: &Option<std::sync::mpsc::SyncSender<Vec<f32>>>,
+    resampler: &mut Option<crate::voice_audio::FftResampler>,
+    mono: &[f32],
+) {
+    let Some(tx) = pcm else { return };
+    match resampler.as_mut() {
+        Some(resampler) => {
+            let mut out = Vec::new();
+            resampler.process(mono, &mut out);
+            if !out.is_empty() {
+                let _ = tx.try_send(out);
             }
+        }
+        None => {
+            let _ = tx.try_send(mono.to_vec());
         }
     }
 }
 
-/// When `pcm` is `Some`, every block is downmixed to mono and forwarded to
-/// the server at 16 kHz (dropped on overflow): an exact 16 kHz device mode is
-/// used when offered, otherwise the captured rate is FFT-resampled - WASAPI
-/// shared mode usually exposes only 48 kHz. Owns the cpal `Stream` (dropping
-/// it stops the device). Never panics: failures arrive as [`VoiceMsg::Error`].
-///
-/// The loop reopens the saved device after a stream error or unplug, and warns
-/// once when the device is delivering digital silence (muted or disabled).
+/// Read captured PCM into the voice backend. Owns the Rune [`AudioInputStream`]
+/// (dropping it stops the device) and reopens the saved device after a device
+/// loss or unplug, warning once when the device delivers digital silence.
+/// Never panics: failures arrive as [`VoiceMsg::Error`].
 #[cfg(not(target_arch = "wasm32"))]
 pub fn capture_loop(
     stop: Arc<AtomicBool>,
@@ -698,15 +664,11 @@ pub fn capture_loop(
 ) {
     const SILENCE_NOTICE_MS: u64 = 3_000;
     const MAX_OPEN_FAILURES: u32 = 5;
-    let (errors, errors_rx) = std::sync::mpsc::channel::<String>();
-    let silence = Arc::new(AtomicU64::new(0));
-    let mut silence_warned = false;
     let mut failures = 0u32;
 
     while !stop.load(Ordering::Relaxed) {
-        let stream = match open_capture(&device, &tx, pcm.clone(), errors.clone(), silence.clone())
-        {
-            Ok(stream) => stream,
+        let (stream, rate, mut resampler) = match open_input(&device) {
+            Ok(opened) => opened,
             Err(error) => {
                 failures += 1;
                 if failures == 1 {
@@ -723,170 +685,55 @@ pub fn capture_loop(
             }
         };
         failures = 0;
-        while errors_rx.try_recv().is_ok() {}
+        let silence = AtomicU64::new(0);
+        let mut silence_warned = false;
+        let mut scratch = vec![0.0f32; (rate as usize / 50).max(160)];
+
         while !stop.load(Ordering::Relaxed) {
-            if let Ok(error) = errors_rx.try_recv() {
-                let _ = tx.send(VoiceMsg::Note(format!(
-                    "microphone lost ({error}); reconnecting"
-                )));
-                break;
-            }
-            if silence.load(Ordering::Relaxed) >= SILENCE_NOTICE_MS {
-                if !silence_warned {
-                    silence_warned = true;
-                    let _ = tx.send(VoiceMsg::Note(
-                        "microphone is delivering silence; check the input device or mute switch"
-                            .to_string(),
-                    ));
+            let read = stream.try_read_samples(&mut scratch);
+            if read > 0 {
+                let mono = &scratch[..read];
+                track_silence(&silence, mono, rate);
+                let _ = tx.send(VoiceMsg::Level(rms_f32(mono)));
+                forward_pcm(&pcm, &mut resampler, mono);
+                if silence.load(Ordering::Relaxed) >= SILENCE_NOTICE_MS {
+                    if !silence_warned {
+                        silence_warned = true;
+                        let _ = tx.send(VoiceMsg::Note(
+                            "microphone is delivering silence; check the input device or mute switch"
+                                .to_string(),
+                        ));
+                    }
+                } else {
+                    silence_warned = false;
                 }
-            } else {
-                silence_warned = false;
             }
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            match stream.state() {
+                rune::AudioInputState::Running => {}
+                rune::AudioInputState::Stopped => break,
+                rune::AudioInputState::DeviceLost(reason) => {
+                    let _ = tx.send(VoiceMsg::Note(format!(
+                        "microphone lost ({reason}); reconnecting"
+                    )));
+                    break;
+                }
+                _ => break,
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        drop(stream);
-        silence.store(0, Ordering::Relaxed);
+
+        stream.stop();
+        if let Some(resampler) = resampler.as_mut() {
+            let mut out = Vec::new();
+            resampler.flush(&mut out);
+            if let (Some(tx), false) = (&pcm, out.is_empty()) {
+                let _ = tx.try_send(out);
+            }
+        }
         if !stop.load(Ordering::Relaxed) {
             std::thread::sleep(std::time::Duration::from_millis(250));
         }
     }
-}
-
-/// Open one input stream on the saved device (or the system default). The
-/// callback owns cloned senders and a silence counter, so it is `'static`.
-#[cfg(not(target_arch = "wasm32"))]
-fn open_capture(
-    device_name: &str,
-    tx: &std::sync::mpsc::Sender<VoiceMsg>,
-    pcm: Option<std::sync::mpsc::SyncSender<Vec<f32>>>,
-    errors: std::sync::mpsc::Sender<String>,
-    silence: Arc<AtomicU64>,
-) -> Result<cpal::Stream, String> {
-    let device = selected_input(device_name).ok_or_else(|| "no microphone found".to_string())?;
-    // 16 kHz mono is the STT frontend's native rate: prefer an exact mode so
-    // The common case ships no resampling. Any other rate still works — the
-    // bridge resamples rather than disabling dictation (48 kHz-only mics are
-    // The norm on Windows shared mode).
-    let forward = pcm;
-    let mut stereo = false;
-    let config = if forward.is_none() {
-        device
-            .default_input_config()
-            .map_err(|e| format!("mic config: {e}"))?
-    } else {
-        match prefer_16k(&device) {
-            Some((picked, downmix)) => {
-                stereo = downmix;
-                picked
-            }
-            None => {
-                let config = device
-                    .default_input_config()
-                    .map_err(|e| format!("mic config: {e}"))?;
-                stereo = config.channels() >= 2;
-                config
-            }
-        }
-    };
-    let rate = config.sample_rate().max(1);
-    silence.store(0, Ordering::Relaxed);
-    let stream = match config.sample_format() {
-        cpal::SampleFormat::F32 => {
-            let dtx = tx.clone();
-            let etx = errors;
-            let mut ptx = forward.map(|tx| PcmForward::new(tx, rate));
-            let silence = silence.clone();
-            device.build_input_stream(
-                config.into(),
-                move |data: &[f32], _| {
-                    let mono = if stereo {
-                        crate::voice_audio::mono_mix(data, 2)
-                    } else {
-                        data.to_vec()
-                    };
-                    track_silence(&silence, &mono, rate);
-                    let _ = dtx.send(VoiceMsg::Level(rms_f32(&mono)));
-                    if let Some(fwd) = ptx.as_mut() {
-                        fwd.push(mono);
-                    }
-                },
-                move |e| {
-                    let _ = etx.send(e.to_string());
-                },
-                None,
-            )
-        }
-        cpal::SampleFormat::I16 => {
-            let dtx = tx.clone();
-            let etx = errors;
-            let mut ptx = forward.map(|tx| PcmForward::new(tx, rate));
-            let silence = silence.clone();
-            device.build_input_stream(
-                config.into(),
-                move |data: &[i16], _| {
-                    let mono = if stereo {
-                        crate::voice_audio::mono_mix(
-                            &data
-                                .iter()
-                                .map(|s| *s as f32 / i16::MAX as f32)
-                                .collect::<Vec<_>>(),
-                            2,
-                        )
-                    } else {
-                        data.iter()
-                            .map(|s| *s as f32 / i16::MAX as f32)
-                            .collect::<Vec<_>>()
-                    };
-                    track_silence(&silence, &mono, rate);
-                    let _ = dtx.send(VoiceMsg::Level(rms_f32(&mono)));
-                    if let Some(fwd) = ptx.as_mut() {
-                        fwd.push(mono);
-                    }
-                },
-                move |e| {
-                    let _ = etx.send(e.to_string());
-                },
-                None,
-            )
-        }
-        cpal::SampleFormat::U16 => {
-            let dtx = tx.clone();
-            let etx = errors;
-            let mut ptx = forward.map(|tx| PcmForward::new(tx, rate));
-            let silence = silence.clone();
-            device.build_input_stream(
-                config.into(),
-                move |data: &[u16], _| {
-                    let mono = if stereo {
-                        crate::voice_audio::mono_mix(
-                            &data
-                                .iter()
-                                .map(|s| (*s as f32 / u16::MAX as f32) * 2.0 - 1.0)
-                                .collect::<Vec<_>>(),
-                            2,
-                        )
-                    } else {
-                        data.iter()
-                            .map(|s| (*s as f32 / u16::MAX as f32) * 2.0 - 1.0)
-                            .collect::<Vec<_>>()
-                    };
-                    track_silence(&silence, &mono, rate);
-                    let _ = dtx.send(VoiceMsg::Level(rms_f32(&mono)));
-                    if let Some(fwd) = ptx.as_mut() {
-                        fwd.push(mono);
-                    }
-                },
-                move |e| {
-                    let _ = etx.send(e.to_string());
-                },
-                None,
-            )
-        }
-        fmt => return Err(format!("unsupported mic format: {fmt:?}")),
-    }
-    .map_err(|e| format!("mic open: {e}"))?;
-    stream.play().map_err(|e| format!("mic play: {e}"))?;
-    Ok(stream)
 }
 
 /// Track consecutive digital-silence milliseconds. Any real sample resets it.

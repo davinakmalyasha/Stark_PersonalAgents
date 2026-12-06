@@ -7,8 +7,6 @@
 
 use rune::{col, row, text, text_input, El, TextStyle};
 
-use crate::keys::EnterPress;
-
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BrowserPreview {
     pub url: String,
@@ -279,7 +277,7 @@ pub fn overlay<S: BrowserHost>(s: &S, width: f32, height: f32) -> El {
                 .radius(6.0)
                 .hover(rgba(1.0, 1.0, 1.0, 0.05))
                 .hover_group()
-                .on_press_enter(|s: &mut S| s.browser_mut().open = false)
+                .on_press(|s: &mut S| s.browser_mut().open = false)
                 .child(stack)
         });
 
@@ -322,7 +320,7 @@ pub fn overlay<S: BrowserHost>(s: &S, width: f32, height: f32) -> El {
                     .fill(ink("#f4f4f5"))
                     .disabled(state.loading)
                     .opacity(if state.loading { 0.6 } else { 1.0 })
-                    .on_press_enter(|s: &mut S| capture(s.browser_mut()))
+                    .on_press(|s: &mut S| capture(s.browser_mut()))
                     .font(style(10.0, 600.0))
                     .color(ink("#0a0a0d")),
             )
@@ -341,7 +339,7 @@ pub fn overlay<S: BrowserHost>(s: &S, width: f32, height: f32) -> El {
                     .fill(rgba(1.0, 1.0, 1.0, 0.035))
                     .hover(rgba(1.0, 1.0, 1.0, 0.09))
                     .disabled(state.loading)
-                    .on_press_enter(|s: &mut S| capture(s.browser_mut()))
+                    .on_press(|s: &mut S| capture(s.browser_mut()))
                     .font(style(10.0, 500.0))
                     .color(ink("#d4d4d8")),
             ),

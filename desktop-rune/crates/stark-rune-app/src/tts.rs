@@ -1,9 +1,9 @@
 //! Native spoken replies for the island's Live voice mode.
 //!
 //! The backend owns Pocket TTS. This module streams `/api/tts/stream` with
-//! `format: "pcm16"`, decodes each SSE chunk, and appends it to one rodio
-//! player so sentences stay gapless. Everything runs on a worker thread; the
-//! Rune view only polls [`TtsPlayer::is_speaking`].
+//! `format: "pcm16"`, decodes each SSE chunk, and pushes it to one Rune
+//! `AudioOutput` so sentences stay gapless. Everything runs on a worker
+//! thread; the Rune view only polls [`TtsPlayer::is_speaking`].
 
 use std::io::{BufRead, BufReader};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -26,8 +26,7 @@ struct Inner {
     generation: AtomicU64,
     speaking: AtomicBool,
     stop: AtomicBool,
-    player: Mutex<Option<rodio::Player>>,
-    sink: Mutex<Option<rodio::MixerDeviceSink>>,
+    output: Mutex<Option<rune::AudioOutput>>,
     note: Mutex<Option<String>>,
 }
 
@@ -38,8 +37,7 @@ impl Default for TtsPlayer {
                 generation: AtomicU64::new(0),
                 speaking: AtomicBool::new(false),
                 stop: AtomicBool::new(false),
-                player: Mutex::new(None),
-                sink: Mutex::new(None),
+                output: Mutex::new(None),
                 note: Mutex::new(None),
             }),
         }
@@ -70,9 +68,9 @@ impl TtsPlayer {
         self.inner.generation.fetch_add(1, Ordering::SeqCst);
         self.inner.stop.store(true, Ordering::SeqCst);
         self.inner.speaking.store(false, Ordering::SeqCst);
-        if let Ok(mut player) = self.inner.player.lock() {
-            if let Some(player) = player.take() {
-                player.stop();
+        if let Ok(mut output) = self.inner.output.lock() {
+            if let Some(output) = output.take() {
+                output.pause();
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -128,20 +126,23 @@ impl TtsPlayer {
                 }
             }
         }
-        // Let the queued audio finish before the speaking state drops, so the
+        // Let the queued audio drain before the speaking state drops, so the
         // equalizer does not stop before the last syllable.
-        while self.current(generation) && !self.inner.stop.load(Ordering::SeqCst) {
-            let empty = self
-                .inner
-                .player
-                .lock()
-                .ok()
-                .and_then(|player| player.as_ref().map(|player| player.empty()))
-                .unwrap_or(true);
-            if empty {
-                break;
+        let output = self
+            .inner
+            .output
+            .lock()
+            .ok()
+            .and_then(|output| output.clone());
+        if let Some(output) = output {
+            output.finish();
+            while self.current(generation) && !self.inner.stop.load(Ordering::SeqCst) {
+                match output.state() {
+                    rune::AudioOutputState::Draining | rune::AudioOutputState::Playing => {}
+                    _ => break,
+                }
+                std::thread::sleep(Duration::from_millis(40));
             }
-            std::thread::sleep(Duration::from_millis(40));
         }
         if self.current(generation) {
             self.inner.speaking.store(false, Ordering::SeqCst);
@@ -214,35 +215,39 @@ impl TtsPlayer {
             if samples.is_empty() {
                 continue;
             }
-            let mut player = self
+            let mut output = self
                 .inner
-                .player
+                .output
                 .lock()
-                .map_err(|_| "TTS player is unavailable".to_string())?;
-            if player.is_none() {
-                let mixer = {
-                    let mut sink = self
-                        .inner
-                        .sink
-                        .lock()
-                        .map_err(|_| "TTS sink is unavailable".to_string())?;
-                    if sink.is_none() {
-                        let mut opened = rodio::DeviceSinkBuilder::open_default_sink()
-                            .map_err(|error| format!("No audio output device: {error}"))?;
-                        opened.log_on_drop(false);
-                        *sink = Some(opened);
-                    }
-                    sink.as_ref()
-                        .map(|sink| sink.mixer().clone())
-                        .ok_or_else(|| "No audio output mixer".to_string())?
-                };
-                *player = Some(rodio::Player::connect_new(&mixer));
+                .map_err(|_| "TTS output is unavailable".to_string())?;
+            if output.is_none() {
+                let spec = rune::AudioOutputSpec::new(
+                    rune::SampleFormat::F32,
+                    sample_rate.clamp(8_000, 192_000),
+                    1,
+                )
+                .buffer_duration(Duration::from_millis(500));
+                let opened = rune::AudioOutput::open(spec)
+                    .map_err(|error| format!("No audio output device: {error}"))?;
+                opened.play();
+                *output = Some(opened);
             }
-            if let Some(player) = player.as_ref() {
-                let channels = std::num::NonZeroU16::new(1).expect("one channel");
-                let rate = std::num::NonZeroU32::new(sample_rate.max(1)).expect("sample rate");
-                player.append(rodio::buffer::SamplesBuffer::new(channels, rate, samples));
-                player.play();
+            let Some(output) = output.as_ref() else {
+                return Err("TTS output is unavailable".to_string());
+            };
+            // Backpressure: the server can synthesize faster than real time,
+            // so wait for ring capacity instead of dropping the tail.
+            let mut sent = 0usize;
+            while sent < samples.len() && self.current(generation) {
+                match output.push_f32(&samples[sent..]) {
+                    Ok(0) | Err(rune::AudioPushError::Full) => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Ok(accepted) => sent += accepted,
+                    Err(error) => {
+                        return Err(format!("TTS audio output: {error}"));
+                    }
+                }
             }
         }
         Ok(())

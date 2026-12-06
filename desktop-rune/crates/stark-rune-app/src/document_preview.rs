@@ -10,7 +10,6 @@ use std::rc::Rc;
 use rune::{col, row, text, El, GrowthSpec, ScrollSpec, TextStyle};
 
 use crate::chats::ChatAttachment;
-use crate::keys::EnterPress;
 use crate::rune_transcript::{RuneTranscriptState, Thread, TranscriptHost};
 
 /// One parsed attachment.
@@ -420,7 +419,7 @@ pub fn sheet<S: TranscriptHost + 'static>(
                 .radius(6.0)
                 .hover(rgba(1.0, 1.0, 1.0, 0.05))
                 .hover_group()
-                .on_press_enter(move |s: &mut S| s.thread_mut(which).document.close())
+                .on_press(move |s: &mut S| s.thread_mut(which).document.close())
                 .child({
                     let mut stack = rune::el().size(16.0, 16.0).inert().child(
                         rune::el().size(16.0, 16.0).inert().shape(crate::lucide_x(

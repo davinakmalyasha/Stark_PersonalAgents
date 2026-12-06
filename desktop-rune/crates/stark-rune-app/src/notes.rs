@@ -14,7 +14,6 @@
 //! like `ChatView.tsx`). Group scope (`GroupProjectModal.tsx`) arrives with
 //! The modal port — the state is already scope-driven.
 
-use crate::keys::EnterPress;
 use rune::{col, row, text, text_input, El, TextEdit};
 
 fn ink(hex: &'static str) -> rune::Color {
@@ -370,7 +369,7 @@ pub fn notes_button<S: crate::rune_transcript::TranscriptHost + 'static>(
         .fill(ink("#101013"))
         .border(1.0, ink("#ffffff14"))
         .center()
-        .on_press_enter(move |s: &mut S| {
+        .on_press(move |s: &mut S| {
             let thread = s.thread_mut(which);
             let id = if scope_id.trim().is_empty() {
                 thread.chat_id.clone()
@@ -465,7 +464,7 @@ pub fn notes_sheet<S: crate::rune_transcript::TranscriptHost + 'static>(
                     .role("button")
                     .focusable(true)
                     .label(format!("Toggle {}", todo.text))
-                    .on_press_enter(move |s: &mut S| {
+                    .on_press(move |s: &mut S| {
                         dispatch_notes(
                             &mut s.thread_mut(which).notes,
                             NotesOp::ToggleTodo {
@@ -515,7 +514,7 @@ pub fn notes_sheet<S: crate::rune_transcript::TranscriptHost + 'static>(
                         .radius(7.0)
                         .fill(ink(if armed { "#3a2226" } else { "#00000000" }))
                         .color(ink(if armed { "#fda4af" } else { "#71717a" }))
-                        .on_press_enter(move |s: &mut S| {
+                        .on_press(move |s: &mut S| {
                             let notes = &mut s.thread_mut(which).notes;
                             if notes.confirm_delete.as_deref() == Some(del_id.as_str()) {
                                 notes.confirm_delete = None;
@@ -564,7 +563,7 @@ pub fn notes_sheet<S: crate::rune_transcript::TranscriptHost + 'static>(
                         .radius(8.0)
                         .fill(ink("#ffffff"))
                         .color(ink("#0a0a0d"))
-                        .on_press_enter(move |s: &mut S| {
+                        .on_press(move |s: &mut S| {
                             let notes = &mut s.thread_mut(which).notes;
                             notes.adding = !notes.adding;
                         }),
@@ -577,7 +576,7 @@ pub fn notes_sheet<S: crate::rune_transcript::TranscriptHost + 'static>(
                         .focusable(true)
                         .label("Close notes")
                         .shape(crate::lucide_x(14.0, 2.0, ink("#8a8a93")))
-                        .on_press_enter(move |s: &mut S| {
+                        .on_press(move |s: &mut S| {
                             s.thread_mut(which).notes.open = false;
                         }),
                 ),
@@ -631,7 +630,7 @@ pub fn notes_sheet<S: crate::rune_transcript::TranscriptHost + 'static>(
                                 .label("Cancel")
                                 .font(rune::tok::TextStyle::new(11.0, 400.0))
                                 .color(ink("#a1a1aa"))
-                                .on_press_enter(move |s: &mut S| {
+                                .on_press(move |s: &mut S| {
                                     s.thread_mut(which).notes.adding = false;
                                 }),
                         )
@@ -647,7 +646,7 @@ pub fn notes_sheet<S: crate::rune_transcript::TranscriptHost + 'static>(
                                 .radius(8.0)
                                 .fill(ink("#a1a1aa"))
                                 .color(ink("#0a0a0d"))
-                                .on_press_enter(move |s: &mut S| {
+                                .on_press(move |s: &mut S| {
                                     let notes = &mut s.thread_mut(which).notes;
                                     let title = notes.title_edit.text.trim().to_string();
                                     let body = notes.body_edit.text.trim().to_string();

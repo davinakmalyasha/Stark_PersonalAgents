@@ -7,8 +7,7 @@
 //! Read-only: detail/ops (`pause`/`resume`/`close`) stay server-side until
 //! The modal port. Empty board is the honest state when none exist.
 
-use crate::keys::EnterPress;
-use chrono::TimeZone;
+use chrono::{Datelike, TimeZone};
 use rune::{col, row, text, El};
 
 fn ink(hex: &'static str) -> rune::Color {
@@ -317,8 +316,8 @@ pub struct NewProjectDialog {
     pub team: std::collections::BTreeMap<String, u32>,
     pub planner: String,
     pub start_mode: String,
-    pub start_date: rune::TextEdit,
-    pub start_time: rune::TextEdit,
+    pub start_date: rune_kit::DateFieldState,
+    pub start_time: rune_kit::TimeFieldState,
     pub repeat: String,
     pub repeat_active: bool,
     pub review_plan: bool,
@@ -344,8 +343,8 @@ impl Default for NewProjectDialog {
             team: [("developer".to_string(), 1u32)].into_iter().collect(),
             planner: "orchestrator".to_string(),
             start_mode: "now".to_string(),
-            start_date: rune::TextEdit::new(""),
-            start_time: rune::TextEdit::new("09:00"),
+            start_date: rune_kit::DateFieldState::empty(),
+            start_time: rune_kit::TimeFieldState::new(rune_kit::TimeValue::hm(9, 0)),
             repeat: "none".to_string(),
             repeat_active: false,
             review_plan: true,
@@ -908,10 +907,13 @@ pub fn open_new_project(s: &mut ProjectsState) {
     d.auto_plan = true;
     d.max_parallel = 1;
     d.advanced = false;
-    if let Some(local) = chrono::Local::now().date_naive().and_hms_opt(9, 0, 0) {
-        d.start_date.text = local.format("%Y-%m-%d").to_string();
-    }
-    d.start_time.text = "09:00".to_string();
+    let today = chrono::Local::now().date_naive();
+    d.start_date = rune_kit::DateFieldState::new(rune_kit::DateValue::new(
+        today.year(),
+        today.month() as u8,
+        today.day() as u8,
+    ));
+    d.start_time = rune_kit::TimeFieldState::new(rune_kit::TimeValue::hm(9, 0));
     d.name.anchor = 0;
     d.name.focus = 0;
     d.path.anchor = 0;
@@ -1048,13 +1050,21 @@ fn dialog_start_at(d: &NewProjectDialog) -> Result<Option<f64>, String> {
     if d.start_mode != "scheduled" {
         return Ok(None);
     }
-    let date = d.start_date.text.trim();
-    if date.is_empty() {
-        return Err("Choose a start date.".to_string());
-    }
-    let combined = format!("{date} {}", d.start_time.text.trim());
-    let parsed = chrono::NaiveDateTime::parse_from_str(&combined, "%Y-%m-%d %H:%M")
-        .map_err(|_| "Use date YYYY-MM-DD and time HH:MM.".to_string())?;
+    let date = d
+        .start_date
+        .value()
+        .ok_or_else(|| "Choose a start date.".to_string())?;
+    let time = d
+        .start_time
+        .value()
+        .ok_or_else(|| "Choose a start time.".to_string())?;
+    let parsed = chrono::NaiveDate::from_ymd_opt(
+        date.year(),
+        u32::from(date.month()),
+        u32::from(date.day()),
+    )
+    .and_then(|day| day.and_hms_opt(u32::from(time.hour()), u32::from(time.minute()), 0))
+    .ok_or_else(|| "That local start time is invalid.".to_string())?;
     let local = chrono::Local
         .from_local_datetime(&parsed)
         .single()
@@ -1355,7 +1365,7 @@ pub fn projects_section<S: ProjectsHost + 'static>(s: &ProjectsState) -> El {
         .label("New project")
         .help("New group project")
         .hover(ink("#ffffff16"))
-        .on_press_enter(|s: &mut S| open_new_project(s.projects_mut()))
+        .on_press(|s: &mut S| open_new_project(s.projects_mut()))
         .child(
             rune::el()
                 .size(12.0, 12.0)
@@ -1488,7 +1498,7 @@ pub fn projects_section<S: ProjectsHost + 'static>(s: &ProjectsState) -> El {
                 .label("Open Trash")
                 .help("Open Trash")
                 .hover(ink("#ffffff0a"))
-                .on_press_enter(|s: &mut S| open_trash(s.projects_mut()))
+                .on_press(|s: &mut S| open_trash(s.projects_mut()))
                 .child(
                     rune::el()
                         .size(12.0, 12.0)
@@ -1535,7 +1545,7 @@ pub fn trash_sheet<S: ProjectsHost + 'static>(s: &ProjectsState, w: f32, h: f32)
         .focusable(true)
         .label("Close Trash")
         .hover(ink("#ffffff14"))
-        .on_press_enter(|s: &mut S| close_trash(s.projects_mut()))
+        .on_press(|s: &mut S| close_trash(s.projects_mut()))
         .child(
             rune::el()
                 .size(13.0, 13.0)
@@ -1696,7 +1706,7 @@ pub fn trash_sheet<S: ProjectsHost + 'static>(s: &ProjectsState, w: f32, h: f32)
                 .focusable(!busy)
                 .label(format!("Restore {}", project.title));
             if !busy {
-                restore = restore.on_press_enter(move |s: &mut S| {
+                restore = restore.on_press(move |s: &mut S| {
                     restore_trash(s.projects_mut(), &folder);
                 });
             }
@@ -1714,7 +1724,7 @@ pub fn trash_sheet<S: ProjectsHost + 'static>(s: &ProjectsState, w: f32, h: f32)
                 .focusable(!busy)
                 .label(format!("Delete {} forever", project.title));
             if !busy {
-                delete = delete.on_press_enter(move |s: &mut S| {
+                delete = delete.on_press(move |s: &mut S| {
                     delete_trash(s.projects_mut(), &folder_delete);
                 });
             }
@@ -1938,7 +1948,7 @@ fn team_picker<S: ProjectsHost + 'static>(s: &ProjectsState, d: &NewProjectDialo
                                 .role("button")
                                 .label(format!("Remove {}", agent.display))
                                 .focusable(true)
-                                .on_press_enter(move |s: &mut S| {
+                                .on_press(move |s: &mut S| {
                                     let team = &mut s.projects_mut().dialog.team;
                                     let next =
                                         team.get(&sub_key).copied().unwrap_or(0).saturating_sub(1);
@@ -1968,7 +1978,7 @@ fn team_picker<S: ProjectsHost + 'static>(s: &ProjectsState, d: &NewProjectDialo
                                 .role("button")
                                 .label(format!("Add {}", agent.display))
                                 .focusable(true)
-                                .on_press_enter(move |s: &mut S| {
+                                .on_press(move |s: &mut S| {
                                     let team = &mut s.projects_mut().dialog.team;
                                     let total: u32 = team.values().copied().sum();
                                     if total < 12 {
@@ -2038,7 +2048,7 @@ fn toggle_row<S: ProjectsHost + 'static>(
         .focusable(true)
         .label(label)
         .hover(ink("#ffffff06"))
-        .on_press_enter(on_press)
+        .on_press(on_press)
         .child(
             text(label.to_string())
                 .grow(1.0)
@@ -2064,7 +2074,7 @@ fn toggle_row<S: ProjectsHost + 'static>(
         )
 }
 
-fn schedule_picker<S: ProjectsHost + 'static>(d: &NewProjectDialog) -> El {
+fn schedule_picker<S: ProjectsHost + 'static>(d: &NewProjectDialog, overlays: &mut Vec<El>) -> El {
     let mut start_modes = row().w_full().gap(4.0);
     for (mode, label) in [
         ("now", "Start now"),
@@ -2095,35 +2105,28 @@ fn schedule_picker<S: ProjectsHost + 'static>(d: &NewProjectDialog) -> El {
                 .label(label)
                 .focusable(true)
                 .focus_selected(active)
-                .on_press_enter(move |s: &mut S| {
+                .on_press(move |s: &mut S| {
                     s.projects_mut().dialog.start_mode = value.clone();
                 }),
         );
     }
-    let date = rune::text_input(&d.start_date, dialog_style(10.5, 400.0))
+    let kit = crate::rune_transcript::with_kit(|kit| kit.clone());
+    let date = rune_kit::DateField::new(&d.start_date)
         .key("new-project-start-date")
-        .single_line()
-        .grow(1.0)
-        .radius(7.0)
-        .px(8.0)
-        .py(5.0)
-        .fill(ink("#00000066"))
-        .border(1.0, ink("#ffffff14"))
-        .border_layout()
-        .placeholder("YYYY-MM-DD", ink("#52525b"))
-        .on_edit(|s: &mut S| &mut s.projects_mut().dialog.start_date);
-    let time = rune::text_input(&d.start_time, dialog_style(10.5, 400.0))
+        .label("Start date")
+        .width(Some(260.0))
+        .height(28.0)
+        .text_style(dialog_style(10.5, 400.0))
+        .on_edit(|s: &mut S| &mut s.projects_mut().dialog.start_date)
+        .build(&kit, overlays);
+    let time = rune_kit::TimeField::new(&d.start_time)
         .key("new-project-start-time")
-        .single_line()
-        .w(88.0)
-        .radius(7.0)
-        .px(8.0)
-        .py(5.0)
-        .fill(ink("#00000066"))
-        .border(1.0, ink("#ffffff14"))
-        .border_layout()
-        .placeholder("HH:MM", ink("#52525b"))
-        .on_edit(|s: &mut S| &mut s.projects_mut().dialog.start_time);
+        .label("Start time")
+        .width(Some(96.0))
+        .height(28.0)
+        .text_style(dialog_style(10.5, 400.0))
+        .on_edit(|s: &mut S| &mut s.projects_mut().dialog.start_time)
+        .build(&kit);
     let mut repeat_row = row().w_full().gap(3.0);
     for (value, label) in [
         ("none", "Never"),
@@ -2155,7 +2158,7 @@ fn schedule_picker<S: ProjectsHost + 'static>(d: &NewProjectDialog) -> El {
                 .label(label)
                 .focusable(true)
                 .focus_selected(active)
-                .on_press_enter(move |s: &mut S| {
+                .on_press(move |s: &mut S| {
                     let d = &mut s.projects_mut().dialog;
                     d.repeat = value_owned.clone();
                     d.repeat_active = value_owned != "none";
@@ -2249,7 +2252,7 @@ pub fn new_project_dialog<S: ProjectsHost + 'static>(s: &ProjectsState, w: f32, 
         .label("Close")
         .hover(ink("#ffffff14"))
         .hover_group()
-        .on_press_enter(|s: &mut S| close_new_project(s.projects_mut()))
+        .on_press(|s: &mut S| close_new_project(s.projects_mut()))
         .child(
             rune::el()
                 .key("new-project-close-icon")
@@ -2398,7 +2401,7 @@ pub fn new_project_dialog<S: ProjectsHost + 'static>(s: &ProjectsState, w: f32, 
             });
             tx.live_only();
         })
-        .on_press_tx_enter(|s: &mut S, tx: &mut rune::Tx| pick_project_folder::<S>(s, tx))
+        .on_press_tx(|s: &mut S, tx: &mut rune::Tx| pick_project_folder::<S>(s, tx))
         .child(
             rune::el()
                 .key("new-project-browse-icon")
@@ -2432,7 +2435,7 @@ pub fn new_project_dialog<S: ProjectsHost + 'static>(s: &ProjectsState, w: f32, 
         .radius(8.0)
         .hover(ink("#ffffff0d"))
         .hover_group()
-        .on_press_enter(|s: &mut S| close_new_project(s.projects_mut()))
+        .on_press(|s: &mut S| close_new_project(s.projects_mut()))
         .child(
             text("Cancel".to_string())
                 .key("new-project-cancel-label")
@@ -2470,7 +2473,7 @@ pub fn new_project_dialog<S: ProjectsHost + 'static>(s: &ProjectsState, w: f32, 
         // `next()` and reports the missing folder.
         next = next.opacity(0.4);
     } else {
-        next = next.on_press_enter(|s: &mut S| new_project_next(s.projects_mut()));
+        next = next.on_press(|s: &mut S| new_project_next(s.projects_mut()));
     }
 
     let step_one = col()
@@ -2527,7 +2530,7 @@ pub fn new_project_dialog<S: ProjectsHost + 'static>(s: &ProjectsState, w: f32, 
             .focusable(!busy)
             .focus_selected(selected)
             .label(title)
-            .on_press_enter(move |s: &mut S| new_project_mode(s.projects_mut(), mode))
+            .on_press(move |s: &mut S| new_project_mode(s.projects_mut(), mode))
             .child(
                 rune::el()
                     .key(format!("{key}-icon"))
@@ -2716,7 +2719,7 @@ pub fn new_project_dialog<S: ProjectsHost + 'static>(s: &ProjectsState, w: f32, 
         .radius(8.0)
         .hover(ink("#ffffff0d"))
         .hover_group()
-        .on_press_enter(|s: &mut S| new_project_back(s.projects_mut()))
+        .on_press(|s: &mut S| new_project_back(s.projects_mut()))
         .child(
             rune::el()
                 .key("new-project-back-icon")
@@ -2776,9 +2779,10 @@ pub fn new_project_dialog<S: ProjectsHost + 'static>(s: &ProjectsState, w: f32, 
     if disabled {
         create = create.opacity(0.4);
     } else {
-        create = create.on_press_enter(|s: &mut S| create_new_project(s.projects_mut()));
+        create = create.on_press(|s: &mut S| create_new_project(s.projects_mut()));
     }
 
+    let mut overlays = Vec::new();
     let step_two = col()
         .key("new-project-step-2")
         .w_full()
@@ -2795,7 +2799,7 @@ pub fn new_project_dialog<S: ProjectsHost + 'static>(s: &ProjectsState, w: f32, 
             rune::el().size(0.0, 0.0).inert()
         })
         .child(if group {
-            schedule_picker::<S>(d)
+            schedule_picker::<S>(d, &mut overlays)
         } else {
             rune::el().size(0.0, 0.0).inert()
         })
@@ -2884,7 +2888,7 @@ pub fn new_project_dialog<S: ProjectsHost + 'static>(s: &ProjectsState, w: f32, 
                 .color(ink("#f87171e6")),
         );
     }
-    card = card.child(footer);
+    card = card.child(footer).children(overlays);
 
     rune::el()
         .key("new-project-backdrop")
@@ -2923,7 +2927,7 @@ fn menu_row<S: ProjectsHost + 'static>(
         .hover(ink("#ffffff0d"))
         .role("menuitem")
         .focusable(true)
-        .on_press_enter(on_press)
+        .on_press(on_press)
 }
 
 fn project_card<S: ProjectsHost + 'static>(
@@ -3004,7 +3008,7 @@ fn project_card<S: ProjectsHost + 'static>(
         .label(format!("Open project {}", p.title))
         .focus_ring(2.0, 2.0, ink("#ffffff8c"))
         .hover(ink("#ffffff0f"))
-        .on_press_enter(move |s: &mut S| {
+        .on_press(move |s: &mut S| {
             let projects = s.projects_mut();
             let (host, port) = (projects.host.clone(), projects.port);
             projects.group.open(host, port, open_id.clone());
@@ -3041,7 +3045,7 @@ fn project_card<S: ProjectsHost + 'static>(
                     .role("button")
                     .label(format!("Manage {}", p.title))
                     .focusable(true)
-                    .on_press_enter(move |s: &mut S| {
+                    .on_press(move |s: &mut S| {
                         let projects = s.projects_mut();
                         projects.menu = if projects.menu.as_deref() == Some(menu_id.as_str()) {
                             None

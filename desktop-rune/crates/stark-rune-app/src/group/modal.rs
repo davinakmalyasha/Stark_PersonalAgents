@@ -1,6 +1,5 @@
 //! `GroupProjectModal`: overlay, header, skeleton and the chat/rail split.
 
-use crate::keys::EnterPress;
 use rune::{col, row, text, Easing, El, LoopSpec};
 
 use super::data::{GroupDetail, ProjectInfo};
@@ -208,7 +207,7 @@ fn header<S: ProjectsHost + 'static>(
                         crate::icons::panel_right_open(15.0, ink("#71717a"))
                     },
                 )
-                .on_press_enter({
+                .on_press({
                     let id = pause_id.clone();
                     move |s: &mut S| {
                         let _ = id;
@@ -225,7 +224,7 @@ fn header<S: ProjectsHost + 'static>(
                 "Send project to Cloud",
                 crate::icons::cloud(14.0, ink("#71717a")),
             )
-            .on_press_enter({
+            .on_press({
                 let id = project_id.clone();
                 move |_: &mut S| crate::cloud::request_cloud_group(&id)
             }),
@@ -236,7 +235,7 @@ fn header<S: ProjectsHost + 'static>(
                 "Open sticky notes",
                 crate::icons::sticky_note(14.0, ink("#71717a")),
             )
-            .on_press_enter({
+            .on_press({
                 let id = pause_id.clone();
                 move |s: &mut S| {
                     let g = &mut s.projects_mut().group;
@@ -250,7 +249,7 @@ fn header<S: ProjectsHost + 'static>(
                 "Project settings",
                 crate::icons::settings(15.0, ink("#71717a")),
             )
-            .on_press_enter(|s: &mut S| {
+            .on_press(|s: &mut S| {
                 super::settings::open(&mut s.projects_mut().group);
             }),
         )
@@ -260,7 +259,7 @@ fn header<S: ProjectsHost + 'static>(
                 "Open folder",
                 crate::icons::folder_open(15.0, ink("#71717a")),
             )
-            .on_press_tx_enter({
+            .on_press_tx({
                 let path = folder_path.clone();
                 move |s: &mut S, tx: &mut rune::Tx| {
                     let _ = &tx;
@@ -291,7 +290,7 @@ fn header<S: ProjectsHost + 'static>(
                     Some(crate::icons::pause(12.0, ink("#d4d4d8"))),
                 )
                 .key("gp-pause")
-                .on_press_enter(move |s: &mut S| {
+                .on_press(move |s: &mut S| {
                     let _ = &pause_id;
                     s.projects_mut().group.op("pause");
                 }),
@@ -303,7 +302,7 @@ fn header<S: ProjectsHost + 'static>(
                     Some(crate::icons::square(11.0, ink("#d4d4d8"))),
                 )
                 .key("gp-stop")
-                .on_press_enter(move |s: &mut S| {
+                .on_press(move |s: &mut S| {
                     s.projects_mut().group.stop();
                 }),
             );
@@ -315,7 +314,7 @@ fn header<S: ProjectsHost + 'static>(
                 Some(crate::icons::play(12.0, ink("#0a0a0d"))),
             )
             .key("gp-resume")
-            .on_press_enter(move |s: &mut S| {
+            .on_press(move |s: &mut S| {
                 s.projects_mut().group.op("resume");
             }),
         );
@@ -324,7 +323,7 @@ fn header<S: ProjectsHost + 'static>(
         actions = actions.child(
             action_button("Close", false, None)
                 .key("gp-close-project")
-                .on_press_enter(move |s: &mut S| {
+                .on_press(move |s: &mut S| {
                     let _ = &close_id;
                     s.projects_mut().group.op("close");
                 }),
@@ -336,7 +335,7 @@ fn header<S: ProjectsHost + 'static>(
             "Close",
             crate::lucide_x(16.0, 2.0, ink("#71717a")),
         )
-        .on_press_enter(|s: &mut S| {
+        .on_press(|s: &mut S| {
             s.projects_mut().group.close();
         }),
     );
@@ -599,7 +598,7 @@ pub fn group_modal<S: ProjectsHost + 'static>(g: &GroupState, w: f32, h: f32) ->
                     .child(
                         action_button("Review", false, None)
                             .key("gp-plan-review")
-                            .on_press_enter(|s: &mut S| {
+                            .on_press(|s: &mut S| {
                                 let g = &mut s.projects_mut().group;
                                 g.rail_tab = super::RailTab::Board;
                                 g.show_rail = true;
@@ -612,7 +611,7 @@ pub fn group_modal<S: ProjectsHost + 'static>(g: &GroupState, w: f32, h: f32) ->
                             Some(crate::icons::play(11.0, ink("#0a0a0d"))),
                         )
                         .key("gp-plan-approve")
-                        .on_press_enter(|s: &mut S| {
+                        .on_press(|s: &mut S| {
                             s.projects_mut().group.approve_plan();
                         }),
                     ),
@@ -642,7 +641,7 @@ pub fn group_modal<S: ProjectsHost + 'static>(g: &GroupState, w: f32, h: f32) ->
                 .child(
                     action_button("Settings", false, None)
                         .key("gp-workspace-settings")
-                        .on_press_enter(|s: &mut S| {
+                        .on_press(|s: &mut S| {
                             super::settings::open(&mut s.projects_mut().group);
                         }),
                 ),

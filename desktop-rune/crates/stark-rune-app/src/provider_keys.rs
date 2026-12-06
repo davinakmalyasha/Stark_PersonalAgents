@@ -14,7 +14,6 @@
 
 use std::sync::mpsc::Receiver;
 
-use crate::keys::EnterPress;
 use rune::{col, row, text, text_input, El, TextEdit};
 
 fn ink(hex: &'static str) -> rune::Color {
@@ -934,7 +933,7 @@ pub fn provider_keys_sheet<S: crate::rune_transcript::TranscriptHost + 'static>(
                     .radius(7.0)
                     .fill(ink("#ffffff08"))
                     .hover(ink("#ffffff14"))
-                    .on_press_enter(move |s: &mut S| {
+                    .on_press(move |s: &mut S| {
                         let st = &mut s.thread_mut(which).provider_keys;
                         if st.usage_loading {
                             return;
@@ -1010,7 +1009,7 @@ pub fn provider_keys_sheet<S: crate::rune_transcript::TranscriptHost + 'static>(
                 .radius(7.0)
                 .fill(ink("#f4f4f5"))
                 .hover(ink("#ffffff"))
-                .on_press_tx_enter(move |s: &mut S, tx: &mut rune::Tx| {
+                .on_press_tx(move |s: &mut S, tx: &mut rune::Tx| {
                     let st = &mut s.thread_mut(which).provider_keys;
                     st.add_open = !st.add_open;
                     st.error = None;
@@ -1112,7 +1111,7 @@ pub fn provider_keys_sheet<S: crate::rune_transcript::TranscriptHost + 'static>(
                         .py(5.0)
                         .radius(7.0)
                         .hover(ink("#ffffff10"))
-                        .on_press_enter(cancel),
+                        .on_press(cancel),
                 )
                 .child(
                     text("Delete".to_string())
@@ -1128,7 +1127,7 @@ pub fn provider_keys_sheet<S: crate::rune_transcript::TranscriptHost + 'static>(
                         .fill(ink("#ef444433"))
                         .border(1.0, ink("#ef444466"))
                         .hover(ink("#ef444455"))
-                        .on_press_enter(remove),
+                        .on_press(remove),
                 );
         } else if row_active {
             key_row = key_row.child(
@@ -1157,7 +1156,7 @@ pub fn provider_keys_sheet<S: crate::rune_transcript::TranscriptHost + 'static>(
                     .radius(7.0)
                     .fill(ink("#f4f4f5"))
                     .hover(ink("#ffffff"))
-                    .on_press_enter(move |s: &mut S| {
+                    .on_press(move |s: &mut S| {
                         activate_provider_key(&mut s.thread_mut(which).provider_keys, &use_id);
                     }),
             );
@@ -1177,7 +1176,7 @@ pub fn provider_keys_sheet<S: crate::rune_transcript::TranscriptHost + 'static>(
                     .radius(7.0)
                     .border(1.0, ink("#ffffff14"))
                     .hover(ink("#ef444426"))
-                    .on_press_enter(move |s: &mut S| {
+                    .on_press(move |s: &mut S| {
                         s.thread_mut(which).provider_keys.confirm_remove = Some(remove_id.clone());
                     }),
             );
@@ -1251,7 +1250,7 @@ pub fn provider_keys_sheet<S: crate::rune_transcript::TranscriptHost + 'static>(
                             .px(7.0)
                             .py(6.0)
                             .radius(6.0)
-                            .on_press_enter(move |s: &mut S| {
+                            .on_press(move |s: &mut S| {
                                 let st = &mut s.thread_mut(which).provider_keys;
                                 st.reveal = !st.reveal;
                             }),
@@ -1288,7 +1287,7 @@ pub fn provider_keys_sheet<S: crate::rune_transcript::TranscriptHost + 'static>(
                         .py(5.0)
                         .radius(7.0)
                         .fill(ink("#f4f4f5"))
-                        .on_press_enter(move |s: &mut S| {
+                        .on_press(move |s: &mut S| {
                             save_provider_key(&mut s.thread_mut(which).provider_keys);
                         }),
                     ),
@@ -1361,7 +1360,7 @@ pub fn provider_keys_sheet<S: crate::rune_transcript::TranscriptHost + 'static>(
                 .font(rune::tok::TextStyle::new(10.0, 400.0))
                 .color(ink("#71717a"))
                 .hover(ink("#e4e4e7"))
-                .on_press_enter(move |s: &mut S| {
+                .on_press(move |s: &mut S| {
                     let (host, port) = {
                         let st = &mut s.thread_mut(which).provider_keys;
                         st.open = false;
@@ -1389,7 +1388,7 @@ pub fn provider_keys_sheet<S: crate::rune_transcript::TranscriptHost + 'static>(
                 .fill(ink("#ffffff0d"))
                 .border(1.0, ink("#ffffff14"))
                 .hover(ink("#ffffff1a"))
-                .on_press_enter(close),
+                .on_press(close),
         );
 
     let mut card = col()
@@ -1449,7 +1448,7 @@ pub fn provider_keys_sheet<S: crate::rune_transcript::TranscriptHost + 'static>(
                         .focusable(true)
                         .label("Close provider settings")
                         .shape(crate::lucide_x(16.0, 2.0, ink("#8a8a93")))
-                        .on_press_enter(close),
+                        .on_press(close),
                 ),
         )
         .child(body)

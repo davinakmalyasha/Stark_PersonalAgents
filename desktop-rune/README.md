@@ -11,10 +11,12 @@ port relies on, and the architecture. The code is the source of truth.
 Pinned upstream revision:
 
 ```
-3592b1e33c4ffd62162c47ad71128a3109956df9
+a990f2b9ad5f2644a9b69ee7c245f4829a0343c5
 ```
 
-(opencode-rune pin; was `a7f276c3630f85a06a0230295da4d2bd172d8d3b`, ~2083 behind).
+(Rune `dev` head; opencode-rune pins `8a2083a05b177897bef3935a90715001347b291a`,
+15 commits behind. Was `3592b1e33c4ffd62162c47ad71128a3109956df9`, 788 commits
+behind this rev.)
 
 Stark consumes Rune as a git dependency, the same way
 [`anomalyco/opencode-rune`](https://github.com/anomalyco/opencode-rune) does; the
@@ -27,18 +29,19 @@ patterns to follow. There is no vendored Rune copy in this tree.
 Two Stark effects used Rune's old custom `El::border_sweep`/`LoopSpec::border_sweep`
 paint, which upstream does not have. They now use upstream primitives:
 
-- The canvas running-card ring is an inert full-size ring child with
-  `border_gradient` and a paint-only `LoopSpec::opacity` pulse.
+- The canvas running-card ring is an inert full-size ring child. Its
+  `El::shader` WGSL draws the exact 110° gradient, 220% band, 2.6 s travel and
+  1 pt rounded-rect mask from `u_rune.time`; the static `border_gradient`
+  underneath is the CPU/shader-less fallback.
 - The live-mode voice orbit is an animated SVG icon (`stroke-dashoffset` SMIL),
-  rasterised in Rune's icon atlas, so the renderer advances the dash without an
-  app rebuild.
+  rasterised in Rune's icon atlas and sampled at display rate
+  (`El::icon_anim_fps(0.0)`), so the renderer advances the dash without an app
+  rebuild.
 
-The old `KIND_BORDER_SWEEP` shader patch remains in git history (before the
-Rune upgrade commit) if the exact travelling-gradient ring is ever wanted back;
-that would mean maintaining a Rune fork again.
-
-`rune-kit` supplies the syntax scanners. The code is the authority for behavior;
-do not infer API shape from this document.
+No Rune fork is needed for either effect. `rune-kit` supplies the syntax
+scanners, find bar, date/time fields and the few widgets that already use its
+neutral kit. The code is the authority for behavior; do not infer API shape
+from this document.
 
 Rune builds a native element tree, lays it out, paints it, and owns motion,
 focus, text shaping, scrolling and accessibility. A Stark view is a function
@@ -98,13 +101,26 @@ over approximating a CSS property.
   compositing over dark surfaces. `El::focus_within_flat` drops an element's
   shadows and hover fill while focus is inside it.
 - **Border ring and orbit** — the canvas running ring is an inert ring child
-  (`border_gradient` + paint-only opacity loop); the live-mode voice orbit is an
-  animated SVG icon (`stroke-dashoffset` SMIL) drawn in Rune's icon atlas. Both
-  advance inside the renderer: no layout change, no per-frame app rebuild.
-- **Audio** — `audio::AudioEngine` owns playback. Native uses rodio/cpal with
-  Symphonia; web uses a hidden `HtmlAudioElement` fed by an authenticated
-  Blob URL. The engine lives in the thread, so virtual rows can unmount
-  without stopping a clip.
+  whose `El::shader` draws the moving gradient from `u_rune.time`; the
+  `border_gradient` under it is the fallback. The live-mode voice orbit is an
+  animated SVG icon (`stroke-dashoffset` SMIL) drawn in Rune's icon atlas at
+  display-rate sampling. Both advance inside the renderer: no layout change, no
+  per-frame app rebuild.
+- **Return activation** — `Cx::press_on_return()` is set by every app view, so
+  a focused button with `on_press` activates on unmodified Return window-wide,
+  matching the browser. Buttons use bare `on_press`; no per-button key helper.
+- **Accessibility** — the `accessibility` feature is enabled and the AccessKit
+  forks are patched at the Rune rev. Windows UIA, macOS NSAccessibility and
+  Linux AT-SPI trees expose roles, labels and virtual transcript positions.
+- **Audio** — native playback uses Rune's `AudioClipPlayer` (gapless decode,
+  seek, volume, mute) and `AudioOutput` (streamed TTS PCM); no rodio or cpal.
+  The microphone uses `AudioInputStream` at 16 kHz mono, with the FFT resampler
+  as a fallback when a device refuses that rate. Web keeps the hidden
+  `HtmlAudioElement` and `getUserMedia` paths. The engine lives in the thread,
+  so virtual rows can unmount without stopping a clip.
+- **Transcript virtualization** — known per-row heights and a viewport-based
+  overscan replace the uniform 96 pt / 32-row default; the virtual list reports
+  ordered-set positions to assistive technology.
 - **Window chrome** — native uses Rune's custom `Titlebar`: one 44pt band with
   the navigation toggle, chat search, session tabs, compact `+` and Rune's
   Windows caption buttons. `Cx::chrome_insets` reserves the caption area;
@@ -144,10 +160,6 @@ over approximating a CSS property.
   directory so they are not duplicated per version.
 - Focus-within can add a ring or flatten shadows, but cannot swap arbitrary
   shadow stacks.
-- Rune's native `role("button")` responds to Space; Return goes to links,
-  highlighted rows, list rows and `default_button`. This port adds Enter to
-  buttons with an `on_key` helper (`keys::EnterPress`) for web parity; keep
-  using that helper instead of a bare `on_press`.
 - `memo` inside `virtual_rows` caches only built rows; it is not an offscreen
   cache (Rune's virtual selection rebuilds rows it needs by key).
 

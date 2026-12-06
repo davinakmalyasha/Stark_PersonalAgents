@@ -60,8 +60,6 @@ mod image_cache;
 #[path = "island.rs"]
 mod island;
 #[cfg(feature = "rune-real")]
-mod keys;
-#[cfg(feature = "rune-real")]
 mod motion;
 #[cfg(feature = "rune-real")]
 mod notes;

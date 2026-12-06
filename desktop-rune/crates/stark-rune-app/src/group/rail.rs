@@ -1,6 +1,5 @@
 //! `GroupProjectRail`: progress, waiting approvals, board/team/details.
 
-use crate::keys::EnterPress;
 use rune::{col, row, text, El};
 
 use super::data::{GroupDetail, GroupItem, GroupMilestone};
@@ -120,7 +119,7 @@ fn resolve_button<S: ProjectsHost + 'static>(
         .focusable(true)
         .focus_ring(2.0, 2.0, rgba(255.0, 255.0, 255.0, 0.55));
     if !busy {
-        el = el.on_press_enter(move |s: &mut S| {
+        el = el.on_press(move |s: &mut S| {
             s.projects_mut().group.resolve(&item, grant);
         });
     }
@@ -396,7 +395,7 @@ fn tabs<S: ProjectsHost + 'static>(g: &GroupState, team: usize) -> El {
                 .focusable(true)
                 .focus_selected(active)
                 .focus_ring(2.0, 2.0, rgba(255.0, 255.0, 255.0, 0.55))
-                .on_press_enter(move |s: &mut S| {
+                .on_press(move |s: &mut S| {
                     s.projects_mut().group.rail_tab = tab;
                 }),
         );
@@ -436,7 +435,7 @@ fn status_controls<S: ProjectsHost + 'static>(milestone: &GroupMilestone) -> El 
                 .role("button")
                 .label(format!("Set {} {label}", milestone.title))
                 .focusable(true)
-                .on_press_enter(move |s: &mut S| {
+                .on_press(move |s: &mut S| {
                     s.projects_mut().group.op_with(
                         "update_milestone",
                         serde_json::json!({"milestone_id": id, "status": next}),
@@ -483,7 +482,7 @@ fn proposal_controls<S: ProjectsHost + 'static>(milestone: &GroupMilestone) -> E
                 .color(ink("#0a0a0d"))
                 .role("button")
                 .focusable(true)
-                .on_press_enter(move |s: &mut S| {
+                .on_press(move |s: &mut S| {
                     s.projects_mut().group.op_with(
                         "accept_milestone",
                         serde_json::json!({"milestone_id": accept_id}),
@@ -501,7 +500,7 @@ fn proposal_controls<S: ProjectsHost + 'static>(milestone: &GroupMilestone) -> E
                 .color(ink("#d4d4d8"))
                 .role("button")
                 .focusable(true)
-                .on_press_enter(move |s: &mut S| {
+                .on_press(move |s: &mut S| {
                     s.projects_mut().group.op_with(
                         "reject_milestone",
                         serde_json::json!({"milestone_id": reject_id}),
@@ -523,7 +522,7 @@ fn item_action<S: ProjectsHost + 'static>(key: &str, label: &str, op: &str, item
         .fill(rgba(255.0, 255.0, 255.0, 0.045))
         .role("button")
         .focusable(true)
-        .on_press_enter(move |s: &mut S| {
+        .on_press(move |s: &mut S| {
             let g = &mut s.projects_mut().group;
             if op == "delete_item" {
                 let key = format!("delete-item-{id}");
@@ -572,7 +571,7 @@ fn add_item_row<S: ProjectsHost + 'static>(g: &GroupState, milestone_id: &str) -
                 .color(ink("#0a0a0d"))
                 .role("button")
                 .focusable(true)
-                .on_press_enter({
+                .on_press({
                     let id = milestone_id.to_string();
                     move |s: &mut S| add_item_from_draft(s, &id)
                 }),
@@ -636,7 +635,7 @@ fn board<S: ProjectsHost + 'static>(g: &GroupState, detail: &GroupDetail) -> El 
                     .color(ink("#0a0a0d"))
                     .role("button")
                     .focusable(true)
-                    .on_press_enter(|s: &mut S| {
+                    .on_press(|s: &mut S| {
                         let g = &mut s.projects_mut().group;
                         let title = g.new_milestone.text.trim().to_string();
                         if !title.is_empty() {
@@ -658,7 +657,7 @@ fn board<S: ProjectsHost + 'static>(g: &GroupState, detail: &GroupDetail) -> El 
                 .color(ink("#d4d4d8"))
                 .role("button")
                 .focusable(true)
-                .on_press_enter(|s: &mut S| {
+                .on_press(|s: &mut S| {
                     s.projects_mut().group.new_milestone_open = true;
                 }),
         );
@@ -695,7 +694,7 @@ fn board<S: ProjectsHost + 'static>(g: &GroupState, detail: &GroupDetail) -> El 
                     .role("button")
                     .focusable(true)
                     .hover(rgba(255.0, 255.0, 255.0, 0.04))
-                    .on_press_enter({
+                    .on_press({
                         let id = milestone.id.clone();
                         move |s: &mut S| {
                             let g = &mut s.projects_mut().group;
@@ -763,7 +762,7 @@ fn board<S: ProjectsHost + 'static>(g: &GroupState, detail: &GroupDetail) -> El 
                             .fill(rgba(255.0, 255.0, 255.0, 0.05))
                             .role("button")
                             .focusable(true)
-                            .on_press_enter(move |s: &mut S| {
+                            .on_press(move |s: &mut S| {
                                 let g = &mut s.projects_mut().group;
                                 g.new_item_milestone = Some(item_id.clone());
                                 g.new_item.text.clear();
@@ -779,7 +778,7 @@ fn board<S: ProjectsHost + 'static>(g: &GroupState, detail: &GroupDetail) -> El 
                             .color(ink("#fda4af"))
                             .role("button")
                             .focusable(true)
-                            .on_press_enter({
+                            .on_press({
                                 let id = milestone.id.clone();
                                 move |s: &mut S| {
                                     let g = &mut s.projects_mut().group;
@@ -832,7 +831,7 @@ fn board<S: ProjectsHost + 'static>(g: &GroupState, detail: &GroupDetail) -> El 
                                 .label(format!("{} details", item.title))
                                 .focusable(true)
                                 .hover(rgba(255.0, 255.0, 255.0, 0.04))
-                                .on_press_enter(move |s: &mut S| {
+                                .on_press(move |s: &mut S| {
                                     let g = &mut s.projects_mut().group;
                                     g.item_open =
                                         if g.item_open.as_deref() == Some(item_id.as_str()) {
@@ -1079,7 +1078,7 @@ fn team<S: ProjectsHost + 'static>(g: &GroupState, detail: &GroupDetail) -> El {
                     .color(ink("#a1a1aa"))
                     .role("button")
                     .focusable(true)
-                    .on_press_enter(|s: &mut S| {
+                    .on_press(|s: &mut S| {
                         super::settings::open(&mut s.projects_mut().group);
                     }),
             ),
@@ -1275,7 +1274,7 @@ fn details<S: ProjectsHost + 'static>(g: &GroupState, detail: &GroupDetail) -> E
                 .label("Open project folder")
                 .focusable(true)
                 .focus_ring(2.0, 2.0, rgba(255.0, 255.0, 255.0, 0.55))
-                .on_press_tx_enter({
+                .on_press_tx({
                     let path = path.clone();
                     move |s: &mut S, _tx: &mut rune::Tx| {
                         #[cfg(target_os = "windows")]
@@ -1314,7 +1313,7 @@ fn details<S: ProjectsHost + 'static>(g: &GroupState, detail: &GroupDetail) -> E
             .label("Toggle activity")
             .focusable(true)
             .focus_ring(2.0, 2.0, rgba(255.0, 255.0, 255.0, 0.55))
-            .on_press_enter(move |s: &mut S| {
+            .on_press(move |s: &mut S| {
                 s.projects_mut().group.show_activity = !show_activity;
             })
             .child(
@@ -1362,7 +1361,7 @@ fn details<S: ProjectsHost + 'static>(g: &GroupState, detail: &GroupDetail) -> E
                     })
                     .role("button")
                     .focusable(true)
-                    .on_press_enter(move |s: &mut S| {
+                    .on_press(move |s: &mut S| {
                         s.projects_mut().group.activity_filter = value.clone();
                     }),
             );
@@ -1442,7 +1441,7 @@ fn details<S: ProjectsHost + 'static>(g: &GroupState, detail: &GroupDetail) -> E
                     .role("button")
                     .focusable(true)
                     .hover(rgba(255.0, 255.0, 255.0, 0.04))
-                    .on_press_enter(move |s: &mut S| {
+                    .on_press(move |s: &mut S| {
                         let g = &mut s.projects_mut().group;
                         g.selected_run = if g.selected_run.as_ref().is_some_and(|r| r.id == run_id)
                         {
@@ -1527,7 +1526,7 @@ fn details<S: ProjectsHost + 'static>(g: &GroupState, detail: &GroupDetail) -> E
                         .color(ink("#a1a1aa"))
                         .role("button")
                         .focusable(true)
-                        .on_press_enter(|s: &mut S| {
+                        .on_press(|s: &mut S| {
                             s.projects_mut().group.selected_run = None;
                         }),
                 ),

@@ -4023,6 +4023,13 @@ fn apply_panel_cloud(s: &mut ShellState) {
     }];
 }
 
+/// Same cloud pose with no handoffs and no task: the compact empty rail.
+fn apply_panel_cloud_empty(s: &mut ShellState) {
+    apply_panel_cloud(s);
+    s.cloud.handoffs.clear();
+    s.cloud.task_edit = rune::TextEdit::new("");
+}
+
 fn open_demo_sheet(s: &mut ShellState, stream: bool) {
     s.canvas.rail = RailTab::Chats;
     let id = s
@@ -4453,6 +4460,7 @@ pub fn shell_spec() -> AppSpec<ShellState> {
         ("terminal", apply_terminal),
         ("servers", apply_servers),
         ("cloud", apply_panel_cloud),
+        ("cloud-empty", apply_panel_cloud_empty),
         ("memory", apply_panel_memory),
         // Compatibility aliases: everything lands on the one page.
         ("coding", apply_home),
@@ -5357,9 +5365,13 @@ mod tests {
         let mut rt = Runtime::new(state, shell_view, (1280.0, 900.0), env);
         rt.frame(0.0);
         assert!(rt.find("cloud-board").is_some());
-        let (x, y) = rt.find("cloud-refresh").unwrap();
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
+        // Live board: the header has no refresh control. Kick the same two
+        // reads the auto-poll uses.
+        assert!(rt.find("cloud-refresh").is_none());
+        rt.update(|s, _tx| {
+            crate::cloud::refresh_cloud(&mut s.cloud);
+            crate::cloud::refresh_board(&mut s.cloud);
+        });
         rt.frame(0.0);
         assert!(rt.state.cloud.loading);
         // Poll until the worker thread's message lands (local mock: ms).

@@ -1923,17 +1923,6 @@ fn section_text(label: &str) -> El {
         .color(ink("#71717a"))
 }
 
-fn state_color(state: &str) -> &'static str {
-    match state {
-        "running" | "uploading" => "#7dd3fc",
-        "queued" | "preparing" | "paused" => "#fbbf24",
-        "failed" => "#f87171",
-        "returned" | "done" | "imported" => "#6ee7b7",
-        "staged" => "#a1a1aa",
-        _ => "#71717a",
-    }
-}
-
 fn icon_el(size: f32, shape: rune::Shape) -> El {
     rune::el().size(size, size).inert().shape(shape)
 }
@@ -2055,17 +2044,6 @@ fn connection_state(s: &CloudState) -> (&'static str, &'static str, String) {
 }
 
 fn cloud_header<S: CloudHost + 'static>(s: &CloudState) -> El {
-    let (dot, state, _) = connection_state(s);
-    let refresh_glyph = crate::icons::lucide(
-        &["M21 12a9 9 0 1 1-2.64-6.36", "M21 3v6h-6"],
-        13.0,
-        2.0,
-        ink(if s.loading || s.board_loading {
-            "#52525b"
-        } else {
-            "#a1a1aa"
-        }),
-    );
     let settings_glyph = crate::icons::settings(
         13.0,
         ink(if s.settings_open {
@@ -2086,23 +2064,7 @@ fn cloud_header<S: CloudHost + 'static>(s: &CloudState) -> El {
                 .font(rune::tok::TextStyle::new(12.5, 650.0))
                 .color(ink("#f4f4f5")),
         )
-        .child(connection_dot(dot, "cloud-head-dot"))
-        .child(
-            text(state.to_string())
-                .font(rune::tok::TextStyle::new(8.5, 500.0))
-                .color(ink("#71717a")),
-        )
-        .child(rune::el().grow(1.0))
-        .child(icon_button(
-            "cloud-refresh",
-            "Refresh cloud status",
-            refresh_glyph,
-            |s: &mut S| {
-                let c = s.cloud_mut();
-                refresh_cloud(c);
-                refresh_board(c);
-            },
-        ));
+        .child(rune::el().grow(1.0));
     if !backend {
         head = head.child(icon_button(
             "cloud-settings-toggle",
@@ -2176,33 +2138,28 @@ fn connection_card<S: CloudHost + 'static>(s: &CloudState) -> El {
         return body;
     };
     let (dot, state, detail) = connection_state(s);
-    let mut body = card().key("cloud-status").gap(7.0).child(
-        row()
-            .w_full()
-            .items_center()
-            .gap(7.0)
-            .child(connection_dot(dot, "cloud-dot"))
-            .child(
-                col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(1.0)
-                    .child(
-                        text(state.to_string())
-                            .key("cloud-state")
-                            .font(rune::tok::TextStyle::new(11.0, 600.0))
-                            .color(ink("#e4e4e7")),
-                    )
-                    .child(
-                        text(detail.clone())
-                            .key("cloud-detail")
-                            .min_w(0.0)
-                            .truncate()
-                            .font(rune::tok::TextStyle::new(9.0, 400.0).mono())
-                            .color(ink("#71717a")),
-                    ),
-            ),
-    );
+    let mut top = row()
+        .key("cloud-status-head")
+        .w_full()
+        .items_center()
+        .gap(7.0)
+        .child(connection_dot(dot, "cloud-dot"))
+        .child(
+            text(state.to_string())
+                .key("cloud-state")
+                .grow(1.0)
+                .font(rune::tok::TextStyle::new(11.0, 600.0))
+                .color(ink("#e4e4e7")),
+        );
+    if status.configured {
+        top = top.child(small_button(
+            "cloud-open-backend",
+            "Open cloud",
+            false,
+            |s: &mut S| open_cloud_backend(s.cloud_mut()),
+        ));
+    }
+    let mut body = card().key("cloud-status").gap(7.0).child(top);
     if status.configured {
         let runs = if status.remote_ok {
             status.remote_runs.len()
@@ -2214,34 +2171,27 @@ fn connection_card<S: CloudHost + 'static>(s: &CloudState) -> El {
         } else {
             status.cap
         };
-        let build = if status.remote_ok {
-            status.remote_build.as_str()
-        } else {
-            status.build.as_str()
-        };
-        let version = if status.remote_ok {
-            status.remote_app_version.as_str()
-        } else {
-            status.app_version.as_str()
-        };
-        let build = if !build.is_empty() {
-            format!("build {}", build.chars().take(9).collect::<String>())
-        } else if !version.is_empty() {
-            format!("v{}", version.chars().take(14).collect::<String>())
-        } else {
-            "build unknown".to_string()
-        };
         let latency = if status.remote_ok && status.remote_latency_ms > 0 {
             format!(" · {} ms", status.remote_latency_ms)
         } else {
             String::new()
         };
+        let target = if status.remote_ok {
+            detail.trim().to_string()
+        } else {
+            String::new()
+        };
+        let grid = if target.is_empty() {
+            format!("{runs}/{cap} runs{latency}")
+        } else {
+            format!("{target} · {runs}/{cap} runs{latency}")
+        };
         body = body.child(
-            text(format!("{runs} running / {cap} · {build}{latency}"))
+            text(grid)
                 .key("cloud-grid")
                 .w_full()
                 .truncate()
-                .font(rune::tok::TextStyle::new(9.0, 500.0).mono())
+                .font(rune::tok::TextStyle::new(8.5, 500.0).mono())
                 .color(ink("#a1a1aa")),
         );
         if let Some(active) = &s.active {
@@ -2271,49 +2221,15 @@ fn connection_card<S: CloudHost + 'static>(s: &CloudState) -> El {
                     .color(ink("#fca5a5")),
             );
         }
-        let remote_backend = crate::transport::is_remote_backend();
-        body = body.child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(5.0)
-                .child(if remote_backend {
-                    small_button("cloud-back-local", "Back to local", true, |s: &mut S| {
-                        request_back_to_local(s.cloud_mut());
-                    })
-                } else {
-                    small_button("cloud-open-backend", "Open cloud", true, |s: &mut S| {
-                        open_cloud_backend(s.cloud_mut());
-                    })
-                })
-                .child(small_button(
-                    "cloud-manage",
-                    "Manage",
-                    false,
-                    |s: &mut S| {
-                        s.cloud_mut().settings_open = true;
-                    },
-                )),
-        );
     } else {
-        body = body
-            .child(
-                text(
-                    "Connect the VPS once. Handoffs and cloud runs appear here afterwards."
-                        .to_string(),
-                )
-                .wrap()
-                .font(rune::tok::TextStyle::new(9.5, 400.0))
-                .color(ink("#71717a")),
-            )
-            .child(small_button(
-                "cloud-connect",
-                "Connect cloud",
-                true,
-                |s: &mut S| {
-                    s.cloud_mut().settings_open = true;
-                },
-            ));
+        body = body.child(small_button(
+            "cloud-connect",
+            "Connect cloud",
+            true,
+            |s: &mut S| {
+                s.cloud_mut().settings_open = true;
+            },
+        ));
     }
     body
 }
@@ -2508,15 +2424,7 @@ fn picker_row<S: CloudHost + 'static>(
 fn quick_send<S: CloudHost + 'static>(s: &CloudState) -> El {
     let configured = s.status.as_ref().is_some_and(|status| status.configured);
     let mut body = col().key("cloud-send").w_full().gap(7.0);
-    body = body.child(
-        row()
-            .w_full()
-            .items_center()
-            .gap(6.0)
-            .child(section_text("Send to cloud"))
-            .child(rune::el().grow(1.0))
-            .child(icon_el(12.0, crate::icons::cloud(12.0, ink("#52525b")))),
-    );
+    body = body.child(section_text("Send to cloud"));
     body = body.child(
         row()
             .key("cloud-kind-picker")
@@ -2635,88 +2543,54 @@ fn quick_send<S: CloudHost + 'static>(s: &CloudState) -> El {
             .on_edit(move |s: &mut S| &mut s.cloud_mut().task_edit),
     );
     let start_available = s.kind == CloudKind::Group || !s.task_edit.text.trim().is_empty();
-    body = body.child(
-        row()
-            .key("cloud-start-toggle")
-            .w_full()
-            .items_center()
-            .gap(6.0)
-            .radius(7.0)
-            .px(7.0)
-            .py(5.0)
-            .hover(ink(if start_available {
-                "#ffffff08"
-            } else {
-                "#00000000"
-            }))
-            .role("switch")
-            .checked(s.start_after && start_available)
-            .focusable(start_available)
-            .label(if s.kind == CloudKind::Group {
-                "Resume the cloud board after import"
-            } else {
-                "Start on cloud after import"
-            })
-            .on_press_enter(move |s: &mut S| {
-                if start_available {
+    if start_available {
+        body = body.child(
+            row()
+                .key("cloud-start-toggle")
+                .w_full()
+                .items_center()
+                .gap(6.0)
+                .radius(7.0)
+                .px(7.0)
+                .py(5.0)
+                .hover(ink("#ffffff08"))
+                .role("switch")
+                .checked(s.start_after)
+                .focusable(true)
+                .label(if s.kind == CloudKind::Group {
+                    "Resume the cloud board after import"
+                } else {
+                    "Start on cloud after import"
+                })
+                .on_press_enter(move |s: &mut S| {
                     let c = s.cloud_mut();
                     c.start_after = !c.start_after;
-                }
-            })
-            .child(
-                rune::el()
-                    .size(20.0, 11.0)
-                    .radius(6.0)
-                    .fill(ink(if s.start_after && start_available {
-                        "#6ee7b7"
+                })
+                .child(
+                    rune::el()
+                        .size(22.0, 12.0)
+                        .radius(6.0)
+                        .fill(ink(if s.start_after { "#6ee7b7" } else { "#3f3f46" }))
+                        .child(
+                            rune::el()
+                                .size(8.0, 8.0)
+                                .radius(4.0)
+                                .absolute(if s.start_after { 12.0 } else { 2.0 }, 2.0)
+                                .fill(ink(if s.start_after { "#052e22" } else { "#a1a1aa" })),
+                        ),
+                )
+                .child(
+                    text(if s.kind == CloudKind::Group {
+                        "Resume board after import".to_string()
                     } else {
-                        "#3f3f46"
-                    }))
-                    .child(
-                        rune::el()
-                            .size(7.0, 7.0)
-                            .radius(3.5)
-                            .absolute(
-                                if s.start_after && start_available {
-                                    11.0
-                                } else {
-                                    2.0
-                                },
-                                2.0,
-                            )
-                            .fill(ink(if s.start_after && start_available {
-                                "#052e22"
-                            } else {
-                                "#a1a1aa"
-                            })),
-                    ),
-            )
-            .child(
-                text(if s.kind == CloudKind::Group {
-                    "Resume board after import".to_string()
-                } else {
-                    "Start on cloud after import".to_string()
-                })
-                .grow(1.0)
-                .font(rune::tok::TextStyle::new(9.5, 500.0))
-                .color(ink(if start_available {
-                    "#e4e4e7"
-                } else {
-                    "#52525b"
-                })),
-            )
-            .child(
-                text(if !start_available {
-                    "task needed".to_string()
-                } else if s.start_after {
-                    "on".to_string()
-                } else {
-                    "off".to_string()
-                })
-                .font(rune::tok::TextStyle::new(8.5, 600.0).mono())
-                .color(ink("#71717a")),
-            ),
-    );
+                        "Start on cloud after import".to_string()
+                    })
+                    .grow(1.0)
+                    .font(rune::tok::TextStyle::new(9.5, 500.0))
+                    .color(ink("#e4e4e7")),
+                ),
+        );
+    }
     if s.kind == CloudKind::Group {
         body = body.child(
             text(
@@ -2726,13 +2600,6 @@ fn quick_send<S: CloudHost + 'static>(s: &CloudState) -> El {
             .wrap()
             .font(rune::tok::TextStyle::new(8.5, 400.0))
             .color(ink("#52525b")),
-        );
-    } else if s.kind == CloudKind::Workspace && !s.task_edit.text.trim().is_empty() {
-        body = body.child(
-            text("A task opens a new cloud chat in this workspace and runs it there.".to_string())
-                .wrap()
-                .font(rune::tok::TextStyle::new(8.5, 400.0))
-                .color(ink("#52525b")),
         );
     }
     let run_blocking = s.status.as_ref().is_some_and(|status| {
@@ -2887,10 +2754,6 @@ fn handoff_card<S: CloudHost + 'static>(s: &CloudState, h: &CloudHandoff) -> El 
                 c.pull_error = None;
                 c.pull_notice = None;
             })
-            .child(connection_dot(
-                state_color(&state),
-                &format!("cloud-handoff-{id}-dot"),
-            ))
             .child(
                 text(h.label())
                     .key(format!("cloud-handoff-{id}-title"))
@@ -2916,14 +2779,7 @@ fn handoff_card<S: CloudHost + 'static>(s: &CloudState, h: &CloudHandoff) -> El 
                 .font(rune::tok::TextStyle::new(8.5, 500.0))
                 .color(ink("#71717a")),
             )
-            .child(
-                text(h.branch.clone())
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .truncate()
-                    .font(rune::tok::TextStyle::new(8.5, 400.0).mono())
-                    .color(ink("#52525b")),
-            )
+            .child(rune::el().grow(1.0))
             .child(
                 text(format_time(&h.updated))
                     .font(rune::tok::TextStyle::new(8.5, 400.0))
@@ -2968,7 +2824,7 @@ fn handoff_card<S: CloudHost + 'static>(s: &CloudState, h: &CloudHandoff) -> El 
             },
         ))
     } else if h.state() == "failed" || h.state() == "staged" {
-        handoff_action::<S>(s, h, format!("cloud-retry-{id}"), "Retry", true)
+        handoff_action::<S>(s, h, format!("cloud-retry-{id}"), "Retry", false)
     } else if !h.pulled_at.is_empty() {
         Some(small_button(
             format!("cloud-open-{id}"),
@@ -2994,7 +2850,7 @@ fn handoff_card<S: CloudHost + 'static>(s: &CloudState, h: &CloudHandoff) -> El 
                 Some(small_button(
                     format!("cloud-pull-{id}"),
                     "Review",
-                    true,
+                    false,
                     move |s: &mut S| {
                         let c = s.cloud_mut();
                         c.selected_handoff = Some(id.clone());
@@ -3002,7 +2858,7 @@ fn handoff_card<S: CloudHost + 'static>(s: &CloudState, h: &CloudHandoff) -> El 
                     },
                 ))
             } else {
-                handoff_action::<S>(s, h, format!("cloud-pull-{id}"), "Bring back", true)
+                handoff_action::<S>(s, h, format!("cloud-pull-{id}"), "Bring back", false)
             }
         } else {
             Some(small_button(
@@ -3023,7 +2879,7 @@ fn handoff_card<S: CloudHost + 'static>(s: &CloudState, h: &CloudHandoff) -> El 
         None
     };
     if let Some(action) = action {
-        body = body.child(action);
+        body = body.child(action.self_start());
     }
     body
 }
@@ -3043,27 +2899,26 @@ fn active_handoffs<S: CloudHost + 'static>(s: &CloudState) -> El {
                     .color(ink("#71717a")),
             ),
     );
-    if active.is_empty() {
-        body = body.child(
-            text("Nothing running right now.".to_string())
-                .font(rune::tok::TextStyle::new(9.0, 400.0))
-                .color(ink("#52525b")),
-        );
-    } else {
-        for handoff in active {
-            body = body.child(handoff_card::<S>(s, handoff));
-        }
+    for handoff in active {
+        body = body.child(handoff_card::<S>(s, handoff));
     }
     body
 }
 
 fn recent_handoffs<S: CloudHost + 'static>(s: &CloudState) -> El {
+    if s.handoffs.is_empty() {
+        return text("No cloud handoffs yet — send a chat to run it on the VPS.".to_string())
+            .key("cloud-handoffs-empty")
+            .wrap()
+            .font(rune::tok::TextStyle::new(9.0, 400.0))
+            .color(ink("#52525b"));
+    }
     let recent: Vec<&CloudHandoff> = s
         .handoffs
         .iter()
         .filter(|handoff| !handoff.is_active())
-        .take(6)
         .collect();
+    let count = recent.len();
     let mut body = col().key("cloud-handoffs").w_full().gap(5.0);
     body = body.child(
         row()
@@ -3072,7 +2927,7 @@ fn recent_handoffs<S: CloudHost + 'static>(s: &CloudState) -> El {
             .gap(5.0)
             .child(section_text("Recent"))
             .child(
-                text(s.handoffs.len().to_string())
+                text(count.to_string())
                     .key("cloud-handoffs-count")
                     .font(rune::tok::TextStyle::new(8.5, 600.0))
                     .color(ink("#71717a")),
@@ -3093,39 +2948,8 @@ fn recent_handoffs<S: CloudHost + 'static>(s: &CloudState) -> El {
                     }),
             ),
     );
-    if recent.is_empty() {
-        body = body.child(
-            col()
-                .key("cloud-handoffs-empty")
-                .w_full()
-                .items_center()
-                .gap(5.0)
-                .py(14.0)
-                .child(icon_el(22.0, crate::icons::cloud(22.0, ink("#3f3f46"))))
-                .child(
-                    text("No handoffs yet".to_string())
-                        .font(rune::tok::TextStyle::new(10.0, 600.0))
-                        .color(ink("#a1a1aa")),
-                )
-                .child(
-                    text("Send a chat to move it to the VPS.".to_string())
-                        .font(rune::tok::TextStyle::new(8.5, 400.0))
-                        .color(ink("#52525b")),
-                ),
-        );
-    } else {
-        for handoff in recent {
-            body = body.child(handoff_card::<S>(s, handoff));
-        }
-    }
-    if let Some(error) = &s.handoffs_error {
-        body = body.child(
-            text(error.clone())
-                .key("cloud-handoffs-error")
-                .wrap()
-                .font(rune::tok::TextStyle::new(8.5, 400.0))
-                .color(ink("#fca5a5")),
-        );
+    for handoff in recent.into_iter().take(6) {
+        body = body.child(handoff_card::<S>(s, handoff));
     }
     body
 }
@@ -3153,10 +2977,27 @@ pub fn cloud_view<S: CloudHost + 'static>(s: &CloudState) -> El {
         body = body.child(remote_backend_card::<S>(s));
     } else {
         body = body.child(connection_card::<S>(s));
-        body = body.child(quick_send::<S>(s));
+        if s.status.as_ref().is_some_and(|status| status.configured) {
+            body = body.child(quick_send::<S>(s));
+        }
     }
-    body = body.child(active_handoffs::<S>(s));
-    body = body.child(recent_handoffs::<S>(s));
+    let has_active = s.handoffs.iter().any(|handoff| handoff.is_active());
+    let has_recent = s.handoffs.iter().any(|handoff| !handoff.is_active());
+    if has_active {
+        body = body.child(active_handoffs::<S>(s));
+    }
+    if has_recent || s.handoffs.is_empty() {
+        body = body.child(recent_handoffs::<S>(s));
+    }
+    if let Some(error) = &s.handoffs_error {
+        body = body.child(
+            text(error.clone())
+                .key("cloud-handoffs-error")
+                .wrap()
+                .font(rune::tok::TextStyle::new(8.5, 400.0))
+                .color(ink("#fca5a5")),
+        );
+    }
     if let Some(error) = &s.error {
         body = body.child(
             text(error.clone())
@@ -4616,6 +4457,13 @@ mod tests {
                 ..GroupEntry::default()
             }],
             group_id: "g1".to_string(),
+            // The send form only mounts once a target is configured.
+            status: Some(CloudStatus {
+                configured: true,
+                cloud_host: "vps".to_string(),
+                remote_ok: true,
+                ..CloudStatus::default()
+            }),
             ..CloudState::default()
         };
         let mut rt = rune::Runtime::new(

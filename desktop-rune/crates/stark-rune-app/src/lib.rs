@@ -55,9 +55,6 @@ pub mod image_cache;
 #[path = "island.rs"]
 pub mod island;
 #[cfg(feature = "rune-real")]
-#[path = "keys.rs"]
-pub mod keys;
-#[cfg(feature = "rune-real")]
 #[path = "motion.rs"]
 pub mod motion;
 #[cfg(feature = "rune-real")]

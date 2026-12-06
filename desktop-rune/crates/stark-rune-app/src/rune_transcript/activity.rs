@@ -5,7 +5,6 @@
 //! alone, and commentary/answers are separate text blocks. `TraceAccordion`
 //! supplies the one Stark `Worked for …` header around the whole turn.
 
-use crate::keys::EnterPress;
 use rune::{col, row, text, Easing, El, TextStyle};
 
 use super::{
@@ -389,7 +388,7 @@ fn thought_row<S: TranscriptHost + 'static>(
         .radius(4.0)
         .hover(home_rgba(255.0, 255.0, 255.0, 0.045))
         .hover_group()
-        .on_press_tx_enter({
+        .on_press_tx({
             let row_key = row_key.to_string();
             let item_key = key.clone();
             move |s: &mut S, tx: &mut rune::Tx| {
@@ -544,7 +543,7 @@ fn tool_group<S: TranscriptHost + 'static>(
         .radius(7.0)
         .hover(home_rgba(255.0, 255.0, 255.0, 0.045))
         .hover_group()
-        .on_press_tx_enter({
+        .on_press_tx({
             let row_key = row_key.to_string();
             let item_key = group_key.to_string();
             let header_key = header_key.clone();
@@ -752,7 +751,7 @@ fn tool_event_detail<S: TranscriptHost + 'static>(
         .radius(7.0)
         .hover(home_rgba(255.0, 255.0, 255.0, 0.045))
         .hover_group()
-        .on_press_enter({
+        .on_press({
             let row_key = row_key.to_string();
             let item_key = item_key.clone();
             move |s: &mut S| toggle_tool(s, which, &row_key, &item_key, false)
@@ -1029,7 +1028,7 @@ fn tool_panel<S: TranscriptHost + 'static>(
             .radius(5.0)
             .center()
             .hover(home_rgba(255.0, 255.0, 255.0, 0.07))
-            .on_press_tx_enter(move |_: &mut S, tx: &mut rune::Tx| {
+            .on_press_tx(move |_: &mut S, tx: &mut rune::Tx| {
                 tx.copy(copy_text.clone());
             })
             .child(icon_box(11.0, home_icon_copy(11.0, home_ink("#777b85")))),
@@ -1318,7 +1317,7 @@ fn subagent_row<S: TranscriptHost + 'static>(
             .focusable(true)
             .radius(4.0)
             .focus_ring(1.0, 2.0, home_rgba(255.0, 255.0, 255.0, 0.65))
-            .on_press_enter(move |s: &mut S| {
+            .on_press(move |s: &mut S| {
                 super::open_subagent(s.thread_mut(which), &child_id, &label, workspace.as_deref());
             });
     } else {
@@ -1370,7 +1369,7 @@ pub(super) fn trace_accordion<S: TranscriptHost + 'static>(
         .border_layout()
         .hover(home_rgba(255.0, 255.0, 255.0, 0.04))
         .hover_group()
-        .on_press_enter({
+        .on_press({
             let key = r.key.clone();
             move |s: &mut S| {
                 let now = crate::rune_transcript::frame_millis();

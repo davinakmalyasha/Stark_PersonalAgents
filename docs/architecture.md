@@ -35,7 +35,12 @@ instead of routing. On Windows Rune replaces the native caption with this 44pt
 trailing edge; `Cx::chrome_insets` reserves that area and `Cx::caption_color`
 keeps the symbols readable on the dark fill. Canvas cards are small chat
 surfaces with their own drafts and sends. Overlays mount at the shell or modal
-root so they escape clipping.
+root so they escape clipping. Every view enables `Cx::press_on_return`, so
+Return activates the focused control beside Rune's native Space; the app builds
+with AccessKit enabled, exposing the shell’s roles and virtual transcript
+positions to UIA, NSAccessibility and AT-SPI. The running-card ring is a
+per-element WGSL shader fed by `u_rune.time`; the voice orbit is an animated SVG
+icon sampled at display rate.
 
 ### Desktop presence
 
@@ -509,9 +514,11 @@ view, and rows older than 90 days are pruned at store open.
 
 `stark-voice` owns native STT/TTS and model resolution. Voice models live in a
 shared `models/` directory in the installed Rune layout. The Rune web build
-uses the browser's audio stack; the native build uses the Rust audio engine.
-The server exposes voice endpoints when models are present and returns `503`
-when they are not.
+uses the browser's audio stack (`getUserMedia` and a hidden `HtmlAudioElement`);
+the native build captures through Rune's `AudioInputStream` (16 kHz mono, with
+the FFT resampler as a device-rate fallback), plays attachment audio through
+`AudioClipPlayer`, and streams TTS PCM through `AudioOutput`. The server exposes
+voice endpoints when models are present and returns `503` when they are not.
 
 The VPS runtime installs language toolchains (Rust, Go, Node, PostgreSQL, and a
 browser CLI) for agent workspaces. They are execution dependencies for agent

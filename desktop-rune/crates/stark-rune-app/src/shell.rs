@@ -7,7 +7,6 @@
 //! so a running stream keeps draining whatever panel is up. A transcript sheet
 //! opens over the map for the active session.
 
-use crate::keys::EnterPress;
 use rune::{col, row, text, text_input, AppSpec, Cx, El, LineCap, Path, Shape};
 
 use crate::cloud::{
@@ -1053,7 +1052,7 @@ fn session_tab(
         .radius(8.0)
         .border(1.0, ink(if active { "#ffffff24" } else { "#00000000" }))
         .hover_group()
-        .on_press_tx_enter(move |s: &mut ShellState, tx: &mut rune::Tx| {
+        .on_press_tx(move |s: &mut ShellState, tx: &mut rune::Tx| {
             s.canvas.select_card(&select);
             tx.scroll_into_view(format!("session-{select}"));
         });
@@ -1114,7 +1113,7 @@ fn session_tab(
                 .radius(6.0)
                 .hover(rgba(1.0, 1.0, 1.0, 0.08))
                 .hover_group()
-                .on_press_enter(move |s: &mut ShellState| {
+                .on_press(move |s: &mut ShellState| {
                     s.canvas.toggle_tab_group(&toggle);
                 })
                 .child(
@@ -1160,7 +1159,7 @@ fn session_tab(
             .group_opacity(if active { 1.0 } else { 0.0 }, 1.0)
             .hover(rgba(1.0, 1.0, 1.0, if active { 0.12 } else { 0.10 }))
             .hover_group()
-            .on_press_enter(move |s: &mut ShellState| {
+            .on_press(move |s: &mut ShellState| {
                 s.canvas.close_session(&close);
             })
             .child({
@@ -1317,7 +1316,7 @@ fn mobile_nav(s: &ShellState, safe_bottom: f32) -> El {
             .gap(2.0)
             .py(6.0)
             .radius(8.0)
-            .on_press_enter(move |s: &mut ShellState| action(s))
+            .on_press(move |s: &mut ShellState| action(s))
             .child(
                 rune::el()
                     .size(18.0, 18.0)
@@ -1444,7 +1443,7 @@ fn rail_button(s: &ShellState, tab: RailTab) -> El {
         .radius(12.0)
         .center()
         .hover_group()
-        .on_press_enter(move |s: &mut ShellState| {
+        .on_press(move |s: &mut ShellState| {
             if tab == RailTab::Cloud {
                 // Opening the Cloud panel defaults to the chat the user was
                 // already looking at, so sending does not require a second
@@ -1666,7 +1665,7 @@ fn home_chat_overlay(s: &ShellState, stage_w: f32, stage_h: f32, window_h: f32) 
         })
         .hover(rgba(255.0, 255.0, 255.0, 0.08))
         .focus_ring(1.0, 1.0, rgba(255.0, 255.0, 255.0, 0.5))
-        .on_press_enter(|s: &mut ShellState| {
+        .on_press(|s: &mut ShellState| {
             s.home_minimized = !s.home_minimized;
         })
         .child(
@@ -1919,7 +1918,7 @@ fn shell_topbar(s: &ShellState, cx: &mut Cx<ShellState>, w: f32) -> El {
                 .fill(ink("#ffffff0d"))
                 .hover(ink("#ffffff1a"))
                 .hover_group()
-                .on_press_tx_enter(move |s: &mut ShellState, tx: &mut rune::Tx| {
+                .on_press_tx(move |s: &mut ShellState, tx: &mut rune::Tx| {
                     if !update_restart_safe(s) {
                         s.settings.update.dismissed_version.clear();
                         s.settings.update.message =
@@ -1950,6 +1949,10 @@ fn shell_topbar(s: &ShellState, cx: &mut Cx<ShellState>, w: f32) -> El {
 }
 
 pub fn shell_view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
+    // Web-parity activation: Return presses the focused control, as Space does
+    // in Rune's AppKit-style default. One window-wide opt-in replaces the old
+    // per-button `EnterPress` helper across the whole shell.
+    cx.press_on_return();
     // Window size for this frame: the root's laid-out rect (rebuilds on
     // resize). Spec size stands in until the first layout lands.
     let (w, h) = cx
@@ -1990,7 +1993,7 @@ pub fn shell_view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
                 .center()
                 .hover(rgba(1.0, 1.0, 1.0, 0.07))
                 .hover_group()
-                .on_press_enter(move |s: &mut ShellState| {
+                .on_press(move |s: &mut ShellState| {
                     // Only the panel collapses; the rail stays so settings,
                     // chats, group, and cloud remain reachable.
                     s.panel_open = !s.panel_open;
@@ -2041,7 +2044,7 @@ pub fn shell_view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
                 .center()
                 .hover(rgba(1.0, 1.0, 1.0, 0.07))
                 .hover_group()
-                .on_press_enter(move |s: &mut ShellState| {
+                .on_press(move |s: &mut ShellState| {
                     let (host, port) = s
                         .canvas
                         .sheet_thread()
@@ -2190,7 +2193,7 @@ pub fn shell_view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
                         .size(w, body_h)
                         .fill(rgba(0.0, 0.0, 0.0, 0.6))
                         .backdrop_blur(4.0)
-                        .on_press_enter(|s: &mut ShellState| s.mobile_panel_open = false),
+                        .on_press(|s: &mut ShellState| s.mobile_panel_open = false),
                 )
                 .child(
                     rune::el()
@@ -2538,7 +2541,7 @@ fn update_toast(s: &ShellState, w: f32, h: f32, bottom_inset: f32) -> Option<El>
                     .center()
                     .hover(ink("#ffffff14"))
                     .hover_group()
-                    .on_press_enter(|s: &mut ShellState| s.settings.dismiss_update())
+                    .on_press(|s: &mut ShellState| s.settings.dismiss_update())
                     .child(
                         text("Later".to_string())
                             .font(rune::tok::TextStyle::new(10.5, 500.0))
@@ -2559,7 +2562,7 @@ fn update_toast(s: &ShellState, w: f32, h: f32, bottom_inset: f32) -> Option<El>
                     .fill(ink("#e4e4e7"))
                     .hover(ink("#ffffff"))
                     .hover_group()
-                    .on_press_tx_enter(move |s: &mut ShellState, tx: &mut rune::Tx| {
+                    .on_press_tx(move |s: &mut ShellState, tx: &mut rune::Tx| {
                         if !update_restart_safe(s) {
                             s.settings.update.dismissed_version.clear();
                             s.settings.update.message =
@@ -2668,7 +2671,7 @@ fn pairing_gate(s: &ShellState, w: f32, h: f32) -> El {
         .fill(ink(if can_submit { "#f4f4f5" } else { "#3f3f46" }))
         .opacity(if can_submit { 1.0 } else { 0.45 })
         .disabled(!can_submit)
-        .on_press_tx_enter(move |s: &mut ShellState, tx: &mut rune::Tx| {
+        .on_press_tx(move |s: &mut ShellState, tx: &mut rune::Tx| {
             submit_pairing(s, tx);
         })
         .child(rune::el().size(18.0, 18.0).inert().shape(icon_arrow_right(
@@ -5992,6 +5995,36 @@ mod tests {
             Some("Choose a folder first.")
         );
         assert!(rt.find("new-project-error").is_some());
+    }
+
+    #[test]
+    fn new_project_schedule_uses_accessible_date_and_time_fields() {
+        let env = Env::new(true, 1.0);
+        let mut state = ShellState::default();
+        state.canvas.rail = RailTab::Group;
+        state.canvas.projects.auto = false;
+        state.canvas.projects.dialog.open = true;
+        state.canvas.projects.dialog.step = 2;
+        state.canvas.projects.dialog.start_mode = "scheduled".to_string();
+        state.canvas.projects.dialog.path.text = "D:/work/project".to_string();
+        let mut rt = Runtime::new(state, shell_view, (1280.0, 900.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("new-project-start-date-year").is_some());
+        assert!(rt.find("new-project-start-date-month").is_some());
+        assert!(rt.find("new-project-start-date-day").is_some());
+        assert!(rt.find("new-project-start-time-hour").is_some());
+        assert!(rt.find("new-project-start-time-minute").is_some());
+
+        let (x, y) = rt
+            .find("new-project-start-date-picker")
+            .expect("calendar trigger");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(
+            rt.find("new-project-start-date-calendar").is_some(),
+            "the date popover mounts above the dialog body"
+        );
     }
 
     #[test]

@@ -4,7 +4,6 @@
 //! Voice button and live `text_input` binding arrive next; the input is static
 //! text for now.
 
-use crate::keys::EnterPress;
 use rune::{col, row, spacer, text, text_input, El, TextEdit, Tx};
 
 fn ink(hex: &'static str) -> rune::Color {
@@ -79,7 +78,7 @@ fn attach_button<S: 'static>(attach: PressTx<S>) -> El {
         .center()
         .hover(ink("#ffffff12"))
         .hover_group()
-        .on_press_tx_enter(move |s: &mut S, tx: &mut Tx| attach(s, tx))
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| attach(s, tx))
         .child(crate::motion::hover_icon(
             18.0,
             plus(ink("#b4b4bc")),
@@ -187,7 +186,7 @@ fn attachment_card<S: 'static>(
                 .center()
                 .hover(ink("#ffffff17"))
                 .hover_group()
-                .on_press_enter(move |s: &mut S| remove(s, target.clone()))
+                .on_press(move |s: &mut S| remove(s, target.clone()))
                 .child(crate::motion::hover_icon(
                     13.0,
                     crate::lucide_x(13.0, 2.0, ink("#777782")),
@@ -223,7 +222,7 @@ fn attachment_add<S: 'static>(attach: PressTx<S>, hover: &crate::motion::HoverSe
             });
             tx.live_only();
         })
-        .on_press_tx_enter(move |s: &mut S, tx: &mut Tx| attach(s, tx))
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| attach(s, tx))
         .child({
             let plus = |color: rune::Color| {
                 rune::Shape::new()
@@ -292,7 +291,7 @@ fn voice_button<S: 'static>(
         .size(32.0, 32.0)
         .radius(11.0)
         .center()
-        .on_press_enter(on_voice)
+        .on_press(on_voice)
         .press_scale(0.96);
     if active {
         // Five bars on staggered opacity loops, so the mark itself reads as
@@ -326,12 +325,14 @@ fn voice_button<S: 'static>(
         // The travel is Rune's own animated-icon support: an SVG
         // `<animate attributeName="stroke-dashoffset">` rasterised in the icon
         // atlas, so the renderer advances it without rebuilding the app and
-        // the segment follows the exact rounded-square path. (The old custom
-        // `LoopSpec::border_sweep` paint loop was removed upstream.)
+        // the segment follows the exact rounded-square path. Display-rate
+        // sampling keeps the orbit smooth at 60/120 Hz instead of the icon
+        // default 30 Hz, still skipping atlas writes when coverage is unchanged.
         let orbit = rune::icon(&VOICE_ORBIT, 30.0)
             .key("composer-voice-border")
             .absolute(1.0, 1.0)
             .color(ink("#111113"))
+            .icon_anim_fps(0.0)
             .inert();
         button = button.fill(ink("#ffffff")).child(bars).child(orbit);
     } else {
@@ -467,7 +468,7 @@ fn target_toggle<S: 'static>(
                 .radius(6.0)
                 .fill(ink(if cloud_active { "#00000000" } else { "#27272a" }))
                 .color(ink(if cloud_active { "#71717a" } else { "#f4f4f5" }))
-                .on_press_enter(on_local),
+                .on_press(on_local),
         )
         .child(
             row()
@@ -486,7 +487,7 @@ fn target_toggle<S: 'static>(
                     "#00000000"
                 }))
                 .hover_group()
-                .on_press_enter(on_cloud)
+                .on_press(on_cloud)
                 .child(cloud)
                 .child({
                     let mut label = text("Cloud".to_string())
@@ -588,7 +589,7 @@ fn usage_orb<S: 'static>(
         .center()
         .hover(ink("#ffffff0e"))
         .hover_group()
-        .on_press_enter(move |s: &mut S| on_usage(s))
+        .on_press(move |s: &mut S| on_usage(s))
         .child(
             rune::el()
                 .group_color(ink("#ffffff"))
@@ -715,7 +716,7 @@ fn usage_popover<S: 'static>(
                 .w_full()
                 .py(8.0)
                 .color(ink("#e8e8eb"))
-                .on_press_enter(move |s: &mut S| on_stats(s)),
+                .on_press(move |s: &mut S| on_stats(s)),
         )
 }
 
@@ -813,7 +814,7 @@ fn provider_pill<S: 'static>(
             });
             tx.live_only();
         })
-        .on_press_enter(move |s: &mut S| on_config(s))
+        .on_press(move |s: &mut S| on_config(s))
         .child(provider_mark(label))
         .child(
             text(if label.is_empty() {
@@ -899,7 +900,7 @@ fn model_dropup<S: 'static>(
                 });
                 tx.live_only();
             })
-            .on_press_enter(move |s: &mut S| menu(s))
+            .on_press(move |s: &mut S| menu(s))
             .child(
                 text(current)
                     .font(rune::tok::TextStyle::new(11.0, 400.0))
@@ -1056,6 +1057,7 @@ pub fn composer_card<S: 'static>(
         style
     })
     .key("composer-input")
+    .label("Message")
     .w_full()
     .pt(3.0)
     .pb(8.0)
@@ -1106,7 +1108,7 @@ pub fn composer_card<S: 'static>(
         send_btn = send_btn
             .key("composer-stop")
             .fill(ink("#ffffff"))
-            .on_press_enter({
+            .on_press({
                 let cancel = buttons.cancel.clone();
                 move |s: &mut S| cancel(s)
             })
@@ -1130,7 +1132,7 @@ pub fn composer_card<S: 'static>(
         send_btn = send_btn
             .key("composer-send")
             .fill(ink("#ffffff"))
-            .on_press_enter({
+            .on_press({
                 let on_send = buttons.send.clone();
                 move |s: &mut S| on_send(s)
             })

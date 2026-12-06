@@ -23,12 +23,10 @@ regex = "1"
 rubato = "5.0.1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-cpal = "0.18"
 sha2 = "0.10"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 minisign-verify = "0.3"
 ureq = { version = "2.12", default-features = false, features = ["tls"] }
-rodio = { version = "0.23", default-features = false, features = ["playback", "mp3", "mp4", "flac", "vorbis", "wav"] }
 base64 = "0.22"
 # Backend-assisted dictation: stream captured PCM to `stark-server`'s
 # `/api/voice/ws` (the pre-rewrite split). Pure Rust, works on GNU + MSVC.
@@ -88,38 +86,43 @@ web-sys = { version = "=0.3.106", features = [
 ] }
 
 [features]
-# Native browser app: the attach button opens the real picker. The web crate
-# disables default features (Rune rejects `native-file-dialog` on wasm32).
-default = ["native-file-dialog"]
-# GPU-free and offline. Enable once the pinned `dev` checkout is fetched:
+# Native browser app: the attach button opens the real picker and native
+# playback decodes compressed attachment audio. The web crate disables default
+# features (Rune rejects `native-file-dialog` on wasm32 and needs no native
+# audio decoders).
+default = ["native-file-dialog", "native-audio"]
+# GPU-free and offline. Run tests with the real Rune dependency:
 # `cargo test -p stark-rune-app --features rune-real`
 rune-real = ["dep:rune", "dep:rune-kit", "dep:rune-mermaid"]
-# Weak dependency feature: only reaches Rune when `rune-real` is on.
+# Weak dependency features: only reach Rune when `rune-real` is on.
 native-file-dialog = ["rune?/native-file-dialog"]
+native-audio = ["rune?/audio-decode"]
 # Linux desktop: tray, theme and global shortcuts through the desktop portal;
-# scalable SVG icons. (Accessibility is a later opt-in; it pulls a separate
-# accesskit-unix dependency set.)
-linux-desktop = ["rune?/dbus", "rune?/svg"]
+# scalable SVG icons, and X11 (Rune's default-on `x11` feature is not compiled
+# when the app disables default features).
+linux-desktop = ["rune?/dbus", "rune?/svg", "rune?/x11"]
 # macOS desktop: Rune's native Metal backend and SVG icons.
 macos-desktop = ["rune?/metal-backend", "rune?/svg"]
 
 [dependencies.rune]
 git = "https://github.com/anomalyco/rune"
-rev = "3592b1e33c4ffd62162c47ad71128a3109956df9"
+rev = "a990f2b9ad5f2644a9b69ee7c245f4829a0343c5"
 package = "rune"
 default-features = false
 # embedded-fonts: web has no system-font discovery; bundle Inter + Plex Mono
 # so glyphs render in the browser (native keeps working unchanged).
+# accessibility: UIA/VoiceOver/AT-SPI trees for the whole shell.
+# Native audio decoding stays behind the `native-audio` feature.
 # Platform services stay behind the `linux-desktop` / `macos-desktop` features
-# below, as before: `dbus` on Windows would compile zbus for nothing.
-features = ["embedded-fonts"]
+# below: `dbus` on Windows would compile zbus for nothing.
+features = ["embedded-fonts", "accessibility"]
 optional = true
 
-# OpenCode's syntax scanners and diff engine, reused without its skin or block
-# layout: Stark renders every margin/line box itself to match the reference layout exactly.
+# OpenCode's syntax scanners, diff engine, find bar and date/time fields. Stark
+# still renders every transcript margin and line box itself.
 [dependencies.rune-kit]
 git = "https://github.com/anomalyco/rune"
-rev = "3592b1e33c4ffd62162c47ad71128a3109956df9"
+rev = "a990f2b9ad5f2644a9b69ee7c245f4829a0343c5"
 package = "rune-kit"
 default-features = false
 # Code fences, tool diffs and inline code draw with the same 80-language
@@ -132,7 +135,7 @@ optional = true
 # and text. No JavaScript or web view; the transcript keeps its own surface.
 [dependencies.rune-mermaid]
 git = "https://github.com/anomalyco/rune"
-rev = "3592b1e33c4ffd62162c47ad71128a3109956df9"
+rev = "a990f2b9ad5f2644a9b69ee7c245f4829a0343c5"
 package = "rune-mermaid"
 optional = true
 

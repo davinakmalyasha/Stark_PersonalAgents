@@ -7,7 +7,6 @@
 //! rune-kit's syntax scanners (the OpenCode component crate) without its
 //! theme or block layout.
 
-use crate::keys::EnterPress;
 use rune::{col, row, text, El, ScrollSpec, TextStyle};
 
 use super::{home_icon_copy, Thread, TranscriptHost};
@@ -1202,7 +1201,7 @@ fn code_block<S: TranscriptHost + 'static>(
         .hover_group()
         .pin(None, Some(8.0), Some(8.0), None)
         .child(icon)
-        .on_press_tx_enter(move |s: &mut S, tx: &mut rune::Tx| {
+        .on_press_tx(move |s: &mut S, tx: &mut rune::Tx| {
             let t = s.thread_mut(which);
             t.copied_code = Some(copy_key.clone());
             t.copied_at = Some(crate::clock::now_millis());
@@ -1587,7 +1586,7 @@ fn diff<S: TranscriptHost + 'static>(s: &S, which: Thread, key: &str, raw: &str)
                     ink("#6ee7b7"),
                 )))
                 .child(text(label).font(label_style).color(ink("#6ee7b7")))
-                .on_press_enter(move |s: &mut S| {
+                .on_press(move |s: &mut S| {
                     let t = s.thread_mut(which);
                     let expanded = &mut t.expanded_diffs;
                     if !expanded.remove(&toggle_key) {

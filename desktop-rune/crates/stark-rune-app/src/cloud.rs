@@ -16,7 +16,6 @@
 //! composer send). Everything else is read-only; failures keep last state
 //! (`catch {}` in `refresh`). Auto-refresh every 10s (`CloudRuns` interval).
 
-use crate::keys::EnterPress;
 use rune::{col, row, text, text_input, El, TextEdit};
 
 fn ink(hex: &'static str) -> rune::Color {
@@ -1942,7 +1941,7 @@ fn small_button<S: CloudHost + 'static>(
         .px(9.0)
         .radius(7.0)
         .center()
-        .on_press_enter(on_press)
+        .on_press(on_press)
         .font(rune::tok::TextStyle::new(10.0, 550.0));
     el = if primary {
         el.fill(ink("#f4f4f5")).color(ink("#09090b"))
@@ -1971,7 +1970,7 @@ fn icon_button<S: CloudHost + 'static>(
         .radius(6.0)
         .center()
         .hover(ink("#ffffff10"))
-        .on_press_enter(on_press)
+        .on_press(on_press)
         .child(icon_el(13.0, shape))
 }
 
@@ -2302,7 +2301,7 @@ fn scope_button<S: CloudHost + 'static>(
             "{label}{}",
             if selected { " (selected)" } else { "" }
         ))
-        .on_press_enter(move |s: &mut S| {
+        .on_press(move |s: &mut S| {
             let c = s.cloud_mut();
             c.kind = kind;
             if kind != CloudKind::Chat {
@@ -2398,7 +2397,7 @@ fn picker_row<S: CloudHost + 'static>(
             if selected { " (selected)" } else { "" }
         ))
         .hover(ink("#ffffff0a"))
-        .on_press_enter(move |s: &mut S| {
+        .on_press(move |s: &mut S| {
             let c = s.cloud_mut();
             pick(c);
             if close {
@@ -2467,7 +2466,7 @@ fn quick_send<S: CloudHost + 'static>(s: &CloudState) -> El {
             .focusable(true)
             .label("Choose what to send")
             .hover(ink("#ffffff0a"))
-            .on_press_enter(|s: &mut S| {
+            .on_press(|s: &mut S| {
                 let c = s.cloud_mut();
                 c.picker_open = true;
                 c.picker_search = TextEdit::new("");
@@ -2562,7 +2561,7 @@ fn quick_send<S: CloudHost + 'static>(s: &CloudState) -> El {
                 } else {
                     "Start on cloud after import"
                 })
-                .on_press_enter(move |s: &mut S| {
+                .on_press(move |s: &mut S| {
                     let c = s.cloud_mut();
                     c.start_after = !c.start_after;
                 })
@@ -2651,7 +2650,7 @@ fn quick_send<S: CloudHost + 'static>(s: &CloudState) -> El {
             .focusable(true)
             .label(label.to_string())
             .hover(ink(if ready { "#ffffff" } else { "#ffffff0d" }))
-            .on_press_enter(move |s: &mut S| {
+            .on_press(move |s: &mut S| {
                 let c = s.cloud_mut();
                 if !c.status.as_ref().is_some_and(|status| status.configured) {
                     c.settings_open = true;
@@ -2747,7 +2746,7 @@ fn handoff_card<S: CloudHost + 'static>(s: &CloudState, h: &CloudHandoff) -> El 
             .role("button")
             .focusable(true)
             .label(format!("Open {}", h.label()))
-            .on_press_enter(move |s: &mut S| {
+            .on_press(move |s: &mut S| {
                 let c = s.cloud_mut();
                 c.selected_handoff = Some(open_id.clone());
                 c.activity_open = true;
@@ -2941,7 +2940,7 @@ fn recent_handoffs<S: CloudHost + 'static>(s: &CloudState) -> El {
                     .role("button")
                     .focusable(true)
                     .label("Open cloud activity")
-                    .on_press_enter(|s: &mut S| {
+                    .on_press(|s: &mut S| {
                         let c = s.cloud_mut();
                         c.activity_open = true;
                         c.selected_handoff = None;
@@ -3066,7 +3065,7 @@ fn sheet_backdrop<S: CloudHost + 'static>(close: impl Fn(&mut S) + 'static) -> E
         .role("button")
         .focusable(true)
         .label("Close dialog")
-        .on_press_enter(close)
+        .on_press(close)
 }
 
 pub fn cloud_setup_sheet<S: CloudHost + 'static>(s: &CloudState, width: f32, height: f32) -> El {
@@ -3477,7 +3476,7 @@ fn handoff_detail<S: CloudHost + 'static>(s: &CloudState, h: &CloudHandoff) -> E
                     .fill(ink("#ffffff08"))
                     .font(rune::tok::TextStyle::new(8.5, 500.0))
                     .color(ink("#d4d4d8"))
-                    .on_press_tx_enter(move |_s: &mut S, tx: &mut rune::Tx| {
+                    .on_press_tx(move |_s: &mut S, tx: &mut rune::Tx| {
                         tx.copy(path.clone());
                     }),
             );
@@ -3824,7 +3823,7 @@ fn activity_filter_chip<S: CloudHost + 'static>(
         .border(1.0, ink(if selected { "#ffffff1f" } else { "#00000000" }))
         .border_layout()
         .color(ink(if selected { "#f4f4f5" } else { "#71717a" }))
-        .on_press_enter(move |s: &mut S| {
+        .on_press(move |s: &mut S| {
             s.cloud_mut().activity_filter = filter;
         })
 }

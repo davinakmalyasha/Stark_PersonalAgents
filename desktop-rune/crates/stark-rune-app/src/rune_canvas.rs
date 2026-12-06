@@ -15,7 +15,6 @@
 //!   `stark-kit::edge_path` (34pt, 0.48 factor). Inert so it never steals drags.
 //! - headless PNG: `--rune-canvas-snap out.png` (1280x720 `map` scene).
 
-use crate::keys::EnterPress;
 use rune::{col, row, text, text_input, AppSpec, Cx, Drag, El, LineCap, Path, Phase, Shape};
 
 pub const MAP_W: f32 = 1280.0;
@@ -2199,6 +2198,13 @@ impl CanvasState {
     }
 }
 
+/// Content-keyed pipeline for the running-card ring. The shader source is
+/// hashed by Rune, so one spec is reused across every card and frame.
+fn ring_sweep_shader() -> &'static rune::ShaderSpec {
+    static SHADER: std::sync::OnceLock<rune::ShaderSpec> = std::sync::OnceLock::new();
+    SHADER.get_or_init(|| rune::ShaderSpec::new(include_str!("../assets/ring-sweep.wgsl")))
+}
+
 fn ink(hex: &'static str) -> rune::Color {
     rune::color::hex(hex).unwrap_or(rune::Color::BLACK)
 }
@@ -2532,7 +2538,7 @@ fn project_card_view<S: CanvasHost + 'static>(card: &MapCard, active: bool) -> E
                         .focusable(true)
                         .label(format!("Remove {}", card.title))
                         .shape(crate::lucide_x(14.0, 2.0, ink("#71717a")))
-                        .on_press_enter(move |s: &mut S| {
+                        .on_press(move |s: &mut S| {
                             s.canvas_mut().close_session(&close_id);
                         }),
                 ),
@@ -2779,7 +2785,7 @@ fn mini_bubble<S: CanvasHost + 'static>(
                 .center()
                 .hover(ink("#ffffff13"))
                 .hover_group()
-                .on_press_tx_enter(move |s: &mut S, tx: &mut rune::Tx| {
+                .on_press_tx(move |s: &mut S, tx: &mut rune::Tx| {
                     tx.copy(copy_text.clone());
                     let now = crate::clock::now_millis();
                     if let Some(thread) = s.canvas_mut().sessions.threads.get_mut(&copy_target) {
@@ -2813,7 +2819,7 @@ fn mini_bubble<S: CanvasHost + 'static>(
                     .px(7.0)
                     .radius(6.0)
                     .fill(ink("#fb718524"))
-                    .on_press_tx_enter(move |s: &mut S, _tx: &mut rune::Tx| {
+                    .on_press_tx(move |s: &mut S, _tx: &mut rune::Tx| {
                         let c = s.canvas_mut();
                         if let Some(thread) = c.sessions.threads.get_mut(&rewind_target) {
                             crate::rune_transcript::rewind_row(
@@ -2851,7 +2857,7 @@ fn mini_bubble<S: CanvasHost + 'static>(
                     .hover_group()
                     .disabled(!can_rewind)
                     .opacity(if can_rewind { 1.0 } else { 0.4 })
-                    .on_press_tx_enter(move |s: &mut S, tx: &mut rune::Tx| {
+                    .on_press_tx(move |s: &mut S, tx: &mut rune::Tx| {
                         if !can_rewind {
                             return;
                         }
@@ -2997,15 +3003,10 @@ fn card_view<S: CanvasHost + crate::rune_transcript::TranscriptHost + 'static>(
     if card.running {
         // `canvas.css .canvas-card.is-running::before`: a 110° gradient over a
         // 220% background, swept from 140% to -80% over 2.6 s and masked to the
-        // 1 pt ring.
-        //
-        // Upstream Rune has no ring-masked moving gradient (Stark's old custom
-        // `KIND_BORDER_SWEEP` paint is not in `3592b1e`). The honest no-fork
-        // version: an inert full-size ring child with the gradient ring and a
-        // paint-only opacity loop. Only the ring breathes; the card's content
-        // and fill never fade, and the renderer drives the loop without waking
-        // the app. If the exact travelling sweep is ever required, forward-port
-        // the shader patch deliberately (see git history before the upgrade).
+        // 1 pt ring. The static border_gradient under the shader is the honest
+        // fallback for CPU-painted or shader-less hosts; on a GPU host the
+        // element shader draws the moving sweep from `u_rune.time`, so the
+        // renderer advances it without an app rebuild or a Rune fork.
         view = view.child(
             rune::el()
                 .key(format!("{id}-ring"))
@@ -3013,7 +3014,14 @@ fn card_view<S: CanvasHost + crate::rune_transcript::TranscriptHost + 'static>(
                 .size(w, h)
                 .radius(radius)
                 .border_gradient(1.0, ink("#ffffff7a"), ink("#ffffff00"))
-                .looping(rune::LoopSpec::opacity(2.6, 0.0, 0.55, 1.0))
+                .shader(
+                    rune::ElementShader::new(ring_sweep_shader())
+                        .with_clock()
+                        .uniform_f32(radius)
+                        .uniform_f32(stark_theme::motion::BORDER_SWEEP_SECS)
+                        .uniform_color(ink("#ffffff7a"))
+                        .uniform_color(ink("#ffffff00")),
+                )
                 .inert(),
         );
     }
@@ -3145,7 +3153,7 @@ fn card_view<S: CanvasHost + crate::rune_transcript::TranscriptHost + 'static>(
                 .role("button")
                 .focusable(true)
                 .label(format!("Open {}", card.title))
-                .on_press_enter(move |s: &mut S| {
+                .on_press(move |s: &mut S| {
                     s.canvas_mut().open_sheet(&open_id);
                 })
                 .child(
@@ -3185,7 +3193,7 @@ fn card_view<S: CanvasHost + crate::rune_transcript::TranscriptHost + 'static>(
                 .help("Rename or delete this chat")
                 .hover(ink("#ffffff12"))
                 .hover_group()
-                .on_press_enter(move |s: &mut S| {
+                .on_press(move |s: &mut S| {
                     let c = s.canvas_mut();
                     if c.card_menu
                         .as_ref()
@@ -3219,7 +3227,7 @@ fn card_view<S: CanvasHost + crate::rune_transcript::TranscriptHost + 'static>(
                     2.0,
                     ink("#71717a"),
                 )))
-                .on_press_enter(move |s: &mut S| {
+                .on_press(move |s: &mut S| {
                     s.canvas_mut().close_session(&close_id);
                 }),
         );
@@ -3330,7 +3338,7 @@ fn card_view<S: CanvasHost + crate::rune_transcript::TranscriptHost + 'static>(
             .center()
             .hover(ink("#ffffff12"))
             .hover_group()
-            .on_press_tx_enter(move |s: &mut S, tx: &mut rune::Tx| {
+            .on_press_tx(move |s: &mut S, tx: &mut rune::Tx| {
                 pick_card_attachments::<S>(s, &pick_id, tx);
             })
             .child(
@@ -3388,7 +3396,7 @@ fn card_view<S: CanvasHost + crate::rune_transcript::TranscriptHost + 'static>(
                             .center()
                             .hover(ink("#ffffff1a"))
                             .hover_group()
-                            .on_press_enter(move |s: &mut S| {
+                            .on_press(move |s: &mut S| {
                                 s.canvas_mut().remove_card_attachment(&remove_id, &target);
                             })
                             .child(rune::el().size(8.0, 8.0).inert().shape(crate::lucide_x(
@@ -3431,6 +3439,7 @@ fn card_view<S: CanvasHost + crate::rune_transcript::TranscriptHost + 'static>(
             .child(
                 text_input(input, rune::tok::TextStyle::new(10.5, 400.0))
                     .key(format!("{id}-input"))
+                    .label("Message this chat")
                     .grow(1.0)
                     .min_w(0.0)
                     .placeholder(
@@ -3477,7 +3486,7 @@ fn card_view<S: CanvasHost + crate::rune_transcript::TranscriptHost + 'static>(
                         set_send_offset.set(if inside { [0.0, -1.0] } else { [0.0, 0.0] });
                         tx.live_only();
                     })
-                    .on_press_enter(move |s: &mut S| {
+                    .on_press(move |s: &mut S| {
                         let c = s.canvas_mut();
                         let prompt = c
                             .inputs
@@ -3709,7 +3718,7 @@ pub fn card_menu_overlay<S: CanvasHost + 'static>(s: &CanvasState) -> Option<El>
                 .label(format!("Rename {}", card.title))
                 .hover(ink("#ffffff0a"))
                 .hover_group()
-                .on_press_enter(move |s: &mut S| {
+                .on_press(move |s: &mut S| {
                     if let Some(m) = s.canvas_mut().card_menu.as_mut() {
                         if m.card_id == rename_id {
                             m.renaming = true;
@@ -3753,7 +3762,7 @@ pub fn card_menu_overlay<S: CanvasHost + 'static>(s: &CanvasState) -> Option<El>
                     .label(format!("Send {} to cloud", card.title))
                     .hover(ink("#ffffff0a"))
                     .hover_group()
-                    .on_press_enter(move |s: &mut S| {
+                    .on_press(move |s: &mut S| {
                         crate::cloud::request_cloud_send(&workspace_id, &chat_id);
                         let closes = s
                             .canvas_mut()
@@ -3799,7 +3808,7 @@ pub fn card_menu_overlay<S: CanvasHost + 'static>(s: &CanvasState) -> Option<El>
             .hover(ink(if confirming { "#ef444426" } else { "#ffffff0a" }))
             .hover_group()
             .fill(ink(if confirming { "#ef444426" } else { "#00000000" }))
-            .on_press_enter(move |s: &mut S| {
+            .on_press(move |s: &mut S| {
                 if sid_is_local {
                     s.canvas_mut().close_session(&delete_id);
                     return;
@@ -3975,7 +3984,7 @@ pub fn add_menu<S: CanvasHost + 'static>(s: &CanvasState) -> El {
                 .role("button")
                 .focusable(true)
                 .label(format!("{label} tab"))
-                .on_press_enter(move |s: &mut S| {
+                .on_press(move |s: &mut S| {
                     s.canvas_mut().add_tab = target.clone();
                 })
                 .child(
@@ -4044,7 +4053,7 @@ pub fn add_menu<S: CanvasHost + 'static>(s: &CanvasState) -> El {
                         .focusable(true)
                         .label("Close add menu")
                         .shape(crate::lucide_x(12.0, 2.0, ink("#71717a")))
-                        .on_press_enter(move |s: &mut S| {
+                        .on_press(move |s: &mut S| {
                             s.canvas_mut().add_open = false;
                         }),
                 ),
@@ -4104,12 +4113,13 @@ fn add_row<S: 'static>(
                 .color(ink(if added { "#34d399" } else { "#52525b" })),
         );
     if !added {
-        btn = btn.on_press_enter(on_add);
+        btn = btn.on_press(on_add);
     }
     btn
 }
 
-pub fn canvas_view(s: &CanvasState, _: &mut Cx<CanvasState>) -> El {
+pub fn canvas_view(s: &CanvasState, cx: &mut Cx<CanvasState>) -> El {
+    cx.press_on_return();
     canvas_body::<CanvasState>(s)
 }
 
@@ -4325,7 +4335,7 @@ pub fn canvas_body<S: CanvasHost + crate::rune_transcript::TranscriptHost + 'sta
                             });
                             tx.live_only();
                         })
-                        .on_press_enter(move |s: &mut S| {
+                        .on_press(move |s: &mut S| {
                             let c = s.canvas_mut();
                             c.add_open = true;
                             c.card_menu = None;
@@ -4411,7 +4421,7 @@ pub fn canvas_body<S: CanvasHost + crate::rune_transcript::TranscriptHost + 'sta
                 .role("button")
                 .focusable(true)
                 .label("Add to canvas")
-                .on_press_enter(move |s: &mut S| {
+                .on_press(move |s: &mut S| {
                     let c = s.canvas_mut();
                     c.add_open = true;
                     c.card_menu = None;
@@ -4518,7 +4528,7 @@ pub fn canvas_body<S: CanvasHost + crate::rune_transcript::TranscriptHost + 'sta
             .items_center()
             .gap(1.0)
             .child(
-                hud_icon("zoom-out", "Zoom out", icon_minus(ink("#81848d"))).on_press_tx_enter(
+                hud_icon("zoom-out", "Zoom out", icon_minus(ink("#81848d"))).on_press_tx(
                     move |s: &mut S, tx| {
                         let c = s.canvas_mut();
                         c.cam_auto = false;
@@ -4530,7 +4540,7 @@ pub fn canvas_body<S: CanvasHost + crate::rune_transcript::TranscriptHost + 'sta
                 ),
             )
             .child(
-                hud_icon("zoom-in", "Zoom in", icon_plus(ink("#81848d"))).on_press_tx_enter(
+                hud_icon("zoom-in", "Zoom in", icon_plus(ink("#81848d"))).on_press_tx(
                     move |s: &mut S, tx| {
                         let c = s.canvas_mut();
                         c.cam_auto = false;
@@ -4541,7 +4551,7 @@ pub fn canvas_body<S: CanvasHost + crate::rune_transcript::TranscriptHost + 'sta
                 ),
             )
             .child(
-                hud_icon("fit", "Fit to view", icon_scan(ink("#81848d"))).on_press_tx_enter(
+                hud_icon("fit", "Fit to view", icon_scan(ink("#81848d"))).on_press_tx(
                     move |s: &mut S, tx| {
                         let c = s.canvas_mut();
                         let cards = c.cards.clone();
@@ -4554,7 +4564,7 @@ pub fn canvas_body<S: CanvasHost + crate::rune_transcript::TranscriptHost + 'sta
                 ),
             )
             .child(
-                hud_icon("reset", "Reset layout", icon_reset(ink("#81848d"))).on_press_enter(
+                hud_icon("reset", "Reset layout", icon_reset(ink("#81848d"))).on_press(
                     move |s: &mut S| {
                         // `relayout`: tidy-tree slots again plus a fresh fit.
                         s.canvas_mut().relayout();
@@ -4863,7 +4873,7 @@ fn sidebar_spawn_row<S: CanvasHost + 'static>(
         .role("button")
         .focusable(true)
         .label(format!("Open {title}"))
-        .on_press_enter(move |s: &mut S| {
+        .on_press(move |s: &mut S| {
             commit_sidebar_rename(s);
             s.canvas_mut().open_chat_row(&ws, &chat_id);
         })
@@ -4984,7 +4994,7 @@ fn sidebar_actions<S: CanvasHost + 'static>(
             })
             // Open the Cloud panel with this chat selected. The panel owns the
             // send form, target settings, and handoff queue.
-            .on_press_enter(move |_: &mut S| {
+            .on_press(move |_: &mut S| {
                 let (workspace_id, chat_id) = cloud_sid
                     .split_once(':')
                     .unwrap_or(("", cloud_sid.as_str()));
@@ -5023,7 +5033,7 @@ fn sidebar_actions<S: CanvasHost + 'static>(
             } else {
                 rgba(255.0, 255.0, 255.0, 0.07)
             })
-            .on_press_enter(move |s: &mut S| {
+            .on_press(move |s: &mut S| {
                 commit_sidebar_rename(s);
                 s.canvas_mut().toggle_pin(&pin_sid);
             })
@@ -5063,7 +5073,7 @@ fn sidebar_actions<S: CanvasHost + 'static>(
         } else {
             rgba(255.0, 255.0, 255.0, 0.07)
         })
-        .on_press_enter(move |s: &mut S| {
+        .on_press(move |s: &mut S| {
             commit_sidebar_rename(s);
             s.canvas_mut().press_delete(&delete_sid);
         });
@@ -5084,7 +5094,7 @@ fn sidebar_actions<S: CanvasHost + 'static>(
             .center()
             .hover_group()
             .hover(rgba(255.0, 255.0, 255.0, 0.07))
-            .on_press_enter(move |s: &mut S| {
+            .on_press(move |s: &mut S| {
                 commit_sidebar_rename(s);
                 s.canvas_mut().start_rename(&rename_sid);
             })
@@ -5307,7 +5317,7 @@ fn sidebar_thread<S: CanvasHost + 'static>(
                 .role("button")
                 .focusable(true)
                 .label(format!("Open {title}"))
-                .on_press_enter(move |s: &mut S| {
+                .on_press(move |s: &mut S| {
                     commit_sidebar_rename(s);
                     s.canvas_mut().open_chat_row(&ws, &chat_id);
                 });
@@ -5418,7 +5428,7 @@ fn sidebar_thread<S: CanvasHost + 'static>(
             .size(20.0, 20.0)
             .radius(6.0)
             .center()
-            .on_press_enter(move |s: &mut S| {
+            .on_press(move |s: &mut S| {
                 commit_sidebar_rename(s);
                 let sessions = &mut s.canvas_mut().sessions;
                 if sessions.spawn_collapsed.remove(&toggle) {
@@ -5614,7 +5624,7 @@ fn sidebar_group_header<S: CanvasHost + 'static>(
                         tx.live_only();
                     }
                 })
-                .on_press_enter(move |s: &mut S| {
+                .on_press(move |s: &mut S| {
                     commit_sidebar_rename(s);
                     let sessions = &mut s.canvas_mut().sessions;
                     if !sessions.collapsed_ws.remove(&toggle_id) {
@@ -5666,7 +5676,7 @@ fn sidebar_group_header<S: CanvasHost + 'static>(
                 .center()
                 .hover_group()
                 .hover(rgba(255.0, 255.0, 255.0, 0.08))
-                .on_press_enter(move |s: &mut S| {
+                .on_press(move |s: &mut S| {
                     commit_sidebar_rename(s);
                     s.canvas_mut().new_session_in(&plus_id);
                 })
@@ -5738,12 +5748,12 @@ fn sidebar_load_more<S: CanvasHost + 'static>(
                 ),
         );
     if general {
-        item = item.on_press_enter(|s: &mut S| {
+        item = item.on_press(|s: &mut S| {
             commit_sidebar_rename(s);
             s.canvas_mut().sessions.general_limit += GENERAL_PAGE;
         });
     } else if let Some(ws_id) = project {
-        item = item.on_press_enter(move |s: &mut S| {
+        item = item.on_press(move |s: &mut S| {
             commit_sidebar_rename(s);
             let sessions = &mut s.canvas_mut().sessions;
             let limit = sessions
@@ -5789,7 +5799,7 @@ pub fn chats_panel<S: CanvasHost + 'static>(s: &CanvasState) -> El {
                         .focusable(true)
                         .label("Switch mode")
                         .help("Switch mode")
-                        .on_press_enter(move |s: &mut S| {
+                        .on_press(move |s: &mut S| {
                             let c = s.canvas_mut();
                             c.kind_open = !c.kind_open;
                         })
@@ -5825,7 +5835,7 @@ pub fn chats_panel<S: CanvasHost + 'static>(s: &CanvasState) -> El {
                         .size(24.0, 24.0)
                         .radius(6.0)
                         .center()
-                        .on_press_enter(move |s: &mut S| {
+                        .on_press(move |s: &mut S| {
                             s.canvas_mut().new_session();
                         })
                         .child(
@@ -5890,7 +5900,7 @@ pub fn chats_panel<S: CanvasHost + 'static>(s: &CanvasState) -> El {
                     .label(format!("Switch to {kind}"))
                     .hover(ink("#ffffff0a"))
                     .hover_group()
-                    .on_press_enter(move |s: &mut S| {
+                    .on_press(move |s: &mut S| {
                         let c = s.canvas_mut();
                         c.sessions.kind = target.clone();
                         c.kind_open = false;
@@ -5941,6 +5951,7 @@ pub fn chats_panel<S: CanvasHost + 'static>(s: &CanvasState) -> El {
                 .child(
                     text_input(&s.sessions.search, rune::tok::TextStyle::new(11.5, 400.0))
                         .key("map-search")
+                        .label("Search chats")
                         .grow(1.0)
                         .h(17.3)
                         .placeholder("Search chats…", ink("#52525b"))
@@ -6193,7 +6204,7 @@ pub fn chats_panel<S: CanvasHost + 'static>(s: &CanvasState) -> El {
             .role("button")
             .focusable(true)
             .label(format!("Open {}", card.title))
-            .on_press_enter(move |s: &mut S| {
+            .on_press(move |s: &mut S| {
                 s.canvas_mut().select_card(&target);
             });
         if active {

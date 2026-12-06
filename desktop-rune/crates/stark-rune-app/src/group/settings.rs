@@ -2,7 +2,6 @@
 //! schedule/repeat, and destructive actions. Team changes are immediate; the
 //! General/Automation tabs save in one PATCH-shaped update.
 
-use crate::keys::EnterPress;
 use chrono::TimeZone;
 use rune::{col, row, text, El, TextEdit};
 
@@ -329,7 +328,7 @@ fn tab_button<S: ProjectsHost + 'static>(label: &str, active: bool, tab: Setting
         .label(label)
         .focusable(true)
         .focus_selected(active)
-        .on_press_enter(move |s: &mut S| {
+        .on_press(move |s: &mut S| {
             s.projects_mut().group.settings.tab = tab;
         })
 }
@@ -375,7 +374,7 @@ fn toggle<S: ProjectsHost + 'static>(
         .role("switch")
         .checked(value)
         .focusable(true)
-        .on_press_enter(on_toggle)
+        .on_press(on_toggle)
 }
 
 fn team_tab<S: ProjectsHost + 'static>(g: &GroupState, detail: &GroupDetail) -> El {
@@ -426,7 +425,7 @@ fn team_tab<S: ProjectsHost + 'static>(g: &GroupState, detail: &GroupDetail) -> 
                         .role("button")
                         .label(format!("Remove {label}"))
                         .focusable(true)
-                        .on_press_enter(move |s: &mut S| {
+                        .on_press(move |s: &mut S| {
                             remove_agent(&mut s.projects_mut().group, &key_remove);
                         }),
                 )
@@ -447,7 +446,7 @@ fn team_tab<S: ProjectsHost + 'static>(g: &GroupState, detail: &GroupDetail) -> 
                         .role("button")
                         .label(format!("Add {label}"))
                         .focusable(true)
-                        .on_press_enter(move |s: &mut S| {
+                        .on_press(move |s: &mut S| {
                             add_agent(&mut s.projects_mut().group, &key_owned);
                         }),
                 ),
@@ -482,7 +481,7 @@ fn team_tab<S: ProjectsHost + 'static>(g: &GroupState, detail: &GroupDetail) -> 
             .child(
                 button("Add", true)
                     .key("gp-settings-custom-add")
-                    .on_press_enter(|s: &mut S| {
+                    .on_press(|s: &mut S| {
                         add_custom(&mut s.projects_mut().group);
                     }),
             ),
@@ -524,7 +523,7 @@ fn team_tab<S: ProjectsHost + 'static>(g: &GroupState, detail: &GroupDetail) -> 
                             .role("button")
                             .label(format!("Remove {}", member.label()))
                             .focusable(true)
-                            .on_press_enter(move |s: &mut S| {
+                            .on_press(move |s: &mut S| {
                                 remove_member(&mut s.projects_mut().group, &id);
                             }),
                     ),
@@ -567,7 +566,7 @@ fn automation_tab<S: ProjectsHost + 'static>(g: &GroupState) -> El {
                 .role("radio")
                 .focusable(true)
                 .focus_selected(active)
-                .on_press_enter(move |s: &mut S| {
+                .on_press(move |s: &mut S| {
                     s.projects_mut().group.settings.start_mode = mode_owned.clone();
                 })
         }));
@@ -628,7 +627,7 @@ fn automation_tab<S: ProjectsHost + 'static>(g: &GroupState) -> El {
                     .role("radio")
                     .focusable(true)
                     .focus_selected(active)
-                    .on_press_enter(move |s: &mut S| {
+                    .on_press(move |s: &mut S| {
                         let st = &mut s.projects_mut().group.settings;
                         st.recurrence = value_owned.clone();
                         st.repeat_active = value_owned != "none";
@@ -653,7 +652,7 @@ fn automation_tab<S: ProjectsHost + 'static>(g: &GroupState) -> El {
                 .fill(ink("#ffffff0a"))
                 .role("button")
                 .focusable(true)
-                .on_press_enter(|s: &mut S| {
+                .on_press(|s: &mut S| {
                     let st = &mut s.projects_mut().group.settings;
                     st.max_parallel = (st.max_parallel - 1).max(1);
                 }),
@@ -673,7 +672,7 @@ fn automation_tab<S: ProjectsHost + 'static>(g: &GroupState) -> El {
                 .fill(ink("#ffffff0a"))
                 .role("button")
                 .focusable(true)
-                .on_press_enter(|s: &mut S| {
+                .on_press(|s: &mut S| {
                     let st = &mut s.projects_mut().group.settings;
                     st.max_parallel = (st.max_parallel + 1).min(8);
                 }),
@@ -706,7 +705,7 @@ fn automation_tab<S: ProjectsHost + 'static>(g: &GroupState) -> El {
                 .fill(ink("#ffffff0a"))
                 .role("button")
                 .focusable(true)
-                .on_press_enter(|s: &mut S| {
+                .on_press(|s: &mut S| {
                     let st = &mut s.projects_mut().group.settings;
                     st.standup_minutes = (st.standup_minutes - 15).max(0);
                 }),
@@ -730,7 +729,7 @@ fn automation_tab<S: ProjectsHost + 'static>(g: &GroupState) -> El {
                 .fill(ink("#ffffff0a"))
                 .role("button")
                 .focusable(true)
-                .on_press_enter(|s: &mut S| {
+                .on_press(|s: &mut S| {
                     let st = &mut s.projects_mut().group.settings;
                     st.standup_minutes = (st.standup_minutes + 15).min(24 * 60);
                 }),
@@ -942,7 +941,7 @@ pub fn settings_sheet<S: ProjectsHost + 'static>(g: &GroupState, w: f32, h: f32)
                         .color(ink("#a1a1aa"))
                         .role("button")
                         .focusable(true)
-                        .on_press_enter(|s: &mut S| {
+                        .on_press(|s: &mut S| {
                             s.projects_mut().group.settings.open = false;
                         }),
                 ),
@@ -982,7 +981,7 @@ pub fn settings_sheet<S: ProjectsHost + 'static>(g: &GroupState, w: f32, h: f32)
                 })
                 .role("button")
                 .focusable(true)
-                .on_press_enter(|s: &mut S| {
+                .on_press(|s: &mut S| {
                     let g = &mut s.projects_mut().group;
                     if g.settings.confirm_trash {
                         g.settings.confirm_trash = false;
@@ -997,7 +996,7 @@ pub fn settings_sheet<S: ProjectsHost + 'static>(g: &GroupState, w: f32, h: f32)
         footer = footer.child(
             button("Save changes", true)
                 .key("gp-settings-save")
-                .on_press_enter(|s: &mut S| {
+                .on_press(|s: &mut S| {
                     let g = &mut s.projects_mut().group;
                     save(g);
                 }),
@@ -1006,7 +1005,7 @@ pub fn settings_sheet<S: ProjectsHost + 'static>(g: &GroupState, w: f32, h: f32)
     footer = footer.child(
         button("Close", false)
             .key("gp-settings-close")
-            .on_press_enter(|s: &mut S| {
+            .on_press(|s: &mut S| {
                 s.projects_mut().group.settings.open = false;
             }),
     );

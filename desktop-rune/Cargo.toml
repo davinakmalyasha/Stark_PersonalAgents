@@ -20,16 +20,19 @@ edition = "2021"
 license = "MIT"
 version = "2.7.0"
 
-# Rune upgrade: track upstream `3592b1e33c4ffd62162c47ad71128a3109956df9`
-# (opencode-rune pin, ~2083 ahead of old `a7f276c`). Stark now uses git deps
-# like opencode-rune; a dependency's `[patch]` doesn't apply to the workspace
-# that depends on it, so re-patch here at the same rev.
+# Rune upgrade: track upstream `a990f2b9ad5f2644a9b69ee7c245f4829a0343c5`
+# (the current `dev` head; opencode-rune pins `8a2083a`, 15 commits behind).
+# Stark uses git deps like opencode-rune; a dependency's `[patch]` doesn't
+# apply to the workspace that depends on it, so re-patch here at the same rev.
+# Keep every fork rev equal to the `rune` rev.
 [patch.crates-io]
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "3592b1e33c4ffd62162c47ad71128a3109956df9" }
-winit = { git = "https://github.com/anomalyco/rune", rev = "3592b1e33c4ffd62162c47ad71128a3109956df9" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "3592b1e33c4ffd62162c47ad71128a3109956df9" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "3592b1e33c4ffd62162c47ad71128a3109956df9" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "3592b1e33c4ffd62162c47ad71128a3109956df9" }
-# The accesskit patches (`accesskit_windows`, `accesskit_macos`,
-# `accesskit_atspi_common`) belong here too once the `accessibility` feature is
-# enabled; today Stark builds without it, so Cargo would report them unused.
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "a990f2b9ad5f2644a9b69ee7c245f4829a0343c5" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "a990f2b9ad5f2644a9b69ee7c245f4829a0343c5" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "a990f2b9ad5f2644a9b69ee7c245f4829a0343c5" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "a990f2b9ad5f2644a9b69ee7c245f4829a0343c5" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "a990f2b9ad5f2644a9b69ee7c245f4829a0343c5" }
+# Rune's AccessKit forks (the `accessibility` feature is on): headings and
+# landmarks reach UIA / VoiceOver, and AT-SPI cells keep their set positions.
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "a990f2b9ad5f2644a9b69ee7c245f4829a0343c5" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "a990f2b9ad5f2644a9b69ee7c245f4829a0343c5" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "a990f2b9ad5f2644a9b69ee7c245f4829a0343c5" }

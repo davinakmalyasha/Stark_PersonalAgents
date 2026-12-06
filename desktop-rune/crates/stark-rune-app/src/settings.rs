@@ -13,7 +13,6 @@
 //! updater is the signed, staged Rune feed in `updater.rs`; the web build is
 //! updated with the server deploy.
 
-use crate::keys::EnterPress;
 use crate::updater::UpdateEvent;
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -1021,7 +1020,7 @@ fn action_button<S: SettingsHost + 'static>(
     if disabled {
         el.disabled(true).opacity(0.5)
     } else {
-        el.on_press_tx_enter(press)
+        el.on_press_tx(press)
     }
 }
 
@@ -1137,7 +1136,7 @@ fn toggle_row<S: SettingsHost + 'static>(
     let knob = if on { ink("#3ddc97") } else { ink("#8a8a93") };
     row_card(key)
         .items_center()
-        .on_press_tx_enter(press)
+        .on_press_tx(press)
         .child(
             col()
                 .grow(1.0)
@@ -1197,12 +1196,11 @@ fn microphone_choice<S: SettingsHost + 'static>(
                 .fill(ink("#3ddc97"))
                 .inert()
         }));
-    let card =
-        row_card(&key)
-            .items_center()
-            .on_press_tx_enter(move |s: &mut S, _tx: &mut rune::Tx| {
-                s.settings_mut().set_input_device(value.clone());
-            });
+    let card = row_card(&key)
+        .items_center()
+        .on_press_tx(move |s: &mut S, _tx: &mut rune::Tx| {
+            s.settings_mut().set_input_device(value.clone());
+        });
     let card = if selected {
         card.fill(rgba(61.0 / 255.0, 220.0 / 255.0, 151.0 / 255.0, 0.08))
             .border(1.0, rgba(61.0 / 255.0, 220.0 / 255.0, 151.0 / 255.0, 0.35))
@@ -1294,7 +1292,7 @@ fn vocabulary_card<S: SettingsHost + 'static>(s: &SettingsState) -> El {
                     rgba(1.0, 1.0, 1.0, 0.04)
                 })
                 .hover(rgba(1.0, 1.0, 1.0, 0.09))
-                .on_press_tx_enter(move |s: &mut S, _tx: &mut rune::Tx| {
+                .on_press_tx(move |s: &mut S, _tx: &mut rune::Tx| {
                     s.settings_mut().set_vocabulary_boost(boost);
                 }),
         );
@@ -1333,6 +1331,7 @@ fn vocabulary_card<S: SettingsHost + 'static>(s: &SettingsState) -> El {
         .child(
             text_input(&s.vocabulary_edit, text_style(11.0, 400.0))
                 .key("settings-vocabulary-input")
+                .label("Dictation vocabulary")
                 .w_full()
                 .min_h(88.0)
                 .px(8.0)
@@ -1422,6 +1421,7 @@ fn post_processing_card<S: SettingsHost + 'static>(s: &SettingsState) -> El {
         .child(
             text_input(&s.replacements_edit, text_style(11.0, 400.0))
                 .key("settings-replacements-input")
+                .label("Dictation replacements")
                 .w_full()
                 .min_h(66.0)
                 .px(8.0)
@@ -1517,7 +1517,7 @@ pub fn settings_sheet<S: SettingsHost + 'static>(s: &SettingsState, width: f32, 
                 .radius(6.0)
                 .hover(rgba(1.0, 1.0, 1.0, 0.05))
                 .hover_group()
-                .on_press_enter(|s: &mut S| s.settings_mut().close())
+                .on_press(|s: &mut S| s.settings_mut().close())
                 .child({
                     let mut stack = rune::el().size(16.0, 16.0).inert().child(
                         rune::el().size(16.0, 16.0).inert().shape(crate::lucide_x(
@@ -1760,13 +1760,13 @@ pub fn settings_sheet<S: SettingsHost + 'static>(s: &SettingsState, width: f32, 
                         "Applied on the next start, after backing up the current data.",
                     ))
                     .child(
-                        file_row("settings-backup-file", s.backup_file.as_ref()).on_press_tx_enter(
-                            |s: &mut S, tx: &mut rune::Tx| pick_backup::<S>(s, tx),
-                        ),
+                        file_row("settings-backup-file", s.backup_file.as_ref())
+                            .on_press_tx(|s: &mut S, tx: &mut rune::Tx| pick_backup::<S>(s, tx)),
                     )
                     .child(
                         rune::text_input(&s.backup_root, text_style(11.0, 400.0))
                             .key("settings-backup-root")
+                            .label("Backup projects root")
                             .w_full()
                             .px(8.0)
                             .py(4.0)
@@ -1816,7 +1816,7 @@ pub fn settings_sheet<S: SettingsHost + 'static>(s: &SettingsState, width: f32, 
                     .hover_group()
                     .disabled(s.busy)
                     .opacity(if s.busy { 0.5 } else { 1.0 })
-                    .on_press_enter(|s: &mut S| s.settings_mut().load())
+                    .on_press(|s: &mut S| s.settings_mut().load())
                     .child(
                         rune::el()
                             .size(13.0, 13.0)

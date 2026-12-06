@@ -8,8 +8,6 @@
 
 use rune::{col, row, text, text_input, El, GrowthSpec, ScrollSpec, TextStyle};
 
-use crate::keys::EnterPress;
-
 const POLL_MS: f64 = 0.25;
 const MAX_OUTPUT: usize = 240 * 1024;
 
@@ -487,7 +485,7 @@ pub fn overlay<S: TerminalHost>(s: &S, width: f32, height: f32) -> El {
                 .hover(rgba(1.0, 1.0, 1.0, 0.09))
                 .disabled(!state.running)
                 .opacity(if state.running { 1.0 } else { 0.4 })
-                .on_press_enter(|s: &mut S| interrupt(s.terminal_mut()))
+                .on_press(|s: &mut S| interrupt(s.terminal_mut()))
                 .font(style(10.0, 550.0))
                 .color(ink("#d4d4d8")),
         )
@@ -517,7 +515,7 @@ pub fn overlay<S: TerminalHost>(s: &S, width: f32, height: f32) -> El {
                 .radius(6.0)
                 .hover(rgba(1.0, 1.0, 1.0, 0.05))
                 .hover_group()
-                .on_press_enter(|s: &mut S| close_terminal(s.terminal_mut()))
+                .on_press(|s: &mut S| close_terminal(s.terminal_mut()))
                 .child(stack)
         });
 
@@ -563,6 +561,7 @@ pub fn overlay<S: TerminalHost>(s: &S, width: f32, height: f32) -> El {
                 style
             })
             .key("terminal-input")
+            .label("Terminal command")
             .single_line()
             .grow(1.0)
             .min_w(0.0)
@@ -585,7 +584,7 @@ pub fn overlay<S: TerminalHost>(s: &S, width: f32, height: f32) -> El {
                 .fill(ink("#f4f4f5"))
                 .disabled(!state.running)
                 .opacity(if state.running { 1.0 } else { 0.4 })
-                .on_press_enter(|s: &mut S| submit_line(s.terminal_mut()))
+                .on_press(|s: &mut S| submit_line(s.terminal_mut()))
                 .font(style(10.0, 600.0))
                 .color(ink("#0a0a0d")),
         );

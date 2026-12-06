@@ -81,15 +81,19 @@ pub(crate) fn resolve_lexical(base: &Path, raw: &str) -> PathBuf {
 }
 
 pub fn relative_display(workspace: &Path, path: &Path) -> String {
+    let clean = |relative: &Path| {
+        let text = relative.to_string_lossy().replace('\\', "/");
+        text.strip_prefix("./").unwrap_or(&text).to_string()
+    };
     if let Ok(relative) = path.strip_prefix(workspace) {
-        return relative.to_string_lossy().replace('\\', "/");
+        return clean(relative);
     }
     if let Ok(canonical_workspace) = workspace.canonicalize()
         && let Ok(relative) = path.strip_prefix(&canonical_workspace)
     {
-        return relative.to_string_lossy().replace('\\', "/");
+        return clean(relative);
     }
-    path.to_string_lossy().replace('\\', "/")
+    clean(path)
 }
 
 pub(crate) fn normalize(path: &Path) -> PathBuf {

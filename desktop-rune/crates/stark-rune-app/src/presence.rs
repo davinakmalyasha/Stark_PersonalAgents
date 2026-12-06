@@ -747,8 +747,8 @@ fn voice_note(s: &ShellState) -> Option<IslandAttention> {
         let Some(note) = thread.voice.note.clone() else {
             continue;
         };
-        // cpal's buffer error is technically true and useless in a two-line
-        // card. Keep the actionable copy; the detail remains in the log.
+        // An audio-backend error is technically true and useless in a
+        // two-line card. Keep the actionable copy; the detail remains in the log.
         let body = if note.starts_with("mic:") {
             "Microphone interrupted — press Ctrl+Space to retry".to_string()
         } else {

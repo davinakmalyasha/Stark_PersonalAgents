@@ -13,7 +13,6 @@
 //! agent (voice or another surface may still answer it). The panel replaces
 //! The prompt dock for the owning chat, never a global overlay.
 
-use crate::keys::EnterPress;
 use rune::{col, row, text, text_input, El, ScrollSpec, TextEdit};
 
 use crate::rune_transcript::{RuneTranscriptState, Thread, TranscriptHost};
@@ -558,7 +557,7 @@ fn icon_button<S: TranscriptHost + 'static>(
         .radius(if size > 24.0 { 7.0 } else { 6.0 })
         .center()
         .hover(ink("#ffffff0f"))
-        .on_press_enter(move |s: &mut S| press(s))
+        .on_press(move |s: &mut S| press(s))
         .child(rune::el().size(icon, icon).inert().shape(shape))
 }
 
@@ -679,7 +678,7 @@ fn option_row<S: TranscriptHost + 'static>(
         option = option.hover(ink("#1c1c20"));
     }
     option = option
-        .on_press_enter(move |s: &mut S| on_press(s))
+        .on_press(move |s: &mut S| on_press(s))
         .child(radio_el)
         .child(copy)
         .child(index_el);
@@ -1022,7 +1021,7 @@ pub fn ask_panel<S: TranscriptHost + 'static>(
                 .radius(8.0)
                 .color(ink("#a1a1aa"))
                 .hover(rgba(255.0, 255.0, 255.0, 0.05))
-                .on_press_enter({
+                .on_press({
                     let target = which;
                     move |s: &mut S| {
                         s.thread_mut(target).ask.dismiss(&dismiss_foot);
@@ -1068,7 +1067,7 @@ pub fn ask_panel<S: TranscriptHost + 'static>(
                     .color(ink("#0a0a0d"))
                     .opacity(if disabled { 0.4 } else { 1.0 })
                     .disabled(disabled)
-                    .on_press_enter({
+                    .on_press({
                         let target = which;
                         move |s: &mut S| {
                             submit::<S>(s, target, &submit_batch);

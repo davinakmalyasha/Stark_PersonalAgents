@@ -3465,7 +3465,8 @@ fn overview_body(model: &IslandModel) -> El {
         )
 }
 
-pub fn island_view(s: &IslandState, _cx: &mut Cx<IslandState>) -> El {
+pub fn island_view(s: &IslandState, cx: &mut Cx<IslandState>) -> El {
+    cx.press_on_return();
     let model = s
         .shared
         .model

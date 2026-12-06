@@ -541,6 +541,7 @@ pub fn palette_overlay<S: PaletteHost>(s: &S, width: f32, height: f32) -> El {
         .child(
             text_input(&state.query, style(QUERY_SIZE, 400))
                 .key("command-palette-query")
+                .label("Search chats and commands")
                 .single_line()
                 .grow(1.0)
                 .min_w(0.0)

@@ -15,7 +15,6 @@ use chrono::{Datelike, Local, Timelike};
 use rune::{col, row, text, text_input, El, ScrollSpec, TextStyle};
 
 use crate::chats::ChatAttachment;
-use crate::keys::EnterPress;
 use crate::rune_transcript::RuneTranscriptState;
 
 /// The two session-history surfaces. Both are the same modal with a different
@@ -1045,7 +1044,7 @@ pub fn history_overlay<S: SessionHistoryHost>(s: &S, width: f32, height: f32) ->
                 .radius(6.0)
                 .hover(rgba(1.0, 1.0, 1.0, 0.05))
                 .hover_group()
-                .on_press_enter(|s: &mut S| close_history(s.history_mut()))
+                .on_press(|s: &mut S| close_history(s.history_mut()))
                 .child({
                     let mut stack = rune::el().size(16.0, 16.0).inert().child(
                         rune::el().size(16.0, 16.0).inert().shape(crate::lucide_x(
@@ -1091,7 +1090,7 @@ pub fn history_overlay<S: SessionHistoryHost>(s: &S, width: f32, height: f32) ->
                 .fill(rgba(1.0, 1.0, 1.0, if active { 0.08 } else { 0.0 }))
                 .hover(rgba(1.0, 1.0, 1.0, 0.05))
                 .hover_group()
-                .on_press_enter(move |s: &mut S| set_tab(s.history_mut(), tab))
+                .on_press(move |s: &mut S| set_tab(s.history_mut(), tab))
                 .child(
                     text(tab.label().to_string())
                         .font(style(12.0, if active { 550.0 } else { 450.0 }))
@@ -1190,6 +1189,7 @@ fn fork_body<S: SessionHistoryHost>(s: &S, rows: &[(String, String, String)], ca
                     .child(
                         text_input(&state.query, style(13.0, 400.0))
                             .key("session-history-query")
+                            .label("Search prompts")
                             .single_line()
                             .grow(1.0)
                             .min_w(0.0)
@@ -1293,7 +1293,7 @@ fn fork_body<S: SessionHistoryHost>(s: &S, rows: &[(String, String, String)], ca
                     .hover(rgba(1.0, 1.0, 1.0, 0.05))
                     .hover_group()
                     .disabled(is_busy)
-                    .on_press_enter(move |s: &mut S| run_fork(s, press_key.clone()))
+                    .on_press(move |s: &mut S| run_fork(s, press_key.clone()))
                     .child(
                         text(preview.clone())
                             .key(format!("history-fork-text-{key}"))
@@ -1463,7 +1463,7 @@ fn checkpoints_body<S: SessionHistoryHost>(s: &S) -> El {
                                     .radius(6.0)
                                     .center()
                                     .hover(rgba(1.0, 1.0, 1.0, 0.06))
-                                    .on_press_enter(|s: &mut S| cancel_restore(s.history_mut()))
+                                    .on_press(|s: &mut S| cancel_restore(s.history_mut()))
                                     .font(style(10.0, 500.0))
                                     .color(ink("#a1a1aa")),
                             )
@@ -1478,9 +1478,7 @@ fn checkpoints_body<S: SessionHistoryHost>(s: &S) -> El {
                                     .radius(6.0)
                                     .center()
                                     .fill(ink("#f4f4f5"))
-                                    .on_press_enter(move |s: &mut S| {
-                                        arm_restore(s.history_mut(), &run)
-                                    })
+                                    .on_press(move |s: &mut S| arm_restore(s.history_mut(), &run))
                                     .font(style(10.0, 600.0))
                                     .color(ink("#0a0a0d")),
                             )
@@ -1498,7 +1496,7 @@ fn checkpoints_body<S: SessionHistoryHost>(s: &S) -> El {
                             .border_layout()
                             .fill(rgba(1.0, 1.0, 1.0, 0.035))
                             .hover(rgba(1.0, 1.0, 1.0, 0.09))
-                            .on_press_enter(move |s: &mut S| arm_restore(s.history_mut(), &run))
+                            .on_press(move |s: &mut S| arm_restore(s.history_mut(), &run))
                             .font(style(10.0, 600.0))
                             .color(ink("#d4d4d8"))
                     }),

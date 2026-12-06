@@ -1941,6 +1941,8 @@ fn small_button<S: CloudHost + 'static>(
         .px(9.0)
         .radius(7.0)
         .center()
+        .align(rune::Align::Center)
+        .align_y(rune::Align::Center)
         .on_press(on_press)
         .font(rune::tok::TextStyle::new(10.0, 550.0));
     el = if primary {
@@ -2294,6 +2296,8 @@ fn scope_button<S: CloudHost + 'static>(
         .grow(1.0)
         .h(26.0)
         .center()
+        .align(rune::Align::Center)
+        .align_y(rune::Align::Center)
         .radius(7.0)
         .role("button")
         .focusable(true)

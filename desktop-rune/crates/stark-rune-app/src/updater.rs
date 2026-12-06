@@ -3,10 +3,10 @@
 //! The app never replaces a running executable. It checks a small manifest,
 //! downloads the release zip, verifies its SHA-256 and minisign signature,
 //! extracts it into a versioned install tree, validates the staged binaries,
-//! then writes `ready.json`. The person chooses Restart or Later; Restart
+//! then writes `ready.json`. The titlebar's Update pill offers Restart; it
 //! writes `pending.json` and `stark-launcher` applies it after the UI exits,
-//! rolling back if the new build fails to start. Later leaves the staged build
-//! in `ready.json` for the next launch, exactly like opencode-rune.
+//! rolling back if the new build fails to start. The staged build stays in
+//! `ready.json` until that restart, exactly like opencode-rune.
 //!
 //! The default feed is the master channel: every push to `master` publishes a
 //! signed build there, and installed builds check it ten seconds after launch
@@ -95,8 +95,8 @@ pub fn current_version() -> &'static str {
 }
 
 /// The version a previous run downloaded, verified, and staged. `Restart`
-/// turns this into `pending.json`; `Later` leaves it here for the next launch
-/// (and for the titlebar pill), exactly like opencode-rune's staged release.
+/// turns this into `pending.json`; the titlebar pill offers it across launches,
+/// exactly like opencode-rune's staged release.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Ready {
@@ -106,9 +106,9 @@ pub struct Ready {
 }
 
 /// Where a verified build waits until Restart. Keeping it under `updates/`
-/// means the installed launcher's version cleanup can never remove it while
-/// the person has chosen "Later"; it moves to `app/<version>` only when the
-/// restart handoff is written.
+/// means the installed launcher's version cleanup can never remove it before
+/// the restart; it moves to `app/<version>` only when the restart handoff is
+/// written.
 #[cfg(not(target_arch = "wasm32"))]
 fn staged_dir(root: &Path, version: &str) -> PathBuf {
     root.join("updates").join(format!("{version}.staged"))
@@ -482,7 +482,7 @@ fn check_inner(manual: bool, tx: &Sender<UpdateEvent>) -> Result<(), String> {
         && validate_staged(&staged, &version).is_ok()
     {
         write_ready(&root, &version)?;
-        log_line(&root, &format!("{version} is already staged for Later"));
+        log_line(&root, &format!("{version} is already staged for restart"));
         let _ = tx.send(UpdateEvent::Ready { version });
         return Ok(());
     }
@@ -923,9 +923,6 @@ pub fn apply_event(state: &mut UpdateState, event: UpdateEvent) -> bool {
             downloaded,
             total,
         } => {
-            if state.version != version {
-                state.dismissed_version.clear();
-            }
             let progress = total
                 .filter(|total| *total > 0)
                 .map(|total| (downloaded.min(total) as f64 / total as f64).clamp(0.0, 1.0));
@@ -960,9 +957,6 @@ pub fn apply_event(state: &mut UpdateState, event: UpdateEvent) -> bool {
             true
         }
         UpdateEvent::Available { version } => {
-            if state.version != version {
-                state.dismissed_version.clear();
-            }
             state.phase = UpdatePhase::Downloading;
             state.version = version.clone();
             state.message = format!("Stark {version} is available — preparing download…");
@@ -973,9 +967,6 @@ pub fn apply_event(state: &mut UpdateState, event: UpdateEvent) -> bool {
             true
         }
         UpdateEvent::Ready { version } => {
-            if state.ready_version != version {
-                state.dismissed_version.clear();
-            }
             state.phase = UpdatePhase::Ready;
             state.version = version.clone();
             state.ready_version = version.clone();
@@ -1187,7 +1178,7 @@ QtKMXWyYcwdpZAlPF7tE2ENJkRd1ujvKjlj1m9RtHTBnZPa5WKU5uWRs5GoP5M/VqE81QFuMKI5k/SfN
         );
         assert!(
             !root.join("app").join(version).exists(),
-            "Later keeps the build under updates/, where launcher cleanup cannot delete it"
+            "the staged build stays under updates/, where launcher cleanup cannot delete it"
         );
         let ready: Ready =
             serde_json::from_slice(&fs::read(root.join("ready.json")).unwrap()).unwrap();

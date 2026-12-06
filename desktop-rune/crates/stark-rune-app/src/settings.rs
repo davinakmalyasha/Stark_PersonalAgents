@@ -207,9 +207,6 @@ pub struct UpdateState {
     pub downloaded: u64,
     pub total: Option<u64>,
     pub progress: Option<f64>,
-    /// A version the person dismissed with "Later". The ready build stays
-    /// staged and the titlebar pill stays; only the toast hides.
-    pub dismissed_version: String,
 }
 
 enum OpKind {
@@ -724,13 +721,6 @@ impl SettingsState {
     /// The version a Restart would apply.
     pub fn update_restart_version(&self) -> Option<&str> {
         (!self.update.ready_version.is_empty()).then_some(self.update.ready_version.as_str())
-    }
-
-    /// "Later" hides the toast but keeps `ready.json` and the titlebar pill.
-    pub fn dismiss_update(&mut self) {
-        if !self.update.ready_version.is_empty() {
-            self.update.dismissed_version = self.update.ready_version.clone();
-        }
     }
 
     pub fn desktop(&self) -> bool {
@@ -2255,25 +2245,6 @@ mod tests {
             s.next_auto_check_in(0.0),
             None,
             "no installed tree in a dev run"
-        );
-    }
-
-    #[test]
-    fn later_keeps_the_ready_build_and_the_pill_can_offer_it_again() {
-        let mut s = SettingsState::default();
-        s.update.phase = UpdatePhase::Ready;
-        s.update.version = "2.7.1-master.50.1".to_string();
-        s.update.ready_version = "2.7.1-master.50.1".to_string();
-        s.update.restart_required = true;
-        s.dismiss_update();
-        assert_eq!(
-            s.update.dismissed_version, "2.7.1-master.50.1",
-            "Later only hides the toast"
-        );
-        assert_eq!(
-            s.update_restart_version(),
-            Some("2.7.1-master.50.1"),
-            "the staged build stays installable"
         );
     }
 

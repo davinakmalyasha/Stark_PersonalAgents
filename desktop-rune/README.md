@@ -135,12 +135,11 @@ over approximating a CSS property.
 - **Updates** — `updater.rs` follows the master feed, like opencode-rune: the
   first check waits 10 seconds after launch, then runs every 10 minutes, and
   keeps checking while a build is ready. A verified payload waits under
-  `updates/<version>.staged` with `ready.json`; the transcript offers
-  **Restart now** and **Later**. Restart moves it into `app/<version>` and
-  writes `pending.json`; `stark-launcher` applies it after the UI exits and
-  rolls back on a failed launch. Nothing auto-quits and Later survives a normal
-  quit. Every push to master publishes a new signed version, so no tag or
-  manual check is involved.
+  `updates/<version>.staged` with `ready.json`; the titlebar's **Update** pill
+  is the only restart offer. Restart moves it into `app/<version>` and writes
+  `pending.json`; `stark-launcher` applies it after the UI exits and rolls back
+  on a failed launch. Nothing auto-quits. Every push to master publishes a new
+  signed version, so no tag or manual check is involved.
 - **Browser shell** — the wasm transport resolves the API origin from
   `__STARK_API_ORIGIN__` or the page origin, carries the pairing token on
   every request, and gates the app on a 401. The phone layout hides the rail,
@@ -221,7 +220,7 @@ in one transcript are keyed under their own parent.
 Installed builds run through `StarkRune.exe` (the launcher). It owns the
 bundled `stark-server`, starts the UI from `app/<version>`, and applies a
 staged update only after the UI exits. `current.json` is the atomic switch;
-`ready.json` is a downloaded build waiting for Restart/Later; `pending.json` is
+`ready.json` is a downloaded build waiting for the titlebar Restart; `pending.json` is
 the explicit restart handoff; `blocked.json` records a version that failed to
 start. A failed new build rolls back to the previous version automatically.
 `runtime/updater.log` records every check, download, verification, stage and

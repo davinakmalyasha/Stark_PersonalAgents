@@ -1919,19 +1919,16 @@ fn shell_topbar(s: &ShellState, cx: &mut Cx<ShellState>, w: f32) -> El {
                 .hover(ink("#ffffff1a"))
                 .hover_group()
                 .on_press_tx(move |s: &mut ShellState, tx: &mut rune::Tx| {
-                    if !update_restart_safe(s) {
-                        s.settings.update.dismissed_version.clear();
-                        s.settings.update.message =
-                            "Finish the current run or send the draft before restarting."
-                                .to_string();
-                        return;
-                    }
-                    if crate::updater::request_restart(&version).is_ok() {
-                        tx.quit();
-                    } else {
-                        s.settings.update.phase = UpdatePhase::Error;
-                        s.settings.update.message =
-                            "Could not prepare the restart. Check runtime/updater.log.".to_string();
+                    // The Settings restart has always bypassed the draft/run
+                    // guard; the titlebar offer now does the same. A staged
+                    // build is an explicit user action, not a background quit.
+                    match crate::updater::request_restart(&version) {
+                        Ok(()) => tx.quit(),
+                        Err(error) => {
+                            s.settings.update.phase = UpdatePhase::Error;
+                            s.settings.update.message = error;
+                            s.settings.update.progress = None;
+                        }
                     }
                 })
                 .child(
@@ -2303,18 +2300,6 @@ pub fn shell_view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     if s.pairing.locked {
         root = root.child(pairing_gate(s, w, h));
     }
-    if let Some(toast) = update_toast(
-        s,
-        w,
-        h,
-        if folded {
-            MOBILE_NAV_H + safe_bottom
-        } else {
-            0.0
-        },
-    ) {
-        root = root.child(toast);
-    }
     root
 }
 
@@ -2366,228 +2351,6 @@ fn poll_audio(s: &mut ShellState) -> bool {
     let changed = revision != s.audio_rev;
     s.audio_rev = revision;
     changed || active
-}
-
-/// True when restarting cannot lose an in-flight run or typed message.
-fn update_restart_safe(s: &ShellState) -> bool {
-    if s.transcript.live || s.personal.live {
-        return false;
-    }
-    if s.transcript.voice.live
-        || s.personal.voice.live
-        || s.canvas.voice.live
-        || s.canvas
-            .sessions
-            .threads
-            .values()
-            .any(|thread| thread.voice.live)
-    {
-        return false;
-    }
-    if s.canvas.sessions.threads.values().any(|thread| thread.live) {
-        return false;
-    }
-    if !s.transcript.edit.text.trim().is_empty()
-        || !s.personal.edit.text.trim().is_empty()
-        || s.canvas
-            .inputs
-            .values()
-            .any(|input| !input.text.trim().is_empty())
-        || s.canvas
-            .sessions
-            .threads
-            .values()
-            .any(|thread| !thread.edit.text.trim().is_empty())
-        || s.canvas
-            .sessions
-            .threads
-            .values()
-            .any(|thread| !thread.draft_attachments.is_empty())
-        || s.canvas
-            .card_attachments
-            .values()
-            .any(|files| !files.is_empty())
-    {
-        return false;
-    }
-    true
-}
-
-/// Global updater toast: matches the reference UI's `UpdateToast` placement and keeps the
-/// downloading/ready states visible until they resolve. Automatic checks stay
-/// quiet: no empty spinner while checking, no "up to date" toast.
-fn update_toast(s: &ShellState, w: f32, h: f32, bottom_inset: f32) -> Option<El> {
-    let update = &s.settings.update;
-    if matches!(update.phase, UpdatePhase::Idle | UpdatePhase::Unsupported) {
-        return None;
-    }
-    if update.message.trim().is_empty() {
-        return None;
-    }
-    if !update.manual && matches!(update.phase, UpdatePhase::Checking | UpdatePhase::UpToDate) {
-        return None;
-    }
-    if update.phase == UpdatePhase::Ready
-        && !update.ready_version.is_empty()
-        && update.dismissed_version == update.ready_version
-    {
-        // "Later" keeps the ready build and the titlebar pill; only this
-        // offer hides until the titlebar asks for it again.
-        return None;
-    }
-    if matches!(update.phase, UpdatePhase::Error | UpdatePhase::UpToDate)
-        && update
-            .shown_at
-            .is_some_and(|at| crate::clock::now_millis().saturating_sub(at) > 6_000)
-    {
-        return None;
-    }
-    let tone = match update.phase {
-        UpdatePhase::Error => "#f87171",
-        UpdatePhase::UpToDate => "#a1a1aa",
-        _ => "#e4e4e7",
-    };
-    let width = 360.0_f32.min((w - 24.0).max(220.0));
-    let x = (w - width - 12.0).max(12.0);
-    let y = (h - 12.0 - 44.0 - bottom_inset).max(12.0);
-    let mut toast = row()
-        .key("update-toast")
-        .absolute(x, y)
-        .w(width)
-        .min_h(40.0)
-        .items_center()
-        .gap(9.0)
-        .px(12.0)
-        .py(9.0)
-        .radius(12.0)
-        .border(1.0, ink("#ffffff1a"))
-        .border_layout()
-        .fill(ink("#15151af2"))
-        .backdrop_blur(10.0)
-        .box_shadow(rune::Shadow {
-            x: 0.0,
-            y: 14.0,
-            blur: 36.0,
-            spread: 0.0,
-            color: ink("#00000073"),
-            inset: false,
-        })
-        .role("status")
-        .live_region(rune::LiveRegion::Polite);
-    let glyph = match update.phase {
-        UpdatePhase::Downloading => icon_refresh(13.0, ink(tone)),
-        UpdatePhase::UpToDate => crate::icons::circle_check(13.0, ink(tone)),
-        UpdatePhase::Error => crate::icons::triangle_alert(13.0, ink(tone)),
-        UpdatePhase::Ready => crate::icons::circle_check(13.0, ink("#86efac")),
-        _ => icon_refresh(13.0, ink(tone)),
-    };
-    if update.phase == UpdatePhase::Downloading {
-        toast = toast.child(
-            rune::el()
-                .size(13.0, 13.0)
-                .inert()
-                .looping(rune::LoopSpec::rotation(0.9))
-                .child(rune::el().size(13.0, 13.0).inert().shape(glyph)),
-        );
-    } else {
-        toast = toast.child(rune::el().size(13.0, 13.0).inert().shape(glyph));
-    }
-    let mut words = col().grow(1.0).min_w(0.0).gap(5.0).child(
-        text(update.message.clone())
-            .key("update-toast-message")
-            .w_full()
-            .font(rune::tok::TextStyle::new(11.5, 400.0))
-            .wrap()
-            .color(ink(tone)),
-    );
-    if update.phase == UpdatePhase::Downloading {
-        if let Some(progress) = update.progress {
-            words = words.child(
-                row()
-                    .key("update-toast-progress-track")
-                    .w_full()
-                    .h(3.0)
-                    .radius(1.5)
-                    .fill(ink("#ffffff14"))
-                    .child(
-                        rune::el()
-                            .key("update-toast-progress-fill")
-                            .w((width - 58.0) * progress.clamp(0.0, 1.0) as f32)
-                            .h(3.0)
-                            .radius(1.5)
-                            .fill(ink("#e4e4e7")),
-                    ),
-            );
-        }
-    }
-    toast = toast.child(words);
-    if update.phase == UpdatePhase::Ready {
-        let version = s
-            .settings
-            .update_restart_version()
-            .unwrap_or_default()
-            .to_string();
-        toast = toast
-            .child(
-                rune::el()
-                    .key("update-toast-later")
-                    .role("button")
-                    .focusable(true)
-                    .label("Later")
-                    .help("Restart later")
-                    .h(26.0)
-                    .px(8.0)
-                    .radius(7.0)
-                    .center()
-                    .hover(ink("#ffffff14"))
-                    .hover_group()
-                    .on_press(|s: &mut ShellState| s.settings.dismiss_update())
-                    .child(
-                        text("Later".to_string())
-                            .font(rune::tok::TextStyle::new(10.5, 500.0))
-                            .color(ink("#a1a1aa")),
-                    ),
-            )
-            .child(
-                rune::el()
-                    .key("update-toast-restart")
-                    .role("button")
-                    .focusable(true)
-                    .label("Restart now")
-                    .help("Restart now")
-                    .h(26.0)
-                    .px(9.0)
-                    .radius(7.0)
-                    .center()
-                    .fill(ink("#e4e4e7"))
-                    .hover(ink("#ffffff"))
-                    .hover_group()
-                    .on_press_tx(move |s: &mut ShellState, tx: &mut rune::Tx| {
-                        if !update_restart_safe(s) {
-                            s.settings.update.dismissed_version.clear();
-                            s.settings.update.message =
-                                "Finish the current run or send the draft before restarting."
-                                    .to_string();
-                            return;
-                        }
-                        if crate::updater::request_restart(&version).is_ok() {
-                            tx.quit();
-                        } else {
-                            s.settings.update.phase = UpdatePhase::Error;
-                            s.settings.update.message =
-                                "Could not prepare the restart. Check runtime/updater.log."
-                                    .to_string();
-                            s.settings.update.progress = None;
-                        }
-                    })
-                    .child(
-                        text("Restart".to_string())
-                            .font(rune::tok::TextStyle::new(10.5, 650.0))
-                            .color(ink("#0a0a0d")),
-                    ),
-            );
-    }
-    Some(toast)
 }
 
 /// Full-screen phone gate, shown when the server answered 401. The desktop
@@ -2921,8 +2684,8 @@ pub fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
         tx.wake_after(std::time::Duration::from_millis(250));
         changed = true;
     }
-    // A ready update waits for the person's Restart. `Later` leaves the
-    // staged build in `ready.json`; nothing auto-quits or auto-applies.
+    // A ready update waits for the person's titlebar Restart. The staged build
+    // stays in `ready.json`; nothing auto-quits or auto-applies.
     if let Some((workspace_id, chat_id)) = crate::cloud::take_panel_request() {
         s.cloud.workspace_id = workspace_id;
         s.cloud.chat_id = chat_id;
@@ -4602,7 +4365,7 @@ mod tests {
     }
 
     #[test]
-    fn update_toast_mounts_ready_and_downloading_states() {
+    fn update_pill_is_the_only_restart_offer() {
         let env = Env::new(true, 1.0);
         let mut state = ShellState::default();
         state.settings.update.phase = UpdatePhase::Ready;
@@ -4612,28 +4375,35 @@ mod tests {
         state.settings.update.message = "Stark 2.7.0 is ready.".to_string();
         let mut rt = Runtime::new(state, shell_view, (1280.0, 900.0), env);
         rt.frame(0.0);
-        assert!(rt.find("update-toast").is_some());
-        assert!(rt.find("update-toast-restart").is_some());
-        assert!(rt.find("update-toast-later").is_some());
         assert!(
             rt.find("shell-update-pill").is_some(),
-            "the titlebar keeps the offer after Later"
+            "the titlebar carries the only restart offer"
+        );
+        assert!(
+            rt.find("update-toast").is_none(),
+            "the bottom-right update toast is gone"
         );
 
-        // Later hides the toast but keeps the staged build and the titlebar pill.
-        let (x, y) = rt.find("update-toast-later").expect("Later button");
+        // The titlebar pill is a real button: a dev tree has no versioned
+        // install, so the restart handler reports that instead of silently
+        // doing nothing (the old draft/run guard blocked it).
+        let (x, y) = rt.find("shell-update-pill").expect("titlebar update pill");
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
-        for _ in 0..4 {
-            rt.frame(1.0 / 60.0);
-        }
-        assert_eq!(
-            rt.state.settings.update.dismissed_version, "2.7.0",
-            "Later records the dismissed offer"
+        rt.frame(0.0);
+        assert_eq!(rt.state.settings.update.phase, UpdatePhase::Error);
+        assert!(
+            rt.state
+                .settings
+                .update
+                .message
+                .contains("not a versioned install"),
+            "{}",
+            rt.state.settings.update.message
         );
-        assert!(rt.find("update-toast").is_none());
-        assert!(rt.find("shell-update-pill").is_some());
 
+        // Downloading is visible in Settings only; it never adds a floating
+        // bottom-right surface that can cover the composer.
         let env = Env::new(true, 1.0);
         let mut state = ShellState::default();
         state.settings.update.phase = UpdatePhase::Downloading;
@@ -4641,61 +4411,8 @@ mod tests {
         state.settings.update.progress = Some(0.4);
         let mut rt = Runtime::new(state, shell_view, (390.0, 844.0), env);
         rt.frame(0.0);
-        assert!(rt.find("update-toast").is_some());
-        assert!(rt.find("update-toast-progress-fill").is_some());
-        assert!(rt.find("update-toast-restart").is_none());
-
-        // Automatic checks stay quiet: an empty checking spinner never mounts,
-        // and an automatic "up to date" toast never lingers.
-        for (phase, message, manual) in [
-            (UpdatePhase::Checking, String::new(), false),
-            (
-                UpdatePhase::UpToDate,
-                "Stark is up to date.".to_string(),
-                false,
-            ),
-        ] {
-            let env = Env::new(true, 1.0);
-            let mut state = ShellState::default();
-            state.settings.update.phase = phase;
-            state.settings.update.message = message;
-            state.settings.update.manual = manual;
-            let mut rt = Runtime::new(state, shell_view, (1280.0, 900.0), env);
-            rt.frame(0.0);
-            assert!(
-                rt.find("update-toast").is_none(),
-                "automatic {phase:?} stays quiet"
-            );
-        }
-        // A manual check still shows its spinner.
-        let env = Env::new(true, 1.0);
-        let mut state = ShellState::default();
-        state.settings.update.phase = UpdatePhase::Checking;
-        state.settings.update.message = "Checking for updates…".to_string();
-        state.settings.update.manual = true;
-        let mut rt = Runtime::new(state, shell_view, (1280.0, 900.0), env);
-        rt.frame(0.0);
-        assert!(rt.find("update-toast").is_some());
-    }
-
-    #[test]
-    fn update_restart_waits_for_runs_and_drafts() {
-        let mut s = ShellState::default();
-        s.transcript.live = false;
-        s.personal.live = false;
-        for thread in s.canvas.sessions.threads.values_mut() {
-            thread.live = false;
-        }
-        assert!(update_restart_safe(&s));
-        s.transcript.edit.text = "half a message".to_string();
-        assert!(!update_restart_safe(&s));
-        s.transcript.edit.text.clear();
-        s.transcript.live = true;
-        assert!(!update_restart_safe(&s));
-        s.transcript.live = false;
-        let id = s.canvas.cards[0].id.clone();
-        s.canvas.thread_mut(&id).live = true;
-        assert!(!update_restart_safe(&s));
+        assert!(rt.find("shell-update-pill").is_none());
+        assert!(rt.find("update-toast").is_none());
     }
 
     #[test]

@@ -19,6 +19,11 @@ independently by its own static host or dev proxy.
 
 ## Rune client
 
+Core UI behavior is ported byte-identical from the vendored
+`vendor/opencode-rune` tree (see `vendor/VENDOR.md`); only Stark's visual design
+may differ. Stark-owned backend concepts (multi-agent runtime, tools/skills/MCP,
+cloud, group projects) are described below and in their own docs.
+
 | Crate | Responsibility |
 |---|---|
 | `stark-rune-app` | Shell, canvas, transcript, composer, settings, agents, cloud, group projects, voice |

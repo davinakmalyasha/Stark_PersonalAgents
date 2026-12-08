@@ -21,8 +21,12 @@ independently by its own static host or dev proxy.
 
 Core UI behavior is ported byte-identical from the vendored
 `vendor/opencode-rune` tree (see `vendor/VENDOR.md`); only Stark's visual design
-may differ. Stark-owned backend concepts (multi-agent runtime, tools/skills/MCP,
-cloud, group projects) are described below and in their own docs.
+(tokens, dark theme) may differ. Backend behavior and protocol (run lifecycle,
+stream/SSE, tool calling, shell/PTY, memory/context, codemode) follow the
+vendored `vendor/opencode` tree byte-identical. Stark-owned concepts are only:
+modular multi-level agents, island/live mode, cloud, and group projects —
+described below and in their own docs. Tools, skills, and MCP dispatch follow
+upstream; Stark adds only allowlists/policy around them.
 
 | Crate | Responsibility |
 |---|---|

@@ -26,8 +26,11 @@ reference is the vendored tree, not this document:
 
 - Core UI behavior (session timeline, subagents, composer, pickers, menus) is
   ported byte-identical from `vendor/opencode-rune` (`crates/session-view`,
-  `crates/opencode-ui`, `features/*`, `apps/desktop/src`). Only Stark's visual
-  design (tokens, dark theme) may differ.
+  `crates/opencode-ui`, `features/*`, `apps/desktop/src`). Backend behavior
+  (run lifecycle, stream, tool calling, shell, memory/context, codemode)
+  follows `vendor/opencode` byte-identical. Only Stark's visual design
+  (tokens, dark theme) and Stark-owned concepts (modular multi-level agents,
+  island/live mode, cloud, group projects) may differ.
 - The running-card ring is an inert full-size ring child whose `El::shader`
   WGSL draws the moving gradient from `u_rune.time`; the static
   `border_gradient` underneath is the CPU/shader-less fallback. The live-mode

@@ -19,33 +19,50 @@ Rune framework revs (must stay in lockstep):
 
 ## What follows upstream byte-identical
 
-- Session timeline: `vendor/opencode-rune/crates/session-view/src/timeline/*`
-  (`projection`, `turns`, `tail`, `working`, `activity`), virtual rows,
-  disclosure glides, scroll follower.
-- Subagents: `vendor/opencode-rune/features/subagents/*` (activity capsule,
-  running-work machine, drill panel) and
-  `crates/session-view/src/subagent_card.rs` (Running/Done/Failed/Steered).
-- Composer, pickers, prompts, menus: `apps/desktop/src/session/*`,
-  `apps/desktop/src/shell/*`, `crates/opencode-ui/*`, `crates/opencode-kit/*`.
-- Agent runtime protocol: `vendor/opencode-rune/crates/opencode-runtime/*`;
-  backend wire behavior follows `vendor/opencode` where it defines the
-  contract (`packages/opencode/src`).
+Behavior and protocol follow upstream; only Stark's visual design (tokens,
+dark theme) and the Stark-owned concepts below may differ. When upstream
+changes one of these, port the change; do not invent a Stark variant.
 
-When upstream changes one of these, port the change; do not invent a Stark
-variant. If a Stark adaptation is unavoidable, note it inline with
-`// DIVERGES FROM vendor/opencode-rune (<path>): <reason>` so the next pull
+- Run lifecycle / inbox: `vendor/opencode/packages/core/src/session/prompt.ts`,
+  `inbox.ts`, `execution.ts`, `run-coordinator.ts`, `session.ts`;
+  client `vendor/opencode-rune/apps/desktop/src/session/inbox/*`,
+  `session/events/*`, `session/pages/*`,
+  `crates/opencode-runtime/src/machines/*`.
+- Stream/SSE: `vendor/opencode/packages/server/src/event-feed.ts`,
+  `handlers/event.ts`, `core/src/session/event.ts`, `message-updater.ts`;
+  client `session/events/stream/*`, `events/incoming.ts`.
+- Tool calling + subagents: `vendor/opencode/packages/core/src/tool/*`,
+  `session/subagent-*.ts`, `stop-tree.ts`;
+  client `crates/session-view/src/tools/*`, `activity/*`, `subagent_card.rs`,
+  `features/subagents/*`, `features/inbox/*`.
+- Shell/PTY: `vendor/opencode` schema `shell/pty/persistent-pty`,
+  `server/src/handlers/shell|pty|persistent-pty*`;
+  client `crates/terminal/*` (`persistent_pty.rs`, `pty.rs`),
+  `features/subagents/src/shells/*`, `features/terminal-surface/*`.
+- Memory/context: `vendor/opencode/packages/core/src/session/context*.ts`,
+  `compaction*.ts`, `instructions*.ts`, `skill.ts`;
+  client `crates/session-view/src/compaction.rs`, `usage.rs`, `sources_chip.rs`.
+- Codemode: `vendor/opencode/packages/codemode/src/codemode/*` (tool contract,
+  snapshot/identity, step cap).
+- Session timeline/projection/composer/pickers/menus as listed before:
+  `crates/session-view/src/timeline/*`, `turns/*`, `working.rs`,
+  `run_state.rs`, `apps/desktop/src/session/*`, `apps/desktop/src/shell/*`.
+
+If a Stark adaptation is unavoidable, note it inline with
+`// DIVERGES FROM vendor/opencode(-rune) (<path>): <reason>` so the next pull
 can re-check it.
 
 ## What stays Stark-owned (concepts, not upstream code)
 
-- Multi-agent durable backend: orchestrator/workspace agents, mailbox, wake,
-  leases (`backend-rs/crates/stark-core`, `stark-server/src/durable_agents.rs`).
-- Modular agents: registry, custom agent JSON, capabilities
-  (`docs/agent-builder-api.md`).
-- Tools, skills, MCP dispatch and allowlists.
+- Modular multi-level agents: orchestrator/workspace agents, mailbox, wake,
+  leases, registry, custom agent JSON
+  (`backend-rs/crates/stark-core`, `stark-server/src/durable_agents.rs`,
+  `docs/agent-builder-api.md`).
+- Visual design: tokens, layout constants, dark theme.
+- Island / live mode: `desktop-rune/.../island.rs`, `presence.rs`, voice.
 - Cloud handoffs (`docs/cloud.md`) and group projects (`docs/group-projects.md`).
-- Chat run event contract (`docs/chat-event-contract.md`) where it extends
-  upstream for Stark's durable inbox/steer/queue.
+- Chat run event contract (`docs/chat-event-contract.md`) only where it
+  documents Stark's durable inbox/steer/queue transport of the upstream model.
 
 ## Updating (this is the "just pull" workflow)
 

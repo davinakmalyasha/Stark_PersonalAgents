@@ -79,6 +79,8 @@ mod provider_keys;
 #[cfg(feature = "rune-real")]
 mod rooms;
 #[cfg(feature = "rune-real")]
+mod run_driver;
+#[cfg(feature = "rune-real")]
 mod rune_canvas;
 #[cfg(feature = "rune-real")]
 mod rune_transcript;

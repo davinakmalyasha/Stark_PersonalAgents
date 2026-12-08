@@ -2194,15 +2194,6 @@ fn command_error(body: &Value, status: u16) -> String {
         .unwrap_or_else(|| format!("HTTP {status}"))
 }
 
-/// Recovery floor from the command: `after_seq` for a new run, `current_seq`
-/// for a 409. The live `server.connected.seq` is not a cursor: advancing to it
-/// would skip events emitted before `/events` subscribed.
-fn command_cursor(body: &Value) -> Option<u64> {
-    body.get("after_seq")
-        .or_else(|| body.get("current_seq"))
-        .and_then(Value::as_u64)
-}
-
 fn state_error_message(state: &Value) -> Option<String> {
     state
         .get("error")
@@ -2283,172 +2274,396 @@ fn drive_chat_run_native(
     req: crate::stream::RunRequest,
     tx: std::sync::mpsc::Sender<crate::stream::SseFrame>,
 ) {
+    use crate::run_driver::{RetryBudget, RunDriver};
     use crate::stream::SseFrame;
+    use stark_protocol::RecoveryEffect;
 
     let command_path = format!("/api/chats/{chat_id}/run");
+    let mut driver = RunDriver::new();
     let response = match post_run_command(host, port, chat_id, &command_path, &req) {
         Ok(response) => response,
         Err(message) => {
+            let _ = driver.refused(message.clone());
             let _ = tx.send(run_error_frame(message));
             return;
         }
     };
-    let mut cursor = match response.status {
-        202 => match command_cursor(&response.body) {
-            Some(seq) => seq,
-            None => {
-                let _ = tx.send(run_error_frame(
-                    "The run command did not return a durable cursor.",
-                ));
-                return;
-            }
-        },
+    // Admission is `CommandAccepted`; the 409 path keeps the legacy steer
+    // fallback for servers that predate `delivery`.
+    let admitted = match response.status {
+        202 => crate::run_driver::admission_parts(&response.body),
         409 => {
             if !crate::transport::post_steer(host, port, chat_id, &req.id, &req.prompt) {
-                let _ = tx.send(run_error_frame(command_error(
-                    &response.body,
-                    response.status,
-                )));
+                let message = command_error(&response.body, response.status);
+                let _ = driver.refused(message.clone());
+                let _ = tx.send(run_error_frame(message));
                 return;
             }
-            command_cursor(&response.body).unwrap_or(0)
+            crate::run_driver::admission_parts(&response.body)
         }
         status => {
-            let _ = tx.send(run_error_frame(command_error(&response.body, status)));
+            let message = command_error(&response.body, status);
+            let _ = driver.refused(message.clone());
+            let _ = tx.send(run_error_frame(message));
             return;
         }
     };
+    let Some((run_id, after_seq)) = admitted else {
+        let _ = tx.send(run_error_frame(
+            "The run command did not return a durable cursor.",
+        ));
+        return;
+    };
+    let _ = driver.accepted(&run_id, after_seq);
 
     let events_path = format!("/api/chats/{chat_id}/events");
     let state_path = format!("/api/state?chat_id={chat_id}");
     let active_path = format!("/api/runs/active?chat_id={chat_id}");
-    let mut attempts = 0u32;
+    let mut budget = RetryBudget::new(RUN_RECOVERY_ATTEMPTS);
 
+    // The machine owns the ordering (floor -> watermark -> durable catch-up
+    // -> deduped live handoff -> terminal reconciliation). This loop only
+    // executes its effects against the transport: catch-up first whenever one
+    // is outstanding, otherwise read live.
     loop {
-        let mut done = false;
-        let mut dead = false;
-        let mut on_event = |frame: SseFrame| -> bool {
-            if frame.event == "server.connected" {
-                let running = frame
-                    .data
-                    .get("running")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                if running {
-                    if let Ok(state) = crate::transport::get_json(host, port, &state_path) {
-                        if tx.send(SseFrame::new("state", state)).is_err() {
-                            dead = true;
-                            return false;
-                        }
-                    }
-                }
-                return true;
-            }
-            let terminal = frame.event == "done" || frame.event == "error";
-            let sent = tx.send(frame).is_ok();
-            done = terminal;
-            if !sent {
-                dead = true;
-            }
-            sent && !terminal
-        };
-        let result = crate::transport::get_sse(host, port, &events_path, &mut on_event);
-        if dead || done {
+        if driver.is_terminal() {
             return;
         }
-        if let Err(message) = result {
+        if driver.needs_catch_up()
+            && !recover_native(
+                host,
+                port,
+                chat_id,
+                &active_path,
+                &state_path,
+                &mut driver,
+                &tx,
+                &mut budget,
+            )
+        {
+            return;
+        }
+        if driver.is_terminal() {
+            return;
+        }
+        // One `/events` connection, matching upstream `event-feed.ts`: the
+        // `server.connected` frame first, then the same stream. Catch-up
+        // only happens on EOF (`stream_closed`), never by closing early.
+        let mut settled = false;
+        let mut dead = false;
+        let mut stream_error: Option<String> = None;
+        {
+            let mut on_event = |frame: SseFrame| -> bool {
+                if frame.event == "server.connected" {
+                    let _ = driver.connected(&frame);
+                    // Auxiliary snapshot, as before: totals while running.
+                    if frame
+                        .data
+                        .get("running")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        if let Ok(state) = crate::transport::get_json(host, port, &state_path) {
+                            if tx.send(SseFrame::new("state", state)).is_err() {
+                                dead = true;
+                                return false;
+                            }
+                        }
+                    }
+                    return true;
+                }
+                let (effects, apply) = driver.live(&frame);
+                if let Some(frame) = apply {
+                    if tx.send(frame).is_err() {
+                        dead = true;
+                        return false;
+                    }
+                }
+                if effects
+                    .iter()
+                    .any(|effect| matches!(effect, RecoveryEffect::Settle { .. }))
+                {
+                    settled = true;
+                    return false;
+                }
+                true
+            };
+            match crate::transport::get_sse(host, port, &events_path, &mut on_event) {
+                Ok(()) => {}
+                Err(message) => stream_error = Some(message),
+            }
+        }
+        if dead || settled || driver.is_terminal() {
+            return;
+        }
+        if let Some(message) = stream_error {
             if crate::transport::is_locked_error(&message) {
                 let _ = tx.send(run_error_frame(message));
                 return;
             }
+            // Any other EOF is not success: feed it to the machine and
+            // recover through the durable log at the top of the loop.
         }
+        let _ = driver.stream_closed();
+    }
+}
 
-        // EOF is not success. Confirm against the active-run source of truth.
-        let active = match crate::transport::get_json(host, port, &active_path) {
-            Ok(value) => Some(value),
-            Err(message) if crate::transport::is_locked_error(&message) => {
-                let _ = tx.send(run_error_frame(message));
-                return;
+/// One recovery pass for an outstanding catch-up: fast-path reconcile, then
+/// the durable fetch, then back to live. Returns false when the driver
+/// settled or failed and the caller must stop.
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+fn recover_native(
+    host: &str,
+    port: u16,
+    chat_id: &str,
+    active_path: &str,
+    state_path: &str,
+    driver: &mut crate::run_driver::RunDriver,
+    tx: &std::sync::mpsc::Sender<crate::stream::SseFrame>,
+    budget: &mut crate::run_driver::RetryBudget,
+) -> bool {
+    use crate::stream::SseFrame;
+
+    // Fast path, as before: a finished run settles without a replay.
+    if probe_settled_native(host, port, active_path, state_path, driver, tx) {
+        return false;
+    }
+    if !budget.take() {
+        let _ = tx.send(run_error_frame(
+            "Lost the run feed and could not confirm whether the run finished. Reopen the chat to refresh.",
+        ));
+        return false;
+    }
+    // Auxiliary snapshot before the replay, as before.
+    if let Ok(state) = crate::transport::get_json(host, port, state_path) {
+        if tx.send(SseFrame::new("state", state)).is_err() {
+            return false;
+        }
+    }
+    // Durable catch-up at the machine's cursor, then back to live.
+    let log_base = format!("/api/chats/{chat_id}/log");
+    if !catch_up_native(
+        host,
+        port,
+        &log_base,
+        state_path,
+        active_path,
+        driver,
+        tx,
+        budget,
+    ) {
+        return false;
+    }
+    std::thread::sleep(std::time::Duration::from_millis(RUN_RECOVERY_BASE_MS));
+    true
+}
+
+/// Reconcile a possibly-finished run without a replay: when the active-run
+/// probe says the chat is idle, settle from `/api/state`. Returns true when
+/// the driver settled and the caller must stop.
+#[cfg(not(target_arch = "wasm32"))]
+fn probe_settled_native(
+    host: &str,
+    port: u16,
+    active_path: &str,
+    state_path: &str,
+    driver: &mut crate::run_driver::RunDriver,
+    tx: &std::sync::mpsc::Sender<crate::stream::SseFrame>,
+) -> bool {
+    use crate::stream::SseFrame;
+
+    let active = match crate::transport::get_json(host, port, active_path) {
+        Ok(value) => Some(value),
+        Err(message) if crate::transport::is_locked_error(&message) => {
+            let _ = tx.send(run_error_frame(message));
+            return true;
+        }
+        Err(_) => None,
+    };
+    if active
+        .as_ref()
+        .and_then(|value| value.get("running").and_then(Value::as_bool))
+        != Some(false)
+    {
+        return false;
+    }
+    let Ok(state) = crate::transport::get_json(host, port, state_path) else {
+        let _ = tx.send(run_done_frame("complete"));
+        return true;
+    };
+    let had_error = state_error_message(&state).is_some();
+    let aborted = state_was_aborted(&state);
+    if tx.send(SseFrame::new("state", state)).is_err() {
+        return true;
+    }
+    if had_error {
+        return true;
+    }
+    let status = if aborted {
+        stark_protocol::RunStatus::Aborted
+    } else {
+        stark_protocol::RunStatus::Complete
+    };
+    let _ = driver.reconciled(status);
+    let _ = tx.send(run_done_frame(if aborted { "aborted" } else { "complete" }));
+    true
+}
+
+/// Durable catch-up: replay `/log` from the machine's cursor, apply the
+/// durable frames the machine keeps, drain the buffered live handoff, and
+/// reconcile when the machine asks for the final state. Returns false when
+/// the driver settled (terminal reached) and the caller must stop.
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+fn catch_up_native(
+    host: &str,
+    port: u16,
+    log_base: &str,
+    state_path: &str,
+    active_path: &str,
+    driver: &mut crate::run_driver::RunDriver,
+    tx: &std::sync::mpsc::Sender<crate::stream::SseFrame>,
+    budget: &mut crate::run_driver::RetryBudget,
+) -> bool {
+    use crate::stream::SseFrame;
+    use stark_protocol::RecoveryEffect;
+
+    // The cursor the machine asked for. `stream_closed` is a no-op in
+    // terminal states, in which case there is nothing to fetch.
+    if driver.is_terminal() {
+        return false;
+    }
+    // Drive strictly off the machine's effects: each step returns the next
+    // `FetchDurable` (or a terminal/reconcile effect).
+    let mut effects = driver.stream_closed();
+    loop {
+        if driver.is_terminal() {
+            return false;
+        }
+        let mut fetch_after: Option<u64> = None;
+        let mut need_reconcile = false;
+        for effect in &effects {
+            match effect {
+                RecoveryEffect::FetchDurable { after_seq } => fetch_after = Some(*after_seq),
+                RecoveryEffect::FetchState => need_reconcile = true,
+                RecoveryEffect::Settle { .. } => return false,
+                RecoveryEffect::Fail { message } => {
+                    let _ = tx.send(run_error_frame(message.clone()));
+                    return false;
+                }
+                _ => {}
             }
-            Err(_) => None,
+        }
+        if need_reconcile {
+            return !probe_settled_native(host, port, active_path, state_path, driver, tx);
+        }
+        let Some(after_seq) = fetch_after else {
+            // No fetch requested (e.g. duplicate close): back to live.
+            return true;
         };
-        if active
-            .as_ref()
-            .and_then(|value| value.get("running").and_then(Value::as_bool))
-            == Some(false)
-        {
-            if let Ok(state) = crate::transport::get_json(host, port, &state_path) {
-                let had_error = state_error_message(&state).is_some();
-                let aborted = state_was_aborted(&state);
-                if tx.send(SseFrame::new("state", state)).is_err() {
-                    return;
-                }
-                if had_error {
-                    return;
-                }
-                let _ = tx.send(run_done_frame(if aborted { "aborted" } else { "complete" }));
-            } else {
-                let _ = tx.send(run_done_frame("complete"));
-            }
-            return;
-        }
-
-        attempts += 1;
-        if attempts > RUN_RECOVERY_ATTEMPTS {
-            let _ = tx.send(run_error_frame(
-                "Lost the run feed and could not confirm whether the run finished. Reopen the chat to refresh.",
-            ));
-            return;
-        }
-        if let Ok(state) = crate::transport::get_json(host, port, &state_path) {
-            if tx.send(SseFrame::new("state", state)).is_err() {
-                return;
-            }
-        }
-
-        // Buffer the durable rebuild so a failed replay never replaces the
-        // live row with half a turn.
-        let log_path = format!("/api/chats/{chat_id}/log?after={cursor}&follow=1");
-        let mut replay = Vec::new();
+        // One replay pass. Frames the machine drops (already applied) are
+        // filtered by `durable_ui_frame` + `ApplyDurable`, so a reconnect
+        // never duplicates or loses a row and needs no `reset`.
+        let log_path = format!("{log_base}?after={after_seq}&follow=1");
         let mut synced = false;
-        let mut replay_cursor = cursor;
-        let mut on_log = |frame: SseFrame| -> bool {
-            if frame.event == "log.synced" {
-                if let Some(seq) = frame.seq {
-                    replay_cursor = replay_cursor.max(seq);
+        let mut stop = false;
+        let mut resync: Option<u64> = None;
+        {
+            let mut on_log = |frame: SseFrame| -> bool {
+                if frame.event == "log.synced" {
+                    let (synced_effects, ready) = driver.log_synced();
+                    for frame in ready {
+                        if tx.send(frame).is_err() {
+                            stop = true;
+                            return false;
+                        }
+                    }
+                    effects = synced_effects;
+                    synced = true;
+                    return false;
                 }
-                synced = true;
+                let step_effects = driver.durable(&frame);
+                let mut apply = false;
+                for effect in &step_effects {
+                    match effect {
+                        RecoveryEffect::ApplyDurable { .. } => apply = true,
+                        RecoveryEffect::Settle { status } => {
+                            // Terminal durable boundary: synthesise the done
+                            // frame the live feed would have carried.
+                            let done = match status {
+                                stark_protocol::RunStatus::Aborted => "aborted",
+                                stark_protocol::RunStatus::Error => "error",
+                                stark_protocol::RunStatus::Complete => "complete",
+                            };
+                            let _ = tx.send(run_done_frame(done));
+                            stop = true;
+                        }
+                        _ => {}
+                    }
+                }
+                effects = step_effects;
+                if stop {
+                    return false;
+                }
+                if apply {
+                    if let Some(frame) = crate::stream::durable_ui_frame(frame) {
+                        if tx.send(frame).is_err() {
+                            stop = true;
+                            return false;
+                        }
+                    }
+                }
+                true
+            };
+            let _ = crate::transport::get_sse(host, port, &log_path, &mut on_log);
+        }
+        if stop || driver.is_terminal() {
+            return false;
+        }
+        // Interpret the pass's terminal effects before looping.
+        let mut saw_fetch_state = false;
+        let mut saw_settle = false;
+        for effect in &effects {
+            match effect {
+                RecoveryEffect::FetchState => saw_fetch_state = true,
+                RecoveryEffect::Settle { .. } => saw_settle = true,
+                RecoveryEffect::FetchDurable { after_seq } => resync = Some(*after_seq),
+                RecoveryEffect::Fail { message } => {
+                    let _ = tx.send(run_error_frame(message.clone()));
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        if saw_settle {
+            return false;
+        }
+        if saw_fetch_state {
+            return !probe_settled_native(host, port, active_path, state_path, driver, tx);
+        }
+        if let Some(after_seq) = resync {
+            if !budget.take() {
+                let _ = tx.send(run_error_frame(
+                    "Lost the run feed and could not confirm whether the run finished. Reopen the chat to refresh.",
+                ));
                 return false;
             }
-            if let Some(seq) = frame.seq {
-                replay_cursor = replay_cursor.max(seq);
-            }
-            if let Some(frame) = crate::stream::durable_ui_frame(frame) {
-                replay.push(frame);
-            }
-            true
-        };
-        let _ = crate::transport::get_sse(host, port, &log_path, &mut on_log);
-        if !synced {
-            std::thread::sleep(std::time::Duration::from_millis(
-                RUN_RECOVERY_BASE_MS * u64::from(attempts.min(8)),
-            ));
+            effects = vec![RecoveryEffect::FetchDurable { after_seq }];
             continue;
         }
-
-        cursor = replay_cursor;
-        if tx
-            .send(SseFrame::new("delta", serde_json::json!({"kind": "reset"})))
-            .is_err()
-        {
-            return;
-        }
-        for frame in replay {
-            if tx.send(frame).is_err() {
-                return;
+        if !synced {
+            if !budget.take() {
+                let _ = tx.send(run_error_frame(
+                    "Lost the run feed and could not confirm whether the run finished. Reopen the chat to refresh.",
+                ));
+                return false;
             }
+            std::thread::sleep(std::time::Duration::from_millis(RUN_RECOVERY_BASE_MS * 2));
+            effects = driver.stream_closed();
+            continue;
         }
-        std::thread::sleep(std::time::Duration::from_millis(RUN_RECOVERY_BASE_MS));
+        return true;
     }
 }
 
@@ -2462,125 +2677,118 @@ fn drive_attach_native(
     chat_id: String,
     tx: std::sync::mpsc::Sender<crate::stream::SseFrame>,
 ) {
+    use crate::run_driver::{RetryBudget, RunDriver};
     use crate::stream::SseFrame;
+    use stark_protocol::RecoveryEffect;
+
     let events_path = format!("/api/chats/{chat_id}/events");
     let state_path = format!("/api/state?chat_id={chat_id}");
     let active_path = format!("/api/runs/active?chat_id={chat_id}");
-    let mut cursor = 0u64;
-    let mut attempts = 0u32;
+    let mut driver = RunDriver::new();
+    let mut budget = RetryBudget::new(RUN_RECOVERY_ATTEMPTS);
+
+    // No admission: the run started elsewhere. The first `server.connected`
+    // synthesises `CommandAccepted` (run id + watermark as floor), then the
+    // loop is the same machine-driven pump as `drive_chat_run_native`.
+    // History is already loaded, so the floor only bounds new frames.
     loop {
-        let mut done = false;
+        if driver.is_terminal() {
+            return;
+        }
+        if driver.needs_catch_up()
+            && !recover_native(
+                &host,
+                port,
+                &chat_id,
+                &active_path,
+                &state_path,
+                &mut driver,
+                &tx,
+                &mut budget,
+            )
+        {
+            return;
+        }
+        if driver.is_terminal() {
+            return;
+        }
+        let mut settled = false;
         let mut dead = false;
-        let mut on_event = |frame: SseFrame| -> bool {
-            if frame.event == "server.connected" {
-                if let Some(seq) = frame.data.get("seq").and_then(Value::as_u64) {
-                    cursor = cursor.max(seq);
-                }
-                let running = frame
-                    .data
-                    .get("running")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                if !running {
-                    if let Ok(state) = crate::transport::get_json(&host, port, &state_path) {
-                        let _ = tx.send(SseFrame::new("state", state));
+        let mut stream_error: Option<String> = None;
+        {
+            let mut on_event = |frame: SseFrame| -> bool {
+                if frame.event == "server.connected" {
+                    if driver.is_connecting() {
+                        // Synthesise admission from the watermark frame.
+                        let (seq, _) = crate::run_driver::connected_parts(&frame);
+                        let run_id = crate::run_driver::connected_run_id(&frame)
+                            .unwrap_or_else(|| chat_id.clone());
+                        let _ = driver.accepted(&run_id, seq);
                     }
-                    let _ = tx.send(run_done_frame("complete"));
-                    done = true;
-                    return false;
+                    let _ = driver.connected(&frame);
+                    let running = frame
+                        .data
+                        .get("running")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if running {
+                        if let Ok(state) = crate::transport::get_json(&host, port, &state_path) {
+                            if tx.send(SseFrame::new("state", state)).is_err() {
+                                dead = true;
+                                return false;
+                            }
+                        }
+                    }
+                    return true;
                 }
-                if let Ok(state) = crate::transport::get_json(&host, port, &state_path) {
-                    if tx.send(SseFrame::new("state", state)).is_err() {
+                // Frames before admission (history race) are ignored: the
+                // REST history already covers them.
+                if driver.is_connecting() {
+                    return true;
+                }
+                let (effects, apply) = driver.live(&frame);
+                if let Some(frame) = apply {
+                    if tx.send(frame).is_err() {
                         dead = true;
                         return false;
                     }
                 }
-                return true;
+                if effects
+                    .iter()
+                    .any(|effect| matches!(effect, RecoveryEffect::Settle { .. }))
+                {
+                    settled = true;
+                    return false;
+                }
+                true
+            };
+            match crate::transport::get_sse(&host, port, &events_path, &mut on_event) {
+                Ok(()) => {}
+                Err(message) => stream_error = Some(message),
             }
-            let terminal = frame.event == "done" || frame.event == "error";
-            let sent = tx.send(frame).is_ok();
-            done = terminal;
-            if !sent {
-                dead = true;
-            }
-            sent && !terminal
-        };
-        let result = crate::transport::get_sse(&host, port, &events_path, &mut on_event);
-        if dead || done {
+        }
+        if dead || settled || driver.is_terminal() {
             return;
         }
-        if let Err(message) = result {
+        if let Some(message) = stream_error {
             if crate::transport::is_locked_error(&message) {
                 let _ = tx.send(run_error_frame(message));
                 return;
             }
         }
-        let active = crate::transport::get_json(&host, port, &active_path).ok();
-        if active
-            .as_ref()
-            .and_then(|value| value.get("running").and_then(Value::as_bool))
-            == Some(false)
-        {
-            if let Ok(state) = crate::transport::get_json(&host, port, &state_path) {
-                let had_error = state_error_message(&state).is_some();
-                let aborted = state_was_aborted(&state);
-                if tx.send(SseFrame::new("state", state)).is_err() {
-                    return;
-                }
-                if had_error {
-                    return;
-                }
-                let _ = tx.send(run_done_frame(if aborted { "aborted" } else { "complete" }));
-            }
-            return;
-        }
-        attempts += 1;
-        if attempts > RUN_RECOVERY_ATTEMPTS {
-            let _ = tx.send(run_error_frame(
-                "Lost the run feed and could not confirm whether the run finished. Reopen the chat to refresh.",
-            ));
-            return;
-        }
-        let log_path = format!("/api/chats/{chat_id}/log?after={cursor}&follow=1");
-        let mut replay = Vec::new();
-        let mut synced = false;
-        let mut replay_cursor = cursor;
-        let mut on_log = |frame: SseFrame| -> bool {
-            if frame.event == "log.synced" {
-                if let Some(seq) = frame.seq {
-                    replay_cursor = replay_cursor.max(seq);
-                }
-                synced = true;
-                return false;
-            }
-            if let Some(seq) = frame.seq {
-                replay_cursor = replay_cursor.max(seq);
-            }
-            if let Some(frame) = crate::stream::durable_ui_frame(frame) {
-                replay.push(frame);
-            }
-            true
-        };
-        let _ = crate::transport::get_sse(&host, port, &log_path, &mut on_log);
-        if !synced {
-            std::thread::sleep(std::time::Duration::from_millis(
-                RUN_RECOVERY_BASE_MS * u64::from(attempts.min(8)),
-            ));
-            continue;
-        }
-        cursor = replay_cursor;
-        if tx
-            .send(SseFrame::new("delta", serde_json::json!({"kind": "reset"})))
-            .is_err()
-        {
-            return;
-        }
-        for frame in replay {
-            if tx.send(frame).is_err() {
+        // A follower with no admission yet has no cursor: reopen and wait
+        // for the watermark instead of fetching from zero.
+        if driver.is_connecting() {
+            if !budget.take() {
+                let _ = tx.send(run_error_frame(
+                    "Lost the run feed and could not confirm whether the run finished. Reopen the chat to refresh.",
+                ));
                 return;
             }
+            std::thread::sleep(std::time::Duration::from_millis(RUN_RECOVERY_BASE_MS));
+            continue;
         }
-        std::thread::sleep(std::time::Duration::from_millis(RUN_RECOVERY_BASE_MS));
+        let _ = driver.stream_closed();
     }
 }
 
@@ -2601,9 +2809,12 @@ async fn drive_chat_run_wasm(
     chat_id: String,
     tx: std::sync::mpsc::Sender<crate::stream::SseFrame>,
 ) {
+    use crate::run_driver::{RetryBudget, RunDriver};
     use crate::stream::SseFrame;
+    use stark_protocol::RecoveryEffect;
 
     let command_path = format!("/api/chats/{chat_id}/run");
+    let mut driver = RunDriver::new();
     let response = match crate::transport::fetch_send_status(
         "POST",
         &command_path,
@@ -2613,52 +2824,73 @@ async fn drive_chat_run_wasm(
     {
         Ok(response) => response,
         Err(message) => {
+            let _ = driver.refused(message.clone());
             let _ = tx.send(run_error_frame(message));
             return;
         }
     };
-    let mut cursor = match response.status {
-        202 => match command_cursor(&response.body) {
-            Some(seq) => seq,
-            None => {
-                let _ = tx.send(run_error_frame(
-                    "The run command did not return a durable cursor.",
-                ));
-                return;
-            }
-        },
+    let admitted = match response.status {
+        202 => crate::run_driver::admission_parts(&response.body),
         409 => {
             if !crate::transport::fetch_steer(&chat_id, &req.id, &req.prompt).await {
-                let _ = tx.send(run_error_frame(command_error(
-                    &response.body,
-                    response.status,
-                )));
+                let message = command_error(&response.body, response.status);
+                let _ = driver.refused(message.clone());
+                let _ = tx.send(run_error_frame(message));
                 return;
             }
-            command_cursor(&response.body).unwrap_or(0)
+            crate::run_driver::admission_parts(&response.body)
         }
         status => {
-            let _ = tx.send(run_error_frame(command_error(&response.body, status)));
+            let message = command_error(&response.body, status);
+            let _ = driver.refused(message.clone());
+            let _ = tx.send(run_error_frame(message));
             return;
         }
     };
+    let Some((run_id, after_seq)) = admitted else {
+        let _ = tx.send(run_error_frame(
+            "The run command did not return a durable cursor.",
+        ));
+        return;
+    };
+    let _ = driver.accepted(&run_id, after_seq);
 
     let events_path = format!("/api/chats/{chat_id}/events");
     let state_path = format!("/api/state?chat_id={chat_id}");
     let active_path = format!("/api/runs/active?chat_id={chat_id}");
-    let mut attempts = 0u32;
+    let mut budget = RetryBudget::new(RUN_RECOVERY_ATTEMPTS);
 
     loop {
-        let mut done = false;
+        if driver.is_terminal() {
+            return;
+        }
+        if driver.needs_catch_up()
+            && !recover_wasm(
+                &chat_id,
+                &active_path,
+                &state_path,
+                &mut driver,
+                &tx,
+                &mut budget,
+            )
+            .await
+        {
+            return;
+        }
+        if driver.is_terminal() {
+            return;
+        }
+        let mut settled = false;
         let mut dead = false;
         let mut on_event = |frame: SseFrame| -> bool {
             if frame.event == "server.connected" {
-                let running = frame
+                let _ = driver.connected(&frame);
+                if frame
                     .data
                     .get("running")
                     .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                if running {
+                    .unwrap_or(false)
+                {
                     let tx = tx.clone();
                     let state_path = state_path.clone();
                     wasm_bindgen_futures::spawn_local(async move {
@@ -2669,19 +2901,27 @@ async fn drive_chat_run_wasm(
                 }
                 return true;
             }
-            let terminal = frame.event == "done" || frame.event == "error";
-            let sent = tx.send(frame).is_ok();
-            done = terminal;
-            if !sent {
-                dead = true;
+            let (effects, apply) = driver.live(&frame);
+            if let Some(frame) = apply {
+                if tx.send(frame).is_err() {
+                    dead = true;
+                    return false;
+                }
             }
-            sent && !terminal
+            if effects
+                .iter()
+                .any(|effect| matches!(effect, RecoveryEffect::Settle { .. }))
+            {
+                settled = true;
+                return false;
+            }
+            true
         };
         let result = match crate::transport::open_sse(&events_path).await {
             Ok(response) => crate::transport::read_sse(response, &mut on_event).await,
             Err(message) => Err(message),
         };
-        if dead || done {
+        if dead || settled || driver.is_terminal() {
             return;
         }
         if let Err(message) = result {
@@ -2689,94 +2929,236 @@ async fn drive_chat_run_wasm(
                 let _ = tx.send(run_error_frame(message));
                 return;
             }
+            // Any other EOF is not success: feed it to the machine and
+            // recover through the durable log at the top of the loop.
         }
+        let _ = driver.stream_closed();
+    }
+}
 
-        let active = match crate::transport::fetch_json(&active_path).await {
-            Ok(value) => Some(value),
-            Err(message) if crate::transport::is_locked_error(&message) => {
-                let _ = tx.send(run_error_frame(message));
-                return;
+/// Wasm twin of [`recover_native`].
+#[cfg(target_arch = "wasm32")]
+async fn recover_wasm(
+    chat_id: &str,
+    active_path: &str,
+    state_path: &str,
+    driver: &mut crate::run_driver::RunDriver,
+    tx: &std::sync::mpsc::Sender<crate::stream::SseFrame>,
+    budget: &mut crate::run_driver::RetryBudget,
+) -> bool {
+    use crate::stream::SseFrame;
+
+    if probe_settled_wasm(active_path, state_path, driver, tx).await {
+        return false;
+    }
+    if !budget.take() {
+        let _ = tx.send(run_error_frame(
+            "Lost the run feed and could not confirm whether the run finished. Reopen the chat to refresh.",
+        ));
+        return false;
+    }
+    if let Ok(state) = crate::transport::fetch_json(state_path).await {
+        if tx.send(SseFrame::new("state", state)).is_err() {
+            return false;
+        }
+    }
+    let log_base = format!("/api/chats/{chat_id}/log");
+    if !catch_up_wasm(&log_base, state_path, active_path, driver, tx, budget).await {
+        return false;
+    }
+    sleep_ms(RUN_RECOVERY_BASE_MS as i32).await;
+    true
+}
+
+/// Wasm twin of [`probe_settled_native`].
+#[cfg(target_arch = "wasm32")]
+async fn probe_settled_wasm(
+    active_path: &str,
+    state_path: &str,
+    driver: &mut crate::run_driver::RunDriver,
+    tx: &std::sync::mpsc::Sender<crate::stream::SseFrame>,
+) -> bool {
+    use crate::stream::SseFrame;
+
+    let active = match crate::transport::fetch_json(active_path).await {
+        Ok(value) => Some(value),
+        Err(message) if crate::transport::is_locked_error(&message) => {
+            let _ = tx.send(run_error_frame(message));
+            return true;
+        }
+        Err(_) => None,
+    };
+    if active
+        .as_ref()
+        .and_then(|value| value.get("running").and_then(Value::as_bool))
+        != Some(false)
+    {
+        return false;
+    }
+    let Ok(state) = crate::transport::fetch_json(state_path).await else {
+        let _ = tx.send(run_done_frame("complete"));
+        return true;
+    };
+    let had_error = state_error_message(&state).is_some();
+    let aborted = state_was_aborted(&state);
+    if tx.send(SseFrame::new("state", state)).is_err() {
+        return true;
+    }
+    if had_error {
+        return true;
+    }
+    let status = if aborted {
+        stark_protocol::RunStatus::Aborted
+    } else {
+        stark_protocol::RunStatus::Complete
+    };
+    let _ = driver.reconciled(status);
+    let _ = tx.send(run_done_frame(if aborted { "aborted" } else { "complete" }));
+    true
+}
+
+/// Wasm twin of [`catch_up_native`].
+#[cfg(target_arch = "wasm32")]
+async fn catch_up_wasm(
+    log_base: &str,
+    state_path: &str,
+    active_path: &str,
+    driver: &mut crate::run_driver::RunDriver,
+    tx: &std::sync::mpsc::Sender<crate::stream::SseFrame>,
+    budget: &mut crate::run_driver::RetryBudget,
+) -> bool {
+    use crate::stream::SseFrame;
+    use stark_protocol::RecoveryEffect;
+
+    if driver.is_terminal() {
+        return false;
+    }
+    let mut effects = driver.stream_closed();
+    loop {
+        if driver.is_terminal() {
+            return false;
+        }
+        let mut fetch_after: Option<u64> = None;
+        let mut need_reconcile = false;
+        for effect in &effects {
+            match effect {
+                RecoveryEffect::FetchDurable { after_seq } => fetch_after = Some(*after_seq),
+                RecoveryEffect::FetchState => need_reconcile = true,
+                RecoveryEffect::Settle { .. } => return false,
+                RecoveryEffect::Fail { message } => {
+                    let _ = tx.send(run_error_frame(message.clone()));
+                    return false;
+                }
+                _ => {}
             }
-            Err(_) => None,
+        }
+        if need_reconcile {
+            return !probe_settled_wasm(active_path, state_path, driver, tx).await;
+        }
+        let Some(after_seq) = fetch_after else {
+            return true;
         };
-        if active
-            .as_ref()
-            .and_then(|value| value.get("running").and_then(Value::as_bool))
-            == Some(false)
-        {
-            if let Ok(state) = crate::transport::fetch_json(&state_path).await {
-                let had_error = state_error_message(&state).is_some();
-                let aborted = state_was_aborted(&state);
-                if tx.send(SseFrame::new("state", state)).is_err() {
-                    return;
-                }
-                if had_error {
-                    return;
-                }
-                let _ = tx.send(run_done_frame(if aborted { "aborted" } else { "complete" }));
-            } else {
-                let _ = tx.send(run_done_frame("complete"));
-            }
-            return;
-        }
-
-        attempts += 1;
-        if attempts > RUN_RECOVERY_ATTEMPTS {
-            let _ = tx.send(run_error_frame(
-                "Lost the run feed and could not confirm whether the run finished. Reopen the chat to refresh.",
-            ));
-            return;
-        }
-        if let Ok(state) = crate::transport::fetch_json(&state_path).await {
-            if tx.send(SseFrame::new("state", state)).is_err() {
-                return;
-            }
-        }
-
-        let log_path = format!("/api/chats/{chat_id}/log?after={cursor}&follow=1");
-        let mut replay = Vec::new();
+        let log_path = format!("{log_base}?after={after_seq}&follow=1");
         let mut synced = false;
-        let mut replay_cursor = cursor;
-        let mut on_log = |frame: SseFrame| -> bool {
-            if frame.event == "log.synced" {
-                if let Some(seq) = frame.seq {
-                    replay_cursor = replay_cursor.max(seq);
+        let mut stop = false;
+        let mut resync: Option<u64> = None;
+        {
+            let mut on_log = |frame: SseFrame| -> bool {
+                if frame.event == "log.synced" {
+                    let (synced_effects, ready) = driver.log_synced();
+                    for frame in ready {
+                        if tx.send(frame).is_err() {
+                            stop = true;
+                            return false;
+                        }
+                    }
+                    effects = synced_effects;
+                    synced = true;
+                    return false;
                 }
-                synced = true;
+                let step_effects = driver.durable(&frame);
+                let mut apply = false;
+                for effect in &step_effects {
+                    match effect {
+                        RecoveryEffect::ApplyDurable { .. } => apply = true,
+                        RecoveryEffect::Settle { status } => {
+                            let done = match status {
+                                stark_protocol::RunStatus::Aborted => "aborted",
+                                stark_protocol::RunStatus::Error => "error",
+                                stark_protocol::RunStatus::Complete => "complete",
+                            };
+                            let _ = tx.send(run_done_frame(done));
+                            stop = true;
+                        }
+                        _ => {}
+                    }
+                }
+                effects = step_effects;
+                if stop {
+                    return false;
+                }
+                if apply {
+                    if let Some(frame) = crate::stream::durable_ui_frame(frame) {
+                        if tx.send(frame).is_err() {
+                            stop = true;
+                            return false;
+                        }
+                    }
+                }
+                true
+            };
+            match crate::transport::open_sse(&log_path).await {
+                Ok(response) => {
+                    let _ = crate::transport::read_sse(response, &mut on_log).await;
+                }
+                Err(_) => {}
+            }
+        }
+        if stop || driver.is_terminal() {
+            return false;
+        }
+        let mut saw_fetch_state = false;
+        let mut saw_settle = false;
+        for effect in &effects {
+            match effect {
+                RecoveryEffect::FetchState => saw_fetch_state = true,
+                RecoveryEffect::Settle { .. } => saw_settle = true,
+                RecoveryEffect::FetchDurable { after_seq } => resync = Some(*after_seq),
+                RecoveryEffect::Fail { message } => {
+                    let _ = tx.send(run_error_frame(message.clone()));
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        if saw_settle {
+            return false;
+        }
+        if saw_fetch_state {
+            return !probe_settled_wasm(active_path, state_path, driver, tx).await;
+        }
+        if let Some(after_seq) = resync {
+            if !budget.take() {
+                let _ = tx.send(run_error_frame(
+                    "Lost the run feed and could not confirm whether the run finished. Reopen the chat to refresh.",
+                ));
                 return false;
             }
-            if let Some(seq) = frame.seq {
-                replay_cursor = replay_cursor.max(seq);
-            }
-            if let Some(frame) = crate::stream::durable_ui_frame(frame) {
-                replay.push(frame);
-            }
-            true
-        };
-        match crate::transport::open_sse(&log_path).await {
-            Ok(response) => {
-                let _ = crate::transport::read_sse(response, &mut on_log).await;
-            }
-            Err(_) => {}
-        }
-        if !synced {
-            sleep_ms((RUN_RECOVERY_BASE_MS * u64::from(attempts.min(8))) as i32).await;
+            effects = vec![RecoveryEffect::FetchDurable { after_seq }];
             continue;
         }
-
-        cursor = replay_cursor;
-        if tx
-            .send(SseFrame::new("delta", serde_json::json!({"kind": "reset"})))
-            .is_err()
-        {
-            return;
-        }
-        for frame in replay {
-            if tx.send(frame).is_err() {
-                return;
+        if !synced {
+            if !budget.take() {
+                let _ = tx.send(run_error_frame(
+                    "Lost the run feed and could not confirm whether the run finished. Reopen the chat to refresh.",
+                ));
+                return false;
             }
+            sleep_ms((RUN_RECOVERY_BASE_MS * 2) as i32).await;
+            effects = driver.stream_closed();
+            continue;
         }
-        sleep_ms(RUN_RECOVERY_BASE_MS as i32).await;
+        return true;
     }
 }
 
@@ -10571,6 +10953,12 @@ mod tests {
             let handler = std::sync::Arc::new(handler);
             let thread_stop = stop.clone();
             let thread_requests = requests.clone();
+            // Thread-per-connection, like the real server: a single-threaded
+            // accept loop starved the driver threads under parallel test load
+            // (each connection waited for every earlier one), which surfaced
+            // as spurious `error` frames. Accept stays non-blocking + polling
+            // so Drop can stop it; workers are detached (responses are
+            // immediate, so nothing outlives the test by more than a flush).
             let handle = std::thread::spawn(move || {
                 while !thread_stop.load(Ordering::Relaxed) {
                     let (mut sock, _) = match listener.accept() {
@@ -10581,55 +10969,59 @@ mod tests {
                         }
                         Err(_) => break,
                     };
-                    let mut reader = BufReader::new(sock.try_clone().unwrap());
-                    let mut request_line = String::new();
-                    if reader.read_line(&mut request_line).is_err() {
-                        continue;
-                    }
-                    let method = request_line
-                        .split_whitespace()
-                        .next()
-                        .unwrap_or_default()
-                        .to_string();
-                    let path = request_line
-                        .split_whitespace()
-                        .nth(1)
-                        .unwrap_or_default()
-                        .to_string();
-                    let mut content_len = 0usize;
-                    loop {
-                        let mut line = String::new();
-                        if reader.read_line(&mut line).is_err() {
-                            break;
+                    let handler = handler.clone();
+                    let thread_requests = thread_requests.clone();
+                    std::thread::spawn(move || {
+                        let mut reader = BufReader::new(sock.try_clone().unwrap());
+                        let mut request_line = String::new();
+                        if reader.read_line(&mut request_line).is_err() {
+                            return;
                         }
-                        let line = line.trim();
-                        if line.is_empty() {
-                            break;
+                        let method = request_line
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or_default()
+                            .to_string();
+                        let path = request_line
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap_or_default()
+                            .to_string();
+                        let mut content_len = 0usize;
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).is_err() {
+                                break;
+                            }
+                            let line = line.trim();
+                            if line.is_empty() {
+                                break;
+                            }
+                            if let Some(value) = line.strip_prefix("Content-Length:") {
+                                content_len = value.trim().parse().unwrap_or(0);
+                            }
                         }
-                        if let Some(value) = line.strip_prefix("Content-Length:") {
-                            content_len = value.trim().parse().unwrap_or(0);
-                        }
-                    }
-                    let mut body = vec![0u8; content_len];
-                    let _ = reader.read_exact(&mut body);
-                    thread_requests
-                        .lock()
-                        .unwrap()
-                        .push(format!("{method} {path}"));
-                    let (status, response_body) =
-                        handler(&method, &path, &String::from_utf8_lossy(&body));
-                    let reason = match status {
-                        200 => "OK",
-                        202 => "Accepted",
-                        409 => "Conflict",
-                        _ => "Error",
-                    };
-                    let head = format!(
-                        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        response_body.len()
-                    );
-                    let _ = sock.write_all(head.as_bytes());
-                    let _ = sock.write_all(response_body.as_bytes());
+                        let mut body = vec![0u8; content_len];
+                        let _ = reader.read_exact(&mut body);
+                        thread_requests
+                            .lock()
+                            .unwrap()
+                            .push(format!("{method} {path}"));
+                        let (status, response_body) =
+                            handler(&method, &path, &String::from_utf8_lossy(&body));
+                        let reason = match status {
+                            200 => "OK",
+                            202 => "Accepted",
+                            409 => "Conflict",
+                            _ => "Error",
+                        };
+                        let head = format!(
+                            "HTTP/1.1 {status} {reason}\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            response_body.len()
+                        );
+                        let _ = sock.write_all(head.as_bytes());
+                        let _ = sock.write_all(response_body.as_bytes());
+                    });
                 }
             });
             Self {
@@ -10723,12 +11115,16 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         drive_chat_run_native("127.0.0.1", server.port, "c1", run_request("hello"), tx);
         let frames: Vec<_> = rx.try_iter().collect();
+        // Machine-ordered recovery: the durable snapshot applies directly onto
+        // the live row — no `reset` wipe first, so a reconnect never flashes
+        // the turn away. A duplicate live copy would be dropped by the
+        // machine's cursor instead of rendered twice.
         assert!(
-            frames
+            !frames
                 .iter()
                 .any(|frame| frame.event == "delta"
                     && frame.data["kind"] == serde_json::json!("reset")),
-            "{frames:?}"
+            "recovery must not wipe the live row: {frames:?}"
         );
         assert!(
             frames.iter().any(|frame| frame.event == "delta"
@@ -10831,6 +11227,12 @@ mod tests {
             ("GET", p) if p.starts_with("/api/state") => {
                 (200, r#"{"active_node":"agent","outputs":{}}"#.to_string())
             }
+            // A steered-onto live run still does the handshake catch-up; the
+            // production log always answers (here: nothing new, just synced).
+            ("GET", p) if p.starts_with("/api/chats/c1/log") => (
+                200,
+                "data: {\"type\":\"log.synced\",\"aggregateID\":\"c1\",\"seq\":9}\n\n".to_string(),
+            ),
             _ => (404, "{}".to_string()),
         }
         });

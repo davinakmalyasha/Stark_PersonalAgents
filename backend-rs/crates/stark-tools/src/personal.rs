@@ -924,22 +924,22 @@ mod tests {
     async fn food_and_training_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = context(dir.path());
+        // Dates derive from `days_ago` so the round-trip stays inside the
+        // summary window no matter when the test runs (a fixed 2026-11-08
+        // fell out of the 30-day window on 2026-12-09).
+        let today = days_ago(0);
         let food = personal_os(
             &ctx,
-            &json!({"action": "food_log", "name": "Oatmeal", "calories": 450, "date": "2026-11-08"}),
+            &json!({"action": "food_log", "name": "Oatmeal", "calories": 450, "date": today}),
         )
         .await;
         assert!(!food.is_error, "{}", food.content);
-        let summary = personal_os(
-            &ctx,
-            &json!({"action": "food_summary", "date": "2026-11-08"}),
-        )
-        .await;
+        let summary = personal_os(&ctx, &json!({"action": "food_summary", "date": today})).await;
         assert!(summary.content.contains("450"), "{}", summary.content);
         assert!(summary.content.contains("Oatmeal"), "{}", summary.content);
         let training = personal_os(
             &ctx,
-            &json!({"action": "training_log", "activity": "Run", "minutes": 30, "date": "2026-11-08"}),
+            &json!({"action": "training_log", "activity": "Run", "minutes": 30, "date": today}),
         )
         .await;
         assert!(!training.is_error, "{}", training.content);

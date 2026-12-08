@@ -14,34 +14,28 @@ Pinned upstream revision:
 a990f2b9ad5f2644a9b69ee7c245f4829a0343c5
 ```
 
-(Rune `dev` head; opencode-rune pins `8a2083a05b177897bef3935a90715001347b291a`,
-15 commits behind. Was `3592b1e33c4ffd62162c47ad71128a3109956df9`, 788 commits
-behind this rev.)
+Pin table and update workflow live in [`vendor/VENDOR.md`](../vendor/VENDOR.md):
+`vendor/opencode-rune` and `vendor/opencode` are submodules on their `dev`
+branches — pull them with `.\scripts\vendor-pull.ps1`, then bump the Rune rev
+here in lockstep (the script prints both revs).
 
-Stark consumes Rune as a git dependency, the same way
-[`anomalyco/opencode-rune`](https://github.com/anomalyco/opencode-rune) does; the
-workspace `[patch.crates-io]` block pins the mandatory Rune forks (`wgpu-hal`,
-`winit`, `sctk-adwaita`, `parley_engine`, `naga`, `accesskit_*`) at the same rev.
-That repository is also the reference for how a feature is implemented on this
-Rune: its `session-view`, `opencode-ui` and feature crates are the tested
-patterns to follow. There is no vendored Rune copy in this tree.
+Stark consumes Rune as a git dependency, and the workspace `[patch.crates-io]`
+block pins the mandatory Rune forks (`wgpu-hal`, `winit`, `sctk-adwaita`,
+`parley_engine`, `naga`, `accesskit_*`) at the same rev. The implementation
+reference is the vendored tree, not this document:
 
-Two Stark effects used Rune's old custom `El::border_sweep`/`LoopSpec::border_sweep`
-paint, which upstream does not have. They now use upstream primitives:
+- Core UI behavior (session timeline, subagents, composer, pickers, menus) is
+  ported byte-identical from `vendor/opencode-rune` (`crates/session-view`,
+  `crates/opencode-ui`, `features/*`, `apps/desktop/src`). Only Stark's visual
+  design (tokens, dark theme) may differ.
+- The running-card ring is an inert full-size ring child whose `El::shader`
+  WGSL draws the moving gradient from `u_rune.time`; the static
+  `border_gradient` underneath is the CPU/shader-less fallback. The live-mode
+  voice orbit is an animated SVG icon (`stroke-dashoffset` SMIL) sampled at
+  display rate. No Rune fork is needed for either effect.
 
-- The canvas running-card ring is an inert full-size ring child. Its
-  `El::shader` WGSL draws the exact 110° gradient, 220% band, 2.6 s travel and
-  1 pt rounded-rect mask from `u_rune.time`; the static `border_gradient`
-  underneath is the CPU/shader-less fallback.
-- The live-mode voice orbit is an animated SVG icon (`stroke-dashoffset` SMIL),
-  rasterised in Rune's icon atlas and sampled at display rate
-  (`El::icon_anim_fps(0.0)`), so the renderer advances the dash without an app
-  rebuild.
-
-No Rune fork is needed for either effect. `rune-kit` supplies the syntax
-scanners, find bar, date/time fields and the few widgets that already use its
-neutral kit. The code is the authority for behavior; do not infer API shape
-from this document.
+The code is the authority for behavior; do not infer API shape from this
+document.
 
 Rune builds a native element tree, lays it out, paints it, and owns motion,
 focus, text shaping, scrolling and accessibility. A Stark view is a function

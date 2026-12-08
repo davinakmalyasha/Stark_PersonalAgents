@@ -1908,6 +1908,14 @@ pub const MAX_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
 /// text is only cleared once staging succeeded (the reference UI's guard keeps a live
 /// run's draft in place).
 pub fn stage_send(s: &mut RuneTranscriptState) -> bool {
+    stage_send_with_mode(s, crate::stream::SubmitMode::Default)
+}
+
+/// Mode-aware send. Follows `vendor/opencode-rune/.../session/inbox/send.rs:218-220`.
+/// Stark-owned UI note: modifier wiring (Mod/Alt+Enter) is not yet exposed by
+/// every composer surface, so callers pass `Default` unless they know the mode.
+pub fn stage_send_with_mode(s: &mut RuneTranscriptState, mode: crate::stream::SubmitMode) -> bool {
+    use crate::stream::SubmitMode;
     let prompt = s.edit.text.trim().to_string();
     if s.aborting || (prompt.is_empty() && s.draft_attachments.is_empty()) {
         return false;
@@ -1928,7 +1936,17 @@ pub fn stage_send(s: &mut RuneTranscriptState) -> bool {
             s.queue.error = Some("Wait for this run to finish before attaching files.".to_string());
             return false;
         }
-        if prompt.is_empty() || !crate::session_history::start_queue_send(s, prompt) {
+        // Follows `send.rs:220`: `QueueFirst` always queues while busy;
+        // otherwise the follow-up preference (Stark default `steer`) decides,
+        // with `Alternate` flipping it.
+        let delivery = match mode {
+            SubmitMode::QueueFirst => "queue",
+            SubmitMode::Alternate => "queue",
+            SubmitMode::Default | SubmitMode::InPlace => "steer",
+        };
+        if prompt.is_empty()
+            || !crate::session_history::start_queue_send_with_delivery(s, prompt, delivery)
+        {
             return false;
         }
         s.edit.text.clear();
@@ -2872,10 +2890,67 @@ pub fn stage_send_prompt_with_attachments(
     prompt: String,
     attachments: Vec<ChatAttachment>,
 ) -> bool {
-    let prompt = prompt.trim().to_string();
-    if (prompt.is_empty() && attachments.is_empty()) || s.live || s.aborting {
+    stage_send_with_mode_and_attachments(s, prompt, attachments, crate::stream::SubmitMode::Default)
+}
+
+/// Busy-send admission for dock/card prompts (map, canvas, island surfaces).
+/// Text goes through the reference queue pullout (`steer`/`queue`); local file
+/// picks need a fresh turn so they wait, matching `stage_send`'s composer rule
+/// and `send.rs:127-133` (uploads block the send).
+fn admit_busy_prompt(
+    s: &mut RuneTranscriptState,
+    prompt: String,
+    attachments: Vec<ChatAttachment>,
+    delivery: &str,
+) -> bool {
+    let has_locals = attachments.iter().any(|file| file.id.is_empty());
+    if has_locals {
+        s.attachments_error =
+            Some("Wait for this run to finish before attaching files.".to_string());
         return false;
     }
+    if prompt.trim().is_empty() {
+        return false;
+    }
+    crate::session_history::start_queue_send_with_delivery(s, prompt, delivery)
+}
+
+/// Byte-identical submit-mode entry point for dock sends.
+/// Follows `vendor/opencode-rune/apps/desktop/src/session/inbox/send.rs:9-22,218-220`:
+/// `Default` follows the follow-up preference (Stark default `steer`),
+/// `Alternate` (Mod+Enter) flips it, `QueueFirst` (Alt+Enter) always queues
+/// while busy, `InPlace` sends without scrolling (same delivery as `Default`).
+/// Stark-owned concept preserved: multi-agent/island/cloud/group routing is
+/// untouched; only the inbox `delivery` decision follows upstream.
+pub fn stage_send_with_mode_and_attachments(
+    s: &mut RuneTranscriptState,
+    prompt: String,
+    attachments: Vec<ChatAttachment>,
+    mode: crate::stream::SubmitMode,
+) -> bool {
+    use crate::stream::SubmitMode;
+    let prompt = prompt.trim().to_string();
+    if (prompt.is_empty() && attachments.is_empty()) || s.aborting {
+        return false;
+    }
+    // Busy: admit to the inbox with `steer`/`queue` instead of starting a
+    // second run. Follows `admit_with(..., Delivery::Queue|Steer)` in
+    // `send.rs:226`. No second live bubble, no second driver: the live run's
+    // step loop picks the row up (`stark-core/src/lib.rs` steer intake top of
+    // `turn_loop`, follow-up at turn end — mirrors `SessionInbox.plan`).
+    // DIVERGES FROM vendor/opencode-rune (apps/desktop/src/session/inbox/send.rs):
+    // Stark has no follow-up preference UI yet, so `Default` while busy is
+    // always `steer`; `Alternate` flips to `queue`. The preference itself is
+    // Stark-owned UI to be added later.
+    if s.live {
+        let delivery = match mode {
+            SubmitMode::QueueFirst => "queue",
+            SubmitMode::Alternate => "queue",
+            SubmitMode::Default | SubmitMode::InPlace => "steer",
+        };
+        return admit_busy_prompt(s, prompt, attachments, delivery);
+    }
+    // Idle path below (unchanged): full driver with `steer` delivery.
     // The reference UI keeps the two dock lists separate: restored files are sent
     // as-is, picked files upload now, and the wire order is restored first.
     #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
@@ -2993,6 +3068,7 @@ pub fn stage_send_prompt_with_attachments(
         attachments: send_attachments,
         command_id: crate::stream::next_command_id(),
         id: crate::stream::next_message_id(),
+        delivery: "steer".to_string(),
     };
     let workspace_id = s.workspace_id.clone();
     let title = chat_title(&req.prompt);
@@ -10589,6 +10665,7 @@ mod tests {
             attachments: Vec::new(),
             command_id: crate::stream::next_command_id(),
             id: crate::stream::next_message_id(),
+            delivery: "steer".to_string(),
         }
     }
 

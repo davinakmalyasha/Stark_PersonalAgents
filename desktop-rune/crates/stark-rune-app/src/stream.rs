@@ -40,6 +40,30 @@ pub struct RunRequest {
     /// The inbox/user-message id. The server uses it as the durable row id and
     /// the eventual message id, so a receipt lookup can prove delivery.
     pub id: String,
+    /// Inbox delivery: `steer` joins the running turn at the next step
+    /// boundary, `queue` waits for the turn to finish.
+    /// Follows `vendor/opencode` `session/inbox.ts` (`Delivery`) and
+    /// `vendor/opencode-rune` `apps/desktop/src/session/inbox/send.rs:218-220`.
+    /// Stark-owned multi-agent/island/cloud/group concepts never change this.
+    pub delivery: String,
+}
+
+/// How the user asked to submit the composer.
+/// Follows `vendor/opencode-rune/.../session/inbox/send.rs:9-22`.
+/// `Alternate`/`QueueFirst`/`InPlace` are wired incrementally; `Default` is the
+/// only producer today, the rest are the byte-identical target for Mod/Alt+Enter.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SubmitMode {
+    #[default]
+    Default,
+    /// Mod+Enter: flips Steer/Queue, or steers the first queued prompt when
+    /// the composer is empty.
+    Alternate,
+    /// Alt+Enter: queues at the front while busy, without steering.
+    QueueFirst,
+    /// Ctrl+Enter / Shift+Click: submits without scrolling to bottom.
+    InPlace,
 }
 
 impl RunRequest {
@@ -54,6 +78,7 @@ impl RunRequest {
             "workspace_kind": self.workspace_kind,
             "command_id": self.command_id,
             "id": self.id,
+            "delivery": if self.delivery.is_empty() { "steer" } else { self.delivery.as_str() },
         })
     }
 }
@@ -443,6 +468,7 @@ mod tests {
             attachments: Vec::new(),
             command_id: next_command_id(),
             id: next_message_id(),
+            delivery: "steer".to_string(),
         };
         let body = req.to_json();
         for key in [
@@ -455,6 +481,7 @@ mod tests {
             "workspace_kind",
             "command_id",
             "id",
+            "delivery",
         ] {
             assert!(body.get(key).is_some(), "missing {key}");
         }

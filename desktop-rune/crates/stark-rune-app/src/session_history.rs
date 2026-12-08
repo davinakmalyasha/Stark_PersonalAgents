@@ -531,10 +531,14 @@ pub fn poll_fork(thread: &mut RuneTranscriptState, tx: &mut rune::Tx) -> bool {
     }
 }
 
-/// Queue a prompt behind the active run (POST /api/steer). The text is
-/// restored to the composer if the request fails.
+/// Delivery-aware queue send. `delivery` follows `vendor/opencode`
+/// `session/inbox.ts`: `steer` joins the running turn, `queue` waits for it.
 #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
-pub fn start_queue_send(thread: &mut RuneTranscriptState, prompt: String) -> bool {
+pub fn start_queue_send_with_delivery(
+    thread: &mut RuneTranscriptState,
+    prompt: String,
+    delivery: &str,
+) -> bool {
     if !thread.services_auto || thread.queue.send_inbox.is_some() {
         return false;
     }
@@ -552,17 +556,35 @@ pub fn start_queue_send(thread: &mut RuneTranscriptState, prompt: String) -> boo
     thread.queue.pending_send = Some(prompt.clone());
     // Queue rows read the prompt back immediately; the next `/api/inbox`
     // poll replaces this optimistic row with the server's copy.
+    // Kind follows the server's inbox vocabulary (`steering` vs `follow_up`).
+    let queued_kind = if delivery == "queue" {
+        "follow_up"
+    } else {
+        "steering"
+    };
     thread.queue.items.push(QueueItem {
-        kind: "steering".to_string(),
+        kind: queued_kind.to_string(),
         text: prompt.clone(),
     });
+    let delivery_owned = delivery.to_string();
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::spawn(move || {
-        let _ = tx.send(queue_steer(&host, port, &chat_id, &id, &prompt));
+        let _ = tx.send(queue_send(
+            &host,
+            port,
+            &chat_id,
+            &id,
+            &prompt,
+            &delivery_owned,
+        ));
     });
     #[cfg(target_arch = "wasm32")]
     wasm_bindgen_futures::spawn_local(async move {
-        let ok = crate::transport::fetch_steer(&chat_id, &id, &prompt).await;
+        let ok = if delivery_owned == "queue" {
+            crate::transport::fetch_followup(&chat_id, &id, &prompt).await
+        } else {
+            crate::transport::fetch_steer(&chat_id, &id, &prompt).await
+        };
         let _ = tx.send(if ok {
             Ok(())
         } else {
@@ -575,8 +597,20 @@ pub fn start_queue_send(thread: &mut RuneTranscriptState, prompt: String) -> boo
 const NEED_SAVED_CHAT: &str = "Open a saved chat before queueing a prompt.";
 
 #[cfg(not(target_arch = "wasm32"))]
-fn queue_steer(host: &str, port: u16, chat_id: &str, id: &str, prompt: &str) -> Result<(), String> {
-    if crate::transport::post_steer(host, port, chat_id, id, prompt) {
+fn queue_send(
+    host: &str,
+    port: u16,
+    chat_id: &str,
+    id: &str,
+    prompt: &str,
+    delivery: &str,
+) -> Result<(), String> {
+    let ok = if delivery == "queue" {
+        crate::transport::post_followup(host, port, chat_id, id, prompt)
+    } else {
+        crate::transport::post_steer(host, port, chat_id, id, prompt)
+    };
+    if ok {
         Ok(())
     } else {
         Err("The run did not accept the prompt.".to_string())

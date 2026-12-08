@@ -196,9 +196,30 @@ pub fn post_json_status(
 /// prompt or starts a second run.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn post_steer(host: &str, port: u16, chat_id: &str, id: &str, message: &str) -> bool {
+    post_delivery(host, port, "/api/steer", chat_id, id, message, "steer")
+}
+
+/// Blocking `POST /api/followup {chat_id, message}` for `queue` delivery.
+/// Follows `vendor/opencode` `session/inbox.ts` (`Delivery::Queue`) and the
+/// Stark backend's `follow_up_handler` (forced `Queue`).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn post_followup(host: &str, port: u16, chat_id: &str, id: &str, message: &str) -> bool {
+    post_delivery(host, port, "/api/followup", chat_id, id, message, "queue")
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn post_delivery(
+    host: &str,
+    port: u16,
+    path: &str,
+    chat_id: &str,
+    id: &str,
+    message: &str,
+    delivery: &str,
+) -> bool {
     let body =
-        serde_json::json!({"chat_id": chat_id, "message": message, "id": id, "delivery": "steer"});
-    match post_json_status(host, port, "/api/steer", &body) {
+        serde_json::json!({"chat_id": chat_id, "message": message, "id": id, "delivery": delivery});
+    match post_json_status(host, port, path, &body) {
         Ok(response) if response.status == 200 => response
             .body
             .get("ok")
@@ -1158,9 +1179,26 @@ pub async fn fetch_send_status(
 /// Web `POST /api/steer {chat_id, message}`.
 #[cfg(target_arch = "wasm32")]
 pub async fn fetch_steer(chat_id: &str, id: &str, message: &str) -> bool {
+    fetch_delivery("/api/steer", chat_id, id, message, "steer").await
+}
+
+/// Web `POST /api/followup {chat_id, message}` for `queue` delivery.
+#[cfg(target_arch = "wasm32")]
+pub async fn fetch_followup(chat_id: &str, id: &str, message: &str) -> bool {
+    fetch_delivery("/api/followup", chat_id, id, message, "queue").await
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn fetch_delivery(
+    path: &str,
+    chat_id: &str,
+    id: &str,
+    message: &str,
+    delivery: &str,
+) -> bool {
     let body =
-        serde_json::json!({"chat_id": chat_id, "message": message, "id": id, "delivery": "steer"});
-    match fetch_send_status("POST", "/api/steer", Some(&body)).await {
+        serde_json::json!({"chat_id": chat_id, "message": message, "id": id, "delivery": delivery});
+    match fetch_send_status("POST", path, Some(&body)).await {
         Ok(response) if response.status == 200 => response
             .body
             .get("ok")
@@ -1877,6 +1915,7 @@ mod tests {
             attachments: Vec::new(),
             command_id: crate::stream::next_command_id(),
             id: crate::stream::next_message_id(),
+            delivery: "steer".to_string(),
         };
         let command =
             post_json_status("127.0.0.1", port, "/api/chats/c1/run", &req.to_json()).unwrap();

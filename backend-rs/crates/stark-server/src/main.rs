@@ -7732,7 +7732,10 @@ async fn subagent_handler(
     if workspace_path(&state, &workspace_id).is_none() {
         return Err(not_found("workspace not found"));
     }
-    if !child_id.starts_with("cont-") {
+    if !(child_id.starts_with("cont-")
+        || child_id.starts_with("del-")
+        || child_id.starts_with("child-"))
+    {
         return Err(not_found("subagent session not found"));
     }
     let Some(chat) = state

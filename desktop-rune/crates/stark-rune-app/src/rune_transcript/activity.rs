@@ -686,7 +686,9 @@ pub(super) fn turn_timeline<S: TranscriptHost + 'static>(
                 child,
                 index,
             } => {
-                list = list.child(subagent_row::<S>(which, event, *child, is_active, *index));
+                list = list.child(subagent_row::<S>(
+                    s, which, event, *child, is_active, *index,
+                ));
             }
         }
     }
@@ -703,7 +705,7 @@ fn tool_event_detail<S: TranscriptHost + 'static>(
 ) -> El {
     if tool_labels::is_delegation(&event.name) {
         if event.children.is_empty() {
-            return subagent_row::<S>(which, event, None, is_active, 0);
+            return subagent_row::<S>(s, which, event, None, is_active, 0);
         }
         let mut cards = col()
             .key(format!("{row_key}-{}", event.id))
@@ -711,6 +713,7 @@ fn tool_event_detail<S: TranscriptHost + 'static>(
             .w_full();
         for (index, child) in event.children.iter().enumerate() {
             cards = cards.child(subagent_row::<S>(
+                s,
                 which,
                 event,
                 Some(child),
@@ -1213,6 +1216,7 @@ fn tool_output(key: &str, output: &str, running: bool) -> El {
 /// the agent name in muted text, and the task when one is named. It is not a
 /// bordered card. A clickable row opens the child session.
 fn subagent_row<S: TranscriptHost + 'static>(
+    s: &S,
     which: Thread,
     event: &LiveToolEvent,
     child: Option<&crate::stream_accum::ChildRef>,
@@ -1251,12 +1255,34 @@ fn subagent_row<S: TranscriptHost + 'static>(
     } else {
         format!("{} Agent", agent.trim())
     };
-    let running = is_active || event.status.is_running();
-    let failed = event.ok == Some(false);
+    // opencode-rune `subagent_card::State`: Running while the child session
+    // runs, not just while the tool call is active. Stark maps that to the
+    // parent's `child_runs` (agent store + active run) plus an open drill.
+    let child_id = child
+        .map(|c| c.chat_id.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let (child_running, child_status) = if child_id.is_empty() {
+        (false, String::new())
+    } else {
+        s.thread(which)
+            .child_runs
+            .get(&child_id)
+            .cloned()
+            .unwrap_or((false, String::new()))
+    };
+    let drill_running = s
+        .thread(which)
+        .active_subagent
+        .as_ref()
+        .is_some_and(|d| d.child_id.trim() == child_id && (d.child_running || d.loading));
+    let running = is_active || event.status.is_running() || child_running || drill_running;
+    let failed = event.ok == Some(false) || child_status == "failed" || child_status == "cancelled";
     let (status, ink) = if failed {
         ("Failed", home_ink("#fca5a5"))
     } else if running {
-        ("Started", home_ink("#8b8e97"))
+        ("Running", home_ink("#8b8e97"))
     } else {
         ("Completed", home_ink("#86efac"))
     };
@@ -1475,6 +1501,7 @@ pub(super) fn trace_accordion<S: TranscriptHost + 'static>(
                 .my(4.0);
             for step in cards {
                 list = list.child(delegation_step_card::<S>(
+                    s,
                     which,
                     step,
                     &s.thread(which).hover,
@@ -1559,6 +1586,7 @@ fn delegation_fallback<'a>(
 }
 
 fn delegation_step_card<S: TranscriptHost + 'static>(
+    s: &S,
     which: Thread,
     step: &TraceStep,
     _hover: &crate::motion::HoverSet,
@@ -1597,13 +1625,14 @@ fn delegation_step_card<S: TranscriptHost + 'static>(
         agent: None,
         children: child.iter().cloned().collect(),
     };
-    subagent_row::<S>(which, &event, child.as_ref(), false, 0)
+    subagent_row::<S>(s, which, &event, child.as_ref(), false, 0)
 }
 
 /// Live `TraceAccordion` fallback: only unclaimed child sessions, rendered
 /// after the chronological activity feed. Returns `None` when the stream
 /// already has an inline delegation tool event.
 pub(super) fn live_delegation_cards<S: TranscriptHost + 'static>(
+    s: &S,
     which: Thread,
     r: &RowData,
     timeline: &[StreamSegment],
@@ -1624,7 +1653,7 @@ pub(super) fn live_delegation_cards<S: TranscriptHost + 'static>(
         .max_w(620.0)
         .my(4.0);
     for step in cards {
-        list = list.child(delegation_step_card::<S>(which, step, hover));
+        list = list.child(delegation_step_card::<S>(s, which, step, hover));
     }
     Some(list)
 }

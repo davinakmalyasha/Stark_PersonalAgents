@@ -2607,9 +2607,82 @@ pub fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
     // active, so their compact Ask panels must stay live in the background.
     changed |= poll_thread_ask(&mut s.transcript, clock, tx);
     changed |= poll_thread_ask(&mut s.personal, clock, tx);
+    // Subagent drills: drain + live status + child delegation map. Ported
+    // from opencode-rune `running_subagents` — parent cards stay Running
+    // while the child session runs.
+    changed |= crate::rune_transcript::poll_subagent(&mut s.transcript);
+    changed |= crate::rune_transcript::poll_drill_live(&mut s.transcript);
+    changed |= crate::rune_transcript::poll_child_runs(&mut s.transcript);
+    changed |= crate::rune_transcript::poll_subagent(&mut s.personal);
+    changed |= crate::rune_transcript::poll_drill_live(&mut s.personal);
+    changed |= crate::rune_transcript::poll_child_runs(&mut s.personal);
+    // Ensure child card threads for open drills so the drill composer and
+    // live rows have a thread to bind to, even when the child is not a tab.
+    // opencode-rune keeps subagents as background sessions; Stark keeps the
+    // same concept with a hidden order entry (children stay hidden in tabs).
+    for thread in [&mut s.transcript, &mut s.personal] {
+        if let Some(drill) = thread.active_subagent.clone() {
+            let card_id = format!("chat:{}:{}", drill.workspace_id, drill.child_id);
+            if !s.canvas.sessions.threads.contains_key(&card_id) {
+                let t = s.canvas.thread_mut(&card_id);
+                t.workspace_id = drill.workspace_id.clone();
+                t.chat_id = drill.child_id.clone();
+                t.chat_ready = true;
+                t.title = drill.label.clone();
+                changed = true;
+            }
+        }
+    }
     // Session threads: drain + sync card flags + per-card ask polling.
     let ids: Vec<String> = s.canvas.sessions.order.clone();
+    // Collect open drills first so child ensure does not borrow threads twice.
+    let mut drill_children: Vec<(String, String, String)> = Vec::new();
     for id in &ids {
+        if let Some(thread) = s.canvas.sessions.threads.get(id) {
+            if let Some(drill) = thread.active_subagent.clone() {
+                drill_children.push((
+                    format!("chat:{}:{}", drill.workspace_id, drill.child_id),
+                    drill.workspace_id.clone(),
+                    drill.child_id.clone(),
+                ));
+            }
+        }
+    }
+    for thread in [&mut s.transcript, &mut s.personal] {
+        if let Some(drill) = thread.active_subagent.clone() {
+            drill_children.push((
+                format!("chat:{}:{}", drill.workspace_id, drill.child_id),
+                drill.workspace_id.clone(),
+                drill.child_id.clone(),
+            ));
+        }
+    }
+    for (card_id, ws, child) in &drill_children {
+        if !s.canvas.sessions.threads.contains_key(card_id) {
+            let t = s.canvas.thread_mut(card_id);
+            t.workspace_id = ws.clone();
+            t.chat_id = child.clone();
+            t.chat_ready = true;
+            changed = true;
+        }
+    }
+    for id in &ids {
+        // Drain child threads for open drills so drill rows stream.
+        // Done before the main thread borrow to avoid double mutable borrows.
+        let mut child_to_drain: Option<String> = None;
+        if let Some(thread) = s.canvas.sessions.threads.get(id) {
+            if let Some(drill) = thread.active_subagent.as_ref() {
+                let card_id = format!("chat:{}:{}", drill.workspace_id, drill.child_id);
+                if s.canvas.sessions.threads.contains_key(&card_id) {
+                    child_to_drain = Some(card_id);
+                }
+            }
+        }
+        if let Some(card_id) = child_to_drain {
+            if let Some(child) = s.canvas.sessions.threads.get_mut(&card_id) {
+                changed |= drain_run_inbox(child, clock, tx);
+            }
+        }
         if let Some(thread) = s.canvas.sessions.threads.get_mut(id) {
             if services_auto {
                 thread.services_auto = true;
@@ -2619,6 +2692,9 @@ pub fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
             changed |= crate::agent_config::poll_agent_config(&mut thread.agent_config);
             changed |= crate::provider_keys::poll_provider_keys(&mut thread.provider_keys);
             changed |= poll_thread_ask(thread, clock, tx);
+            changed |= crate::rune_transcript::poll_subagent(thread);
+            changed |= crate::rune_transcript::poll_drill_live(thread);
+            changed |= crate::rune_transcript::poll_child_runs(thread);
             let live = thread.live;
             if let Some(card) = s.canvas.cards.iter_mut().find(|c| c.id == *id) {
                 if card.running != live {

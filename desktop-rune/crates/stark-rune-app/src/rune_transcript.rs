@@ -892,6 +892,16 @@ pub struct SubagentDrill {
     /// When the drill opened (`clock::now_millis`), for the status bar's
     /// elapsed time. A child that was already done shows its reply duration.
     pub started_ms: u64,
+    /// Live child run state from opencode-rune `running_subagents` logic:
+    /// true while the child session or anything below it runs. Derived from
+    /// `/api/runs/active?chat_id=` + agent store status, not from row count.
+    pub child_running: bool,
+    /// Last known agent store status (`running`, `completed`, `failed`, ...).
+    pub child_status: String,
+    /// Last status poll time, to throttle to ~2.5s like `RUN_POLL_MS`.
+    pub last_status_poll_ms: u64,
+    /// Last message re-fetch time, to stream child output while open.
+    pub last_rows_poll_ms: u64,
 }
 
 impl SubagentDrill {
@@ -1192,6 +1202,11 @@ pub struct RuneTranscriptState {
     /// Key the in-flight drill fetch was started for (`workspace:chat`).
     /// Stale arrivals are dropped, like the rewind race guard.
     pub drill_key: Option<String>,
+    /// Live child run states for delegation cards, ported from opencode-rune
+    /// `running_subagents`: `child_chat_id -> (running, status)`. Polled via
+    /// `/api/workspaces/{ws}/chats/{parent}/subagents` + `/api/runs/active`.
+    /// Concept only — Stark keeps its own durable agents backend.
+    pub child_runs: std::collections::HashMap<String, (bool, String)>,
     /// Ask the shell to refresh the sidebar after create/rewind.
     pub refresh_list: bool,
     /// `chat` SSE frame landed: the shell rekeys a `chat:local:*` card to the
@@ -1329,6 +1344,7 @@ impl Clone for RuneTranscriptState {
             active_subagent: self.active_subagent.clone(),
             drill_inbox: None,
             drill_key: self.drill_key.clone(),
+            child_runs: self.child_runs.clone(),
             draft_attachments: self.draft_attachments.clone(),
             attachments_error: self.attachments_error.clone(),
             attachments_dragging: false,
@@ -1493,6 +1509,7 @@ impl RuneTranscriptState {
             active_subagent: None,
             drill_inbox: None,
             drill_key: None,
+            child_runs: std::collections::HashMap::new(),
             draft_attachments: Vec::new(),
             attachments_error: None,
             attachments_dragging: false,
@@ -1586,6 +1603,7 @@ impl RuneTranscriptState {
             active_subagent: None,
             drill_inbox: None,
             drill_key: None,
+            child_runs: std::collections::HashMap::new(),
             draft_attachments: Vec::new(),
             attachments_error: None,
             attachments_dragging: false,
@@ -4165,6 +4183,10 @@ pub fn open_subagent(
         loading: true,
         error: None,
         started_ms: crate::clock::now_millis(),
+        child_running: true,
+        child_status: "running".to_string(),
+        last_status_poll_ms: 0,
+        last_rows_poll_ms: 0,
     });
     #[cfg(target_arch = "wasm32")]
     {
@@ -4276,6 +4298,193 @@ pub fn poll_subagent(s: &mut RuneTranscriptState) -> bool {
         s.drill_inbox = None;
     }
     changed
+}
+
+/// Live drill polling, ported from opencode-rune `running_subagents` concept:
+/// while a drill is open, refresh child run state (~2.5s) and re-fetch child
+/// messages so activity streams instead of freezing on the first fetch.
+/// Stark keeps its own durable-agents backend; only the polling semantics are
+/// byte-identical to the reference.
+pub fn poll_drill_live(s: &mut RuneTranscriptState) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = s;
+        return false;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let Some(drill) = s.active_subagent.as_ref() else {
+            return false;
+        };
+        let now = crate::clock::now_millis();
+        // Throttle status to RUN_POLL_MS; rows slightly slower to avoid fetch storms.
+        if now.saturating_sub(drill.last_status_poll_ms) < 2500
+            && now.saturating_sub(drill.last_rows_poll_ms) < 4000
+        {
+            return false;
+        }
+        let child_id = drill.child_id.clone();
+        let workspace_id = drill.workspace_id.clone();
+        let api_host = s.api_host.clone();
+        let api_port = s.api_port;
+        let mut changed = false;
+
+        // 1. Child run state via `/api/runs/active?chat_id=child`.
+        if now.saturating_sub(drill.last_status_poll_ms) >= 2500 {
+            if let Some(drill_mut) = s.active_subagent.as_mut() {
+                drill_mut.last_status_poll_ms = now;
+            }
+            let running = crate::transport::get_json(
+                &api_host,
+                api_port,
+                &format!("/api/runs/active?chat_id={child_id}"),
+            )
+            .ok()
+            .and_then(|v| v.get("running").and_then(|r| r.as_bool()))
+            .unwrap_or(false);
+            // Fall back to agent store via subagents list when active endpoint is silent.
+            let (running, status) = if running {
+                (true, "running".to_string())
+            } else {
+                // `GET /api/workspaces/{ws}/chats/{parent}/subagents` carries the
+                // durable agent status for this child.
+                let parent_chat = s.chat_id.clone();
+                let status = crate::transport::get_json(
+                    &api_host,
+                    api_port,
+                    &format!("/api/workspaces/{workspace_id}/chats/{parent_chat}/subagents"),
+                )
+                .ok()
+                .and_then(|v| v.get("subagents").cloned())
+                .and_then(|arr| arr.as_array().cloned())
+                .and_then(|list| {
+                    list.into_iter().find_map(|item| {
+                        let cid = item.get("child_id").and_then(|c| c.as_str())?;
+                        if cid == child_id {
+                            item.get("status")
+                                .and_then(|st| st.as_str())
+                                .map(|st| st.to_string())
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .unwrap_or_else(|| "unknown".to_string());
+                // `running` true while agent store says running/queued, or while the
+                // drill still loads with no terminal rows.
+                let running = matches!(status.as_str(), "running" | "queued" | "starting")
+                    || (status == "unknown"
+                        && s.active_subagent.as_ref().is_some_and(|d| d.loading));
+                (running, status)
+            };
+            if let Some(drill_mut) = s.active_subagent.as_mut() {
+                if drill_mut.child_running != running || drill_mut.child_status != status {
+                    drill_mut.child_running = running;
+                    drill_mut.child_status = status.clone();
+                    changed = true;
+                }
+                // Keep the parent's delegation map in sync for the trace card.
+                s.child_runs.insert(child_id.clone(), (running, status));
+            }
+        }
+
+        // 2. Re-fetch child messages while running so the drill streams.
+        let should_refetch = s.active_subagent.as_ref().is_some_and(|d| {
+            d.child_running
+                && now.saturating_sub(d.last_rows_poll_ms) >= 4000
+                && s.drill_inbox.is_none()
+        });
+        if should_refetch {
+            if let Some(drill_mut) = s.active_subagent.as_mut() {
+                drill_mut.last_rows_poll_ms = now;
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            s.drill_inbox = Some(rx);
+            {
+                let host = api_host.clone();
+                std::thread::spawn(move || {
+                    let result = crate::transport::get_json(
+                        &host,
+                        api_port,
+                        &format!("/api/workspaces/{workspace_id}/chats/{child_id}"),
+                    )
+                    .map(|v| crate::chats::parse_messages(&v))
+                    .map_err(|e| e.to_string());
+                    let _ = tx.send(result);
+                });
+            }
+            changed = true;
+        }
+        changed
+    } // cfg(not wasm)
+}
+
+/// Refresh parent delegation map from the subagents endpoint. Called from the
+/// shell poll so trace cards show Running while the child runs, not Completed
+/// on tool Done. Mirrors opencode-rune `running_subagents` filtering.
+pub fn poll_child_runs(s: &mut RuneTranscriptState) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = s;
+        return false;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if s.chat_id.trim().is_empty() {
+            return false;
+        }
+        let parent_chat = s.chat_id.clone();
+        let workspace_id = s.workspace_id.clone();
+        let api_host = s.api_host.clone();
+        let api_port = s.api_port;
+        let list = crate::transport::get_json(
+            &api_host,
+            api_port,
+            &format!("/api/workspaces/{workspace_id}/chats/{parent_chat}/subagents"),
+        )
+        .ok()
+        .and_then(|v| v.get("subagents").cloned())
+        .and_then(|arr| arr.as_array().cloned())
+        .unwrap_or_default();
+        if list.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for item in list {
+            let Some(child_id) = item.get("child_id").and_then(|c| c.as_str()) else {
+                continue;
+            };
+            let status = item
+                .get("status")
+                .and_then(|st| st.as_str())
+                .unwrap_or("unknown")
+                .to_string();
+            let running = matches!(status.as_str(), "running" | "queued" | "starting");
+            // Also consider active run endpoint as live truth.
+            let active_running = crate::transport::get_json(
+                &api_host,
+                api_port,
+                &format!("/api/runs/active?chat_id={child_id}"),
+            )
+            .ok()
+            .and_then(|v| v.get("running").and_then(|r| r.as_bool()))
+            .unwrap_or(false);
+            let running = running || active_running;
+            let entry = (running, status);
+            if s.child_runs.get(child_id) != Some(&entry) {
+                s.child_runs.insert(child_id.to_string(), entry);
+                changed = true;
+            }
+            // Keep open drill in sync.
+            if let Some(drill) = s.active_subagent.as_mut() {
+                if drill.child_id == child_id && drill.child_running != running {
+                    drill.child_running = running;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    } // cfg(not wasm)
 }
 
 impl HomeRows {
@@ -4752,7 +4961,7 @@ fn home_agent_row<S: TranscriptHost + 'static>(
             ));
         }
         if let Some(cards) =
-            activity::live_delegation_cards::<S>(which, r, &activity, &s.thread(which).hover)
+            activity::live_delegation_cards::<S>(s, which, r, &activity, &s.thread(which).hover)
         {
             group = group.child(cards);
         }
@@ -6334,7 +6543,12 @@ fn subagent_status_line<S: TranscriptHost + 'static>(
         .map(|chat| s.thread(chat).rows.as_slice())
         .filter(|rows| !rows.is_empty())
         .unwrap_or(&drill.rows);
-    let running = drill.loading || chat.is_some_and(|chat| s.thread(chat).live);
+    // opencode-rune `running_subagents`: live while child session or anything
+    // below it runs. Stark maps that to drill.child_running (agent store +
+    // active run) plus live child thread. Never derive from row count alone —
+    // that flashed Completed on a 1-message fetch while the agent still ran.
+    let running =
+        drill.loading || drill.child_running || chat.is_some_and(|chat| s.thread(chat).live);
     let status = if drill.loading {
         "Opening"
     } else if drill.error.is_some() {
@@ -6343,6 +6557,8 @@ fn subagent_status_line<S: TranscriptHost + 'static>(
         "Running"
     } else if child_rows.iter().any(|row| row.stopped) {
         "Interrupted"
+    } else if drill.child_status == "failed" {
+        "Failed"
     } else if child_rows.is_empty() {
         "No transcript"
     } else {

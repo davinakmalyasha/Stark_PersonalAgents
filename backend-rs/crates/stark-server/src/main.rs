@@ -84,8 +84,10 @@ struct ServerState {
     provider_health: Arc<Mutex<HashMap<String, String>>>,
     questions: Arc<QuestionBroker>,
     runs: Arc<RunManager>,
-    /// UI terminal sessions (separate from agents' background jobs).
-    terminals: Arc<stark_tools::ProcessManager>,
+    /// UI terminal sessions (upstream Pty service).
+    ptys: Arc<stark_tools::pty::PtyManager>,
+    /// Durable shell commands (upstream Shell service).
+    shells: Arc<stark_tools::shell::ShellManager>,
     /// Registry snapshot keyed by `ConfigStore::revision()`.
     registry_cache: RegistryCache,
     registry: WorkspaceRegistry,
@@ -625,6 +627,7 @@ async fn main() -> anyhow::Result<()> {
             }
         }));
     }
+    let shells_manager = stark_tools::shell::ShellManager::for_harness(&harness_root).await;
     let command_ledger = FileCommandLedger::open_or_empty(
         harness_root
             .join(".deep_agents")
@@ -638,7 +641,8 @@ async fn main() -> anyhow::Result<()> {
         provider_health: provider_health.clone(),
         questions: Arc::new(QuestionBroker::new()),
         runs: Arc::new(RunManager::from_env(Arc::new(command_ledger))),
-        terminals: Arc::new(stark_tools::ProcessManager::new()),
+        ptys: Arc::new(stark_tools::pty::PtyManager::new()),
+        shells: shells_manager,
         registry_cache: Arc::new(Mutex::new(None)),
         registry: WorkspaceRegistry::new(&harness_root),
         groups: GroupStore::default_root(),
@@ -847,10 +851,13 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/steer", post(steer_handler))
         .route("/api/followup", post(follow_up_handler))
         .route("/api/inbox", get(inbox_handler))
-        .route("/api/terminal/start", post(terminal_start_handler))
-        .route("/api/terminal/output", get(terminal_output_handler))
-        .route("/api/terminal/input", post(terminal_input_handler))
-        .route("/api/terminal/stop", post(terminal_stop_handler))
+        .route("/api/pty", get(pty_list_handler).post(pty_create_handler))
+        .route("/api/pty/{id}", get(pty_get_handler).put(pty_update_handler).delete(pty_remove_handler))
+        .route("/api/pty/{id}/write", post(pty_write_handler))
+        .route("/api/pty/{id}/output", get(pty_output_handler))
+        .route("/api/shell", get(shell_list_handler).post(shell_create_handler))
+        .route("/api/shell/{id}", get(shell_get_handler).delete(shell_remove_handler))
+        .route("/api/shell/{id}/output", get(shell_output_handler))
         .route("/api/browser/preview", post(browser_preview_handler))
         .route("/api/chats/{chat_id}/inbox", get(chat_inbox_handler))
         .route(
@@ -1105,7 +1112,7 @@ async fn main() -> anyhow::Result<()> {
         let runs = signal_state.runs.cancel_all();
         let children = stark_core::cancel_all_child_runs();
         let agents = stark_core::cancel_all_agent_runs();
-        signal_state.terminals.kill_all();
+        signal_state.ptys.kill_all();
         tracing::info!(
             "shutdown: cancelled {runs} run(s), {children} child run(s), {agents} agent run(s)"
         );
@@ -1156,7 +1163,7 @@ async fn main() -> anyhow::Result<()> {
     let runs = state.runs.cancel_all();
     let children = stark_core::cancel_all_child_runs();
     let agents = stark_core::cancel_all_agent_runs();
-    state.terminals.kill_all();
+    state.ptys.kill_all();
     if runs + children + agents > 0 {
         tracing::info!(
             "shutdown: cancelled {runs} run(s), {children} child run(s), {agents} agent run(s)"
@@ -8420,104 +8427,292 @@ async fn inbox_handler(
     Json(inbox_payload(&state, &query.chat_id).await)
 }
 
+// ---------------------------------------------------------------------------
+// PTY sessions (upstream `Pty` service). Transport divergence: cursor
+// polling over HTTP instead of the WebSocket socket — attach/replay
+// semantics are identical.
+// DIVERGES FROM vendor/opencode (packages/server/src/handlers/pty-socket.ts):
+// GET /output cursor polling replaces WS connect frames + tickets.
+// ---------------------------------------------------------------------------
+
 #[derive(Debug, Deserialize)]
-struct TerminalStartRequest {
+struct PtySizeInput {
+    #[serde(default)]
+    cols: u16,
+    #[serde(default)]
+    rows: u16,
+}
+
+#[derive(Debug, Deserialize)]
+struct PtyCreateRequest {
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    args: Option<Vec<String>>,
+    #[serde(default)]
+    cwd: Option<String>,
+    /// Stark extension: resolve cwd from a registered workspace id.
     #[serde(default)]
     workspace_id: String,
     #[serde(default)]
-    workspace_path: String,
+    title: Option<String>,
+    #[serde(default)]
+    env: Option<serde_json::Map<String, Value>>,
+    #[serde(default)]
+    size: Option<PtySizeInput>,
 }
 
-async fn terminal_start_handler(
-    State(state): State<ServerState>,
-    Json(request): Json<TerminalStartRequest>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let path = if request.workspace_path.trim().is_empty() {
-        workspace_path(&state, &request.workspace_id)
-    } else {
-        Some(request.workspace_path.trim().to_string())
-    };
-    let Some(path) = path else {
-        return Err(not_found("workspace not found"));
-    };
-    if path.is_empty() || !std::path::Path::new(&path).is_dir() {
-        return Err(not_found("workspace folder not found"));
+fn pty_error(error: stark_tools::pty::PtyError) -> (StatusCode, Json<Value>) {
+    match error {
+        stark_tools::pty::PtyError::NotFound(id) => {
+            not_found(format!("PTY session not found: {id}"))
+        }
+        stark_tools::pty::PtyError::Exited(id) => {
+            not_found(format!("PTY session exited: {id}"))
+        }
+        stark_tools::pty::PtyError::Failed(message) => bad_request(message),
     }
-    let manager = state.terminals.clone();
-    let workdir = std::path::PathBuf::from(&path);
-    let spawned = tokio::task::spawn_blocking(move || {
-        manager.spawn_session("exec bash -i", &workdir, "ui-terminal", true)
-    })
-    .await
-    .map_err(|error| bad_request(error.to_string()))?
-    .map_err(bad_request)?;
-    Ok(Json(json!({
-        "id": spawned.id,
-        "name": spawned.name,
-        "pid": spawned.pid,
-        "status": "running",
-    })))
 }
 
-#[derive(Debug, Deserialize)]
-struct TerminalQuery {
-    #[serde(default)]
-    name: String,
+async fn pty_list_handler(State(state): State<ServerState>) -> Json<Value> {
+    Json(json!(
+        state
+            .ptys
+            .list()
+            .iter()
+            .map(|info| info.to_json())
+            .collect::<Vec<_>>()
+    ))
 }
 
-async fn terminal_output_handler(
+async fn pty_create_handler(
     State(state): State<ServerState>,
-    Query(query): Query<TerminalQuery>,
+    Json(request): Json<PtyCreateRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let manager = state.terminals.clone();
-    let name = query.name;
-    let result = tokio::task::spawn_blocking(move || {
-        let status = manager.status(&name)?;
-        let output = manager.read_output(&name)?;
-        Ok::<_, String>(json!({
-            "status": status.label(),
-            "running": matches!(status, stark_tools::ProcessStatus::Running),
-            "output": if output == "(no new output)" { String::new() } else { output },
-        }))
-    })
-    .await
-    .map_err(|error| bad_request(error.to_string()))?
-    .map_err(bad_request)?;
-    Ok(Json(result))
-}
-
-#[derive(Debug, Deserialize)]
-struct TerminalInputRequest {
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    input: String,
-}
-
-async fn terminal_input_handler(
-    State(state): State<ServerState>,
-    Json(request): Json<TerminalInputRequest>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    state
-        .terminals
-        .write_input(&request.name, &request.input)
+    let cwd = if let Some(cwd) = request.cwd.as_deref().filter(|v| !v.trim().is_empty()) {
+        PathBuf::from(cwd.trim())
+    } else if !request.workspace_id.trim().is_empty() {
+        let path = workspace_path(&state, request.workspace_id.trim())
+            .ok_or_else(|| not_found("workspace not found"))?;
+        if path.is_empty() || !FsPath::new(&path).is_dir() {
+            return Err(not_found("workspace folder not found"));
+        }
+        PathBuf::from(path)
+    } else {
+        state.harness_root.clone()
+    };
+    let env: Vec<(String, String)> = request
+        .env
+        .as_ref()
+        .map(|map| {
+            map.iter()
+                .filter_map(|(key, value)| {
+                    value.as_str().map(|value| (key.clone(), value.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let info = state
+        .ptys
+        .create(stark_tools::pty::CreatePtyInput {
+            command: request.command.clone(),
+            args: request.args.clone(),
+            cwd: Some(cwd),
+            title: request.title.clone(),
+            env,
+            cols: request.size.as_ref().map(|size| size.cols),
+            rows: request.size.as_ref().map(|size| size.rows),
+        })
         .await
-        .map_err(bad_request)?;
+        .map_err(pty_error)?;
+    Ok(Json(info.to_json()))
+}
+
+async fn pty_get_handler(
+    State(state): State<ServerState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    Ok(Json(state.ptys.get(&id).map_err(pty_error)?.to_json()))
+}
+
+#[derive(Debug, Deserialize)]
+struct PtyUpdateRequest {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    size: Option<PtySizeInput>,
+}
+
+async fn pty_update_handler(
+    State(state): State<ServerState>,
+    Path(id): Path<String>,
+    Json(request): Json<PtyUpdateRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let size = request
+        .size
+        .as_ref()
+        .map(|size| (size.cols.max(1), size.rows.max(1)));
+    let info = state
+        .ptys
+        .update(&id, request.title.as_deref(), size)
+        .map_err(pty_error)?;
+    Ok(Json(info.to_json()))
+}
+
+async fn pty_remove_handler(
+    State(state): State<ServerState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    state.ptys.remove(&id).map_err(pty_error)?;
     Ok(Json(json!({"ok": true})))
 }
 
-async fn terminal_stop_handler(
+#[derive(Debug, Deserialize)]
+struct PtyWriteRequest {
+    #[serde(default)]
+    data: String,
+}
+
+async fn pty_write_handler(
     State(state): State<ServerState>,
-    Json(request): Json<TerminalQuery>,
+    Path(id): Path<String>,
+    Json(request): Json<PtyWriteRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let manager = state.terminals.clone();
-    let name = request.name;
-    tokio::task::spawn_blocking(move || {
-        let _ = manager.kill(&name);
-        manager.remove(&name)
-    })
-    .await
-    .map_err(|error| bad_request(error.to_string()))?;
+    state
+        .ptys
+        .write(&id, &request.data)
+        .await
+        .map_err(pty_error)?;
+    Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Debug, Deserialize)]
+struct PtyOutputQuery {
+    #[serde(default)]
+    cursor: Option<i64>,
+}
+
+async fn pty_output_handler(
+    State(state): State<ServerState>,
+    Path(id): Path<String>,
+    Query(query): Query<PtyOutputQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let out = state
+        .ptys
+        .output_since(&id, query.cursor)
+        .map_err(pty_error)?;
+    let mut body = json!({
+        "output": out.replay,
+        "cursor": out.cursor,
+        "status": out.status,
+    });
+    if let Some(exit) = out.exit_code {
+        body["exitCode"] = json!(exit);
+    }
+    Ok(Json(body))
+}
+
+// ---------------------------------------------------------------------------
+// Shell commands (upstream `Shell` service handlers).
+// ---------------------------------------------------------------------------
+
+fn shell_error(error: stark_tools::shell::ShellError) -> (StatusCode, Json<Value>) {
+    match error {
+        stark_tools::shell::ShellError::NotFound(id) => {
+            not_found(format!("Shell command not found: {id}"))
+        }
+        other => bad_request(other.to_string()),
+    }
+}
+
+async fn shell_list_handler(State(state): State<ServerState>) -> Json<Value> {
+    match state.shells.list().await {
+        Ok(infos) => Json(json!(
+            infos.iter().map(|info| info.to_info_json()).collect::<Vec<_>>()
+        )),
+        Err(_) => Json(json!([])),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ShellCreateRequest {
+    command: String,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    timeout: Option<i64>,
+    #[serde(default)]
+    metadata: Option<Value>,
+}
+
+async fn shell_create_handler(
+    State(state): State<ServerState>,
+    Json(request): Json<ShellCreateRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let cwd = request
+        .cwd
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| state.harness_root.clone());
+    let metadata = request.metadata.clone().unwrap_or_else(|| json!({}));
+    let session_id = metadata
+        .get("sessionID")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let record = state
+        .shells
+        .create(stark_tools::shell::CreateShellInput {
+            command: request.command.clone(),
+            cwd,
+            timeout_ms: request.timeout.unwrap_or(0).max(0),
+            shell_program: None,
+            compat: false,
+            env_extra: Vec::new(),
+            metadata,
+            tool_call: None,
+            session_id,
+            call_id: None,
+            retain: false,
+        })
+        .await
+        .map_err(shell_error)?;
+    Ok(Json(record.to_info_json()))
+}
+
+async fn shell_get_handler(
+    State(state): State<ServerState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    Ok(Json(state.shells.get(&id).await.map_err(shell_error)?.to_info_json()))
+}
+
+#[derive(Debug, Deserialize)]
+struct ShellOutputQuery {
+    #[serde(default)]
+    cursor: Option<i64>,
+    #[serde(default)]
+    limit: Option<i64>,
+}
+
+async fn shell_output_handler(
+    State(state): State<ServerState>,
+    Path(id): Path<String>,
+    Query(query): Query<ShellOutputQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let out = state
+        .shells
+        .output(&id, query.cursor.unwrap_or(0), query.limit.unwrap_or(65536))
+        .await
+        .map_err(shell_error)?;
+    Ok(Json(out.to_json()))
+}
+
+async fn shell_remove_handler(
+    State(state): State<ServerState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    state.shells.remove(&id).await.map_err(shell_error)?;
     Ok(Json(json!({"ok": true})))
 }
 
@@ -9055,7 +9250,8 @@ mod tests {
             provider_health: Arc::new(Mutex::new(HashMap::new())),
             questions: Arc::new(QuestionBroker::new()),
             runs: Arc::new(RunManager::default()),
-            terminals: Arc::new(stark_tools::ProcessManager::new()),
+            ptys: Arc::new(stark_tools::pty::PtyManager::new()),
+            shells: stark_tools::shell::ShellManager::for_harness(root).await,
             registry_cache: Arc::new(Mutex::new(None)),
             registry: WorkspaceRegistry::new(root),
             groups: GroupStore::new(root.join("projects")),
@@ -9691,7 +9887,8 @@ mod tests {
             provider_health: Arc::new(Mutex::new(HashMap::new())),
             questions: Arc::new(QuestionBroker::new()),
             runs: Arc::new(RunManager::default()),
-            terminals: Arc::new(stark_tools::ProcessManager::new()),
+            ptys: Arc::new(stark_tools::pty::PtyManager::new()),
+            shells: stark_tools::shell::ShellManager::for_harness(dir.path()).await,
             registry_cache: Arc::new(Mutex::new(None)),
             registry: WorkspaceRegistry::new(dir.path()),
             groups: GroupStore::new(dir.path().join("projects")),

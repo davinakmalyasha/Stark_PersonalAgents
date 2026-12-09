@@ -3968,7 +3968,8 @@ fn apply_terminal(s: &mut ShellState) {
     let state = &mut s.terminal;
     state.open = true;
     state.running = true;
-    state.name = "exec-demo".to_string();
+    state.id = "pty_demo".to_string();
+    state.command = "bash".to_string();
     state.pid = 4_242;
     state.output = "$ git status --short\n M src/shell.rs\n?? src/terminal.rs\n$ cargo test -p stark-rune-app --lib\n    Finished test profile\n$ ".to_string();
     state.input = rune::TextEdit::new("cargo clippy");

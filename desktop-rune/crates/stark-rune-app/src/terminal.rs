@@ -1,10 +1,11 @@
 //! Native terminal pane.
 //!
-//! The server owns a real PTY (`ProcessManager` with `tty: true`); this module
-//! polls its pending output, writes lines back, and draws the shell in Stark's
-//! modal language. Escape sequences are stripped because Rune text is not a
-//! terminal emulator; the pane is for reading and running commands, not for
-//! reproducing cursor-addressed TUI frames.
+//! The server owns real PTY sessions (upstream `Pty` service); this module
+//! attaches by byte cursor (first poll replays the retained buffer), writes
+//! lines back, and draws the shell in Stark's modal language. Escape
+//! sequences are stripped because Rune text is not a terminal emulator; the
+//! pane is for reading and running commands, not for reproducing
+//! cursor-addressed TUI frames.
 
 use rune::{col, row, text, text_input, El, GrowthSpec, ScrollSpec, TextStyle};
 
@@ -13,19 +14,25 @@ const MAX_OUTPUT: usize = 240 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TerminalStart {
-    pub name: String,
+    pub id: String,
     pub pid: u32,
+    pub command: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TerminalPoll {
     pub output: String,
+    pub cursor: i64,
     pub running: bool,
 }
 
 pub struct TerminalState {
     pub open: bool,
-    pub name: String,
+    pub id: String,
+    pub command: String,
+    /// Absolute byte cursor into the server's retained output; `None`
+    /// until the first poll (attach replays from the buffer start).
+    pub cursor: Option<i64>,
     pub pid: u32,
     pub output: String,
     pub input: rune::TextEdit,
@@ -45,7 +52,9 @@ impl Default for TerminalState {
     fn default() -> Self {
         Self {
             open: false,
-            name: String::new(),
+            id: String::new(),
+            command: String::new(),
+            cursor: None,
             pid: 0,
             output: String::new(),
             input: rune::TextEdit::new(""),
@@ -67,7 +76,7 @@ impl std::fmt::Debug for TerminalState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TerminalState")
             .field("open", &self.open)
-            .field("name", &self.name)
+            .field("id", &self.id)
             .field("running", &self.running)
             .field("starting", &self.starting)
             .field("output_len", &self.output.len())
@@ -80,7 +89,9 @@ impl Clone for TerminalState {
     fn clone(&self) -> Self {
         Self {
             open: self.open,
-            name: self.name.clone(),
+            id: self.id.clone(),
+            command: self.command.clone(),
+            cursor: self.cursor,
             pid: self.pid,
             output: self.output.clone(),
             input: self.input.clone(),
@@ -101,7 +112,7 @@ impl Clone for TerminalState {
 /// The shell opens or focuses the one terminal pane.
 #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
 pub fn open_terminal(state: &mut TerminalState, host: &str, port: u16, workspace_id: &str) {
-    if state.open && !state.name.is_empty() {
+    if state.open && !state.id.is_empty() {
         state.open = true;
         return;
     }
@@ -124,13 +135,13 @@ pub fn open_terminal(state: &mut TerminalState, host: &str, port: u16, workspace
     let (host, port) = (host.to_string(), port);
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::spawn(move || {
-        let result = crate::transport::send_json(&host, port, "POST", "/api/terminal/start", &body)
+        let result = crate::transport::send_json(&host, port, "POST", "/api/pty", &body)
             .and_then(parse_start);
         let _ = tx.send(result);
     });
     #[cfg(target_arch = "wasm32")]
     wasm_bindgen_futures::spawn_local(async move {
-        let result = crate::transport::fetch_send("POST", "/api/terminal/start", Some(&body))
+        let result = crate::transport::fetch_send("POST", "/api/pty", Some(&body))
             .await
             .and_then(parse_start);
         let _ = tx.send(result);
@@ -141,27 +152,34 @@ fn parse_start(value: serde_json::Value) -> Result<TerminalStart, String> {
     if let Some(error) = value.get("error").and_then(serde_json::Value::as_str) {
         return Err(error.to_string());
     }
-    let name = value
-        .get("name")
+    let id = value
+        .get("id")
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default()
         .to_string();
-    if name.is_empty() {
+    if id.is_empty() {
         return Err("The terminal did not start.".to_string());
     }
     Ok(TerminalStart {
-        name,
+        id,
         pid: value
             .get("pid")
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(0) as u32,
+        command: value
+            .get("command")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
     })
 }
 
 /// Close the pane and stop its PTY. Safe to call twice.
 #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
 pub fn close_terminal(state: &mut TerminalState) {
-    let name = std::mem::take(&mut state.name);
+    let name = std::mem::take(&mut state.id);
+    state.cursor = None;
+    state.command.clear();
     state.open = false;
     state.running = false;
     state.starting = false;
@@ -172,37 +190,37 @@ pub fn close_terminal(state: &mut TerminalState) {
     if name.is_empty() {
         return;
     }
-    let body = serde_json::json!({"name": name});
     let (host, port) = (state.host.clone(), state.port);
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::spawn(move || {
-        let _ = crate::transport::send_json(&host, port, "POST", "/api/terminal/stop", &body);
+        let _ = crate::transport::send_json(&host, port, "DELETE", &format!("/api/pty/{name}"), &serde_json::json!({}));
     });
     #[cfg(target_arch = "wasm32")]
     wasm_bindgen_futures::spawn_local(async move {
-        let _ = crate::transport::fetch_send("POST", "/api/terminal/stop", Some(&body)).await;
+        let _ = crate::transport::fetch_send("DELETE", &format!("/api/pty/{name}"), Some(&serde_json::json!({}))).await;
     });
 }
 
 /// Send the composer line (or a literal key) to the PTY.
 #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
 pub fn send_input(state: &mut TerminalState, input: &str) {
-    if state.name.is_empty() || state.input_inbox.is_some() {
+    if state.id.is_empty() || state.input_inbox.is_some() {
         return;
     }
-    let body = serde_json::json!({"name": state.name, "input": input});
+    let body = serde_json::json!({"data": input});
+    let path = format!("/api/pty/{}/write", state.id);
     let (tx, rx) = std::sync::mpsc::channel();
     state.input_inbox = Some(rx);
     let (host, port) = (state.host.clone(), state.port);
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::spawn(move || {
-        let result = crate::transport::send_json(&host, port, "POST", "/api/terminal/input", &body)
+        let result = crate::transport::send_json(&host, port, "POST", &path, &body)
             .map(|_| ());
         let _ = tx.send(result);
     });
     #[cfg(target_arch = "wasm32")]
     wasm_bindgen_futures::spawn_local(async move {
-        let result = crate::transport::fetch_send("POST", "/api/terminal/input", Some(&body))
+        let result = crate::transport::fetch_send("POST", &path, Some(&body))
             .await
             .map(|_| ());
         let _ = tx.send(result);
@@ -231,11 +249,14 @@ pub fn poll(state: &mut TerminalState, clock: f64, tx: &mut rune::Tx) -> bool {
         state.starting = false;
         match result {
             Ok(start) => {
-                state.name = start.name;
+                state.id = start.id;
+                state.command = start.command;
+                state.cursor = None;
                 state.pid = start.pid;
                 state.running = true;
                 state.error = None;
                 state.last_poll = 0.0;
+                send_initial_size(state);
             }
             Err(message) => state.error = Some(message),
         }
@@ -246,6 +267,7 @@ pub fn poll(state: &mut TerminalState, clock: f64, tx: &mut rune::Tx) -> bool {
         state.last_poll = clock;
         match result {
             Ok(poll) => {
+                state.cursor = Some(poll.cursor);
                 if !poll.output.is_empty() {
                     append_output(&mut state.output, &clean_terminal(&poll.output));
                     tx.scroll_to_bottom("terminal-output");
@@ -272,14 +294,16 @@ pub fn poll(state: &mut TerminalState, clock: f64, tx: &mut rune::Tx) -> bool {
     if state.open
         && state.running
         && state.poll_inbox.is_none()
-        && !state.name.is_empty()
+        && !state.id.is_empty()
         && clock - state.last_poll >= POLL_MS
     {
         state.last_poll = clock;
-        let name = state.name.clone();
+        let path = match state.cursor {
+            Some(cursor) => format!("/api/pty/{}/output?cursor={cursor}", state.id),
+            None => format!("/api/pty/{}/output", state.id),
+        };
         let (tx, rx) = std::sync::mpsc::channel();
         state.poll_inbox = Some(rx);
-        let path = format!("/api/terminal/output?name={name}");
         let (host, port) = (state.host.clone(), state.port);
         #[cfg(not(target_arch = "wasm32"))]
         std::thread::spawn(move || {
@@ -310,11 +334,28 @@ fn parse_poll(value: serde_json::Value) -> Result<TerminalPoll, String> {
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default()
             .to_string(),
-        running: value
-            .get("running")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false),
+        cursor: value.get("cursor").and_then(serde_json::Value::as_i64).unwrap_or(0),
+        running: value.get("status").and_then(serde_json::Value::as_str) == Some("running"),
     })
+}
+
+/// Tell the PTY the pane's approximate cell size (820×540 card at 11.5px
+/// mono). Sent once per session; the poll transport has no resize stream.
+fn send_initial_size(state: &TerminalState) {
+    if state.id.is_empty() {
+        return;
+    }
+    let path = format!("/api/pty/{}", state.id);
+    let body = serde_json::json!({"size": {"cols": 110, "rows": 30}});
+    let (host, port) = (state.host.clone(), state.port);
+    #[cfg(not(target_arch = "wasm32"))]
+    std::thread::spawn(move || {
+        let _ = crate::transport::send_json(&host, port, "PUT", &path, &body);
+    });
+    #[cfg(target_arch = "wasm32")]
+    wasm_bindgen_futures::spawn_local(async move {
+        let _ = crate::transport::fetch_send("PUT", &path, Some(&body)).await;
+    });
 }
 
 fn append_output(output: &mut String, chunk: &str) {
@@ -452,7 +493,12 @@ pub fn overlay<S: TerminalHost>(s: &S, width: f32, height: f32) -> El {
                 )
                 .child(
                     text(format!(
-                        "bash · {status}{}",
+                        "{} · {status}{}",
+                        if state.command.is_empty() {
+                            "shell".to_string()
+                        } else {
+                            state.command.clone()
+                        },
                         if state.pid > 0 {
                             format!(" · pid {}", state.pid)
                         } else {
@@ -748,7 +794,7 @@ mod tests {
         };
         host.terminal.open = true;
         host.terminal.running = true;
-        host.terminal.name = "exec-1".to_string();
+        host.terminal.id = "pty_test".to_string();
         host.terminal.output = "$ echo hi\nhi\n$ ".to_string();
         let env = Env::new(true, 1.0);
         let mut rt = Runtime::new(host, view, (1280.0, 900.0), env);

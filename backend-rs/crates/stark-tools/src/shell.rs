@@ -282,6 +282,7 @@ impl ShellManager {
             env,
             sink: Some(file.clone()),
             on_chunk: None,
+            size: None,
         };
         let owner = input.session_id.clone().unwrap_or_else(|| "shell".to_string());
         let spawned = self

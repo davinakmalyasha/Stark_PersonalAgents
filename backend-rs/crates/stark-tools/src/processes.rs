@@ -52,6 +52,8 @@ pub struct SpawnSpec {
     pub env: Vec<(String, String)>,
     pub sink: Option<PathBuf>,
     pub on_chunk: Option<Arc<dyn Fn(&[u8]) + Send + Sync>>,
+    /// Initial PTY size (cols, rows); pipes ignore it.
+    pub size: Option<(u16, u16)>,
 }
 
 impl SpawnSpec {
@@ -62,6 +64,7 @@ impl SpawnSpec {
             env: Vec::new(),
             sink: None,
             on_chunk: None,
+            size: None,
         }
     }
 }
@@ -437,8 +440,14 @@ impl ProcessManager {
         ),
         String,
     > {
+        let (cols, rows) = spec.size.unwrap_or((80, 24));
         let pair = native_pty_system()
-            .openpty(PtySize::default())
+            .openpty(PtySize {
+                rows: rows.max(1),
+                cols: cols.max(1),
+                pixel_width: 0,
+                pixel_height: 0,
+            })
             .map_err(|error| format!("failed to allocate PTY: {error}"))?;
         let mut builder = CommandBuilder::new(&spec.program);
         builder.args(&spec.args);

@@ -558,12 +558,14 @@ mod tests {
                 id: name.to_string(),
                 name: name.to_string(),
                 args: None,
-                status: ToolStatus::Done,
+                status: ToolStatus::Completed,
                 ok: Some(true),
                 ms: None,
                 preview: None,
                 agent: None,
                 children: Vec::new(),
+                child_session: None,
+                background_status: None,
             },
         }
     }

@@ -1714,12 +1714,14 @@ impl RuneTranscriptState {
                 id: "trace-tool".to_string(),
                 name: "grep".to_string(),
                 args: Some(r#"{"pattern":"Cinnamon Girl","path":"music/"}"#.to_string()),
-                status: crate::stream_accum::ToolStatus::Done,
+                status: crate::stream_accum::ToolStatus::Completed,
                 ok: Some(true),
                 ms: Some(42),
                 preview: Some("music/player.rs:88: Cinnamon Girl".to_string()),
                 agent: Some("Orchestrator".to_string()),
                 children: Vec::new(),
+                child_session: None,
+                background_status: None,
             },
         };
         let answer = "Playing **Cinnamon Girl** in your YouTube tab now — the track is at 04:48.";
@@ -1773,7 +1775,7 @@ impl RuneTranscriptState {
                     r#"{"items":[{"agent":"Developer","title":"1+1 · Dev","task":"how much is 1+1?"}]}"#
                         .to_string(),
                 ),
-                status: crate::stream_accum::ToolStatus::Done,
+                status: crate::stream_accum::ToolStatus::Completed,
                 ok: Some(true),
                 ms: None,
                 preview: None,
@@ -1784,6 +1786,8 @@ impl RuneTranscriptState {
                     label: Some("1+1 · Dev".to_string()),
                     ..crate::stream_accum::ChildRef::default()
                 }],
+                child_session: None,
+                background_status: None,
             },
         };
         let first = "I've called Dev with the question — it's queued now (`del-78ce63e531`). I'll relay its answer as soon as it reports back.";
@@ -9987,12 +9991,14 @@ mod tests {
                     id: id.to_string(),
                     name: name.to_string(),
                     args: Some(r#"{"id":"x"}"#.to_string()),
-                    status: ToolStatus::Done,
+                    status: ToolStatus::Completed,
                     ok: Some(true),
                     ms: Some(12),
                     preview: Some("ok".to_string()),
                     agent: None,
                     children,
+                    child_session: None,
+                    background_status: None,
                 },
             }
         };
@@ -10097,7 +10103,7 @@ mod tests {
                 id: "ev-1".to_string(),
                 name: "delegate".to_string(),
                 args: Some(r#"{"task":"help out"}"#.to_string()),
-                status: ToolStatus::Done,
+                status: ToolStatus::Completed,
                 ok: Some(true),
                 ms: None,
                 preview: None,
@@ -10109,6 +10115,8 @@ mod tests {
                     label: Some("help out".to_string()),
                     workspace_id: None,
                 }],
+                child_session: None,
+                background_status: None,
             },
         };
         s.rows = vec![RowData {

@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde_json::{json, Value};
 
 /// One tool call in the live timeline (`LiveToolEvent`).
+/// Follows `vendor/opencode-rune/crates/opencode-kit/src/model/mod.rs:270-276`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LiveToolEvent {
     pub id: String,
@@ -21,17 +22,44 @@ pub struct LiveToolEvent {
     pub preview: Option<String>,
     pub agent: Option<String>,
     pub children: Vec<ChildRef>,
+    /// Child session id for `subagent`/`task`/`delegate` calls, as upstream
+    /// carries it in `metadata.sessionID` (`subagent.ts:190-194`).
+    pub child_session: Option<String>,
+    /// `metadata.status` for background subagent calls (`"running"` while
+    /// the child execution continues after the tool part completes).
+    pub background_status: Option<String>,
 }
 
+/// Follows `vendor/opencode-rune/crates/opencode-kit/src/model/mod.rs:270-276`:
+/// `Pending` (input streaming) -> `Running` -> `Completed|Error`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolStatus {
+    Pending,
     Running,
-    Done,
+    Completed,
+    Error,
 }
 
 impl ToolStatus {
     pub fn is_running(self) -> bool {
-        self == ToolStatus::Running
+        matches!(self, ToolStatus::Pending | ToolStatus::Running)
+    }
+
+    /// Terminal (`Completed|Error`): no further live updates apply
+    /// (upstream `message-updater`: success only from `running`, failure
+    /// only from `streaming|running`).
+    pub fn is_done(self) -> bool {
+        matches!(self, ToolStatus::Completed | ToolStatus::Error)
+    }
+
+    /// Wire name used in snapshots/persistence (`parse.rs:63-66`).
+    pub fn wire(self) -> &'static str {
+        match self {
+            ToolStatus::Pending => "pending",
+            ToolStatus::Running => "running",
+            ToolStatus::Completed => "completed",
+            ToolStatus::Error => "error",
+        }
     }
 }
 
@@ -225,6 +253,17 @@ pub struct Delta {
     pub ms: Option<u64>,
     pub children: Vec<ChildRef>,
     pub status: Option<RunStatusNotice>,
+    /// Tool-call id (`id`/`call_id`) when the server sent one. Upstream
+    /// `session.tool.called` is keyed by it; Stark's live frames often omit
+    /// it, in which case the accumulator mints one (legacy path).
+    pub id: Option<String>,
+    /// Durable-only text field (preview). Kept distinct from `text`.
+    pub preview: Option<String>,
+    /// Child session id for subagent/task/delegate parts
+    /// (`metadata.sessionID` else `input.sessionID`).
+    pub child_session: Option<String>,
+    /// Background subagent status (`metadata.status == "running"`).
+    pub background_status: Option<String>,
 }
 
 impl Delta {
@@ -241,6 +280,23 @@ impl Delta {
             .map(|rows| rows.iter().filter_map(parse_child).collect())
             .unwrap_or_default();
         let status = v.get("status").and_then(parse_status);
+        // Upstream carries the child in `metadata.sessionID`, the input in
+        // `input.sessionID`. Stark's live frames carry it at the top level
+        // (`sessionID`/`session_id`/`chat_id` on tool_finished). Read all.
+        let metadata = v.get("metadata");
+        let input = v.get("input");
+        let child_session = metadata
+            .and_then(|m| m.get("sessionID").or_else(|| m.get("session_id")))
+            .or_else(|| input.and_then(|i| i.get("sessionID").or_else(|| i.get("session_id"))))
+            .or_else(|| v.get("sessionID").or_else(|| v.get("session_id")))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string);
+        let background_status = metadata
+            .and_then(|m| m.get("status"))
+            .or_else(|| v.get("status").filter(|st| st.is_string()))
+            .and_then(Value::as_str)
+            .map(str::to_string);
         Self {
             kind: s("kind").unwrap_or_default(),
             // Durable `tool_finished` rollouts carry `preview`, not `text`.
@@ -252,6 +308,10 @@ impl Delta {
             ms: v.get("ms").and_then(Value::as_u64),
             children,
             status,
+            id: s("id").or_else(|| s("call_id")),
+            preview: s("preview"),
+            child_session,
+            background_status,
         }
     }
 }
@@ -496,26 +556,71 @@ impl StreamAccum {
             }
             "tool_started" => {
                 self.retry = None;
-                let id = next_tool_id(now);
-                self.push_tool(LiveToolEvent {
-                    id,
-                    name: delta.tool.clone().unwrap_or_else(|| "tool".to_string()),
-                    args: delta.args.clone(),
-                    status: ToolStatus::Running,
-                    ok: None,
-                    ms: None,
-                    preview: None,
-                    agent: delta.agent.clone(),
-                    children: Vec::new(),
+                // Follows upstream `session.tool.called`: the part already
+                // exists as `Pending` (input streaming); a duplicate call is
+                // a defect server-side, so an existing running/pending call
+                // with the same id is reused rather than duplicated.
+                let name = delta.tool.clone().unwrap_or_else(|| "tool".to_string());
+                let existing_id = delta.id.clone().and_then(|id| {
+                    self.tool_events
+                        .iter()
+                        .find(|ev| ev.id == id && ev.name == name)
+                        .map(|ev| ev.id.clone())
                 });
+                if let Some(id) = existing_id {
+                    if let Some(ev) = self.tool_events.iter_mut().find(|ev| ev.id == id) {
+                        ev.status = ToolStatus::Running;
+                        if ev.args.is_none() {
+                            ev.args = delta.args.clone();
+                        }
+                    }
+                } else {
+                    let id = delta.id.clone().unwrap_or_else(|| next_tool_id(now));
+                    // A call whose input is still streaming (no args yet and
+                    // no known name beyond the placeholder) starts `Pending`;
+                    // once args arrive it is `Running`. Stark's live frames
+                    // usually carry both, so this is the honest minimum.
+                    let status = if delta.args.is_none() {
+                        ToolStatus::Pending
+                    } else {
+                        ToolStatus::Running
+                    };
+                    self.push_tool(LiveToolEvent {
+                        id,
+                        name,
+                        args: delta.args.clone(),
+                        status,
+                        ok: None,
+                        ms: None,
+                        preview: None,
+                        agent: delta.agent.clone(),
+                        children: Vec::new(),
+                        child_session: delta.child_session.clone(),
+                        background_status: delta.background_status.clone(),
+                    });
+                }
             }
             "tool_finished" => {
                 self.retry = None;
                 let name = delta.tool.clone().unwrap_or_else(|| "tool".to_string());
-                let open = self
-                    .tool_events
-                    .iter()
-                    .rposition(|ev| ev.status.is_running() && ev.name == name);
+                // Terminal settle only from a live call (`Pending|Running`),
+                // matching `message-updater`: success requires `running`,
+                // failure requires `streaming|running`. A late finish for
+                // an already-settled call is dropped, never double-applied.
+                let open = delta.id.as_ref().and_then(|id| {
+                    self.tool_events
+                        .iter()
+                        .rposition(|ev| ev.id == *id && !ev.status.is_done())
+                });
+                let open = open.or_else(|| {
+                    self.tool_events
+                        .iter()
+                        .rposition(|ev| ev.status.is_running() && ev.name == name)
+                });
+                let terminal = match delta.ok {
+                    Some(false) => ToolStatus::Error,
+                    _ => ToolStatus::Completed,
+                };
                 if let Some(index) = open {
                     let children = if delta.children.is_empty() {
                         legacy_child_refs(&delta.text)
@@ -523,14 +628,20 @@ impl StreamAccum {
                         delta.children.clone()
                     };
                     let ev = &mut self.tool_events[index];
-                    ev.status = ToolStatus::Done;
+                    ev.status = terminal;
                     ev.ok = delta.ok;
                     ev.ms = delta.ms;
-                    ev.preview = Some(delta.text.clone()).filter(|s| !s.is_empty());
+                    ev.preview = Some(delta.text.clone())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| delta.preview.clone().filter(|s| !s.is_empty()));
                     ev.children = children;
                     if ev.agent.is_none() {
                         ev.agent = delta.agent.clone();
                     }
+                    if ev.child_session.is_none() {
+                        ev.child_session = delta.child_session.clone();
+                    }
+                    ev.background_status = delta.background_status.clone();
                     let id = ev.id.clone();
                     self.sync_tool(&id);
                 } else {
@@ -542,15 +653,19 @@ impl StreamAccum {
                         delta.children.clone()
                     };
                     self.push_tool(LiveToolEvent {
-                        id: next_tool_id(now),
+                        id: delta.id.clone().unwrap_or_else(|| next_tool_id(now)),
                         name,
                         args: delta.args.clone(),
-                        status: ToolStatus::Done,
+                        status: terminal,
                         ok: delta.ok,
                         ms: delta.ms,
-                        preview: Some(delta.text.clone()).filter(|s| !s.is_empty()),
+                        preview: Some(delta.text.clone())
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| delta.preview.clone().filter(|s| !s.is_empty())),
                         agent: delta.agent.clone(),
                         children,
+                        child_session: delta.child_session.clone(),
+                        background_status: delta.background_status.clone(),
                     });
                 }
             }
@@ -795,7 +910,9 @@ pub fn segment_to_json(segment: &StreamSegment) -> Value {
             let mut event = json!({
                 "id": ev.id,
                 "name": ev.name,
-                "status": if ev.status.is_running() { "running" } else { "done" },
+                // Wire vocabulary follows `parse.rs:63-66`, not the legacy
+                // running/done pair: replays parse back identically.
+                "status": ev.status.wire(),
             });
             if let Some(args) = &ev.args {
                 event["args"] = json!(args);
@@ -881,7 +998,7 @@ pub fn parse_segments(v: &Value) -> Vec<StreamSegment> {
                 let status = if ev.get("status").and_then(Value::as_str) == Some("running") {
                     ToolStatus::Running
                 } else {
-                    ToolStatus::Done
+                    ToolStatus::Completed
                 };
                 let children = ev
                     .get("children")
@@ -912,6 +1029,8 @@ pub fn parse_segments(v: &Value) -> Vec<StreamSegment> {
                             .and_then(Value::as_str)
                             .map(ToString::to_string),
                         children,
+                        child_session: None,
+                        background_status: None,
                     },
                 });
             }
@@ -1023,13 +1142,15 @@ mod tests {
         );
         assert_eq!(acc.tool_events.len(), 1);
         let ev = &acc.tool_events[0];
-        assert_eq!(ev.status, ToolStatus::Done);
+        // `ok:false` is a failed call: upstream `status:"error"` maps to
+        // `ToolStatus::Error`, never `Completed` (`parse.rs:63-66`).
+        assert_eq!(ev.status, ToolStatus::Error);
         assert_eq!(ev.ok, Some(false));
         assert_eq!(ev.ms, Some(12));
         let StreamSegment::Tool { ev: segment } = &acc.segments[0] else {
             panic!("expected tool segment");
         };
-        assert_eq!(segment.status, ToolStatus::Done);
+        assert_eq!(segment.status, ToolStatus::Error);
         assert_eq!(segment.preview.as_deref(), Some("Error: nope"));
     }
 
@@ -1049,7 +1170,7 @@ mod tests {
         );
         assert_eq!(acc.tool_events.len(), 1);
         assert_eq!(acc.segments.len(), 1);
-        assert_eq!(acc.tool_events[0].status, ToolStatus::Done);
+        assert_eq!(acc.tool_events[0].status, ToolStatus::Completed);
     }
 
     #[test]

@@ -793,7 +793,7 @@
     },
     {
       "name": "workspace",
-      "description": "Manage project workspaces (the folder registry in .deep_agents/workspaces.json). action=create makes a new folder under root, or registers an existing path, or clones a git repo with repo=; action=clone re-clones a registered workspace that is missing on this machine; action=list shows registered folders plus the virtual General/House/Personal/DFD workspaces; action=info looks one up by id, name, or path; action=remove unregisters it (files are never deleted, virtual workspaces cannot be removed). Results report the folder relative to the projects root, never an absolute path. Starting work stays in delegate / agent spawn / create_group \u2014 this tool never starts an agent or creates a chat.",
+      "description": "Manage project workspaces (the folder registry in .deep_agents/workspaces.json). action=create makes a new folder under root, or registers an existing path, or clones a git repo with repo=; action=clone re-clones a registered workspace that is missing on this machine; action=list shows registered projects including the canonical Main (harness) and DFD workspaces; action=info looks one up by id, name, or path; action=remove unregisters it (files are never deleted, canonical workspaces cannot be removed). Results report the folder relative to the projects root, never an absolute path. Starting work stays in delegate / agent spawn / create_group \u2014 this tool never starts an agent or creates a chat.",
       "parameters": {
         "type": "object",
         "properties": {

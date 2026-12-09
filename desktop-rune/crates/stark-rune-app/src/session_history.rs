@@ -1594,7 +1594,7 @@ mod tests {
     fn host() -> Host {
         let mut thread = RuneTranscriptState::empty_home();
         thread.title = "Login flow".to_string();
-        thread.workspace_id = "_general".to_string();
+        thread.workspace_id = "ws-harness".to_string();
         thread.chat_id = "chat-1".to_string();
         thread.chat_ready = true;
         thread.rows = vec![

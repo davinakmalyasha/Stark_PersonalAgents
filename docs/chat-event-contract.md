@@ -16,8 +16,7 @@ POST /api/chats/{chat_id}/run
   "model": "…",
   "temperature": 0.7,
   "workspace_path": "D:/work",
-  "workspace_id": "_general",
-  "workspace_kind": "general",
+  "workspace_id": "ws-harness",
   "attachments": [],
   "command_id": "cmd_…",
   "id": "msg_…",
@@ -40,6 +39,11 @@ POST /api/chats/{chat_id}/run
   (`409 {"code":"command_abandoned","retryable":true}`).
 - `id` is the inbox/user-message id. OpenCode's inbox item id becomes the
   message id on delivery; Stark does the same. Omit it on old clients.
+- `workspace_id` is a registered project id (`ws-harness` is Main, the
+  harness-root project). Omit it to keep the chat's stored workspace (or
+  Main for a new chat). There is no workspace-kind field: agent selection
+  is explicit agent → persisted chat agent → workspace binding → custom
+  routing → built-in path fallback.
 - `delivery` is `steer` (join the running turn at its next step) or `queue`
   (wait for the turn end). When the chat is busy, naming a delivery admits
   the prompt to the inbox and returns `202`; omitting it keeps the legacy

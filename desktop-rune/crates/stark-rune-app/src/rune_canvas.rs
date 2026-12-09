@@ -26,7 +26,7 @@ pub const RAIL_W: f32 = 49.0;
 pub const DOT_STEP: f32 = 26.0;
 /// Chat kinds (the workspace dropdown). Chats are the only type — no
 /// workspace scoping, everything lives in side tabs on one page.
-pub const CHAT_KINDS: [&str; 4] = ["Main", "Coding", "House", "General"];
+pub const CHAT_KINDS: [&str; 2] = ["Main", "Coding"];
 
 /// Visible top-level rows in the Main filter before Load more
 /// (`HouseSidebar.GENERAL_PAGE`).
@@ -35,13 +35,12 @@ pub const GENERAL_PAGE: usize = 15;
 /// (`HouseSidebar.PROJECT_PAGE`).
 pub const PROJECT_PAGE: usize = 7;
 
-/// Native mode label → the reference UI `ChatsFilter` (persisted in `/api/ui/state`).
+/// Native mode label → the persisted `ChatsFilter` (`/api/ui/state`):
+/// Main (harness project) or Coding (project folders).
 pub fn filter_for_kind(kind: &str) -> &'static str {
     match kind {
         "Coding" => "coding",
-        "House" => "house",
-        "General" => "personal",
-        _ => "general",
+        _ => "main",
     }
 }
 
@@ -49,10 +48,9 @@ pub fn filter_for_kind(kind: &str) -> &'static str {
 /// current mode (the server may predate a filter name).
 pub fn kind_for_filter(filter: &str) -> Option<&'static str> {
     match filter {
-        "general" => Some("Main"),
         "coding" => Some("Coding"),
-        "house" => Some("House"),
-        "personal" => Some("General"),
+        // Legacy filter values named rooms that now live in Main.
+        "main" | "general" | "personal" | "house" => Some("Main"),
         _ => None,
     }
 }
@@ -769,14 +767,16 @@ impl CanvasState {
         }
     }
 
-    /// Kind label for a real chat (`CHAT_KINDS` family).
-    fn kind_for(workspace_kind: &str) -> &'static str {
-        match workspace_kind {
-            "project" | "dfd" => "Coding",
-            "house" => "House",
-            "personal" => "General",
-            _ => "Main",
-        }
+    /// Sidebar mode for a chat's workspace: the harness project is Main,
+    /// every project folder is Coding.
+    fn mode_for_workspace(&self, workspace_id: &str) -> &'static str {
+        let canonical = crate::chats::canonical_workspace_id(workspace_id);
+        let harness = canonical == crate::chats::HARNESS_WORKSPACE_ID
+            || self
+                .workspaces
+                .iter()
+                .any(|w| w.id == canonical && w.is_harness());
+        if harness { "Main" } else { "Coding" }
     }
 
     /// Rebuild the map cards from `open_tabs` + `chat_rows` using the reference UI
@@ -818,7 +818,7 @@ impl CanvasState {
                 .chat_rows
                 .iter()
                 .find(|c| c.card_id() == g.id)
-                .map(|c| Self::kind_for(&c.workspace_kind))
+                .map(|c| self.mode_for_workspace(&c.workspace_id))
                 .unwrap_or("Main");
             layout_meta.insert(
                 g.id.clone(),
@@ -954,7 +954,7 @@ impl CanvasState {
             .cloned()
             .collect();
         if restored.is_empty() {
-            if let Some(ws) = self.workspaces.iter().find(|w| w.is_general()) {
+            if let Some(ws) = self.workspaces.iter().find(|w| w.is_harness()) {
                 if let Some(chat) = self.chat_rows.iter().find(|c| c.workspace_id == ws.id) {
                     restored.push(chat.key());
                 }
@@ -1020,7 +1020,7 @@ impl CanvasState {
                 .workspaces
                 .iter()
                 .find(|w| w.id == chat.workspace_id)
-                .map(|w| w.is_general() || w.is_house() || w.is_personal())
+                .map(|w| w.is_harness())
                 .unwrap_or(false);
             if !special && chat.parent_chat_id.is_none() {
                 fresh.push(key);
@@ -1184,7 +1184,7 @@ impl CanvasState {
     pub fn running_tab_for(&self, run: Option<&crate::cloud::CloudActive>) -> Option<String> {
         let run = run.filter(|run| run.running)?;
         let ws = if run.workspace_path.trim().is_empty() {
-            self.workspaces.iter().find(|w| w.is_general())
+            self.workspaces.iter().find(|w| w.is_harness())
         } else {
             self.workspaces.iter().find(|w| {
                 !w.path.is_empty() && w.path.eq_ignore_ascii_case(run.workspace_path.trim())
@@ -1309,7 +1309,7 @@ impl CanvasState {
             self.workspaces.push(crate::chats::ChatWorkspace {
                 id: workspace_id.to_string(),
                 name: workspace_id.trim_start_matches("ws-").to_string(),
-                kind: "project".to_string(),
+                harness: workspace_id == crate::chats::HARNESS_WORKSPACE_ID,
                 path: String::new(),
                 chat_count: 0,
                 exists: true,
@@ -1328,7 +1328,6 @@ impl CanvasState {
                 id: chat_id.to_string(),
                 workspace_id: workspace_id.to_string(),
                 workspace_name: workspace.name.clone(),
-                workspace_kind: workspace.kind.clone(),
                 title: title.to_string(),
                 updated_at: at.clone(),
                 created_at: at,
@@ -1621,7 +1620,7 @@ impl CanvasState {
                     // `chat:local:*` is a draft card, not workspace "local".
                     // It lives in the general workspace and gets a real chat
                     // id on its first send (`HouseChat`'s activeChatId).
-                    thread.workspace_id = "_general".to_string();
+                    thread.workspace_id = crate::chats::HARNESS_WORKSPACE_ID.to_string();
                     thread.chat_id.clear();
                     thread.chat_ready = false;
                 } else if let Some((ws, chat)) = key.split_once(':') {
@@ -1869,26 +1868,22 @@ impl CanvasState {
         id
     }
 
-    /// Workspace a "+ New chat" lands in for the active mode (the reference UI's
-    /// adaptive +): projects for Coding, the personal room for General.
+    /// Workspace a "+ New chat" lands in for the active mode: the first
+    /// project (by name) for Coding, the harness project for Main.
     fn draft_workspace_id(&self, kind: &str) -> String {
-        let by_kind = |pick: &dyn Fn(&crate::chats::ChatWorkspace) -> bool| {
+        if kind == "Coding" {
             self.workspaces
-                .iter()
-                .find(|w| pick(w))
-                .map(|w| w.id.clone())
-        };
-        match kind {
-            "Coding" => self
-                .workspaces
                 .iter()
                 .filter(|w| w.is_project())
                 .min_by(|a, b| a.name.cmp(&b.name))
                 .map(|w| w.id.clone())
-                .unwrap_or_else(|| "_general".to_string()),
-            "House" => by_kind(&|w| w.is_house()).unwrap_or_else(|| "_house".to_string()),
-            "General" => by_kind(&|w| w.is_personal()).unwrap_or_else(|| "_personal".to_string()),
-            _ => by_kind(&|w| w.is_general()).unwrap_or_else(|| "_general".to_string()),
+                .unwrap_or_else(|| crate::chats::HARNESS_WORKSPACE_ID.to_string())
+        } else {
+            self.workspaces
+                .iter()
+                .find(|w| w.is_harness())
+                .map(|w| w.id.clone())
+                .unwrap_or_else(|| crate::chats::HARNESS_WORKSPACE_ID.to_string())
         }
     }
 
@@ -5390,7 +5385,9 @@ fn sidebar_thread<S: CanvasHost + 'static>(
                     .inert()
                     .shape(if spawned {
                         bot_icon(12.0, ink("#a1a1aa"))
-                    } else if chat.workspace_kind == "general" {
+                    } else if crate::chats::canonical_workspace_id(&chat.workspace_id)
+                        == crate::chats::HARNESS_WORKSPACE_ID
+                    {
                         chat_row_icon(12.0, ink("#52525b"))
                     } else {
                         // The reference UI `renderRow`: non-spawned rows use the chat
@@ -6128,7 +6125,7 @@ pub fn chats_panel<S: CanvasHost + 'static>(s: &CanvasState) -> El {
                         .map(|kids| {
                             kids.iter()
                                 .filter(|kid| {
-                                    CanvasState::kind_for(&kid.workspace_kind) == s.sessions.kind
+                                    s.mode_for_workspace(&kid.workspace_id) == s.sessions.kind
                                 })
                                 .copied()
                                 .collect()
@@ -6160,7 +6157,7 @@ pub fn chats_panel<S: CanvasHost + 'static>(s: &CanvasState) -> El {
             let mut tops: Vec<&crate::chats::ChatSummary> = Vec::new();
             for chat in filt {
                 let title = crate::chats::display_title(&chat.title);
-                let kind = CanvasState::kind_for(&chat.workspace_kind);
+                let kind = s.mode_for_workspace(&chat.workspace_id);
                 if kind != s.sessions.kind {
                     continue;
                 }
@@ -6195,7 +6192,7 @@ pub fn chats_panel<S: CanvasHost + 'static>(s: &CanvasState) -> El {
                         .map(|kids| {
                             kids.iter()
                                 .filter(|kid| {
-                                    CanvasState::kind_for(&kid.workspace_kind) == s.sessions.kind
+                                    s.mode_for_workspace(&kid.workspace_id) == s.sessions.kind
                                 })
                                 .copied()
                                 .collect()
@@ -6554,7 +6551,7 @@ mod tests {
         let mut s = CanvasState::map();
         s.real = true;
         let fork = crate::session_history::ForkOk {
-            workspace_id: "_general".to_string(),
+            workspace_id: "ws-harness".to_string(),
             chat_id: "chat-fork".to_string(),
             title: "Source (fork)".to_string(),
             prompt: "Edit this prompt".to_string(),
@@ -6565,9 +6562,9 @@ mod tests {
             }],
         };
         s.open_forked_chat(&fork);
-        assert!(s.open_tabs.iter().any(|key| key == "_general:chat-fork"));
-        assert_eq!(s.active_tab, "_general:chat-fork");
-        let id = "chat:_general:chat-fork";
+        assert!(s.open_tabs.iter().any(|key| key == "ws-harness:chat-fork"));
+        assert_eq!(s.active_tab, "ws-harness:chat-fork");
+        let id = "chat:ws-harness:chat-fork";
         assert_eq!(
             s.card(id).map(|card| card.title.as_str()),
             Some("Source (fork)"),
@@ -6582,7 +6579,7 @@ mod tests {
         assert!(
             s.chat_rows
                 .iter()
-                .any(|chat| chat.key() == "_general:chat-fork"),
+                .any(|chat| chat.key() == "ws-harness:chat-fork"),
             "the local sidebar row exists before the next snapshot"
         );
     }
@@ -6621,7 +6618,7 @@ mod tests {
         {
             let thread = s.sessions.threads.get_mut(&old).unwrap();
             thread.pending_rekey = Some(("team".to_string(), "real-9".to_string()));
-            assert_eq!(thread.workspace_id, "_general");
+            assert_eq!(thread.workspace_id, "ws-harness");
             assert!(thread.chat_id.is_empty());
             assert!(!thread.chat_ready);
         }
@@ -6683,7 +6680,6 @@ mod tests {
                 id: "chat-1".to_string(),
                 workspace_id: "ws-general".to_string(),
                 workspace_name: "General".to_string(),
-                workspace_kind: "general".to_string(),
                 title: "New Conversation".to_string(),
                 ..Default::default()
             }],
@@ -6945,7 +6941,7 @@ mod tests {
         fn chat(id: &str, updated: &str) -> crate::chats::ChatSummary {
             crate::chats::ChatSummary {
                 id: id.to_string(),
-                workspace_id: "_general".to_string(),
+                workspace_id: "ws-harness".to_string(),
                 title: id.to_string(),
                 updated_at: updated.to_string(),
                 ..Default::default()
@@ -6955,8 +6951,8 @@ mod tests {
         state.view_w = 740.0;
         state.view_h = 500.0;
         let mut snapshot = crate::chats::ChatSnapshot {
-            open_tabs: vec!["_general:a".into(), "_general:b".into()],
-            active_tab: "_general:a".into(),
+            open_tabs: vec!["ws-harness:a".into(), "ws-harness:b".into()],
+            active_tab: "ws-harness:a".into(),
             messages: std::collections::HashMap::new(),
             chats: vec![
                 chat("a", "2026-01-01T00:00:00Z"),
@@ -6967,8 +6963,8 @@ mod tests {
         state.adopt_boot_snapshot(&snapshot);
         assert!(state.cam_fitted, "the first snapshot fits the map");
         let fitted = state.cam;
-        let a = "chat:_general:a";
-        let b = "chat:_general:b";
+        let a = "chat:ws-harness:a";
+        let b = "chat:ws-harness:b";
         let (ax, ay) = (state.card(a).unwrap().x, state.card(a).unwrap().y);
         // A manual arrangement survives poll/resize (the reference UI keeps auto items'
         // x/y and the saved view).
@@ -6994,7 +6990,7 @@ mod tests {
         // Becoming a child changes the structural slot: the stale x/y is
         // dropped for the fresh layout position.
         snapshot.chats[1].parent_chat_id = Some("a".to_string());
-        snapshot.chats[1].parent_workspace_id = Some("_general".to_string());
+        snapshot.chats[1].parent_workspace_id = Some("ws-harness".to_string());
         let (fresh, _) = crate::chats::layout(&snapshot);
         let fresh_b = fresh.iter().find(|g| g.id == b).unwrap();
         state.apply_chat_snapshot(&snapshot);
@@ -7295,9 +7291,8 @@ mod tests {
     fn sidebar_state() -> CanvasState {
         let chat = |id: &str, title: &str, at: &str| crate::chats::ChatSummary {
             id: id.to_string(),
-            workspace_id: "_general".to_string(),
+            workspace_id: "ws-harness".to_string(),
             workspace_name: "General".to_string(),
-            workspace_kind: "general".to_string(),
             title: title.to_string(),
             updated_at: at.to_string(),
             ..Default::default()
@@ -7305,9 +7300,8 @@ mod tests {
         let mut s = CanvasState::map();
         s.real = true;
         s.workspaces = vec![crate::chats::ChatWorkspace {
-            id: "_general".to_string(),
+            id: "ws-harness".to_string(),
             name: "General".to_string(),
-            kind: "general".to_string(),
             exists: true,
             ..Default::default()
         }];
@@ -7315,7 +7309,7 @@ mod tests {
             chat("a", "alpha", "2026-11-11T09:00:00Z"),
             chat("b", "bravo", "2026-11-10T09:00:00Z"),
         ];
-        s.sessions.pinned = vec!["_general:b".to_string()];
+        s.sessions.pinned = vec!["ws-harness:b".to_string()];
         s
     }
 
@@ -7345,7 +7339,7 @@ mod tests {
     fn rename_field_takes_focus_and_selects_the_title() {
         use rune::{Key, KeyEvent, Mods};
         let mut s = sidebar_state();
-        s.start_rename("_general:b");
+        s.start_rename("ws-harness:b");
         {
             let (_, edit) = s.sessions.editing.as_ref().expect("rename started");
             assert!(edit.focused, "the shell tick must not see an instant blur");
@@ -7383,7 +7377,7 @@ mod tests {
     fn rename_commits_when_the_field_loses_focus() {
         use rune::{Key, KeyEvent, Mods};
         let mut s = sidebar_state();
-        s.start_rename("_general:b");
+        s.start_rename("ws-harness:b");
         let env = Env::new(true, 1.0);
         let mut rt = Runtime::new(s, sidebar_only, (248.0, 900.0), env);
         rt.frame(0.0);
@@ -7416,7 +7410,7 @@ mod tests {
     fn escape_cancels_inline_rename_without_writing() {
         use rune::{Key, KeyEvent, Mods};
         let mut s = sidebar_state();
-        s.start_rename("_general:b");
+        s.start_rename("ws-harness:b");
         let env = Env::new(true, 1.0);
         let mut rt = Runtime::new(s, sidebar_only, (248.0, 900.0), env);
         rt.frame(0.0);
@@ -7440,16 +7434,16 @@ mod tests {
         let env = Env::new(true, 1.0);
         let mut rt = Runtime::new(sidebar_state(), sidebar_only, (248.0, 900.0), env);
         rt.frame(0.0);
-        let b = "side-chat:_general:b";
-        let a = "side-chat:_general:a";
+        let b = "side-chat:ws-harness:b";
+        let a = "side-chat:ws-harness:a";
         let (rb, _) = rt.presented(b).unwrap();
         let (ra, _) = rt.presented(a).unwrap();
         assert!(rb[1] < ra[1], "pinned bravo sorts above alpha");
         assert!(
-            rt.find("side-chat:_general:b-pinmark").is_some(),
+            rt.find("side-chat:ws-harness:b-pinmark").is_some(),
             "pinned rows carry the rotated pin"
         );
-        let actions = "side-chat:_general:b-actions";
+        let actions = "side-chat:ws-harness:b-actions";
         let (rect, opacity) = rt.presented(actions).unwrap();
         assert!(opacity < 0.01, "cluster rests hidden: {opacity}");
         assert!(
@@ -7470,18 +7464,18 @@ mod tests {
         let env = Env::new(true, 1.0);
         let mut rt = Runtime::new(sidebar_state(), sidebar_only, (248.0, 900.0), env);
         rt.frame(0.0);
-        let (bx, by) = rt.find("side-chat:_general:b").unwrap();
+        let (bx, by) = rt.find("side-chat:ws-harness:b").unwrap();
         rt.pointer_move(bx, by);
         for _ in 0..4 {
             rt.frame(1.0 / 60.0);
         }
-        let (dx, dy) = rt.find("side-chat:_general:b-delete").unwrap();
+        let (dx, dy) = rt.find("side-chat:ws-harness:b-delete").unwrap();
         rt.pointer_down(dx, dy);
         rt.pointer_up(dx, dy);
         for _ in 0..2 {
             rt.frame(1.0 / 60.0);
         }
-        assert!(rt.state.delete_confirming("_general:b"), "first press arms");
+        assert!(rt.state.delete_confirming("ws-harness:b"), "first press arms");
         rt.pointer_down(dx, dy);
         rt.pointer_up(dx, dy);
         for _ in 0..2 {
@@ -7501,13 +7495,13 @@ mod tests {
         // Mid-animation: a long window keeps the test's own startup time from
         // moving off the midpoint. Eased progress is ~0.5, so the 34.8 pt slot
         // should be near 17.4 pt with the opacity near 0.5.
-        s.sessions.deleting = Some(("_general:b".to_string(), now - 100_000, now + 100_000));
+        s.sessions.deleting = Some(("ws-harness:b".to_string(), now - 100_000, now + 100_000));
         let env = Env::new(true, 1.0);
         let mut rt = Runtime::new(s, sidebar_only, (248.0, 900.0), env);
         rt.frame(0.0);
-        let actions = "side-chat:_general:b-actions";
+        let actions = "side-chat:ws-harness:b-actions";
         assert!(rt.find(actions).is_none(), "deleting row drops the cluster");
-        let (rect, opacity) = rt.presented("side-wrap-chat:_general:b").unwrap();
+        let (rect, opacity) = rt.presented("side-wrap-chat:ws-harness:b").unwrap();
         assert!(
             rect[3] < 12.0 && rect[3] > 2.0,
             "the slot collapses with the fade: {rect:?}"
@@ -7525,7 +7519,6 @@ mod tests {
             id: id.to_string(),
             workspace_id: ws.to_string(),
             workspace_name: ws.to_string(),
-            workspace_kind: "project".to_string(),
             title: id.to_string(),
             updated_at: created.to_string(),
             created_at: created.to_string(),
@@ -7556,7 +7549,6 @@ mod tests {
             id: id.to_string(),
             workspace_id: ws.to_string(),
             workspace_name: ws.to_string(),
-            workspace_kind: "project".to_string(),
             title: id.to_string(),
             updated_at: at.to_string(),
             created_at: at.to_string(),
@@ -7566,7 +7558,6 @@ mod tests {
         let ws = |id: &str, name: &str, exists: bool| ChatWorkspace {
             id: id.to_string(),
             name: name.to_string(),
-            kind: "project".to_string(),
             exists,
             ..Default::default()
         };
@@ -7610,7 +7601,6 @@ mod tests {
                 id: format!("extra-{i}"),
                 workspace_id: "ws-a".to_string(),
                 workspace_name: "Alpha".to_string(),
-                workspace_kind: "project".to_string(),
                 title: format!("extra-{i}"),
                 updated_at: format!("2026-11-01T00:00:{i:02}Z"),
                 created_at: format!("2026-11-01T00:00:{i:02}Z"),
@@ -7643,9 +7633,8 @@ mod tests {
         for i in 0..16 {
             s.chat_rows.push(crate::chats::ChatSummary {
                 id: format!("g{i}"),
-                workspace_id: "_general".to_string(),
+                workspace_id: "ws-harness".to_string(),
                 workspace_name: "General".to_string(),
-                workspace_kind: "general".to_string(),
                 title: format!("g{i}"),
                 updated_at: format!("2026-11-01T00:00:{i:02}Z"),
                 created_at: format!("2026-11-01T00:00:{i:02}Z"),
@@ -7673,31 +7662,31 @@ mod tests {
     #[test]
     fn inline_rename_commits_and_delete_is_two_step() {
         let mut s = sidebar_state();
-        s.start_rename("_general:b");
+        s.start_rename("ws-harness:b");
         assert!(s.sessions.confirm_delete.is_none());
         s.sessions.editing.as_mut().expect("rename started").1 = rune::TextEdit::new("  Renamed  ");
         let write = s.commit_editing().expect("changed title writes");
-        assert_eq!(write.0, "_general");
+        assert_eq!(write.0, "ws-harness");
         assert_eq!(write.1, "b");
         assert_eq!(write.2, "Renamed");
         assert_eq!(s.chat_rows[1].title, "Renamed");
         assert!(s.sessions.editing.is_none());
         // A blank or unchanged title only closes the field.
-        s.start_rename("_general:b");
+        s.start_rename("ws-harness:b");
         s.sessions.editing.as_mut().expect("rename started").1 = rune::TextEdit::new("   ");
         assert!(s.commit_editing().is_none());
         // First press arms the 2.5s confirm; the second starts the 220ms fade.
-        s.press_delete("_general:b");
-        assert!(s.delete_confirming("_general:b"));
+        s.press_delete("ws-harness:b");
+        assert!(s.delete_confirming("ws-harness:b"));
         assert!(s.sessions.deleting.is_none());
-        s.press_delete("_general:b");
+        s.press_delete("ws-harness:b");
         assert!(s.sessions.confirm_delete.is_none());
         assert!(s
             .sessions
             .deleting
             .as_ref()
-            .is_some_and(|(id, _, _)| id == "_general:b"));
-        assert!(s.delete_fade("_general:b").is_some());
+            .is_some_and(|(id, _, _)| id == "ws-harness:b"));
+        assert!(s.delete_fade("ws-harness:b").is_some());
     }
 
     #[test]
@@ -7705,39 +7694,22 @@ mod tests {
         let mut s = CanvasState::map();
         s.workspaces = vec![
             crate::chats::ChatWorkspace {
-                id: "_general".to_string(),
-                kind: "general".to_string(),
-                ..Default::default()
-            },
-            crate::chats::ChatWorkspace {
-                id: "_house".to_string(),
-                kind: "house".to_string(),
-                ..Default::default()
-            },
-            crate::chats::ChatWorkspace {
-                id: "_personal".to_string(),
-                kind: "personal".to_string(),
+                id: crate::chats::HARNESS_WORKSPACE_ID.to_string(),
+                harness: true,
                 ..Default::default()
             },
             crate::chats::ChatWorkspace {
                 id: "proj-zeta".to_string(),
                 name: "Zeta".to_string(),
-                kind: "project".to_string(),
                 ..Default::default()
             },
             crate::chats::ChatWorkspace {
                 id: "proj-alpha".to_string(),
                 name: "Alpha".to_string(),
-                kind: "project".to_string(),
                 ..Default::default()
             },
         ];
-        for (kind, expected) in [
-            ("Main", "_general"),
-            ("Coding", "proj-alpha"),
-            ("House", "_house"),
-            ("General", "_personal"),
-        ] {
+        for (kind, expected) in [("Main", crate::chats::HARNESS_WORKSPACE_ID), ("Coding", "proj-alpha")] {
             s.sessions.kind = kind.to_string();
             let id = s.new_session();
             assert_eq!(

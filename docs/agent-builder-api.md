@@ -96,11 +96,12 @@ Notes:
   alias. Aliases are never listed as agents.
 - `code_mode` is `off` (default) or `hybrid` for custom agents. `execute` is
   required for hybrid and forbidden for off.
-- `routing` is custom-only. It applies only when no explicit agent or chat
-  `agentKey` exists and the workspace kind is generic. Both lists non-empty
-  means both must match. A unique match wins; multiple matches fall back with
-  a warning. Explicit built-in keys and virtual kinds (`general`, `house`,
-  `personal`, `design`, …) win over routing.
+- `routing` is custom-only. It applies only when no explicit agent, chat
+  `agentKey`, or workspace binding exists. `workspace_kinds` holds project
+  classes derived from the run path: `main` for the harness root, `coding`
+  for any project folder (other values are rejected on save). Non-empty
+  lists are ANDed. A unique match wins; multiple matches fall back with a
+  warning.
 - Routing paths are absolute globs. `\` is normalized to `/`, trailing
   separators are ignored, and matching is case-insensitive on Windows and
   macOS. Empty or relative globs fail save validation; on load they are
@@ -308,7 +309,7 @@ Existing request plus optional `agent` (alias: `agent_key`):
 {
   "prompt": "...",
   "workspace_path": "D:/project",
-  "workspace_kind": "coding",
+  "workspace_id": "ws-...",
   "agent": "backend"
 }
 ```
@@ -360,7 +361,7 @@ model-invisible audit events:
     "kind": "route_decision",
     "subject": "backend",
     "workspace_path": "D:/project",
-    "detail": { "workspace_kind": "coding", "route_warning": null }
+    "detail": { "workspace_id": "ws-...", "explicit": false, "builtin": true, "route_warning": null }
   }]
 }
 ```

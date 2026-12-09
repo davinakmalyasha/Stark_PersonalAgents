@@ -1443,7 +1443,7 @@ impl RuneTranscriptState {
             api_host: api_host(),
             api_port: api_port(),
             chat_id: crate::notes::mint_id("rune"),
-            workspace_id: "_general".to_string(),
+            workspace_id: "ws-harness".to_string(),
             chat_ready: false,
             run_started_ms: None,
             aborting: false,
@@ -1534,7 +1534,7 @@ impl RuneTranscriptState {
             api_host: api_host(),
             api_port: api_port(),
             chat_id: crate::notes::mint_id("rune"),
-            workspace_id: "_general".to_string(),
+            workspace_id: "ws-harness".to_string(),
             chat_ready: false,
             run_started_ms: None,
             aborting: false,
@@ -1630,7 +1630,7 @@ impl RuneTranscriptState {
             api_host: api_host(),
             api_port: api_port(),
             chat_id: crate::notes::mint_id("rune"),
-            workspace_id: "_general".to_string(),
+            workspace_id: "ws-harness".to_string(),
             chat_ready: false,
             run_started_ms: None,
             aborting: false,
@@ -2237,19 +2237,6 @@ impl RuneTranscriptState {
         self.usage = totals;
     }
 
-    /// `workspaceKind` sent with the chat run command (deterministic routing).
-    /// `_general` is Main and routes to the Orchestrator; `_personal` is the
-    /// General-agent room. A real project path sends no kind so the backend
-    /// infers Developer from the workspace.
-    pub fn workspace_kind(&self) -> String {
-        match self.workspace_id.as_str() {
-            "_house" => "house".to_string(),
-            "_personal" => "personal".to_string(),
-            "_dfd" => "dfd".to_string(),
-            "_general" => "orchestrator".to_string(),
-            _ => String::new(),
-        }
-    }
 }
 
 const RUN_RECOVERY_ATTEMPTS: u32 = 8;
@@ -3525,7 +3512,6 @@ pub fn stage_send_with_mode_and_attachments(
         temperature: 0.7,
         workspace_path: String::new(),
         workspace_id: s.workspace_id.clone(),
-        workspace_kind: s.workspace_kind(),
         attachments: send_attachments,
         command_id: crate::stream::next_command_id(),
         id: crate::stream::next_message_id(),
@@ -8888,22 +8874,6 @@ pub fn run_headless_or_windowed(extra_args: Vec<String>) {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn workspace_kind_routes_main_to_orchestrator() {
-        use super::*;
-        let mut thread = RuneTranscriptState::screenshot();
-        for (workspace, expected) in [
-            ("_general", "orchestrator"),
-            ("_personal", "personal"),
-            ("_house", "house"),
-            ("_dfd", "dfd"),
-            ("proj-4ceria", ""),
-        ] {
-            thread.workspace_id = workspace.to_string();
-            assert_eq!(thread.workspace_kind(), expected, "{workspace}");
-        }
-    }
-
-    #[test]
     fn usage_totals_rebuild_from_history_rows() {
         use super::*;
         let mut thread = RuneTranscriptState::screenshot();
@@ -10000,7 +9970,7 @@ mod tests {
     #[test]
     fn drill_open_uses_hint_or_parent_workspace() {
         let mut s = RuneTranscriptState::screenshot();
-        s.workspace_id = "_general".to_string();
+        s.workspace_id = "ws-harness".to_string();
         s.title = "Parent".to_string();
         open_subagent(&mut s, "child-1", "Worker", Some("ws-alpha"));
         let drill = s.active_subagent.as_ref().expect("drill open");
@@ -10017,7 +9987,7 @@ mod tests {
                 .as_ref()
                 .expect("drill reopen")
                 .workspace_id,
-            "_general"
+            "ws-harness"
         );
         // Empty child id never opens.
         open_subagent(&mut s, "  ", "x", None);
@@ -10034,7 +10004,7 @@ mod tests {
     #[test]
     fn drill_poll_applies_child_history() {
         let mut s = RuneTranscriptState::screenshot();
-        s.workspace_id = "_general".to_string();
+        s.workspace_id = "ws-harness".to_string();
         open_subagent(&mut s, "child-1", "Worker", None);
         // Simulate the fetch thread delivering one user + one agent row.
         let rows = vec![
@@ -10185,7 +10155,7 @@ mod tests {
             root
         }
         let mut s = RuneTranscriptState::screenshot();
-        s.workspace_id = "_general".to_string();
+        s.workspace_id = "ws-harness".to_string();
         s.title = "Parent".to_string();
         s.live = false;
         let delegation = StreamSegment::Tool {
@@ -10230,7 +10200,7 @@ mod tests {
         rt.frame(1.0 / 60.0);
         let drill = rt.state.active_subagent.as_ref().expect("drill opened");
         assert_eq!(drill.child_id, "child-9");
-        assert_eq!(drill.workspace_id, "_general", "hint falls back");
+        assert_eq!(drill.workspace_id, "ws-harness", "hint falls back");
         rt.frame(1.0 / 60.0);
         assert!(
             rt.find("subagent-panel-surface").is_some(),
@@ -10245,7 +10215,7 @@ mod tests {
     #[test]
     fn drill_view_shows_header_body_and_back() {
         let mut s = RuneTranscriptState::screenshot();
-        s.workspace_id = "_general".to_string();
+        s.workspace_id = "ws-harness".to_string();
         s.title = "Parent".to_string();
         open_subagent(&mut s, "child-1", "Worker", None);
         // Deterministic rows (no network in the view test).
@@ -11150,8 +11120,7 @@ mod tests {
             model: "m".to_string(),
             temperature: 0.7,
             workspace_path: String::new(),
-            workspace_id: "_general".to_string(),
-            workspace_kind: "general".to_string(),
+            workspace_id: "ws-harness".to_string(),
             attachments: Vec::new(),
             command_id: crate::stream::next_command_id(),
             id: crate::stream::next_message_id(),

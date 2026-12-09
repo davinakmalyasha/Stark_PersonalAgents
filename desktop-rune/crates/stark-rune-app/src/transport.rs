@@ -1878,7 +1878,7 @@ mod tests {
                 request_line.starts_with("POST /api/chats/c1/run "),
                 "{request_line}"
             );
-            assert!(body.contains("\"workspace_kind\":\"general\""), "{body}");
+            assert!(!body.contains("workspace_kind"), "{body}");
             assert!(!body.contains("\"chat_id\""), "{body}");
             let json = r#"{"accepted":true,"chat_id":"c1","run_id":"run-1","after_seq":5}"#;
             let reply = format!(
@@ -1932,8 +1932,7 @@ mod tests {
             model: "m".to_string(),
             temperature: 0.7,
             workspace_path: String::new(),
-            workspace_id: "_general".to_string(),
-            workspace_kind: "general".to_string(),
+            workspace_id: "ws-harness".to_string(),
             attachments: Vec::new(),
             command_id: crate::stream::next_command_id(),
             id: crate::stream::next_message_id(),

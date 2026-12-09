@@ -650,7 +650,9 @@ impl PaletteHost for ShellState {
             let spawned = chat.parent_chat_id.is_some();
             let icon = if spawned {
                 PaletteIcon::Bot
-            } else if chat.workspace_kind == "general" {
+            } else if crate::chats::canonical_workspace_id(&chat.workspace_id)
+                == crate::chats::HARNESS_WORKSPACE_ID
+            {
                 PaletteIcon::Chat
             } else {
                 PaletteIcon::Code
@@ -668,7 +670,7 @@ impl PaletteHost for ShellState {
                     },
                 )
                 .subtitle(chat.workspace_name.clone())
-                .keywords(format!("{} {}", chat.workspace_kind, keywords))
+                .keywords(format!("{} {}", chat.workspace_name, keywords))
                 .open(self.canvas.open_tabs.iter().any(|open| open == &key))
                 .stamp(crate::chats::relative_time_short(&chat.updated_at)),
             );
@@ -3366,7 +3368,6 @@ fn apply_created_project(s: &mut ShellState) -> bool {
                 id: created.chat_id.clone(),
                 workspace_id: created.workspace.id.clone(),
                 workspace_name: created.workspace.name.clone(),
-                workspace_kind: created.workspace.kind.clone(),
                 title: created.chat_title.clone(),
                 updated_at: at.clone(),
                 created_at: at,
@@ -3864,7 +3865,7 @@ fn apply_history_fork(s: &mut ShellState) {
         &mut s.transcript
     };
     thread.title = "Login flow".to_string();
-    thread.workspace_id = "_general".to_string();
+    thread.workspace_id = "ws-harness".to_string();
     thread.chat_id = "chat-history-demo".to_string();
     thread.chat_ready = true;
     thread.rows = rows;
@@ -5083,12 +5084,12 @@ mod tests {
         let env = Env::new(true, 1.0);
         let mut state = ShellState::default();
         state.cloud.auto = false;
-        crate::cloud::request_cloud_panel("_general", "chat-42");
+        crate::cloud::request_cloud_panel("ws-harness", "chat-42");
         let mut rt = Runtime::new(state, shell_view, (1280.0, 900.0), env);
         rt.update(|s, tx| {
             shell_poll(s, 0.0, tx);
         });
-        assert_eq!(rt.state.cloud.workspace_id, "_general");
+        assert_eq!(rt.state.cloud.workspace_id, "ws-harness");
         assert_eq!(rt.state.cloud.chat_id, "chat-42");
         assert_eq!(rt.state.canvas.rail, RailTab::Cloud);
     }
@@ -5836,7 +5837,7 @@ mod tests {
             workspace: crate::chats::ChatWorkspace {
                 id: "ws-solo".to_string(),
                 name: "Solo".to_string(),
-                kind: "project".to_string(),
+                harness: false,
                 path: "C:/solo".to_string(),
                 chat_count: 0,
                 exists: true,

@@ -51,10 +51,17 @@ pub fn shell_description(code_mode: bool) -> String {
     if code_mode {
         parts.push("Commands run until they exit.".to_string());
     } else {
-        parts.push("Commands still running after their timeout move to the background.".to_string());
-        parts.push("Background commands return immediately, and you will be notified when they complete.".to_string());
+        parts
+            .push("Commands still running after their timeout move to the background.".to_string());
+        parts.push(
+            "Background commands return immediately, and you will be notified when they complete."
+                .to_string(),
+        );
     }
-    parts.push("The current session ID is available in the OPENCODE_SESSION_ID environment variable.".to_string());
+    parts.push(
+        "The current session ID is available in the OPENCODE_SESSION_ID environment variable."
+            .to_string(),
+    );
     parts.join(" ")
 }
 
@@ -121,6 +128,7 @@ async fn approve_command(ctx: &ToolContext, command: &str, reason: &str) -> bool
 
 /// Permission/sandbox preparation (upstream `prepare` + `Permission.assert`
 /// equivalent). Returns an error outcome when the command must not run.
+#[allow(clippy::result_large_err)]
 async fn prepare(ctx: &ToolContext, command: &str) -> Result<PathBuf, ToolOutcome> {
     let policy = stark_policy::evaluate_command(command);
     let permission = crate::permissions::effect(ctx, "bash", &[command.to_string()]).await;
@@ -150,12 +158,10 @@ async fn prepare(ctx: &ToolContext, command: &str) -> Result<PathBuf, ToolOutcom
                 if stark_sandbox::SandboxProfile::from_env(&ctx.workspace).approval
                     == stark_sandbox::ApprovalPolicy::Never
                 {
-                    return Err(ToolOutcome::err(
-                        format!(
-                            "[BLOCKED] external_directory requires approval, but approval policy is 'never': {}",
-                            outside.join(", ")
-                        ),
-                    ));
+                    return Err(ToolOutcome::err(format!(
+                        "[BLOCKED] external_directory requires approval, but approval policy is 'never': {}",
+                        outside.join(", ")
+                    )));
                 }
                 if ctx.depth > 0
                     || !approve_command(
@@ -209,12 +215,8 @@ async fn prepare(ctx: &ToolContext, command: &str) -> Result<PathBuf, ToolOutcom
             )));
         }
     }
-    let workdir = resolve_workdir(
-        ctx,
-        None,
-        read_only_command,
-    )
-    .map_err(|error| ToolOutcome::err(format!("Error: {error}")))?;
+    let workdir = resolve_workdir(ctx, None, read_only_command)
+        .map_err(|error| ToolOutcome::err(format!("Error: {error}")))?;
     Ok(workdir)
 }
 
@@ -643,7 +645,10 @@ pub async fn shell(ctx: &ToolContext, args: &Value) -> ToolOutcome {
             }))
         }
         Settled::TimedOut => {
-            let fresh = manager.get(&record.id).await.unwrap_or_else(|_| record.clone());
+            let fresh = manager
+                .get(&record.id)
+                .await
+                .unwrap_or_else(|_| record.clone());
             let _ = manager.timeout(&record.id, 0).await;
             spawn_notify(manager.clone(), fresh.clone(), ctx.background_hook.clone());
             background_outcome(&fresh, Some(timeout))
@@ -667,11 +672,7 @@ pub async fn shell(ctx: &ToolContext, args: &Value) -> ToolOutcome {
                     );
                 }
             };
-            let finished = finished_outcome(
-                &result.info,
-                result.capture.as_ref(),
-                Some(timeout),
-            );
+            let finished = finished_outcome(&result.info, result.capture.as_ref(), Some(timeout));
             let _ = manager.release(&record.id).await;
             finished
         }
@@ -679,6 +680,7 @@ pub async fn shell(ctx: &ToolContext, args: &Value) -> ToolOutcome {
 }
 
 /// Legacy alias: pre-shell clients and configs call the tool `bash`.
+#[allow(dead_code)]
 pub async fn bash(ctx: &ToolContext, args: &Value) -> ToolOutcome {
     shell(ctx, args).await
 }
@@ -701,7 +703,7 @@ pub async fn job(ctx: &ToolContext, args: &Value) -> ToolOutcome {
             let lines: Vec<String> = shells
                 .iter()
                 .map(|record| {
-                    let secs = ((now - record.started_ms).max(0) / 1000);
+                    let secs = (now - record.started_ms).max(0) / 1000;
                     format!(
                         "- {} (PID {}, {}, {}s) — {}",
                         record.id,
@@ -751,9 +753,9 @@ pub async fn job(ctx: &ToolContext, args: &Value) -> ToolOutcome {
                 .and_then(Value::as_str)
                 .unwrap_or("requested by the agent");
             match manager.stop(job_id, "killed").await {
-                Ok(_) => ToolOutcome::ok(format!(
-                    "[OK] Kill requested for job {job_id} ({reason})"
-                )),
+                Ok(_) => {
+                    ToolOutcome::ok(format!("[OK] Kill requested for job {job_id} ({reason})"))
+                }
                 Err(error) => ToolOutcome::err(format!("Error: {error}")),
             }
         }
@@ -785,11 +787,7 @@ mod tests {
         )
         .unwrap();
         let ctx = context(dir.path()).with_harness_root(dir.path());
-        let out = shell(
-            &ctx,
-            &json!({"command": "echo hi > marker.txt"}),
-        )
-        .await;
+        let out = shell(&ctx, &json!({"command": "echo hi > marker.txt"})).await;
         assert!(out.is_error, "{}", out.content);
         assert!(out.content.contains("permissions.json"), "{}", out.content);
         assert!(!dir.path().join("marker.txt").exists());
@@ -799,11 +797,7 @@ mod tests {
     async fn shell_runs_and_reports_output() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = context(dir.path());
-        let out = shell(
-            &ctx,
-            &json!({"command": "printf 'hello\\n'"}),
-        )
-        .await;
+        let out = shell(&ctx, &json!({"command": "printf 'hello\\n'"})).await;
         assert!(!out.is_error, "{}", out.content);
         assert_eq!(out.content, "hello\n");
         let metadata = out.metadata.clone().expect("metadata");
@@ -827,11 +821,7 @@ mod tests {
     async fn missing_workdir_is_actionable() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = context(dir.path());
-        let out = shell(
-            &ctx,
-            &json!({"command": "ls", "workdir": "missing-folder"}),
-        )
-        .await;
+        let out = shell(&ctx, &json!({"command": "ls", "workdir": "missing-folder"})).await;
         assert!(out.is_error, "{}", out.content);
         assert!(
             out.content.contains("Working directory does not exist"),
@@ -888,9 +878,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let ctx = context(dir.path()).with_cancel(cancel.clone());
         let started = std::time::Instant::now();
-        let task = tokio::spawn(async move {
-            shell(&ctx, &json!({"command": "sleep 30"})).await
-        });
+        let task = tokio::spawn(async move { shell(&ctx, &json!({"command": "sleep 30"})).await });
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         cancel.cancel();
         let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), task)
@@ -899,7 +887,11 @@ mod tests {
             .expect("shell task");
         assert!(outcome.is_error, "{}", outcome.content);
         assert_eq!(outcome.class, Some(ToolErrorClass::Cancelled));
-        assert!(outcome.content.contains("interrupted"), "{}", outcome.content);
+        assert!(
+            outcome.content.contains("interrupted"),
+            "{}",
+            outcome.content
+        );
         assert!(
             started.elapsed() < std::time::Duration::from_secs(15),
             "took {:?}",
@@ -914,11 +906,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cancel = CancellationToken::new();
         let ctx = context(dir.path()).with_cancel(cancel.clone());
-        let started = shell(
-            &ctx,
-            &json!({"command": "sleep 30", "background": true}),
-        )
-        .await;
+        let started = shell(&ctx, &json!({"command": "sleep 30", "background": true})).await;
         assert!(!started.is_error, "{}", started.content);
         let job_id = started.metadata.unwrap()["shellID"]
             .as_str()

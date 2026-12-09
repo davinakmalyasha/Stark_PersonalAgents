@@ -514,8 +514,9 @@ impl WorkerManager {
         let started = Instant::now();
         // Cancel-safe tools race the run token; file mutations run to
         // completion (Stop must never leave a half-written file).
-        let cancel_safe =
-            dispatch_name == "bash" || dispatch_name == "shell" || dispatch_name.starts_with("mcp__");
+        let cancel_safe = dispatch_name == "bash"
+            || dispatch_name == "shell"
+            || dispatch_name.starts_with("mcp__");
         let outcome: ToolOutcome = if cancel_safe {
             let child = ctx.cancel.child_token();
             let mut child_ctx = ctx.clone();

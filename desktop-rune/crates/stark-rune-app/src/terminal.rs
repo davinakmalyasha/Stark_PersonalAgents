@@ -193,11 +193,22 @@ pub fn close_terminal(state: &mut TerminalState) {
     let (host, port) = (state.host.clone(), state.port);
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::spawn(move || {
-        let _ = crate::transport::send_json(&host, port, "DELETE", &format!("/api/pty/{name}"), &serde_json::json!({}));
+        let _ = crate::transport::send_json(
+            &host,
+            port,
+            "DELETE",
+            &format!("/api/pty/{name}"),
+            &serde_json::json!({}),
+        );
     });
     #[cfg(target_arch = "wasm32")]
     wasm_bindgen_futures::spawn_local(async move {
-        let _ = crate::transport::fetch_send("DELETE", &format!("/api/pty/{name}"), Some(&serde_json::json!({}))).await;
+        let _ = crate::transport::fetch_send(
+            "DELETE",
+            &format!("/api/pty/{name}"),
+            Some(&serde_json::json!({})),
+        )
+        .await;
     });
 }
 
@@ -214,8 +225,7 @@ pub fn send_input(state: &mut TerminalState, input: &str) {
     let (host, port) = (state.host.clone(), state.port);
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::spawn(move || {
-        let result = crate::transport::send_json(&host, port, "POST", &path, &body)
-            .map(|_| ());
+        let result = crate::transport::send_json(&host, port, "POST", &path, &body).map(|_| ());
         let _ = tx.send(result);
     });
     #[cfg(target_arch = "wasm32")]
@@ -334,7 +344,10 @@ fn parse_poll(value: serde_json::Value) -> Result<TerminalPoll, String> {
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default()
             .to_string(),
-        cursor: value.get("cursor").and_then(serde_json::Value::as_i64).unwrap_or(0),
+        cursor: value
+            .get("cursor")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0),
         running: value.get("status").and_then(serde_json::Value::as_str) == Some("running"),
     })
 }

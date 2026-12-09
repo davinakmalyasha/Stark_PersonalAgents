@@ -74,10 +74,7 @@ pub fn name(file: &str) -> String {
         || file.as_bytes().get(1) == Some(&b':')
         || file.to_ascii_lowercase().ends_with(".exe");
     let base = if windowsy {
-        file.rsplit(['\\', '/'])
-            .next()
-            .unwrap_or(file)
-            .to_string()
+        file.rsplit(['\\', '/']).next().unwrap_or(file).to_string()
     } else {
         Path::new(file)
             .file_name()
@@ -136,7 +133,8 @@ fn is_file(path: &Path) -> bool {
 
 fn is_absolute_any(file: &str) -> bool {
     Path::new(file).is_absolute()
-        || (file.as_bytes().get(1) == Some(&b':') && matches!(file.as_bytes().get(2), Some(b'\\' | b'/')))
+        || (file.as_bytes().get(1) == Some(&b':')
+            && matches!(file.as_bytes().get(2), Some(b'\\' | b'/')))
         || file.starts_with("\\")
 }
 
@@ -152,7 +150,8 @@ pub fn find_executable(file: &str) -> Option<PathBuf> {
     {
         let has_ext = Path::new(file).extension().is_some();
         if !has_ext {
-            let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
+            let pathext =
+                std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
             for ext in pathext.split(';').filter(|ext| !ext.is_empty()) {
                 candidates.push(format!("{file}{ext}"));
             }
@@ -184,11 +183,7 @@ pub fn gitbash() -> Option<PathBuf> {
     #[cfg(windows)]
     {
         let git = find_executable("git")?;
-        let candidate = git
-            .parent()?
-            .parent()?
-            .join("bin")
-            .join("bash.exe");
+        let candidate = git.parent()?.parent()?.join("bin").join("bash.exe");
         if is_file(&candidate) && std::fs::metadata(&candidate).map(|m| m.len()).unwrap_or(0) > 0 {
             return Some(candidate);
         }
@@ -199,12 +194,14 @@ pub fn gitbash() -> Option<PathBuf> {
 fn full(file: &str) -> String {
     #[cfg(windows)]
     {
-        if name(file) == "bash" {
-            if let Some(git_bash) = gitbash() {
-                let has_dir = Path::new(file).parent().is_some_and(|parent| !parent.as_os_str().is_empty());
-                if !has_dir || is_absolute_any(file) {
-                    return git_bash.to_string_lossy().to_string();
-                }
+        if name(file) == "bash"
+            && let Some(git_bash) = gitbash()
+        {
+            let has_dir = Path::new(file)
+                .parent()
+                .is_some_and(|parent| !parent.as_os_str().is_empty());
+            if !has_dir || is_absolute_any(file) {
+                return git_bash.to_string_lossy().to_string();
             }
         }
     }
@@ -220,6 +217,7 @@ fn executable(file: &str) -> Option<String> {
     find_executable(&resolved).map(|path| path.to_string_lossy().to_string())
 }
 
+#[cfg(windows)]
 fn win_list() -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut push = |candidate: Option<String>| {
@@ -237,12 +235,16 @@ fn win_list() -> Vec<String> {
     out
 }
 
+#[cfg(not(windows))]
 fn unix_list() -> Vec<String> {
     if let Ok(text) = std::fs::read_to_string("/etc/shells") {
         let mut out: Vec<String> = Vec::new();
         for line in text.lines() {
             let line = line.trim();
-            if !line.is_empty() && !line.starts_with('#') && !out.iter().any(|existing| existing == line) {
+            if !line.is_empty()
+                && !line.starts_with('#')
+                && !out.iter().any(|existing| existing == line)
+            {
                 out.push(line.to_string());
             }
         }
@@ -315,7 +317,9 @@ pub fn resolve(priority: ShellPriority) -> String {
     if let Some(cached) = cache.lock().unwrap().clone() {
         return cached;
     }
-    let env_shell = std::env::var("SHELL").ok().filter(|value| !value.trim().is_empty());
+    let env_shell = std::env::var("SHELL")
+        .ok()
+        .filter(|value| !value.trim().is_empty());
     let value = select(env_shell.as_deref(), compatible_only);
     *cache.lock().unwrap() = Some(value.clone());
     value
@@ -359,9 +363,7 @@ pub fn spec_for_command(priority: ShellPriority, command: &str) -> ShellSpec {
 /// Legacy Git-Bash spec used by internal (codemode/background) spawns that
 /// historically assumed bash semantics.
 pub fn legacy_bash_spec(command: &str) -> crate::processes::SpawnSpec {
-    let program = crate::processes::find_bash()
-        .to_string_lossy()
-        .to_string();
+    let program = crate::processes::find_bash().to_string_lossy().to_string();
     crate::processes::SpawnSpec::new(
         program,
         vec![

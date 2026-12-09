@@ -859,11 +859,22 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/followup", post(follow_up_handler))
         .route("/api/inbox", get(inbox_handler))
         .route("/api/pty", get(pty_list_handler).post(pty_create_handler))
-        .route("/api/pty/{id}", get(pty_get_handler).put(pty_update_handler).delete(pty_remove_handler))
+        .route(
+            "/api/pty/{id}",
+            get(pty_get_handler)
+                .put(pty_update_handler)
+                .delete(pty_remove_handler),
+        )
         .route("/api/pty/{id}/write", post(pty_write_handler))
         .route("/api/pty/{id}/output", get(pty_output_handler))
-        .route("/api/shell", get(shell_list_handler).post(shell_create_handler))
-        .route("/api/shell/{id}", get(shell_get_handler).delete(shell_remove_handler))
+        .route(
+            "/api/shell",
+            get(shell_list_handler).post(shell_create_handler),
+        )
+        .route(
+            "/api/shell/{id}",
+            get(shell_get_handler).delete(shell_remove_handler),
+        )
         .route("/api/shell/{id}/output", get(shell_output_handler))
         .route("/api/browser/preview", post(browser_preview_handler))
         .route("/api/chats/{chat_id}/inbox", get(chat_inbox_handler))
@@ -8474,9 +8485,7 @@ fn pty_error(error: stark_tools::pty::PtyError) -> (StatusCode, Json<Value>) {
         stark_tools::pty::PtyError::NotFound(id) => {
             not_found(format!("PTY session not found: {id}"))
         }
-        stark_tools::pty::PtyError::Exited(id) => {
-            not_found(format!("PTY session exited: {id}"))
-        }
+        stark_tools::pty::PtyError::Exited(id) => not_found(format!("PTY session exited: {id}")),
         stark_tools::pty::PtyError::Failed(message) => bad_request(message),
     }
 }
@@ -8635,7 +8644,10 @@ fn shell_error(error: stark_tools::shell::ShellError) -> (StatusCode, Json<Value
 async fn shell_list_handler(State(state): State<ServerState>) -> Json<Value> {
     match state.shells.list().await {
         Ok(infos) => Json(json!(
-            infos.iter().map(|info| info.to_info_json()).collect::<Vec<_>>()
+            infos
+                .iter()
+                .map(|info| info.to_info_json())
+                .collect::<Vec<_>>()
         )),
         Err(_) => Json(json!([])),
     }
@@ -8691,7 +8703,14 @@ async fn shell_get_handler(
     State(state): State<ServerState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    Ok(Json(state.shells.get(&id).await.map_err(shell_error)?.to_info_json()))
+    Ok(Json(
+        state
+            .shells
+            .get(&id)
+            .await
+            .map_err(shell_error)?
+            .to_info_json(),
+    ))
 }
 
 #[derive(Debug, Deserialize)]

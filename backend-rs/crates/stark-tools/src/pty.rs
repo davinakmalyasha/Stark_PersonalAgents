@@ -214,17 +214,18 @@ impl PtyManager {
     }
 
     pub async fn create(self: &Arc<Self>, input: CreatePtyInput) -> PtyResult<PtyInfo> {
-        let cwd = input.cwd.unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        let cwd = input
+            .cwd
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
         if !cwd.is_dir() {
             return Err(PtyError::Failed(format!(
                 "Working directory does not exist: {}",
                 cwd.display()
             )));
         }
-        let program = input
-            .command
-            .clone()
-            .unwrap_or_else(|| crate::shell_select::resolve(crate::shell_select::ShellPriority::Config));
+        let program = input.command.clone().unwrap_or_else(|| {
+            crate::shell_select::resolve(crate::shell_select::ShellPriority::Config)
+        });
         let mut args = input.args.clone().unwrap_or_default();
         if crate::shell_select::login(&program) {
             args.push("-l".to_string());
@@ -253,7 +254,7 @@ impl PtyManager {
             subscribers: DashMap::new(),
         });
         let on_chunk_owner = session.clone();
-        let on_chunk: Arc<dyn Fn(&[u8]) + Send + Sync> =
+        let on_chunk: crate::processes::ChunkHook =
             Arc::new(move |chunk: &[u8]| on_chunk_owner.append(chunk));
         let spec = SpawnSpec {
             program: program.clone(),
@@ -301,7 +302,12 @@ impl PtyManager {
         }
     }
 
-    pub fn update(&self, id: &str, title: Option<&str>, size: Option<(u16, u16)>) -> PtyResult<PtyInfo> {
+    pub fn update(
+        &self,
+        id: &str,
+        title: Option<&str>,
+        size: Option<(u16, u16)>,
+    ) -> PtyResult<PtyInfo> {
         let session = self
             .sessions
             .get(id)
@@ -316,7 +322,9 @@ impl PtyManager {
         if let Some((cols, rows)) = size
             && session.value().info.lock().unwrap().status == "running"
         {
-            self.processes.resize_pty(id, cols, rows).map_err(PtyError::Failed)?;
+            self.processes
+                .resize_pty(id, cols, rows)
+                .map_err(PtyError::Failed)?;
         }
         Ok(session.value().info.lock().unwrap().clone())
     }
@@ -344,7 +352,11 @@ impl PtyManager {
     }
 
     /// Attach with replay (upstream `Pty.attach`): exited sessions error.
-    pub fn attach(&self, id: &str, cursor: Option<i64>) -> PtyResult<(AttachOutput, mpsc::UnboundedReceiver<String>)> {
+    pub fn attach(
+        &self,
+        id: &str,
+        cursor: Option<i64>,
+    ) -> PtyResult<(AttachOutput, mpsc::UnboundedReceiver<String>)> {
         let session = self
             .sessions
             .get(id)

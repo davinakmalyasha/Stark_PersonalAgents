@@ -330,7 +330,7 @@ full run cap releases the claim and retries on the next tick.
 ### Code Mode
 
 The coding scope (`developer`) defaults to OpenCode's base Code Mode.
-Core tools (`bash`, `read`, `apply_patch`, `edit`, `glob`, `grep`) stay on the
+Core tools (`shell`, `read`, `apply_patch`, `edit`, `glob`, `grep`) stay on the
 direct provider surface; the long-tail tools go into the `# Code Mode`
 catalog and are called through `execute` alongside the direct-only tools
 (`job`, `update_plan`, `skill`, `ask_user_question`, and delegation). Base

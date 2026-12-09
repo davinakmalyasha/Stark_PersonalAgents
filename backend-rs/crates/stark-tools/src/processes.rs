@@ -45,13 +45,15 @@ pub struct SpawnedProcess {
 /// Fully-resolved spawn description (upstream `ShellSelect` output plus
 /// capture plumbing): program + argv, extra environment, an optional
 /// append-only output file, and an optional per-chunk observer.
+pub type ChunkHook = Arc<dyn Fn(&[u8]) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct SpawnSpec {
     pub program: String,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
     pub sink: Option<PathBuf>,
-    pub on_chunk: Option<Arc<dyn Fn(&[u8]) + Send + Sync>>,
+    pub on_chunk: Option<ChunkHook>,
     /// Initial PTY size (cols, rows); pipes ignore it.
     pub size: Option<(u16, u16)>,
 }
@@ -256,7 +258,14 @@ impl ProcessManager {
             });
         }
         let spec = crate::shell_select::legacy_bash_spec(command);
-        self.spawn_spec(&spec, command, workdir, owner, Some(command.to_string()), tty)
+        self.spawn_spec(
+            &spec,
+            command,
+            workdir,
+            owner,
+            Some(command.to_string()),
+            tty,
+        )
     }
 
     pub fn spawn_session(
@@ -410,7 +419,12 @@ impl ProcessManager {
         let stdin = child.stdin.take();
 
         if let Some(stream) = stdout {
-            pump_async(stream, output.clone(), spec.sink.clone(), spec.on_chunk.clone());
+            pump_async(
+                stream,
+                output.clone(),
+                spec.sink.clone(),
+                spec.on_chunk.clone(),
+            );
         }
         if let Some(stream) = stderr {
             pump_async(stream, output, spec.sink.clone(), spec.on_chunk.clone());
@@ -863,7 +877,7 @@ fn pump_async<R>(
     mut reader: R,
     output: Arc<Mutex<HeadTailBuffer>>,
     sink: Option<PathBuf>,
-    on_chunk: Option<Arc<dyn Fn(&[u8]) + Send + Sync>>,
+    on_chunk: Option<ChunkHook>,
 ) where
     R: AsyncRead + Unpin + Send + 'static,
 {
@@ -894,7 +908,7 @@ fn pump_blocking<R>(
     mut reader: R,
     output: Arc<Mutex<HeadTailBuffer>>,
     sink: Option<PathBuf>,
-    on_chunk: Option<Arc<dyn Fn(&[u8]) + Send + Sync>>,
+    on_chunk: Option<ChunkHook>,
 ) where
     R: Read + Send + 'static,
 {

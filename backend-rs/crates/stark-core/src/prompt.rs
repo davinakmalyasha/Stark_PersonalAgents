@@ -15,7 +15,7 @@ const HARNESS: &str = r#"# Harness
 - Responses are rendered as Markdown.
 - `<system-reminder>` blocks are harness instructions, not user-authored content. Read and follow them.
 - Prefer parallelizing independent tool calls.
-- Check the [exit code: N] marker on every bash result; investigate failures before moving on."#;
+- Check the exit code on every shell result; investigate failures before moving on."#;
 
 const COMMUNICATION: &str = r#"# Communication
 - Refer to files by paths relative to the workspace. Use an absolute path only when the user asks for one.
@@ -196,7 +196,7 @@ pub async fn system_prompt_for_agent(context: AgentPrompt<'_>) -> String {
     if access == "read" {
         prompt.push_str(
             " You are READ-ONLY in this task. Do not edit files, run mutating commands, or call write tools. \
-             Inspect with the read-only tools available to your scope (read/grep/glob, read-only bash, files_changed) and memory. \
+             Inspect with the read-only tools available to your scope (read/grep/glob, read-only shell, files_changed) and memory. \
              If the task needs writes, delegate it to a workspace agent instead of doing it yourself.",
         );
     }
@@ -220,13 +220,16 @@ pub async fn system_prompt_for_agent(context: AgentPrompt<'_>) -> String {
     // Volatile last: the date changes daily, so the tail recomputes at most
     // once a day instead of breaking the cached prefix every turn.
     let date = Local::now().format("%Y-%m-%d");
+    let shell_program =
+        stark_tools::shell_select::resolve(stark_tools::shell_select::ShellPriority::Compat);
+    let shell_name = stark_tools::shell_select::name(&shell_program);
     prompt.push_str(&format!(
         "\n\nCurrent runtime context. This snapshot supersedes earlier runtime-context snapshots.\n\n\
-         Platform: {}\nShell: bash (`bash -c`)\nCurrent date: {date}\n\
+         Platform: {}\nShell: {shell_name} (`{shell_program}`)\nCurrent date: {date}\n\
          File access: writes are not OS-sandboxed; stay inside the project unless the task requires otherwise.\n\
          {sandbox}\n\
          Approvals: destructive shell commands may pause for user approval.\n\
-         Relative paths resolve from the workspace folder; use bash workdir for per-command directories.",
+         Relative paths resolve from the workspace folder; use shell workdir for per-command directories.",
         platform_label(),
         sandbox = stark_tools::sandbox_prompt_line_for(workspace, access)
     ));
@@ -259,7 +262,7 @@ mod tests {
         .await;
         assert!(prompt.starts_with("You are an AI agent powered by Stark."));
         assert!(prompt.contains("powered by the deepseek-v4.1-flash model"));
-        assert!(prompt.contains("Shell: bash (`bash -c`)"));
+        assert!(prompt.contains("Shell: "), "{prompt}");
         assert!(prompt.contains("Project rule."));
         assert!(prompt.contains("review: Review code."));
         assert!(!prompt.contains("[WORKSPACE MEMORY]"));

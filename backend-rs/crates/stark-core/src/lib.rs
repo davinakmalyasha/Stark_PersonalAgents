@@ -2390,12 +2390,16 @@ fn parallel_safe(name: &str) -> bool {
 /// command is on the strict safe-command allowlist. A mutating command keeps
 /// the whole batch sequential.
 fn call_supports_parallel(name: &str, args: &Value) -> bool {
-    if name == "bash" {
+    if name == "bash" || name == "shell" {
         let command = args.get("command").and_then(Value::as_str).unwrap_or("");
         let background = args
             .get("run_in_background")
             .and_then(Value::as_bool)
-            .unwrap_or(false);
+            .unwrap_or(false)
+            || args
+                .get("background")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
         let process_action = args
             .get("process_action")
             .and_then(Value::as_str)

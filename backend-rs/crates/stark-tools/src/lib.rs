@@ -20,6 +20,7 @@ mod permissions;
 mod personal;
 mod plan;
 mod processes;
+pub mod pty;
 mod questions;
 mod read;
 pub mod retention;
@@ -27,7 +28,6 @@ mod screen;
 pub mod search;
 pub mod shell;
 pub mod shell_select;
-pub mod pty;
 mod skills;
 mod truncate;
 mod verify;
@@ -2094,12 +2094,7 @@ mod tests {
         assert!(read_only_denial("bash", &json!({"command": "echo x > out.txt"}), &ctx).is_some());
         assert!(read_only_denial("bash", &json!({"command": "ls"}), &ctx).is_none());
         assert!(
-            read_only_denial(
-                "bash",
-                &json!({"command": "ls", "background": true}),
-                &ctx
-            )
-            .is_some()
+            read_only_denial("bash", &json!({"command": "ls", "background": true}), &ctx).is_some()
         );
         assert!(
             read_only_denial(
@@ -2327,12 +2322,7 @@ mod tests {
     async fn bash_returns_exit_and_output() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = context(dir.path());
-        let result = dispatch(
-            "shell",
-            &json!({"command": "printf 'hello'"}),
-            &ctx,
-        )
-        .await;
+        let result = dispatch("shell", &json!({"command": "printf 'hello'"}), &ctx).await;
         assert!(!result.is_error, "{}", result.content);
         assert_eq!(result.content, "hello");
         assert_eq!(result.metadata.expect("metadata")["exitCode"], 0);
@@ -2352,9 +2342,7 @@ mod tests {
         )
         .await;
         assert!(!started.is_error, "{}", started.content);
-        let job_id = started
-            .metadata
-            .expect("metadata")["shellID"]
+        let job_id = started.metadata.expect("metadata")["shellID"]
             .as_str()
             .expect("job id")
             .to_string();
@@ -2387,9 +2375,7 @@ mod tests {
         )
         .await;
         assert!(!started.is_error, "{}", started.content);
-        let job_id = started
-            .metadata
-            .expect("metadata")["shellID"]
+        let job_id = started.metadata.expect("metadata")["shellID"]
             .as_str()
             .expect("job id")
             .to_string();

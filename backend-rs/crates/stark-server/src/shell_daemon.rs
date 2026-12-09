@@ -13,12 +13,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::Json;
+use axum::Router;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::Response;
-use axum::routing::{delete, get, post};
-use axum::{Router};
+use axum::routing::{get, post};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use stark_tools::shell::{CreateShellInput, DAEMON_LOST, ShellError, ShellManager};
@@ -35,7 +35,10 @@ fn error_response(error: ShellError) -> (StatusCode, Json<Value>) {
             StatusCode::NOT_FOUND,
             Json(json!({"error": format!("Shell command not found: {id}")})),
         ),
-        other => (StatusCode::BAD_REQUEST, Json(json!({"error": other.to_string()}))),
+        other => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": other.to_string()})),
+        ),
     }
 }
 
@@ -126,7 +129,10 @@ async fn create(
 async fn list(State(state): State<DaemonState>) -> Json<Value> {
     match state.manager.list().await {
         Ok(infos) => Json(json!(
-            infos.iter().map(|info| info.to_info_json()).collect::<Vec<_>>()
+            infos
+                .iter()
+                .map(|info| info.to_info_json())
+                .collect::<Vec<_>>()
         )),
         Err(_) => Json(json!([])),
     }
@@ -137,7 +143,12 @@ async fn get_shell(
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     Ok(Json(
-        state.manager.get(&id).await.map_err(error_response)?.to_info_json(),
+        state
+            .manager
+            .get(&id)
+            .await
+            .map_err(error_response)?
+            .to_info_json(),
     ))
 }
 
@@ -145,7 +156,11 @@ async fn by_tool_call(
     State(state): State<DaemonState>,
     Query(query): Query<ToolCallQuery>,
 ) -> Json<Value> {
-    match state.manager.by_tool_call(&query.session_id, &query.call_id).await {
+    match state
+        .manager
+        .by_tool_call(&query.session_id, &query.call_id)
+        .await
+    {
         Ok(Some(record)) => Json(record.to_info_json()),
         _ => Json(Value::Null),
     }
@@ -175,7 +190,12 @@ async fn stop(
         "killed"
     };
     Ok(Json(
-        state.manager.stop(&id, reason).await.map_err(error_response)?.to_info_json(),
+        state
+            .manager
+            .stop(&id, reason)
+            .await
+            .map_err(error_response)?
+            .to_info_json(),
     ))
 }
 
@@ -221,7 +241,11 @@ async fn require_token(
         .and_then(|value| value.to_str().ok())
         .unwrap_or("");
     if presented != state.token {
-        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "unauthorized"})),
+        )
+            .into_response();
     }
     next.run(request).await
 }
@@ -290,7 +314,10 @@ pub async fn ensure(harness_root: &Path) {
         Ok(exe) => exe,
         Err(_) => return,
     };
-    let log_path = harness_root.join(".deep_agents").join("shell").join("daemon.log");
+    let log_path = harness_root
+        .join(".deep_agents")
+        .join("shell")
+        .join("daemon.log");
     if let Some(parent) = log_path.parent() {
         let _ = tokio::fs::create_dir_all(parent).await;
     }

@@ -122,7 +122,6 @@ enum Backend {
 pub struct ShellManager {
     processes: Arc<ProcessManager>,
     store: ShellStore,
-    harness_root: PathBuf,
     backend: Backend,
     arms: Arc<Mutex<HashMap<String, u64>>>,
 }
@@ -158,7 +157,6 @@ impl ShellManager {
         let manager = Arc::new(ShellManager {
             processes: Arc::new(ProcessManager::new()),
             store,
-            harness_root: root.clone(),
             backend: if let Some(client) = daemon {
                 Backend::Daemon(client)
             } else {
@@ -188,7 +186,6 @@ impl ShellManager {
         let manager = Arc::new(ShellManager {
             processes: Arc::new(ProcessManager::new()),
             store,
-            harness_root: root,
             backend: Backend::Local,
             arms: Arc::new(Mutex::new(HashMap::new())),
         });
@@ -268,13 +265,11 @@ impl ShellManager {
         let id = new_shell_id();
         let program = match &input.shell_program {
             Some(program) => program.clone(),
-            None => {
-                crate::shell_select::resolve(if input.compat {
-                    crate::shell_select::ShellPriority::Compat
-                } else {
-                    crate::shell_select::ShellPriority::Config
-                })
-            }
+            None => crate::shell_select::resolve(if input.compat {
+                crate::shell_select::ShellPriority::Compat
+            } else {
+                crate::shell_select::ShellPriority::Config
+            }),
         };
         let file = self.store.output_path(&id);
         if let Some(parent) = file.parent() {
@@ -295,10 +290,20 @@ impl ShellManager {
             on_chunk: None,
             size: None,
         };
-        let owner = input.session_id.clone().unwrap_or_else(|| "shell".to_string());
+        let owner = input
+            .session_id
+            .clone()
+            .unwrap_or_else(|| "shell".to_string());
         let spawned = self
             .processes
-            .spawn_spec(&spec, &input.command, &input.cwd, &owner, Some(id.clone()), false)
+            .spawn_spec(
+                &spec,
+                &input.command,
+                &input.cwd,
+                &owner,
+                Some(id.clone()),
+                false,
+            )
             .map_err(ShellError::Failed)?;
         let started = now_ms();
         let deadline = (input.timeout_ms > 0).then(|| started + input.timeout_ms);
@@ -449,7 +454,11 @@ impl ShellManager {
             .map_err(|e| ShellError::Failed(e.to_string()))?;
         let mut out = Vec::with_capacity(rows.len());
         for record in &rows {
-            out.push(self.refresh(record).await.unwrap_or_else(|_| record.clone()));
+            out.push(
+                self.refresh(record)
+                    .await
+                    .unwrap_or_else(|_| record.clone()),
+            );
         }
         Ok(out)
     }
@@ -500,11 +509,9 @@ impl ShellManager {
                 Err(error) => return Err(error),
             },
             Some(limit) => {
-                let waited = tokio::time::timeout(
-                    Duration::from_millis(limit),
-                    self.wait(&started.id),
-                )
-                .await;
+                let waited =
+                    tokio::time::timeout(Duration::from_millis(limit), self.wait(&started.id))
+                        .await;
                 match waited {
                     Ok(Ok(info)) => info,
                     Ok(Err(ShellError::NotFound(_))) => killed_snapshot(started),
@@ -532,12 +539,7 @@ impl ShellManager {
     }
 
     /// Cursor paging over the output file (upstream `Shell.output`).
-    pub async fn output(
-        &self,
-        id: &str,
-        cursor: i64,
-        limit: i64,
-    ) -> ShellResult<ShellOutput> {
+    pub async fn output(&self, id: &str, cursor: i64, limit: i64) -> ShellResult<ShellOutput> {
         if let Backend::Daemon(client) = &self.backend {
             return client.output(id, cursor, limit).await;
         }
@@ -720,7 +722,11 @@ pub fn capture_output(bytes: &[u8], running: bool, killed: Option<&str>, file: &
     let end_text = String::from_utf8_lossy(&end).into_owned();
     for part in [start_text, note, end_text] {
         if !part.is_empty() {
-            parts.push(part.trim_end_matches(['\n']).trim_end_matches('\r').to_string());
+            parts.push(
+                part.trim_end_matches(['\n'])
+                    .trim_end_matches('\r')
+                    .to_string(),
+            );
         }
     }
     // Upstream joins trimmed ends with a blank line; the note sits between.
@@ -784,10 +790,21 @@ fn boundary_before(bytes: &[u8], mut idx: usize) -> usize {
     idx.min(bytes.len())
 }
 
-fn keep_ends(head: &[u8], tail: &[u8], tail_from: usize, size: usize) -> (Vec<u8>, Vec<u8>, bool, usize) {
+fn keep_ends(
+    head: &[u8],
+    tail: &[u8],
+    tail_from: usize,
+    size: usize,
+) -> (Vec<u8>, Vec<u8>, bool, usize) {
     let head_size = size.min(MAX_BYTES.div_ceil(2));
     let tail_start = size.saturating_sub(MAX_BYTES / 2);
-    let start_len = start_end(head, head_size, MAX_LINES.div_ceil(2), head_size == size, tail_start);
+    let start_len = start_end(
+        head,
+        head_size,
+        MAX_LINES.div_ceil(2),
+        head_size == size,
+        tail_start,
+    );
     let start = head[..start_len].to_vec();
     let from = end_start(tail, tail_start.saturating_sub(tail_from), MAX_LINES / 2);
     let end = tail[from..].to_vec();
@@ -858,7 +875,10 @@ fn end_start(bytes: &[u8], from: usize, count: usize) -> usize {
                     .position(|&b| b == b'\n')
                     .map(|pos| min_from + pos + 1)
                     .unwrap_or(bytes.len());
-                if line_start > min_from && line_start < bytes.len() && line_start - min_from < (bytes.len() - min_from) / 2 {
+                if line_start > min_from
+                    && line_start < bytes.len()
+                    && line_start - min_from < (bytes.len() - min_from) / 2
+                {
                     return boundary_after(bytes, line_start);
                 }
                 return boundary_after(bytes, min_from);
@@ -868,13 +888,18 @@ fn end_start(bytes: &[u8], from: usize, count: usize) -> usize {
     boundary_after(bytes, start)
 }
 
-fn cut_note(start: &[u8], end: &[u8], end_cuts_line: bool, total: usize, cut: usize, file: &str) -> String {
+fn cut_note(
+    start: &[u8],
+    end: &[u8],
+    end_cuts_line: bool,
+    total: usize,
+    cut: usize,
+    file: &str,
+) -> String {
     let size = format_size(cut);
     let first = start.iter().filter(|&&b| b == b'\n').count() + 1;
     let end_lines = count_lines(end);
-    let last = total
-        .saturating_sub(end_lines)
-        + usize::from(end_cuts_line && !end.is_empty());
+    let last = total.saturating_sub(end_lines) + usize::from(end_cuts_line && !end.is_empty());
     let partly = (!start.is_empty() && start.last() != Some(&b'\n')) || end_cuts_line;
     let range = if first == last {
         format!("line {first}")
@@ -953,7 +978,9 @@ impl DaemonClient {
     }
 
     pub async fn from_file(root: &Path) -> Option<Self> {
-        let text = tokio::fs::read_to_string(Self::daemon_file(root)).await.ok()?;
+        let text = tokio::fs::read_to_string(Self::daemon_file(root))
+            .await
+            .ok()?;
         let value: Value = serde_json::from_str(&text).ok()?;
         let port = value.get("port")?.as_u64()?;
         let token = value.get("token")?.as_str()?.to_string();
@@ -967,7 +994,9 @@ impl DaemonClient {
     }
 
     async fn health(&self) -> bool {
-        self.request(reqwest::Method::GET, "/health", None).await.is_ok()
+        self.request(reqwest::Method::GET, "/health", None)
+            .await
+            .is_ok()
     }
 
     async fn request(
@@ -1040,9 +1069,7 @@ impl DaemonClient {
     }
 
     async fn list(&self) -> ShellResult<Vec<ShellRecord>> {
-        let value = self
-            .request(reqwest::Method::GET, "/shells", None)
-            .await?;
+        let value = self.request(reqwest::Method::GET, "/shells", None).await?;
         Ok(value
             .as_array()
             .cloned()
@@ -1052,7 +1079,11 @@ impl DaemonClient {
             .collect())
     }
 
-    async fn list_by_session(&self, session_id: &str, _limit: usize) -> ShellResult<Vec<ShellRecord>> {
+    async fn list_by_session(
+        &self,
+        session_id: &str,
+        _limit: usize,
+    ) -> ShellResult<Vec<ShellRecord>> {
         // The daemon filters by session metadata; fall back to its list and
         // filter locally (session lists are small).
         let all = self.list().await?;
@@ -1062,7 +1093,11 @@ impl DaemonClient {
             .collect())
     }
 
-    async fn by_tool_call(&self, session_id: &str, call_id: &str) -> ShellResult<Option<ShellRecord>> {
+    async fn by_tool_call(
+        &self,
+        session_id: &str,
+        call_id: &str,
+    ) -> ShellResult<Option<ShellRecord>> {
         let value = self
             .request(
                 reqwest::Method::GET,
@@ -1095,10 +1130,17 @@ impl DaemonClient {
             )
             .await?;
         Ok(ShellOutput {
-            output: value.get("output").and_then(Value::as_str).unwrap_or("").to_string(),
+            output: value
+                .get("output")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
             cursor: value.get("cursor").and_then(Value::as_i64).unwrap_or(0),
             size: value.get("size").and_then(Value::as_i64).unwrap_or(0),
-            truncated: value.get("truncated").and_then(Value::as_bool).unwrap_or(false),
+            truncated: value
+                .get("truncated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         })
     }
 
@@ -1133,7 +1175,11 @@ impl DaemonClient {
 
     async fn release(&self, id: &str) -> ShellResult<()> {
         let _ = self
-            .request(reqwest::Method::POST, &format!("/shells/{id}/release"), None)
+            .request(
+                reqwest::Method::POST,
+                &format!("/shells/{id}/release"),
+                None,
+            )
             .await?;
         Ok(())
     }

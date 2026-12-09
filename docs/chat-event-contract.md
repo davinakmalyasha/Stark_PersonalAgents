@@ -124,6 +124,36 @@ after_seq floor
 `stark_protocol::RunRecoveryMachine` implements this ordering as a pure state
 machine; native and wasm drivers execute its effects.
 
+## Shell commands and PTY sessions
+
+Shell execution mirrors upstream OpenCode (`Shell`/`Pty` services):
+
+- `POST /api/shell` `{command, cwd?, timeout?, metadata?}` creates a durable
+  shell record (`sh_…`); output streams to its `file`. `GET /api/shell`
+  lists running commands, `GET /api/shell/{id}` reads one record, and
+  `GET /api/shell/{id}/output?cursor=N&limit=M` pages capture bytes
+  (default limit 65536; `cursor` is an absolute byte offset,
+  `cursor == size` means caught up). `DELETE /api/shell/{id}` removes it.
+- The `shell` tool is the model-facing surface: foreground timeouts move
+  to the background and notify the session (`<background-result
+  kind="shell">`); an explicit background timeout stops the command.
+  Shells run under the detached shell daemon when one is registered
+  (`.deep_agents/shell/daemon.json`), so they outlive server restarts;
+  `STARK_SHELL_DAEMON=0` forces the in-process runner.
+- PTY sessions: `POST /api/pty` `{command?, args?, cwd?, title?, env?,
+  size?}` (or Stark's `workspace_id` for cwd resolution),
+  `GET /api/pty` list, `GET`/`PUT` (title/size) `/api/pty/{id}`,
+  `DELETE /api/pty/{id}`, `POST /api/pty/{id}/write` `{data}`, and
+  `GET /api/pty/{id}/output?cursor=N` attach-by-cursor (omit cursor for
+  full replay of the 2 MiB retained buffer; `-1` tails). Exited sessions
+  stay readable until 25 are retained.
+
+Divergences from upstream are marked inline with
+`// DIVERGES FROM vendor/opencode (<path>): <reason>` (poll transport
+instead of the PTY WebSocket, sandbox-built PTY environment, loopback
+daemon HTTP instead of pipes, Stark permission engine in front of
+shell creation).
+
 ## Invariants
 
 - One chat has at most one live run.

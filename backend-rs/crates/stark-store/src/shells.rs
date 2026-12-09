@@ -133,11 +133,7 @@ trait NullIf {
 }
 impl NullIf for Value {
     fn null_if(self) -> Option<Value> {
-        if self.is_null() {
-            None
-        } else {
-            Some(self)
-        }
+        if self.is_null() { None } else { Some(self) }
     }
 }
 

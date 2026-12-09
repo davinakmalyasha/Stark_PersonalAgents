@@ -11,9 +11,7 @@ pub struct PresenceState {
     pub open_requested: bool,
     pub tts: crate::tts::TtsPlayer,
     was_main_live: bool,
-    was_personal_live: bool,
     last_main_reply: Option<String>,
-    last_personal_reply: Option<String>,
 }
 
 impl Default for PresenceState {
@@ -23,9 +21,7 @@ impl Default for PresenceState {
             open_requested: false,
             tts: crate::tts::TtsPlayer::default(),
             was_main_live: false,
-            was_personal_live: false,
             last_main_reply: None,
-            last_personal_reply: None,
         }
     }
 }
@@ -37,29 +33,18 @@ pub fn tick(s: &mut crate::shell::ShellState, _clock: f64, _tx: &mut rune::Tx) -
         changed = true;
     }
     let armed = s.settings.live.speak_replies;
-    let capturing = s.transcript.voice.live || s.personal.voice.live || s.canvas.voice.live;
+    let capturing = s.transcript.voice.live || s.canvas.voice.live;
     if s.presence.tts.is_speaking() && (capturing || !armed) {
         // Opening the mic is barge-in; turning the setting off stops speech.
         s.presence.tts.stop();
         changed = true;
     }
     let main_finished = s.presence.was_main_live && !s.transcript.live;
-    let personal_finished = s.presence.was_personal_live && !s.personal.live;
     s.presence.was_main_live = s.transcript.live;
-    s.presence.was_personal_live = s.personal.live;
     if armed && main_finished {
         if let Some((key, reply)) = last_reply(&s.transcript) {
             if s.presence.last_main_reply.as_deref() != Some(key.as_str()) {
                 s.presence.last_main_reply = Some(key);
-                s.presence.tts.speak(&reply);
-                changed = true;
-            }
-        }
-    }
-    if armed && personal_finished {
-        if let Some((key, reply)) = last_reply(&s.personal) {
-            if s.presence.last_personal_reply.as_deref() != Some(key.as_str()) {
-                s.presence.last_personal_reply = Some(key);
                 s.presence.tts.speak(&reply);
                 changed = true;
             }

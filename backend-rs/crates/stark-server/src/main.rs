@@ -53,6 +53,7 @@ mod inbox_loop;
 mod pairing;
 mod schedule_runner;
 mod screen_routes;
+mod shell_daemon;
 mod voice;
 use durable_agents::agent_loop;
 use group_runner::group_loop;
@@ -357,6 +358,11 @@ fn build_provider_map(config: &ConfigStore) -> HashMap<String, Provider> {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // Detached shell daemon mode (`stark-server shell-daemon`): owns shell
+    // commands so they outlive server restarts.
+    if std::env::args().any(|arg| arg == "shell-daemon") {
+        return shell_daemon::run().await;
+    }
     let _ = tracing_log::LogTracer::init();
     let subscriber = tracing_subscriber::fmt()
         .with_env_filter(
@@ -627,6 +633,7 @@ async fn main() -> anyhow::Result<()> {
             }
         }));
     }
+    shell_daemon::ensure(&harness_root).await;
     let shells_manager = stark_tools::shell::ShellManager::for_harness(&harness_root).await;
     let command_ledger = FileCommandLedger::open_or_empty(
         harness_root

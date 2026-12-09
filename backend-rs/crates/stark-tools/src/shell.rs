@@ -176,6 +176,13 @@ impl ShellManager {
 
     /// Local-only manager (daemon process, tests).
     pub async fn local(harness_root: impl Into<PathBuf>) -> Arc<ShellManager> {
+        Self::local_with_lost(harness_root, LOCAL_LOST).await
+    }
+
+    pub async fn local_with_lost(
+        harness_root: impl Into<PathBuf>,
+        killed_reason: &str,
+    ) -> Arc<ShellManager> {
         let root = harness_root.into();
         let store = ShellStore::open(&root).await.expect("shell store opens");
         let manager = Arc::new(ShellManager {
@@ -185,7 +192,7 @@ impl ShellManager {
             backend: Backend::Local,
             arms: Arc::new(Mutex::new(HashMap::new())),
         });
-        manager.reconcile_local().await;
+        manager.reconcile_local_with(killed_reason).await;
         manager
     }
 
@@ -227,6 +234,10 @@ impl ShellManager {
     /// Local backend startup: shells recorded running by a previous server
     /// process are dead here; mark them killed (upstream `lost` text).
     async fn reconcile_local(&self) {
+        self.reconcile_local_with(LOCAL_LOST).await;
+    }
+
+    async fn reconcile_local_with(&self, killed_reason: &str) {
         if let Ok(running) = self.store.list_running().await {
             for record in running {
                 let _ = self
@@ -236,7 +247,7 @@ impl ShellManager {
                         "killed",
                         None,
                         None,
-                        Some(LOCAL_LOST),
+                        Some(killed_reason),
                         now_ms(),
                     )
                     .await;

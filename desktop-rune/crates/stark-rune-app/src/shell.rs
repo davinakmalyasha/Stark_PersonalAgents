@@ -348,18 +348,18 @@ struct PendingCloudOpen {
 
 impl Default for ShellState {
     fn default() -> Self {
-        let mut personal = RuneTranscriptState::screenshot();
+        // Real empty threads. The fake seeded conversation (`screenshot()`)
+        // is snap/test-only; production must never boot with demo rows.
+        let mut personal = RuneTranscriptState::new_empty();
         personal.title = "Personal".to_string();
-        personal.rows = vec![];
-        personal.live = false;
         // Distinct thread scope (notes + abort key off it, like `chat.id`).
         personal.chat_id = crate::notes::mint_id("rune-personal");
         personal.workspace_id = "_personal".to_string();
         personal.chat_ready = false;
         Self {
-            transcript: RuneTranscriptState::screenshot(),
+            transcript: RuneTranscriptState::new_empty(),
             personal,
-            canvas: CanvasState::map(),
+            canvas: CanvasState::new_empty(),
             cloud: CloudState::default(),
             house: HouseState::default(),
             memory: MemoryState::default(),
@@ -4605,7 +4605,12 @@ mod tests {
     #[test]
     fn single_page_mounts_tabs_rail_panel_and_canvas() {
         let env = Env::new(true, 1.0);
-        let mut rt = Runtime::new(ShellState::default(), shell_view, (1280.0, 900.0), env);
+        let mut shell = ShellState::default();
+        // Seed the fixture scene explicitly: production `Default` boots
+        // empty (no demo tabs), tests that need tabs opt in.
+        shell.canvas = CanvasState::map();
+        shell.canvas.seed_sessions();
+        let mut rt = Runtime::new(shell, shell_view, (1280.0, 900.0), env);
         rt.frame(0.0);
         // Session tabs seeded from the scene cards, rail + chats panel up,
         // canvas always mounted — one page, no routes.
@@ -4650,10 +4655,17 @@ mod tests {
         assert!(!rt.state.settings.open);
     }
 
+    fn seeded_shell() -> ShellState {
+        let mut shell = ShellState::default();
+        shell.canvas = CanvasState::map();
+        shell.canvas.seed_sessions();
+        shell
+    }
+
     #[test]
     fn session_tabs_select_new_and_close() {
         let env = Env::new(true, 1.0);
-        let mut rt = Runtime::new(ShellState::default(), shell_view, (1280.0, 900.0), env);
+        let mut rt = Runtime::new(seeded_shell(), shell_view, (1280.0, 900.0), env);
         rt.frame(0.0);
         let n = rt.state.canvas.sessions.order.len();
         // New session (panel header `+`) adds a card + tab and selects it.
@@ -4844,7 +4856,7 @@ mod tests {
 
     #[test]
     fn ctrl_tab_cycles_open_sessions() {
-        let mut state = ShellState::default();
+        let mut state = seeded_shell();
         state.chats.auto = false;
         let mut rt = Runtime::new(state, shell_view, (1280.0, 900.0), Env::new(true, 1.0));
         rt.on_key = Some(shell_key);
@@ -4889,7 +4901,7 @@ mod tests {
     #[test]
     fn titlebar_merges_tabs_and_keeps_new_session_compact() {
         let env = Env::new(true, 1.0);
-        let mut rt = Runtime::new(ShellState::default(), shell_view, (1280.0, 900.0), env);
+        let mut rt = Runtime::new(seeded_shell(), shell_view, (1280.0, 900.0), env);
         rt.frame(0.0);
 
         // The whole shell chrome is one band at the top of the window.
@@ -4933,7 +4945,7 @@ mod tests {
     #[test]
     fn top_bar_nests_spawned_tabs_under_their_parent() {
         let env = Env::new(true, 1.0);
-        let mut rt = Runtime::new(ShellState::default(), shell_view, (1280.0, 900.0), env);
+        let mut rt = Runtime::new(seeded_shell(), shell_view, (1280.0, 900.0), env);
         rt.frame(0.0);
         // The seeded scene nests one spawned tab: roots show, the child hides.
         let order = rt.state.canvas.sessions.order.clone();
@@ -4990,7 +5002,7 @@ mod tests {
     #[test]
     fn subagent_drill_docks_right_of_the_chat() {
         let env = Env::new(true, 1.0);
-        let mut state = ShellState::default();
+        let mut state = seeded_shell();
         // Open the drill on the visible card thread (the sheet), which is
         // the same thread the home card renders.
         let active = state.canvas.active_id.clone();
@@ -6355,7 +6367,7 @@ mod tests {
         // Home chat card send lands in the ACTIVE card thread and the card
         // stays open over the map.
         let env = Env::new(true, 1.0);
-        let mut state = ShellState::default();
+        let mut state = seeded_shell();
         let active = state.canvas.active_id.clone();
         // Point the active thread at the dead port (deterministic: the run
         // thread fails fast into an error frame).
@@ -6383,7 +6395,7 @@ mod tests {
     #[test]
     fn closing_a_trace_fades_the_body_while_the_row_folds() {
         let env = Env::new(true, 1.0);
-        let mut state = ShellState::default();
+        let mut state = seeded_shell();
         apply_trace(&mut state);
         let mut rt = Runtime::new(state, shell_view, (1280.0, 900.0), env);
         rt.frame(0.0);

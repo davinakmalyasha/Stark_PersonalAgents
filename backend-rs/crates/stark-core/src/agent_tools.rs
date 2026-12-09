@@ -505,7 +505,7 @@ mod tests {
         RunContext {
             group: None,
             chat_id: "parent-chat".to_string(),
-            workspace_id: "_general".to_string(),
+            workspace_id: "ws-harness".to_string(),
             workspace: dir.to_path_buf(),
             role: Some("Developer".to_string()),
             scope: "developer".to_string(),

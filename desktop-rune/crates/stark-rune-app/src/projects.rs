@@ -1017,7 +1017,10 @@ fn workspace_from_json(
     Ok(crate::chats::ChatWorkspace {
         id,
         name,
-        harness: v.get("isHarness").and_then(|x| x.as_bool()).unwrap_or(false),
+        harness: v
+            .get("isHarness")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false),
         path: v
             .get("path")
             .and_then(|x| x.as_str())

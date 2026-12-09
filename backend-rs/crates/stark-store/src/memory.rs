@@ -1197,7 +1197,7 @@ mod tests {
         let (_dir, store) = store().await;
         store
             .record(
-                "_general",
+                "ws-harness",
                 "chat-1",
                 None,
                 "build a parser",
@@ -1206,26 +1206,26 @@ mod tests {
             .await
             .unwrap();
         store
-            .record("_general", "chat-2", None, "add tests", "tests added")
+            .record("ws-harness", "chat-2", None, "add tests", "tests added")
             .await
             .unwrap();
-        let summary = store.consolidate("_general", 20).await.unwrap();
+        let summary = store.consolidate("ws-harness", 20).await.unwrap();
         assert!(summary.contains("parser shipped"));
         assert!(summary.contains("tests added"));
-        let index = store.index("_general", 8_000).await.unwrap();
+        let index = store.index("ws-harness", 8_000).await.unwrap();
         assert!(index.contains("parser"));
         assert!(index.contains("recent"));
-        let topics = store.topics("_general").await.unwrap();
+        let topics = store.topics("ws-harness").await.unwrap();
         assert!(topics.iter().any(|topic| topic["name"] == "recent"));
-        let loaded = store.summary("_general", 8).await.unwrap();
+        let loaded = store.summary("ws-harness", 8).await.unwrap();
         assert!(loaded.chars().count() <= 8);
-        let status = store.status("_general").await.unwrap();
+        let status = store.status("ws-harness").await.unwrap();
         assert_eq!(status["stage1Count"], 2);
         assert_eq!(status["hasSummary"], true);
         assert_eq!(status["pendingCount"], 0);
-        store.clear("_general").await.unwrap();
-        assert!(store.summary("_general", 100).await.is_none());
-        assert!(store.index("_general", 100).await.is_none());
+        store.clear("ws-harness").await.unwrap();
+        assert!(store.summary("ws-harness", 100).await.is_none());
+        assert!(store.index("ws-harness", 100).await.is_none());
     }
 
     #[tokio::test]
@@ -1233,7 +1233,7 @@ mod tests {
         let (_dir, store) = store().await;
         let id = store
             .add_entry(
-                "_general",
+                "ws-harness",
                 NewEntry {
                     chat_id: "chat".to_string(),
                     agent_id: None,
@@ -1247,10 +1247,10 @@ mod tests {
             )
             .await
             .unwrap();
-        let index = store.index("_general", 8_000).await.unwrap();
+        let index = store.index("ws-harness", 8_000).await.unwrap();
         assert!(index.contains("pnpm"));
-        assert!(store.forget_entry("_general", &id).await.unwrap());
-        assert!(store.index("_general", 8_000).await.is_none());
+        assert!(store.forget_entry("ws-harness", &id).await.unwrap());
+        assert!(store.index("ws-harness", 8_000).await.is_none());
     }
 
     #[tokio::test]
@@ -1258,7 +1258,7 @@ mod tests {
         let (_dir, store) = store().await;
         store
             .record(
-                "_general",
+                "ws-harness",
                 "chat",
                 None,
                 "use key sk-1234567890abcdefghij",
@@ -1266,7 +1266,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let records = store.records("_general", 10).await.unwrap();
+        let records = store.records("ws-harness", 10).await.unwrap();
         let text = format!("{records:?}");
         assert!(!text.contains("supersecretvalue"));
         assert!(!text.contains("1234567890abcdefghij"));

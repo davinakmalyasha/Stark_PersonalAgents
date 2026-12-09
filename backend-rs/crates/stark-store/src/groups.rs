@@ -499,10 +499,15 @@ impl GroupStore {
             let canonical = crate::canonical_workspace_id(&raw);
             if canonical != raw {
                 value["workspace_id"] = Value::String(canonical);
-                if tokio::fs::write(&origin_path, format!("{value}
-"))
-                    .await
-                    .is_ok()
+                if tokio::fs::write(
+                    &origin_path,
+                    format!(
+                        "{value}
+"
+                    ),
+                )
+                .await
+                .is_ok()
                 {
                     rewritten += 1;
                 }
@@ -6226,7 +6231,7 @@ async fn read_origin(path: &Path) -> Option<String> {
         .get("workspace_id")
         .and_then(Value::as_str)
         .filter(|value| !value.trim().is_empty())
-        .map(|value| crate::canonical_workspace_id(value))
+        .map(crate::canonical_workspace_id)
 }
 
 async fn read_origin_chat(path: &Path) -> Option<String> {

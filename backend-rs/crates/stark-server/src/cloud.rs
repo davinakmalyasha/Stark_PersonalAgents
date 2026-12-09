@@ -663,7 +663,7 @@ fn resolve_workspace(
     registry: &stark_store::WorkspaceRegistry,
     id: &str,
 ) -> Result<stark_store::WorkspaceRecord, String> {
-    // Legacy handoff ids (`_general`, …) canonicalize onto the registered
+    // Legacy handoff ids (`ws-harness`, …) canonicalize onto the registered
     // projects; the harness project carries chats only (its folder is the
     // harness root, never transferred as workspace files).
     let canonical = stark_store::canonical_workspace_id(id);
@@ -3164,11 +3164,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn virtual_workspace_handoff_is_chat_only() {
+    async fn harness_workspace_handoff_is_chat_only() {
         let dir = tempfile::tempdir().unwrap();
         let store = stark_store::ChatStore::open(dir.path()).await.unwrap();
         let created = store
-            .create_chat("_general", "", "General chat", "test-model")
+            .create_chat("ws-harness", "", "General chat", "test-model")
             .await
             .unwrap();
         let chat_id = created["id"].as_str().unwrap().to_string();
@@ -3183,7 +3183,7 @@ mod tests {
             &groups,
             SendRequest {
                 chat_id: Some(chat_id.clone()),
-                workspace_id: "_general".to_string(),
+                workspace_id: "ws-harness".to_string(),
                 group_id: None,
                 task: None,
                 branch: None,

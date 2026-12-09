@@ -2236,7 +2236,6 @@ impl RuneTranscriptState {
         }
         self.usage = totals;
     }
-
 }
 
 const RUN_RECOVERY_ATTEMPTS: u32 = 8;

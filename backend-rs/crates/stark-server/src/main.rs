@@ -270,8 +270,7 @@ fn prefer_orchestrator_for_main(
 ) -> EffectiveAgent {
     if is_root
         && !explicit_agent
-        && stark_store::canonical_workspace_id(workspace_id)
-            == stark_store::HARNESS_WORKSPACE_ID
+        && stark_store::canonical_workspace_id(workspace_id) == stark_store::HARNESS_WORKSPACE_ID
         && agent.builtin
         && agent.key.eq_ignore_ascii_case("general")
         && let Some(orchestrator) = registry.get("orchestrator").cloned()
@@ -1711,8 +1710,8 @@ Attached files:
             }
         }
     };
-    // Main is the Orchestrator room. A stale built-in `general` key (from the
-    // old `workspace_kind: "general"` client) is repaired without overriding
+    // Main is the Orchestrator room. A stale built-in `general` key (from an
+    // older client) is repaired without overriding
     // an explicit pick, a custom agent, or a spawned child session.
     let is_root = prior_chat
         .as_ref()
@@ -5920,7 +5919,10 @@ fn copy_dir_all(from: &std::path::Path, to: &std::path::Path) -> Result<(), Stri
 
 fn workspace_path(state: &ServerState, id: &str) -> Option<String> {
     let canonical = stark_store::canonical_workspace_id(id);
-    state.registry.get(&canonical).map(|workspace| workspace.path)
+    state
+        .registry
+        .get(&canonical)
+        .map(|workspace| workspace.path)
 }
 
 fn bad_request(message: impl Into<String>) -> (StatusCode, Json<Value>) {
@@ -9575,7 +9577,7 @@ mod tests {
         let child = agents
             .create_agent(
                 "workspace",
-                "workspace:_general:developer",
+                "workspace:ws-harness:developer",
                 Some(&parent.id),
                 child_chat["id"].as_str().unwrap(),
                 "ws-harness",
@@ -11098,7 +11100,8 @@ mod tests {
             "an explicit pick is respected"
         );
         assert_eq!(
-            prefer_orchestrator_for_main(&registry, "ws-harness", false, false, general.clone()).key,
+            prefer_orchestrator_for_main(&registry, "ws-harness", false, false, general.clone())
+                .key,
             "general",
             "a spawned child keeps its agent"
         );

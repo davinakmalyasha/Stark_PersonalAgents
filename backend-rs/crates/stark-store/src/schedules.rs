@@ -329,7 +329,7 @@ mod tests {
             .create(ScheduleRecord {
                 id: String::new(),
                 chat_id: "chat".to_string(),
-                workspace_id: "_general".to_string(),
+                workspace_id: "ws-harness".to_string(),
                 workspace_path: String::new(),
                 scope: "orchestrator".to_string(),
                 role: Some("Orchestrator".to_string()),
@@ -362,7 +362,7 @@ mod tests {
             .create(ScheduleRecord {
                 id: String::new(),
                 chat_id: "chat".to_string(),
-                workspace_id: "_general".to_string(),
+                workspace_id: "ws-harness".to_string(),
                 workspace_path: String::new(),
                 scope: "orchestrator".to_string(),
                 role: Some("Orchestrator".to_string()),

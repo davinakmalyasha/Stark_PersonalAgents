@@ -917,9 +917,8 @@ fn custom_routing(file: &AgentFile, strict: bool) -> Result<RoutingRules, String
         if matches!(kind.as_str(), "main" | "coding") {
             kinds.push(kind);
         } else {
-            let message = format!(
-                "unknown routing workspace kind '{kind}' (use main or coding); ignored"
-            );
+            let message =
+                format!("unknown routing workspace kind '{kind}' (use main or coding); ignored");
             if strict {
                 return Err(message);
             }
@@ -978,8 +977,7 @@ fn custom_routing(file: &AgentFile, strict: bool) -> Result<RoutingRules, String
             "routing has no usable project classes, path globs, or repos; ignored".to_string();
         if strict {
             return Err(
-                "routing needs at least one project class, absolute path glob, or repo"
-                    .to_string(),
+                "routing needs at least one project class, absolute path glob, or repo".to_string(),
             );
         }
         warnings.push(message);
@@ -2098,9 +2096,6 @@ mod tests {
             "orchestrator"
         );
         let project = dir.path().join("project");
-        assert_eq!(
-            registry.route(&project, dir.path(), None).key,
-            "developer"
-        );
+        assert_eq!(registry.route(&project, dir.path(), None).key, "developer");
     }
 }

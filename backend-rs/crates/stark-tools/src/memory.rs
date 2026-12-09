@@ -222,7 +222,7 @@ mod tests {
     async fn remember_index_read_and_forget() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = ToolContext::new(dir.path(), "chat", Arc::new(QuestionBroker::new()))
-            .with_workspace_id("_general");
+            .with_workspace_id("ws-harness");
         let saved = handle(
             &ctx,
             &json!({"action":"remember","text":"Use pnpm, not npm","topic":"preferences"}),
@@ -283,7 +283,7 @@ mod tests {
     async fn plan_mode_blocks_memory_writes() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = ToolContext::new(dir.path(), "chat", Arc::new(QuestionBroker::new()))
-            .with_workspace_id("_general")
+            .with_workspace_id("ws-harness")
             .with_mode("plan");
         let saved = handle(&ctx, &json!({"action":"remember","text":"x"})).await;
         assert!(saved.is_error);

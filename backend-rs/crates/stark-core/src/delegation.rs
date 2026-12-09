@@ -171,9 +171,8 @@ fn resolve_target(ctx: &RunContext, item: &JobItem) -> Result<(String, String), 
         ""
     };
     if !query.is_empty() {
-        // Legacy virtual ids canonicalize onto the registered projects, so
-        // `_general`/`_personal`/`_house` land in Main and `_dfd` in the DFD
-        // folder project.
+        // Legacy virtual ids canonicalize onto the registered projects:
+        // harness rooms land in Main, the DFD room in its folder project.
         let canonical = stark_store::canonical_workspace_id(query);
         let records = registry.list();
         if let Some(record) = records

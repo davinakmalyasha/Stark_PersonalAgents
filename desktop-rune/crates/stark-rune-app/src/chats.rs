@@ -637,7 +637,10 @@ fn parse_workspace(v: &serde_json::Value) -> (String, String, i64) {
 
 fn parse_workspace_info(v: &serde_json::Value) -> ChatWorkspace {
     let (id, name, chat_count) = parse_workspace(v);
-    let harness = v.get("isHarness").and_then(|x| x.as_bool()).unwrap_or(false);
+    let harness = v
+        .get("isHarness")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
     ChatWorkspace {
         harness: harness || id == HARNESS_WORKSPACE_ID,
         id,
@@ -660,11 +663,7 @@ pub fn normalize_filter(value: &str) -> String {
     }
 }
 
-fn parse_chat(
-    v: &serde_json::Value,
-    workspace_id: &str,
-    workspace_name: &str,
-) -> ChatSummary {
+fn parse_chat(v: &serde_json::Value, workspace_id: &str, workspace_name: &str) -> ChatSummary {
     ChatSummary {
         id: str_of(v, "id"),
         workspace_id: workspace_id.to_string(),
@@ -1238,7 +1237,7 @@ async fn fetch_snapshot_wasm() -> Result<ChatSnapshot, String> {
     let mut entries = Vec::new();
     if let Some(list) = workspaces.get("workspaces").and_then(|x| x.as_array()) {
         for w in list {
-            let (id, _, _, chat_count) = parse_workspace(w);
+            let (id, _, chat_count) = parse_workspace(w);
             // Missing project workspaces return no chats; the reference UI still polls
             // them, but a cold boot with 100 stale entries is all round-trip.
             let exists = w.get("exists").and_then(|x| x.as_bool()).unwrap_or(true);
@@ -1837,7 +1836,12 @@ mod tests {
     fn layout_nests_child_under_parent() {
         let mut parent = chat("ws-harness", "p", "parent", "2026-01-01T00:00:00Z");
         parent.message_count = 2;
-        let mut child = chat("ws-harness", "c", "parent · General", "2026-01-02T00:00:00Z");
+        let mut child = chat(
+            "ws-harness",
+            "c",
+            "parent · General",
+            "2026-01-02T00:00:00Z",
+        );
         child.parent_chat_id = Some("p".to_string());
         let snapshot = ChatSnapshot {
             open_tabs: vec!["ws-harness:p".to_string()],

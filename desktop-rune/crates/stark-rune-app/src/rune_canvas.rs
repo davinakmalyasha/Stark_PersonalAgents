@@ -776,7 +776,11 @@ impl CanvasState {
                 .workspaces
                 .iter()
                 .any(|w| w.id == canonical && w.is_harness());
-        if harness { "Main" } else { "Coding" }
+        if harness {
+            "Main"
+        } else {
+            "Coding"
+        }
     }
 
     /// Rebuild the map cards from `open_tabs` + `chat_rows` using the reference UI
@@ -7475,7 +7479,10 @@ mod tests {
         for _ in 0..2 {
             rt.frame(1.0 / 60.0);
         }
-        assert!(rt.state.delete_confirming("ws-harness:b"), "first press arms");
+        assert!(
+            rt.state.delete_confirming("ws-harness:b"),
+            "first press arms"
+        );
         rt.pointer_down(dx, dy);
         rt.pointer_up(dx, dy);
         for _ in 0..2 {
@@ -7709,7 +7716,10 @@ mod tests {
                 ..Default::default()
             },
         ];
-        for (kind, expected) in [("Main", crate::chats::HARNESS_WORKSPACE_ID), ("Coding", "proj-alpha")] {
+        for (kind, expected) in [
+            ("Main", crate::chats::HARNESS_WORKSPACE_ID),
+            ("Coding", "proj-alpha"),
+        ] {
             s.sessions.kind = kind.to_string();
             let id = s.new_session();
             assert_eq!(

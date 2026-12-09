@@ -32,11 +32,10 @@ pub use schedules::{
     ScheduleRecord, ScheduleStore, parse_time as parse_schedule_time, record_json as schedule_json,
 };
 pub use workspaces::{
-    DFD_FOLDER, DFD_WORKSPACE_ID, DFD_WORKSPACE_NAME, HARNESS_WORKSPACE_ID,
-    HARNESS_WORKSPACE_NAME, PROJECTS_ROOT_TOKEN, WorkspaceRecord, WorkspaceRegistry,
-    canonical_workspace_id, is_legacy_virtual_workspace_id, projects_root, rebase_record,
-    resolve_record, safe_relative_path, validate_branch_name, validate_repo_url,
-    validate_workspace_id,
+    DFD_FOLDER, DFD_WORKSPACE_ID, DFD_WORKSPACE_NAME, HARNESS_WORKSPACE_ID, HARNESS_WORKSPACE_NAME,
+    PROJECTS_ROOT_TOKEN, WorkspaceRecord, WorkspaceRegistry, canonical_workspace_id,
+    is_legacy_virtual_workspace_id, projects_root, rebase_record, resolve_record,
+    safe_relative_path, validate_branch_name, validate_repo_url, validate_workspace_id,
 };
 
 /// Rebases `path` from `old_root` (lowercased, backslash-normalized) onto
@@ -729,23 +728,19 @@ impl ChatStore {
             ("_dfd".to_string(), DFD_WORKSPACE_ID.to_string()),
         ];
         for (old, new) in superseded {
-            if !old.is_empty()
-                && old != new
-                && !mapping.iter().any(|(source, _)| source == &old)
-            {
+            if !old.is_empty() && old != new && !mapping.iter().any(|(source, _)| source == &old) {
                 mapping.push((old, new));
             }
         }
 
         let mut legacy_chats: i64 = 0;
         for (source, _) in &mapping {
-            legacy_chats += sqlx::query_scalar::<_, i64>(
-                "SELECT COUNT(*) FROM chats WHERE workspace_id = ?",
-            )
-            .bind(source)
-            .fetch_one(&self.pool)
-            .await
-            .unwrap_or(0);
+            legacy_chats +=
+                sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM chats WHERE workspace_id = ?")
+                    .bind(source)
+                    .fetch_one(&self.pool)
+                    .await
+                    .unwrap_or(0);
         }
         if legacy_chats > 0 {
             let stamp = Utc::now().format("%Y%m%d%H%M%S").to_string();
@@ -755,10 +750,7 @@ impl ChatStore {
                 .join("backups")
                 .join(format!("pre-workspace-migration-{stamp}.db"));
             vacuum_sqlite(
-                &self
-                    .harness_root
-                    .join(".deep_agents")
-                    .join("chats.db"),
+                &self.harness_root.join(".deep_agents").join("chats.db"),
                 &dest,
             )
             .await?;
@@ -778,13 +770,11 @@ impl ChatStore {
                 .bind(source)
                 .execute(&self.pool)
                 .await?;
-            sqlx::query(
-                "UPDATE chats SET parent_workspace_id = ? WHERE parent_workspace_id = ?",
-            )
-            .bind(target)
-            .bind(source)
-            .execute(&self.pool)
-            .await?;
+            sqlx::query("UPDATE chats SET parent_workspace_id = ? WHERE parent_workspace_id = ?")
+                .bind(target)
+                .bind(source)
+                .execute(&self.pool)
+                .await?;
             sqlx::query(
                 "UPDATE agent_notes SET scope_id = ? WHERE scope_type = 'workspace' AND scope_id = ?",
             )
@@ -809,13 +799,11 @@ impl ChatStore {
                     .await?;
             }
             if has_stage1 {
-                sqlx::query(
-                    "UPDATE memory_stage1 SET workspace_id = ? WHERE workspace_id = ?",
-                )
-                .bind(target)
-                .bind(source)
-                .execute(&self.pool)
-                .await?;
+                sqlx::query("UPDATE memory_stage1 SET workspace_id = ? WHERE workspace_id = ?")
+                    .bind(target)
+                    .bind(source)
+                    .execute(&self.pool)
+                    .await?;
             }
             if has_entries {
                 // The (workspace, topic, text) unique index would collide
@@ -828,20 +816,19 @@ impl ChatStore {
                 .bind(target)
                 .execute(&self.pool)
                 .await?;
-                sqlx::query(
-                    "UPDATE memory_entries SET workspace_id = ? WHERE workspace_id = ?",
-                )
-                .bind(target)
-                .bind(source)
-                .execute(&self.pool)
-                .await?;
+                sqlx::query("UPDATE memory_entries SET workspace_id = ? WHERE workspace_id = ?")
+                    .bind(target)
+                    .bind(source)
+                    .execute(&self.pool)
+                    .await?;
             }
             if has_summary {
-                let target_exists: Option<String> =
-                    sqlx::query_scalar("SELECT workspace_id FROM memory_summary WHERE workspace_id = ?")
-                        .bind(target)
-                        .fetch_optional(&self.pool)
-                        .await?;
+                let target_exists: Option<String> = sqlx::query_scalar(
+                    "SELECT workspace_id FROM memory_summary WHERE workspace_id = ?",
+                )
+                .bind(target)
+                .fetch_optional(&self.pool)
+                .await?;
                 if target_exists.is_some() {
                     // Consolidated summary is rebuilt from merged entries.
                     sqlx::query("DELETE FROM memory_summary WHERE workspace_id = ?")
@@ -924,10 +911,7 @@ impl ChatStore {
         Ok(())
     }
 
-    async fn migrate_schedules_db(
-        &self,
-        mapping: &[(String, String)],
-    ) -> Result<(), StoreError> {
+    async fn migrate_schedules_db(&self, mapping: &[(String, String)]) -> Result<(), StoreError> {
         let path = self.harness_root.join(".deep_agents").join("schedules.db");
         if !path.is_file() {
             return Ok(());
@@ -3103,7 +3087,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = ChatStore::open(dir.path()).await.unwrap();
         let chat = store
-            .create_chat("_general", &dir.path().to_string_lossy(), "Timing", "model")
+            .create_chat(
+                "ws-harness",
+                &dir.path().to_string_lossy(),
+                "Timing",
+                "model",
+            )
             .await
             .unwrap();
         let chat_id = chat["id"].as_str().unwrap().to_string();
@@ -3166,7 +3155,7 @@ mod tests {
         let store = ChatStore::open(dir.path()).await.unwrap();
         let workspace = dir.path().to_string_lossy().to_string();
         let chat = store
-            .create_chat("_general", &workspace, "Source", "model")
+            .create_chat("ws-harness", &workspace, "Source", "model")
             .await
             .unwrap();
         let source_id = chat["id"].as_str().unwrap().to_string();
@@ -3176,7 +3165,7 @@ mod tests {
             .unwrap();
         store
             .append_session_entry_for(
-                "_general",
+                "ws-harness",
                 dir.path(),
                 &source_id,
                 json!({"type": "message", "role": "user", "content": "hello"}),
@@ -3185,7 +3174,7 @@ mod tests {
             .unwrap();
 
         let fork = store
-            .fork_chat("_general", &workspace, &source_id, "", None)
+            .fork_chat("ws-harness", &workspace, &source_id, "", None)
             .await
             .unwrap();
         let fork_id = fork["id"].as_str().unwrap().to_string();
@@ -3200,7 +3189,7 @@ mod tests {
         );
         assert_eq!(
             store
-                .read_session_entries("_general", dir.path(), &fork_id)
+                .read_session_entries("ws-harness", dir.path(), &fork_id)
                 .await
                 .unwrap()
                 .len(),
@@ -3222,7 +3211,7 @@ mod tests {
         let store = ChatStore::open(dir.path()).await.unwrap();
         let workspace = dir.path().to_string_lossy().to_string();
         let chat = store
-            .create_chat("_general", &workspace, "Source", "model")
+            .create_chat("ws-harness", &workspace, "Source", "model")
             .await
             .unwrap();
         let source_id = chat["id"].as_str().unwrap().to_string();
@@ -3240,7 +3229,7 @@ mod tests {
             ids.push(message);
             store
                 .append_session_entry_for(
-                    "_general",
+                    "ws-harness",
                     dir.path(),
                     &source_id,
                     json!({"type": "message", "role": role, "content": text}),
@@ -3250,7 +3239,7 @@ mod tests {
         }
 
         let fork = store
-            .fork_chat("_general", &workspace, &source_id, "", Some(&ids[2]))
+            .fork_chat("ws-harness", &workspace, &source_id, "", Some(&ids[2]))
             .await
             .unwrap();
         let fork_id = fork["id"].as_str().unwrap();
@@ -3259,7 +3248,7 @@ mod tests {
         assert_eq!(messages["messages"][0]["content"], "first");
         assert_eq!(messages["messages"][1]["content"], "answer one");
         let transcript = store
-            .read_session_entries("_general", dir.path(), fork_id)
+            .read_session_entries("ws-harness", dir.path(), fork_id)
             .await
             .unwrap();
         assert_eq!(transcript.len(), 2);
@@ -3274,14 +3263,14 @@ mod tests {
         );
         assert!(
             store
-                .fork_chat("_general", &workspace, &source_id, "", Some("missing"))
+                .fork_chat("ws-harness", &workspace, &source_id, "", Some("missing"))
                 .await
                 .is_err()
         );
 
         // Forking before the first prompt opens an empty history, header only.
         let empty = store
-            .fork_chat("_general", &workspace, &source_id, "", Some(&ids[0]))
+            .fork_chat("ws-harness", &workspace, &source_id, "", Some(&ids[0]))
             .await
             .unwrap();
         let empty_id = empty["id"].as_str().unwrap();
@@ -3294,7 +3283,7 @@ mod tests {
         );
         assert!(
             store
-                .read_session_entries("_general", dir.path(), empty_id)
+                .read_session_entries("ws-harness", dir.path(), empty_id)
                 .await
                 .unwrap()
                 .is_empty()
@@ -3339,7 +3328,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = ChatStore::open(dir.path()).await.unwrap();
         let chat = store
-            .create_chat("_general", "", "Mode", "mock")
+            .create_chat("ws-harness", "", "Mode", "mock")
             .await
             .unwrap();
         let chat_id = chat["id"].as_str().unwrap();
@@ -3491,16 +3480,31 @@ mod tests {
             .iter()
             .filter_map(|chat| chat["id"].as_str())
             .collect();
-        assert!(ids.contains(&"chat-old1") && ids.contains(&"chat-old2"), "{ids:?}");
+        assert!(
+            ids.contains(&"chat-old1") && ids.contains(&"chat-old2"),
+            "{ids:?}"
+        );
         // Legacy ids still resolve at the boundary.
-        assert_eq!(store.list_chats("_general").await.len(), harness_chats.len());
+        assert_eq!(
+            store.list_chats("_general").await.len(),
+            harness_chats.len()
+        );
         let dfd = store.get_chat("chat-old3").await.unwrap().unwrap();
         assert_eq!(dfd["workspaceId"], DFD_WORKSPACE_ID);
         assert!(dfd["workspacePath"].as_str().unwrap().ends_with("_dfd"));
 
-        assert!(deep.join("sessions/project/ws-harness/chat-old1.jsonl").is_file());
-        assert!(deep.join("sessions/project/ws-harness/chat-old2.jsonl").is_file());
-        assert!(deep.join("sessions/project/ws-dfd/chat-old3.jsonl").is_file());
+        assert!(
+            deep.join("sessions/project/ws-harness/chat-old1.jsonl")
+                .is_file()
+        );
+        assert!(
+            deep.join("sessions/project/ws-harness/chat-old2.jsonl")
+                .is_file()
+        );
+        assert!(
+            deep.join("sessions/project/ws-dfd/chat-old3.jsonl")
+                .is_file()
+        );
         assert!(deep.join("memory/ws-harness/MEMORY.md").is_file());
         assert!(deep.join("uploads/ws-harness/chat-old9/f.txt").is_file());
         assert!(!deep.join("sessions/general/_general").exists());
@@ -3508,18 +3512,23 @@ mod tests {
 
         let backups = deep.join("backups");
         let backed_up = std::fs::read_dir(&backups)
-            .map(|mut entries| entries.any(|entry| {
-                entry
-                    .ok()
-                    .and_then(|entry| entry.file_name().into_string().ok())
-                    .is_some_and(|name| name.starts_with("pre-workspace-migration-"))
-            }))
+            .map(|mut entries| {
+                entries.any(|entry| {
+                    entry
+                        .ok()
+                        .and_then(|entry| entry.file_name().into_string().ok())
+                        .is_some_and(|name| name.starts_with("pre-workspace-migration-"))
+                })
+            })
             .unwrap_or(false);
         assert!(backed_up, "pre-migration backup written");
 
         let registry = WorkspaceRegistry::new(dir.path());
         let names: Vec<String> = registry.list().iter().map(|r| r.id.clone()).collect();
-        assert!(names.iter().any(|id| id == HARNESS_WORKSPACE_ID), "{names:?}");
+        assert!(
+            names.iter().any(|id| id == HARNESS_WORKSPACE_ID),
+            "{names:?}"
+        );
         assert_eq!(
             registry.get(DFD_WORKSPACE_ID).unwrap().agent_key.as_deref(),
             Some("dfd")

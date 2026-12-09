@@ -281,9 +281,7 @@ async fn create(ctx: &RunContext, args: &Value) -> ToolOutcome {
             );
         };
         if name.to_lowercase().as_str() == "main" {
-            return ToolOutcome::err(
-                "Error: 'Main' is reserved for the harness workspace.",
-            );
+            return ToolOutcome::err("Error: 'Main' is reserved for the harness workspace.");
         }
         let root = if let Some(raw) = args.get("root").and_then(Value::as_str).map(str::trim)
             && !raw.is_empty()
@@ -464,8 +462,7 @@ async fn remove(ctx: &RunContext, args: &Value) -> ToolOutcome {
         return ToolOutcome::err("Error: action=remove needs workspace_id.");
     }
     let canonical = stark_store::canonical_workspace_id(&id);
-    if canonical == stark_store::HARNESS_WORKSPACE_ID
-        || canonical == stark_store::DFD_WORKSPACE_ID
+    if canonical == stark_store::HARNESS_WORKSPACE_ID || canonical == stark_store::DFD_WORKSPACE_ID
     {
         return ToolOutcome::err(format!(
             "Error: '{id}' is a canonical workspace and cannot be removed."

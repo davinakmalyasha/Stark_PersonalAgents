@@ -76,9 +76,6 @@ pub mod projects;
 #[path = "provider_keys.rs"]
 pub mod provider_keys;
 #[cfg(feature = "rune-real")]
-#[path = "rooms.rs"]
-pub mod rooms;
-#[cfg(feature = "rune-real")]
 #[path = "run_driver.rs"]
 pub mod run_driver;
 #[cfg(feature = "rune-real")]

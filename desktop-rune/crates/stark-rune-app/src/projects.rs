@@ -784,7 +784,7 @@ pub fn open_project_edit(s: &mut ProjectsState, id: &str) {
 /// every 15s; polling faster is waste — `useGroupProjects` POLL_MS). Shared
 /// by every host so the board, the rail and the shell drain identically.
 pub fn poll_projects_state(s: &mut ProjectsState, clock: f64) -> bool {
-    let (msgs, _) = crate::rooms::drain_results(&mut s.inbox);
+    let (msgs, _) = crate::transport::drain_results(&mut s.inbox);
     let mut changed = false;
     for msg in msgs {
         match msg {
@@ -801,7 +801,7 @@ pub fn poll_projects_state(s: &mut ProjectsState, clock: f64) -> bool {
         s.loading = false;
         changed = true;
     }
-    let (created, dead) = crate::rooms::drain_results(&mut s.dialog.inbox);
+    let (created, dead) = crate::transport::drain_results(&mut s.dialog.inbox);
     for result in created {
         s.dialog.busy = false;
         match result {
@@ -824,7 +824,7 @@ pub fn poll_projects_state(s: &mut ProjectsState, clock: f64) -> bool {
         }
         changed = true;
     }
-    let (agents, dead_agents) = crate::rooms::drain_results(&mut s.agents_inbox);
+    let (agents, dead_agents) = crate::transport::drain_results(&mut s.agents_inbox);
     for result in agents {
         s.agents_loaded = true;
         match result {
@@ -837,7 +837,7 @@ pub fn poll_projects_state(s: &mut ProjectsState, clock: f64) -> bool {
         s.agents_loaded = true;
         changed = true;
     }
-    let (actions, _) = crate::rooms::drain_results(&mut s.action_inbox);
+    let (actions, _) = crate::transport::drain_results(&mut s.action_inbox);
     for result in actions {
         s.action_busy = None;
         match result {
@@ -849,7 +849,7 @@ pub fn poll_projects_state(s: &mut ProjectsState, clock: f64) -> bool {
         }
         changed = true;
     }
-    let (trash, dead_trash) = crate::rooms::drain_results(&mut s.trash_inbox);
+    let (trash, dead_trash) = crate::transport::drain_results(&mut s.trash_inbox);
     for result in trash {
         s.trash_loaded = true;
         match result {

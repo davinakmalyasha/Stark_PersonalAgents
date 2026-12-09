@@ -20,7 +20,9 @@ use std::borrow::Cow;
 
 use rune::{col, row, text, AppSpec, Cx, El, GrowthSpec, ScrollFade, ScrollSpec, TextEdit};
 use rune_kit::{ScrollBar, ScrollBarStyle};
-use stark_kit::transcript::{TranscriptRow, ESTIMATED_ROW_H};
+#[cfg(any(test, feature = "rune-snap"))]
+use stark_kit::transcript::TranscriptRow;
+use stark_kit::transcript::ESTIMATED_ROW_H;
 
 use crate::chats::{ChatAttachment, ChatMsgRow};
 use crate::stream_accum::{
@@ -462,7 +464,7 @@ impl ModelOption {
 /// whether a result landed (so the shell commits the new dropup).
 pub fn poll_models_state(s: &mut RuneTranscriptState, clock: f64) -> bool {
     let mut changed = false;
-    let (msgs, _) = crate::rooms::drain_results(&mut s.models_inbox);
+    let (msgs, _) = crate::transport::drain_results(&mut s.models_inbox);
     for msg in msgs {
         if let Ok(models) = msg {
             if s.models != models {
@@ -524,7 +526,7 @@ pub fn poll_provider_state(s: &mut RuneTranscriptState, clock: f64) -> bool {
         s.provider.last_try = f64::NEG_INFINITY;
         changed = true;
     }
-    let (msgs, _) = crate::rooms::drain_results(&mut s.provider.inbox);
+    let (msgs, _) = crate::transport::drain_results(&mut s.provider.inbox);
     for msg in msgs {
         if let Ok(next) = msg {
             if s.provider.label != next.label || s.provider.warn != next.warn {
@@ -1426,17 +1428,87 @@ impl RuneTranscriptState {
     /// A fresh, empty home thread: the always-mounted `HouseChat` card for an
     /// account with no chats. Same chrome as `screenshot`, no rows and no run.
     pub fn empty_home() -> Self {
-        let mut state = Self::screenshot();
-        state.rows.clear();
-        state.title = "New Chat".to_string();
-        state.live = false;
-        state.voice.live = false;
-        state.voice.level = 0.0;
-        state.voice.live_text.clear();
-        state
+        Self::new_empty()
     }
 
-    /// Screenshot scene: mirrors `AppState::default` card-4 (the running chat).
+    /// Production empty thread. No fake rows, no seeded run: the real app
+    /// must never show demo content. (`screenshot()` stays snap/test-only.)
+    pub fn new_empty() -> Self {
+        Self {
+            title: "New Chat".to_string(),
+            rows: Vec::new(),
+            edit: TextEdit::new(""),
+            model: "Automatic Fallback".to_string(),
+            live: false,
+            api_host: api_host(),
+            api_port: api_port(),
+            chat_id: crate::notes::mint_id("rune"),
+            workspace_id: "_general".to_string(),
+            chat_ready: false,
+            run_started_ms: None,
+            aborting: false,
+            pending_saves: Vec::new(),
+            refresh_chat: None,
+            scroll_pill: rune::Live::new(0.0),
+            hover: crate::motion::HoverSet::default(),
+            notes: crate::notes::NotesState::default(),
+            ask: crate::ask::AskState::default(),
+            run_target: "local".to_string(),
+            usage: UsageTotals::default(),
+            rail_hover: None,
+            usage_open: false,
+            stats_open: false,
+            agent_config: crate::agent_config::AgentConfigState::default(),
+            provider_keys: crate::provider_keys::ProviderKeysState::default(),
+            models: Vec::new(),
+            models_loading: false,
+            models_ok: false,
+            models_last_try: f64::NEG_INFINITY,
+            model_open: false,
+            models_inbox: None,
+            provider: ProviderState::default(),
+            services_auto: false,
+            settings: crate::settings::SettingsState::default(),
+            audio: crate::audio::AudioEngine::new(),
+            voice: crate::voice::VoiceBus::default(),
+            inbox: None,
+            copied_code: None,
+            copied_at: None,
+            expanded_diffs: std::collections::HashSet::new(),
+            expanded_artifacts: std::collections::HashSet::new(),
+            artifact_review: None,
+            artifact_undo: std::collections::HashMap::new(),
+            artifact_undo_inbox: None,
+            copied_messages: std::collections::HashMap::new(),
+            rewind_armed: std::collections::HashMap::new(),
+            rewind_inbox: None,
+            fork_busy: None,
+            fork_error: None,
+            fork_open: None,
+            fork_inbox: None,
+            queue: crate::session_history::SessionQueue::default(),
+            active_subagent: None,
+            drill_inbox: None,
+            drill_key: None,
+            child_runs: std::collections::HashMap::new(),
+            draft_attachments: Vec::new(),
+            attachments_error: None,
+            attachments_dragging: false,
+            attachment_preview: None,
+            document: crate::document_preview::AttachmentDocumentState::default(),
+            refresh_list: false,
+            pending_rekey: None,
+            seen_rows: std::collections::HashSet::new(),
+            scroll_place: ScrollPlace::default(),
+            image_zoom: rune_kit::ImageZoom::new(),
+            body_rev: 0,
+        }
+    }
+
+    /// Screenshot scene (snap/test fixtures only): mirrors
+    /// `AppState::default` card-4 (the running chat). Never used as a
+    /// production default; `new_empty()` is.
+    #[cfg(any(test, feature = "rune-snap"))]
     pub fn screenshot() -> Self {
         Self {
             title: "New Chat".to_string(),
@@ -1525,6 +1597,8 @@ impl RuneTranscriptState {
     }
 
     /// Stress scene: 10k rows for the virtualization parity check.
+    /// Snap/test fixture only.
+    #[cfg(any(test, feature = "rune-snap"))]
     pub fn stress() -> Self {
         let mut rows = Vec::with_capacity(10_000);
         for i in 0..10_000 {
@@ -1622,7 +1696,7 @@ impl RuneTranscriptState {
     /// answer-status note), so the activity timeline is screenshot-testable
     /// without a server.
     pub fn stream_demo() -> Self {
-        let mut state = Self::screenshot();
+        let mut state = Self::new_empty();
         state.title = "Stream".to_string();
         state.live = true;
         state.chat_id = "stream-demo".to_string();
@@ -1701,7 +1775,7 @@ impl RuneTranscriptState {
 
     /// Parity scene: a completed row with the trace accordion open.
     pub fn trace_demo() -> Self {
-        let mut state = Self::screenshot();
+        let mut state = Self::new_empty();
         state.title = "Trace".to_string();
         state.live = false;
         let reasoning = StreamSegment::Reasoning {
@@ -1764,7 +1838,7 @@ impl RuneTranscriptState {
     /// runs' thoughts, the opencode subagent event row, the earlier answer as
     /// a text block, and no synthetic Update row.
     pub fn trace_multirun_demo() -> Self {
-        let mut state = Self::screenshot();
+        let mut state = Self::new_empty();
         state.title = "Trace".to_string();
         state.live = false;
         let delegate = StreamSegment::Tool {
@@ -1837,6 +1911,7 @@ impl RuneTranscriptState {
         state
     }
 
+    #[cfg(any(test, feature = "rune-snap"))]
     pub fn transcript_rows(&self) -> Vec<TranscriptRow> {
         use stark_kit::Role;
         self.rows
@@ -8435,23 +8510,24 @@ pub fn voice_overlay<S: TranscriptHost + 'static>(s: &RuneTranscriptState, which
         )
 }
 
+#[cfg(any(test, feature = "rune-snap"))]
+#[allow(dead_code)]
 fn init_screenshot() -> RuneTranscriptState {
     RuneTranscriptState::screenshot()
 }
 
+#[cfg(any(test, feature = "rune-snap"))]
 fn apply_screenshot(s: &mut RuneTranscriptState) {
     *s = RuneTranscriptState::screenshot();
 }
 
-fn apply_stress(s: &mut RuneTranscriptState) {
-    *s = RuneTranscriptState::stress();
-}
-
+#[cfg(any(test, feature = "rune-snap"))]
 fn apply_settings(s: &mut RuneTranscriptState) {
     *s = RuneTranscriptState::screenshot();
     s.settings.open(s.api_host.clone(), s.api_port);
 }
 
+#[cfg(any(test, feature = "rune-snap"))]
 fn apply_voice(s: &mut RuneTranscriptState) {
     *s = RuneTranscriptState::screenshot();
     // Deterministic meter proof: preset levels directly (no mic thread in a
@@ -8460,10 +8536,17 @@ fn apply_voice(s: &mut RuneTranscriptState) {
     s.voice.level = 0.6;
 }
 
+#[cfg(any(test, feature = "rune-snap"))]
+fn apply_stress(s: &mut RuneTranscriptState) {
+    *s = RuneTranscriptState::stress();
+}
+
+#[cfg(any(test, feature = "rune-snap"))]
 fn apply_attachments(s: &mut RuneTranscriptState) {
     *s = attachments_demo();
 }
 
+#[cfg(any(test, feature = "rune-snap"))]
 fn apply_ask(s: &mut RuneTranscriptState) {
     *s = ask_demo();
 }
@@ -8472,7 +8555,7 @@ fn apply_ask(s: &mut RuneTranscriptState) {
 /// audio chips, the count, amber error line and the attachment-only send key;
 /// plus a persisted user turn with message cards.
 pub fn attachments_demo() -> RuneTranscriptState {
-    let mut s = RuneTranscriptState::screenshot();
+    let mut s = RuneTranscriptState::new_empty();
     s.live = false;
     s.draft_attachments = vec![
         ChatAttachment {
@@ -8547,7 +8630,7 @@ pub fn attachments_demo() -> RuneTranscriptState {
 /// Ask-panel proof: a pending batch with a single-select question (described
 /// options) and a multi-select question. Deterministic, no server needed.
 pub fn ask_demo() -> RuneTranscriptState {
-    let mut s = RuneTranscriptState::screenshot();
+    let mut s = RuneTranscriptState::new_empty();
     s.title = "Question".to_string();
     s.live = false;
     s.chat_id = "ask-demo".to_string();
@@ -8755,26 +8838,33 @@ pub fn drain_run_inbox(s: &mut RuneTranscriptState, clock: f64, tx: &mut rune::T
     changed
 }
 
-/// AppSpec for headless `--snap` / windowed runs.
+/// AppSpec for headless `--snap` / windowed runs. Boots the production
+/// empty thread; demo scenes register only under `rune-snap` (snap
+/// binaries), never in the shipped app.
 pub fn spec() -> AppSpec<RuneTranscriptState> {
-    // Parity self-check (debug only): the pure window math must cover the whole
-    // screenshot scene in its 720pt viewport — the Rune `.virtualize` stack and
-    // `stark-kit::transcript::realize` may never disagree on the shipped scene.
+    // Parity self-check (debug only, snap builds): the pure window math must
+    // cover the whole screenshot scene in its 720pt viewport.
+    #[cfg(any(test, feature = "rune-snap"))]
     debug_assert!({
         use stark_kit::transcript::{realize, OVERSCAN};
         let rows = RuneTranscriptState::screenshot().transcript_rows();
         let w = realize(&rows, 0.0, 720.0, OVERSCAN);
         w.start == 0 && w.end == rows.len()
     });
+    type SceneFn = fn(&mut RuneTranscriptState);
+    #[cfg(any(test, feature = "rune-snap"))]
+    let scenes: &[(&str, SceneFn)] = &[
+        ("screenshot", apply_screenshot),
+        ("stress", apply_stress),
+        ("settings", apply_settings),
+        ("voice", apply_voice),
+        ("attachments", apply_attachments),
+        ("ask", apply_ask),
+    ];
+    #[cfg(not(any(test, feature = "rune-snap")))]
+    let scenes: &[(&str, SceneFn)] = &[];
     AppSpec {
-        scenes: &[
-            ("screenshot", apply_screenshot),
-            ("stress", apply_stress),
-            ("settings", apply_settings),
-            ("voice", apply_voice),
-            ("attachments", apply_attachments),
-            ("ask", apply_ask),
-        ],
+        scenes,
         poll: Some(drain_run_inbox),
         setup: Some(crate::image_cache::setup::<RuneTranscriptState>),
         fonts: &[include_bytes!("../assets/InterVariable.ttf")],
@@ -8782,7 +8872,7 @@ pub fn spec() -> AppSpec<RuneTranscriptState> {
         ..AppSpec::new(
             "Stark Transcript",
             (468.0, 720.0),
-            init_screenshot,
+            RuneTranscriptState::new_empty,
             transcript_view,
         )
     }

@@ -10,7 +10,6 @@ mod ds_session;
 mod ds_shell;
 mod ds_web;
 mod head_tail;
-mod house;
 mod images;
 mod inventory;
 mod mcp;
@@ -51,7 +50,6 @@ pub use codemode::{
     },
 };
 pub use docs::preview_document;
-pub use house::{HouseStore, public_device, public_state};
 pub use images::{InlineImage, collect_inline_images, is_image_mime, mime_for_ext};
 pub use inventory::{
     INVENTORY, is_codemode, is_implemented, is_plan_write, is_program, is_read_blocked,
@@ -805,8 +803,6 @@ fn visible_specs_for_run(
                                 | "workspace"
                                 | "create_group"
                                 | "create_client"
-                                | "house_set_device"
-                                | "house_run_scene"
                                 | "look_at_screen"
                                 | "set_screen_share"
                                 | "group_update"
@@ -1396,11 +1392,6 @@ pub fn read_only_denial(name: &str, args: &Value, ctx: &ToolContext) -> Option<S
                     "[BLOCKED] Read-only agent cannot write personal data ('{action}'). Allowed reads: overview, money_list, money_summary, todo_list, food_summary, training_summary."
                 ));
             }
-            if ctx.scope == "house" && action.starts_with("money") {
-                return Some(
-                    "[BLOCKED] House may read household context (overview, todo_list, food_summary, training_summary) but not money.".to_string(),
-                );
-            }
             None
         }
         _ => None,
@@ -1669,11 +1660,6 @@ pub async fn dispatch(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcom
         "tool_search" => mcp::search_tools(ctx, args).await,
         "update_plan" => update_plan(ctx, args).await,
         "browser_act" => cancelable(ctx, "browser_act", browser::browser_act(ctx, args)).await,
-        "house_get_state" => house::house_get_state(ctx, args).await,
-        "house_get_device" => house::house_get_device(ctx, args).await,
-        "house_set_device" => house::house_set_device(ctx, args).await,
-        "house_run_scene" => house::house_run_scene(ctx, args).await,
-        "house_get_history" => house::house_get_history(ctx, args).await,
         "dfd_bridge" => dfd::dfd_bridge(ctx, args).await,
         "create_client" => dfd::create_client(ctx, args).await,
         "files_changed" => changes::files_changed(ctx, args).await,
@@ -1910,9 +1896,7 @@ mod tests {
 
         let house = tool_specs_for_scope("build", "house");
         let names = tool_names(&house);
-        assert_eq!(names.len(), 12);
-        assert!(names.contains(&"house_set_device"));
-        assert!(names.contains(&"house_run_scene"));
+        assert_eq!(names.len(), 7);
         assert!(names.contains(&"personal_os"));
         assert!(names.contains(&"bash"));
         assert!(!names.contains(&"run_command"));
@@ -1941,7 +1925,7 @@ mod tests {
         assert!(!names.contains(&"agent"));
         assert_eq!(
             tool_names(&tool_specs_for_scope("build", "agent")).len(),
-            46
+            41
         );
     }
 
@@ -1987,9 +1971,10 @@ mod tests {
         .await;
         assert!(write.is_error, "{}", write.content);
         assert!(write.content.contains("[BLOCKED]"), "{}", write.content);
+        // House scope carries no money special-case anymore (house tools
+        // removed): a read-scoped caller reads money like any other.
         let money = dispatch("personal_os", &json!({"action": "money_summary"}), &house).await;
-        assert!(money.is_error, "{}", money.content);
-        assert!(money.content.contains("not money"), "{}", money.content);
+        assert!(!money.is_error, "{}", money.content);
 
         // A scope without personal_os is rejected by the contract.
         let explore = context(dir.path()).with_scope("explore");
@@ -2182,12 +2167,12 @@ mod tests {
                 "house should read {action}"
             );
         }
-        for action in ["money_summary", "money_list"] {
-            assert!(
-                read_only_denial("personal_os", &json!({"action": action}), &house).is_some(),
-                "house must not read {action}"
-            );
-        }
+        // No house money special-case: reads allowed, writes still blocked
+        // by the read-only access above.
+        assert!(
+            read_only_denial("personal_os", &json!({"action": "money_summary"}), &house).is_none(),
+            "read-scoped house may read money_summary"
+        );
     }
 
     #[tokio::test]

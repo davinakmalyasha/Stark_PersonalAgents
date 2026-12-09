@@ -95,6 +95,9 @@ default = ["native-file-dialog", "native-audio"]
 # GPU-free and offline. Run tests with the real Rune dependency:
 # `cargo test -p stark-rune-app --features rune-real`
 rune-real = ["dep:rune", "dep:rune-kit", "dep:rune-mermaid"]
+# Headless snap scenes only (`--snap` fixtures). Production binaries must
+# never register demo scenes; this feature gates them (plus `cfg(test)`).
+rune-snap = []
 # Weak dependency features: only reach Rune when `rune-real` is on.
 native-file-dialog = ["rune?/native-file-dialog"]
 native-audio = ["rune?/audio-decode"]

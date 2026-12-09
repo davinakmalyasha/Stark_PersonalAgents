@@ -335,7 +335,7 @@ async fn apply_op_wasm(
 
 /// Drain the notes inbox. Shared by every host.
 pub fn poll_notes_state(s: &mut NotesState) -> bool {
-    let (msgs, _) = crate::rooms::drain_results(&mut s.inbox);
+    let (msgs, _) = crate::transport::drain_results(&mut s.inbox);
     let mut changed = false;
     for msg in msgs {
         match msg {

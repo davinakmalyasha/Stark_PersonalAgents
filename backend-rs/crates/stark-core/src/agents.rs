@@ -274,19 +274,14 @@ pub fn for_scope(scope: &str) -> Option<AgentSpec> {
         .find(|agent| agent.key == scope.as_str() || agent.aliases.contains(&scope.as_str()))
 }
 
-pub fn resolve_agent(
-    workspace_kind: &str,
-    workspace_path: &Path,
-    harness_root: &Path,
-) -> AgentSpec {
-    let kind = workspace_kind.trim().to_lowercase();
-    match kind.as_str() {
-        "house" | "house_workspace" => HOUSE,
-        "personal" | "personal_workspace" | "general_workspace" => GENERAL,
-        "dfd" | "dfd_workspace" => DFD,
-        "design" | "design_workspace" => UI,
-        _ if workspace_path != harness_root => DEVELOPER,
-        _ => ORCHESTRATOR,
+/// Built-in fallback for a run path with no binding or custom routing:
+/// the harness root is the Orchestrator's room; any project folder is
+/// Developer territory.
+pub fn resolve_agent(workspace_path: &Path, harness_root: &Path) -> AgentSpec {
+    if workspace_path == harness_root {
+        ORCHESTRATOR
+    } else {
+        DEVELOPER
     }
 }
 
@@ -295,27 +290,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn workspace_kind_hints_win() {
-        let root = Path::new("root");
-        assert_eq!(resolve_agent("house", root, root), HOUSE);
-        assert_eq!(resolve_agent("personal", root, root), GENERAL);
-        assert_eq!(resolve_agent("dfd_workspace", root, root), DFD);
-        assert_eq!(resolve_agent("design", root, root), UI);
-    }
-
-    #[test]
     fn project_paths_route_to_developer() {
         let root = Path::new("root");
         let project = Path::new("project");
-        assert_eq!(resolve_agent("", project, root), DEVELOPER);
-        assert_eq!(resolve_agent("coding", project, root), DEVELOPER);
+        assert_eq!(resolve_agent(project, root), DEVELOPER);
     }
 
     #[test]
-    fn empty_workspace_uses_orchestrator() {
+    fn harness_root_uses_orchestrator() {
         let root = Path::new("root");
-        assert_eq!(resolve_agent("", root, root), ORCHESTRATOR);
-        assert_eq!(resolve_agent("unknown", root, root), ORCHESTRATOR);
+        assert_eq!(resolve_agent(root, root), ORCHESTRATOR);
     }
 
     #[test]

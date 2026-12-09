@@ -86,7 +86,7 @@ string_id!(
     ProjectId
 );
 string_id!(
-    /// Workspace identity (`_general` for the unscoped workspace).
+    /// Workspace identity (a registered project id; `ws-harness` is Main).
     WorkspaceId
 );
 string_id!(

@@ -71,10 +71,8 @@ pub struct RunCommand {
     pub chat_id: String,
     #[serde(default)]
     pub attachments: Vec<Value>,
-    #[serde(default)]
-    pub workspace_kind: String,
     /// Explicit agent key (built-in or custom). When empty the registry routes
-    /// by workspace kind/path, preserving old clients.
+    /// by persisted chat agent, workspace binding, then path/repo rules.
     #[serde(default, alias = "agent_key", skip_serializing_if = "String::is_empty")]
     pub agent: String,
     /// Stable idempotency key. Absent on old clients, which keep the legacy
@@ -101,7 +99,6 @@ impl Default for RunCommand {
             workspace_id: String::new(),
             chat_id: String::new(),
             attachments: Vec::new(),
-            workspace_kind: String::new(),
             agent: String::new(),
             command_id: None,
             id: None,
@@ -228,8 +225,7 @@ mod tests {
             model: "Automatic Fallback".into(),
             temperature: 0.7,
             workspace_path: "D:/x".into(),
-            workspace_id: "_general".into(),
-            workspace_kind: "general".into(),
+            workspace_id: "ws-harness".into(),
             ..RunCommand::default()
         };
         let value = serde_json::to_value(&command).unwrap();

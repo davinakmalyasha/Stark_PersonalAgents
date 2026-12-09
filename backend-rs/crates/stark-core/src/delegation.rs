@@ -505,6 +505,7 @@ mod tests {
             rel: None,
             repo: None,
             branch: None,
+            agent_key: None,
             added_at: String::new(),
         }
     }

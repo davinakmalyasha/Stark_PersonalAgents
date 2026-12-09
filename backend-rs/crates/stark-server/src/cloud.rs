@@ -659,37 +659,17 @@ pub async fn test_target(harness_root: &Path) -> Result<Value, String> {
 // Workspace resolution
 // ---------------------------------------------------------------------------
 
-/// Virtual workspaces (`_general`, `_house`, `_personal`, `_dfd`) are built in,
-/// never registered. Their chats live in the harness root with no repo, so a
-/// handoff carries the chats only and skips branch/clone work.
-fn virtual_record(id: &str) -> Option<stark_store::WorkspaceRecord> {
-    let name = match id {
-        "_general" => "General",
-        "_house" => "House",
-        "_personal" => "Personal",
-        "_dfd" => "DFD",
-        _ => return None,
-    };
-    Some(stark_store::WorkspaceRecord {
-        id: id.to_string(),
-        name: name.to_string(),
-        path: String::new(),
-        root: None,
-        rel: None,
-        repo: None,
-        branch: None,
-        added_at: now_iso(),
-    })
-}
-
 fn resolve_workspace(
     registry: &stark_store::WorkspaceRegistry,
     id: &str,
 ) -> Result<stark_store::WorkspaceRecord, String> {
-    if let Some(record) = registry.get(id) {
-        return Ok(record);
-    }
-    virtual_record(id).ok_or_else(|| format!("unknown workspace '{id}'"))
+    // Legacy handoff ids (`_general`, …) canonicalize onto the registered
+    // projects; the harness project carries chats only (its folder is the
+    // harness root, never transferred as workspace files).
+    let canonical = stark_store::canonical_workspace_id(id);
+    registry
+        .get(&canonical)
+        .ok_or_else(|| format!("unknown workspace '{id}'"))
 }
 
 fn resolve_or_add_workspace(
@@ -698,11 +678,18 @@ fn resolve_or_add_workspace(
     path: &str,
     name: &str,
 ) -> Result<stark_store::WorkspaceRecord, String> {
-    if let Some(record) = registry.get(id) {
+    let canonical = stark_store::canonical_workspace_id(id);
+    if let Some(record) = registry.get(&canonical) {
         return Ok(record);
     }
-    if let Some(record) = virtual_record(id) {
-        return Ok(record);
+    if matches!(
+        canonical.as_str(),
+        stark_store::HARNESS_WORKSPACE_ID | stark_store::DFD_WORKSPACE_ID
+    ) {
+        let _ = registry.ensure_canonical_projects();
+        if let Some(record) = registry.get(&canonical) {
+            return Ok(record);
+        }
     }
     if !path.trim().is_empty() {
         if let Some(record) = registry.find_by_path(path) {
@@ -864,12 +851,8 @@ pub async fn begin_handoff(
     request.start = Some(start);
 
     let record = resolve_or_add_workspace(&registry, &request.workspace_id, "", &title)?;
-    if record.path.is_empty()
-        && !matches!(
-            record.id.as_str(),
-            "_general" | "_house" | "_personal" | "_dfd"
-        )
-    {
+    let is_harness = record.id == stark_store::HARNESS_WORKSPACE_ID;
+    if record.path.is_empty() && !is_harness {
         return Err(format!("workspace '{}' has no folder", record.id));
     }
     let branch = request
@@ -885,7 +868,9 @@ pub async fn begin_handoff(
             )
         });
     let workspace_path = PathBuf::from(&record.path);
-    let _ = ensure_cloud_branch(&workspace_path, &branch);
+    if !is_harness {
+        let _ = ensure_cloud_branch(&workspace_path, &branch);
+    }
 
     let id = format!(
         "handoff-{}",
@@ -1267,11 +1252,12 @@ async fn collect_package_data(job: &HandoffJob) -> Result<PackageData, String> {
     }
 
     let workspace_path = PathBuf::from(&record.path);
-    let (workspace_files, workspace_mode) = if workspace_path.is_dir() {
-        prepare_workspace_transfer(&workspace_path, &temp_dir, &branch)?
-    } else {
-        (Vec::new(), None)
-    };
+    let (workspace_files, workspace_mode) =
+        if record.id == stark_store::HARNESS_WORKSPACE_ID || !workspace_path.is_dir() {
+            (Vec::new(), None)
+        } else {
+            prepare_workspace_transfer(&workspace_path, &temp_dir, &branch)?
+        };
 
     let manifest = json!({
         "format": HANDOFF_FORMAT,
@@ -2444,9 +2430,9 @@ pub async fn receive_package(
     }
 
     let registry = stark_store::WorkspaceRegistry::new(harness_root);
-    let record = if let Some(virtual_ws) = virtual_record(workspace_id) {
-        virtual_ws
-    } else if let Some(existing) = registry.get(workspace_id) {
+    let _ = registry.ensure_canonical_projects();
+    let canonical_id = stark_store::canonical_workspace_id(workspace_id);
+    let record = if let Some(existing) = registry.get(&canonical_id) {
         existing
     } else {
         let name = workspace_manifest
@@ -2472,7 +2458,7 @@ pub async fn receive_package(
             None => root.join(name).to_string_lossy().to_string(),
         };
         let stored = stark_store::WorkspaceRecord {
-            id: workspace_id.to_string(),
+            id: canonical_id.clone(),
             name: name.to_string(),
             path: path.clone(),
             root: workspace_manifest
@@ -2485,13 +2471,17 @@ pub async fn receive_package(
                 .and_then(Value::as_str)
                 .map(str::to_string),
             branch: None,
+            agent_key: workspace_manifest
+                .get("agentKey")
+                .and_then(Value::as_str)
+                .map(str::to_string),
             added_at: now_iso(),
         };
         registry.upsert_record(stored)?
     };
 
     let workspace_path = PathBuf::from(&record.path);
-    if !record.path.is_empty() {
+    if !record.path.is_empty() && record.id != stark_store::HARNESS_WORKSPACE_ID {
         apply_workspace_transfer(&mut archive, harness_root, &workspace_path, &branch)?;
         if !workspace_path.is_dir()
             && let Some(repo) = record.repo.as_deref().filter(|repo| !repo.is_empty())
@@ -2741,11 +2731,15 @@ fn extract_chat_uploads(
     workspace_id: &str,
     chat_id: &str,
 ) -> Result<Option<PathBuf>, String> {
-    let prefix = format!("uploads/{workspace_id}/{chat_id}/");
+    let canonical_id = stark_store::canonical_workspace_id(workspace_id);
+    let mut prefixes = vec![format!("uploads/{canonical_id}/{chat_id}/")];
+    if canonical_id != workspace_id {
+        prefixes.push(format!("uploads/{workspace_id}/{chat_id}/"));
+    }
     let target = harness_root
         .join(".deep_agents")
         .join("uploads")
-        .join(workspace_id)
+        .join(&canonical_id)
         .join(chat_id);
     let mut wrote = false;
     for index in 0..archive.len() {
@@ -2759,7 +2753,10 @@ fn extract_chat_uploads(
             }
             Err(_) => continue,
         };
-        let Some(rest) = name.strip_prefix(&prefix) else {
+        let Some(rest) = prefixes
+            .iter()
+            .find_map(|prefix| name.strip_prefix(prefix.as_str()))
+        else {
             continue;
         };
         if rest.is_empty()
@@ -3195,7 +3192,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(handoff.workspace_id, "_general");
+        assert_eq!(handoff.workspace_id, stark_store::HARNESS_WORKSPACE_ID);
         assert!(handoff.workspace_rel.is_none());
         assert!(handoff.branch.starts_with("cloud/general-chat-"));
         let mut waited = 0;

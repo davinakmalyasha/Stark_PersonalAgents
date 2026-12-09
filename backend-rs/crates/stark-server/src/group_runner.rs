@@ -260,6 +260,7 @@ async fn group_workspace(
         .as_str()
         .filter(|value| !value.is_empty());
     if let Some(origin) = origin
+        && stark_store::canonical_workspace_id(origin) != stark_store::HARNESS_WORKSPACE_ID
         && let Some(record) = state.registry.get(origin)
         && FsPath::new(&record.path).is_dir()
     {
@@ -608,7 +609,7 @@ pub(crate) async fn run_group_item(
         .as_str()
         .unwrap_or("");
     let workspace_id = if origin_workspace_id.is_empty() {
-        "_general".to_string()
+        stark_store::HARNESS_WORKSPACE_ID.to_string()
     } else {
         origin_workspace_id.to_string()
     };
@@ -1119,7 +1120,7 @@ pub(crate) async fn run_group_chat(
     let workspace_id = detail["project"]["origin_workspace_id"]
         .as_str()
         .filter(|value| !value.is_empty())
-        .unwrap_or("_general")
+        .unwrap_or(stark_store::HARNESS_WORKSPACE_ID)
         .to_string();
     let chat_id = match ensure_member_chat(
         &state,
@@ -1407,7 +1408,7 @@ pub(crate) async fn run_group_supervisor(
     let workspace_id = detail["project"]["origin_workspace_id"]
         .as_str()
         .filter(|value| !value.is_empty())
-        .unwrap_or("_general")
+        .unwrap_or(stark_store::HARNESS_WORKSPACE_ID)
         .to_string();
     let chat_id = match ensure_supervisor_chat(
         &state,

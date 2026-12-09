@@ -118,7 +118,6 @@ fn command_from_input(
             .as_array()
             .cloned()
             .unwrap_or_default(),
-        workspace_kind: string_field(metadata, "workspace_kind"),
         agent: non_empty(&metadata["agent"]).unwrap_or_else(|| target.scope.clone()),
         // The original command ledger entry is settled after the run starts;
         // replaying it here would hit the idempotent receipt instead of
@@ -127,10 +126,6 @@ fn command_from_input(
         id: Some(input.id.clone()),
         delivery: None,
     }
-}
-
-fn string_field(value: &Value, key: &str) -> String {
-    value[key].as_str().unwrap_or("").to_string()
 }
 
 fn non_empty(value: &Value) -> Option<String> {

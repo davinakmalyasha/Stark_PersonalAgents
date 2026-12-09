@@ -140,7 +140,16 @@ impl ToolSpecFile {
     }
 
     pub fn tool(&self, name: &str) -> Option<&ToolSpec> {
-        self.tools.iter().find(|tool| tool.name == name)
+        self.tools
+            .iter()
+            .find(|tool| tool.name == name)
+            // `bash` is the pre-shell name; configs written against it keep
+            // resolving to the canonical `shell` tool.
+            .or_else(|| {
+                (name == "bash")
+                    .then(|| self.tools.iter().find(|tool| tool.name == "shell"))
+                    .flatten()
+            })
     }
 }
 

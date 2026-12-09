@@ -262,7 +262,7 @@ pub const INVENTORY: &[ToolMeta] = &[
         summary: "managed an agent",
     },
     ToolMeta {
-        name: "bash",
+        name: "shell",
         plan_write: false,
         read_blocked: false,
         program: true,

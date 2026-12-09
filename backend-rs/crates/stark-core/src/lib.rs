@@ -5091,7 +5091,7 @@ return await tools.read({ file_path: "a.txt" })"#;
             .filter_map(|tool| tool["function"]["name"].as_str())
             .collect();
         assert!(tool_names.contains(&"execute"), "{tool_names:?}");
-        for core in ["read", "edit", "bash", "glob", "grep"] {
+        for core in ["read", "edit", "shell", "glob", "grep"] {
             assert!(
                 tool_names.contains(&core),
                 "base lost {core}: {tool_names:?}"

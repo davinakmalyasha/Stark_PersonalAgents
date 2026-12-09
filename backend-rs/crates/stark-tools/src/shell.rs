@@ -137,6 +137,10 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
+pub fn now_ms_pub() -> i64 {
+    now_ms()
+}
+
 impl ShellManager {
     /// Harness-global manager (one per harness root): tool contexts are
     /// per-run, shell commands are not.

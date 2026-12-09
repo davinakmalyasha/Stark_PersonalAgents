@@ -4490,6 +4490,7 @@ dependencies = [
  "globset",
  "http",
  "ignore",
+ "libc",
  "notify",
  "nucleo",
  "pdf-extract",

@@ -463,10 +463,13 @@ impl ToolContext {
             }
             return true;
         }
-        if let Some(allowed) = &self.allowed_tools
-            && !allowed.contains(&name.to_ascii_lowercase())
-        {
-            return false;
+        if let Some(allowed) = &self.allowed_tools {
+            let wanted = name.to_ascii_lowercase();
+            let shell_alias = (wanted == "shell" && allowed.contains("bash"))
+                || (wanted == "bash" && allowed.contains("shell"));
+            if !allowed.contains(&wanted) && !shell_alias {
+                return false;
+            }
         }
         true
     }
@@ -561,7 +564,7 @@ impl ToolErrorClass {
                 "A policy blocked this call. Changing the arguments will not help unless the request itself changes; ask the user once, or work another way."
             }
             Self::Timeout => {
-                "Timed out. Reduce the work size, raise timeoutMs, or resume the existing session/job instead of repeating the call."
+                "Timed out. Reduce the work size, raise timeout, or resume the existing session/job instead of repeating the call."
             }
             Self::Transport => {
                 "The layer below the tool failed, not the request. Retry once; if it fails again, check the server/process status and report it."
@@ -1046,6 +1049,15 @@ pub fn tool_specs_for_run_with_code_mode_full(
         // No `execute` contract for this scope: every tool stays direct.
         specs.retain(|spec| spec_name(spec) != "execute");
     }
+    // The shell description names the selected shell (upstream rebuilds it
+    // whenever the selection changes); specs are rebuilt per run here.
+    for spec in &mut specs {
+        if spec_name(spec) == "shell"
+            && let Some(function) = spec.get_mut("function")
+        {
+            function["description"] = json!(ds_shell::shell_description(false));
+        }
+    }
     // OpenCode appends the Code Mode tool last so the direct tool prefix stays
     // stable and the dispatcher is visually separate.
     if let Some(index) = specs.iter().position(|spec| spec_name(spec) == "execute") {
@@ -1114,24 +1126,32 @@ pub fn program_specs_for_run_full(
 /// OpenCode `full_codemode` Code Mode overrides. The shell loses its
 /// background parameter and gets the 10-minute Code Mode foreground default.
 fn code_mode_spec(mut spec: Value) -> Value {
-    if spec_name(&spec) == "bash"
-        && let Some(parameters) = spec
-            .get_mut("function")
-            .and_then(|function| function.get_mut("parameters"))
-        && let Some(properties) = parameters
-            .get_mut("properties")
-            .and_then(Value::as_object_mut)
-    {
-        properties.remove("run_in_background");
-        if let Some(timeout) = properties.get_mut("timeoutMs") {
-            timeout["description"] = json!(
-                "Optional timeout in milliseconds (default 600000). When it expires, a foreground command moves to the background and a background command is stopped."
-            );
-        }
-        if let Some(parameters) = parameters.as_object_mut()
-            && let Some(required) = parameters.get_mut("required").and_then(Value::as_array_mut)
-        {
-            required.retain(|value| value.as_str() != Some("run_in_background"));
+    if spec_name(&spec) == "shell" {
+        // Upstream CodeModeInput omits timeout/background: commands run
+        // until they exit.
+        if let Some(function) = spec.get_mut("function") {
+            function["description"] = json!(ds_shell::shell_description(true));
+            if let Some(parameters) = function.get_mut("parameters")
+                && let Some(properties) = parameters
+                    .get_mut("properties")
+                    .and_then(Value::as_object_mut)
+            {
+                properties.remove("timeout");
+                properties.remove("background");
+                properties.remove("timeoutMs");
+                properties.remove("run_in_background");
+            }
+            if let Some(parameters) = function.get_mut("parameters")
+                && let Some(parameters) = parameters.as_object_mut()
+                && let Some(required) = parameters.get_mut("required").and_then(Value::as_array_mut)
+            {
+                required.retain(|value| {
+                    !matches!(
+                        value.as_str(),
+                        Some("timeout" | "background" | "timeoutMs" | "run_in_background")
+                    )
+                });
+            }
         }
     }
     spec
@@ -1243,7 +1263,7 @@ pub fn plan_mode_denial(mode: &str, name: &str, args: &Value) -> Option<String> 
             "[BLOCKED] Plan mode is read-only. Type /build to leave plan mode. ({name} is a write-class tool.)"
         ));
     }
-    if name == "run_command" || name == "bash" {
+    if name == "run_command" || name == "bash" || name == "shell" {
         let process_action = args
             .get("process_action")
             .and_then(Value::as_str)
@@ -1292,7 +1312,7 @@ pub fn read_only_denial(name: &str, args: &Value, ctx: &ToolContext) -> Option<S
         ));
     }
     match name {
-        "run_command" | "bash" => {
+        "run_command" | "bash" | "shell" => {
             let background = args
                 .get("background")
                 .and_then(Value::as_bool)
@@ -1431,6 +1451,8 @@ async fn repair_direct_program_call(name: &str, args: &Value, ctx: &ToolContext)
 }
 
 pub async fn dispatch(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcome {
+    // `bash` is the pre-shell name; old prompts/configs keep working.
+    let name = if name == "bash" { "shell" } else { name };
     if !ctx.tool_allowed(name) {
         ctx.audit_event(
             "acl_denied",
@@ -1451,7 +1473,7 @@ pub async fn dispatch(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcom
         ("read_file", "read"),
         ("edit_file", "edit"),
         ("search_code", "grep"),
-        ("run_command", "bash"),
+        ("run_command", "shell"),
         ("ask_user", "ask_user_question"),
         ("call_subagent", "spawn_agent"),
         ("todo_write", "update_plan"),
@@ -1641,7 +1663,7 @@ pub async fn dispatch(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcom
         return cancelable(ctx, name, mcp::call(name, args, ctx)).await;
     }
     match name {
-        "bash" => ds_shell::bash(ctx, args).await,
+        "shell" => ds_shell::shell(ctx, args).await,
         "job" => ds_shell::job(ctx, args).await,
         "read" => ds_fs::read(ctx, args).await,
         "apply_patch" => match args
@@ -1808,13 +1830,14 @@ mod tests {
         let specs = tool_specs();
         let shell = specs
             .iter()
-            .find(|spec| spec["function"]["name"] == "bash")
-            .expect("bash spec");
+            .find(|spec| spec["function"]["name"] == "shell")
+            .expect("shell spec");
         let properties = shell
             .pointer("/function/parameters/properties")
-            .expect("bash properties");
+            .expect("shell properties");
         assert!(properties.get("workdir").is_some());
-        assert!(properties.get("timeoutMs").is_some());
+        assert!(properties.get("timeout").is_some());
+        assert!(properties.get("background").is_some());
         assert!(tool_names(&specs).contains(&"update_plan"));
     }
 
@@ -1831,7 +1854,7 @@ mod tests {
         assert!(tool_names(&plan).contains(&"execute"));
         assert!(!tool_names(&plan).contains(&"agent"));
         assert!(tool_names(&plan).contains(&"update_plan"));
-        assert!(tool_names(&plan).contains(&"bash"));
+        assert!(tool_names(&plan).contains(&"shell"));
 
         // Legacy scopes keep the old plan filter.
         let legacy_plan = tool_specs_for_scope("plan", "agent");
@@ -1873,7 +1896,7 @@ mod tests {
         let general = tool_specs_for_scope("build", "general");
         let names = tool_names(&general);
         assert_eq!(names.len(), 18);
-        assert!(names.contains(&"bash"));
+        assert!(names.contains(&"shell"));
         assert!(names.contains(&"read"));
         assert!(names.contains(&"glob"));
         assert!(names.contains(&"grep"));
@@ -1894,14 +1917,14 @@ mod tests {
         assert!(names.contains(&"dfd_bridge"));
         assert!(names.contains(&"create_client"));
         assert!(names.contains(&"files_changed"));
-        assert!(names.contains(&"bash"));
+        assert!(names.contains(&"shell"));
         assert!(!names.contains(&"run_command"));
 
         let house = tool_specs_for_scope("build", "house");
         let names = tool_names(&house);
         assert_eq!(names.len(), 7);
         assert!(names.contains(&"personal_os"));
-        assert!(names.contains(&"bash"));
+        assert!(names.contains(&"shell"));
         assert!(!names.contains(&"run_command"));
 
         let orchestrator = tool_specs_for_scope("build", "orchestrator");
@@ -1921,7 +1944,7 @@ mod tests {
         assert!(names.contains(&"job_cancel"));
         assert!(names.contains(&"give_note"));
         // The manager inspects only through read-only bash and coordinates.
-        for tool in ["bash", "memory", "ask_user_question"] {
+        for tool in ["shell", "memory", "ask_user_question"] {
             assert!(names.contains(&tool), "orchestrator missing {tool}");
         }
         assert!(!names.contains(&"ask_user"));
@@ -2019,7 +2042,7 @@ mod tests {
         assert!(!names.contains(&"execute"));
         assert!(names.contains(&"read"));
         assert!(names.contains(&"grep"));
-        assert!(names.contains(&"bash"));
+        assert!(names.contains(&"shell"));
 
         // A read-only coding agent keeps the dispatcher: inner reads work,
         // inner writes hit the read-only guard.
@@ -2041,7 +2064,7 @@ mod tests {
             "schedule",
             "give_note",
             "canvas_mode",
-            "bash",
+            "shell",
             "memory",
             "ask_user_question",
         ] {
@@ -2073,7 +2096,7 @@ mod tests {
         assert!(
             read_only_denial(
                 "bash",
-                &json!({"command": "ls", "run_in_background": true}),
+                &json!({"command": "ls", "background": true}),
                 &ctx
             )
             .is_some()
@@ -2305,14 +2328,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = context(dir.path());
         let result = dispatch(
-            "bash",
-            &json!({"description": "Print a value", "command": "printf 'hello'"}),
+            "shell",
+            &json!({"command": "printf 'hello'"}),
             &ctx,
         )
         .await;
         assert!(!result.is_error, "{}", result.content);
-        assert!(result.content.contains("[exit code: 0]"));
-        assert!(result.content.contains("hello"));
+        assert_eq!(result.content, "hello");
+        assert_eq!(result.metadata.expect("metadata")["exitCode"], 0);
     }
 
     #[tokio::test]
@@ -2320,23 +2343,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = context(dir.path());
         let started = dispatch(
-            "bash",
+            "shell",
             &json!({
-                "description": "Print a value after a short delay",
                 "command": "sleep 0.5; printf 'session-done\\n'",
-                "run_in_background": true
+                "background": true
             }),
             &ctx,
         )
         .await;
         assert!(!started.is_error, "{}", started.content);
         let job_id = started
-            .content
-            .split("\"jobId\":")
-            .nth(1)
-            .and_then(|rest| rest.split(',').next())
-            .map(|value| value.trim().trim_matches('"').to_string())
-            .expect("job id");
+            .metadata
+            .expect("metadata")["shellID"]
+            .as_str()
+            .expect("job id")
+            .to_string();
         let polled = dispatch(
             "job",
             &json!({"action": "output", "job_id": job_id, "wait": true, "timeout_ms": 15000}),
@@ -2357,23 +2378,21 @@ mod tests {
         let ctx = context(dir.path());
         let command = "printf 'bg-ready\\n'; sleep 2";
         let started = dispatch(
-            "bash",
+            "shell",
             &json!({
-                "description": "Print a ready marker and wait",
                 "command": command,
-                "run_in_background": true
+                "background": true
             }),
             &ctx,
         )
         .await;
         assert!(!started.is_error, "{}", started.content);
         let job_id = started
-            .content
-            .split("\"jobId\":")
-            .nth(1)
-            .and_then(|rest| rest.split(',').next())
-            .map(|value| value.trim().trim_matches('"').to_string())
-            .expect("job id");
+            .metadata
+            .expect("metadata")["shellID"]
+            .as_str()
+            .expect("job id")
+            .to_string();
 
         let logs = dispatch(
             "job",
@@ -2459,7 +2478,7 @@ mod v2_surface_tests {
             .filter_map(|spec| spec["function"]["name"].as_str().map(str::to_string))
             .collect();
         let expected = [
-            "bash",
+            "shell",
             "job",
             "read",
             "apply_patch",
@@ -2658,7 +2677,7 @@ mod code_mode_policy_tests {
     fn per_tool_codemode_flag_matches_opencode_opt_outs() {
         // OpenCode registers core tools with `codemode: false`; everything
         // else program-capable opts in.
-        for core in ["bash", "read", "edit", "apply_patch", "glob", "grep"] {
+        for core in ["shell", "read", "edit", "apply_patch", "glob", "grep"] {
             assert!(is_program(core), "{core} must stay program-capable");
             assert!(!is_codemode(core), "{core} must opt out of the catalog");
         }
@@ -2680,7 +2699,7 @@ mod code_mode_policy_tests {
             CodeMode::Hybrid,
         );
         let direct_names = names(&direct);
-        for core in ["bash", "read", "edit", "apply_patch", "glob", "grep"] {
+        for core in ["shell", "read", "edit", "apply_patch", "glob", "grep"] {
             assert!(direct_names.contains(&core), "base lost direct {core}");
         }
         assert!(direct_names.contains(&"execute"));
@@ -2696,7 +2715,7 @@ mod code_mode_policy_tests {
 
         let catalog = program_specs_for_run("build", "developer", "write", None, None);
         let catalog_names = names(&catalog);
-        for core in ["bash", "read", "edit", "apply_patch", "glob", "grep"] {
+        for core in ["shell", "read", "edit", "apply_patch", "glob", "grep"] {
             assert!(
                 !catalog_names.contains(&core),
                 "base catalog leaked core {core}"
@@ -2709,7 +2728,7 @@ mod code_mode_policy_tests {
         let catalog = program_specs_for_run_full("build", "developer", "write", None, None, true);
         let names = names(&catalog);
         // Full mode hides glob/grep/webfetch entirely; the rest are pinned.
-        assert_eq!(names, vec!["bash", "read", "apply_patch", "edit"]);
+        assert_eq!(names, vec!["shell", "read", "apply_patch", "edit"]);
         for spec in &catalog {
             assert!(spec["function"]["description"].is_string());
         }
@@ -3269,7 +3288,7 @@ mod code_mode_policy_tests {
         assert_eq!(direct_names.last(), Some(&"execute"), "{direct_names:?}");
         assert!(!direct_names.contains(&"read"), "{direct_names:?}");
         assert!(!direct_names.contains(&"edit"), "{direct_names:?}");
-        assert!(!direct_names.contains(&"bash"), "{direct_names:?}");
+        assert!(!direct_names.contains(&"shell"), "{direct_names:?}");
         assert!(!direct_names.contains(&"glob"), "{direct_names:?}");
         assert!(!direct_names.contains(&"grep"), "{direct_names:?}");
 
@@ -3294,13 +3313,13 @@ mod code_mode_policy_tests {
         let program_names = names(&program);
         assert!(program_names.contains(&"read"), "{program_names:?}");
         assert!(program_names.contains(&"edit"), "{program_names:?}");
-        assert!(program_names.contains(&"bash"), "{program_names:?}");
+        assert!(program_names.contains(&"shell"), "{program_names:?}");
         assert!(!program_names.contains(&"glob"), "{program_names:?}");
         assert!(!program_names.contains(&"grep"), "{program_names:?}");
         let bash = program
             .iter()
-            .find(|spec| spec["function"]["name"] == "bash")
-            .expect("bash");
+            .find(|spec| spec["function"]["name"] == "shell")
+            .expect("shell");
         assert!(
             bash.pointer("/function/parameters/properties")
                 .unwrap()

@@ -867,7 +867,14 @@ fn validate_custom_tools(
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for raw in tools {
-        let name = raw.trim().to_ascii_lowercase();
+        let lowered = raw.trim().to_ascii_lowercase();
+        // `bash` was the shell tool's pre-rename name; configs written
+        // against it canonicalize to `shell`.
+        let name = if lowered == "bash" {
+            "shell".to_string()
+        } else {
+            lowered
+        };
         if name.is_empty() {
             continue;
         }
@@ -1525,7 +1532,7 @@ mod tests {
         assert_eq!(backend.access_spawned, "worktree");
         assert_eq!(
             backend.tools.as_deref().unwrap(),
-            &["bash", "edit", "glob", "grep", "read"]
+            &["edit", "glob", "grep", "read", "shell"]
         );
         assert_eq!(backend.skills.as_deref(), Some(&[][..]));
         assert_eq!(backend.mcp.as_deref(), Some(&[][..]));

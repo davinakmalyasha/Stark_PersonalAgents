@@ -276,6 +276,8 @@ impl AgentStore {
         model: &str,
         depth: i64,
     ) -> Result<AgentRecord, StoreError> {
+        let canonical_id = crate::canonical_workspace_id(workspace_id);
+        let workspace_id = canonical_id.as_str();
         let id = format!("agent-{}", &Uuid::new_v4().simple().to_string()[..12]);
         let moment = now();
         sqlx::query(
@@ -325,6 +327,8 @@ impl AgentStore {
         workspace_id: &str,
         scope: &str,
     ) -> Result<Option<AgentRecord>, StoreError> {
+        let canonical_id = crate::canonical_workspace_id(workspace_id);
+        let workspace_id = canonical_id.as_str();
         let row = sqlx::query(
             "SELECT * FROM agents WHERE kind = 'workspace' AND workspace_id = ? AND scope = ? AND parent_id IS NOT NULL ORDER BY created_at ASC LIMIT 1",
         )

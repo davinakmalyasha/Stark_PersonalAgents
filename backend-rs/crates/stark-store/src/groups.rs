@@ -205,8 +205,12 @@ impl GroupStore {
             .await
             .map_err(|error| error.to_string())?;
         if !origin_workspace_id.trim().is_empty() || !origin_chat_id.trim().is_empty() {
+            let origin_workspace_id = match origin_workspace_id.trim() {
+                "" => String::new(),
+                value => crate::canonical_workspace_id(value),
+            };
             let origin = json!({
-                "workspace_id": origin_workspace_id.trim(),
+                "workspace_id": origin_workspace_id,
                 "chat_id": origin_chat_id.trim(),
                 "workspace_path": workspace_path,
             });
@@ -461,6 +465,50 @@ impl GroupStore {
         .await?;
         pool.close().await;
         Ok(1)
+    }
+
+    /// Rewrites legacy virtual `workspace_id`s in group `origin.json`
+    /// files to their canonical project ids. Returns files rewritten.
+    pub async fn canonicalize_origin_workspaces(&self) -> usize {
+        let mut rewritten = 0usize;
+        let Ok(mut entries) = tokio::fs::read_dir(&self.root).await else {
+            return 0;
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let dir = entry.path();
+            if !dir.is_dir() || !project_db(&dir).is_file() {
+                continue;
+            }
+            let origin_path = dir.join(".gp").join("origin.json");
+            let Ok(text) = tokio::fs::read_to_string(&origin_path).await else {
+                continue;
+            };
+            let Ok(mut value) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            let Some(raw) = value
+                .get("workspace_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            if raw.trim().is_empty() {
+                continue;
+            }
+            let canonical = crate::canonical_workspace_id(&raw);
+            if canonical != raw {
+                value["workspace_id"] = Value::String(canonical);
+                if tokio::fs::write(&origin_path, format!("{value}
+"))
+                    .await
+                    .is_ok()
+                {
+                    rewritten += 1;
+                }
+            }
+        }
+        rewritten
     }
 
     pub async fn list(&self) -> Vec<Value> {
@@ -6177,7 +6225,8 @@ async fn read_origin(path: &Path) -> Option<String> {
         .ok()?
         .get("workspace_id")
         .and_then(Value::as_str)
-        .map(str::to_string)
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| crate::canonical_workspace_id(value))
 }
 
 async fn read_origin_chat(path: &Path) -> Option<String> {

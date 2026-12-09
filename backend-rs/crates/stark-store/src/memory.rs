@@ -362,7 +362,7 @@ impl MemoryStore {
         self.root
             .join(".deep_agents")
             .join("memory")
-            .join(safe_id(workspace_id))
+            .join(safe_id(&crate::canonical_workspace_id(workspace_id)))
     }
 
     fn topics_dir(&self, workspace_id: &str) -> PathBuf {
@@ -379,6 +379,8 @@ impl MemoryStore {
         request: &str,
         report: &str,
     ) -> Result<String, StoreError> {
+        let canonical_id = crate::canonical_workspace_id(workspace_id);
+        let workspace_id = canonical_id.as_str();
         if report.trim().is_empty() {
             return Ok(String::new());
         }
@@ -416,6 +418,8 @@ impl MemoryStore {
         workspace_id: &str,
         limit: usize,
     ) -> Result<Vec<Stage1Record>, StoreError> {
+        let canonical_id = crate::canonical_workspace_id(workspace_id);
+        let workspace_id = canonical_id.as_str();
         let rows = sqlx::query(
             r#"
             SELECT id, chat_id, agent_id, request, summary, raw_memory, created_at
@@ -433,6 +437,8 @@ impl MemoryStore {
     }
 
     pub async fn pending_count(&self, workspace_id: &str) -> Result<i64, StoreError> {
+        let canonical_id = crate::canonical_workspace_id(workspace_id);
+        let workspace_id = canonical_id.as_str();
         let count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM memory_stage1 WHERE workspace_id = ? AND consolidated_at IS NULL",
         )
@@ -454,6 +460,8 @@ impl MemoryStore {
         model: &str,
         usage: Value,
     ) -> Result<(), StoreError> {
+        let canonical_id = crate::canonical_workspace_id(workspace_id);
+        let workspace_id = canonical_id.as_str();
         let moment = now();
         let summary = truncate_chars(&redact_secrets(summary), max_chars());
         let mut tx = crate::begin_immediate(&self.pool).await?;
@@ -536,6 +544,8 @@ impl MemoryStore {
         workspace_id: &str,
         limit: usize,
     ) -> Result<String, StoreError> {
+        let canonical_id = crate::canonical_workspace_id(workspace_id);
+        let workspace_id = canonical_id.as_str();
         let records = self.pending_stage1(workspace_id, limit.max(1)).await?;
         if records.is_empty() {
             return Ok(self
@@ -588,6 +598,8 @@ impl MemoryStore {
         workspace_id: &str,
         entry: NewEntry,
     ) -> Result<String, StoreError> {
+        let canonical_id = crate::canonical_workspace_id(workspace_id);
+        let workspace_id = canonical_id.as_str();
         let moment = now();
         let topic = normalize_topic(&entry.topic);
         let kind = normalize_kind(&entry.kind);
@@ -639,6 +651,8 @@ impl MemoryStore {
         workspace_id: &str,
         topic: Option<&str>,
     ) -> Result<Vec<MemoryEntry>, StoreError> {
+        let canonical_id = crate::canonical_workspace_id(workspace_id);
+        let workspace_id = canonical_id.as_str();
         let rows = if let Some(topic) = topic {
             sqlx::query(
                 "SELECT * FROM memory_entries WHERE workspace_id = ? AND topic = ? ORDER BY pinned DESC, created_at DESC LIMIT 5000",
@@ -664,6 +678,8 @@ impl MemoryStore {
         query: &str,
         limit: usize,
     ) -> Result<Vec<MemoryEntry>, StoreError> {
+        let canonical_id = crate::canonical_workspace_id(workspace_id);
+        let workspace_id = canonical_id.as_str();
         let like = format!("%{}%", query.trim());
         let rows = sqlx::query(
             r#"
@@ -687,6 +703,8 @@ impl MemoryStore {
     /// unpinned rows. Called after consolidation so a long-lived workspace
     /// does not grow forever.
     pub async fn prune(&self, workspace_id: &str, keep: usize) -> Result<u64, StoreError> {
+        let canonical_id = crate::canonical_workspace_id(workspace_id);
+        let workspace_id = canonical_id.as_str();
         let keep = keep.clamp(50, 10_000) as i64;
         let result = sqlx::query(
             r#"
@@ -712,6 +730,8 @@ impl MemoryStore {
         workspace_id: &str,
         entry_id: &str,
     ) -> Result<bool, StoreError> {
+        let canonical_id = crate::canonical_workspace_id(workspace_id);
+        let workspace_id = canonical_id.as_str();
         let result = sqlx::query("DELETE FROM memory_entries WHERE workspace_id = ? AND id = ?")
             .bind(workspace_id)
             .bind(entry_id)
@@ -729,6 +749,8 @@ impl MemoryStore {
         entry_id: &str,
         pinned: bool,
     ) -> Result<bool, StoreError> {
+        let canonical_id = crate::canonical_workspace_id(workspace_id);
+        let workspace_id = canonical_id.as_str();
         let result = sqlx::query(
             "UPDATE memory_entries SET pinned = ?, updated_at = ? WHERE workspace_id = ? AND id = ?",
         )
@@ -745,6 +767,8 @@ impl MemoryStore {
     }
 
     pub async fn mark_topic_used(&self, workspace_id: &str, topic: &str) -> Result<(), StoreError> {
+        let canonical_id = crate::canonical_workspace_id(workspace_id);
+        let workspace_id = canonical_id.as_str();
         sqlx::query(
             "UPDATE memory_entries SET usage_count = usage_count + 1, last_used = ? WHERE workspace_id = ? AND topic = ?",
         )
@@ -757,6 +781,8 @@ impl MemoryStore {
     }
 
     pub async fn summary(&self, workspace_id: &str, max_chars: usize) -> Option<String> {
+        let canonical_id = crate::canonical_workspace_id(workspace_id);
+        let workspace_id = canonical_id.as_str();
         let row = sqlx::query(
             "SELECT summary FROM memory_summary WHERE workspace_id = ? AND summary != ''",
         )
@@ -775,6 +801,8 @@ impl MemoryStore {
     }
 
     pub async fn save_summary(&self, workspace_id: &str, summary: &str) -> Result<(), StoreError> {
+        let canonical_id = crate::canonical_workspace_id(workspace_id);
+        let workspace_id = canonical_id.as_str();
         let summary = truncate_chars(&redact_secrets(summary), max_chars());
         let moment = now();
         sqlx::query(
@@ -802,6 +830,8 @@ impl MemoryStore {
     }
 
     pub async fn index(&self, workspace_id: &str, max_chars: usize) -> Option<String> {
+        let canonical_id = crate::canonical_workspace_id(workspace_id);
+        let workspace_id = canonical_id.as_str();
         let path = self.memory_dir(workspace_id).join("MEMORY.md");
         if let Ok(text) = tokio::fs::read_to_string(&path).await {
             let text = text.trim();
@@ -818,6 +848,8 @@ impl MemoryStore {
     }
 
     pub async fn topics(&self, workspace_id: &str) -> Result<Vec<Value>, StoreError> {
+        let canonical_id = crate::canonical_workspace_id(workspace_id);
+        let workspace_id = canonical_id.as_str();
         let entries = self.entries(workspace_id, None).await?;
         let mut counts: BTreeMap<String, (usize, i64)> = BTreeMap::new();
         for entry in entries {
@@ -847,6 +879,8 @@ impl MemoryStore {
         workspace_id: &str,
         topic: &str,
     ) -> Result<Option<String>, StoreError> {
+        let canonical_id = crate::canonical_workspace_id(workspace_id);
+        let workspace_id = canonical_id.as_str();
         let topic = normalize_topic(topic);
         let path = self.topics_dir(workspace_id).join(format!("{topic}.md"));
         match tokio::fs::read_to_string(path).await {
@@ -857,6 +891,8 @@ impl MemoryStore {
     }
 
     pub async fn status(&self, workspace_id: &str) -> Result<Value, StoreError> {
+        let canonical_id = crate::canonical_workspace_id(workspace_id);
+        let workspace_id = canonical_id.as_str();
         let stage1: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM memory_stage1 WHERE workspace_id = ? AND selected_for_phase2 = 1",
         )
@@ -912,6 +948,8 @@ impl MemoryStore {
         workspace_id: &str,
         limit: usize,
     ) -> Result<Vec<Value>, StoreError> {
+        let canonical_id = crate::canonical_workspace_id(workspace_id);
+        let workspace_id = canonical_id.as_str();
         let rows = sqlx::query(
             r#"
             SELECT id, chat_id, agent_id, request, summary, raw_memory, created_at, consolidated_at
@@ -942,6 +980,8 @@ impl MemoryStore {
 
     /// Rebuild `MEMORY.md`, `summary.md`, and topic files from entries.
     pub async fn rebuild_files(&self, workspace_id: &str) -> Result<(), StoreError> {
+        let canonical_id = crate::canonical_workspace_id(workspace_id);
+        let workspace_id = canonical_id.as_str();
         let entries = self.entries(workspace_id, None).await?;
         let summary = self
             .summary(workspace_id, 100_000)
@@ -1020,6 +1060,8 @@ impl MemoryStore {
     }
 
     pub async fn clear(&self, workspace_id: &str) -> Result<(), StoreError> {
+        let canonical_id = crate::canonical_workspace_id(workspace_id);
+        let workspace_id = canonical_id.as_str();
         sqlx::query("DELETE FROM memory_stage1 WHERE workspace_id = ?")
             .bind(workspace_id)
             .execute(&self.pool)

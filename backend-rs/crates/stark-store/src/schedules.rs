@@ -82,6 +82,7 @@ impl ScheduleStore {
     }
 
     pub async fn create(&self, mut record: ScheduleRecord) -> Result<ScheduleRecord, StoreError> {
+        record.workspace_id = crate::canonical_workspace_id(&record.workspace_id);
         let now = Utc::now().to_rfc3339();
         record.id = format!("sched-{}", &Uuid::new_v4().simple().to_string()[..10]);
         record.status = "scheduled".to_string();

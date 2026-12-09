@@ -32,7 +32,9 @@ pub use schedules::{
     ScheduleRecord, ScheduleStore, parse_time as parse_schedule_time, record_json as schedule_json,
 };
 pub use workspaces::{
-    PROJECTS_ROOT_TOKEN, WorkspaceRecord, WorkspaceRegistry, projects_root, rebase_record,
+    DFD_FOLDER, DFD_WORKSPACE_ID, DFD_WORKSPACE_NAME, HARNESS_WORKSPACE_ID,
+    HARNESS_WORKSPACE_NAME, PROJECTS_ROOT_TOKEN, WorkspaceRecord, WorkspaceRegistry,
+    canonical_workspace_id, is_legacy_virtual_workspace_id, projects_root, rebase_record,
     resolve_record, safe_relative_path, validate_branch_name, validate_repo_url,
     validate_workspace_id,
 };
@@ -621,6 +623,7 @@ impl ChatStore {
         migrate::baseline(&self.pool, "chats").await?;
         migrate::apply(&self.pool, "chats", CHAT_MIGRATIONS).await?;
         self.backfill_reasoning_timings().await?;
+        self.migrate_legacy_workspaces().await?;
         Ok(())
     }
 
@@ -709,6 +712,246 @@ impl ChatStore {
         Ok(())
     }
 
+    /// One-time (and idempotent) move from the legacy virtual workspaces
+    /// (`_general`/`_personal`/`_house`/`_dfd`) to canonical registered
+    /// projects. Runs on every open: once no legacy rows remain each update
+    /// is a no-op, which also covers legacy data arriving later via import.
+    /// When legacy chats exist the database is backed up first.
+    async fn migrate_legacy_workspaces(&self) -> Result<(), StoreError> {
+        let registry = WorkspaceRegistry::new(&self.harness_root);
+        let superseded = registry
+            .ensure_canonical_projects()
+            .map_err(StoreError::Invalid)?;
+        let mut mapping: Vec<(String, String)> = vec![
+            ("_general".to_string(), HARNESS_WORKSPACE_ID.to_string()),
+            ("_personal".to_string(), HARNESS_WORKSPACE_ID.to_string()),
+            ("_house".to_string(), HARNESS_WORKSPACE_ID.to_string()),
+            ("_dfd".to_string(), DFD_WORKSPACE_ID.to_string()),
+        ];
+        for (old, new) in superseded {
+            if !old.is_empty()
+                && old != new
+                && !mapping.iter().any(|(source, _)| source == &old)
+            {
+                mapping.push((old, new));
+            }
+        }
+
+        let mut legacy_chats: i64 = 0;
+        for (source, _) in &mapping {
+            legacy_chats += sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM chats WHERE workspace_id = ?",
+            )
+            .bind(source)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap_or(0);
+        }
+        if legacy_chats > 0 {
+            let stamp = Utc::now().format("%Y%m%d%H%M%S").to_string();
+            let dest = self
+                .harness_root
+                .join(".deep_agents")
+                .join("backups")
+                .join(format!("pre-workspace-migration-{stamp}.db"));
+            vacuum_sqlite(
+                &self
+                    .harness_root
+                    .join(".deep_agents")
+                    .join("chats.db"),
+                &dest,
+            )
+            .await?;
+        }
+
+        // Directories first: a crash mid-migration re-runs harmlessly
+        // because every move tolerates an already-moved source.
+        self.move_legacy_dirs(&mapping)?;
+
+        let has_agents = table_exists(&self.pool, "agents").await;
+        let has_stage1 = table_exists(&self.pool, "memory_stage1").await;
+        let has_entries = table_exists(&self.pool, "memory_entries").await;
+        let has_summary = table_exists(&self.pool, "memory_summary").await;
+        for (source, target) in &mapping {
+            sqlx::query("UPDATE chats SET workspace_id = ? WHERE workspace_id = ?")
+                .bind(target)
+                .bind(source)
+                .execute(&self.pool)
+                .await?;
+            sqlx::query(
+                "UPDATE chats SET parent_workspace_id = ? WHERE parent_workspace_id = ?",
+            )
+            .bind(target)
+            .bind(source)
+            .execute(&self.pool)
+            .await?;
+            sqlx::query(
+                "UPDATE agent_notes SET scope_id = ? WHERE scope_type = 'workspace' AND scope_id = ?",
+            )
+            .bind(target)
+            .bind(source)
+            .execute(&self.pool)
+            .await?;
+            // Queued inbox prompts carry their workspace in metadata.
+            sqlx::query(
+                "UPDATE chat_inbox SET metadata_json = REPLACE(metadata_json, ?, ?) WHERE metadata_json LIKE ?",
+            )
+            .bind(format!("\"{source}\""))
+            .bind(format!("\"{target}\""))
+            .bind(format!("%\"{source}\"%"))
+            .execute(&self.pool)
+            .await?;
+            if has_agents {
+                sqlx::query("UPDATE agents SET workspace_id = ? WHERE workspace_id = ?")
+                    .bind(target)
+                    .bind(source)
+                    .execute(&self.pool)
+                    .await?;
+            }
+            if has_stage1 {
+                sqlx::query(
+                    "UPDATE memory_stage1 SET workspace_id = ? WHERE workspace_id = ?",
+                )
+                .bind(target)
+                .bind(source)
+                .execute(&self.pool)
+                .await?;
+            }
+            if has_entries {
+                // The (workspace, topic, text) unique index would collide
+                // when two legacy rooms merge into the harness; drop the
+                // incoming duplicates (the target row already says it).
+                sqlx::query(
+                    "DELETE FROM memory_entries WHERE workspace_id = ? AND EXISTS (SELECT 1 FROM memory_entries e WHERE e.workspace_id = ? AND e.topic = memory_entries.topic AND e.text = memory_entries.text)",
+                )
+                .bind(source)
+                .bind(target)
+                .execute(&self.pool)
+                .await?;
+                sqlx::query(
+                    "UPDATE memory_entries SET workspace_id = ? WHERE workspace_id = ?",
+                )
+                .bind(target)
+                .bind(source)
+                .execute(&self.pool)
+                .await?;
+            }
+            if has_summary {
+                let target_exists: Option<String> =
+                    sqlx::query_scalar("SELECT workspace_id FROM memory_summary WHERE workspace_id = ?")
+                        .bind(target)
+                        .fetch_optional(&self.pool)
+                        .await?;
+                if target_exists.is_some() {
+                    // Consolidated summary is rebuilt from merged entries.
+                    sqlx::query("DELETE FROM memory_summary WHERE workspace_id = ?")
+                        .bind(source)
+                        .execute(&self.pool)
+                        .await?;
+                } else {
+                    sqlx::query(
+                        "UPDATE memory_summary SET workspace_id = ? WHERE workspace_id = ?",
+                    )
+                    .bind(target)
+                    .bind(source)
+                    .execute(&self.pool)
+                    .await?;
+                }
+            }
+        }
+
+        // Chat rows written against the virtual rooms carry the legacy
+        // token (or folder name) as their path; point them at the real
+        // folder of the canonical project.
+        let harness_text = self.harness_root.to_string_lossy().to_string();
+        sqlx::query(
+            "UPDATE chats SET workspace_path = ? WHERE workspace_id = ? AND workspace_path IN ('_general', '_personal', '_house')",
+        )
+        .bind(&harness_text)
+        .bind(HARNESS_WORKSPACE_ID)
+        .execute(&self.pool)
+        .await?;
+        let dfd_text = self
+            .harness_root
+            .join(DFD_FOLDER)
+            .to_string_lossy()
+            .to_string();
+        sqlx::query(
+            "UPDATE chats SET workspace_path = ? WHERE workspace_id = ? AND workspace_path = '_dfd'",
+        )
+        .bind(&dfd_text)
+        .bind(DFD_WORKSPACE_ID)
+        .execute(&self.pool)
+        .await?;
+
+        self.migrate_schedules_db(&mapping).await?;
+        Ok(())
+    }
+
+    fn move_legacy_dirs(&self, mapping: &[(String, String)]) -> Result<(), StoreError> {
+        let deep = self.harness_root.join(".deep_agents");
+        let mut moves: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for (kind, legacy, target) in [
+            ("general", "_general", HARNESS_WORKSPACE_ID),
+            ("personal", "_personal", HARNESS_WORKSPACE_ID),
+            ("house", "_house", HARNESS_WORKSPACE_ID),
+            ("dfd", "_dfd", DFD_WORKSPACE_ID),
+        ] {
+            moves.push((
+                deep.join("sessions").join(kind).join(legacy),
+                deep.join("sessions").join("project").join(target),
+            ));
+        }
+        for (source, target) in mapping {
+            moves.push((
+                deep.join("sessions").join("project").join(source),
+                deep.join("sessions").join("project").join(target),
+            ));
+            moves.push((
+                deep.join("memory").join(source),
+                deep.join("memory").join(target),
+            ));
+            moves.push((
+                deep.join("uploads").join(source),
+                deep.join("uploads").join(target),
+            ));
+        }
+        for (source, target) in &moves {
+            if source != target {
+                move_workspace_dir(source, target)?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn migrate_schedules_db(
+        &self,
+        mapping: &[(String, String)],
+    ) -> Result<(), StoreError> {
+        let path = self.harness_root.join(".deep_agents").join("schedules.db");
+        if !path.is_file() {
+            return Ok(());
+        }
+        let options = crate::sqlite_options(&path, false);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await?;
+        if table_exists(&pool, "orchestrator_schedules").await {
+            for (source, target) in mapping {
+                sqlx::query(
+                    "UPDATE orchestrator_schedules SET workspace_id = ? WHERE workspace_id = ?",
+                )
+                .bind(target)
+                .bind(source)
+                .execute(&pool)
+                .await?;
+            }
+        }
+        pool.close().await;
+        Ok(())
+    }
+
     pub async fn record_rollout(
         &self,
         chat_id: &str,
@@ -756,11 +999,8 @@ impl ChatStore {
 
     pub fn workspace_id_for_path(&self, workspace_path: &str) -> String {
         let path = workspace_path.trim();
-        if path.is_empty() || path == "_general" {
-            return "_general".to_string();
-        }
-        if matches!(path, "_house" | "_personal" | "_dfd") {
-            return path.to_string();
+        if path.is_empty() || is_legacy_virtual_workspace_id(path) {
+            return canonical_workspace_id(path);
         }
         WorkspaceRegistry::new(&self.harness_root)
             .find_by_path(path)
@@ -904,6 +1144,8 @@ impl ChatStore {
             row.try_get::<Option<String>, _>("workspace_id")
                 .ok()
                 .flatten()
+                .filter(|value| !value.trim().is_empty())
+                .map(|value| canonical_workspace_id(&value))
         }))
     }
 
@@ -915,6 +1157,8 @@ impl ChatStore {
         model: &str,
         prompt: &str,
     ) -> Result<(), StoreError> {
+        let canonical_id = canonical_workspace_id(workspace_id);
+        let workspace_id = canonical_id.as_str();
         validate_chat_id(chat_id)?;
         let now = now_iso();
         let title = title_from(prompt);
@@ -1368,6 +1612,8 @@ impl ChatStore {
     }
 
     pub async fn chat_stats(&self, workspace_id: &str) -> (i64, String) {
+        let canonical_id = canonical_workspace_id(workspace_id);
+        let workspace_id = canonical_id.as_str();
         let row = sqlx::query(
             "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM chats WHERE workspace_id = ?",
         )
@@ -1381,6 +1627,8 @@ impl ChatStore {
     }
 
     pub async fn list_chats(&self, workspace_id: &str) -> Vec<Value> {
+        let canonical_id = canonical_workspace_id(workspace_id);
+        let workspace_id = canonical_id.as_str();
         let rows = sqlx::query(
             r#"
             SELECT c.id, c.title, c.model, c.created_at, c.updated_at, c.message_count,
@@ -1621,6 +1869,8 @@ impl ChatStore {
         title: &str,
         model: &str,
     ) -> Result<Value, StoreError> {
+        let canonical_id = canonical_workspace_id(workspace_id);
+        let workspace_id = canonical_id.as_str();
         let id = format!("chat-{}", &Uuid::new_v4().simple().to_string()[..12]);
         validate_chat_id(&id)?;
         let title = if title.trim().is_empty() {
@@ -1666,6 +1916,8 @@ impl ChatStore {
         title: &str,
         before: Option<&str>,
     ) -> Result<Value, StoreError> {
+        let canonical_id = canonical_workspace_id(workspace_id);
+        let workspace_id = canonical_id.as_str();
         validate_chat_id(source_chat_id)?;
         let source = sqlx::query("SELECT title, model, mode FROM chats WHERE id = ?")
             .bind(source_chat_id)
@@ -1792,6 +2044,10 @@ impl ChatStore {
         parent_chat_id: &str,
         parent_workspace_id: &str,
     ) -> Result<Value, StoreError> {
+        let canonical_id = canonical_workspace_id(workspace_id);
+        let workspace_id = canonical_id.as_str();
+        let canonical_parent = canonical_workspace_id(parent_workspace_id);
+        let parent_workspace_id = canonical_parent.as_str();
         let id = format!("del-{}", &Uuid::new_v4().simple().to_string()[..10]);
         validate_chat_id(&id)?;
         let title = if title.trim().is_empty() {
@@ -2029,6 +2285,8 @@ impl ChatStore {
         workspace_path: &str,
         upload_dir: Option<&Path>,
     ) -> Result<(), StoreError> {
+        let canonical_id = canonical_workspace_id(workspace_id);
+        let workspace_id = canonical_id.as_str();
         let id = chat
             .get("id")
             .and_then(Value::as_str)
@@ -2162,6 +2420,8 @@ impl ChatStore {
         upload_dir: Option<&Path>,
         replace: bool,
     ) -> Result<ChatMergeReport, StoreError> {
+        let canonical_id = canonical_workspace_id(workspace_id);
+        let workspace_id = canonical_id.as_str();
         let id = chat
             .get("id")
             .and_then(Value::as_str)
@@ -2706,19 +2966,63 @@ fn copy_session_prefix(source: &Path, target: &Path, user_cut: usize) -> std::io
     std::fs::write(target, out)
 }
 
+async fn table_exists(pool: &SqlitePool, name: &str) -> bool {
+    sqlx::query_scalar::<_, String>(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+    )
+    .bind(name)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
+    .is_some()
+}
+
+/// Moves a workspace directory onto its canonical location. A missing
+/// source is a no-op; when the destination already exists (three legacy
+/// rooms merge into the harness) files are merged in, keeping the
+/// destination copy on a name collision.
+fn move_workspace_dir(source: &Path, target: &Path) -> std::io::Result<()> {
+    if !source.is_dir() {
+        return Ok(());
+    }
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if !target.exists() && std::fs::rename(source, target).is_ok() {
+        return Ok(());
+    }
+    merge_workspace_dir(source, target)?;
+    let _ = std::fs::remove_dir_all(source);
+    Ok(())
+}
+
+fn merge_workspace_dir(source: &Path, target: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(target)?;
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let dest = target.join(entry.file_name());
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            merge_workspace_dir(&entry.path(), &dest)?;
+        } else if kind.is_file() && !dest.exists() {
+            std::fs::copy(entry.path(), dest)?;
+        }
+    }
+    Ok(())
+}
+
 fn session_path_for(workspace: &Path, workspace_id: &str, chat_id: &str) -> PathBuf {
-    let (kind, id) = match workspace_id {
-        "_general" | "" => ("general", "_general"),
-        "_house" => ("house", "_house"),
-        "_personal" => ("personal", "_personal"),
-        "_dfd" => ("dfd", "_dfd"),
-        id if id.starts_with("ws-") => ("project", id),
-        _ => ("project", "_unregistered"),
+    let canonical = canonical_workspace_id(workspace_id);
+    let id = if canonical.starts_with("ws-") {
+        canonical
+    } else {
+        "_unregistered".to_string()
     };
     workspace
         .join(".deep_agents")
         .join("sessions")
-        .join(kind)
+        .join("project")
         .join(id)
         .join(format!("{chat_id}.jsonl"))
 }
@@ -3144,6 +3448,88 @@ mod tests {
         assert_eq!(loaded["agentHash"], "sha256:test");
         assert!(store.delete_chat(chat_id).await.unwrap());
         assert!(store.list_chats(&record.id).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn legacy_virtual_workspaces_migrate_to_canonical_projects() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let store = ChatStore::open(dir.path()).await.unwrap();
+            for (id, workspace, path) in [
+                ("chat-old1", "_general", ""),
+                ("chat-old2", "_personal", "_personal"),
+                ("chat-old3", "_dfd", "_dfd"),
+            ] {
+                sqlx::query(
+                    "INSERT INTO chats (id, workspace_id, workspace_path, title, model, created_at, updated_at) VALUES (?, ?, ?, 'Old', 'm', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                )
+                .bind(id)
+                .bind(workspace)
+                .bind(path)
+                .execute(&store.pool)
+                .await
+                .unwrap();
+            }
+            store.close().await;
+        }
+        let deep = dir.path().join(".deep_agents");
+        for (relative, text) in [
+            ("sessions/general/_general/chat-old1.jsonl", "one"),
+            ("sessions/personal/_personal/chat-old2.jsonl", "two"),
+            ("sessions/dfd/_dfd/chat-old3.jsonl", "three"),
+            ("memory/_personal/MEMORY.md", "mem"),
+            ("uploads/_house/chat-old9/f.txt", "upload"),
+        ] {
+            let path = deep.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+
+        let store = ChatStore::open(dir.path()).await.unwrap();
+        let harness_chats = store.list_chats(HARNESS_WORKSPACE_ID).await;
+        let ids: Vec<&str> = harness_chats
+            .iter()
+            .filter_map(|chat| chat["id"].as_str())
+            .collect();
+        assert!(ids.contains(&"chat-old1") && ids.contains(&"chat-old2"), "{ids:?}");
+        // Legacy ids still resolve at the boundary.
+        assert_eq!(store.list_chats("_general").await.len(), harness_chats.len());
+        let dfd = store.get_chat("chat-old3").await.unwrap().unwrap();
+        assert_eq!(dfd["workspaceId"], DFD_WORKSPACE_ID);
+        assert!(dfd["workspacePath"].as_str().unwrap().ends_with("_dfd"));
+
+        assert!(deep.join("sessions/project/ws-harness/chat-old1.jsonl").is_file());
+        assert!(deep.join("sessions/project/ws-harness/chat-old2.jsonl").is_file());
+        assert!(deep.join("sessions/project/ws-dfd/chat-old3.jsonl").is_file());
+        assert!(deep.join("memory/ws-harness/MEMORY.md").is_file());
+        assert!(deep.join("uploads/ws-harness/chat-old9/f.txt").is_file());
+        assert!(!deep.join("sessions/general/_general").exists());
+        assert!(!deep.join("memory/_personal").exists());
+
+        let backups = deep.join("backups");
+        let backed_up = std::fs::read_dir(&backups)
+            .map(|mut entries| entries.any(|entry| {
+                entry
+                    .ok()
+                    .and_then(|entry| entry.file_name().into_string().ok())
+                    .is_some_and(|name| name.starts_with("pre-workspace-migration-"))
+            }))
+            .unwrap_or(false);
+        assert!(backed_up, "pre-migration backup written");
+
+        let registry = WorkspaceRegistry::new(dir.path());
+        let names: Vec<String> = registry.list().iter().map(|r| r.id.clone()).collect();
+        assert!(names.iter().any(|id| id == HARNESS_WORKSPACE_ID), "{names:?}");
+        assert_eq!(
+            registry.get(DFD_WORKSPACE_ID).unwrap().agent_key.as_deref(),
+            Some("dfd")
+        );
+
+        // Reopening is a no-op: canonical projects exist exactly once.
+        store.close().await;
+        let again = ChatStore::open(dir.path()).await.unwrap();
+        assert_eq!(WorkspaceRegistry::new(dir.path()).list().len(), 2);
+        assert_eq!(again.list_chats(HARNESS_WORKSPACE_ID).await.len(), 2);
     }
 
     #[tokio::test]

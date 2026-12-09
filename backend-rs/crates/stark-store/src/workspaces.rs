@@ -9,6 +9,39 @@ use uuid::Uuid;
 /// completely different folder layout.
 pub const PROJECTS_ROOT_TOKEN: &str = "%PROJECTS_ROOT%";
 
+/// Canonical project for everything that is not a folder project: the
+/// harness root itself (Main). Registered like any other workspace so chats,
+/// memory, sessions, and cloud handoffs all point at a real record.
+pub const HARNESS_WORKSPACE_ID: &str = "ws-harness";
+pub const HARNESS_WORKSPACE_NAME: &str = "Main";
+
+/// Canonical project for the DFD client folder that lives under the harness
+/// root. It is a real folder project bound to the `dfd` agent.
+pub const DFD_WORKSPACE_ID: &str = "ws-dfd";
+pub const DFD_WORKSPACE_NAME: &str = "DFD";
+/// Physical folder under the harness root backing [`DFD_WORKSPACE_ID`].
+pub const DFD_FOLDER: &str = "_dfd";
+
+/// Maps a legacy virtual workspace id onto its canonical project id.
+/// `_general`/`_personal`/`_house` were the harness-root rooms;
+/// `_dfd` was the folder under the harness root. Unknown ids (including
+/// real `ws-…` ids) pass through unchanged; empty means the harness.
+pub fn canonical_workspace_id(id: &str) -> String {
+    match id.trim().to_ascii_lowercase().as_str() {
+        "_general" | "_personal" | "_house" | "" => HARNESS_WORKSPACE_ID.to_string(),
+        "_dfd" => DFD_WORKSPACE_ID.to_string(),
+        _ => id.trim().to_string(),
+    }
+}
+
+/// True for the pre-canonical virtual workspace ids.
+pub fn is_legacy_virtual_workspace_id(id: &str) -> bool {
+    matches!(
+        id.trim().to_ascii_lowercase().as_str(),
+        "_general" | "_personal" | "_house" | "_dfd"
+    )
+}
+
 /// Rejects repository URLs that can be interpreted as command-line options or
 /// Git remote helpers. `git clone` runs on the host, so `ext::`/`--upload-pack`
 /// inputs must never reach it.
@@ -145,6 +178,10 @@ pub struct WorkspaceRecord {
     pub repo: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+    /// Agent a run in this workspace routes to when the chat does not name
+    /// one (workspace binding). Only canonical records set this today.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_key: Option<String>,
     #[serde(rename = "addedAt", default)]
     pub added_at: String,
 }
@@ -263,6 +300,7 @@ impl WorkspaceRegistry {
             rel,
             repo: None,
             branch: None,
+            agent_key: None,
             added_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         };
         registry.workspaces.push(record.clone());
@@ -300,6 +338,94 @@ impl WorkspaceRegistry {
         }
         self.save(&registry)?;
         Ok(record)
+    }
+
+    /// Registers the two canonical projects every harness has: the harness
+    /// root itself (Main, [`HARNESS_WORKSPACE_ID`]) and the DFD folder under
+    /// it ([`DFD_WORKSPACE_ID`], bound to the `dfd` agent). Idempotent: an
+    /// existing record by canonical id has its path refreshed (the harness
+    /// may have moved); an existing record pointing at the same folder under
+    /// a different id is renamed to the canonical id. Returns the
+    /// `(superseded_id, canonical_id)` pairs so the caller can rewrite
+    /// stored references.
+    pub fn ensure_canonical_projects(&self) -> Result<Vec<(String, String)>, String> {
+        let mut superseded = Vec::new();
+        let harness = std::path::absolute(&self.harness_root)
+            .map_err(|error| format!("invalid harness path: {error}"))?;
+        self.ensure_canonical_one(
+            HARNESS_WORKSPACE_ID,
+            HARNESS_WORKSPACE_NAME,
+            &harness,
+            None,
+            &mut superseded,
+        )?;
+        let dfd_folder = self.harness_root.join(DFD_FOLDER);
+        std::fs::create_dir_all(&dfd_folder)
+            .map_err(|error| format!("failed to create DFD folder: {error}"))?;
+        let dfd = std::path::absolute(&dfd_folder)
+            .map_err(|error| format!("invalid DFD path: {error}"))?;
+        self.ensure_canonical_one(
+            DFD_WORKSPACE_ID,
+            DFD_WORKSPACE_NAME,
+            &dfd,
+            Some("dfd"),
+            &mut superseded,
+        )?;
+        Ok(superseded)
+    }
+
+    fn ensure_canonical_one(
+        &self,
+        id: &str,
+        name: &str,
+        path: &Path,
+        agent_key: Option<&str>,
+        superseded: &mut Vec<(String, String)>,
+    ) -> Result<(), String> {
+        let path_text = path.to_string_lossy().to_string();
+        let key = normalize_path(&path_text);
+        let mut registry = self.load();
+        // Canonical records keep their absolute path (root/rel stay empty)
+        // so a portable `%PROJECTS_ROOT%` resolution can never move them.
+        if let Some(existing) = registry
+            .workspaces
+            .iter_mut()
+            .find(|workspace| workspace.id == id)
+        {
+            existing.path = path_text;
+            existing.root = None;
+            existing.rel = None;
+            existing.agent_key = agent_key.map(str::to_string);
+            self.save(&registry)?;
+            return Ok(());
+        }
+        if let Some(existing) = registry
+            .workspaces
+            .iter_mut()
+            .find(|workspace| normalize_path(&workspace.path) == key)
+        {
+            superseded.push((existing.id.clone(), id.to_string()));
+            existing.id = id.to_string();
+            existing.name = name.to_string();
+            existing.path = path_text;
+            existing.root = None;
+            existing.rel = None;
+            existing.agent_key = agent_key.map(str::to_string);
+            self.save(&registry)?;
+            return Ok(());
+        }
+        registry.workspaces.push(WorkspaceRecord {
+            id: id.to_string(),
+            name: name.to_string(),
+            path: path_text,
+            root: None,
+            rel: None,
+            repo: None,
+            branch: None,
+            agent_key: agent_key.map(str::to_string),
+            added_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        });
+        self.save(&registry)
     }
 
     pub fn remove(&self, id: &str) -> bool {
@@ -455,6 +581,7 @@ mod tests {
             rel: Some("coffee-shop".to_string()),
             repo: None,
             branch: None,
+            agent_key: None,
             added_at: String::new(),
         };
         let resolved = resolve_record(record, Path::new("/srv/stark-projects"));
@@ -475,6 +602,7 @@ mod tests {
             rel: None,
             repo: None,
             branch: None,
+            agent_key: None,
             added_at: String::new(),
         };
         let rebased = rebase_record(
@@ -499,6 +627,7 @@ mod tests {
             rel: None,
             repo: None,
             branch: None,
+            agent_key: None,
             added_at: String::new(),
         };
         let rebased = rebase_record(

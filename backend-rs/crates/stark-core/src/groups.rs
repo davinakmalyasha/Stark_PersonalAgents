@@ -592,7 +592,7 @@ mod tests {
                 kind: GroupRunKind::Chat,
             }),
             chat_id: "group-tool-chat".to_string(),
-            workspace_id: "_general".to_string(),
+            workspace_id: "ws-harness".to_string(),
             workspace: root.to_path_buf(),
             role: member["display"].as_str().map(str::to_string),
             scope: "developer".to_string(),
@@ -627,7 +627,7 @@ mod tests {
                     "members": [{"agent_key": "developer", "amount": 3}],
                     "milestones": [{"id": "m1", "title": "Build"}]
                 }),
-                "_general",
+                "ws-harness",
             )
             .await
             .unwrap();

@@ -3884,7 +3884,7 @@ return await tools.read({ file_path: "a.txt" })"#;
         let ctx = RunContext {
             group: None,
             chat_id: "repair-chat".to_string(),
-            workspace_id: "_general".to_string(),
+            workspace_id: "ws-harness".to_string(),
             workspace: dir.path().to_path_buf(),
             role: Some("General".to_string()),
             scope: "general".to_string(),
@@ -3910,7 +3910,7 @@ return await tools.read({ file_path: "a.txt" })"#;
             .unwrap();
 
         let entries = store
-            .read_session_entries("_general", dir.path(), "repair-chat")
+            .read_session_entries("ws-harness", dir.path(), "repair-chat")
             .await
             .unwrap();
         let results: Vec<String> = entries
@@ -3957,7 +3957,7 @@ return await tools.read({ file_path: "a.txt" })"#;
         let ctx = RunContext {
             group: None,
             chat_id: "truncated-chat".to_string(),
-            workspace_id: "_general".to_string(),
+            workspace_id: "ws-harness".to_string(),
             workspace: dir.path().to_path_buf(),
             role: Some("Developer".to_string()),
             scope: "developer".to_string(),
@@ -4013,7 +4013,7 @@ return await tools.read({ file_path: "a.txt" })"#;
         let ctx = RunContext {
             group: None,
             chat_id: "text-truncated-chat".to_string(),
-            workspace_id: "_general".to_string(),
+            workspace_id: "ws-harness".to_string(),
             workspace: dir.path().to_path_buf(),
             role: Some("General".to_string()),
             scope: "general".to_string(),
@@ -4096,7 +4096,7 @@ return await tools.read({ file_path: "a.txt" })"#;
         let ctx = RunContext {
             group: None,
             chat_id: "parallel-chat".to_string(),
-            workspace_id: "_general".to_string(),
+            workspace_id: "ws-harness".to_string(),
             workspace: dir.path().to_path_buf(),
             role: Some("Developer".to_string()),
             scope: "developer".to_string(),
@@ -4121,7 +4121,7 @@ return await tools.read({ file_path: "a.txt" })"#;
 
         // Both reads ran in one batch; results are appended in call order.
         let entries = store
-            .read_session_entries("_general", dir.path(), "parallel-chat")
+            .read_session_entries("ws-harness", dir.path(), "parallel-chat")
             .await
             .unwrap();
         let results: Vec<(String, String)> = entries
@@ -4215,7 +4215,7 @@ return await tools.read({ file_path: "a.txt" })"#;
         let ctx = RunContext {
             group: None,
             chat_id: "write-batch".to_string(),
-            workspace_id: "_general".to_string(),
+            workspace_id: "ws-harness".to_string(),
             workspace: dir.path().to_path_buf(),
             role: Some("Developer".to_string()),
             scope: "developer".to_string(),
@@ -4284,7 +4284,7 @@ return await tools.read({ file_path: "a.txt" })"#;
         let ctx = RunContext {
             group: None,
             chat_id: "freeform-core".to_string(),
-            workspace_id: "_general".to_string(),
+            workspace_id: "ws-harness".to_string(),
             workspace: dir.path().to_path_buf(),
             role: Some("Developer".to_string()),
             scope: "developer".to_string(),
@@ -4386,7 +4386,7 @@ return await tools.read({ file_path: "a.txt" })"#;
             RunContext {
                 group: None,
                 chat_id: "instructions-chat".to_string(),
-                workspace_id: "_general".to_string(),
+                workspace_id: "ws-harness".to_string(),
                 workspace: dir.path().to_path_buf(),
                 role: Some("Developer".to_string()),
                 scope: "developer".to_string(),
@@ -4502,7 +4502,7 @@ return await tools.read({ file_path: "a.txt" })"#;
         let ctx = RunContext {
             group: None,
             chat_id: "developer-chat".to_string(),
-            workspace_id: "_general".to_string(),
+            workspace_id: "ws-harness".to_string(),
             workspace: dir.path().to_path_buf(),
             role: Some("Developer".to_string()),
             scope: "developer".to_string(),
@@ -4559,7 +4559,7 @@ return await tools.read({ file_path: "a.txt" })"#;
         let ctx = RunContext {
             group: None,
             chat_id: "plan-chat".to_string(),
-            workspace_id: "_general".to_string(),
+            workspace_id: "ws-harness".to_string(),
             workspace: dir.path().to_path_buf(),
             role: None,
             scope: "agent".to_string(),
@@ -4622,7 +4622,7 @@ return await tools.read({ file_path: "a.txt" })"#;
         let ctx = RunContext {
             group: None,
             chat_id: "parent".to_string(),
-            workspace_id: "_general".to_string(),
+            workspace_id: "ws-harness".to_string(),
             workspace: dir.path().to_path_buf(),
             role: Some("Developer".to_string()),
             scope: "developer".to_string(),
@@ -4644,7 +4644,7 @@ return await tools.read({ file_path: "a.txt" })"#;
             on_job_done: None,
         };
         run_agent(ctx, "delegate".to_string()).await.unwrap();
-        let chats = store.list_chats("_general").await;
+        let chats = store.list_chats("ws-harness").await;
         let children: Vec<&Value> = chats
             .iter()
             .filter(|chat| chat["id"].as_str().is_some_and(|id| id.starts_with("del-")))
@@ -4727,7 +4727,7 @@ return await tools.read({ file_path: "a.txt" })"#;
     fn delegation_and_group_followups_are_internal() {
         assert!(is_internal_followup("[DELEGATION RESULT] job done"));
         assert!(is_internal_followup(
-            "[AGENT RESULT] workspace:_general:dev · Developer · completed chat: del-1 4 Review the child result and continue."
+            "[AGENT RESULT] workspace:ws-harness:dev · Developer · completed chat: del-1 4 Review the child result and continue."
         ));
         assert!(is_internal_followup(
             "[GROUP RESULT] project=p item=i (t) status=completed\n\nreport"
@@ -4745,7 +4745,7 @@ return await tools.read({ file_path: "a.txt" })"#;
     fn session_messages_skip_legacy_internal_wakes() {
         let entries = vec![
             json!({"type": "message", "role": "user", "content": "do the math"}),
-            json!({"type": "message", "role": "user", "content": "[AGENT RESULT] workspace:_general:developer · Developer · completed chat: del-1 4 Review the child result and continue."}),
+            json!({"type": "message", "role": "user", "content": "[AGENT RESULT] workspace:ws-harness:developer · Developer · completed chat: del-1 4 Review the child result and continue."}),
             json!({"type": "message", "role": "user", "content": "[GROUP RESULT] project=p item=i (t) status=completed\n\nreport"}),
             json!({"type": "message", "role": "user", "content": "<background-result kind=\"codemode\" id=\"cm_1\" state=\"completed\">\ndone\n</background-result>"}),
             json!({"type": "message", "role": "assistant", "content": "done"}),
@@ -4827,7 +4827,7 @@ return await tools.read({ file_path: "a.txt" })"#;
         let ctx = RunContext {
             group: None,
             chat_id: "chat".to_string(),
-            workspace_id: "_general".to_string(),
+            workspace_id: "ws-harness".to_string(),
             workspace: dir.path().to_path_buf(),
             role: None,
             scope: "agent".to_string(),
@@ -4881,8 +4881,8 @@ return await tools.read({ file_path: "a.txt" })"#;
             dir.path()
                 .join(".deep_agents")
                 .join("sessions")
-                .join("general")
-                .join("_general")
+                .join("project")
+                .join(stark_store::HARNESS_WORKSPACE_ID)
                 .join("chat.jsonl")
                 .exists()
         );
@@ -4914,7 +4914,7 @@ return await tools.read({ file_path: "a.txt" })"#;
         let ctx = RunContext {
             group: None,
             chat_id: "chat".to_string(),
-            workspace_id: "_general".to_string(),
+            workspace_id: "ws-harness".to_string(),
             workspace: dir.path().to_path_buf(),
             role: None,
             scope: "agent".to_string(),
@@ -4970,7 +4970,7 @@ return await tools.read({ file_path: "a.txt" })"#;
         let ctx = RunContext {
             group: None,
             chat_id: "chat".to_string(),
-            workspace_id: "_general".to_string(),
+            workspace_id: "ws-harness".to_string(),
             workspace: dir.path().to_path_buf(),
             role: None,
             scope: "agent".to_string(),
@@ -5059,7 +5059,7 @@ return await tools.read({ file_path: "a.txt" })"#;
         let ctx = RunContext {
             group: None,
             chat_id: "dev-codemode".to_string(),
-            workspace_id: "_general".to_string(),
+            workspace_id: "ws-harness".to_string(),
             workspace: dir.path().to_path_buf(),
             role: Some("Developer".to_string()),
             scope: "developer".to_string(),
@@ -5233,7 +5233,7 @@ return await tools.read({ file_path: "a.txt" })"#;
         let ctx = RunContext {
             group: None,
             chat_id: "chat".to_string(),
-            workspace_id: "_general".to_string(),
+            workspace_id: "ws-harness".to_string(),
             workspace: dir.path().to_path_buf(),
             role: None,
             scope: "agent".to_string(),
@@ -5318,7 +5318,7 @@ return await tools.read({ file_path: "a.txt" })"#;
         let ctx = RunContext {
             group: None,
             chat_id: "chat".to_string(),
-            workspace_id: "_general".to_string(),
+            workspace_id: "ws-harness".to_string(),
             workspace: dir.path().to_path_buf(),
             role: None,
             scope: "agent".to_string(),
@@ -5373,7 +5373,7 @@ return await tools.read({ file_path: "a.txt" })"#;
         let ctx = RunContext {
             group: None,
             chat_id: "chat".to_string(),
-            workspace_id: "_general".to_string(),
+            workspace_id: "ws-harness".to_string(),
             workspace: dir.path().to_path_buf(),
             role: None,
             scope: "agent".to_string(),
@@ -5521,7 +5521,7 @@ return await tools.read({ file_path: "a.txt" })"#;
         let ctx = RunContext {
             group: None,
             chat_id: "chat".to_string(),
-            workspace_id: "_general".to_string(),
+            workspace_id: "ws-harness".to_string(),
             workspace: dir.path().to_path_buf(),
             role: None,
             scope: "agent".to_string(),
@@ -5589,7 +5589,7 @@ return await tools.read({ file_path: "a.txt" })"#;
         let ctx = RunContext {
             group: None,
             chat_id: "chat".to_string(),
-            workspace_id: "_general".to_string(),
+            workspace_id: "ws-harness".to_string(),
             workspace: dir.path().to_path_buf(),
             role: None,
             scope: "agent".to_string(),
@@ -5628,7 +5628,7 @@ return await tools.read({ file_path: "a.txt" })"#;
         store
             .ensure_chat(
                 "plan-chat",
-                "_general",
+                "ws-harness",
                 &dir.path().to_string_lossy(),
                 "mock",
                 "hi",
@@ -5651,7 +5651,7 @@ return await tools.read({ file_path: "a.txt" })"#;
         let ctx = RunContext {
             group: None,
             chat_id: "plan-chat".to_string(),
-            workspace_id: "_general".to_string(),
+            workspace_id: "ws-harness".to_string(),
             workspace: dir.path().to_path_buf(),
             role: Some("Developer".to_string()),
             scope: "developer".to_string(),

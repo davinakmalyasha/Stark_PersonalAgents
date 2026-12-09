@@ -126,8 +126,6 @@ pub(crate) async fn delegate(ctx: &RunContext, args: &Value) -> ToolOutcome {
     ToolOutcome::ok(report).with_children(children)
 }
 
-const VIRTUAL_WORKSPACE_IDS: [&str; 4] = ["_general", "_house", "_personal", "_dfd"];
-
 /// Exact identity only. Substring matching silently routes work to the wrong
 /// project when names overlap, so an ambiguous name returns the candidate ids
 /// instead of a guess.
@@ -173,19 +171,16 @@ fn resolve_target(ctx: &RunContext, item: &JobItem) -> Result<(String, String), 
         ""
     };
     if !query.is_empty() {
-        // Virtual workspaces (_general, _house, ...) have no registry entry.
-        if let Some(virtual_id) = VIRTUAL_WORKSPACE_IDS
-            .iter()
-            .find(|id| id.eq_ignore_ascii_case(query))
-        {
-            let path = if virtual_id.eq_ignore_ascii_case(&ctx.workspace_id) {
-                ctx.workspace.to_string_lossy().to_string()
-            } else {
-                harness.to_string_lossy().to_string()
-            };
-            return Ok((virtual_id.to_string(), path));
-        }
+        // Legacy virtual ids canonicalize onto the registered projects:
+        // harness rooms land in Main, the DFD room in its folder project.
+        let canonical = stark_store::canonical_workspace_id(query);
         let records = registry.list();
+        if let Some(record) = records
+            .iter()
+            .find(|record| record.id.eq_ignore_ascii_case(&canonical))
+        {
+            return Ok((record.id.clone(), record.path.clone()));
+        }
         return match match_record(&records, query) {
             Ok(Some(record)) => Ok((record.id.clone(), record.path.clone())),
             Ok(None) => Err(format!(
@@ -195,18 +190,23 @@ fn resolve_target(ctx: &RunContext, item: &JobItem) -> Result<(String, String), 
         };
     }
     match item.agent.key.as_str() {
-        "house" => Ok((
-            "_house".to_string(),
-            harness.join("_house").to_string_lossy().to_string(),
-        )),
-        "general" => Ok((
-            "_general".to_string(),
+        "house" | "general" => Ok((
+            stark_store::HARNESS_WORKSPACE_ID.to_string(),
             harness.to_string_lossy().to_string(),
         )),
-        "dfd" => Ok((
-            "_dfd".to_string(),
-            harness.join("_dfd").to_string_lossy().to_string(),
-        )),
+        "dfd" => {
+            if let Some(record) = registry.get(stark_store::DFD_WORKSPACE_ID) {
+                Ok((record.id, record.path))
+            } else {
+                Ok((
+                    stark_store::DFD_WORKSPACE_ID.to_string(),
+                    harness
+                        .join(stark_store::DFD_FOLDER)
+                        .to_string_lossy()
+                        .to_string(),
+                ))
+            }
+        }
         "developer" | "ui" | "devops" => {
             // Codex parity: inherit the parent workspace. An orchestrator
             // outside a project still fans out; the child runs in the
@@ -505,6 +505,7 @@ mod tests {
             rel: None,
             repo: None,
             branch: None,
+            agent_key: None,
             added_at: String::new(),
         }
     }

@@ -540,7 +540,9 @@ pub struct AgentUiFile {
 }
 
 /// Opt-in routing for custom agents. Empty fields match any value; non-empty
-/// path and repo lists are ANDed.
+/// path and repo lists are ANDed. `workspace_kinds` holds project classes
+/// derived from the run path: `main` for the harness root, `coding` for any
+/// project folder.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AgentRoutingFile {
@@ -648,7 +650,7 @@ pub struct EffectiveAgent {
     pub can_spawn: bool,
     pub ui_visible: bool,
     pub ui_order: i32,
-    /// Custom-agent routing filters. Empty for built-ins unless compiled.
+    /// Custom-agent routing project classes (`main`/`coding`). Empty for built-ins unless compiled.
     pub routing_workspace_kinds: Vec<String>,
     pub routing_paths: Vec<String>,
     pub routing_repos: Vec<String>,

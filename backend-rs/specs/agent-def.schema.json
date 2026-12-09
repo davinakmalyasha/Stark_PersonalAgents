@@ -150,13 +150,15 @@
     "routing": {
       "type": "object",
       "additionalProperties": false,
-      "description": "Custom-agent auto-routing. Applied only when no explicit agent/chat agentKey or workspace binding exists and the workspace kind is generic. A unique match wins; multiple matches fall back to the built-in heuristic with a warning. Non-empty path and repo lists are ANDed.",
+      "description": "Custom-agent auto-routing. Applied only when no explicit agent, chat agentKey, or workspace binding exists. A unique match wins; multiple matches fall back to the built-in heuristic with a warning. Non-empty class, path, and repo lists are ANDed.",
       "properties": {
         "workspace_kinds": {
           "type": "array",
+          "description": "Project classes derived from the run path: main (harness root) or coding (project folder).",
           "uniqueItems": true,
           "items": {
-            "type": "string"
+            "type": "string",
+            "enum": ["main", "coding"]
           }
         },
         "paths": {

@@ -31,7 +31,6 @@ pub struct RunRequest {
     pub temperature: f64,
     pub workspace_path: String,
     pub workspace_id: String,
-    pub workspace_kind: String,
     /// Uploaded/restored files (`attachments` in the command body).
     pub attachments: Vec<ChatAttachment>,
     /// Idempotency key. The same value across a retry makes the server replay
@@ -75,7 +74,6 @@ impl RunRequest {
             "workspace_path": self.workspace_path,
             "workspace_id": self.workspace_id,
             "attachments": self.attachments.iter().map(ChatAttachment::to_json).collect::<Vec<_>>(),
-            "workspace_kind": self.workspace_kind,
             "command_id": self.command_id,
             "id": self.id,
             "delivery": if self.delivery.is_empty() { "steer" } else { self.delivery.as_str() },
@@ -463,8 +461,7 @@ mod tests {
             model: "Automatic Fallback".to_string(),
             temperature: 0.7,
             workspace_path: "D:/x".to_string(),
-            workspace_id: "_general".to_string(),
-            workspace_kind: "general".to_string(),
+            workspace_id: "ws-harness".to_string(),
             attachments: Vec::new(),
             command_id: next_command_id(),
             id: next_message_id(),
@@ -478,7 +475,6 @@ mod tests {
             "workspace_path",
             "workspace_id",
             "attachments",
-            "workspace_kind",
             "command_id",
             "id",
             "delivery",

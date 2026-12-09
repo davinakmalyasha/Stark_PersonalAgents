@@ -4427,11 +4427,11 @@ mod tests {
 
     #[test]
     fn send_body_switches_between_chat_and_group() {
-        let chat = cloud_send_body("_general", "chat-1", "", "task", true, false);
+        let chat = cloud_send_body("ws-harness", "chat-1", "", "task", true, false);
         assert_eq!(chat["chat_id"], "chat-1");
         assert_eq!(chat["start"], true);
         assert!(chat.get("group_id").is_none());
-        let group = cloud_send_body("_general", "", "group-1", "", false, true);
+        let group = cloud_send_body("ws-harness", "", "group-1", "", false, true);
         assert_eq!(group["group_id"], "group-1");
         assert_eq!(group["start"], false);
         assert!(group.get("chat_id").is_none());

@@ -37,7 +37,7 @@ pub struct AgentRegistry {
 #[derive(Clone, Debug)]
 pub struct RouteDecision {
     pub agent: EffectiveAgent,
-    /// Where the decision came from, e.g. `workspace_kind:developer`.
+    /// Where the decision came from, e.g. `binding:dfd` or `routing:coding`.
     pub matched: Option<String>,
     /// Set only when multiple custom routing rules matched; the built-in
     /// fallback is used.
@@ -211,35 +211,28 @@ impl AgentRegistry {
         &self.warnings
     }
 
-    /// Route a request when the client did not name an agent. The decision
-    /// keeps the warning (ambiguous routing) so the caller can log/expose it.
+    /// Route a request when the client did not name an agent. Precedence:
+    /// workspace binding (`bound_agent`, from the workspace→agent pin or the
+    /// project record) wins, then custom path/repo/class routing, then the
+    /// built-in path fallback (harness root → Orchestrator, project folder →
+    /// Developer). The decision keeps the warning (ambiguous routing) so the
+    /// caller can log/expose it.
     pub fn route_decision(
         &self,
-        workspace_kind: &str,
         workspace_path: &Path,
         harness_root: &Path,
+        bound_agent: Option<&str>,
     ) -> RouteDecision {
-        let kind = workspace_kind.trim().to_ascii_lowercase();
-        // An explicit custom key/alias wins.
-        if !kind.is_empty()
-            && let Some(agent) = self.get(&kind)
-            && !agent.builtin
+        if let Some(key) = bound_agent.map(str::trim).filter(|key| !key.is_empty())
+            && let Some(agent) = self.get(key)
         {
             return RouteDecision {
                 agent: agent.clone(),
-                matched: Some(format!("workspace_kind:{kind}")),
+                matched: Some(format!("binding:{key}")),
                 warning: None,
             };
         }
-        // Explicit built-in keys and virtual workspace kinds win over custom
-        // routing. Generic aliases like "coding" do not.
-        if is_explicit_builtin_kind(&kind) {
-            return RouteDecision {
-                agent: self.builtin_route(&kind, workspace_path, harness_root),
-                matched: Some(format!("workspace_kind:{kind}")),
-                warning: None,
-            };
-        }
+        let class = project_class(workspace_path, harness_root);
         let repo = self
             .agents
             .iter()
@@ -250,25 +243,25 @@ impl AgentRegistry {
             .agents
             .iter()
             .filter(|agent| !agent.builtin && agent.ui_visible)
-            .filter(|agent| routing_matches(agent, &kind, workspace_path, repo.as_deref()))
+            .filter(|agent| routing_matches(agent, class, workspace_path, repo.as_deref()))
             .collect();
         if matches.len() == 1 {
             let agent = matches[0].clone();
             tracing::debug!(
                 agent = %agent.key,
-                workspace_kind = %kind,
+                workspace_class = %class,
                 workspace = %workspace_path.display(),
                 "custom agent routing matched"
             );
             return RouteDecision {
                 agent,
-                matched: Some(format!("routing:{kind}")),
+                matched: Some(format!("routing:{class}")),
                 warning: None,
             };
         }
         let warning = (matches.len() > 1).then(|| {
             format!(
-                "ambiguous agent routing for workspace kind '{kind}' and path '{}': {}",
+                "ambiguous agent routing for workspace class '{class}' and path '{}': {}",
                 workspace_path.display(),
                 matches
                     .iter()
@@ -277,7 +270,7 @@ impl AgentRegistry {
                     .join(", ")
             )
         });
-        let agent = self.builtin_route(&kind, workspace_path, harness_root);
+        let agent = self.builtin_route(workspace_path, harness_root);
         RouteDecision {
             agent,
             matched: None,
@@ -288,33 +281,19 @@ impl AgentRegistry {
     /// Compatibility wrapper for callers that do not need the warning.
     pub fn route(
         &self,
-        workspace_kind: &str,
         workspace_path: &Path,
         harness_root: &Path,
+        bound_agent: Option<&str>,
     ) -> EffectiveAgent {
-        self.route_decision(workspace_kind, workspace_path, harness_root)
+        self.route_decision(workspace_path, harness_root, bound_agent)
             .agent
     }
 
-    fn builtin_route(
-        &self,
-        kind: &str,
-        workspace_path: &Path,
-        harness_root: &Path,
-    ) -> EffectiveAgent {
-        if !kind.is_empty()
-            && let Some(agent) = self.get(kind)
-            && agent.builtin
-        {
-            return agent.clone();
-        }
-        let key = match kind {
-            "house" | "house_workspace" => "house",
-            "personal" | "personal_workspace" | "general_workspace" => "general",
-            "dfd" | "dfd_workspace" => "dfd",
-            "design" | "design_workspace" => "ui",
-            _ if workspace_path != harness_root => "developer",
-            _ => "orchestrator",
+    fn builtin_route(&self, workspace_path: &Path, harness_root: &Path) -> EffectiveAgent {
+        let key = if workspace_path == harness_root {
+            "orchestrator"
+        } else {
+            "developer"
         };
         self.get(key)
             .cloned()
@@ -651,22 +630,15 @@ impl AgentRegistry {
     }
 }
 
-fn is_explicit_builtin_kind(kind: &str) -> bool {
-    if kind.is_empty() {
-        return false;
+/// Project class derived from the run path: the harness root is `main`,
+/// every project folder is `coding`. Custom routing `workspace_kinds`
+/// filters match against this class.
+fn project_class(workspace_path: &Path, harness_root: &Path) -> &'static str {
+    if workspace_path == harness_root {
+        "main"
+    } else {
+        "coding"
     }
-    const VIRTUAL: &[&str] = &[
-        "house",
-        "house_workspace",
-        "personal",
-        "personal_workspace",
-        "general_workspace",
-        "dfd",
-        "dfd_workspace",
-        "design",
-        "design_workspace",
-    ];
-    workspace_agents().iter().any(|spec| spec.key == kind) || VIRTUAL.contains(&kind)
 }
 
 /// Windows and macOS usually mount paths case-insensitively, so routing must
@@ -768,7 +740,7 @@ fn workspace_repo(workspace_path: &Path) -> Option<String> {
 
 fn routing_matches(
     agent: &EffectiveAgent,
-    kind: &str,
+    class: &str,
     workspace_path: &Path,
     repo: Option<&str>,
 ) -> bool {
@@ -782,7 +754,7 @@ fn routing_matches(
         && !agent
             .routing_workspace_kinds
             .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(kind))
+            .any(|allowed| allowed.eq_ignore_ascii_case(class))
     {
         return false;
     }
@@ -935,16 +907,27 @@ fn custom_routing(file: &AgentFile, strict: bool) -> Result<RoutingRules, String
     let Some(routing) = &file.routing else {
         return Ok((Vec::new(), Vec::new(), Vec::new(), Vec::new()));
     };
-    let mut kinds: Vec<String> = routing
-        .workspace_kinds
-        .iter()
-        .map(|kind| kind.trim().to_ascii_lowercase())
-        .filter(|kind| !kind.is_empty())
-        .collect();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut kinds: Vec<String> = Vec::new();
+    for raw in &routing.workspace_kinds {
+        let kind = raw.trim().to_ascii_lowercase();
+        if kind.is_empty() {
+            continue;
+        }
+        if matches!(kind.as_str(), "main" | "coding") {
+            kinds.push(kind);
+        } else {
+            let message =
+                format!("unknown routing workspace kind '{kind}' (use main or coding); ignored");
+            if strict {
+                return Err(message);
+            }
+            warnings.push(message);
+        }
+    }
     kinds.sort();
     kinds.dedup();
     let mut paths = Vec::new();
-    let mut warnings = Vec::new();
     for raw in &routing.paths {
         let pattern = normalize_routing_pattern(raw);
         if pattern.is_empty() {
@@ -991,11 +974,10 @@ fn custom_routing(file: &AgentFile, strict: bool) -> Result<RoutingRules, String
     repos.dedup();
     if kinds.is_empty() && paths.is_empty() && repos.is_empty() {
         let message =
-            "routing has no usable workspace kinds, path globs, or repos; ignored".to_string();
+            "routing has no usable project classes, path globs, or repos; ignored".to_string();
         if strict {
             return Err(
-                "routing needs at least one workspace kind, absolute path glob, or repo"
-                    .to_string(),
+                "routing needs at least one project class, absolute path glob, or repo".to_string(),
             );
         }
         warnings.push(message);
@@ -1847,14 +1829,17 @@ mod tests {
         );
         let config = ConfigStore::open(dir.path());
         let registry = AgentRegistry::load(&config, dir.path());
-        let decision = registry.route_decision("coding", &workspace, dir.path());
+        let decision = registry.route_decision(&workspace, dir.path(), None);
         assert_eq!(decision.agent.key, "backend");
         assert!(decision.warning.is_none());
-        // A virtual workspace kind is explicit and wins over routing.
-        let decision = registry.route_decision("design", &workspace, dir.path());
+        // A workspace binding wins over custom routing.
+        let decision = registry.route_decision(&workspace, dir.path(), Some("ui"));
         assert_eq!(decision.agent.key, "ui");
-        let decision = registry.route_decision("general_workspace", &workspace, dir.path());
-        assert_eq!(decision.agent.key, "general");
+        assert_eq!(decision.matched.as_deref(), Some("binding:ui"));
+        // The harness root is class `main`: coding routing does not match
+        // and the built-in fallback is the Orchestrator.
+        let decision = registry.route_decision(dir.path(), dir.path(), None);
+        assert_eq!(decision.agent.key, "orchestrator");
     }
 
     #[test]
@@ -1874,7 +1859,7 @@ mod tests {
         }
         let config = ConfigStore::open(dir.path());
         let registry = AgentRegistry::load(&config, dir.path());
-        let decision = registry.route_decision("coding", &workspace, dir.path());
+        let decision = registry.route_decision(&workspace, dir.path(), None);
         assert_eq!(decision.agent.key, "developer");
         assert!(decision.warning.is_some());
     }
@@ -2069,7 +2054,7 @@ mod tests {
         );
         let config = ConfigStore::open(dir.path());
         let registry = AgentRegistry::load(&config, dir.path());
-        let decision = registry.route_decision("coding", &workspace, dir.path());
+        let decision = registry.route_decision(&workspace, dir.path(), None);
         assert_eq!(decision.agent.key, "backend");
         assert!(decision.warning.is_none());
     }
@@ -2090,7 +2075,7 @@ mod tests {
     }
 
     #[test]
-    fn route_prefers_explicit_custom_agents() {
+    fn route_prefers_binding_then_path_fallback() {
         let dir = tempfile::tempdir().unwrap();
         write_agent(
             dir.path(),
@@ -2099,13 +2084,18 @@ mod tests {
         );
         let config = ConfigStore::open(dir.path());
         let registry = AgentRegistry::load(&config, dir.path());
+        // An explicit workspace binding wins.
         assert_eq!(
-            registry.route("backend", dir.path(), dir.path()).key,
+            registry.route(dir.path(), dir.path(), Some("backend")).key,
             "backend"
         );
+        // Harness root falls back to the Orchestrator; a project folder to
+        // the Developer.
         assert_eq!(
-            registry.route("coding", dir.path(), dir.path()).key,
-            "developer"
+            registry.route(dir.path(), dir.path(), None).key,
+            "orchestrator"
         );
+        let project = dir.path().join("project");
+        assert_eq!(registry.route(&project, dir.path(), None).key, "developer");
     }
 }

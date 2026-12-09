@@ -891,7 +891,7 @@ mod tests {
         RunContext {
             group: None,
             chat_id: chat_id.to_string(),
-            workspace_id: "_general".to_string(),
+            workspace_id: "ws-harness".to_string(),
             workspace: dir.to_path_buf(),
             role: Some("Developer".to_string()),
             scope: scope.to_string(),

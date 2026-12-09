@@ -86,7 +86,7 @@ impl std::fmt::Debug for PresenceState {
 
 /// All thread keys the shell can address, in stable order.
 pub fn thread_keys(s: &ShellState) -> Vec<String> {
-    let mut keys = vec!["main".to_string(), "personal".to_string()];
+    let mut keys = vec!["main".to_string()];
     keys.extend(s.canvas.sessions.order.iter().cloned());
     keys
 }
@@ -94,7 +94,6 @@ pub fn thread_keys(s: &ShellState) -> Vec<String> {
 pub fn thread_ref<'a>(s: &'a ShellState, key: &str) -> Option<&'a RuneTranscriptState> {
     match key {
         "main" => Some(&s.transcript),
-        "personal" => Some(&s.personal),
         _ => s.canvas.sessions.threads.get(key),
     }
 }
@@ -102,7 +101,6 @@ pub fn thread_ref<'a>(s: &'a ShellState, key: &str) -> Option<&'a RuneTranscript
 pub fn thread_mut<'a>(s: &'a mut ShellState, key: &str) -> Option<&'a mut RuneTranscriptState> {
     match key {
         "main" => Some(&mut s.transcript),
-        "personal" => Some(&mut s.personal),
         _ => s.canvas.sessions.threads.get_mut(key),
     }
 }
@@ -114,7 +112,6 @@ fn title_of(s: &ShellState, key: &str, thread: &RuneTranscriptState) -> String {
         card.title.clone()
     } else {
         match key {
-            "personal" => "Personal".to_string(),
             "main" => "General".to_string(),
             _ => "New Chat".to_string(),
         }
@@ -467,12 +464,7 @@ fn collect_shelf(s: &ShellState, now_ms: f64) -> Vec<IslandShelfItem> {
 /// then recent server chats, then projects and cloud runs.
 fn collect_existing(s: &ShellState) -> Vec<IslandShelfItem> {
     let mut items = Vec::new();
-    let mut chat_keys = Vec::new();
-    for key in ["main", "personal"] {
-        if !chat_keys.iter().any(|existing| existing == key) {
-            chat_keys.push(key.to_string());
-        }
-    }
+    let mut chat_keys = vec!["main".to_string()];
     for key in &s.canvas.sessions.order {
         if !chat_keys.iter().any(|existing| existing == key) {
             chat_keys.push(key.clone());
@@ -946,7 +938,6 @@ fn open_target(s: &mut ShellState, target: &IslandTarget) {
                 .open_chat_row(&target.workspace_id, &target.chat_id);
         }
     } else if target.thread_key != "main"
-        && target.thread_key != "personal"
         && !target.workspace_id.is_empty()
         && !target.chat_id.is_empty()
     {
@@ -1655,16 +1646,12 @@ mod tests {
     }
 
     #[test]
-    fn thread_keys_include_main_personal_and_canvas_order() {
+    fn thread_keys_include_main_and_canvas_order() {
         let mut s = shell();
         s.canvas.sessions.order = vec!["chat:ws:c1".to_string()];
         assert_eq!(
             thread_keys(&s),
-            vec![
-                "main".to_string(),
-                "personal".to_string(),
-                "chat:ws:c1".to_string()
-            ]
+            vec!["main".to_string(), "chat:ws:c1".to_string()]
         );
     }
 

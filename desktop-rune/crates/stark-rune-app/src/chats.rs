@@ -82,6 +82,32 @@ pub fn relative_time_short(value: &str) -> String {
     }
 }
 
+/// Canonical id of the harness project (Main). The server registers the
+/// harness root as a real workspace with this id; every non-project chat
+/// lives there.
+pub const HARNESS_WORKSPACE_ID: &str = "ws-harness";
+
+/// Maps a legacy virtual workspace id onto its canonical project id
+/// (`_general`/`_personal`/`_house` → Main, `_dfd` → the DFD folder
+/// project). Unknown ids pass through. Used only at boundaries: persisted
+/// snapshot keys/filters written by older clients.
+pub fn canonical_workspace_id(id: &str) -> String {
+    match id.trim() {
+        "_general" | "_personal" | "_house" | "" => HARNESS_WORKSPACE_ID.to_string(),
+        "_dfd" => "ws-dfd".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Rewrites the workspace prefix of a `workspace:chat` key to its canonical
+/// id (persisted tabs/pins from older clients).
+pub fn canonical_chat_key(key: &str) -> String {
+    match key.split_once(':') {
+        Some((ws, chat)) => format!("{}:{chat}", canonical_workspace_id(ws)),
+        None => key.to_string(),
+    }
+}
+
 /// One workspace in `GET /api/workspaces` (the reference UI `WorkspaceInfo`). Kept
 /// alongside the chats so the session layer can map an active run's
 /// `workspace_path` back to its workspace id and pick the workspace behind
@@ -90,30 +116,23 @@ pub fn relative_time_short(value: &str) -> String {
 pub struct ChatWorkspace {
     pub id: String,
     pub name: String,
-    /// `workspaceKind`: `general` / `house` / `personal` / `project` / `dfd`.
-    pub kind: String,
+    /// The harness project (Main): the server's `isHarness` flag, or the
+    /// canonical id for locally built records.
+    pub harness: bool,
     pub path: String,
     pub chat_count: i64,
     pub exists: bool,
 }
 
 impl ChatWorkspace {
-    pub fn is_general(&self) -> bool {
-        self.kind == "general"
+    pub fn is_harness(&self) -> bool {
+        self.harness || self.id == HARNESS_WORKSPACE_ID
     }
 
-    pub fn is_house(&self) -> bool {
-        self.kind == "house"
-    }
-
-    pub fn is_personal(&self) -> bool {
-        self.kind == "personal"
-    }
-
-    /// The reference UI `projects`: real project folders only (never general/house/
-    /// personal/dfd). The Coding sidebar filter lists these.
+    /// Real project folders (including the DFD folder project). The Coding
+    /// sidebar filter lists these grouped by workspace.
     pub fn is_project(&self) -> bool {
-        !self.is_general() && !self.is_house() && !self.is_personal() && self.kind != "dfd"
+        !self.is_harness()
     }
 }
 
@@ -123,7 +142,6 @@ pub struct ChatSummary {
     pub id: String,
     pub workspace_id: String,
     pub workspace_name: String,
-    pub workspace_kind: String,
     pub title: String,
     pub updated_at: String,
     pub created_at: String,
@@ -156,10 +174,10 @@ impl ChatSummary {
                 return "Developer";
             }
         }
-        match self.workspace_kind.as_str() {
-            "general" => "Orchestrator",
-            "project" => "Developer",
-            _ => "General",
+        if canonical_workspace_id(&self.workspace_id) == HARNESS_WORKSPACE_ID {
+            "Orchestrator"
+        } else {
+            "Developer"
         }
     }
 }
@@ -478,8 +496,8 @@ pub struct ChatSnapshot {
     pub active_tab: String,
     /// Persisted pinned session ids (`workspace:chat`), in toggle order.
     pub pinned_chats: Vec<String>,
-    /// Persisted sidebar filter (`general` / `coding` / `house` /
-    /// `personal`); empty when the server has none.
+    /// Persisted sidebar filter (`main` / `coding`); empty when the server
+    /// has none. Legacy values normalize in `normalize_filter`.
     pub chats_filter: String,
     /// Every workspace the server reports (paths + flags for run mapping).
     pub workspaces: Vec<ChatWorkspace>,
@@ -609,69 +627,47 @@ fn u64_of(v: &serde_json::Value, key: &str) -> u64 {
         .unwrap_or(0)
 }
 
-/// `workspaceKind`/booleans → the actor family used by `canvasActors.ts`.
-fn workspace_kind(w: &serde_json::Value) -> String {
-    if let Some(kind) = w.get("workspaceKind").and_then(|x| x.as_str()) {
-        if !kind.is_empty() {
-            return kind.to_string();
-        }
-    }
-    let flag = |k: &str| w.get(k).and_then(|x| x.as_bool()).unwrap_or(false);
-    if flag("isGeneral") {
-        "general"
-    } else if flag("isHouse") {
-        "house"
-    } else if flag("isPersonal") {
-        "personal"
-    } else if flag("isDfd") {
-        "dfd"
-    } else {
-        "project"
-    }
-    .to_string()
-}
-
-fn parse_workspace(v: &serde_json::Value) -> (String, String, String, i64) {
+fn parse_workspace(v: &serde_json::Value) -> (String, String, i64) {
     (
         str_of(v, "id"),
         str_of(v, "name"),
-        workspace_kind(v),
         v.get("chatCount").and_then(|x| x.as_i64()).unwrap_or(0),
     )
 }
 
 fn parse_workspace_info(v: &serde_json::Value) -> ChatWorkspace {
-    let (id, name, kind, chat_count) = parse_workspace(v);
+    let (id, name, chat_count) = parse_workspace(v);
+    let harness = v
+        .get("isHarness")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
     ChatWorkspace {
+        harness: harness || id == HARNESS_WORKSPACE_ID,
         id,
         name,
-        kind,
         path: str_of(v, "path"),
         chat_count,
         exists: v.get("exists").and_then(|x| x.as_bool()).unwrap_or(true),
     }
 }
 
-/// Persisted sidebar filters (`ChatsFilter`); unknown values are ignored so a
-/// newer client's value never blanks the native list.
+/// Persisted sidebar filters (`ChatsFilter`): `main` (harness project) or
+/// `coding` (project folders). Legacy `general`/`personal`/`house` values
+/// named rooms that now live in Main and normalize to `main`; unknown
+/// values are ignored so a newer client's value never blanks the list.
 pub fn normalize_filter(value: &str) -> String {
     match value.trim() {
-        "general" | "coding" | "house" | "personal" => value.trim().to_string(),
+        "coding" => "coding".to_string(),
+        "main" | "general" | "personal" | "house" => "main".to_string(),
         _ => String::new(),
     }
 }
 
-fn parse_chat(
-    v: &serde_json::Value,
-    workspace_id: &str,
-    workspace_name: &str,
-    workspace_kind: &str,
-) -> ChatSummary {
+fn parse_chat(v: &serde_json::Value, workspace_id: &str, workspace_name: &str) -> ChatSummary {
     ChatSummary {
         id: str_of(v, "id"),
         workspace_id: workspace_id.to_string(),
         workspace_name: workspace_name.to_string(),
-        workspace_kind: workspace_kind.to_string(),
         title: str_of(v, "title"),
         updated_at: str_of(v, "updatedAt"),
         created_at: str_of(v, "createdAt"),
@@ -868,42 +864,36 @@ fn build_snapshot(
         .and_then(|x| x.as_array())
         .map(|a| {
             a.iter()
-                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .filter_map(|x| x.as_str().map(canonical_chat_key))
                 .collect()
         })
         .unwrap_or_default();
-    let active_tab = str_of(ui, "active_tab");
+    let active_tab = canonical_chat_key(&str_of(ui, "active_tab"));
     let pinned_chats: Vec<String> = ui
         .get("pinned_chats")
         .and_then(|x| x.as_array())
         .map(|a| {
             a.iter()
-                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .filter_map(|x| x.as_str().map(canonical_chat_key))
                 .collect()
         })
         .unwrap_or_default();
     let chats_filter = normalize_filter(&str_of(ui, "chats_filter"));
     let mut workspaces_out = Vec::new();
-    let mut meta: HashMap<String, (String, String, String)> = HashMap::new();
+    let mut meta: HashMap<String, String> = HashMap::new();
     if let Some(list) = workspaces.get("workspaces").and_then(|x| x.as_array()) {
         for w in list {
             let info = parse_workspace_info(w);
-            meta.insert(
-                info.id.clone(),
-                (info.name.clone(), info.kind.clone(), String::new()),
-            );
+            meta.insert(info.id.clone(), info.name.clone());
             workspaces_out.push(info);
         }
     }
     let mut chats = Vec::new();
     for (workspace_id, page) in pages {
-        let (name, kind) = meta
-            .get(workspace_id)
-            .map(|(n, k, _)| (n.clone(), k.clone()))
-            .unwrap_or_default();
+        let name = meta.get(workspace_id).cloned().unwrap_or_default();
         if let Some(list) = page.get("chats").and_then(|x| x.as_array()) {
             for c in list {
-                chats.push(parse_chat(c, workspace_id, &name, &kind));
+                chats.push(parse_chat(c, workspace_id, &name));
             }
         }
     }
@@ -934,7 +924,7 @@ fn fetch_snapshot(host: &str, port: u16) -> Result<ChatSnapshot, String> {
     let mut entries = Vec::new();
     if let Some(list) = workspaces.get("workspaces").and_then(|x| x.as_array()) {
         for w in list {
-            let (id, _, _, chat_count) = parse_workspace(w);
+            let (id, _, chat_count) = parse_workspace(w);
             // Missing project workspaces return no chats; the reference UI still polls
             // them, but a cold boot with 100 stale entries is all round-trip.
             let exists = w.get("exists").and_then(|x| x.as_bool()).unwrap_or(true);
@@ -1247,7 +1237,7 @@ async fn fetch_snapshot_wasm() -> Result<ChatSnapshot, String> {
     let mut entries = Vec::new();
     if let Some(list) = workspaces.get("workspaces").and_then(|x| x.as_array()) {
         for w in list {
-            let (id, _, _, chat_count) = parse_workspace(w);
+            let (id, _, chat_count) = parse_workspace(w);
             // Missing project workspaces return no chats; the reference UI still polls
             // them, but a cold boot with 100 stale entries is all round-trip.
             let exists = w.get("exists").and_then(|x| x.as_bool()).unwrap_or(true);
@@ -1605,10 +1595,10 @@ mod tests {
 
     #[test]
     fn layout_matches_reference_root_position_for_one_tab() {
-        let chat = chat("_general", "a", "hello", "2026-01-01T00:00:00Z");
+        let chat = chat("ws-harness", "a", "hello", "2026-01-01T00:00:00Z");
         let snapshot = ChatSnapshot {
-            open_tabs: vec!["_general:a".to_string()],
-            active_tab: "_general:a".to_string(),
+            open_tabs: vec!["ws-harness:a".to_string()],
+            active_tab: "ws-harness:a".to_string(),
             messages: HashMap::new(),
             chats: vec![chat],
             ..Default::default()
@@ -1617,7 +1607,7 @@ mod tests {
         assert_eq!(cards.len(), 1);
         assert!(edges.is_empty());
         // One 468-wide root: forest 468 → shiftX = 72 - 234 = -162 → x = -162.
-        assert_eq!(cards[0].id, "chat:_general:a");
+        assert_eq!(cards[0].id, "chat:ws-harness:a");
         assert_eq!(cards[0].x, -162.0);
         assert_eq!(cards[0].y, 64.0);
         assert!(!cards[0].compact);
@@ -1764,6 +1754,21 @@ mod tests {
     }
 
     #[test]
+    fn legacy_filters_and_tab_keys_normalize_to_canonical() {
+        assert_eq!(normalize_filter("general"), "main");
+        assert_eq!(normalize_filter("personal"), "main");
+        assert_eq!(normalize_filter("house"), "main");
+        assert_eq!(normalize_filter("main"), "main");
+        assert_eq!(normalize_filter("coding"), "coding");
+        assert_eq!(normalize_filter("nope"), "");
+        assert_eq!(canonical_chat_key("_general:chat-1"), "ws-harness:chat-1");
+        assert_eq!(canonical_chat_key("_personal:chat-2"), "ws-harness:chat-2");
+        assert_eq!(canonical_chat_key("_dfd:chat-3"), "ws-dfd:chat-3");
+        assert_eq!(canonical_chat_key("ws-abc:chat-4"), "ws-abc:chat-4");
+        assert_eq!(canonical_chat_key(""), "");
+    }
+
+    #[test]
     fn created_at_parses_and_lookup_prefers_first_workspace() {
         let page = serde_json::json!({"chats": [
             {"id": "p", "title": "Parent", "createdAt": "2026-11-10T00:00:00Z",
@@ -1773,7 +1778,7 @@ mod tests {
         ]});
         let mut all = Vec::new();
         for c in page["chats"].as_array().expect("chats") {
-            all.push(parse_chat(c, "ws-a", "Alpha", "project"));
+            all.push(parse_chat(c, "ws-a", "Alpha"));
         }
         assert_eq!(all[0].created_at, "2026-11-10T00:00:00Z");
         assert_eq!(all[1].parent_chat_id.as_deref(), Some("p"));
@@ -1782,7 +1787,6 @@ mod tests {
             &serde_json::json!({"id": "p", "title": "Shadow"}),
             "ws-b",
             "Beta",
-            "project",
         ));
         let lookup = parent_lookup(&all);
         assert_eq!(lookup["p"], ("Parent".to_string(), "Alpha".to_string()));
@@ -1830,13 +1834,18 @@ mod tests {
 
     #[test]
     fn layout_nests_child_under_parent() {
-        let mut parent = chat("_general", "p", "parent", "2026-01-01T00:00:00Z");
+        let mut parent = chat("ws-harness", "p", "parent", "2026-01-01T00:00:00Z");
         parent.message_count = 2;
-        let mut child = chat("_general", "c", "parent · General", "2026-01-02T00:00:00Z");
+        let mut child = chat(
+            "ws-harness",
+            "c",
+            "parent · General",
+            "2026-01-02T00:00:00Z",
+        );
         child.parent_chat_id = Some("p".to_string());
         let snapshot = ChatSnapshot {
-            open_tabs: vec!["_general:p".to_string()],
-            active_tab: "_general:p".to_string(),
+            open_tabs: vec!["ws-harness:p".to_string()],
+            active_tab: "ws-harness:p".to_string(),
             messages: HashMap::new(),
             chats: vec![parent, child],
             ..Default::default()
@@ -1846,7 +1855,7 @@ mod tests {
         assert_eq!(edges.len(), 1);
         assert_eq!(
             edges[0],
-            ("chat:_general:p".into(), "chat:_general:c".into())
+            ("chat:ws-harness:p".into(), "chat:ws-harness:c".into())
         );
         let child = cards.iter().find(|c| c.chat_id == "c").unwrap();
         assert!(child.compact);

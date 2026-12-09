@@ -82,6 +82,7 @@ impl ScheduleStore {
     }
 
     pub async fn create(&self, mut record: ScheduleRecord) -> Result<ScheduleRecord, StoreError> {
+        record.workspace_id = crate::canonical_workspace_id(&record.workspace_id);
         let now = Utc::now().to_rfc3339();
         record.id = format!("sched-{}", &Uuid::new_v4().simple().to_string()[..10]);
         record.status = "scheduled".to_string();
@@ -328,7 +329,7 @@ mod tests {
             .create(ScheduleRecord {
                 id: String::new(),
                 chat_id: "chat".to_string(),
-                workspace_id: "_general".to_string(),
+                workspace_id: "ws-harness".to_string(),
                 workspace_path: String::new(),
                 scope: "orchestrator".to_string(),
                 role: Some("Orchestrator".to_string()),
@@ -361,7 +362,7 @@ mod tests {
             .create(ScheduleRecord {
                 id: String::new(),
                 chat_id: "chat".to_string(),
-                workspace_id: "_general".to_string(),
+                workspace_id: "ws-harness".to_string(),
                 workspace_path: String::new(),
                 scope: "orchestrator".to_string(),
                 role: Some("Orchestrator".to_string()),

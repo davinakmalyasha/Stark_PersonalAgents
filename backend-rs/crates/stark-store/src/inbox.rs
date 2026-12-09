@@ -289,7 +289,7 @@ mod tests {
         let store = ChatStore::open(dir.path()).await.unwrap();
         let chat = store
             .create_chat(
-                "_general",
+                "ws-harness",
                 dir.path().to_string_lossy().as_ref(),
                 "inbox",
                 "mock",

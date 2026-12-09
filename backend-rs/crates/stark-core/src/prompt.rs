@@ -296,7 +296,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let prompt = system_prompt_for_agent(AgentPrompt {
             workspace: dir.path(),
-            workspace_id: "_general",
+            workspace_id: "ws-harness",
             harness_root: dir.path(),
             model: "model",
             mode: "build",

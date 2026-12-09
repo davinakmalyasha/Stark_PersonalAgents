@@ -276,6 +276,8 @@ impl AgentStore {
         model: &str,
         depth: i64,
     ) -> Result<AgentRecord, StoreError> {
+        let canonical_id = crate::canonical_workspace_id(workspace_id);
+        let workspace_id = canonical_id.as_str();
         let id = format!("agent-{}", &Uuid::new_v4().simple().to_string()[..12]);
         let moment = now();
         sqlx::query(
@@ -325,6 +327,8 @@ impl AgentStore {
         workspace_id: &str,
         scope: &str,
     ) -> Result<Option<AgentRecord>, StoreError> {
+        let canonical_id = crate::canonical_workspace_id(workspace_id);
+        let workspace_id = canonical_id.as_str();
         let row = sqlx::query(
             "SELECT * FROM agents WHERE kind = 'workspace' AND workspace_id = ? AND scope = ? AND parent_id IS NOT NULL ORDER BY created_at ASC LIMIT 1",
         )
@@ -815,7 +819,7 @@ mod tests {
                 "root:1",
                 None,
                 "child-chat",
-                "_general",
+                "ws-harness",
                 "developer",
                 "Developer",
                 "task",
@@ -842,7 +846,7 @@ mod tests {
                 "orchestrator",
                 None,
                 "chat-orch",
-                "_general",
+                "ws-harness",
                 "orchestrator",
                 "Orchestrator",
                 "Orch",
@@ -854,10 +858,10 @@ mod tests {
         let child = store
             .create_agent(
                 "workspace",
-                "workspace:_general:developer",
+                "workspace:ws-harness:developer",
                 Some(&orchestrator.id),
                 "chat-dev",
-                "_general",
+                "ws-harness",
                 "developer",
                 "Developer",
                 "Dev",
@@ -912,7 +916,7 @@ mod tests {
                 "root:lease",
                 None,
                 "chat-lease",
-                "_general",
+                "ws-harness",
                 "developer",
                 "Developer",
                 "Dev",
@@ -968,7 +972,7 @@ mod tests {
                 "root:ack",
                 None,
                 "chat-ack",
-                "_general",
+                "ws-harness",
                 "developer",
                 "Developer",
                 "Dev",
@@ -1006,7 +1010,7 @@ mod tests {
                 "root:follow-up",
                 None,
                 "chat-follow-up",
-                "_general",
+                "ws-harness",
                 "developer",
                 "Developer",
                 "Dev",
@@ -1050,7 +1054,7 @@ mod tests {
                 "root:parent",
                 None,
                 "chat-parent",
-                "_general",
+                "ws-harness",
                 "developer",
                 "Developer",
                 "Parent",
@@ -1062,10 +1066,10 @@ mod tests {
         let child = store
             .create_agent(
                 "workspace",
-                "workspace:_general:developer",
+                "workspace:ws-harness:developer",
                 Some(&parent.id),
                 "chat-child",
-                "_general",
+                "ws-harness",
                 "developer",
                 "Developer",
                 "Child",
@@ -1115,7 +1119,7 @@ mod tests {
                 "root:interrupted",
                 None,
                 "chat-interrupted",
-                "_general",
+                "ws-harness",
                 "developer",
                 "Developer",
                 "Dev",
@@ -1148,7 +1152,7 @@ mod tests {
                 "workspace:test:developer",
                 None,
                 "chat-test",
-                "_general",
+                "ws-harness",
                 "developer",
                 "Developer",
                 "Dev",

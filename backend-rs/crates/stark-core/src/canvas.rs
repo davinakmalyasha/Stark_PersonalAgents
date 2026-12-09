@@ -499,7 +499,7 @@ mod tests {
         let ctx = RunContext {
             group: None,
             chat_id: "orch".to_string(),
-            workspace_id: "_general".to_string(),
+            workspace_id: "ws-harness".to_string(),
             workspace: dir.path().to_path_buf(),
             role: None,
             scope: "orchestrator".to_string(),
@@ -586,7 +586,7 @@ mod notify_tests {
         RunContext {
             group: None,
             chat_id: "orch".to_string(),
-            workspace_id: "_general".to_string(),
+            workspace_id: "ws-harness".to_string(),
             workspace: root.to_path_buf(),
             role: None,
             scope: "orchestrator".to_string(),
@@ -614,11 +614,11 @@ mod notify_tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = ctx_for(dir.path()).await;
         ctx.store
-            .create_chat("_general", "", "Orchestrator", "mock")
+            .create_chat("ws-harness", "", "Orchestrator", "mock")
             .await
             .unwrap();
         ctx.store
-            .create_child_chat("_general", "", "Worker", "mock", "orch")
+            .create_child_chat("ws-harness", "", "Worker", "mock", "orch")
             .await
             .unwrap();
         let store = CanvasStore::open(dir.path()).await.unwrap();
@@ -668,7 +668,7 @@ mod notify_tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = ctx_for(dir.path()).await;
         ctx.store
-            .create_child_chat("_general", "", "Worker", "mock", "orch")
+            .create_child_chat("ws-harness", "", "Worker", "mock", "orch")
             .await
             .unwrap();
         let store = CanvasStore::open(dir.path()).await.unwrap();

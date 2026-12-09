@@ -417,7 +417,7 @@ mod model_tests {
             headers
                 .get("x-opencode-session")
                 .and_then(|value| value.to_str().ok()),
-            Some("memory-_general")
+            Some("memory-ws-harness")
         );
         let payload = json!({
             "summary": "## Objective\nKeep the parser stable.\n\n## Decisions\n- Use SQLite WAL.",
@@ -461,7 +461,7 @@ mod model_tests {
         let store = MemoryStore::open(dir.path()).await.unwrap();
         store
             .record(
-                "_general",
+                "ws-harness",
                 "chat",
                 None,
                 "Fix the parser",
@@ -473,7 +473,7 @@ mod model_tests {
             &provider,
             &CancellationToken::new(),
             &store,
-            "_general",
+            "ws-harness",
             ConsolidateMode::Model,
         )
         .await
@@ -481,10 +481,10 @@ mod model_tests {
         assert_eq!(outcome.source, "model");
         assert!(!outcome.fallback);
         assert_eq!(outcome.entries, 2);
-        assert_eq!(store.pending_count("_general").await.unwrap(), 0);
-        let index = store.index("_general", 8_000).await.unwrap();
+        assert_eq!(store.pending_count("ws-harness").await.unwrap(), 0);
+        let index = store.index("ws-harness", 8_000).await.unwrap();
         assert!(index.contains("SQLite WAL"), "{index}");
-        let summary = store.summary("_general", 8_000).await.unwrap();
+        let summary = store.summary("ws-harness", 8_000).await.unwrap();
         assert!(summary.contains("## Objective"));
     }
 }

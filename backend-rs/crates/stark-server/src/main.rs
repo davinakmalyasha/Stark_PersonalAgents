@@ -241,16 +241,15 @@ fn agent_registry(state: &ServerState) -> Arc<AgentRegistry> {
 
 fn route_agent(
     registry: &AgentRegistry,
-    kind: &str,
     workspace: &FsPath,
     harness_root: &FsPath,
+    bound_agent: Option<&str>,
     warning: &mut Option<String>,
 ) -> EffectiveAgent {
-    let decision = registry.route_decision(kind, workspace, harness_root);
+    let decision = registry.route_decision(workspace, harness_root, bound_agent);
     if let Some(message) = &decision.warning {
         tracing::warn!(
             workspace = %workspace.display(),
-            workspace_kind = %kind,
             "agent routing ambiguity: {message}"
         );
         *warning = Some(message.clone());
@@ -258,10 +257,10 @@ fn route_agent(
     decision.agent
 }
 
-/// `_general` is the Main room and belongs to the Orchestrator. Older clients
-/// sent `workspace_kind: "general"`, which also persisted a built-in `general`
-/// agent on the chat; repair that on the next run without touching custom
-/// agents or an explicit pick.
+/// The harness project (`ws-harness`) is the Main room and belongs to the
+/// Orchestrator. Older clients persisted a built-in `general` agent on Main
+/// chats; repair that on the next run without touching custom agents or an
+/// explicit pick.
 fn prefer_orchestrator_for_main(
     registry: &AgentRegistry,
     workspace_id: &str,
@@ -271,7 +270,7 @@ fn prefer_orchestrator_for_main(
 ) -> EffectiveAgent {
     if is_root
         && !explicit_agent
-        && workspace_id == "_general"
+        && stark_store::canonical_workspace_id(workspace_id) == stark_store::HARNESS_WORKSPACE_ID
         && agent.builtin
         && agent.key.eq_ignore_ascii_case("general")
         && let Some(orchestrator) = registry.get("orchestrator").cloned()
@@ -648,6 +647,10 @@ async fn main() -> anyhow::Result<()> {
         harness_root,
         voice,
     };
+    let rewritten_origins = state.groups.canonicalize_origin_workspaces().await;
+    if rewritten_origins > 0 {
+        tracing::info!("canonicalized {rewritten_origins} group origin workspace(s)");
+    }
     recover_command_admissions(&state).await;
     let codemode_state = state.clone();
     background.push(tokio::spawn(async move {
@@ -1337,7 +1340,14 @@ fn canvas_target(state: &ServerState, chat: &Value) -> Result<RunTarget, String>
     } else {
         PathBuf::from(workspace_path)
     };
-    let workspace_id = chat["workspaceId"].as_str().unwrap_or("_general");
+    let workspace_id = {
+        let raw = chat["workspaceId"].as_str().unwrap_or("");
+        if raw.trim().is_empty() {
+            stark_store::HARNESS_WORKSPACE_ID.to_string()
+        } else {
+            stark_store::canonical_workspace_id(raw)
+        }
+    };
     let parent = chat["parentChatId"].as_str().unwrap_or("");
     let registry = agent_registry(state);
     let persisted = chat
@@ -1351,41 +1361,49 @@ fn canvas_target(state: &ServerState, chat: &Value) -> Result<RunTarget, String>
             .cloned()
             .ok_or_else(|| format!("agent '{key}' no longer exists; choose another agent"))?
     } else {
-        let scope = if workspace_id == "_house" {
-            "house"
-        } else if workspace_id == "_dfd" {
-            "dfd"
-        } else if workspace_id == "_personal" {
-            "general"
-        } else if !parent.trim().is_empty() {
-            if workspace != state.harness_root {
+        let bound = state
+            .registry
+            .find_by_path(workspace.to_string_lossy().as_ref())
+            .and_then(|record| record.agent_key);
+        if let Some(key) = bound.as_deref()
+            && let Some(agent) = registry.get(key).cloned()
+        {
+            agent
+        } else if !parent.trim().is_empty() && bound.is_none() {
+            // Spawned child with no persisted agent: project children are
+            // Developer work; harness children stay with the General agent.
+            let scope = if workspace != state.harness_root {
                 "developer"
             } else {
                 "general"
-            }
-        } else if workspace != state.harness_root {
-            "developer"
-        } else {
-            "orchestrator"
-        };
-        match registry.get(scope).cloned() {
-            Some(agent) => agent,
-            None => {
-                let decision = registry.route_decision(scope, &workspace, &state.harness_root);
-                if let Some(warning) = &decision.warning {
-                    tracing::warn!(
-                        workspace = %workspace.display(),
-                        workspace_kind = %scope,
-                        "agent routing ambiguity: {warning}"
-                    );
+            };
+            match registry.get(scope).cloned() {
+                Some(agent) => agent,
+                None => {
+                    let mut warning = None;
+                    route_agent(
+                        &registry,
+                        &workspace,
+                        &state.harness_root,
+                        bound.as_deref(),
+                        &mut warning,
+                    )
                 }
-                decision.agent
             }
+        } else {
+            let mut warning = None;
+            route_agent(
+                &registry,
+                &workspace,
+                &state.harness_root,
+                bound.as_deref(),
+                &mut warning,
+            )
         }
     };
     let agent = prefer_orchestrator_for_main(
         &registry,
-        workspace_id,
+        &workspace_id,
         false,
         parent.trim().is_empty(),
         agent,
@@ -1436,7 +1454,6 @@ fn command_fingerprint(request: &RunCommand) -> u64 {
     push(&mut bytes, request.workspace_path.as_bytes());
     push(&mut bytes, request.workspace_id.as_bytes());
     push(&mut bytes, request.chat_id.as_bytes());
-    push(&mut bytes, request.workspace_kind.as_bytes());
     push(&mut bytes, request.agent.as_bytes());
     // `id` is identity, not payload: a retry may reuse the same command key
     // with the same prompt id. `delivery` changes behaviour, so it counts.
@@ -1612,19 +1629,11 @@ Attached files:
     let registry = agent_registry(state);
     let prior_chat = state.store.get_chat(&chat_id).await.ok().flatten();
     let workspace_id = if !request.workspace_id.trim().is_empty() {
-        request.workspace_id.trim().to_string()
+        stark_store::canonical_workspace_id(&request.workspace_id)
     } else if let Ok(Some(existing)) = state.store.chat_workspace_id(&chat_id).await {
         existing
-    } else if request
-        .workspace_kind
-        .trim()
-        .eq_ignore_ascii_case("personal")
-    {
-        // Direct General-agent chats live in the Personal virtual workspace so
-        // the sidebar's "General" mode lists them, separate from Main.
-        "_personal".to_string()
     } else if request.workspace_path.trim().is_empty() {
-        "_general".to_string()
+        stark_store::HARNESS_WORKSPACE_ID.to_string()
     } else {
         state
             .store
@@ -1667,33 +1676,42 @@ Attached files:
                     .await
                     .ok()
                     .flatten();
-                match bound.as_deref().and_then(|key| registry.get(key).cloned()) {
-                    Some(agent) => agent,
-                    None => {
-                        if let Some(key) = bound {
-                            let warning = format!(
-                                "workspace is pinned to agent '{key}', which no longer exists; using routing"
-                            );
-                            tracing::warn!(
-                                workspace = %workspace.display(),
-                                "agent binding is stale: {warning}"
-                            );
-                            route_warning = Some(warning);
-                        }
-                        route_agent(
-                            &registry,
-                            &request.workspace_kind,
-                            &workspace,
-                            &state.harness_root,
-                            &mut route_warning,
-                        )
-                    }
+                let bound_agent = bound
+                    .as_deref()
+                    .and_then(|key| registry.get(key).map(|agent| agent.key.clone()));
+                if bound_agent.is_none()
+                    && let Some(key) = bound.as_deref()
+                {
+                    let warning = format!(
+                        "workspace is pinned to agent '{key}', which no longer exists; using routing"
+                    );
+                    tracing::warn!(
+                        workspace = %workspace.display(),
+                        "agent binding is stale: {warning}"
+                    );
+                    route_warning = Some(warning);
                 }
+                // Fall back to the project record's bound agent (e.g. DFD).
+                let record_bound = if bound_agent.is_none() {
+                    state
+                        .registry
+                        .find_by_path(workspace.to_string_lossy().as_ref())
+                        .and_then(|record| record.agent_key)
+                } else {
+                    None
+                };
+                route_agent(
+                    &registry,
+                    &workspace,
+                    &state.harness_root,
+                    bound_agent.as_deref().or(record_bound.as_deref()),
+                    &mut route_warning,
+                )
             }
         }
     };
-    // Main is the Orchestrator room. A stale built-in `general` key (from the
-    // old `workspace_kind: "general"` client) is repaired without overriding
+    // Main is the Orchestrator room. A stale built-in `general` key (from an
+    // older client) is repaired without overriding
     // an explicit pick, a custom agent, or a spawned child session.
     let is_root = prior_chat
         .as_ref()
@@ -1716,7 +1734,7 @@ Attached files:
             Some(&agent.key),
             Some(&workspace.to_string_lossy()),
             &json!({
-                "workspace_kind": request.workspace_kind,
+                "workspace_id": &workspace_id,
                 "explicit": !requested_agent.is_empty(),
                 "builtin": agent.builtin,
                 "route_warning": route_warning,
@@ -1813,7 +1831,6 @@ Attached files:
                 let metadata = json!({
                     "workspace_id": &workspace_id,
                     "workspace_path": workspace.to_string_lossy(),
-                    "workspace_kind": &request.workspace_kind,
                     "agent": &agent.key,
                     "model": &model,
                     "temperature": request.temperature,
@@ -1941,7 +1958,6 @@ Attached files:
     let input_metadata = json!({
         "workspace_id": &workspace_id,
         "workspace_path": workspace.to_string_lossy(),
-        "workspace_kind": &request.workspace_kind,
         "agent": &agent.key,
         "model": &model,
         "temperature": request.temperature,
@@ -3142,21 +3158,16 @@ async fn child_chat_ids(state: &ServerState, parent: &str) -> Vec<String> {
             }
         }
     }
-    // Store chats: list every workspace's chats and filter by parent.
-    // Workspace-scoped listing is the only store read; virtual ids are
-    // included harmlessly (their parents never match a real subtree).
-    for ws in ["_general", "_personal", "_house", "_dfd"] {
-        let chats = state.store.list_chats(ws).await;
-        for chat in &chats {
-            let parent_of = chat
-                .get("parentChatId")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
-            let id = chat.get("id").and_then(Value::as_str).unwrap_or("").trim();
-            if parent_of == parent && !id.is_empty() && id != parent {
-                out.push(id.to_string());
-            }
+    // Store chats across every workspace, filtered by parent.
+    for chat in &state.store.all_chats().await {
+        let parent_of = chat
+            .get("parentChatId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let id = chat.get("id").and_then(Value::as_str).unwrap_or("").trim();
+        if parent_of == parent && !id.is_empty() && id != parent {
+            out.push(id.to_string());
         }
     }
     out.sort();
@@ -4131,18 +4142,6 @@ async fn memory_list_handler(State(state): State<ServerState>) -> Json<Value> {
         return Json(json!({"error": "memory store unavailable"}));
     };
     let mut workspaces = Vec::new();
-    for (id, name, _, kind) in VIRTUAL_WORKSPACES {
-        let status = store
-            .status(id)
-            .await
-            .unwrap_or_else(|error| json!({"error": error.to_string()}));
-        workspaces.push(json!({
-            "id": id,
-            "name": name,
-            "kind": kind,
-            "status": status,
-        }));
-    }
     for record in state.registry.list() {
         let status = store
             .status(&record.id)
@@ -4151,7 +4150,7 @@ async fn memory_list_handler(State(state): State<ServerState>) -> Json<Value> {
         workspaces.push(json!({
             "id": record.id,
             "name": record.name,
-            "kind": "project",
+            "isHarness": record.id == stark_store::HARNESS_WORKSPACE_ID,
             "path": record.path,
             "status": status,
         }));
@@ -5918,25 +5917,12 @@ fn copy_dir_all(from: &std::path::Path, to: &std::path::Path) -> Result<(), Stri
     Ok(())
 }
 
-const VIRTUAL_WORKSPACES: [(&str, &str, &str, &str); 4] = [
-    ("_general", "General", "", "general"),
-    ("_house", "House", "_house", "house"),
-    ("_personal", "Personal", "_personal", "personal"),
-    ("_dfd", "DFD", "_dfd", "dfd"),
-];
-
-fn virtual_workspace(id: &str) -> Option<(&'static str, &'static str, &'static str)> {
-    VIRTUAL_WORKSPACES
-        .iter()
-        .find(|(candidate, _, _, _)| *candidate == id)
-        .map(|(_, name, path, kind)| (*name, *path, *kind))
-}
-
 fn workspace_path(state: &ServerState, id: &str) -> Option<String> {
-    if let Some((_, path, _)) = virtual_workspace(id) {
-        return Some(path.to_string());
-    }
-    state.registry.get(id).map(|workspace| workspace.path)
+    let canonical = stark_store::canonical_workspace_id(id);
+    state
+        .registry
+        .get(&canonical)
+        .map(|workspace| workspace.path)
 }
 
 fn bad_request(message: impl Into<String>) -> (StatusCode, Json<Value>) {
@@ -5954,25 +5940,7 @@ fn not_found(message: impl Into<String>) -> (StatusCode, Json<Value>) {
 }
 
 async fn workspaces_handler(State(state): State<ServerState>) -> Json<Value> {
-    let mut workspaces = Vec::new();
-    for (id, name, path, kind) in VIRTUAL_WORKSPACES {
-        let (chat_count, updated_at) = state.store.chat_stats(id).await;
-        workspaces.push(json!({
-            "id": id,
-            "name": name,
-            "path": path,
-            "exists": true,
-            "chatCount": chat_count,
-            "addedAt": "",
-            "updatedAt": updated_at,
-            "isGeneral": kind == "general",
-            "isHouse": kind == "house",
-            "isPersonal": kind == "personal",
-            "isDfd": kind == "dfd",
-            "workspaceKind": kind,
-        }));
-    }
-
+    let mut harness: Vec<Value> = Vec::new();
     let mut projects = Vec::new();
     for record in state.registry.list() {
         let (chat_count, updated_at) = state.store.chat_stats(&record.id).await;
@@ -5982,7 +5950,7 @@ async fn workspaces_handler(State(state): State<ServerState>) -> Json<Value> {
         } else {
             updated_at
         };
-        projects.push(json!({
+        let item = json!({
             "id": record.id,
             "name": record.name,
             "path": record.path,
@@ -5990,9 +5958,14 @@ async fn workspaces_handler(State(state): State<ServerState>) -> Json<Value> {
             "chatCount": chat_count,
             "addedAt": record.added_at,
             "updatedAt": updated_at,
-            "isGeneral": false,
-            "workspaceKind": "project",
-        }));
+            "isHarness": record.id == stark_store::HARNESS_WORKSPACE_ID,
+            "agentKey": record.agent_key,
+        });
+        if record.id == stark_store::HARNESS_WORKSPACE_ID {
+            harness.push(item);
+        } else {
+            projects.push(item);
+        }
     }
     projects.sort_by(|left, right| {
         right["updatedAt"]
@@ -6000,8 +5973,8 @@ async fn workspaces_handler(State(state): State<ServerState>) -> Json<Value> {
             .unwrap_or("")
             .cmp(left["updatedAt"].as_str().unwrap_or(""))
     });
-    workspaces.extend(projects);
-    Json(json!({"workspaces": workspaces}))
+    harness.extend(projects);
+    Json(json!({"workspaces": harness}))
 }
 
 #[derive(Debug, Deserialize)]
@@ -6028,8 +6001,8 @@ async fn add_workspace_handler(
         "chatCount": 0,
         "addedAt": record.added_at,
         "updatedAt": record.added_at,
-        "isGeneral": false,
-        "workspaceKind": "project",
+        "isHarness": record.id == stark_store::HARNESS_WORKSPACE_ID,
+        "agentKey": record.agent_key,
     })))
 }
 
@@ -7480,27 +7453,11 @@ async fn workspace_handler(
     State(state): State<ServerState>,
     Path(workspace_id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    if let Some((name, path, kind)) = virtual_workspace(&workspace_id) {
-        let (chat_count, updated_at) = state.store.chat_stats(&workspace_id).await;
-        return Ok(Json(json!({
-            "id": workspace_id,
-            "name": name,
-            "path": path,
-            "exists": true,
-            "chatCount": chat_count,
-            "addedAt": "",
-            "updatedAt": updated_at,
-            "isGeneral": kind == "general",
-            "isHouse": kind == "house",
-            "isPersonal": kind == "personal",
-            "isDfd": kind == "dfd",
-            "workspaceKind": kind,
-        })));
-    }
-    let Some(record) = state.registry.get(&workspace_id) else {
+    let canonical = stark_store::canonical_workspace_id(&workspace_id);
+    let Some(record) = state.registry.get(&canonical) else {
         return Err(not_found("workspace not found"));
     };
-    let (chat_count, updated_at) = state.store.chat_stats(&workspace_id).await;
+    let (chat_count, updated_at) = state.store.chat_stats(&record.id).await;
     Ok(Json(json!({
         "id": record.id,
         "name": record.name,
@@ -7509,8 +7466,8 @@ async fn workspace_handler(
         "chatCount": chat_count,
         "addedAt": record.added_at,
         "updatedAt": if updated_at.is_empty() { record.added_at } else { updated_at },
-        "isGeneral": false,
-        "workspaceKind": "project",
+        "isHarness": record.id == stark_store::HARNESS_WORKSPACE_ID,
+        "agentKey": record.agent_key,
     })))
 }
 
@@ -9122,7 +9079,7 @@ mod tests {
                         "items": items,
                     }]
                 }),
-                "_general",
+                "ws-harness",
             )
             .await
             .unwrap();
@@ -9143,7 +9100,7 @@ mod tests {
                 "title": "Build",
                 "items": [{"id": "i1", "title": "Write it", "detail": "Create the deliverable", "max_attempts": 1, "acceptance": ["It exists"]}]
             }]
-        }), "_general").await.unwrap();
+        }), "ws-harness").await.unwrap();
         groups
     }
 
@@ -9162,7 +9119,7 @@ mod tests {
                     "milestones": [{"id": "m1", "title": "Build"}],
                     "standup_minutes": 30
                 }),
-                "_general",
+                "ws-harness",
             )
             .await
             .unwrap();
@@ -9482,7 +9439,7 @@ mod tests {
                 .iter()
                 .any(|event| event["kind"] == "item.done")
         );
-        let chats = state.store.list_chats("_general").await;
+        let chats = state.store.list_chats("ws-harness").await;
         assert_eq!(chats.len(), 1);
         let title = chats[0]["title"].as_str().unwrap();
         assert!(title.starts_with("Group:"), "title: {title}");
@@ -9584,7 +9541,7 @@ mod tests {
         let parent_chat = state
             .store
             .create_chat(
-                "_general",
+                "ws-harness",
                 dir.path().to_string_lossy().as_ref(),
                 "Parent",
                 "mock",
@@ -9594,7 +9551,7 @@ mod tests {
         let child_chat = state
             .store
             .create_child_chat(
-                "_general",
+                "ws-harness",
                 dir.path().to_string_lossy().as_ref(),
                 "Child",
                 "mock",
@@ -9608,7 +9565,7 @@ mod tests {
                 "orchestrator:test",
                 None,
                 parent_chat["id"].as_str().unwrap(),
-                "_general",
+                "ws-harness",
                 "orchestrator",
                 "Orchestrator",
                 "Orch",
@@ -9620,10 +9577,10 @@ mod tests {
         let child = agents
             .create_agent(
                 "workspace",
-                "workspace:_general:developer",
+                "workspace:ws-harness:developer",
                 Some(&parent.id),
                 child_chat["id"].as_str().unwrap(),
-                "_general",
+                "ws-harness",
                 "developer",
                 "Developer",
                 "Dev",
@@ -9747,7 +9704,7 @@ mod tests {
             state.clone(),
             RunTarget {
                 chat_id: "wake-chat".to_string(),
-                workspace_id: "_general".to_string(),
+                workspace_id: "ws-harness".to_string(),
                 workspace: dir.path().to_path_buf(),
                 scope: "orchestrator".to_string(),
                 role: Some("Orchestrator".to_string()),
@@ -9823,7 +9780,7 @@ mod tests {
                     "plan_review": true,
                     "milestones": []
                 }),
-                "_general",
+                "ws-harness",
             )
             .await
             .unwrap();
@@ -10263,10 +10220,9 @@ mod tests {
                 model: "mock".to_string(),
                 temperature: 0.0,
                 workspace_path: dir.path().to_string_lossy().to_string(),
-                workspace_id: "_general".to_string(),
+                workspace_id: "ws-harness".to_string(),
                 chat_id: "chat-hybrid".to_string(),
                 attachments: Vec::new(),
-                workspace_kind: "general".to_string(),
                 agent: "hybrid-live".to_string(),
                 command_id: None,
                 id: None,
@@ -10459,10 +10415,9 @@ mod tests {
             model: "mock".to_string(),
             temperature: 0.0,
             workspace_path: "D:/w".to_string(),
-            workspace_id: "_general".to_string(),
+            workspace_id: "ws-harness".to_string(),
             chat_id: "chat-a".to_string(),
             attachments: Vec::new(),
-            workspace_kind: "general".to_string(),
             agent: "backend".to_string(),
             command_id: None,
             id: None,
@@ -10793,10 +10748,9 @@ mod tests {
             model: "mock".to_string(),
             temperature: 0.0,
             workspace_path: dir.path().to_string_lossy().to_string(),
-            workspace_id: "_general".to_string(),
+            workspace_id: "ws-harness".to_string(),
             chat_id: "chat-custom".to_string(),
             attachments: Vec::new(),
-            workspace_kind: "general".to_string(),
             agent: "backend".to_string(),
             command_id: None,
             id: None,
@@ -10844,10 +10798,9 @@ mod tests {
             model: "mock".to_string(),
             temperature: 0.0,
             workspace_path: dir.path().to_string_lossy().to_string(),
-            workspace_id: "_general".to_string(),
+            workspace_id: "ws-harness".to_string(),
             chat_id: "chat-custom".to_string(),
             attachments: Vec::new(),
-            workspace_kind: "general".to_string(),
             agent: String::new(),
             command_id: None,
             id: None,
@@ -10897,10 +10850,9 @@ mod tests {
                 model: "mock".to_string(),
                 temperature: 0.0,
                 workspace_path: dir.path().to_string_lossy().to_string(),
-                workspace_id: "_general".to_string(),
+                workspace_id: "ws-harness".to_string(),
                 chat_id: "chat-custom".to_string(),
                 attachments: Vec::new(),
-                workspace_kind: "general".to_string(),
                 agent: String::new(),
                 command_id: None,
                 id: None,
@@ -10951,10 +10903,9 @@ mod tests {
             model: "mock".to_string(),
             temperature: 0.0,
             workspace_path: dir.path().to_string_lossy().to_string(),
-            workspace_id: "_general".to_string(),
+            workspace_id: "ws-harness".to_string(),
             chat_id: String::new(),
             attachments: Vec::new(),
-            workspace_kind: "general".to_string(),
             agent: String::new(),
             command_id: None,
             id: None,
@@ -11022,10 +10973,9 @@ mod tests {
             model: "mock".to_string(),
             temperature: 0.0,
             workspace_path: dir.path().to_string_lossy().to_string(),
-            workspace_id: "_general".to_string(),
+            workspace_id: "ws-harness".to_string(),
             chat_id: "chat-abandoned".to_string(),
             attachments: Vec::new(),
-            workspace_kind: "general".to_string(),
             agent: String::new(),
             command_id: Some("cmd-abandoned".into()),
             id: None,
@@ -11092,10 +11042,9 @@ mod tests {
             model: "mock".to_string(),
             temperature: 0.0,
             workspace_path: dir.path().to_string_lossy().to_string(),
-            workspace_id: "_general".to_string(),
+            workspace_id: "ws-harness".to_string(),
             chat_id: String::new(),
             attachments: Vec::new(),
-            workspace_kind: "general".to_string(),
             agent: String::new(),
             command_id: None,
             id: Some("msg-opening".to_string()),
@@ -11124,8 +11073,7 @@ mod tests {
             .expect("the opening prompt took its inbox id");
         assert_eq!(message["role"], "user");
         assert_eq!(message["content"], "hello inbox");
-        // Main (`_general`) is the Orchestrator room, even when an older
-        // client still sends workspace_kind "general".
+        // Main (`ws-harness`) is the Orchestrator room.
         let chat = state
             .store
             .get_chat("chat-opening")
@@ -11142,24 +11090,25 @@ mod tests {
         let registry = agent_registry(&state);
         let general = registry.get("general").expect("built-in General").clone();
         assert_eq!(
-            prefer_orchestrator_for_main(&registry, "_general", false, true, general.clone()).key,
+            prefer_orchestrator_for_main(&registry, "ws-harness", false, true, general.clone()).key,
             "orchestrator",
             "Main repairs a stale built-in General key"
         );
         assert_eq!(
-            prefer_orchestrator_for_main(&registry, "_general", true, true, general.clone()).key,
+            prefer_orchestrator_for_main(&registry, "ws-harness", true, true, general.clone()).key,
             "general",
             "an explicit pick is respected"
         );
         assert_eq!(
-            prefer_orchestrator_for_main(&registry, "_general", false, false, general.clone()).key,
+            prefer_orchestrator_for_main(&registry, "ws-harness", false, false, general.clone())
+                .key,
             "general",
             "a spawned child keeps its agent"
         );
         assert_eq!(
-            prefer_orchestrator_for_main(&registry, "_personal", false, true, general).key,
+            prefer_orchestrator_for_main(&registry, "ws-other12", false, true, general).key,
             "general",
-            "the Personal room still runs the General agent"
+            "a project workspace keeps the routed agent"
         );
     }
 
@@ -11170,7 +11119,7 @@ mod tests {
         let chat = state
             .store
             .create_chat(
-                "_general",
+                "ws-harness",
                 dir.path().to_string_lossy().as_ref(),
                 "Inbox loop",
                 "mock",

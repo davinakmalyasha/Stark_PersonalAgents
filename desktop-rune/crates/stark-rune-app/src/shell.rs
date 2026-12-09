@@ -284,7 +284,6 @@ impl std::fmt::Debug for HomeControls {
 #[derive(Debug, Clone)]
 pub struct ShellState {
     pub transcript: RuneTranscriptState,
-    pub personal: RuneTranscriptState,
     pub canvas: CanvasState,
     pub cloud: CloudState,
     /// Live chat list + open-tab snapshot (sidebar, cards, history).
@@ -342,17 +341,10 @@ struct PendingCloudOpen {
 
 impl Default for ShellState {
     fn default() -> Self {
-        // Real empty threads. The fake seeded conversation (`screenshot()`)
+        // Real empty thread. The fake seeded conversation (`screenshot()`)
         // is snap/test-only; production must never boot with demo rows.
-        let mut personal = RuneTranscriptState::new_empty();
-        personal.title = "Personal".to_string();
-        // Distinct thread scope (notes + abort key off it, like `chat.id`).
-        personal.chat_id = crate::notes::mint_id("rune-personal");
-        personal.workspace_id = "_personal".to_string();
-        personal.chat_ready = false;
         Self {
             transcript: RuneTranscriptState::new_empty(),
-            personal,
             canvas: CanvasState::new_empty(),
             cloud: CloudState::default(),
             chats: crate::chats::ChatsState::default(),
@@ -658,7 +650,9 @@ impl PaletteHost for ShellState {
             let spawned = chat.parent_chat_id.is_some();
             let icon = if spawned {
                 PaletteIcon::Bot
-            } else if chat.workspace_kind == "general" {
+            } else if crate::chats::canonical_workspace_id(&chat.workspace_id)
+                == crate::chats::HARNESS_WORKSPACE_ID
+            {
                 PaletteIcon::Chat
             } else {
                 PaletteIcon::Code
@@ -676,7 +670,7 @@ impl PaletteHost for ShellState {
                     },
                 )
                 .subtitle(chat.workspace_name.clone())
-                .keywords(format!("{} {}", chat.workspace_kind, keywords))
+                .keywords(format!("{} {}", chat.workspace_name, keywords))
                 .open(self.canvas.open_tabs.iter().any(|open| open == &key))
                 .stamp(crate::chats::relative_time_short(&chat.updated_at)),
             );
@@ -2274,7 +2268,6 @@ fn sync_audio_owner(s: &mut ShellState) -> bool {
     match s.audio_owner.as_str() {
         "main" => {
             s.transcript.audio.stop_all();
-            s.personal.audio.stop_all();
         }
         id => {
             if let Some(thread) = s.canvas.sessions.threads.get_mut(id) {
@@ -2290,14 +2283,12 @@ fn sync_audio_owner(s: &mut ShellState) -> bool {
 /// The scrub bar and clock advance without a continuous animation.
 fn poll_audio(s: &mut ShellState) -> bool {
     let active = s.transcript.audio.has_active()
-        || s.personal.audio.has_active()
         || s.canvas
             .sessions
             .threads
             .values()
             .any(|thread| thread.audio.has_active());
     let revision = s.transcript.audio.revision()
-        ^ s.personal.audio.revision()
         ^ s.canvas
             .sessions
             .threads
@@ -2526,7 +2517,6 @@ pub fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
     .max(240.0);
     changed |= s.canvas.set_viewport(stage_w, stage_h);
     changed |= drain_run_inbox(&mut s.transcript, clock, tx);
-    changed |= drain_run_inbox(&mut s.personal, clock, tx);
     changed |= poll_session_history(s, clock, tx);
     changed |= crate::terminal::poll(&mut s.terminal, clock, tx);
     changed |= crate::browser_pane::poll(&mut s.browser, tx);
@@ -2536,18 +2526,13 @@ pub fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
         changed = true;
     }
     changed |= crate::notes::poll_notes_state(&mut s.transcript.notes);
-    changed |= crate::notes::poll_notes_state(&mut s.personal.notes);
     changed |= crate::rune_transcript::poll_provider_state(&mut s.transcript, clock);
-    changed |= crate::rune_transcript::poll_provider_state(&mut s.personal, clock);
     changed |= crate::rune_transcript::poll_models_state(&mut s.transcript, clock);
-    changed |= crate::rune_transcript::poll_models_state(&mut s.personal, clock);
     // Canvas threads (home card dock) poll the same services once the real
     // app entry has enabled live chats; unit tests stay offline.
     let services_auto = s.chats.auto;
     changed |= crate::agent_config::poll_agent_config(&mut s.transcript.agent_config);
-    changed |= crate::agent_config::poll_agent_config(&mut s.personal.agent_config);
     changed |= crate::provider_keys::poll_provider_keys(&mut s.transcript.provider_keys);
-    changed |= crate::provider_keys::poll_provider_keys(&mut s.personal.provider_keys);
     // Only the visible card's dock shows provider/models (the reference UI mounts one
     // PromptDock), so poll just that thread — not every open tab.
     if let Some(thread) = s.canvas.sheet_thread_mut() {
@@ -2562,31 +2547,25 @@ pub fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
     // surface. Canvas cards are visible in the map even while another chat is
     // active, so their compact Ask panels must stay live in the background.
     changed |= poll_thread_ask(&mut s.transcript, clock, tx);
-    changed |= poll_thread_ask(&mut s.personal, clock, tx);
     // Subagent drills: drain + live status + child delegation map. Ported
     // from opencode-rune `running_subagents` — parent cards stay Running
     // while the child session runs.
     changed |= crate::rune_transcript::poll_subagent(&mut s.transcript);
     changed |= crate::rune_transcript::poll_drill_live(&mut s.transcript);
     changed |= crate::rune_transcript::poll_child_runs(&mut s.transcript);
-    changed |= crate::rune_transcript::poll_subagent(&mut s.personal);
-    changed |= crate::rune_transcript::poll_drill_live(&mut s.personal);
-    changed |= crate::rune_transcript::poll_child_runs(&mut s.personal);
     // Ensure child card threads for open drills so the drill composer and
     // live rows have a thread to bind to, even when the child is not a tab.
     // opencode-rune keeps subagents as background sessions; Stark keeps the
     // same concept with a hidden order entry (children stay hidden in tabs).
-    for thread in [&mut s.transcript, &mut s.personal] {
-        if let Some(drill) = thread.active_subagent.clone() {
-            let card_id = format!("chat:{}:{}", drill.workspace_id, drill.child_id);
-            if !s.canvas.sessions.threads.contains_key(&card_id) {
-                let t = s.canvas.thread_mut(&card_id);
-                t.workspace_id = drill.workspace_id.clone();
-                t.chat_id = drill.child_id.clone();
-                t.chat_ready = true;
-                t.title = drill.label.clone();
-                changed = true;
-            }
+    if let Some(drill) = s.transcript.active_subagent.clone() {
+        let card_id = format!("chat:{}:{}", drill.workspace_id, drill.child_id);
+        if !s.canvas.sessions.threads.contains_key(&card_id) {
+            let t = s.canvas.thread_mut(&card_id);
+            t.workspace_id = drill.workspace_id.clone();
+            t.chat_id = drill.child_id.clone();
+            t.chat_ready = true;
+            t.title = drill.label.clone();
+            changed = true;
         }
     }
     // Session threads: drain + sync card flags + per-card ask polling.
@@ -2604,14 +2583,12 @@ pub fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
             }
         }
     }
-    for thread in [&mut s.transcript, &mut s.personal] {
-        if let Some(drill) = thread.active_subagent.clone() {
-            drill_children.push((
-                format!("chat:{}:{}", drill.workspace_id, drill.child_id),
-                drill.workspace_id.clone(),
-                drill.child_id.clone(),
-            ));
-        }
+    if let Some(drill) = s.transcript.active_subagent.clone() {
+        drill_children.push((
+            format!("chat:{}:{}", drill.workspace_id, drill.child_id),
+            drill.workspace_id.clone(),
+            drill.child_id.clone(),
+        ));
     }
     for (card_id, ws, child) in &drill_children {
         if !s.canvas.sessions.threads.contains_key(card_id) {
@@ -2679,14 +2656,11 @@ pub fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
             thread.pending_rekey = None;
         }
     }
-    for thread in [&mut s.transcript, &mut s.personal] {
-        if thread.pending_rekey.take().is_some() {
-            changed = true;
-        }
+    if s.transcript.pending_rekey.take().is_some() {
+        changed = true;
     }
     // Creating a chat / rewinding refreshes the sidebar (`refreshList`).
     let wants_refresh = s.transcript.refresh_list
-        || s.personal.refresh_list
         || s.canvas
             .sessions
             .threads
@@ -2694,7 +2668,6 @@ pub fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
             .any(|thread| thread.refresh_list);
     if wants_refresh && !s.chats.loading {
         s.transcript.refresh_list = false;
-        s.personal.refresh_list = false;
         for thread in s.canvas.sessions.threads.values_mut() {
             thread.refresh_list = false;
         }
@@ -2773,8 +2746,6 @@ pub fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
         || (s.chats.auto && !s.chats.loaded)
         || s.transcript.provider.loading
         || s.transcript.models_loading
-        || s.personal.provider.loading
-        || s.personal.models_loading
         || s.canvas
             .sessions
             .threads
@@ -2859,9 +2830,7 @@ fn trace_animating(s: &ShellState) -> bool {
                 .is_some_and(|at| now.saturating_sub(at) < 180)
         })
     };
-    closing(&s.transcript)
-        || closing(&s.personal)
-        || s.canvas.sessions.threads.values().any(closing)
+    closing(&s.transcript) || s.canvas.sessions.threads.values().any(closing)
 }
 
 /// Start uploads for browser-picked files. Fresh cards create their chat
@@ -3057,7 +3026,6 @@ fn poll_pairing(s: &mut ShellState) -> bool {
 fn poll_session_history(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
     let mut changed = crate::session_history::poll_history(&mut s.history, tx);
     changed |= poll_thread_history(&mut s.transcript, clock, tx);
-    changed |= poll_thread_history(&mut s.personal, clock, tx);
     let ids: Vec<String> = s.canvas.sessions.order.clone();
     for id in ids {
         if let Some(thread) = s.canvas.sessions.threads.get_mut(&id) {
@@ -3068,9 +3036,6 @@ fn poll_session_history(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bo
     // from whichever surface started it.
     let mut forks = Vec::new();
     if let Some(fork) = s.transcript.fork_open.take() {
-        forks.push(fork);
-    }
-    if let Some(fork) = s.personal.fork_open.take() {
         forks.push(fork);
     }
     for thread in s.canvas.sessions.threads.values_mut() {
@@ -3115,8 +3080,6 @@ fn poll_chats(s: &mut ShellState, clock: f64) -> bool {
     // Persist finished live messages, then refresh the canonical history.
     changed |= crate::chats::drain_pending_saves(&mut s.chats, &mut s.transcript);
     changed |= crate::chats::drain_refresh(&mut s.chats, &mut s.transcript);
-    changed |= crate::chats::drain_pending_saves(&mut s.chats, &mut s.personal);
-    changed |= crate::chats::drain_refresh(&mut s.chats, &mut s.personal);
     let ids: Vec<String> = s.canvas.sessions.threads.keys().cloned().collect();
     for id in ids {
         if let Some(thread) = s.canvas.sessions.threads.get_mut(&id) {
@@ -3139,7 +3102,6 @@ fn poll_chats(s: &mut ShellState, clock: f64) -> bool {
                     s.canvas.adopt_boot_snapshot(&snapshot);
                     if snapshot.open_tabs.is_empty() && snapshot.chats.is_empty() {
                         s.transcript = RuneTranscriptState::empty_home();
-                        s.personal = RuneTranscriptState::empty_home();
                     }
                     s.chats.booted = true;
                 }
@@ -3269,13 +3231,6 @@ fn poll_attached_run(s: &mut ShellState) -> bool {
             .contains(&format!("{}:{}", s.transcript.workspace_id, run.chat_id))
     {
         attach(&mut s.transcript);
-    }
-    if s.personal.chat_id == run.chat_id
-        && s.canvas
-            .hydrated_chats
-            .contains(&format!("{}:{}", s.personal.workspace_id, run.chat_id))
-    {
-        attach(&mut s.personal);
     }
     for key in s.canvas.open_tabs.clone() {
         if !key.ends_with(&format!(":{}", run.chat_id)) || !s.canvas.hydrated_chats.contains(&key) {
@@ -3413,7 +3368,6 @@ fn apply_created_project(s: &mut ShellState) -> bool {
                 id: created.chat_id.clone(),
                 workspace_id: created.workspace.id.clone(),
                 workspace_name: created.workspace.name.clone(),
-                workspace_kind: created.workspace.kind.clone(),
                 title: created.chat_title.clone(),
                 updated_at: at.clone(),
                 created_at: at,
@@ -3477,7 +3431,6 @@ fn init_shell() -> ShellState {
     // The dock's provider/model pills load on mount (the reference UI's PromptDock
     // effect), then refresh on their intervals.
     shell.transcript.services_auto = true;
-    shell.personal.services_auto = true;
     shell
 }
 
@@ -3668,7 +3621,6 @@ fn apply_server(s: &mut ShellState, profile: &crate::servers::ServerProfile) {
         s.presence.live_screen = false;
     }
     s.transcript.voice.stop_capture();
-    s.personal.voice.stop_capture();
     s.canvas.voice.stop_capture();
     s.canvas.reset_for_server();
     s.chats.reset_for_server();
@@ -3676,12 +3628,6 @@ fn apply_server(s: &mut ShellState, profile: &crate::servers::ServerProfile) {
     s.transcript.api_host = host.clone();
     s.transcript.api_port = port;
     s.transcript.services_auto = true;
-    s.personal = RuneTranscriptState::empty_home();
-    s.personal.api_host = host.clone();
-    s.personal.api_port = port;
-    s.personal.services_auto = true;
-    s.personal.title = "Personal".to_string();
-    s.personal.workspace_id = "_personal".to_string();
     s.terminal = crate::terminal::TerminalState::default();
     s.browser = crate::browser_pane::BrowserState::default();
     s.history = crate::session_history::SessionHistoryState::default();
@@ -3919,7 +3865,7 @@ fn apply_history_fork(s: &mut ShellState) {
         &mut s.transcript
     };
     thread.title = "Login flow".to_string();
-    thread.workspace_id = "_general".to_string();
+    thread.workspace_id = "ws-harness".to_string();
     thread.chat_id = "chat-history-demo".to_string();
     thread.chat_ready = true;
     thread.rows = rows;
@@ -4199,8 +4145,6 @@ pub fn shell_spec() -> AppSpec<ShellState> {
         ("cloud-empty", apply_panel_cloud_empty),
         // Compatibility aliases: everything lands on the one page.
         ("coding", apply_home),
-        ("personal", apply_home),
-        ("house", apply_home),
         ("admin", apply_home),
         ("design", apply_home),
     ];
@@ -4999,15 +4943,19 @@ mod tests {
     }
 
     #[test]
-    fn personal_thread_stays_independent() {
-        // The Personal thread still exists as fallback state (standalone
-        // transcript spec); sending there never touches Main.
-        let mut state = ShellState::default();
+    fn card_thread_stays_independent_of_main() {
+        // One session view per session: a canvas card thread sends without
+        // touching Main (the deleted Personal store offered the same
+        // guarantee by duplication; card threads keep it by construction).
+        let mut state = seeded_shell();
         let main_rows = state.transcript.rows.len();
-        state.personal.api_port = 1;
-        state.personal.edit.text = "personal hi".to_string();
-        crate::rune_transcript::stage_send(&mut state.personal);
-        assert_eq!(state.personal.rows.len(), 2);
+        let card_id = state.canvas.sessions.order[0].clone();
+        let thread = state.canvas.thread_mut(&card_id);
+        thread.api_port = 1;
+        thread.edit.text = "card hi".to_string();
+        crate::rune_transcript::stage_send(thread);
+        let thread = state.canvas.thread_mut(&card_id);
+        assert_eq!(thread.rows.len(), 2);
         assert_eq!(state.transcript.rows.len(), main_rows);
     }
 
@@ -5136,12 +5084,12 @@ mod tests {
         let env = Env::new(true, 1.0);
         let mut state = ShellState::default();
         state.cloud.auto = false;
-        crate::cloud::request_cloud_panel("_general", "chat-42");
+        crate::cloud::request_cloud_panel("ws-harness", "chat-42");
         let mut rt = Runtime::new(state, shell_view, (1280.0, 900.0), env);
         rt.update(|s, tx| {
             shell_poll(s, 0.0, tx);
         });
-        assert_eq!(rt.state.cloud.workspace_id, "_general");
+        assert_eq!(rt.state.cloud.workspace_id, "ws-harness");
         assert_eq!(rt.state.cloud.chat_id, "chat-42");
         assert_eq!(rt.state.canvas.rail, RailTab::Cloud);
     }
@@ -5889,7 +5837,7 @@ mod tests {
             workspace: crate::chats::ChatWorkspace {
                 id: "ws-solo".to_string(),
                 name: "Solo".to_string(),
-                kind: "project".to_string(),
+                harness: false,
                 path: "C:/solo".to_string(),
                 chat_count: 0,
                 exists: true,

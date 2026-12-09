@@ -17,6 +17,7 @@ mod memory;
 mod migrate;
 pub mod rollout;
 mod schedules;
+pub mod shells;
 mod workspaces;
 pub use agents::{AgentRecord, AgentStore};
 pub use canvas::CanvasStore;
@@ -30,6 +31,9 @@ pub use memory::{
 };
 pub use schedules::{
     ScheduleRecord, ScheduleStore, parse_time as parse_schedule_time, record_json as schedule_json,
+};
+pub use shells::{
+    SHELL_DIR, SHELL_EXITED_LIMIT, SHELL_RETENTION_MS, ShellRecord, ShellStore, new_shell_id,
 };
 pub use workspaces::{
     DFD_FOLDER, DFD_WORKSPACE_ID, DFD_WORKSPACE_NAME, HARNESS_WORKSPACE_ID, HARNESS_WORKSPACE_NAME,

@@ -40,6 +40,9 @@ unicode-segmentation = "1"
 uuid.workspace = true
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 pretty_assertions = "1.4.1"
 tempfile = "3"

@@ -42,6 +42,30 @@ pub struct SpawnedProcess {
     pub pid: u32,
 }
 
+/// Fully-resolved spawn description (upstream `ShellSelect` output plus
+/// capture plumbing): program + argv, extra environment, an optional
+/// append-only output file, and an optional per-chunk observer.
+#[derive(Clone)]
+pub struct SpawnSpec {
+    pub program: String,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub sink: Option<PathBuf>,
+    pub on_chunk: Option<Arc<dyn Fn(&[u8]) + Send + Sync>>,
+}
+
+impl SpawnSpec {
+    pub fn new(program: impl Into<String>, args: Vec<String>) -> Self {
+        Self {
+            program: program.into(),
+            args,
+            env: Vec::new(),
+            sink: None,
+            on_chunk: None,
+        }
+    }
+}
+
 struct PipesIo {
     child: Mutex<Option<TokioChild>>,
     stdin: AsyncMutex<Option<ChildStdin>>,
@@ -228,7 +252,8 @@ impl ProcessManager {
                 pid: existing.pid,
             });
         }
-        self.spawn_inner(command, workdir, owner, Some(command.to_string()), tty)
+        let spec = crate::shell_select::legacy_bash_spec(command);
+        self.spawn_spec(&spec, command, workdir, owner, Some(command.to_string()), tty)
     }
 
     pub fn spawn_session(
@@ -238,7 +263,21 @@ impl ProcessManager {
         owner: &str,
         tty: bool,
     ) -> Result<SpawnedProcess, String> {
-        self.spawn_inner(command, workdir, owner, None, tty)
+        let spec = crate::shell_select::legacy_bash_spec(command);
+        self.spawn_spec(&spec, command, workdir, owner, None, tty)
+    }
+
+    /// Spawn with a fully-resolved spec (shell/PTY services).
+    pub fn spawn_spec(
+        &self,
+        spec: &SpawnSpec,
+        command: &str,
+        workdir: &Path,
+        owner: &str,
+        name: Option<String>,
+        tty: bool,
+    ) -> Result<SpawnedProcess, String> {
+        self.spawn_inner(spec, command, workdir, owner, name, tty)
     }
 
     fn allocate_id(&self) -> i32 {
@@ -247,6 +286,7 @@ impl ProcessManager {
 
     fn spawn_inner(
         &self,
+        spec: &SpawnSpec,
         command: &str,
         workdir: &Path,
         owner: &str,
@@ -264,9 +304,9 @@ impl ProcessManager {
         let name = name.unwrap_or_else(|| format!("exec-{id}"));
         let output = Arc::new(Mutex::new(HeadTailBuffer::default()));
         let (io, pid, tree) = if tty {
-            self.spawn_pty(command, workdir, owner, output.clone())?
+            self.spawn_pty(spec, workdir, owner, output.clone())?
         } else {
-            self.spawn_pipes(command, workdir, owner, output.clone())?
+            self.spawn_pipes(spec, workdir, owner, output.clone())?
         };
         let io = Box::new(io);
         let managed = Arc::new(ManagedProcess {
@@ -291,7 +331,7 @@ impl ProcessManager {
 
     fn spawn_pipes(
         &self,
-        command: &str,
+        spec: &SpawnSpec,
         workdir: &Path,
         owner: &str,
         output: Arc<Mutex<HeadTailBuffer>>,
@@ -303,10 +343,9 @@ impl ProcessManager {
         ),
         String,
     > {
-        let mut process = Command::new(find_bash());
+        let mut process = Command::new(&spec.program);
         process
-            .args(["--noprofile", "--norc", "-c"])
-            .arg(command)
+            .args(&spec.args)
             .current_dir(workdir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -324,6 +363,9 @@ impl ProcessManager {
         process
             .env("STARK_WORKSPACE", workdir)
             .env("STARK_SESSION_ID", owner);
+        for (key, value) in &spec.env {
+            process.env(key, value);
+        }
 
         let mut child = process
             .spawn()
@@ -365,10 +407,10 @@ impl ProcessManager {
         let stdin = child.stdin.take();
 
         if let Some(stream) = stdout {
-            pump_async(stream, output.clone());
+            pump_async(stream, output.clone(), spec.sink.clone(), spec.on_chunk.clone());
         }
         if let Some(stream) = stderr {
-            pump_async(stream, output);
+            pump_async(stream, output, spec.sink.clone(), spec.on_chunk.clone());
         }
 
         Ok((
@@ -383,7 +425,7 @@ impl ProcessManager {
 
     fn spawn_pty(
         &self,
-        command: &str,
+        spec: &SpawnSpec,
         workdir: &Path,
         owner: &str,
         output: Arc<Mutex<HeadTailBuffer>>,
@@ -398,8 +440,8 @@ impl ProcessManager {
         let pair = native_pty_system()
             .openpty(PtySize::default())
             .map_err(|error| format!("failed to allocate PTY: {error}"))?;
-        let mut builder = CommandBuilder::new(find_bash());
-        builder.args(["--noprofile", "--norc", "-c", command]);
+        let mut builder = CommandBuilder::new(&spec.program);
+        builder.args(&spec.args);
         builder.cwd(workdir);
         // Build a fresh environment: portable-pty's builder otherwise inherits
         // the server process environment, including provider keys.
@@ -407,10 +449,15 @@ impl ProcessManager {
         for (key, value) in stark_sandbox::secrets::env_pairs() {
             builder.env(key, value);
         }
-        builder.env("TERM", "dumb");
+        if !spec.env.iter().any(|(key, _)| key == "TERM") {
+            builder.env("TERM", "xterm-256color");
+        }
         builder.env("STARK_WORKSPACE", workdir.to_string_lossy().as_ref());
         builder.env("STARK_SESSION_ID", owner);
         for (key, value) in stark_sandbox::for_workspace(workdir).env() {
+            builder.env(key, value);
+        }
+        for (key, value) in &spec.env {
             builder.env(key, value);
         }
 
@@ -458,7 +505,7 @@ impl ProcessManager {
             .map_err(|error| format!("failed to write PTY input: {error}"))?;
         let master = pair.master;
         drop(pair.slave);
-        pump_blocking(reader, output);
+        pump_blocking(reader, output, spec.sink.clone(), spec.on_chunk.clone());
 
         Ok((
             ProcessIo::Pty(Box::new(PtyIo {
@@ -720,6 +767,51 @@ impl ProcessManager {
         Ok(())
     }
 
+    /// Resize a PTY (upstream `Pty.update` size). No-op error for pipes.
+    pub fn resize_pty(&self, target: &str, cols: u16, rows: u16) -> Result<(), String> {
+        let process = self.get(target)?;
+        let ProcessIo::Pty(pty) = process.io.as_ref() else {
+            return Err(format!("process '{target}' has no PTY to resize"));
+        };
+        let master = pty._master.lock().unwrap();
+        let Some(master) = master.as_ref() else {
+            return Err(format!("process '{target}' PTY is closed"));
+        };
+        master
+            .resize(PtySize {
+                rows: rows.max(1),
+                cols: cols.max(1),
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|error| format!("failed to resize PTY: {error}"))
+    }
+
+    /// Graceful SIGTERM to the process group (Unix). Returns false when the
+    /// platform or process cannot be signaled gracefully (Windows job
+    /// termination is the fallback in `kill`).
+    pub fn signal_term(&self, target: &str) -> bool {
+        let Ok(process) = self.get(target) else {
+            return false;
+        };
+        #[cfg(unix)]
+        {
+            if process.pid > 0 {
+                let rc = unsafe { libc::kill(-(process.pid as i32), libc::SIGTERM) };
+                if rc == 0 {
+                    return true;
+                }
+                let rc = unsafe { libc::kill(process.pid as i32, libc::SIGTERM) };
+                return rc == 0;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = &process;
+        }
+        false
+    }
+
     pub async fn send(
         &self,
         target: &str,
@@ -747,31 +839,74 @@ impl ProcessManager {
     }
 }
 
-fn pump_async<R>(mut reader: R, output: Arc<Mutex<HeadTailBuffer>>)
-where
+fn open_sink(path: &Path) -> Option<std::fs::File> {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .ok()
+}
+
+fn pump_async<R>(
+    mut reader: R,
+    output: Arc<Mutex<HeadTailBuffer>>,
+    sink: Option<PathBuf>,
+    on_chunk: Option<Arc<dyn Fn(&[u8]) + Send + Sync>>,
+) where
     R: AsyncRead + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
+        let mut file = sink.as_deref().and_then(open_sink);
         let mut buffer = [0u8; 4096];
         loop {
             match reader.read(&mut buffer).await {
                 Ok(0) | Err(_) => break,
-                Ok(count) => output.lock().unwrap().push_chunk(&buffer[..count]),
+                Ok(count) => {
+                    let chunk = &buffer[..count];
+                    if let Some(file) = file.as_mut() {
+                        use std::io::Write as _;
+                        let _ = file.write_all(chunk);
+                        let _ = file.flush();
+                    }
+                    output.lock().unwrap().push_chunk(chunk);
+                    if let Some(on_chunk) = &on_chunk {
+                        on_chunk(chunk);
+                    }
+                }
             }
         }
     });
 }
 
-fn pump_blocking<R>(mut reader: R, output: Arc<Mutex<HeadTailBuffer>>)
-where
+fn pump_blocking<R>(
+    mut reader: R,
+    output: Arc<Mutex<HeadTailBuffer>>,
+    sink: Option<PathBuf>,
+    on_chunk: Option<Arc<dyn Fn(&[u8]) + Send + Sync>>,
+) where
     R: Read + Send + 'static,
 {
     std::thread::spawn(move || {
+        let mut file = sink.as_deref().and_then(open_sink);
         let mut buffer = [0u8; 4096];
         loop {
             match reader.read(&mut buffer) {
                 Ok(0) | Err(_) => break,
-                Ok(count) => output.lock().unwrap().push_chunk(&buffer[..count]),
+                Ok(count) => {
+                    let chunk = &buffer[..count];
+                    if let Some(file) = file.as_mut() {
+                        use std::io::Write as _;
+                        let _ = file.write_all(chunk);
+                        let _ = file.flush();
+                    }
+                    output.lock().unwrap().push_chunk(chunk);
+                    if let Some(on_chunk) = &on_chunk {
+                        on_chunk(chunk);
+                    }
+                }
             }
         }
     });
@@ -789,7 +924,7 @@ fn monitor(process: Arc<ManagedProcess>) {
     });
 }
 
-fn find_bash() -> PathBuf {
+pub(crate) fn find_bash() -> PathBuf {
     if let Ok(path) = std::env::var("STARK_BASH")
         && Path::new(&path).is_file()
     {

@@ -20,7 +20,9 @@ use std::borrow::Cow;
 
 use rune::{col, row, text, AppSpec, Cx, El, GrowthSpec, ScrollFade, ScrollSpec, TextEdit};
 use rune_kit::{ScrollBar, ScrollBarStyle};
-use stark_kit::transcript::{TranscriptRow, ESTIMATED_ROW_H};
+#[cfg(any(test, feature = "rune-snap"))]
+use stark_kit::transcript::TranscriptRow;
+use stark_kit::transcript::ESTIMATED_ROW_H;
 
 use crate::chats::{ChatAttachment, ChatMsgRow};
 use crate::stream_accum::{
@@ -462,7 +464,7 @@ impl ModelOption {
 /// whether a result landed (so the shell commits the new dropup).
 pub fn poll_models_state(s: &mut RuneTranscriptState, clock: f64) -> bool {
     let mut changed = false;
-    let (msgs, _) = crate::rooms::drain_results(&mut s.models_inbox);
+    let (msgs, _) = crate::transport::drain_results(&mut s.models_inbox);
     for msg in msgs {
         if let Ok(models) = msg {
             if s.models != models {
@@ -524,7 +526,7 @@ pub fn poll_provider_state(s: &mut RuneTranscriptState, clock: f64) -> bool {
         s.provider.last_try = f64::NEG_INFINITY;
         changed = true;
     }
-    let (msgs, _) = crate::rooms::drain_results(&mut s.provider.inbox);
+    let (msgs, _) = crate::transport::drain_results(&mut s.provider.inbox);
     for msg in msgs {
         if let Ok(next) = msg {
             if s.provider.label != next.label || s.provider.warn != next.warn {
@@ -1595,6 +1597,8 @@ impl RuneTranscriptState {
     }
 
     /// Stress scene: 10k rows for the virtualization parity check.
+    /// Snap/test fixture only.
+    #[cfg(any(test, feature = "rune-snap"))]
     pub fn stress() -> Self {
         let mut rows = Vec::with_capacity(10_000);
         for i in 0..10_000 {
@@ -1907,6 +1911,7 @@ impl RuneTranscriptState {
         state
     }
 
+    #[cfg(any(test, feature = "rune-snap"))]
     pub fn transcript_rows(&self) -> Vec<TranscriptRow> {
         use stark_kit::Role;
         self.rows
@@ -8506,6 +8511,7 @@ pub fn voice_overlay<S: TranscriptHost + 'static>(s: &RuneTranscriptState, which
 }
 
 #[cfg(any(test, feature = "rune-snap"))]
+#[allow(dead_code)]
 fn init_screenshot() -> RuneTranscriptState {
     RuneTranscriptState::screenshot()
 }
@@ -8845,8 +8851,9 @@ pub fn spec() -> AppSpec<RuneTranscriptState> {
         let w = realize(&rows, 0.0, 720.0, OVERSCAN);
         w.start == 0 && w.end == rows.len()
     });
+    type SceneFn = fn(&mut RuneTranscriptState);
     #[cfg(any(test, feature = "rune-snap"))]
-    let scenes: &[(&str, fn(&mut RuneTranscriptState))] = &[
+    let scenes: &[(&str, SceneFn)] = &[
         ("screenshot", apply_screenshot),
         ("stress", apply_stress),
         ("settings", apply_settings),
@@ -8855,7 +8862,7 @@ pub fn spec() -> AppSpec<RuneTranscriptState> {
         ("ask", apply_ask),
     ];
     #[cfg(not(any(test, feature = "rune-snap")))]
-    let scenes: &[(&str, fn(&mut RuneTranscriptState))] = &[];
+    let scenes: &[(&str, SceneFn)] = &[];
     AppSpec {
         scenes,
         poll: Some(drain_run_inbox),

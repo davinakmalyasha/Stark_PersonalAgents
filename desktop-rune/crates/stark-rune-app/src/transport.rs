@@ -143,6 +143,28 @@ impl SseDecoder {
     }
 }
 
+/// Drain a worker-result inbox (`Result<T, String>` channel), reporting
+/// whether the sender died. Shared by every poll surface (models, notes,
+/// projects, agents, ask). Moved here from the deleted `rooms` module.
+pub fn drain_results<T>(
+    inbox: &mut Option<std::sync::mpsc::Receiver<Result<T, String>>>,
+) -> (Vec<Result<T, String>>, bool) {
+    let mut out = Vec::new();
+    while let Some(msg) = inbox.as_ref().and_then(|rx| rx.try_recv().ok()) {
+        out.push(msg);
+    }
+    let dead = inbox.as_ref().is_some_and(|rx| {
+        matches!(
+            rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        )
+    });
+    if dead {
+        *inbox = None;
+    }
+    (out, dead)
+}
+
 /// Blocking `GET` returning a JSON body. Used for status endpoints
 /// (`/api/runs/active`, `/api/cloud/status`). Native only.
 #[cfg(not(target_arch = "wasm32"))]

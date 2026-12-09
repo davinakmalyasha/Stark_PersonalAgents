@@ -39,7 +39,6 @@ const DURABLE: &[&str] = &[
     ".deep_agents/AGENTS.md",
     ".deep_agents/AGENTS.override.md",
     ".deep_agents/dfd_clients.json",
-    ".deep_agents/house_state.json",
 ];
 
 /// Deliberately not portable. Listed in the manifest so an operator can audit
@@ -566,7 +565,6 @@ mod tests {
             (".deep_agents/tasks/task_chat.json", "{\"plan\":[]}"),
             (".deep_agents/skills/review/SKILL.md", "review skill"),
             (".deep_agents/dfd_clients.json", "[]"),
-            (".deep_agents/house_state.json", "{}"),
             (".deep_agents/groups/demo/PROJECT.md", "group"),
             (
                 ".deep_agents/rollouts/2025/05/07/rollout-2025-05-07T00-00-00-chat-1.jsonl",
@@ -597,7 +595,6 @@ mod tests {
             ".deep_agents/tasks/task_chat.json",
             ".deep_agents/skills/review/SKILL.md",
             ".deep_agents/dfd_clients.json",
-            ".deep_agents/house_state.json",
             ".deep_agents/schedules.db",
             ".deep_agents/groups/demo/PROJECT.md",
             ".deep_agents/rollouts/2025/05/07/rollout-2025-05-07T00-00-00-chat-1.jsonl",

@@ -422,13 +422,13 @@ fn spawn_poll(host: String, port: u16, tx: std::sync::mpsc::Sender<Result<Vec<As
 /// on a background card mounts its compact panel without opening the card.
 pub fn poll_ask_state(s: &mut RuneTranscriptState, clock: f64) -> bool {
     let mut changed = false;
-    let (polls, poll_dead) = crate::rooms::drain_results(&mut s.ask.poll_inbox);
+    let (polls, poll_dead) = crate::transport::drain_results(&mut s.ask.poll_inbox);
     // Poll failures are silent, like `fetchPendingQuestions`' catch.
     for batches in polls.into_iter().flatten() {
         s.ask.adopt(batches);
         changed = true;
     }
-    let (submits, submit_dead) = crate::rooms::drain_results(&mut s.ask.submit_inbox);
+    let (submits, submit_dead) = crate::transport::drain_results(&mut s.ask.submit_inbox);
     for msg in submits {
         s.ask.submitting = false;
         match msg {

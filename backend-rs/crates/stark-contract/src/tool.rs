@@ -160,10 +160,10 @@ mod tests {
         let file = ToolSpecFile::load(fixture()).expect("tool contract");
 
         assert_eq!(file.contract_version, 10);
-        assert_eq!(file.tool_count, 49);
-        assert_eq!(file.tools.len(), 49);
+        assert_eq!(file.tool_count, 44);
+        assert_eq!(file.tools.len(), 44);
         assert_eq!(file.scope_map.len(), 8);
-        assert_eq!(file.exposed_tools().count(), 47);
+        assert_eq!(file.exposed_tools().count(), 42);
 
         let hidden: BTreeSet<&str> = file
             .tools
@@ -186,7 +186,7 @@ mod tests {
         assert_eq!(file.scope_map["developer"].len(), 16);
         assert!(file.scope_map["developer"].contains(&"execute".to_string()));
         assert_eq!(file.scope_map["general"].len(), 18);
-        assert_eq!(file.scope_map["house"].len(), 12);
+        assert_eq!(file.scope_map["house"].len(), 7);
         assert_eq!(file.scope_map["dfd"].len(), 9);
         assert_eq!(file.scope_map["orchestrator"].len(), 16);
         assert_eq!(file.scope_map["devops"].len(), 7);

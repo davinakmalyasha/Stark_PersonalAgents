@@ -18,10 +18,6 @@ use crate::command_palette::{
 };
 use crate::find::{FindHost, FindState};
 use crate::projects::{poll_projects_state, ProjectsHost};
-use crate::rooms::{
-    drain_results, house_view, memory_view, poll_memory_detail, refresh_house, refresh_memory,
-    HouseHost, HouseState, MemoryHost, MemoryState,
-};
 use crate::rune_canvas::{canvas_body, chats_panel, CanvasHost, CanvasState, RailTab, RAIL_W};
 use crate::rune_transcript::{
     drain_run_inbox, home_transcript_body, RuneTranscriptState, Thread, TranscriptHost,
@@ -222,7 +218,7 @@ fn rail_icon(tab: RailTab, size: f32, color: rune::Color) -> Shape {
         RailTab::Cloud => icon_cloud(size, color),
         // Not in the reference UI's rail (single-page: chats, projects, cloud only);
         // mapped for completeness if a panel reuses the helper.
-        RailTab::Agents | RailTab::Memory | RailTab::House => icon_home(size, color),
+        RailTab::Agents => icon_home(size, color),
     }
 }
 
@@ -291,8 +287,6 @@ pub struct ShellState {
     pub personal: RuneTranscriptState,
     pub canvas: CanvasState,
     pub cloud: CloudState,
-    pub house: HouseState,
-    pub memory: MemoryState,
     /// Live chat list + open-tab snapshot (sidebar, cards, history).
     pub chats: crate::chats::ChatsState,
     /// Global Settings modal; it lives above every chat.
@@ -361,8 +355,6 @@ impl Default for ShellState {
             personal,
             canvas: CanvasState::new_empty(),
             cloud: CloudState::default(),
-            house: HouseState::default(),
-            memory: MemoryState::default(),
             chats: crate::chats::ChatsState::default(),
             settings: crate::settings::SettingsState::default(),
             palette: CommandPaletteState::default(),
@@ -437,18 +429,6 @@ impl CanvasHost for ShellState {
 
     fn chats_mut(&mut self) -> Option<&mut crate::chats::ChatsState> {
         Some(&mut self.chats)
-    }
-}
-
-impl HouseHost for ShellState {
-    fn house_mut(&mut self) -> &mut HouseState {
-        &mut self.house
-    }
-}
-
-impl MemoryHost for ShellState {
-    fn memory_mut(&mut self) -> &mut MemoryState {
-        &mut self.memory
     }
 }
 
@@ -640,24 +620,6 @@ impl PaletteHost for ShellState {
             )
             .subtitle("Hand off the active chat to the VPS")
             .keywords("cloud send handoff upload vps remote"),
-            PaletteEntry::new(
-                "command:rail-memory",
-                "Memory",
-                "Actions",
-                PaletteIcon::Memory,
-                PaletteAction::OpenRail(RailTab::Memory),
-            )
-            .subtitle("Switch the side panel to project memory")
-            .keywords("remember recall"),
-            PaletteEntry::new(
-                "command:rail-house",
-                "House",
-                "Actions",
-                PaletteIcon::House,
-                PaletteAction::OpenRail(RailTab::House),
-            )
-            .subtitle("Switch the side panel to House records")
-            .keywords("home records"),
             PaletteEntry::new(
                 "command:next-session",
                 "Next session",
@@ -1558,12 +1520,6 @@ fn side_panel(s: &ShellState, width: f32) -> El {
         }
         RailTab::Cloud => {
             panel = panel.child(cloud_view::<ShellState>(&s.cloud));
-        }
-        RailTab::Memory => {
-            panel = panel.child(memory_view::<ShellState>(&s.memory));
-        }
-        RailTab::House => {
-            panel = panel.child(house_view::<ShellState>(&s.house));
         }
     }
     panel
@@ -2746,8 +2702,6 @@ pub fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
         changed = true;
     }
     changed |= s.canvas.voice.drain(1.0 / 60.0);
-    changed |= poll_house(s, clock);
-    changed |= poll_memory(s, clock);
     changed |= poll_projects(s, clock);
     changed |= crate::agents::poll_agents_state(&mut s.canvas.agents, clock);
     changed |= crate::settings::poll_settings(&mut s.settings);
@@ -2826,8 +2780,6 @@ pub fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
             .threads
             .values()
             .any(|t| t.provider.loading || t.models_loading)
-        || s.house.loading
-        || s.memory.loading
         || s.cloud.loading
         || s.cloud.board_loading
         || s.canvas.projects.loading
@@ -3412,58 +3364,6 @@ fn poll_ui_state(s: &mut ShellState, clock: f64) -> bool {
     }
 }
 
-/// Drain the house inbox; auto-refresh at most every 15s.
-fn poll_house(s: &mut ShellState, clock: f64) -> bool {
-    let (msgs, _) = drain_results(&mut s.house.inbox);
-    let mut changed = false;
-    for msg in msgs {
-        match msg {
-            Ok(snap) => {
-                s.house.rooms = snap.rooms;
-                s.house.devices = snap.devices;
-                s.house.error = None;
-                s.house.last_ok = clock;
-            }
-            Err(message) => {
-                s.house.error = Some(message);
-            }
-        }
-        s.house.loading = false;
-        changed = true;
-    }
-    if s.house.auto && !s.house.loading && clock - s.house.last_ok > 15.0 {
-        refresh_house(&mut s.house);
-        changed = true;
-    }
-    changed
-}
-
-/// Drain the memory inbox; auto-refresh at most every 15s.
-fn poll_memory(s: &mut ShellState, clock: f64) -> bool {
-    let (msgs, _) = drain_results(&mut s.memory.inbox);
-    let mut changed = false;
-    for msg in msgs {
-        match msg {
-            Ok(workspaces) => {
-                s.memory.workspaces = workspaces;
-                s.memory.error = None;
-                s.memory.last_ok = clock;
-            }
-            Err(message) => {
-                s.memory.error = Some(message);
-            }
-        }
-        s.memory.loading = false;
-        changed = true;
-    }
-    if s.memory.auto && !s.memory.loading && clock - s.memory.last_ok > 15.0 {
-        refresh_memory(&mut s.memory);
-        changed = true;
-    }
-    changed |= poll_memory_detail(&mut s.memory);
-    changed
-}
-
 /// Drain the projects rail inbox; auto-refresh at most every 15s. Shared
 /// with the board via [`poll_projects_state`] — one drain path everywhere.
 fn poll_projects(s: &mut ShellState, clock: f64) -> bool {
@@ -3789,8 +3689,6 @@ fn apply_server(s: &mut ShellState, profile: &crate::servers::ServerProfile) {
     s.settings.host = host.clone();
     s.settings.port = port;
     s.cloud = crate::cloud::CloudState::default();
-    s.house = crate::rooms::HouseState::default();
-    s.memory = crate::rooms::MemoryState::default();
     s.canvas.projects.host = host.clone();
     s.canvas.projects.port = port;
     s.canvas.projects.group.host = host.clone();
@@ -4225,10 +4123,6 @@ fn apply_ask(s: &mut ShellState) {
     s.canvas.sessions.sheet = Some(id);
 }
 
-fn apply_panel_memory(s: &mut ShellState) {
-    s.canvas.rail = RailTab::Memory;
-}
-
 /// Parity pose for the composer's live voice dot: the mic is reported live
 /// and the breathing tracks are seeded at the keyframe's peak.
 fn apply_voice(s: &mut ShellState) {
@@ -4303,7 +4197,6 @@ pub fn shell_spec() -> AppSpec<ShellState> {
         ("servers", apply_servers),
         ("cloud", apply_panel_cloud),
         ("cloud-empty", apply_panel_cloud_empty),
-        ("memory", apply_panel_memory),
         // Compatibility aliases: everything lands on the one page.
         ("coding", apply_home),
         ("personal", apply_home),
@@ -4605,10 +4498,12 @@ mod tests {
     #[test]
     fn single_page_mounts_tabs_rail_panel_and_canvas() {
         let env = Env::new(true, 1.0);
-        let mut shell = ShellState::default();
         // Seed the fixture scene explicitly: production `Default` boots
         // empty (no demo tabs), tests that need tabs opt in.
-        shell.canvas = CanvasState::map();
+        let mut shell = ShellState {
+            canvas: CanvasState::map(),
+            ..ShellState::default()
+        };
         shell.canvas.seed_sessions();
         let mut rt = Runtime::new(shell, shell_view, (1280.0, 900.0), env);
         rt.frame(0.0);
@@ -4656,8 +4551,10 @@ mod tests {
     }
 
     fn seeded_shell() -> ShellState {
-        let mut shell = ShellState::default();
-        shell.canvas = CanvasState::map();
+        let mut shell = ShellState {
+            canvas: CanvasState::map(),
+            ..ShellState::default()
+        };
         shell.canvas.seed_sessions();
         shell
     }
@@ -5329,108 +5226,6 @@ mod tests {
         assert_eq!(profile.token, "cloud-token");
         assert!(rt.state.pending_cloud_open.is_none());
         crate::transport::set_remote_backend(false);
-    }
-
-    #[test]
-    fn house_and_memory_rooms_load_from_mock() {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-        fn serve_once(body: &'static str) -> u16 {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let port = listener.local_addr().unwrap().port();
-            std::thread::spawn(move || {
-                let (mut sock, _) = listener.accept().unwrap();
-                let mut buf = [0u8; 4096];
-                let mut raw = Vec::new();
-                loop {
-                    let n = sock.read(&mut buf).unwrap();
-                    raw.extend_from_slice(&buf[..n]);
-                    if raw.windows(4).any(|w| w == b"\r\n\r\n") {
-                        break;
-                    }
-                }
-                sock.write_all(
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    )
-                    .as_bytes(),
-                )
-                .unwrap();
-            });
-            port
-        }
-        let house_port = serve_once(
-            r#"{"rooms":[{"id":"living","name":"Living Room"}],"devices":[{"id":"blind-living","name":"Window Blinds","roomId":"living","type":"blinds","state":{"position":1},"capabilities":[],"isOnline":true}]}"#,
-        );
-        let mem_port = serve_once(
-            r#"{"workspaces":[{"id":"_general","name":"General","status":{"entryCount":7}}]}"#,
-        );
-        let env = Env::new(true, 1.0);
-        let mut state = ShellState::default();
-        state.house.host = "127.0.0.1".to_string();
-        state.house.port = house_port;
-        state.house.auto = false;
-        state.memory.host = "127.0.0.1".to_string();
-        state.memory.port = mem_port;
-        state.memory.auto = false;
-        state.canvas.rail = RailTab::House;
-        let mut rt = Runtime::new(state, shell_view, (1280.0, 900.0), env);
-        rt.frame(0.0);
-        assert!(rt.find("house-board").is_some());
-        // Refresh from the House tab, then drain via shell poll through
-        // `rt.update` (the AppHandle path): external data enters the frame
-        // The same way in tests and in the window.
-        let (x, y) = rt.find("house-refresh").unwrap();
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(0.0);
-        let mut waited = 0;
-        while rt.state.house.devices.is_empty() && waited < 500 {
-            rt.update(|s, tx| {
-                shell_poll(s, 0.0, tx);
-            });
-            rt.frame(0.0);
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            waited += 1;
-        }
-        assert_eq!(rt.state.house.devices.len(), 1);
-        assert_eq!(rt.state.house.devices[0].state_line, "100%");
-        rt.frame(0.0);
-        assert!(rt.find("house-dev-blind-living-name").is_some());
-        // Memory panel loads its board the same way (the rail mirrors the reference UI:
-        // chats/projects/cloud only, so switch the panel directly).
-        rt.update(|s, _| {
-            s.canvas.rail = RailTab::Memory;
-        });
-        // Settle frames after the route switch before tapping: hit-testing
-        // lags one commit in stepped headless frames (real windows run
-        // continuously, so hits are always fresh there).
-        for _ in 0..5 {
-            rt.frame(1.0 / 60.0);
-        }
-        let (x, y) = rt.find("memory-refresh").unwrap();
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(0.0);
-        let mut waited = 0;
-        while rt.state.memory.workspaces.is_empty() && waited < 500 {
-            rt.update(|s, tx| {
-                shell_poll(s, 0.0, tx);
-            });
-            rt.frame(0.0);
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            waited += 1;
-        }
-        assert_eq!(
-            rt.state.memory.workspaces.len(),
-            1,
-            "memory error: {:?}",
-            rt.state.memory.error
-        );
-        assert_eq!(rt.state.memory.workspaces[0].entries, 7);
-        rt.frame(0.0);
-        assert!(rt.find("memory-ws-_general-name").is_some());
     }
 
     #[test]

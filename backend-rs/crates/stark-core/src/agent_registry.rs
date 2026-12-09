@@ -1494,7 +1494,7 @@ mod tests {
                 .tools
                 .as_ref()
                 .unwrap()
-                .contains(&"house_get_state".to_string())
+                .contains(&"personal_os".to_string())
         );
         assert!(!house.tools.as_ref().unwrap().contains(&"edit".to_string()));
     }

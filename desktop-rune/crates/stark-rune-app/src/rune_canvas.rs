@@ -69,15 +69,12 @@ fn split_chat_key(key: &str) -> Option<(String, String)> {
 /// Side panel tab (the icon rail). One page: the panel switches, the canvas
 /// stays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[allow(dead_code)] // Agents/Memory/House remain panel states, not rail tabs
 pub enum RailTab {
     #[default]
     Chats,
     Agents,
     Group,
     Cloud,
-    Memory,
-    House,
 }
 
 impl RailTab {
@@ -87,8 +84,6 @@ impl RailTab {
             RailTab::Agents => "Agents",
             RailTab::Group => "Group chats",
             RailTab::Cloud => "Cloud",
-            RailTab::Memory => "Memory",
-            RailTab::House => "House",
         }
     }
 }
@@ -6333,6 +6328,7 @@ pub fn chats_panel<S: CanvasHost + 'static>(s: &CanvasState) -> El {
 }
 
 #[cfg(any(test, feature = "rune-snap"))]
+#[allow(dead_code)]
 fn init_map() -> CanvasState {
     CanvasState::map()
 }

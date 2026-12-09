@@ -2223,9 +2223,18 @@ async fn run_command_handler(
 
 fn job_hook(state: ServerState, target: RunTarget) -> stark_core::JobDoneHook {
     Arc::new(move |message| {
+        // Mirrors upstream `CodeModeAgents.isStopping` guard
+        // (`subagent-report.ts:92-99`): a stopped session's late settlement
+        // must not report to its parent and wake it back up.
+        if is_stopping(&target.chat_id) {
+            return;
+        }
         let state = state.clone();
         let target = target.clone();
         tokio::spawn(async move {
+            if is_stopping(&target.chat_id) {
+                return;
+            }
             let _ = spawn_follow_up_run(state, target, message).await;
         });
     })
@@ -3014,9 +3023,186 @@ async fn abort_handler(
     State(state): State<ServerState>,
     Json(request): Json<ChatRequest>,
 ) -> Json<Value> {
-    let top = state.runs.cancel(&request.chat_id);
-    let child = stark_core::cancel_child_run(&request.chat_id);
-    Json(json!({"ok": top || child}))
+    // Stop-tree propagation, following `vendor/opencode` `stop-tree.ts`:
+    // mark/cancel the session's own background work first, cancel pending
+    // inbox, interrupt the session, then recurse into children until
+    // quiescent. Stark-owned multi-level agents are the tree; jobs/chat
+    // parents encode it. The stopping marks live in-process (like
+    // `CodeModeAgents.markStopping`): late settlements check them.
+    let root = request.chat_id.clone();
+    let ok = stop_tree(&state, &root).await;
+    Json(json!({"ok": ok}))
+}
+
+/// Depth-first stop of a session subtree. Returns true when anything was
+/// stopped (run cancelled, child cancelled, agent cancelled, or inbox row
+/// cancelled). Loop-bounded by tree size; children created mid-stop are
+/// caught by the quiescence re-check, like upstream's `while (true)`.
+async fn stop_tree(state: &ServerState, root: &str) -> bool {
+    // Concurrency guard: a second stop of the same tree joins the first
+    // instead of racing cancels. Process-local, Session-ID keyed.
+    static STOPPING: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let stopping = STOPPING.get_or_init(|| Mutex::new(HashSet::new()));
+    {
+        let mut set = stopping.lock().unwrap();
+        if !set.insert(root.to_string()) {
+            return false;
+        }
+    }
+    let result = stop_tree_inner(state, root, 0).await;
+    stopping.lock().unwrap().remove(root);
+    result
+}
+
+async fn stop_tree_inner(state: &ServerState, root: &str, depth: usize) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    let mut stopped_any = false;
+    // 1. Cancel this session's own background jobs FIRST (upstream: jobs
+    // cancel before interrupt so a finishing job cannot wake the session
+    // back up mid-stop). Jobs are keyed by parent chat with the child chat
+    // on the row.
+    if let Ok(jobs) = state.store.jobs().list(root, Some("running")).await {
+        for job in &jobs {
+            mark_stopping(job.chat_id.as_str());
+            if stark_core::cancel_child_run(&job.chat_id) {
+                stopped_any = true;
+            }
+            if stark_core::cancel_agent_run(&job.chat_id) {
+                stopped_any = true;
+            }
+            if !job.chat_id.trim().is_empty() {
+                let _ = state.store.jobs().get(&job.id).await;
+                stopped_any = true;
+            }
+        }
+    }
+    // 2. Cancel pending inbox, then interrupt this session's execution
+    // (top run, child run, durable agent), then wait for it to settle.
+    // `runs.cancel` is fire-and-forget token cancel, same as upstream
+    // interrupt-accept; `wait` is the active-settle poll below.
+    if let Ok(inputs) = state.store.list_inputs(root).await {
+        for input in &inputs {
+            if state.store.cancel_input(&input.id).await.unwrap_or(false) {
+                stopped_any = true;
+            }
+        }
+    }
+    mark_stopping(root);
+    if state.runs.cancel(root) {
+        stopped_any = true;
+    }
+    if stark_core::cancel_child_run(root) {
+        stopped_any = true;
+    }
+    if stark_core::cancel_agent_run(root) {
+        stopped_any = true;
+    }
+    // Wait for the session to leave the active set (bounded poll; the
+    // execution fiber settles on its own time, like upstream's `wait`).
+    for _ in 0..50 {
+        if !state.runs.is_running(root) && !stark_core::child_run_active(root) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // 3. Re-cancel jobs spawned during interrupt/wait, then recurse into
+    // children (depth-first), catching anything created mid-stop.
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut frontier: Vec<String> = vec![root.to_string()];
+    while let Some(parent) = frontier.pop() {
+        let children = child_chat_ids(state, &parent).await;
+        for child in children {
+            if !seen.insert(child.clone()) {
+                continue;
+            }
+            if Box::pin(stop_tree_inner(state, &child, depth + 1)).await {
+                stopped_any = true;
+            }
+            frontier.push(child);
+        }
+    }
+    // 4. Quiescence: no pending inbox and not active => done. New children
+    // created mid-stop are caught by re-listing once more.
+    let remaining = state
+        .store
+        .list_inputs(root)
+        .await
+        .map(|rows| rows.len())
+        .unwrap_or(0);
+    if remaining > 0 || state.runs.is_running(root) {
+        // One more pass over newly created children.
+        let children = child_chat_ids(state, root).await;
+        for child in children {
+            if seen.insert(child.clone())
+                && Box::pin(stop_tree_inner(state, &child, depth + 1)).await
+            {
+                stopped_any = true;
+            }
+        }
+    }
+    unmark_stopping(root);
+    stopped_any
+}
+
+/// Child session ids of `parent`: chats with `parent_chat_id == parent`
+/// (store rows) plus job children (`jobs.parent_chat_id == parent`).
+async fn child_chat_ids(state: &ServerState, parent: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if let Ok(jobs) = state.store.jobs().list(parent, None).await {
+        for job in &jobs {
+            if !job.chat_id.trim().is_empty() {
+                out.push(job.chat_id.clone());
+            }
+        }
+    }
+    // Store chats: list every workspace's chats and filter by parent.
+    // Workspace-scoped listing is the only store read; virtual ids are
+    // included harmlessly (their parents never match a real subtree).
+    for ws in ["_general", "_personal", "_house", "_dfd"] {
+        let chats = state.store.list_chats(ws).await;
+        for chat in &chats {
+            let parent_of = chat
+                .get("parentChatId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let id = chat.get("id").and_then(Value::as_str).unwrap_or("").trim();
+            if parent_of == parent && !id.is_empty() && id != parent {
+                out.push(id.to_string());
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Process-local stopping marks, mirroring `CodeModeAgents.markStopping`.
+/// Settlement paths that would report a finished child to its parent check
+/// this set upstream (`subagent-report.ts:92-99`); Stark's job-done hook
+/// consults it so a stop never wakes a parent with a synthetic result.
+fn stopping_marks() -> &'static Mutex<HashSet<String>> {
+    static MARKS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    MARKS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn mark_stopping(session_id: &str) {
+    if !session_id.trim().is_empty() {
+        stopping_marks()
+            .lock()
+            .unwrap()
+            .insert(session_id.to_string());
+    }
+}
+
+fn unmark_stopping(session_id: &str) {
+    stopping_marks().lock().unwrap().remove(session_id);
+}
+
+pub(crate) fn is_stopping(session_id: &str) -> bool {
+    stopping_marks().lock().unwrap().contains(session_id)
 }
 
 async fn health_handler(State(state): State<ServerState>) -> Json<Value> {

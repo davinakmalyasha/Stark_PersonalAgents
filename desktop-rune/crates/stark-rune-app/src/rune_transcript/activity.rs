@@ -220,6 +220,40 @@ enum StepView<'a> {
     Tool(&'a LiveToolEvent),
 }
 
+/// Follows `vendor/opencode-rune/crates/session-view/src/subagent_card.rs`.
+/// Client-only derivation: server never writes `Steered`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SubagentState {
+    Running,
+    Done,
+    Failed,
+    /// A later call to the same agent took over while this one's work was
+    /// under way (`calls.rs:62-67`).
+    Steered,
+}
+
+impl SubagentState {
+    /// Fallback derivation (never yields `Steered`): `from_status`.
+    pub(super) fn from_tool_status(status: crate::stream_accum::ToolStatus) -> Self {
+        match status {
+            crate::stream_accum::ToolStatus::Pending | crate::stream_accum::ToolStatus::Running => {
+                SubagentState::Running
+            }
+            crate::stream_accum::ToolStatus::Error => SubagentState::Failed,
+            crate::stream_accum::ToolStatus::Completed => SubagentState::Done,
+        }
+    }
+
+    pub(super) fn word(self) -> &'static str {
+        match self {
+            SubagentState::Running => "Running",
+            SubagentState::Done => "Completed",
+            SubagentState::Failed => "Failed",
+            SubagentState::Steered => "Steered",
+        }
+    }
+}
+
 enum BlockView<'a> {
     Group {
         key: String,
@@ -233,7 +267,32 @@ enum BlockView<'a> {
         event: &'a LiveToolEvent,
         child: Option<&'a crate::stream_accum::ChildRef>,
         index: usize,
+        /// True when a later call to the same child exists in this turn and
+        /// this call is not the newest one for that child (`calls.rs`).
+        steered: bool,
     },
+}
+
+impl<'a> BlockView<'a> {
+    fn child_id(&self) -> String {
+        match self {
+            BlockView::Subagent { event, child, .. } => {
+                if let Some(child) = child {
+                    let id = child.chat_id.trim();
+                    if !id.is_empty() {
+                        return id.to_string();
+                    }
+                }
+                event
+                    .child_session
+                    .clone()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string()
+            }
+            _ => String::new(),
+        }
+    }
 }
 
 fn flush_group<'a>(
@@ -287,6 +346,7 @@ fn fold_turn_runs<'a>(row_key: &str, runs: &'a [TurnRun], is_active: bool) -> Ve
                             event: ev,
                             child: None,
                             index: block_index,
+                            steered: false,
                         });
                         block_index += 1;
                     } else {
@@ -295,6 +355,7 @@ fn fold_turn_runs<'a>(row_key: &str, runs: &'a [TurnRun], is_active: bool) -> Ve
                                 event: ev,
                                 child: Some(child),
                                 index: block_index,
+                                steered: false,
                             });
                             block_index += 1;
                         }
@@ -329,6 +390,34 @@ fn fold_turn_runs<'a>(row_key: &str, runs: &'a [TurnRun], is_active: bool) -> Ve
         }
     }
     flush_group(&mut out, &mut group, &mut group_key);
+    // Steered derivation (client-only, `calls.rs`): a subagent block is
+    // superseded when a later call in this turn names the same child and
+    // this call's own tool status is not `Error` (an error ended it; the
+    // end-time window check upstream decides Done/Failed when the child
+    // observably ended first, which needs live end logs this fold lacks —
+    // the child-truth check in `subagent_row` still wins at render time).
+    let child_ids: Vec<String> = out.iter().map(|block| block.child_id()).collect();
+    for i in 0..out.len() {
+        if child_ids[i].is_empty() {
+            continue;
+        }
+        let mut steered = false;
+        for j in (i + 1)..out.len() {
+            if child_ids[j] == child_ids[i] {
+                if let BlockView::Subagent { event, .. } = &out[i] {
+                    if event.status != crate::stream_accum::ToolStatus::Error {
+                        steered = true;
+                    }
+                }
+                break;
+            }
+        }
+        if steered {
+            if let BlockView::Subagent { steered, .. } = &mut out[i] {
+                *steered = true;
+            }
+        }
+    }
     out
 }
 
@@ -685,9 +774,10 @@ pub(super) fn turn_timeline<S: TranscriptHost + 'static>(
                 event,
                 child,
                 index,
+                steered,
             } => {
-                list = list.child(subagent_row::<S>(
-                    s, which, event, *child, is_active, *index,
+                list = list.child(subagent_row_steered::<S>(
+                    s, which, event, *child, is_active, *index, *steered,
                 ));
             }
         }
@@ -1215,6 +1305,35 @@ fn tool_output(key: &str, output: &str, running: bool) -> El {
 /// a 28 pt line with a 3×10 status bar, the status word in the state's colour,
 /// the agent name in muted text, and the task when one is named. It is not a
 /// bordered card. A clickable row opens the child session.
+fn subagent_state_for(
+    event: &LiveToolEvent,
+    background: bool,
+    child_running: bool,
+    child_failed: bool,
+    child_ended_ok: bool,
+    is_active: bool,
+) -> SubagentState {
+    // Client-only derivation, following `agent_rows::agent_run`:
+    // Running while the child execution runs; the background tool part
+    // completing ("running") never counts as Done. `Steered` is decided at
+    // fold time (later call to the same child) and threaded via `BlockView`;
+    // the row itself only applies priority Running > Failed > Done over
+    // `Run::from_status` fallback.
+    if child_running || background {
+        return SubagentState::Running;
+    }
+    if child_failed
+        || event.status == crate::stream_accum::ToolStatus::Error
+        || event.ok == Some(false)
+    {
+        return SubagentState::Failed;
+    }
+    if child_ended_ok && is_active {
+        return SubagentState::Running;
+    }
+    SubagentState::from_tool_status(event.status)
+}
+
 fn subagent_row<S: TranscriptHost + 'static>(
     s: &S,
     which: Thread,
@@ -1222,6 +1341,19 @@ fn subagent_row<S: TranscriptHost + 'static>(
     child: Option<&crate::stream_accum::ChildRef>,
     is_active: bool,
     index: usize,
+) -> El {
+    subagent_row_steered(s, which, event, child, is_active, index, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn subagent_row_steered<S: TranscriptHost + 'static>(
+    s: &S,
+    which: Thread,
+    event: &LiveToolEvent,
+    child: Option<&crate::stream_accum::ChildRef>,
+    is_active: bool,
+    index: usize,
+    steered: bool,
 ) -> El {
     let (agent, title) = if let Some(child) = child {
         (
@@ -1258,9 +1390,14 @@ fn subagent_row<S: TranscriptHost + 'static>(
     // opencode-rune `subagent_card::State`: Running while the child session
     // runs, not just while the tool call is active. Stark maps that to the
     // parent's `child_runs` (agent store + active run) plus an open drill.
+    // Priority follows `agent_rows`: child liveness wins; the tool part's
+    // own status only seeds the fallback (`FromStatus`).
     let child_id = child
         .map(|c| c.chat_id.as_str())
-        .unwrap_or("")
+        .filter(|id| !id.trim().is_empty())
+        .map(str::to_string)
+        .or_else(|| event.child_session.clone())
+        .unwrap_or_default()
         .trim()
         .to_string();
     let (child_running, child_status) = if child_id.is_empty() {
@@ -1277,15 +1414,38 @@ fn subagent_row<S: TranscriptHost + 'static>(
         .active_subagent
         .as_ref()
         .is_some_and(|d| d.child_id.trim() == child_id && (d.child_running || d.loading));
-    let running = is_active || event.status.is_running() || child_running || drill_running;
-    let failed = event.ok == Some(false) || child_status == "failed" || child_status == "cancelled";
-    let (status, ink) = if failed {
-        ("Failed", home_ink("#fca5a5"))
-    } else if running {
-        ("Running", home_ink("#8b8e97"))
+    // A background subagent tool part completes with `metadata.status ==
+    // "running"` while the child execution continues (`subagent.ts:190-194`,
+    // `events.rs:65-76`): that is `Started`, never `Done`.
+    let background = event.background_status.as_deref() == Some("running");
+    let child_failed = child_status == "failed" || child_status == "cancelled";
+    let child_ended_ok =
+        !child_id.is_empty() && !child_running && !child_status.is_empty() && !child_failed;
+    // Steered: a later call to the same child took over. Derived at fold
+    // time (see `fold_turn_runs`); here we only honour it when the caller
+    // marked this block (`steered` is threaded through `BlockView` below).
+    // Steered wins over the fallback when the fold marked this block and
+    // the child observably did not end failed/ok first (`calls.rs:62-67`):
+    // a failed child stays Failed even when a later call superseded it.
+    let state = if steered && !child_failed {
+        SubagentState::Steered
     } else {
-        ("Completed", home_ink("#86efac"))
+        subagent_state_for(
+            event,
+            background,
+            child_running || drill_running,
+            child_failed,
+            child_ended_ok,
+            is_active,
+        )
     };
+    let (status, ink) = match state {
+        SubagentState::Failed => ("Failed", home_ink("#fca5a5")),
+        SubagentState::Running => ("Running", home_ink("#8b8e97")),
+        SubagentState::Done => ("Completed", home_ink("#86efac")),
+        SubagentState::Steered => ("Steered", home_ink("#fbbf24")),
+    };
+    let _ = state.word();
     let said = [status, name.as_str(), title.as_str()]
         .iter()
         .filter(|word| !word.is_empty())
@@ -1545,12 +1705,14 @@ pub(super) fn project_steps(steps: &[TraceStep]) -> Vec<StreamSegment> {
                         step.tool_name.clone()
                     },
                     args: None,
-                    status: ToolStatus::Done,
+                    status: ToolStatus::Completed,
                     ok: Some(!step.is_error),
                     ms: None,
                     preview: Some(step.content.clone()).filter(|s| !s.trim().is_empty()),
                     agent: Some(step.agent.clone()).filter(|s| !s.is_empty()),
                     children: Vec::new(),
+                    child_session: None,
+                    background_status: None,
                 },
             });
         } else if !step.content.trim().is_empty() {
@@ -1618,12 +1780,14 @@ fn delegation_step_card<S: TranscriptHost + 'static>(
         },
         name: "delegate".to_string(),
         args: None,
-        status: ToolStatus::Done,
+        status: ToolStatus::Completed,
         ok: Some(!step.is_error),
         ms: None,
         preview: None,
         agent: None,
         children: child.iter().cloned().collect(),
+        child_session: None,
+        background_status: None,
     };
     subagent_row::<S>(s, which, &event, child.as_ref(), false, 0)
 }
@@ -2045,12 +2209,14 @@ mod tests {
                 id: id.to_string(),
                 name: name.to_string(),
                 args: None,
-                status: ToolStatus::Done,
+                status: ToolStatus::Completed,
                 ok: Some(true),
                 ms: Some(1),
                 preview: None,
                 agent: None,
                 children: Vec::new(),
+                child_session: None,
+                background_status: None,
             },
         }
     }
@@ -2187,6 +2353,8 @@ mod status_tests {
                 preview: None,
                 agent: None,
                 children: Vec::new(),
+                child_session: None,
+                background_status: None,
             },
         });
         assert_eq!(live_words(&row(acc.clone())), "Waiting for output");

@@ -587,12 +587,63 @@ impl Clone for CanvasState {
 
 impl Default for CanvasState {
     fn default() -> Self {
-        Self::map()
+        Self::new_empty()
     }
 }
 
 impl CanvasState {
-    /// Screenshot scene: the four home cards + one spawn edge.
+    /// Production empty canvas. No demo cards: a fresh account must never
+    /// boot showing the four screenshot cards. (`map()` is snap/test-only.)
+    pub fn new_empty() -> Self {
+        Self {
+            cards: Vec::new(),
+            edges: Vec::new(),
+            press_home: None,
+            press_pan: None,
+            model: "Automatic Fallback".to_string(),
+            edit: rune::TextEdit::new(""),
+            active_id: String::new(),
+            rail: RailTab::Chats,
+            sessions: Sessions::default(),
+            cam: Camera::default(),
+            cam_live: rune::Live::new([0.0, 0.0]),
+            cam_scale_live: rune::Live::new(1.0),
+            grid_live: rune::Live::new([0.0, 0.0]),
+            hover: crate::motion::HoverSet::default(),
+            cam_auto: true,
+            cam_fitted: false,
+            layout_meta: std::collections::HashMap::new(),
+            view_w: MAP_W - MAP_SIDEBAR_W,
+            view_h: MAP_H,
+            projects: crate::projects::ProjectsState::default(),
+            agents: crate::agents::AgentsState::default(),
+            voice: crate::voice::VoiceBus::default(),
+            kind_open: false,
+            add_open: false,
+            add_tab: "chats".to_string(),
+            add_search: rune::TextEdit::new(""),
+            closed: Vec::new(),
+            chat_rows: Vec::new(),
+            workspaces: Vec::new(),
+            open_tabs: Vec::new(),
+            active_tab: String::new(),
+            known_chats: std::collections::HashSet::new(),
+            pending_chat_fetches: Vec::new(),
+            hydrated_chats: std::collections::HashSet::new(),
+            running_tab: None,
+            real: false,
+            manual_cards: std::collections::HashSet::new(),
+            inputs: std::collections::HashMap::new(),
+            card_attachments: std::collections::HashMap::new(),
+            card_attachment_errors: std::collections::HashMap::new(),
+            card_drop: None,
+            card_menu: None,
+        }
+    }
+
+    /// Screenshot scene (snap/test fixtures only): the four home cards + one
+    /// spawn edge. Never a production default.
+    #[cfg(any(test, feature = "rune-snap"))]
     pub fn map() -> Self {
         let mut state = Self {
             cards: vec![
@@ -697,7 +748,9 @@ impl CanvasState {
     /// Seed session tabs from the scene cards (cards predate threads;
     /// threads materialize on open/send). Draft inputs and backing threads
     /// are ensured too, so the always-on home chat card has a live thread for
-    /// whichever card is active.
+    /// whichever card is active. Fixture-only: production boots empty and
+    /// materializes threads on open/send.
+    #[cfg(any(test, feature = "rune-snap"))]
     pub fn seed_sessions(&mut self) {
         let ids: Vec<String> = self.cards.iter().map(|c| c.id.clone()).collect();
         for id in &ids {
@@ -1563,7 +1616,7 @@ impl CanvasState {
                 .card(id)
                 .map(|c| c.title.clone())
                 .unwrap_or_else(|| "New Chat".to_string());
-            let mut thread = crate::rune_transcript::RuneTranscriptState::screenshot();
+            let mut thread = crate::rune_transcript::RuneTranscriptState::new_empty();
             thread.title = title;
             thread.rows = Vec::new();
             thread.live = false;
@@ -6279,6 +6332,7 @@ pub fn chats_panel<S: CanvasHost + 'static>(s: &CanvasState) -> El {
     panel
 }
 
+#[cfg(any(test, feature = "rune-snap"))]
 fn init_map() -> CanvasState {
     CanvasState::map()
 }
@@ -6288,7 +6342,12 @@ pub fn canvas_spec() -> AppSpec<CanvasState> {
         fonts: &[include_bytes!("../assets/InterVariable.ttf")],
         families: ("Inter", "ui-monospace"),
         setup: Some(crate::image_cache::setup::<CanvasState>),
-        ..AppSpec::new("Stark Canvas", (MAP_W, MAP_H), init_map, canvas_view)
+        ..AppSpec::new(
+            "Stark Canvas",
+            (MAP_W, MAP_H),
+            CanvasState::new_empty,
+            canvas_view,
+        )
     }
 }
 

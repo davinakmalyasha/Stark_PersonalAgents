@@ -813,7 +813,7 @@ fn run_cli() {
                 delivery: "steer".to_string(),
             };
             println!("request: {}", req.to_json());
-            let mut state = rune_transcript::RuneTranscriptState::screenshot();
+            let mut state = rune_transcript::RuneTranscriptState::new_empty();
             let statuses = stream::replay(&mut state, &bytes);
             println!("frames: {}", statuses.len());
             println!("live: {}", state.live);

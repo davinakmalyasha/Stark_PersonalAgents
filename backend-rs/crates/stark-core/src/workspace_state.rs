@@ -10,27 +10,12 @@ use std::path::Path;
 
 use stark_store::WorkspaceRegistry;
 
-/// Virtual workspaces exist without a registry record.
-const VIRTUAL: [(&str, &str); 4] = [
-    ("_general", "General"),
-    ("_house", "House"),
-    ("_personal", "Personal"),
-    ("_dfd", "DFD"),
-];
-
 fn escape(value: &str) -> String {
     value
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
-}
-
-fn virtual_name(workspace_id: &str) -> Option<&'static str> {
-    VIRTUAL
-        .iter()
-        .find(|(id, _)| id.eq_ignore_ascii_case(workspace_id))
-        .map(|(_, name)| *name)
 }
 
 /// True when two paths point at the same folder. Worktree runs deliberately
@@ -70,12 +55,13 @@ fn folder_for(record: Option<&stark_store::WorkspaceRecord>, workspace: &Path) -
 /// `workspace(action="list")` when it needs the registry; duplicating every
 /// project in the prompt would grow the cached prefix and leak machine layout.
 pub fn render(harness_root: &Path, workspace_id: &str, workspace: &Path) -> String {
+    let canonical_id = stark_store::canonical_workspace_id(workspace_id);
+    let workspace_id = canonical_id.as_str();
     let registry = WorkspaceRegistry::new(harness_root);
     let record = registry.get(workspace_id);
     let name = record
         .as_ref()
         .map(|record| record.name.clone())
-        .or_else(|| virtual_name(workspace_id).map(str::to_string))
         .or_else(|| {
             workspace
                 .file_name()
@@ -87,14 +73,12 @@ pub fn render(harness_root: &Path, workspace_id: &str, workspace: &Path) -> Stri
         .is_some_and(|record| !record.path.is_empty() && !same_path(workspace, &record.path));
     let status = if worktree {
         "worktree"
-    } else if record.is_none() && virtual_name(workspace_id).is_some() {
-        "virtual"
     } else if workspace.is_dir() {
         "ready"
     } else {
         "missing"
     };
-    let folder = if worktree || (record.is_none() && virtual_name(workspace_id).is_some()) {
+    let folder = if worktree {
         ".".to_string()
     } else {
         folder_for(record.as_ref(), workspace)
@@ -153,12 +137,15 @@ mod tests {
     }
 
     #[test]
-    fn virtual_workspace_uses_its_display_name() {
+    fn harness_workspace_renders_as_main() {
         let dir = tempfile::tempdir().unwrap();
-        let rendered = render(dir.path(), "_general", dir.path());
-        assert!(rendered.contains("name=\"General\""));
-        assert!(rendered.contains("status=\"virtual\""));
-        assert!(rendered.contains("<folder>.</folder>"));
+        WorkspaceRegistry::new(dir.path())
+            .ensure_canonical_projects()
+            .unwrap();
+        let rendered = render(dir.path(), stark_store::HARNESS_WORKSPACE_ID, dir.path());
+        assert!(rendered.contains("name=\"Main\""));
+        assert!(rendered.contains("status=\"ready\""));
+        assert!(!rendered.contains(&dir.path().to_string_lossy().to_string()));
     }
 
     #[test]

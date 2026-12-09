@@ -4881,8 +4881,8 @@ return await tools.read({ file_path: "a.txt" })"#;
             dir.path()
                 .join(".deep_agents")
                 .join("sessions")
-                .join("general")
-                .join("_general")
+                .join("project")
+                .join(stark_store::HARNESS_WORKSPACE_ID)
                 .join("chat.jsonl")
                 .exists()
         );

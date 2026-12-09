@@ -4,7 +4,7 @@
 //! `run_command`:
 //!
 //! - `create`: new folder under `root` (or register an existing `path`)
-//! - `list`: registered folders + virtual General/House/Personal/DFD
+//! - `list`: registered projects (including the canonical Main/DFD)
 //! - `info`: one workspace by id, name, or path
 //! - `remove`: unregister only — files are never deleted
 //!
@@ -20,15 +20,6 @@ use stark_tools::ToolOutcome;
 use crate::RunContext;
 
 const DFD_CLIENTS_DIR: &str = "DFDClientProjects";
-
-/// Virtual workspaces hardcoded in the server (`main.rs` VIRTUAL_WORKSPACES).
-/// Never stored in `workspaces.json`; listed here so `list`/`info` see them.
-const VIRTUAL_WORKSPACES: [(&str, &str, &str, &str); 4] = [
-    ("_general", "General", "", "general"),
-    ("_house", "House", "_house", "house"),
-    ("_personal", "Personal", "_personal", "personal"),
-    ("_dfd", "DFD", "_dfd", "dfd"),
-];
 
 pub(crate) async fn workspace(ctx: &RunContext, args: &Value) -> ToolOutcome {
     let action = args
@@ -240,7 +231,8 @@ async fn create(ctx: &RunContext, args: &Value) -> ToolOutcome {
         }
         if same_path(&path, ctx.store.harness_root()) {
             return ToolOutcome::err(
-                "Error: the harness root is not a project workspace.".to_string(),
+                "Error: the harness root is the Main workspace; it cannot be registered again."
+                    .to_string(),
             );
         }
         let name = args
@@ -288,9 +280,9 @@ async fn create(ctx: &RunContext, args: &Value) -> ToolOutcome {
                 "Error: action=create needs name (1-64 chars, filesystem-safe) or path (existing directory).",
             );
         };
-        if matches!(name.to_lowercase().as_str(), "general" | "_general") {
+        if name.to_lowercase().as_str() == "main" {
             return ToolOutcome::err(
-                "Error: 'General' is reserved for the general chat workspace.",
+                "Error: 'Main' is reserved for the harness workspace.",
             );
         }
         let root = if let Some(raw) = args.get("root").and_then(Value::as_str).map(str::trim)
@@ -379,12 +371,6 @@ async fn create(ctx: &RunContext, args: &Value) -> ToolOutcome {
 async fn list(ctx: &RunContext) -> ToolOutcome {
     let registry = WorkspaceRegistry::new(ctx.store.harness_root());
     let mut lines = Vec::new();
-    for (id, name, _path, kind) in VIRTUAL_WORKSPACES {
-        let (chats, _) = ctx.store.chat_stats(id).await;
-        lines.push(format!(
-            "- {id} | {name} | (virtual, kind={kind}) | chats:{chats}"
-        ));
-    }
     for record in registry.list() {
         let (chats, _) = ctx.store.chat_stats(&record.id).await;
         let exists = if Path::new(&record.path).is_dir() {
@@ -426,22 +412,12 @@ async fn info(ctx: &RunContext, args: &Value) -> ToolOutcome {
             "Error: action=info needs query (id, name, or path) or workspace_id.",
         );
     }
-    // Virtual workspaces first.
-    for (id, name, path, kind) in VIRTUAL_WORKSPACES {
-        if query.eq_ignore_ascii_case(id)
-            || query.eq_ignore_ascii_case(name)
-            || (!path.is_empty() && query.eq_ignore_ascii_case(path))
-        {
-            let (chats, updated) = ctx.store.chat_stats(id).await;
-            return ToolOutcome::ok(format!(
-                "[OK] workspace '{name}'.\nWorkspace: {id}\nKind: {kind} (virtual)\nChats: {chats}\nUpdated: {updated}"
-            ));
-        }
-    }
     let registry = WorkspaceRegistry::new(ctx.store.harness_root());
+    let canonical = stark_store::canonical_workspace_id(&query);
     let key = normalize_path(&query);
     let found = registry.list().into_iter().find(|record| {
-        record.id.eq_ignore_ascii_case(&query)
+        record.id.eq_ignore_ascii_case(&canonical)
+            || record.id.eq_ignore_ascii_case(&query)
             || record.name.eq_ignore_ascii_case(&query)
             || normalize_path(&record.path) == key
     });
@@ -487,12 +463,12 @@ async fn remove(ctx: &RunContext, args: &Value) -> ToolOutcome {
     if id.is_empty() {
         return ToolOutcome::err("Error: action=remove needs workspace_id.");
     }
-    if VIRTUAL_WORKSPACES
-        .iter()
-        .any(|(candidate, _, _, _)| candidate.eq_ignore_ascii_case(&id))
+    let canonical = stark_store::canonical_workspace_id(&id);
+    if canonical == stark_store::HARNESS_WORKSPACE_ID
+        || canonical == stark_store::DFD_WORKSPACE_ID
     {
         return ToolOutcome::err(format!(
-            "Error: '{id}' is a virtual workspace and cannot be removed."
+            "Error: '{id}' is a canonical workspace and cannot be removed."
         ));
     }
     let registry = WorkspaceRegistry::new(ctx.store.harness_root());
@@ -644,7 +620,7 @@ mod tests {
         RunContext {
             group: None,
             chat_id: "test-chat".to_string(),
-            workspace_id: "_general".to_string(),
+            workspace_id: stark_store::HARNESS_WORKSPACE_ID.to_string(),
             workspace: dir.to_path_buf(),
             role: Some("Orchestrator".to_string()),
             scope: scope.to_string(),
@@ -697,7 +673,7 @@ mod tests {
         let listed = workspace(&ctx, &json!({"action": "list"})).await;
         assert!(!listed.is_error, "{}", listed.content);
         assert!(listed.content.contains("coffee-shop"));
-        assert!(listed.content.contains("_general"));
+        assert!(listed.content.contains(stark_store::HARNESS_WORKSPACE_ID));
         assert!(
             !listed
                 .content
@@ -724,7 +700,12 @@ mod tests {
         assert!(!removed.is_error, "{}", removed.content);
         // Files are untouched by unregister.
         assert!(root.join("coffee-shop").is_dir());
-        assert!(WorkspaceRegistry::new(dir.path()).list().is_empty());
+        assert!(
+            WorkspaceRegistry::new(dir.path())
+                .list()
+                .iter()
+                .all(|record| record.name != "coffee-shop")
+        );
     }
 
     #[tokio::test]
@@ -763,16 +744,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn virtual_workspaces_cannot_be_removed() {
+    async fn canonical_workspaces_cannot_be_removed() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_context(dir.path(), "orchestrator", crate::FileAccess::Write).await;
         let denied = workspace(
             &ctx,
-            &json!({"action": "remove", "workspace_id": "_general"}),
+            &json!({"action": "remove", "workspace_id": stark_store::HARNESS_WORKSPACE_ID}),
         )
         .await;
         assert!(denied.is_error);
-        assert!(denied.content.contains("virtual"));
+        assert!(denied.content.contains("canonical"));
     }
 
     #[tokio::test]

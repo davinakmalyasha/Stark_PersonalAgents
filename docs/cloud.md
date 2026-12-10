@@ -23,7 +23,6 @@ manifest.json
 chats/<chat_id>.json                 one file per imported chat
 rollouts/<chat_id>.jsonl             durable trace when present
 uploads/<workspace>/<chat>/<file>    attachments referenced by those chats
-memory.md                            workspace memory index
 group/...                            PROJECT.md, .gp/state.db snapshot, notes/tools
 workspace.bundle                     git bundle (all refs) when the folder is a repo
 workspace.patch                      binary diff for staged/unstaged tracked changes

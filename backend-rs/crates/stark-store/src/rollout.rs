@@ -161,11 +161,57 @@ pub enum EventMsgPayload {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct CompactedPayload {
     pub summary: String,
+    /// Legacy retained tail entries (pre-`keepID` compactions). New writers
+    /// leave this empty and reference kept messages by `keep_id` instead.
     #[serde(default)]
     pub retained_tail: Vec<Value>,
+    #[serde(default = "default_compaction_status")]
+    pub status: String,
+    #[serde(default = "default_compaction_reason")]
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<CompactionErrorPayload>,
+    /// Lists captured at publish time: `subagents`, `background`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
+    /// Native compaction replacement window (no Stark provider produces
+    /// one yet; plumbing mirrors upstream).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native: Option<Value>,
+}
+
+fn default_compaction_status() -> String {
+    "completed".to_string()
+}
+
+fn default_compaction_reason() -> String {
+    "auto".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CompactionErrorPayload {
+    #[serde(rename = "type")]
+    pub ty: String,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

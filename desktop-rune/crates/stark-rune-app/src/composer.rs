@@ -1471,10 +1471,12 @@ mod tests {
             super::super::rune_transcript::ModelOption {
                 id: "fast".to_string(),
                 name: "Fast".to_string(),
+                context: 0,
             },
             super::super::rune_transcript::ModelOption {
                 id: "deep".to_string(),
                 name: "Deep".to_string(),
+                context: 0,
             },
         ]
     }

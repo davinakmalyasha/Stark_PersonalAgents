@@ -124,8 +124,70 @@ after_seq floor
 `stark_protocol::RunRecoveryMachine` implements this ordering as a pure state
 machine; native and wasm drivers execute its effects.
 
-## Shell commands and PTY sessions
+## Instructions and context assembly
 
+Model context follows upstream OpenCode (`session/context.ts`,
+`instructions/*`, `session/instruction-state.ts`):
+
+- Sources combine most-shared first (MCP guidance, skill guidance,
+  instruction discovery, date/environment built-ins, cwd instructions,
+  per-session `api/<key>` entries, then the selected agent last) so the
+  epoch baseline stays a reusable prompt-cache prefix. The system prompt
+  is `[agent/default system part, baseline]`; later source changes arrive
+  as chronological `<system-update>` messages frozen into the rollout at
+  prepare time, and retire when a compaction advances the epoch.
+- Discovery reads `AGENTS.md` (else `CLAUDE.md`) per directory: the
+  harness-global file first, then project files nearest-first (512 KiB per
+  file skipped above the cap). Reading a file below the working directory
+  additionally injects nearby instruction files once per session as a
+  durable synthetic message (`Loaded …` description), re-injected after a
+  compaction boundary.
+- There is no workspace memory store or `memory` tool. Durable context is
+  instructions + skills + compaction checkpoints, exactly as upstream.
+
+## Compaction
+
+Compaction follows upstream `session/compaction.ts`:
+
+- Triggers: `auto` before each step when the measured/estimated prompt
+  reaches the model ceiling (15% or 16k reserve; unknown windows never
+  auto-trigger), `overflow` after a provider context rejection (budget
+  shrinks 85% → 70% → 50% → 35% of the rejected size), and `manual` via a
+  `/compact` prompt. A background summary precomputes 60k tokens before
+  the ceiling and swaps in when due with a short tail.
+- The summary call reuses the unchanged request prefix while it fits, then
+  falls back to history-before-tail, then to flattened text (tool outputs
+  clipped, removed, user-only, omitted — oldest exchanges first, newest
+  never omitted). Completed compactions are typed rollout records
+  (`status`, `reason`, `summary`, `keepID`, model, tokens, error,
+  subagent/background lists when the `compaction_jobs` flag is on); the
+  kept tail is rebuilt from `keepID` at load, never stored twice.
+- Live deltas: `compaction_started` `{reason}`, `compaction_completed`
+  `{reason, input_tokens, output_tokens, summary}`, `compaction_failed`
+  `{reason, error:{type, message}}` (status deltas — the Stark transport
+  of upstream `SessionEvent.Compaction.*`). The desktop divider is the
+  upstream quiet-compaction row: "Compacting" → "Compacted" (expandable
+  summary, `{{input}} in · {{output}} out`), failures name cancelled /
+  interrupted / failed with an error card.
+- Divergences: no compaction hooks or compaction-agent model override,
+  native provider compaction unsupported (boundary handling ported), and
+  the epoch advance also rebases the CodeMode catalog shim (Phase 6 folds
+  codemode into instruction state as the `core/codemode` source).
+
+## Context usage
+
+`GET /api/experimental/session/{id}/context/usage?topItems=<1-50>&includeText=<bool>`
+and `GET /api/experimental/session/{id}/context/raw?includePrompt=<bool>`
+mirror upstream `session.contextUsage` / `session.contextRaw`: per-step
+provider-delta attribution into buckets (baseline, agents, skills, files,
+shell, media, compaction, codemode, …), cache totals, and the model
+window (`limit`, `compactionTrigger`, `reserve`, `measured`). The
+response envelope is `{data: …}`. Local-only, like the rest of the
+experimental surface. Divergences: the prompt side is the estimated path
+(stored instruction blobs), and Stark tool-result media has no blob store
+to measure.
+
+## Shell commands and PTY sessions
 Shell execution mirrors upstream OpenCode (`Shell`/`Pty` services):
 
 - `POST /api/shell` `{command, cwd?, timeout?, metadata?}` creates a durable

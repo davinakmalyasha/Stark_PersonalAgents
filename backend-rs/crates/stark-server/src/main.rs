@@ -32,8 +32,8 @@ use stark_orchestration::{
 };
 use stark_providers::{ChatMessage, ImagePart, Provider, ProviderConfig, ProviderSession};
 use stark_store::{
-    AgentRecord, AgentStore, CanvasStore, ChatStore, GroupStore, MemoryStore, NewEntry,
-    ScheduleRecord, ScheduleStore, WorkspaceRegistry, parse_schedule_time, schedule_json,
+    AgentRecord, AgentStore, CanvasStore, ChatStore, GroupStore, ScheduleRecord, ScheduleStore,
+    WorkspaceRegistry, parse_schedule_time, schedule_json,
 };
 use stark_tools::{Checkpoint, PlanStore, QuestionBroker, evaluate_acceptance};
 use tokio::sync::{broadcast, mpsc};
@@ -754,6 +754,14 @@ async fn main() -> anyhow::Result<()> {
             delete(remove_provider_key_handler),
         )
         .route("/api/provider/usage", get(provider_usage_handler))
+        .route(
+            "/api/experimental/session/{session_id}/context/usage",
+            get(context_usage_handler),
+        )
+        .route(
+            "/api/experimental/session/{session_id}/context/raw",
+            get(context_raw_handler),
+        )
         .route("/api/agent-catalog", get(agent_catalog_handler))
         .route("/api/config/agents", get(agents_config_handler))
         .route(
@@ -1011,33 +1019,6 @@ async fn main() -> anyhow::Result<()> {
         .route(
             "/api/notes/{note_id}",
             patch(update_note_handler).delete(delete_note_handler),
-        )
-        .route("/api/memory", get(memory_list_handler))
-        .route(
-            "/api/memory/{workspace_id}",
-            get(memory_status_handler)
-                .put(memory_save_handler)
-                .delete(memory_clear_handler),
-        )
-        .route(
-            "/api/memory/{workspace_id}/consolidate",
-            post(memory_consolidate_handler),
-        )
-        .route(
-            "/api/memory/{workspace_id}/notes",
-            post(memory_note_handler),
-        )
-        .route(
-            "/api/memory/{workspace_id}/topics/{topic}",
-            get(memory_topic_handler),
-        )
-        .route(
-            "/api/memory/{workspace_id}/entries/{entry_id}",
-            delete(memory_forget_handler),
-        )
-        .route(
-            "/api/memory/{workspace_id}/entries/{entry_id}/pin",
-            post(memory_pin_handler),
         )
         .route("/api/cloud/status", get(cloud_status_handler))
         .route(
@@ -4125,270 +4106,6 @@ async fn agent_discard_handler(
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct MemoryQuery {
-    records: Option<usize>,
-}
-
-#[derive(Debug, Deserialize, Default)]
-struct MemoryConsolidateRequest {
-    #[serde(default)]
-    mode: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct MemorySummaryRequest {
-    summary: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct MemoryNoteRequest {
-    text: String,
-    #[serde(default)]
-    kind: String,
-    #[serde(default)]
-    topic: String,
-    #[serde(default = "default_pin")]
-    pinned: bool,
-}
-
-fn default_pin() -> bool {
-    true
-}
-
-#[derive(Debug, Deserialize, Default)]
-struct MemoryPinRequest {
-    #[serde(default = "default_pin")]
-    pinned: bool,
-}
-
-async fn memory_list_handler(State(state): State<ServerState>) -> Json<Value> {
-    let Ok(store) = MemoryStore::open(&state.harness_root).await else {
-        return Json(json!({"error": "memory store unavailable"}));
-    };
-    let mut workspaces = Vec::new();
-    for record in state.registry.list() {
-        let status = store
-            .status(&record.id)
-            .await
-            .unwrap_or_else(|error| json!({"error": error.to_string()}));
-        workspaces.push(json!({
-            "id": record.id,
-            "name": record.name,
-            "isHarness": record.id == stark_store::HARNESS_WORKSPACE_ID,
-            "path": record.path,
-            "status": status,
-        }));
-    }
-    Json(json!({
-        "enabled": stark_store::memory_enabled(),
-        "maxChars": stark_store::memory_max_chars(),
-        "workspaces": workspaces,
-    }))
-}
-
-async fn memory_status_handler(
-    State(state): State<ServerState>,
-    Path(workspace_id): Path<String>,
-    Query(query): Query<MemoryQuery>,
-) -> Json<Value> {
-    let Ok(store) = MemoryStore::open(&state.harness_root).await else {
-        return Json(json!({"error": "memory store unavailable"}));
-    };
-    let status = store
-        .status(&workspace_id)
-        .await
-        .unwrap_or_else(|error| json!({"error": error.to_string()}));
-    let summary = store
-        .summary(&workspace_id, stark_store::memory_max_chars())
-        .await;
-    let index = store
-        .index(&workspace_id, stark_store::memory_max_chars())
-        .await;
-    let topics = store.topics(&workspace_id).await.unwrap_or_default();
-    let entries = store
-        .entries(&workspace_id, None)
-        .await
-        .unwrap_or_default()
-        .iter()
-        .map(stark_store::MemoryEntry::to_json)
-        .collect::<Vec<_>>();
-    let records = store
-        .records(&workspace_id, query.records.unwrap_or(20).clamp(1, 200))
-        .await
-        .unwrap_or_default();
-    Json(json!({
-        "status": status,
-        "index": index,
-        "summary": summary,
-        "topics": topics,
-        "entries": entries,
-        "records": records,
-    }))
-}
-
-async fn memory_save_handler(
-    State(state): State<ServerState>,
-    Path(workspace_id): Path<String>,
-    Json(request): Json<MemorySummaryRequest>,
-) -> Json<Value> {
-    let Ok(store) = MemoryStore::open(&state.harness_root).await else {
-        return Json(json!({"error": "memory store unavailable"}));
-    };
-    match store.save_summary(&workspace_id, &request.summary).await {
-        Ok(()) => Json(json!({"ok": true})),
-        Err(error) => Json(json!({"error": error.to_string()})),
-    }
-}
-
-async fn memory_consolidate_handler(
-    State(state): State<ServerState>,
-    Path(workspace_id): Path<String>,
-    request: Option<Json<MemoryConsolidateRequest>>,
-) -> Json<Value> {
-    let Ok(store) = MemoryStore::open(&state.harness_root).await else {
-        return Json(json!({"error": "memory store unavailable"}));
-    };
-    let mode = request
-        .and_then(|Json(request)| {
-            let mode = request.mode.trim().to_ascii_lowercase();
-            (!mode.is_empty()).then_some(mode)
-        })
-        .unwrap_or_else(|| "model".to_string());
-    let mode = if matches!(mode.as_str(), "deterministic" | "rebuild" | "local") {
-        stark_core::memory_agent::ConsolidateMode::Deterministic
-    } else {
-        stark_core::memory_agent::ConsolidateMode::Model
-    };
-    let cancel = CancellationToken::new();
-    let memory_effective = effective_for(&state, "__memory__", "workspace");
-    let memory_provider = state.provider_for(&memory_effective);
-    match stark_core::memory_agent::consolidate_workspace(
-        &memory_provider,
-        &cancel,
-        &store,
-        &workspace_id,
-        mode,
-    )
-    .await
-    {
-        Ok(outcome) => Json(json!({
-            "ok": true,
-            "summary": outcome.summary,
-            "entries": outcome.entries,
-            "source": outcome.source,
-            "model": outcome.model,
-            "fallback": outcome.fallback,
-        })),
-        Err(error) => Json(json!({"error": error})),
-    }
-}
-
-async fn memory_note_handler(
-    State(state): State<ServerState>,
-    Path(workspace_id): Path<String>,
-    Json(request): Json<MemoryNoteRequest>,
-) -> Json<Value> {
-    let Ok(store) = MemoryStore::open(&state.harness_root).await else {
-        return Json(json!({"error": "memory store unavailable"}));
-    };
-    let text = request.text.trim();
-    if text.is_empty() {
-        return Json(json!({"error": "text is required"}));
-    }
-    match store
-        .add_entry(
-            &workspace_id,
-            NewEntry {
-                chat_id: String::new(),
-                agent_id: None,
-                kind: if request.kind.trim().is_empty() {
-                    "note".to_string()
-                } else {
-                    request.kind
-                },
-                topic: if request.topic.trim().is_empty() {
-                    "notes".to_string()
-                } else {
-                    request.topic
-                },
-                text: text.to_string(),
-                source: "manual".to_string(),
-                model: String::new(),
-                pinned: request.pinned,
-            },
-        )
-        .await
-    {
-        Ok(id) => Json(json!({"ok": true, "id": id})),
-        Err(error) => Json(json!({"error": error.to_string()})),
-    }
-}
-
-async fn memory_forget_handler(
-    State(state): State<ServerState>,
-    Path((workspace_id, entry_id)): Path<(String, String)>,
-) -> Json<Value> {
-    let Ok(store) = MemoryStore::open(&state.harness_root).await else {
-        return Json(json!({"error": "memory store unavailable"}));
-    };
-    match store.forget_entry(&workspace_id, &entry_id).await {
-        Ok(true) => Json(json!({"ok": true})),
-        Ok(false) => Json(json!({"error": "memory entry not found"})),
-        Err(error) => Json(json!({"error": error.to_string()})),
-    }
-}
-
-async fn memory_pin_handler(
-    State(state): State<ServerState>,
-    Path((workspace_id, entry_id)): Path<(String, String)>,
-    request: Option<Json<MemoryPinRequest>>,
-) -> Json<Value> {
-    let Ok(store) = MemoryStore::open(&state.harness_root).await else {
-        return Json(json!({"error": "memory store unavailable"}));
-    };
-    let pinned = request.map(|Json(request)| request.pinned).unwrap_or(true);
-    match store.pin_entry(&workspace_id, &entry_id, pinned).await {
-        Ok(true) => Json(json!({"ok": true})),
-        Ok(false) => Json(json!({"error": "memory entry not found"})),
-        Err(error) => Json(json!({"error": error.to_string()})),
-    }
-}
-
-async fn memory_topic_handler(
-    State(state): State<ServerState>,
-    Path((workspace_id, topic)): Path<(String, String)>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let Ok(store) = MemoryStore::open(&state.harness_root).await else {
-        return Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"error": "memory store unavailable"})),
-        ));
-    };
-    let _ = store.mark_topic_used(&workspace_id, &topic).await;
-    match store.read_topic(&workspace_id, &topic).await {
-        Ok(Some(text)) => Ok(Json(json!({"topic": topic, "content": text}))),
-        Ok(None) => Err(not_found("memory topic not found")),
-        Err(error) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": error.to_string()})),
-        )),
-    }
-}
-
-async fn memory_clear_handler(
-    State(state): State<ServerState>,
-    Path(workspace_id): Path<String>,
-) -> Json<Value> {
-    let Ok(store) = MemoryStore::open(&state.harness_root).await else {
-        return Json(json!({"error": "memory store unavailable"}));
-    };
-    match store.clear(&workspace_id).await {
-        Ok(()) => Json(json!({"ok": true})),
-        Err(error) => Json(json!({"error": error.to_string()})),
-    }
-}
-
 async fn pending_handler(State(state): State<ServerState>) -> Json<Value> {
     Json(json!({"batches": state.questions.pending_batches()}))
 }
@@ -4931,6 +4648,127 @@ async fn remove_provider_key_handler(
         object.insert("message".to_string(), json!("API key removed."));
     }
     Ok(Json(payload))
+}
+
+#[derive(Debug, Deserialize)]
+struct ContextUsageQuery {
+    #[serde(rename = "topItems")]
+    top_items: Option<String>,
+    #[serde(rename = "includeText")]
+    include_text: Option<String>,
+    #[serde(rename = "includePrompt")]
+    include_prompt: Option<String>,
+}
+
+fn truthy(value: &Option<String>) -> bool {
+    value
+        .as_deref()
+        .is_some_and(|raw| raw == "true" || raw == "1")
+}
+
+async fn context_session_inputs(
+    state: &ServerState,
+    session_id: &str,
+) -> Result<(std::path::PathBuf, String, String, Vec<Value>), (StatusCode, Json<Value>)> {
+    let chat = state
+        .store
+        .get_chat(session_id)
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({"error": format!("Session not found: {session_id}")})),
+            )
+        })?;
+    let workspace = chat
+        .get("workspacePath")
+        .and_then(Value::as_str)
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| state.harness_root.clone());
+    let model = chat
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let scope = chat
+        .get("agentKey")
+        .and_then(Value::as_str)
+        .filter(|key| !key.is_empty())
+        .unwrap_or("agent")
+        .to_string();
+    let specs = stark_tools::tool_specs_for_scope("build", &scope);
+    Ok((workspace, model, scope, specs))
+}
+
+async fn context_usage_handler(
+    State(state): State<ServerState>,
+    ConnectInfo(address): ConnectInfo<SocketAddr>,
+    Path(session_id): Path<String>,
+    Query(query): Query<ContextUsageQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_local(&address)?;
+    let (workspace, model, scope, specs) = context_session_inputs(&state, &session_id).await?;
+    let top_items = query
+        .top_items
+        .as_deref()
+        .and_then(|raw| raw.parse::<usize>().ok())
+        .unwrap_or(12)
+        .clamp(1, 50);
+    let data = stark_core::context_usage::get(
+        &state.store,
+        &session_id,
+        &workspace,
+        &model,
+        &scope,
+        &specs,
+        top_items,
+        truthy(&query.include_text),
+    )
+    .await
+    .map_err(|error| {
+        if error.contains("Session not found") {
+            (StatusCode::NOT_FOUND, Json(json!({"error": error})))
+        } else {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": error})),
+            )
+        }
+    })?;
+    Ok(Json(json!({ "data": data })))
+}
+
+async fn context_raw_handler(
+    State(state): State<ServerState>,
+    ConnectInfo(address): ConnectInfo<SocketAddr>,
+    Path(session_id): Path<String>,
+    Query(query): Query<ContextUsageQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_local(&address)?;
+    let (workspace, model, scope, specs) = context_session_inputs(&state, &session_id).await?;
+    let data = stark_core::context_usage::raw(
+        &state.store,
+        &session_id,
+        &workspace,
+        &model,
+        &scope,
+        &specs,
+        truthy(&query.include_prompt),
+    )
+    .await
+    .map_err(|error| {
+        if error.contains("Session not found") {
+            (StatusCode::NOT_FOUND, Json(json!({"error": error})))
+        } else {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": error})),
+            )
+        }
+    })?;
+    Ok(Json(json!({ "data": data })))
 }
 
 async fn provider_usage_handler(
@@ -7569,18 +7407,6 @@ fn list_files(root: &str, max_depth: usize) -> Vec<Value> {
     let mut files = Vec::new();
     walk_files(root, 0, max_depth, "", &mut files);
 
-    let project_memory = root.join(".agent-memory").join("project.md");
-    if project_memory.is_file()
-        && let Ok(metadata) = project_memory.metadata()
-    {
-        files.push(json!({
-            "name": "project.md",
-            "path": ".agent-memory/project.md",
-            "type": "file",
-            "size": metadata.len(),
-        }));
-    }
-
     files.sort_by(|left, right| {
         let left_dir = left["type"] == "dir";
         let right_dir = right["type"] == "dir";
@@ -9717,7 +9543,7 @@ mod tests {
         assert_eq!(paths[0], "src");
         assert!(paths.contains(&"src/main.rs"));
         assert!(paths.contains(&"README.md"));
-        assert!(paths.contains(&".agent-memory/project.md"));
+        assert!(!paths.contains(&".agent-memory/project.md"));
         assert!(!paths.contains(&"node_modules"));
     }
 
@@ -10537,7 +10363,13 @@ mod tests {
             preview.0["system_prompt"]
                 .as_str()
                 .unwrap()
-                .contains("review: Review code.")
+                .contains("<available_skills>")
+        );
+        assert!(
+            preview.0["system_prompt"]
+                .as_str()
+                .unwrap()
+                .contains("<description>Review code.</description>")
         );
         // Without a workspace the same skill is a warning, not a hard error,
         // because it may be project-local.

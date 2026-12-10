@@ -487,7 +487,7 @@ require loading arbitrary code into the server process.
 The harness root holds:
 
 - `.deep_agents/chats.db` — chats, messages, workspaces, agents, groups,
-  memory, schedules, canvas, and related state.
+  schedules, canvas, and related state.
 - `.deep_agents/sessions/` and rollout JSONL — turn history and durable replay.
 - `.deep_agents/snapshots/` — rewind checkpoints.
 - `.deep_agents/uploads/`, `imports/`, `live_screen/` — retained inputs.

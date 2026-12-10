@@ -12,8 +12,8 @@ mod agents;
 mod canvas;
 mod groups;
 mod inbox;
+mod instructions;
 mod jobs;
-mod memory;
 mod migrate;
 pub mod rollout;
 mod schedules;
@@ -23,12 +23,10 @@ pub use agents::{AgentRecord, AgentStore};
 pub use canvas::CanvasStore;
 pub use groups::{GroupStore, NewGroupMessage};
 pub use inbox::InboxRecord;
-pub use jobs::{JobRecord, JobStore};
-pub use memory::{
-    MemoryEntry, MemoryStore, NewEntry, Stage1Record,
-    consolidate_after as memory_consolidate_after, enabled as memory_enabled,
-    max_chars as memory_max_chars,
+pub use instructions::{
+    INSTRUCTION_ENTRY_MAX_BYTES, InstructionEntryRow, InstructionStateRow, apply_hash_delta,
 };
+pub use jobs::{JobRecord, JobStore};
 pub use schedules::{
     ScheduleRecord, ScheduleStore, parse_time as parse_schedule_time, record_json as schedule_json,
 };
@@ -604,6 +602,7 @@ impl ChatStore {
         )
         .execute(&self.pool)
         .await?;
+        instructions::ensure_instruction_tables(&self.pool).await?;
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_agent_notes_scope ON agent_notes(scope_type, scope_id)",
         )
@@ -897,10 +896,6 @@ impl ChatStore {
             moves.push((
                 deep.join("sessions").join("project").join(source),
                 deep.join("sessions").join("project").join(target),
-            ));
-            moves.push((
-                deep.join("memory").join(source),
-                deep.join("memory").join(target),
             ));
             moves.push((
                 deep.join("uploads").join(source),
@@ -1735,6 +1730,29 @@ impl ChatStore {
                     item["lastAgent"] = message;
                 }
                 item
+            })
+            .collect()
+    }
+
+    /// Direct child chats of a parent, most recently updated first
+    /// (compaction checkpoint subagent lists).
+    pub async fn child_chats(&self, parent_chat_id: &str) -> Vec<Value> {
+        let rows = sqlx::query(
+            "SELECT id, title, agent_key, updated_at FROM chats \
+             WHERE parent_chat_id = ? ORDER BY updated_at DESC",
+        )
+        .bind(parent_chat_id)
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default();
+        rows.into_iter()
+            .map(|row| {
+                json!({
+                    "id": row.try_get::<String, _>("id").unwrap_or_default(),
+                    "title": row.try_get::<String, _>("title").unwrap_or_default(),
+                    "agent_key": row.try_get::<String, _>("agent_key").unwrap_or_default(),
+                    "updated_at": row.try_get::<String, _>("updated_at").unwrap_or_default(),
+                })
             })
             .collect()
     }
@@ -2657,6 +2675,11 @@ impl ChatStore {
         Ok(message)
     }
 
+    /// Reads the session-entries projection file (`type: "message"` rows
+    /// only). The rollout is the canonical history; this projection exists
+    /// for forks and legacy readers and carries no compaction state —
+    /// compaction boundaries are derived from the rollout by
+    /// `stark-core::history`, never from this file.
     pub async fn read_session_entries(
         &self,
         workspace_id: &str,
@@ -2668,68 +2691,11 @@ impl ChatStore {
         let Ok(text) = tokio::fs::read_to_string(path).await else {
             return Ok(Vec::new());
         };
-        let entries: Vec<Value> = text
+        Ok(text
             .lines()
             .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .collect();
-        let Some(last_compaction) = entries
-            .iter()
-            .rposition(|entry| entry.get("type").and_then(Value::as_str) == Some("compaction"))
-        else {
-            return Ok(entries
-                .into_iter()
-                .filter(|entry| entry.get("type").and_then(Value::as_str) == Some("message"))
-                .collect());
-        };
-        let compaction = &entries[last_compaction];
-        let mut result = Vec::new();
-        let checkpoint_format = compaction
-            .get("checkpoint_format")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let summary = compaction
-            .get("summary")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let tail = compaction
-            .get("retained_tail")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        if checkpoint_format == "opencode-v1" {
-            let recent = recent_text(&tail);
-            result.push(json!({
-                "type": "message",
-                "role": "user",
-                "content": format!(
-                    "<conversation-checkpoint>
-<summary>
-{summary}
-</summary>
-<recent-context>
-{recent}
-</recent-context>
-</conversation-checkpoint>"
-                ),
-            }));
-        } else {
-            if !summary.is_empty() {
-                result.push(json!({
-                    "type": "message",
-                    "role": "system",
-                    "content": format!("[CONTEXT SUMMARY]
-                {summary}"),
-                }));
-            }
-            result.extend(tail);
-        }
-        result.extend(
-            entries[last_compaction + 1..]
-                .iter()
-                .filter(|entry| entry.get("type").and_then(Value::as_str) == Some("message"))
-                .cloned(),
-        );
-        Ok(result)
+            .filter(|entry| entry.get("type").and_then(Value::as_str) == Some("message"))
+            .collect())
     }
 
     pub async fn append_session_entry(
@@ -3013,47 +2979,6 @@ fn session_path_for(workspace: &Path, workspace_id: &str, chat_id: &str) -> Path
         .join("project")
         .join(id)
         .join(format!("{chat_id}.jsonl"))
-}
-
-fn recent_text(entries: &[Value]) -> String {
-    let mut out = String::new();
-    for entry in entries {
-        let role = entry.get("role").and_then(Value::as_str).unwrap_or("");
-        let content = &entry["content"];
-        let mut rendered = String::new();
-        if let Some(text) = content.as_str() {
-            rendered.push_str(text);
-        } else if let Some(blocks) = content.as_array() {
-            for block in blocks {
-                if let Some(text) = block.get("text").and_then(Value::as_str) {
-                    rendered.push_str(text);
-                } else if block.get("type").and_then(Value::as_str) == Some("toolCall") {
-                    if !rendered.is_empty() {
-                        rendered.push('\n');
-                    }
-                    rendered.push_str(&format!(
-                        "[Assistant tool call]: {}({})",
-                        block.get("name").and_then(Value::as_str).unwrap_or(""),
-                        block.get("arguments").cloned().unwrap_or_else(|| json!({}))
-                    ));
-                }
-            }
-        }
-        if rendered.trim().is_empty() {
-            continue;
-        }
-        let label = match role {
-            "user" => "User",
-            "assistant" => "Assistant",
-            "toolResult" => "Tool result",
-            other => other,
-        };
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        out.push_str(&format!("[{label}]: {rendered}"));
-    }
-    out
 }
 
 #[cfg(test)]
@@ -3509,10 +3434,10 @@ mod tests {
             deep.join("sessions/project/ws-dfd/chat-old3.jsonl")
                 .is_file()
         );
-        assert!(deep.join("memory/ws-harness/MEMORY.md").is_file());
         assert!(deep.join("uploads/ws-harness/chat-old9/f.txt").is_file());
         assert!(!deep.join("sessions/general/_general").exists());
-        assert!(!deep.join("memory/_personal").exists());
+        // The deleted memory concept is not migrated; stale files stay inert.
+        assert!(deep.join("memory/_personal/MEMORY.md").is_file());
 
         let backups = deep.join("backups");
         let backed_up = std::fs::read_dir(&backups)
@@ -3642,77 +3567,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compaction_entry_restores_summary_tail_and_later_messages() {
+    async fn session_entries_are_plain_message_projection() {
         let dir = tempfile::tempdir().unwrap();
         let store = ChatStore::open(dir.path()).await.unwrap();
         for entry in [
             json!({"type": "message", "role": "user", "content": "old"}),
-            json!({
-                "type": "compaction",
-                "summary": "old work summarized",
-                "retained_tail": [
-                    {"type": "message", "role": "user", "content": "recent"},
-                    {"type": "message", "role": "assistant", "content": "answer"}
-                ]
-            }),
+            json!({"type": "compaction", "summary": "ignored here"}),
             json!({"type": "message", "role": "user", "content": "after"}),
         ] {
             store
-                .append_session_entry_for("_general", dir.path(), "chat-compact", entry)
+                .append_session_entry_for("_general", dir.path(), "chat-proj", entry)
                 .await
                 .unwrap();
         }
         let entries = store
-            .read_session_entries("_general", dir.path(), "chat-compact")
-            .await
-            .unwrap();
-        assert_eq!(entries.len(), 4);
-        assert_eq!(entries[0]["role"], "system");
-        assert!(
-            entries[0]["content"]
-                .as_str()
-                .unwrap()
-                .contains("old work summarized")
-        );
-        assert_eq!(entries[1]["content"], "recent");
-        assert_eq!(entries[3]["content"], "after");
-        assert!(!entries.iter().any(|entry| entry["content"] == "old"));
-    }
-
-    #[tokio::test]
-    async fn checkpoint_restores_one_user_message() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = ChatStore::open(dir.path()).await.unwrap();
-        for entry in [
-            json!({"type": "message", "role": "user", "content": "old"}),
-            json!({
-                "type": "compaction",
-                "checkpoint_format": "opencode-v1",
-                "summary": "checkpoint summary",
-                "retained_tail": [
-                    {"type": "message", "role": "user", "content": "recent"},
-                    {"type": "message", "role": "assistant", "content": "answer"}
-                ]
-            }),
-            json!({"type": "message", "role": "user", "content": "after"}),
-        ] {
-            store
-                .append_session_entry_for("_general", dir.path(), "chat-checkpoint", entry)
-                .await
-                .unwrap();
-        }
-        let entries = store
-            .read_session_entries("_general", dir.path(), "chat-checkpoint")
+            .read_session_entries("_general", dir.path(), "chat-proj")
             .await
             .unwrap();
         assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0]["role"], "user");
-        let content = entries[0]["content"].as_str().unwrap();
-        assert!(content.starts_with("<conversation-checkpoint>"));
-        assert!(content.contains("checkpoint summary"));
-        assert!(content.contains("[User]: recent"));
+        assert_eq!(entries[0]["content"], "old");
         assert_eq!(entries[1]["content"], "after");
-        assert!(!entries.iter().any(|entry| entry["content"] == "old"));
     }
 
     #[tokio::test]

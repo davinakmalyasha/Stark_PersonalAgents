@@ -2,7 +2,7 @@
 //!
 //! Export writes one zip containing the durable harness state needed to rebuild
 //! this instance on another machine: a consistent `chats.db` snapshot, sessions,
-//! config, memory, uploads, plans, skills, schedules, groups, and a portable
+//! config, uploads, plans, skills, schedules, groups, and a portable
 //! `workspaces.json`. It never includes `.env` (provider keys stay on the
 //! machine), the transient job queue, logs, WAL files, or old backups.
 //!
@@ -24,7 +24,6 @@ const EXPORT_FORMAT: u32 = 1;
 const DURABLE: &[&str] = &[
     ".deep_agents/config",
     ".deep_agents/sessions",
-    ".deep_agents/memory",
     ".deep_agents/uploads",
     ".deep_agents/skills",
     ".deep_agents/tasks",
@@ -477,7 +476,7 @@ pub fn apply_pending_import(harness_root: &Path) -> Option<(PathBuf, PathBuf)> {
                 let _ = std::fs::copy(&current, backup.join(name));
             }
         }
-        for dir in ["sessions", "config", "memory", "uploads"] {
+        for dir in ["sessions", "config", "uploads"] {
             let current = harness_root.join(".deep_agents").join(dir);
             if current.is_dir() {
                 let _ = copy_dir(&current, &backup.join(dir));

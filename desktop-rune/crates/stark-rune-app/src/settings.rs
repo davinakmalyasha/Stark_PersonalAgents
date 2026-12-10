@@ -1703,7 +1703,7 @@ pub fn settings_sheet<S: SettingsHost + 'static>(s: &SettingsState, width: f32, 
             icon_download(13.0, ink("#71717a")),
         ))
         .child(paragraph(
-            "One portable zip: chats, sessions, config, memory, workspaces (relative paths) and a consistent database snapshot. API keys are excluded.",
+            "One portable zip: chats, sessions, config, workspaces (relative paths) and a consistent database snapshot. API keys are excluded.",
         ))
         .child(
             row_card("settings-export-row")

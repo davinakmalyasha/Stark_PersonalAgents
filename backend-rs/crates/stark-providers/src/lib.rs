@@ -953,6 +953,9 @@ pub struct ProviderSession<'a> {
     pub affinity: &'a str,
     /// Agent-configured reasoning effort. `None` inherits the provider/model.
     pub reasoning_effort: Option<&'a str>,
+    /// Per-request output cap (compaction `fitOutput`). `None` keeps the
+    /// configured/provider default.
+    pub max_tokens: Option<u64>,
 }
 
 fn models_url(base_url: &str) -> String {
@@ -2031,7 +2034,9 @@ impl Provider {
         // the cap to the provider unless `STARK_MAX_OUTPUT_TOKENS` is set, or
         // a 402 retry fits it to the affordable balance. This is a model-policy
         // difference outside the Code Mode tools/messages surface.
-        let mut max_output = max_output_tokens();
+        let mut max_output = session
+            .and_then(|session| session.max_tokens)
+            .or_else(max_output_tokens);
         if let Some(cap) = max_output {
             body["max_tokens"] = json!(cap);
         }
@@ -2600,6 +2605,7 @@ mod tests {
                 session_id: "chat-child",
                 affinity: "chat-parent",
                 reasoning_effort: None,
+                max_tokens: None,
             }),
         );
         assert!(headers.contains(&("x-opencode-session", "chat-parent".to_string())));
@@ -2618,6 +2624,7 @@ mod tests {
                     session_id: "chat",
                     affinity: "chat",
                     reasoning_effort: None,
+                    max_tokens: None,
                 })
             )
             .is_empty()

@@ -35,6 +35,149 @@ const MAX_LINE_CHARS: usize = 2000;
 const GLOB_LIMIT: usize = 100;
 const GREP_LIMIT: usize = 250;
 
+/// Upstream `SessionInstructions.MAX_BYTES`.
+const INSTRUCTION_MAX_BYTES: u64 = 512 * 1024;
+
+/// Normalized claim key for an instruction directory (upstream
+/// `normalizeKey` over the comparable path).
+pub fn instruction_dir_key(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if cfg!(windows) {
+        text.to_lowercase()
+    } else {
+        text.to_string()
+    }
+}
+
+fn read_instruction_file(dir: &Path) -> Option<(PathBuf, String)> {
+    for name in ["AGENTS.md", "CLAUDE.md"] {
+        let candidate = dir.join(name);
+        let Ok(metadata) = std::fs::metadata(&candidate) else {
+            continue;
+        };
+        if !metadata.is_file() || metadata.len() > INSTRUCTION_MAX_BYTES {
+            continue;
+        }
+        if let Ok(bytes) = std::fs::read(&candidate)
+            && bytes.len() <= INSTRUCTION_MAX_BYTES as usize
+        {
+            return Some((candidate, String::from_utf8_lossy(&bytes).to_string()));
+        }
+    }
+    None
+}
+
+fn project_root_of(workspace: &Path) -> PathBuf {
+    let mut current = workspace.to_path_buf();
+    loop {
+        if current.join(".git").exists() {
+            return current;
+        }
+        let Some(parent) = current.parent() else {
+            return workspace.to_path_buf();
+        };
+        if parent == current {
+            return workspace.to_path_buf();
+        }
+        current = parent.to_path_buf();
+    }
+}
+
+/// After a successful read, discover nearby AGENTS.md/CLAUDE.md walking up
+/// from the file (upstream `SessionInstructions.discover`): directories at
+/// or above the working directory are already covered by initial
+/// discovery, already-injected directories are claimed once per session,
+/// and a read of the instruction file itself never re-injects its own
+/// directory. Discovery failures never fail the read.
+fn discover_instructions(ctx: &ToolContext, target: &Path) {
+    let cwd = ctx
+        .cwd
+        .lock()
+        .map(|cwd| cwd.clone())
+        .unwrap_or_else(|_| ctx.workspace.clone());
+    let Some(start_dir) = target.parent() else {
+        return;
+    };
+    // Walked directories strictly inside the working directory.
+    let mut walked: Vec<PathBuf> = Vec::new();
+    let mut current = start_dir.to_path_buf();
+    loop {
+        if current == cwd || !current.starts_with(&cwd) {
+            break;
+        }
+        // If the read file itself is the top-priority instruction in this
+        // directory, skip the directory entirely.
+        let is_top_priority_self = target.parent().is_some_and(|parent| parent == current)
+            && target.file_name().is_some_and(|name| name == "AGENTS.md");
+        if !is_top_priority_self {
+            walked.push(current.clone());
+        }
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        if parent == current {
+            break;
+        }
+        current = parent.to_path_buf();
+    }
+    if walked.is_empty() {
+        return;
+    }
+    let claimed = {
+        let Ok(mut set) = ctx.injected_instruction_dirs.lock() else {
+            return;
+        };
+        let fresh: Vec<PathBuf> = walked
+            .iter()
+            .filter(|dir| !set.contains(&instruction_dir_key(dir)))
+            .cloned()
+            .collect();
+        for dir in &walked {
+            set.insert(instruction_dir_key(dir));
+        }
+        fresh
+    };
+    let mut found: Vec<(PathBuf, String)> = Vec::new();
+    for dir in &claimed {
+        if let Some(file) = read_instruction_file(dir) {
+            found.push(file);
+        }
+    }
+    if found.is_empty() {
+        return;
+    }
+    let text = found
+        .iter()
+        .map(|(path, content)| format!("Instructions from: {}\n{content}", path.display()))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let root = project_root_of(&ctx.workspace);
+    let describe = |path: &Path| -> String {
+        path.strip_prefix(&root)
+            .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| path.to_string_lossy().to_string())
+    };
+    let description = format!(
+        "Loaded {}",
+        found
+            .iter()
+            .map(|(path, _)| describe(path))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let paths: Vec<String> = found
+        .iter()
+        .map(|(path, _)| path.to_string_lossy().to_string())
+        .collect();
+    if let Ok(mut sink) = ctx.synthetic_sink.lock() {
+        sink.push(crate::SyntheticInstruction {
+            text,
+            description,
+            paths,
+        });
+    }
+}
+
 fn resolve_in(ctx: &ToolContext, base: &Path, raw: &str) -> Result<PathBuf, String> {
     let raw = raw.trim();
     if raw.is_empty() {
@@ -160,6 +303,7 @@ pub async fn read(ctx: &ToolContext, args: &Value) -> ToolOutcome {
         }
     };
     ctx.mark_read(path.clone());
+    discover_instructions(ctx, &path);
 
     let lines: Vec<String> = content.lines().map(trim_line).collect();
     let total = lines.len();

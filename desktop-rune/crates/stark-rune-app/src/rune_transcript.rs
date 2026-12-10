@@ -68,10 +68,16 @@ pub struct RowData {
     pub hide_body: bool,
     /// `metadata.kind` for `SessionEventDivider`: `"aborted"` or `"compaction"`.
     pub event: String,
-    /// Compaction token metadata (`SessionEventDivider`).
+    /// Compaction token metadata for `SessionEventDivider`.
     pub event_tokens_before: u64,
     pub event_input: u64,
     pub event_output: u64,
+    /// Compaction projection (`metadata.status/summary/error`): the quiet
+    /// divider's outcome, expandable summary, and failure card text.
+    pub event_status: String,
+    pub event_summary: String,
+    pub event_error_type: String,
+    pub event_error_message: String,
     /// `metadata.usage` present: the reference UI shows the token/time footer only then.
     pub has_usage: bool,
     /// `metadata.usage.total_input_tokens` / `total_output_tokens`.
@@ -441,6 +447,9 @@ impl ProviderState {
 pub struct ModelOption {
     pub id: String,
     pub name: String,
+    /// Server-learned context window (`GET /api/models` `context`); 0 when
+    /// the provider has not reported one for this model.
+    pub context: u64,
 }
 
 impl ModelOption {
@@ -456,6 +465,7 @@ impl ModelOption {
                 .and_then(|x| x.as_str())
                 .unwrap_or("")
                 .to_string(),
+            context: v.get("context").and_then(|x| x.as_u64()).unwrap_or(0),
         }
     }
 }
@@ -1158,6 +1168,9 @@ pub struct RuneTranscriptState {
     /// (`Show N more files`, Rune `collapsible` rule: conditional content,
     /// no height animation).
     pub expanded_artifacts: std::collections::HashSet<String>,
+    /// Compaction dividers whose summary is expanded (upstream quiet
+    /// compaction disclosure, keyed `cmp-<message id>`).
+    pub expanded_compactions: std::collections::HashSet<String>,
     /// Row key whose Review modal is open (`artifact-review-*` layer).
     pub artifact_review: Option<String>,
     /// Undo pill per artifact row (`run_id` runs only; the reference UI disables the
@@ -1258,6 +1271,7 @@ impl std::fmt::Debug for RuneTranscriptState {
             .field("copied_code", &self.copied_code)
             .field("expanded_diffs", &self.expanded_diffs.len())
             .field("expanded_artifacts", &self.expanded_artifacts.len())
+            .field("expanded_compactions", &self.expanded_compactions.len())
             .field("artifact_review", &self.artifact_review)
             .field("artifact_undo", &self.artifact_undo.len())
             .field("artifact_undo_inbox", &self.artifact_undo_inbox.is_some())
@@ -1332,6 +1346,7 @@ impl Clone for RuneTranscriptState {
             copied_at: self.copied_at,
             expanded_diffs: self.expanded_diffs.clone(),
             expanded_artifacts: self.expanded_artifacts.clone(),
+            expanded_compactions: self.expanded_compactions.clone(),
             artifact_review: self.artifact_review.clone(),
             artifact_undo: self.artifact_undo.clone(),
             artifact_undo_inbox: None,
@@ -1476,6 +1491,7 @@ impl RuneTranscriptState {
             copied_at: None,
             expanded_diffs: std::collections::HashSet::new(),
             expanded_artifacts: std::collections::HashSet::new(),
+            expanded_compactions: std::collections::HashSet::new(),
             artifact_review: None,
             artifact_undo: std::collections::HashMap::new(),
             artifact_undo_inbox: None,
@@ -1567,6 +1583,7 @@ impl RuneTranscriptState {
             copied_at: None,
             expanded_diffs: std::collections::HashSet::new(),
             expanded_artifacts: std::collections::HashSet::new(),
+            expanded_compactions: std::collections::HashSet::new(),
             artifact_review: None,
             artifact_undo: std::collections::HashMap::new(),
             artifact_undo_inbox: None,
@@ -1663,6 +1680,7 @@ impl RuneTranscriptState {
             copied_at: None,
             expanded_diffs: std::collections::HashSet::new(),
             expanded_artifacts: std::collections::HashSet::new(),
+            expanded_compactions: std::collections::HashSet::new(),
             artifact_review: None,
             artifact_undo: std::collections::HashMap::new(),
             artifact_undo_inbox: None,
@@ -4766,6 +4784,10 @@ fn drill_row_from_msg(r: &ChatMsgRow) -> RowData {
         event_tokens_before: r.event_tokens_before,
         event_input: r.event_input,
         event_output: r.event_output,
+        event_status: r.event_status.clone(),
+        event_summary: r.event_summary.clone(),
+        event_error_type: r.event_error_type.clone(),
+        event_error_message: r.event_error_message.clone(),
         has_usage: r.has_usage,
         tokens_in: r.tokens_in,
         tokens_out: r.tokens_out,
@@ -6308,19 +6330,6 @@ fn artifact_review_overlay<S: TranscriptHost + 'static>(
         )
 }
 
-/// `compactTokens` (`SessionEventDivider`): `1240` → `1.2k`, `2M` → `2.0M`.
-fn compact_tokens(value: u64) -> String {
-    if value >= 1_000_000 {
-        format!("{:.1}M", value as f64 / 1_000_000.0)
-    } else if value >= 10_000 {
-        format!("{:.0}k", value as f64 / 1_000.0)
-    } else if value >= 1_000 {
-        format!("{:.1}k", value as f64 / 1_000.0)
-    } else {
-        value.to_string()
-    }
-}
-
 /// `toLocaleString()` token grouping (en-US): `1234` → `1,234`.
 fn thousands(n: u64) -> String {
     let digits = n.to_string();
@@ -6569,11 +6578,27 @@ fn home_icon_archive(size: f32, color: rune::Color) -> rune::Shape {
 /// `SessionEventDivider` (`MessageBubble.tsx` + `.session-event*` CSS): the
 /// hairline-framed "Session aborted / compacted" status row.
 fn home_session_event<S: TranscriptHost + 'static>(
+    s: &S,
     r: &RowData,
     which: Thread,
     retry_prompt: &str,
 ) -> El {
     let aborted = r.event == "aborted";
+    let failed = r.event_status == "failed";
+    // Upstream quiet-compaction outcome labels
+    // (`ui.messagePart.compaction.*`): completed reads "Compacted";
+    // failures name how they ended.
+    let label = if aborted {
+        "Session aborted".to_string()
+    } else if failed {
+        match r.event_error_type.as_str() {
+            "aborted" => "Session compaction cancelled".to_string(),
+            "compaction.interrupted" => "Session compaction interrupted".to_string(),
+            _ => "Session compaction failed".to_string(),
+        }
+    } else {
+        "Compacted".to_string()
+    };
     let line = || {
         rune::el().grow(1.0).h(1.0).linear_gradient(
             std::f32::consts::FRAC_PI_2,
@@ -6595,13 +6620,13 @@ fn home_session_event<S: TranscriptHost + 'static>(
         .radius(6.0)
         .border(
             1.0,
-            if aborted {
+            if aborted || failed {
                 home_rgba(252.0, 211.0, 77.0, 0.2)
             } else {
                 home_rgba(255.0, 255.0, 255.0, 0.08)
             },
         )
-        .fill(if aborted {
+        .fill(if aborted || failed {
             home_rgba(252.0, 211.0, 77.0, 0.06)
         } else {
             home_rgba(255.0, 255.0, 255.0, 0.035)
@@ -6609,6 +6634,9 @@ fn home_session_event<S: TranscriptHost + 'static>(
         .center()
         .inert()
         .child(rune::el().size(10.0, 10.0).inert().shape(icon));
+    let expandable = !aborted && !failed && !r.event_summary.trim().is_empty();
+    let expand_key = format!("cmp-{}", r.key);
+    let expanded = expandable && s.thread(which).expanded_compactions.contains(&expand_key);
     let mut main = row()
         .key(format!("{}-main", r.key))
         .items_center()
@@ -6616,50 +6644,39 @@ fn home_session_event<S: TranscriptHost + 'static>(
         .shrink()
         .child(icon_box)
         .child(
-            text(if aborted {
-                "Session aborted".to_string()
-            } else {
-                "Session compacted".to_string()
-            })
-            .font({
-                let mut style = rune::tok::TextStyle::new(10.5, 600.0);
-                style.line_height = 14.0;
-                // `.session-event-label` `letter-spacing: .01em`.
-                style.tracking = 0.105;
-                style
-            })
-            .color(if aborted {
-                home_ink("#e4c46a")
-            } else {
-                home_ink("#a1a1a9")
-            }),
+            text(label)
+                .font({
+                    let mut style = rune::tok::TextStyle::new(10.5, 600.0);
+                    style.line_height = 14.0;
+                    // `.session-event-label` `letter-spacing: .01em`.
+                    style.tracking = 0.105;
+                    style
+                })
+                .color(if aborted {
+                    home_ink("#e4c46a")
+                } else if failed {
+                    home_ink("#f0a6b1")
+                } else {
+                    home_ink("#a1a1a9")
+                }),
         );
-    if !aborted {
-        let meta = if r.event_input > 0 || r.event_output > 0 {
-            let mut parts = Vec::new();
-            if r.event_input > 0 {
-                parts.push(format!("{} in", compact_tokens(r.event_input)));
-            }
-            if r.event_output > 0 {
-                parts.push(format!("{} out", compact_tokens(r.event_output)));
-            }
-            parts.join(" · ")
-        } else if r.event_tokens_before > 0 {
-            format!("{} context", compact_tokens(r.event_tokens_before))
-        } else {
-            String::new()
-        };
-        if !meta.is_empty() {
-            main = main.child(
-                text(meta)
-                    .font({
-                        let mut style = rune::tok::TextStyle::new(9.5, 400.0).mono();
-                        style.line_height = 9.5;
-                        style
-                    })
-                    .color(home_ink("#5f5f68")),
-            );
-        }
+    if !aborted && !failed && (r.event_input > 0 || r.event_output > 0) {
+        // Upstream usage line: "{{input}} in · {{output}} out" with Intl
+        // compact numbers (only counts that were actually spent).
+        let meta = format!(
+            "{} in · {} out",
+            crate::token_stats::compact(r.event_input),
+            crate::token_stats::compact(r.event_output)
+        );
+        main = main.child(
+            text(meta)
+                .font({
+                    let mut style = rune::tok::TextStyle::new(9.5, 400.0).mono();
+                    style.line_height = 9.5;
+                    style
+                })
+                .color(home_ink("#5f5f68")),
+        );
     }
     if aborted {
         main = main.child(
@@ -6710,7 +6727,20 @@ fn home_session_event<S: TranscriptHost + 'static>(
                 ),
         );
     }
-    row()
+    if expandable {
+        let toggle_key = expand_key.clone();
+        main = main
+            .role("button")
+            .focusable(true)
+            .label("Toggle compaction summary")
+            .on_press(move |s: &mut S| {
+                let thread = s.thread_mut(which);
+                if !thread.expanded_compactions.remove(&toggle_key) {
+                    thread.expanded_compactions.insert(toggle_key.clone());
+                }
+            });
+    }
+    let divider = row()
         .key(format!("{}-session-event", r.key))
         .role("status")
         .live_region(rune::LiveRegion::Polite)
@@ -6721,7 +6751,57 @@ fn home_session_event<S: TranscriptHost + 'static>(
         .mb(24.0)
         .child(line())
         .child(main)
-        .child(line())
+        .child(line());
+    let mut out = col()
+        .key(format!("{}-session-event-col", r.key))
+        .w_full()
+        .child(divider);
+    if expanded {
+        out = out.child(
+            text(r.event_summary.trim().to_string())
+                .key(format!("{}-summary", r.key))
+                .font(rune::tok::TextStyle::new(12.0, 400.0))
+                .color(home_ink("#a1a1a9"))
+                .wrap_anywhere()
+                .w_full()
+                .mb(16.0),
+        );
+    }
+    // Failed compactions carry the upstream error card (suppressed for
+    // cancellations/interruptions, which the divider label already says).
+    if failed
+        && !r.event_error_message.is_empty()
+        && !matches!(
+            r.event_error_type.as_str(),
+            "aborted" | "compaction.interrupted"
+        )
+    {
+        out = out.child(
+            row()
+                .key(format!("{}-error", r.key))
+                .w_full()
+                .pt(10.0)
+                .pb(10.0)
+                .pl(10.0)
+                .pr(12.0)
+                .child(
+                    rune::el()
+                        .key("accent")
+                        .pin(Some(0.0), Some(8.0), None, Some(8.0))
+                        .w(2.0)
+                        .radius(2.0)
+                        .fill(home_ink("#fda4af")),
+                )
+                .child(
+                    text(r.event_error_message.clone())
+                        .font(rune::tok::TextStyle::new(12.0, 400.0))
+                        .color(home_ink("#e4e4e7"))
+                        .wrap_anywhere()
+                        .w_full(),
+                ),
+        );
+    }
+    out
 }
 
 /// Which entrance a row gets the first time it appears. `None` once the row has
@@ -6788,7 +6868,7 @@ fn home_row<S: TranscriptHost + 'static>(
     // The day divider stays put; the entrance belongs to the message group.
     let entrance = row_entrance(r, &t.seen_rows);
     let mut group = if !r.event.is_empty() {
-        home_session_event::<S>(r, which, &retry_prompt)
+        home_session_event::<S>(s, r, which, &retry_prompt)
     } else {
         match r.role {
             "user" => home_user_row::<S>(s, which, r, max_w),
@@ -8247,9 +8327,15 @@ fn transcript_body_with<S: TranscriptHost + crate::settings::SettingsHost + 'sta
             root = root.child(super::notes::notes_sheet::<S>(&s.notes, which));
         }
         if s.stats_open {
+            let context_limit = s
+                .models
+                .iter()
+                .find(|model| model.id == s.model)
+                .map(|model| model.context)
+                .unwrap_or(0);
             root = root.child(super::token_stats::stats_sheet::<S>(
                 &s.usage,
-                &s.model,
+                context_limit,
                 std::rc::Rc::new(move |s: &mut S| {
                     s.thread_mut(which).stats_open = false;
                 }),
@@ -9151,10 +9237,12 @@ mod tests {
             ModelOption {
                 id: "m1".to_string(),
                 name: "Model One".to_string(),
+                context: 0,
             },
             ModelOption {
                 id: "m2".to_string(),
                 name: "Model Two".to_string(),
+                context: 0,
             },
         ];
         init.models_ok = true;

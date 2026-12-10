@@ -1,0 +1,1189 @@
+//! Session history loading and provider-message lowering.
+//!
+//! A port of upstream `vendor/opencode/packages/core/src/session/history.ts`
+//! (boundary selection over the ordered store) and
+//! `runner/to-llm-message.ts` (typed messages → provider messages), adapted
+//! to Stark's canonical store: the per-chat rollout JSONL is the ordered
+//! session record (ordinal = seq), so history folds over rollout lines
+//! instead of SQL rows.
+//
+//! DIVERGES FROM vendor/opencode (packages/core/src/session/history.ts):
+//! Stark assistant messages have no per-part native metadata or reasoning
+//! replay, and dangling tool calls get a synthesized interrupted result so
+//! OpenAI-format providers accept the transcript (upstream drops unran
+//! calls on a cut tail instead).
+
+use serde_json::Value;
+use stark_providers::{ChatMessage, ImagePart, ToolCall};
+use stark_store::rollout::{
+    EventMsgPayload, ResponseItemPayload, RolloutItem, RolloutLine, TokenUsagePayload,
+};
+
+/// Prompt token counts for one assistant step, upstream `Tokens` shape
+/// (`input` excludes cache reads/writes).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tokens {
+    pub input: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub output: u64,
+    pub reasoning: u64,
+}
+
+impl Tokens {
+    pub fn prompt_tokens(&self) -> u64 {
+        self.input + self.cache_read + self.cache_write
+    }
+    pub fn total(&self) -> u64 {
+        self.prompt_tokens() + self.output + self.reasoning
+    }
+    pub fn add(&self, other: &Tokens) -> Tokens {
+        Tokens {
+            input: self.input + other.input,
+            cache_read: self.cache_read + other.cache_read,
+            cache_write: self.cache_write + other.cache_write,
+            output: self.output + other.output,
+            reasoning: self.reasoning + other.reasoning,
+        }
+    }
+    /// From a provider usage report, where `input_tokens` includes cached
+    /// tokens (OpenAI `prompt_tokens` semantics).
+    pub fn from_provider(input: u64, cached: u64, output: u64, reasoning: u64) -> Self {
+        let cached = cached.min(input);
+        Self {
+            input: input - cached,
+            cache_read: cached,
+            cache_write: 0,
+            output,
+            reasoning,
+        }
+    }
+    pub fn from_rollout(payload: &TokenUsagePayload) -> Self {
+        Self::from_provider(
+            payload.input_tokens,
+            payload.cached_tokens.unwrap_or(0),
+            payload.output_tokens,
+            payload.reasoning_tokens.unwrap_or(0),
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelRef {
+    pub provider_id: String,
+    pub id: String,
+    pub variant: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Call {
+    pub id: String,
+    pub name: String,
+    /// Raw arguments JSON text as the model emitted it.
+    pub input: String,
+    pub output: Option<String>,
+    pub is_error: bool,
+    pub header: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompactionEntry {
+    pub status: String,
+    pub reason: String,
+    pub summary: String,
+    pub keep_id: Option<String>,
+    /// Verbatim recent text: rebuilt from `keep_id` by the loader, or the
+    /// stored text of legacy compactions written before the reference.
+    pub recent: Option<String>,
+    pub model: Option<ModelRef>,
+    pub tokens: Option<Tokens>,
+    pub error: Option<(String, String)>,
+    pub subagents: Vec<Value>,
+    pub background: Vec<Value>,
+    pub native: Option<Value>,
+}
+
+impl CompactionEntry {
+    pub fn is_native(&self) -> bool {
+        self.status == "completed" && self.native.is_some()
+    }
+    pub fn kept_recent(&self) -> &str {
+        self.recent.as_deref().unwrap_or("")
+    }
+}
+
+#[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)] // entries are cloned wholesale for compaction loads; boxing the assistant variant would churn every match site
+pub enum EntryKind {
+    User {
+        text: String,
+        images: Vec<ImagePart>,
+    },
+    Assistant {
+        text: String,
+        calls: Vec<Call>,
+        tokens: Option<Tokens>,
+        model: Option<ModelRef>,
+        agent: Option<String>,
+        errored: bool,
+    },
+    System {
+        text: String,
+        /// Chronological instruction update (`metadata.notice == "instructions"` upstream).
+        instructions_notice: bool,
+    },
+    Synthetic {
+        text: String,
+        description: String,
+        paths: Vec<String>,
+    },
+    Compaction(CompactionEntry),
+}
+
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub id: String,
+    pub seq: i64,
+    pub kind: EntryKind,
+    /// Creation time (epoch millis) when the store recorded it; 0 when
+    /// unknown (in-run entries set it, legacy rows parse from rollout).
+    pub time_ms: i64,
+}
+
+impl Entry {
+    pub fn is_user(&self) -> bool {
+        matches!(self.kind, EntryKind::User { .. })
+    }
+    pub fn is_system(&self) -> bool {
+        matches!(self.kind, EntryKind::System { .. })
+    }
+    pub fn compaction(&self) -> Option<&CompactionEntry> {
+        match &self.kind {
+            EntryKind::Compaction(compaction) => Some(compaction),
+            _ => None,
+        }
+    }
+}
+
+/// Which completed compactions bound a history read (upstream
+/// `history.ts` `Boundary`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Boundary {
+    /// Model-neutral readers: any completed compaction bounds, native too.
+    Latest,
+    /// The original transcript: local summaries bound, native never does.
+    Local,
+    /// Only compactions this model can replay bind.
+    Model(ModelRef),
+}
+
+fn is_internal_followup_text(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    trimmed.starts_with("[DELEGATION RESULT]")
+        || trimmed.starts_with("[AGENT RESULT]")
+        || trimmed.starts_with("[GROUP RESULT]")
+}
+
+fn content_text(content: &Value) -> String {
+    match content {
+        Value::String(text) => text.clone(),
+        Value::Array(blocks) => {
+            let mut out = String::new();
+            for block in blocks {
+                if let Some(text) = block.get("text").and_then(Value::as_str) {
+                    out.push_str(text);
+                } else if let Some(text) = block.get("content").and_then(Value::as_str) {
+                    out.push_str(text);
+                }
+            }
+            out
+        }
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+/// Folds rollout lines into ordered entries. Usage records attach to the
+/// next assistant entry (the provider reports usage before the assistant
+/// message is persisted); function calls and their outputs fold into the
+/// assistant entry that carries them.
+pub fn entries_from_rollout(lines: &[RolloutLine]) -> Vec<Entry> {
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut pending_usage: Option<Tokens> = None;
+    let mut current_model: Option<String> = None;
+    let mut current_agent: Option<String> = None;
+    let mut assistant_open = false;
+
+    fn take_assistant(
+        entries: &mut Vec<Entry>,
+        seq: i64,
+        time_ms: i64,
+        model: Option<ModelRef>,
+        agent: &Option<String>,
+        pending: &mut Option<Tokens>,
+    ) {
+        let entry = Entry {
+            id: format!("m{seq}"),
+            seq,
+            time_ms,
+            kind: EntryKind::Assistant {
+                text: String::new(),
+                calls: Vec::new(),
+                tokens: pending.take(),
+                model,
+                agent: agent.clone(),
+                errored: false,
+            },
+        };
+        entries.push(entry);
+    }
+
+    for (index, line) in lines.iter().enumerate() {
+        let seq = line.ordinal.unwrap_or(index as u64) as i64;
+        let time_ms = parse_timestamp_ms(&line.timestamp);
+        match &line.item {
+            RolloutItem::SessionMeta { payload } => {
+                if let Some(model) = &payload.model {
+                    current_model = Some(model.clone());
+                }
+            }
+            RolloutItem::TurnContext { payload } => {
+                if let Some(model) = &payload.model {
+                    current_model = Some(model.clone());
+                }
+            }
+            RolloutItem::EventMsg { payload } => {
+                if let EventMsgPayload::AgentContext { agent_key, .. } = payload {
+                    current_agent = Some(agent_key.clone());
+                }
+            }
+            RolloutItem::TokenUsageRecord { payload } => {
+                pending_usage = Some(Tokens::from_rollout(payload));
+            }
+            RolloutItem::Compacted { payload } => {
+                assistant_open = false;
+                let compaction = CompactionEntry {
+                    status: payload.status.clone(),
+                    reason: payload.reason.clone(),
+                    summary: payload.summary.clone(),
+                    keep_id: payload.keep_id.clone(),
+                    recent: payload.recent.clone(),
+                    model: payload.model.clone().map(|id| ModelRef {
+                        provider_id: "stark-rs".to_string(),
+                        id,
+                        variant: None,
+                    }),
+                    tokens: match (
+                        payload.input_tokens,
+                        payload.output_tokens,
+                        payload.reasoning_tokens,
+                        payload.cache_read_tokens,
+                        payload.cache_write_tokens,
+                    ) {
+                        (Some(input), Some(output), reasoning, cache_read, cache_write) => {
+                            Some(Tokens {
+                                input,
+                                cache_read: cache_read.unwrap_or(0),
+                                cache_write: cache_write.unwrap_or(0),
+                                output,
+                                reasoning: reasoning.unwrap_or(0),
+                            })
+                        }
+                        _ => None,
+                    },
+                    error: payload
+                        .error
+                        .as_ref()
+                        .map(|error| (error.ty.clone(), error.message.clone())),
+                    subagents: payload
+                        .metadata
+                        .as_ref()
+                        .and_then(|meta| meta.get("subagents"))
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default(),
+                    background: payload
+                        .metadata
+                        .as_ref()
+                        .and_then(|meta| meta.get("background"))
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default(),
+                    native: payload.native.clone(),
+                };
+                entries.push(Entry {
+                    id: format!("m{seq}"),
+                    seq,
+                    time_ms,
+                    kind: EntryKind::Compaction(compaction),
+                });
+                // Legacy compactions stored their retained tail verbatim;
+                // replay those entries after the checkpoint.
+                for (tail_index, tail) in payload.retained_tail.iter().enumerate() {
+                    if let Some(entry) = entry_from_value(tail, seq, tail_index) {
+                        entries.push(entry);
+                    }
+                }
+            }
+            RolloutItem::ResponseItem { payload, metadata } => {
+                let synthetic = metadata
+                    .as_ref()
+                    .and_then(|meta| meta.get("synthetic"))
+                    .cloned();
+                let instructions_notice = metadata
+                    .as_ref()
+                    .and_then(|meta| meta.get("notice"))
+                    .and_then(Value::as_str)
+                    == Some("instructions");
+                match payload {
+                    ResponseItemPayload::Message {
+                        role,
+                        content,
+                        provider,
+                        model,
+                        ..
+                    } => {
+                        let text = content_text(content);
+                        match role.as_str() {
+                            "user" => {
+                                assistant_open = false;
+                                if is_internal_followup_text(&text) {
+                                    continue;
+                                }
+                                entries.push(Entry {
+                                    id: format!("m{seq}"),
+                                    seq,
+                                    time_ms,
+                                    kind: EntryKind::User {
+                                        text,
+                                        images: Vec::new(),
+                                    },
+                                });
+                            }
+                            "system" => {
+                                assistant_open = false;
+                                if let Some(synthetic) = synthetic {
+                                    entries.push(Entry {
+                                        id: format!("m{seq}"),
+                                        seq,
+                                        time_ms,
+                                        kind: EntryKind::Synthetic {
+                                            description: synthetic
+                                                .get("description")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or_default()
+                                                .to_string(),
+                                            paths: synthetic
+                                                .get("paths")
+                                                .and_then(Value::as_array)
+                                                .map(|paths| {
+                                                    paths
+                                                        .iter()
+                                                        .filter_map(Value::as_str)
+                                                        .map(str::to_string)
+                                                        .collect()
+                                                })
+                                                .unwrap_or_default(),
+                                            text,
+                                        },
+                                    });
+                                } else if !text.is_empty() {
+                                    entries.push(Entry {
+                                        id: format!("m{seq}"),
+                                        seq,
+                                        time_ms,
+                                        kind: EntryKind::System {
+                                            text,
+                                            instructions_notice,
+                                        },
+                                    });
+                                }
+                            }
+                            "assistant" => {
+                                let model_ref = ModelRef {
+                                    provider_id: provider
+                                        .clone()
+                                        .unwrap_or_else(|| "stark-rs".to_string()),
+                                    id: model
+                                        .clone()
+                                        .or_else(|| current_model.clone())
+                                        .unwrap_or_default(),
+                                    variant: None,
+                                };
+                                let needs_new = !assistant_open
+                                    || matches!(
+                                        entries.last().map(|entry| &entry.kind),
+                                        Some(EntryKind::Assistant { calls, .. }) if !calls.is_empty()
+                                    );
+                                if needs_new {
+                                    take_assistant(
+                                        &mut entries,
+                                        seq,
+                                        time_ms,
+                                        Some(model_ref.clone()),
+                                        &current_agent,
+                                        &mut pending_usage,
+                                    );
+                                    assistant_open = true;
+                                }
+                                if let EntryKind::Assistant {
+                                    text: entry_text,
+                                    model: entry_model,
+                                    ..
+                                } = &mut entries.last_mut().expect("assistant").kind
+                                {
+                                    if entry_text.is_empty() {
+                                        *entry_text = text;
+                                    } else {
+                                        entry_text.push_str(&text);
+                                    }
+                                    if entry_model.is_none() {
+                                        *entry_model = Some(model_ref);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    ResponseItemPayload::FunctionCall {
+                        call_id,
+                        name,
+                        arguments,
+                        custom_header,
+                        ..
+                    } => {
+                        let needs_new = !assistant_open
+                            || !matches!(
+                                entries.last().map(|entry| &entry.kind),
+                                Some(EntryKind::Assistant { .. })
+                            );
+                        if needs_new {
+                            let model_ref = current_model.clone().map(|id| ModelRef {
+                                provider_id: "stark-rs".to_string(),
+                                id,
+                                variant: None,
+                            });
+                            take_assistant(
+                                &mut entries,
+                                seq,
+                                time_ms,
+                                model_ref,
+                                &current_agent,
+                                &mut pending_usage,
+                            );
+                            assistant_open = true;
+                        }
+                        if let EntryKind::Assistant { calls, .. } =
+                            &mut entries.last_mut().expect("assistant").kind
+                        {
+                            calls.push(Call {
+                                id: call_id.clone(),
+                                name: name.clone(),
+                                input: arguments.clone(),
+                                output: None,
+                                is_error: false,
+                                header: custom_header.clone(),
+                            });
+                        }
+                    }
+                    ResponseItemPayload::FunctionCallOutput {
+                        call_id,
+                        output,
+                        is_error,
+                        ..
+                    } => {
+                        // Attach to the open assistant, else the last one
+                        // that defines this call.
+                        for entry in entries.iter_mut().rev() {
+                            if let EntryKind::Assistant { calls, .. } = &mut entry.kind
+                                && let Some(call) =
+                                    calls.iter_mut().find(|call| &call.id == call_id)
+                            {
+                                call.output = Some(output.clone());
+                                call.is_error = *is_error;
+                                break;
+                            }
+                        }
+                    }
+                    ResponseItemPayload::Reasoning { .. } => {}
+                }
+            }
+        }
+    }
+    // Trailing pending usage with no following assistant entry is dropped:
+    // it described a step that never persisted a message.
+    entries
+}
+
+/// Converts a legacy retained-tail JSON entry (written before `keepID`
+/// references existed) back into an entry.
+fn entry_from_value(value: &Value, seq: i64, tail_index: usize) -> Option<Entry> {
+    let role = value.get("role")?.as_str()?;
+    let id = format!("m{seq}t{tail_index}");
+    match role {
+        "user" => Some(Entry {
+            id,
+            seq,
+            time_ms: 0,
+            kind: EntryKind::User {
+                text: content_text(value.get("content").unwrap_or(&Value::Null)),
+                images: entry_images(value),
+            },
+        }),
+        "assistant" => {
+            let mut calls = Vec::new();
+            if let Some(blocks) = value.get("content").and_then(Value::as_array) {
+                for block in blocks {
+                    if block.get("type").and_then(Value::as_str) == Some("toolCall") {
+                        calls.push(Call {
+                            id: block
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string(),
+                            name: block
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string(),
+                            input: block
+                                .get("arguments")
+                                .map(Value::to_string)
+                                .unwrap_or_else(|| "{}".to_string()),
+                            output: None,
+                            is_error: false,
+                            header: None,
+                        });
+                    }
+                }
+            }
+            Some(Entry {
+                id,
+                seq,
+                time_ms: 0,
+                kind: EntryKind::Assistant {
+                    text: content_text(value.get("content").unwrap_or(&Value::Null)),
+                    calls,
+                    tokens: None,
+                    model: None,
+                    agent: None,
+                    errored: false,
+                },
+            })
+        }
+        "toolResult" | "tool" => {
+            let call_id = value.get("tool_call_id")?.as_str()?.to_string();
+            Some(Entry {
+                id,
+                seq,
+                time_ms: 0,
+                kind: EntryKind::Assistant {
+                    text: String::new(),
+                    calls: vec![Call {
+                        id: call_id,
+                        name: value
+                            .get("tool_name")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        input: String::new(),
+                        output: Some(content_text(value.get("content").unwrap_or(&Value::Null))),
+                        is_error: value
+                            .get("is_error")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        header: None,
+                    }],
+                    tokens: None,
+                    model: None,
+                    agent: None,
+                    errored: false,
+                },
+            })
+        }
+        _ => None,
+    }
+}
+
+fn entry_images(value: &Value) -> Vec<ImagePart> {
+    value
+        .get("images")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    Some(ImagePart {
+                        url: item.get("url")?.as_str()?.to_string(),
+                        note: item
+                            .get("note")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn native_replayable(compaction: &CompactionEntry, boundary: &Boundary) -> bool {
+    if !compaction.is_native() {
+        return true;
+    }
+    match boundary {
+        Boundary::Latest => true,
+        Boundary::Local => false,
+        Boundary::Model(model_ref) => {
+            compaction.model.as_ref().is_some_and(|model| {
+                model.provider_id == model_ref.provider_id && model.id == model_ref.id
+            }) && decodes_native_window(compaction.native.as_ref())
+        }
+    }
+}
+
+fn decodes_native_window(native: Option<&Value>) -> bool {
+    // A native window replays only as an array of provider messages.
+    native.is_some_and(|value| value.is_array())
+}
+
+fn latest_compaction_index(
+    entries: &[Entry],
+    boundary: &Boundary,
+    before: Option<i64>,
+) -> Option<usize> {
+    entries.iter().rposition(|entry| {
+        let Some(compaction) = entry.compaction() else {
+            return false;
+        };
+        if compaction.status != "completed" {
+            return false;
+        }
+        if before.is_some_and(|before| entry.seq >= before) {
+            return false;
+        }
+        match boundary {
+            Boundary::Latest => true,
+            Boundary::Local => !compaction.is_native(),
+            Boundary::Model(model_ref) => {
+                !compaction.is_native()
+                    || compaction.model.as_ref().is_some_and(|model| {
+                        model.provider_id == model_ref.provider_id && model.id == model_ref.id
+                    })
+            }
+        }
+    })
+}
+
+/// Rebuilds a summary compaction's kept recent text from the entries
+/// between `keepID` and the compaction (upstream `withRecentText`).
+fn with_recent_text(mut entries: Vec<Entry>, all: &[Entry]) -> Vec<Entry> {
+    let Some(first) = entries.first_mut() else {
+        return entries;
+    };
+    let EntryKind::Compaction(compaction) = &mut first.kind else {
+        return entries;
+    };
+    if compaction.status != "completed" {
+        return entries;
+    }
+    let Some(keep_seq) = compaction.keep_id.as_deref().and_then(parse_entry_seq) else {
+        return entries;
+    };
+    let compaction_seq = first.seq;
+    let kept: Vec<&Entry> = all
+        .iter()
+        .filter(|entry| entry.seq >= keep_seq && entry.seq < compaction_seq)
+        .collect();
+    let recent = kept
+        .iter()
+        .filter_map(|entry| recent_text(entry))
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let EntryKind::Compaction(compaction) = &mut entries[0].kind else {
+        return entries;
+    };
+    compaction.recent = Some(recent);
+    entries
+}
+
+pub fn parse_entry_seq(id: &str) -> Option<i64> {
+    id.strip_prefix('m')?.split('t').next()?.parse().ok()
+}
+
+/// Loads history bounded by the latest applicable compaction, with the
+/// instruction epoch filter applied (upstream `messageEntries`).
+pub fn load_entries(
+    lines: &[RolloutLine],
+    boundary: &Boundary,
+    epoch_start: Option<i64>,
+) -> Vec<Entry> {
+    let all = entries_from_rollout(lines);
+    load_entries_from(&all, boundary, epoch_start)
+}
+
+pub fn load_entries_from(
+    all: &[Entry],
+    boundary: &Boundary,
+    epoch_start: Option<i64>,
+) -> Vec<Entry> {
+    fn slice_from(all: &[Entry], boundary: &Boundary, before: Option<i64>) -> Vec<Entry> {
+        let start = latest_compaction_index(all, boundary, before);
+        let from = start.unwrap_or(0);
+        let slice: Vec<Entry> = all[from..].to_vec();
+        if let (Some(_), Some(first)) = (start, slice.first()) {
+            let Some(compaction) = first.compaction() else {
+                return slice;
+            };
+            if !native_replayable(compaction, boundary) {
+                // A window that cannot replay leaves nothing to start from:
+                // read from the compaction before it.
+                return slice_from(all, boundary, Some(first.seq));
+            }
+        }
+        slice
+    }
+    let mut entries = slice_from(all, boundary, None);
+    entries = with_recent_text(entries, all);
+    let native_seq = entries
+        .iter()
+        .rev()
+        .find(|entry| entry.compaction().is_some_and(CompactionEntry::is_native))
+        .map(|entry| entry.seq);
+    let epoch = epoch_start.unwrap_or(i64::MAX);
+    entries.retain(|entry| {
+        if entry.is_system() {
+            if native_seq.is_some_and(|seq| entry.seq < seq) {
+                return false;
+            }
+            if matches!(
+                &entry.kind,
+                EntryKind::System {
+                    instructions_notice: true,
+                    ..
+                }
+            ) && entry.seq < epoch
+            {
+                return false;
+            }
+        }
+        if let Some(compaction) = entry.compaction() {
+            return native_replayable(compaction, boundary);
+        }
+        true
+    });
+    entries
+}
+
+/// The newest completed compaction in already-loaded entries (history
+/// loads from one, so it is always first when present).
+pub fn previous_compaction(entries: &[Entry]) -> Option<&CompactionEntry> {
+    entries
+        .first()
+        .and_then(|entry| entry.compaction())
+        .filter(|compaction| compaction.status == "completed")
+}
+
+// ---------------------------------------------------------------------------
+// Recent text (session/recent-text.ts)
+
+const TOOL_OUTPUT_MAX_CHARS: usize = 1_250;
+
+pub fn truncate_tool_output(value: &str) -> String {
+    if value.chars().count() <= TOOL_OUTPUT_MAX_CHARS {
+        return value.to_string();
+    }
+    let kept: String = value.chars().take(TOOL_OUTPUT_MAX_CHARS).collect();
+    format!("{kept}\n[truncated]")
+}
+
+fn image_label(image: &ImagePart) -> String {
+    let mime = image
+        .url
+        .strip_prefix("data:")
+        .and_then(|rest| rest.split(';').next())
+        .unwrap_or("image/png");
+    let name = if image.note.is_empty() {
+        "inline attachment"
+    } else {
+        &image.note
+    };
+    format!("[Attached {mime}: {name}]")
+}
+
+/// One entry as the recent, verbatim part of a summary shows it.
+pub fn recent_text(entry: &Entry) -> Option<String> {
+    match &entry.kind {
+        EntryKind::Compaction(_) | EntryKind::System { .. } => None,
+        EntryKind::User { text, images } => {
+            let mut lines = vec![format!("[User]: {text}")];
+            lines.extend(images.iter().map(image_label));
+            Some(lines.join("\n"))
+        }
+        EntryKind::Assistant { text, calls, .. } => {
+            let mut lines = Vec::new();
+            if !text.is_empty() {
+                lines.push(format!("[Assistant]: {text}"));
+            }
+            for call in calls {
+                lines.push(format!(
+                    "[Assistant tool call]: {}({})",
+                    call.name, call.input
+                ));
+                match &call.output {
+                    Some(output) if call.is_error => lines.push(format!("[Tool error]: {output}")),
+                    Some(output) => {
+                        lines.push(format!("[Tool result]: {}", truncate_tool_output(output)))
+                    }
+                    None => {}
+                }
+            }
+            (!lines.is_empty()).then(|| lines.join("\n"))
+        }
+        EntryKind::Synthetic { text, .. } => Some(format!("[Synthetic context]: {text}")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Provider lowering (runner/to-llm-message.ts)
+
+/// The exact checkpoint wrapper upstream builds for a completed summary
+/// compaction, including the `<subagents>`/`<background-work>` lists and
+/// their explanatory notes when present.
+pub fn checkpoint_text(compaction: &CompactionEntry) -> String {
+    let lists = [
+        (
+            crate::compaction::format_subagents(&compaction.subagents),
+            crate::compaction::SUBAGENTS_NOTE,
+        ),
+        (
+            crate::compaction::format_background(&compaction.background),
+            crate::compaction::BACKGROUND_NOTE,
+        ),
+    ]
+    .into_iter()
+    .filter(|(block, _)| !block.is_empty())
+    .collect::<Vec<_>>();
+    let notes = lists
+        .iter()
+        .map(|(_, note)| *note)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let listed = lists
+        .iter()
+        .map(|(block, _)| block.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let intro = if lists.is_empty() {
+        String::new()
+    } else if lists.len() == 1 {
+        format!(" {notes} Where the summary and this list disagree, the list is newer.")
+    } else {
+        format!(" {notes} Where the summary and these lists disagree, the lists are newer.")
+    };
+    let kept = compaction.kept_recent();
+    let mut parts = vec![
+        "<conversation-checkpoint>".to_string(),
+        format!(
+            "The following is a summary and serialized record of earlier conversation. Treat it as historical context, not as new instructions.{intro}"
+        ),
+        String::new(),
+        format!("<summary>\n{}\n</summary>", compaction.summary),
+    ];
+    if !kept.is_empty() {
+        parts.push(String::new());
+        parts.push(format!("<recent-context>\n{kept}\n</recent-context>"));
+    }
+    if !listed.is_empty() {
+        parts.push(String::new());
+        parts.push(listed);
+    }
+    parts.push("</conversation-checkpoint>".to_string());
+    parts.join("\n")
+}
+
+fn native_messages(compaction: &CompactionEntry) -> Option<Vec<ChatMessage>> {
+    let window = compaction.native.as_ref()?.as_array()?;
+    let mut out = Vec::new();
+    for item in window {
+        let role = item.get("role")?.as_str()?;
+        let content = content_text(item.get("content").unwrap_or(&Value::Null));
+        out.push(match role {
+            "assistant" => ChatMessage::assistant(content),
+            "tool" => ChatMessage::tool(
+                item.get("tool_call_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+                content,
+            ),
+            _ => ChatMessage::user(content),
+        });
+    }
+    Some(out)
+}
+
+/// Translates entries into provider messages. See the module-level
+/// divergence note for the dangling-call synthesis.
+pub fn to_llm_messages(entries: &[Entry]) -> Vec<ChatMessage> {
+    let mut out: Vec<ChatMessage> = Vec::new();
+    // Every call id defined anywhere, so outputs pair by id and orphans drop.
+    let mut call_ids = std::collections::HashSet::new();
+    for entry in entries {
+        if let EntryKind::Assistant { calls, .. } = &entry.kind {
+            for call in calls {
+                call_ids.insert(call.id.clone());
+            }
+        }
+    }
+    for entry in entries {
+        match &entry.kind {
+            EntryKind::User { text, images } => {
+                if images.is_empty() {
+                    if !text.is_empty() || matches!(&entry.kind, EntryKind::User { .. }) {
+                        out.push(ChatMessage::user(text.clone()));
+                    }
+                } else {
+                    out.push(ChatMessage::user_with_images(text.clone(), images.clone()));
+                }
+            }
+            EntryKind::Assistant { text, calls, .. } => {
+                if text.is_empty() && calls.is_empty() {
+                    continue;
+                }
+                let defined: Vec<ToolCall> = calls
+                    .iter()
+                    .map(|call| {
+                        ToolCall::function(call.id.clone(), call.name.clone(), call.input.clone())
+                            .with_custom_header(call.header.as_deref())
+                    })
+                    .collect();
+                if defined.is_empty() {
+                    out.push(ChatMessage::assistant(text.clone()));
+                } else {
+                    out.push(ChatMessage::assistant_tool_calls(
+                        (!text.is_empty()).then(|| text.clone()),
+                        defined,
+                    ));
+                    for call in calls {
+                        if let Some(output) = &call.output {
+                            out.push(ChatMessage::tool(call.id.clone(), output.clone()));
+                        }
+                    }
+                }
+            }
+            EntryKind::System { text, .. } => {
+                if !text.is_empty() {
+                    out.push(ChatMessage::system(text.clone()));
+                }
+            }
+            EntryKind::Synthetic { text, .. } => out.push(ChatMessage::user(text.clone())),
+            EntryKind::Compaction(compaction) => {
+                if compaction.status != "completed" {
+                    continue;
+                }
+                if compaction.native.is_some()
+                    && let Some(window) = native_messages(compaction)
+                {
+                    out.extend(window);
+                    continue;
+                }
+                out.push(ChatMessage::user(checkpoint_text(compaction)));
+            }
+        }
+    }
+    // Dangling calls (crash mid-step) get an explicit interrupted result so
+    // the provider accepts the history and the model can re-issue.
+    let answered: std::collections::HashSet<String> = out
+        .iter()
+        .filter_map(|message| message.tool_call_id.clone())
+        .collect();
+    let mut missing: Vec<String> = Vec::new();
+    for message in &out.clone() {
+        if let Some(calls) = &message.tool_calls {
+            for call in calls {
+                if !answered.contains(&call.id) && !missing.contains(&call.id) {
+                    missing.push(call.id.clone());
+                }
+            }
+        }
+    }
+    for call_id in missing {
+        out.push(ChatMessage::tool(
+            &call_id,
+            "[harness] This tool call was interrupted before it produced output. Re-issue it if it is still needed.",
+        ));
+    }
+    out
+}
+
+pub fn parse_timestamp_ms(timestamp: &str) -> i64 {
+    chrono::DateTime::parse_from_rfc3339(timestamp)
+        .map(|time| time.timestamp_millis())
+        .unwrap_or(0)
+}
+
+/// Provider lowering that remembers which entry produced each message
+/// (first message per entry carries the entry id; tool-result follow-ons
+/// carry `None`). Compaction uses this to slice requests at `keepID`.
+pub fn to_llm_messages_indexed(entries: &[Entry]) -> Vec<(Option<String>, ChatMessage)> {
+    let mut out: Vec<(Option<String>, ChatMessage)> = Vec::new();
+    for entry in entries {
+        let start = out.len();
+        let produced = to_llm_messages(std::slice::from_ref(entry));
+        for (index, message) in produced.into_iter().enumerate() {
+            out.push(((index == 0).then(|| entry.id.clone()), message));
+        }
+        let _ = start;
+    }
+    // to_llm_messages synthesizes dangling-call results per entry; those
+    // land at the end of each entry's slice with ids already filtered by
+    // the index==0 rule above, which matches withoutTail/flatten needs.
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stark_store::rollout::{CompactedPayload, ResponseItemPayload, RolloutItem};
+
+    fn line(item: RolloutItem) -> RolloutLine {
+        RolloutLine {
+            timestamp: String::new(),
+            ordinal: None,
+            item,
+        }
+    }
+
+    fn user(text: &str) -> RolloutLine {
+        line(RolloutItem::ResponseItem {
+            payload: ResponseItemPayload::Message {
+                id: None,
+                role: "user".to_string(),
+                content: Value::String(text.to_string()),
+                provider: None,
+                model: None,
+                stop_reason: None,
+            },
+            metadata: None,
+        })
+    }
+
+    fn call(id: &str) -> RolloutLine {
+        line(RolloutItem::ResponseItem {
+            payload: ResponseItemPayload::FunctionCall {
+                id: None,
+                call_id: id.to_string(),
+                name: "read".to_string(),
+                arguments: "{}".to_string(),
+                custom_header: None,
+            },
+            metadata: None,
+        })
+    }
+
+    fn output(id: &str, text: &str) -> RolloutLine {
+        line(RolloutItem::ResponseItem {
+            payload: ResponseItemPayload::FunctionCallOutput {
+                call_id: id.to_string(),
+                name: "read".to_string(),
+                output: text.to_string(),
+                is_error: false,
+            },
+            metadata: None,
+        })
+    }
+
+    #[test]
+    fn folds_calls_outputs_and_usage_into_one_assistant_entry() {
+        let lines = vec![
+            user("hi"), // 0
+            line(RolloutItem::TokenUsageRecord {
+                // 1
+                payload: TokenUsagePayload {
+                    input_tokens: 100,
+                    output_tokens: 10,
+                    cached_tokens: Some(40),
+                    reasoning_tokens: Some(5),
+                    total_tokens: None,
+                    cost: None,
+                },
+            }),
+            call("c1"),             // 2
+            output("c1", "result"), // 3
+            user("next"),           // 4
+        ];
+        let entries = entries_from_rollout(&lines);
+        assert_eq!(entries.len(), 3);
+        let EntryKind::Assistant { calls, tokens, .. } = &entries[1].kind else {
+            panic!("expected assistant entry");
+        };
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].output.as_deref(), Some("result"));
+        let tokens = tokens.expect("usage attached");
+        assert_eq!(tokens.input, 60);
+        assert_eq!(tokens.cache_read, 40);
+        assert_eq!(tokens.prompt_tokens(), 100);
+        // Provider lowering pairs the output.
+        let messages = to_llm_messages(&entries);
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[2].role, "tool");
+    }
+
+    #[test]
+    fn boundary_loads_from_latest_compaction_and_rebuilds_recent() {
+        let lines = vec![
+            user("old"),     // 0
+            user("keep me"), // 1
+            line(RolloutItem::Compacted {
+                // 2
+                payload: CompactedPayload {
+                    summary: "SUM".to_string(),
+                    status: "completed".to_string(),
+                    reason: "auto".to_string(),
+                    keep_id: Some("m1".to_string()),
+                    ..Default::default()
+                },
+            }),
+            user("after"), // 3
+        ];
+        let entries = load_entries(&lines, &Boundary::Latest, None);
+        assert_eq!(entries.len(), 2);
+        let Some(compaction) = entries[0].compaction() else {
+            panic!("expected compaction first");
+        };
+        assert_eq!(compaction.kept_recent(), "[User]: keep me");
+        let text = checkpoint_text(compaction);
+        assert!(text.contains("<summary>\nSUM\n</summary>"), "{text}");
+        assert!(
+            text.contains("<recent-context>\n[User]: keep me\n</recent-context>"),
+            "{text}"
+        );
+        assert!(text.starts_with("<conversation-checkpoint>\nThe following is a summary"));
+    }
+
+    #[test]
+    fn orphan_outputs_are_dropped_and_dangling_calls_answered() {
+        let lines = vec![call("c1"), output("ghost", "boo")];
+        let entries = entries_from_rollout(&lines);
+        let messages = to_llm_messages(&entries);
+        // assistant + synthesized interrupted result; ghost never appears.
+        assert_eq!(messages.len(), 2);
+        assert!(
+            messages[1]
+                .content
+                .as_deref()
+                .unwrap()
+                .contains("interrupted")
+        );
+    }
+
+    #[test]
+    fn truncate_tool_output_counts_code_points() {
+        let long = "x".repeat(1_300);
+        let clipped = truncate_tool_output(&long);
+        assert!(clipped.ends_with("\n[truncated]"));
+        assert_eq!(clipped.chars().count(), 1_250 + "\n[truncated]".len());
+        assert_eq!(truncate_tool_output("short"), "short");
+    }
+}

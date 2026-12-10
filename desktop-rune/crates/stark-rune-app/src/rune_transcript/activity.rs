@@ -2064,16 +2064,22 @@ pub(super) fn retry_status(key: &str, retry: &RetryNotice) -> El {
         )
 }
 
-/// `LiveCompactionStatus`.
+/// `LiveCompactionStatus`: upstream quiet-compaction labels — running
+/// reads "Compacting", completed "Compacted" with the usage line, failed
+/// names how it ended and shows the error when there is one to show.
 pub(super) fn live_compaction_status(key: &str, status: &RunStatusNotice) -> El {
     let failed = status.kind == "compaction_failed";
     let completed = status.kind == "compaction_completed";
     let label = if failed {
-        "Session compaction failed"
+        match status.error_type.as_deref() {
+            Some("aborted") => "Session compaction cancelled",
+            Some("compaction.interrupted") => "Session compaction interrupted",
+            _ => "Session compaction failed",
+        }
     } else if completed {
-        "Session compacted"
+        "Compacted"
     } else {
-        "Session compaction started"
+        "Compacting"
     };
     let line = || {
         rune::el().grow(1.0).h(1.0).linear_gradient(
@@ -2127,8 +2133,8 @@ pub(super) fn live_compaction_status(key: &str, status: &RunStatusNotice) -> El 
         main = main.child(
             text(format!(
                 "{} in · {} out",
-                compact_tokens(status.input_tokens.unwrap_or(0)),
-                compact_tokens(status.output_tokens.unwrap_or(0))
+                crate::token_stats::compact(status.input_tokens.unwrap_or(0)),
+                crate::token_stats::compact(status.output_tokens.unwrap_or(0))
             ))
             .font(mono(9.5, 400.0))
             .color(home_ink("#5f5f68")),
@@ -2140,15 +2146,22 @@ pub(super) fn live_compaction_status(key: &str, status: &RunStatusNotice) -> El 
                 .color(home_ink("#5f5f68")),
         );
     } else if failed {
-        main = main.child(
-            text(if status.reason.as_deref() == Some("no-reduction") {
-                "context unchanged"
-            } else {
-                "continuing with current context"
-            })
-            .font(mono(9.5, 400.0))
-            .color(home_ink("#5f5f68")),
-        );
+        let show_error = status
+            .error_message
+            .as_deref()
+            .filter(|text| !text.is_empty())
+            .is_some()
+            && !matches!(
+                status.error_type.as_deref(),
+                Some("aborted" | "compaction.interrupted")
+            );
+        if show_error {
+            main = main.child(
+                text(status.error_message.clone().unwrap_or_default())
+                    .font(mono(9.5, 400.0))
+                    .color(home_ink("#f0a6b1")),
+            );
+        }
     }
     row()
         .key(format!("{key}-compaction"))
@@ -2185,18 +2198,6 @@ fn home_ink_alert(size: f32) -> rune::Shape {
             home_ink("#fda4af"),
         )
         .view_box(24.0, 24.0)
-}
-
-fn compact_tokens(value: u64) -> String {
-    if value >= 1_000_000 {
-        format!("{:.1}M", value as f64 / 1_000_000.0)
-    } else if value >= 10_000 {
-        format!("{:.0}k", value as f64 / 1_000.0)
-    } else if value >= 1_000 {
-        format!("{:.1}k", value as f64 / 1_000.0)
-    } else {
-        value.to_string()
-    }
 }
 
 #[cfg(test)]

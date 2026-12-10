@@ -37,7 +37,6 @@ pub fn verb(name: &str) -> &str {
         "job_cancel" => "Cancelled job",
         "job_message" => "Messaged job",
         "look_at_screen" => "Looked at screen",
-        "memory" => "Recalled memory",
         "message_agent" => "Messaged agent",
         "personal_os" => "Used personal OS",
         "read" => "Read",
@@ -104,7 +103,6 @@ pub fn summary(name: &str) -> &str {
         "job_cancel" => "cancelled a job",
         "job_message" => "messaged a job",
         "look_at_screen" => "looked at the screen",
-        "memory" => "recalled memory",
         "message_agent" => "messaged an agent",
         "personal_os" => "managed personal data",
         "read" => "read files",
@@ -146,20 +144,12 @@ pub fn icon_kind(name: &str) -> IconKind {
         "grep" | "search_code" | "tool_search" | "web_search" => IconKind::Search,
         "glob" | "list_files" => IconKind::Folder,
         "read" | "read_image" | "read_file" | "read_pdf" => IconKind::File,
-        "write"
-        | "write_file"
-        | "edit"
-        | "edit_file"
-        | "apply_patch"
-        | "create_docx"
-        | "create_xlsx"
-        | "update_feature"
-        | "update_plan"
-        | "update_project_meta" => IconKind::FileEdit,
+        "write" | "write_file" | "edit" | "edit_file" | "apply_patch" | "create_docx"
+        | "create_xlsx" | "update_plan" => IconKind::FileEdit,
         "browser_act" | "look_at_screen" | "set_screen_share" => IconKind::Globe,
         "agent" | "delegate" | "spawn_agent" | "message_agent" | "interrupt_agent"
         | "close_agent" | "wait_agent" | "delegation_status" => IconKind::Bot,
-        "memory" | "give_note" => IconKind::Database,
+        "give_note" => IconKind::Database,
         "schedule" => IconKind::Clock,
         "create_group" | "group_board" | "group_events" | "group_item_detail" | "group_update" => {
             IconKind::Checklist

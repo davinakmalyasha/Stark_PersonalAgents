@@ -84,6 +84,46 @@ pub fn configured_servers(root: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Configured MCP server instructions, sync, for instruction selection
+/// (upstream `McpInstructions.load` reads the same server configs). Only
+/// servers named in `allowed` (when given) with non-empty instructions are
+/// returned; `codemode=false` suppresses the execute guidance line, exactly
+/// like upstream's `Summary.codemode`.
+pub fn mcp_instruction_summaries(
+    root: &Path,
+    allowed: Option<&[String]>,
+    codemode: bool,
+) -> Vec<(String, String, bool)> {
+    let path = root.join(".deep_agents").join("mcp_servers.json");
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(config) = serde_json::from_str::<McpConfig>(&raw) else {
+        return Vec::new();
+    };
+    let allowed: Option<std::collections::HashSet<String>> =
+        allowed.map(|names| names.iter().cloned().collect());
+    let mut out = Vec::new();
+    for (name, server) in &config.servers {
+        if let Some(allowed) = &allowed
+            && !allowed.contains(name)
+        {
+            continue;
+        }
+        let instructions = server.instructions.trim().to_string();
+        if instructions.is_empty() {
+            continue;
+        }
+        out.push((
+            name.clone(),
+            instructions,
+            codemode && server.codemode.unwrap_or(true),
+        ));
+    }
+    out.sort_by(|left, right| left.0.cmp(&right.0));
+    out
+}
+
 fn default_approval() -> String {
     "auto".to_string()
 }

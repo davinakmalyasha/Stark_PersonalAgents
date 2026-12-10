@@ -151,6 +151,9 @@ pub struct RunStatusNotice {
     pub tokens_after: Option<u64>,
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
+    /// Compaction failure `{type, message}` from the delta payload.
+    pub error_type: Option<String>,
+    pub error_message: Option<String>,
 }
 
 /// Per-run token totals used by the message footer and persistence.
@@ -353,6 +356,16 @@ pub fn parse_status(v: &Value) -> Option<RunStatusNotice> {
         tokens_after: v.get("tokens_after").and_then(Value::as_u64),
         input_tokens: v.get("input_tokens").and_then(Value::as_u64),
         output_tokens: v.get("output_tokens").and_then(Value::as_u64),
+        error_type: v
+            .get("error")
+            .and_then(|error| error.get("type"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+        error_message: v
+            .get("error")
+            .and_then(|error| error.get("message"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
     })
 }
 

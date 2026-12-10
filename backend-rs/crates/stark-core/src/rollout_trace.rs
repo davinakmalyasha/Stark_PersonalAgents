@@ -5,8 +5,9 @@
 //! reasoning burst, tool call, tool result, usage record, compaction, error,
 //! and warning is appended as it happens, so a crash or network failure
 //! leaves the partial work intact.
-
-use std::collections::HashSet;
+//!
+//! History reconstruction lives in `crate::history` (upstream
+//! `session/history.ts` boundary loading over this ordered record).
 
 use serde_json::{Value, json};
 use stark_providers::ChatMessage;
@@ -15,258 +16,15 @@ use stark_store::rollout::{
     RolloutWriter, TokenUsagePayload,
 };
 
-/// Rebuilds provider messages from a rollout. Reasoning, warnings, errors,
-/// and usage are model-invisible and skipped. A compaction becomes the
-/// checkpoint user message the model already expects.
+/// Rebuilds provider messages from a rollout under the `latest` boundary:
+/// the newest completed compaction replaces earlier history, chronological
+/// instruction updates replay as system messages, and reasoning is skipped.
 pub fn messages_from_rollout(lines: &[RolloutLine]) -> Vec<ChatMessage> {
-    let mut messages = Vec::new();
-    // Skip everything up to and including the newest compaction; its summary
-    // replaces the earlier history.
-    let mut start = 0;
-    if let Some(index) = lines
-        .iter()
-        .rposition(|line| matches!(line.item, RolloutItem::Compacted { .. }))
-        && let RolloutItem::Compacted { payload } = &lines[index].item
-        && !payload.summary.trim().is_empty()
-    {
-        messages.push(ChatMessage::user(format!(
-            "<conversation-checkpoint>\n{}\n</conversation-checkpoint>",
-            payload.summary
-        )));
-        // Keep the verbatim tail that compaction captured. Without this the
-        // model loses the most recent tool results after a restart.
-        for entry in &payload.retained_tail {
-            if let Some(message) = entry_message(entry) {
-                messages.push(message);
-            }
-        }
-        start = index + 1;
-    } else if let Some(index) = lines
-        .iter()
-        .rposition(|line| matches!(line.item, RolloutItem::Compacted { .. }))
-    {
-        start = index + 1;
-    }
-    // Accepted outputs keep their identity: collect every call id first so
-    // outputs can be paired to their call (Codex parity). An output without
-    // a matching call is an orphan the provider would reject, so it is
-    // dropped instead of replayed. Identical bodies with distinct ids are
-    // all kept: pairing is by call id, never by content.
-    let mut call_ids = HashSet::new();
-    for line in &lines[start..] {
-        if let RolloutItem::ResponseItem { payload, .. } = &line.item
-            && let ResponseItemPayload::FunctionCall { call_id, .. } = payload
-        {
-            call_ids.insert(call_id.clone());
-        }
-    }
-    for line in &lines[start..] {
-        match &line.item {
-            RolloutItem::ResponseItem { payload, .. } => match payload {
-                ResponseItemPayload::Message { role, content, .. } => {
-                    let text = content_text(content);
-                    if role == "user" {
-                        messages.push(ChatMessage::user(text));
-                    } else if role == "system" {
-                        // Chronological instruction update: OpenCode stores
-                        // these as system messages and the provider lowers
-                        // them to `<system-update>` user text.
-                        if !text.is_empty() {
-                            messages.push(ChatMessage::system(text));
-                        }
-                    } else if role == "assistant" {
-                        if !text.trim().is_empty() {
-                            messages.push(ChatMessage::assistant(&text));
-                        }
-                    } else if role == "toolResult" || role == "tool" {
-                        // A `Message` item carries no `tool_call_id`, so it
-                        // can never be paired to its call. Only
-                        // `FunctionCallOutput` items (below) replay as tool
-                        // messages; anything else would be an orphan.
-                    }
-                }
-                ResponseItemPayload::FunctionCall {
-                    call_id,
-                    name,
-                    arguments,
-                    custom_header,
-                    ..
-                } => {
-                    messages.push(ChatMessage::assistant_tool_calls(
-                        None,
-                        vec![
-                            stark_providers::ToolCall::function(
-                                call_id.clone(),
-                                name.clone(),
-                                arguments.clone(),
-                            )
-                            .with_custom_header(custom_header.as_deref()),
-                        ],
-                    ));
-                }
-                ResponseItemPayload::FunctionCallOutput {
-                    call_id, output, ..
-                } => {
-                    if call_ids.contains(call_id) {
-                        messages.push(ChatMessage::tool(call_id, output));
-                    }
-                }
-                ResponseItemPayload::Reasoning { .. } => {}
-            },
-            RolloutItem::TurnContext { .. }
-            | RolloutItem::SessionMeta { .. }
-            | RolloutItem::EventMsg { .. }
-            | RolloutItem::TokenUsageRecord { .. }
-            | RolloutItem::Compacted { .. } => {}
-        }
-    }
-    // A crash can leave tool calls without outputs. Do not silently delete
-    // the turn: synthesize an explicit retry result for each missing call so
-    // the provider accepts the history and the model knows to re-issue the
-    // work. This is the Codex-style resumable turn.
-    let answered: std::collections::HashSet<String> = messages
-        .iter()
-        .filter_map(|message| message.tool_call_id.clone())
-        .collect();
-    let mut missing = Vec::new();
-    for message in &messages {
-        if let Some(calls) = &message.tool_calls {
-            for call in calls {
-                if !answered.contains(&call.id) && !missing.contains(&call.id) {
-                    missing.push(call.id.clone());
-                }
-            }
-        }
-    }
-    for call_id in missing {
-        messages.push(ChatMessage::tool(
-            &call_id,
-            "[harness] This tool call was interrupted before it produced output. Re-issue it if it is still needed.",
-        ));
-    }
-    messages
-}
-
-/// Images saved on a retained-tail entry, restored on replay so visuals
-/// survive compaction and restarts.
-fn entry_images(entry: &Value) -> Vec<stark_providers::ImagePart> {
-    entry
-        .get("images")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| {
-                    let url = item.get("url")?.as_str()?;
-                    if url.trim().is_empty() {
-                        return None;
-                    }
-                    Some(stark_providers::ImagePart {
-                        url: url.to_string(),
-                        note: item
-                            .get("note")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string(),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn entry_message(entry: &Value) -> Option<ChatMessage> {
-    let role = entry.get("role")?.as_str()?;
-    match role {
-        "toolResult" | "tool" => {
-            let call_id = entry.get("tool_call_id")?.as_str()?;
-            let content = entry
-                .get("content")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            Some(ChatMessage::tool(call_id, content))
-        }
-        "assistant" => {
-            let content = content_text(entry.get("content").unwrap_or(&Value::Null));
-            let mut calls = Vec::new();
-            if let Some(blocks) = entry.get("content").and_then(Value::as_array) {
-                for block in blocks {
-                    if block.get("type").and_then(Value::as_str) == Some("toolCall")
-                        && let (Some(id), Some(name)) = (
-                            block.get("id").and_then(Value::as_str),
-                            block.get("name").and_then(Value::as_str),
-                        )
-                    {
-                        calls.push(stark_providers::ToolCall::function(
-                            id,
-                            name,
-                            block
-                                .get("arguments")
-                                .map(Value::to_string)
-                                .unwrap_or_else(|| "{}".to_string()),
-                        ));
-                    }
-                }
-            }
-            if calls.is_empty() {
-                if content.trim().is_empty() && entry_images(entry).is_empty() {
-                    return None;
-                }
-                let images = entry_images(entry);
-                if images.is_empty() {
-                    (!content.trim().is_empty()).then(|| ChatMessage::assistant(content))
-                } else {
-                    Some(ChatMessage {
-                        role: "assistant".to_string(),
-                        content: Some(content),
-                        tool_calls: None,
-                        tool_call_id: None,
-                        name: None,
-                        images,
-                    })
-                }
-            } else {
-                Some(ChatMessage::assistant_tool_calls(
-                    (!content.trim().is_empty()).then_some(content),
-                    calls,
-                ))
-            }
-        }
-        "user" => {
-            let content = content_text(entry.get("content").unwrap_or(&Value::Null));
-            let images = entry_images(entry);
-            if images.is_empty() {
-                Some(ChatMessage::user(content))
-            } else {
-                Some(ChatMessage::user_with_images(content, images))
-            }
-        }
-        _ => None,
-    }
-}
-
-fn content_text(content: &Value) -> String {
-    match content {
-        Value::String(text) => text.clone(),
-        Value::Array(blocks) => {
-            let mut out = String::new();
-            for block in blocks {
-                if let Some(text) = block.get("text").and_then(Value::as_str) {
-                    out.push_str(text);
-                } else if let Some(text) = block.get("content").and_then(Value::as_str) {
-                    out.push_str(text);
-                }
-            }
-            out
-        }
-        other => {
-            if other.is_null() {
-                String::new()
-            } else {
-                other.to_string()
-            }
-        }
-    }
+    crate::history::to_llm_messages(&crate::history::load_entries(
+        lines,
+        &crate::history::Boundary::Latest,
+        None,
+    ))
 }
 
 /// Appends an item and records the index row. Failures are logged, never fatal.
@@ -275,12 +33,13 @@ pub async fn record(
     writer: &mut RolloutWriter,
     chat_id: &str,
     item: RolloutItem,
-) {
+) -> u64 {
     let ordinal = writer.append(item).await.unwrap_or(0);
     let relative = writer.relative_path(store.harness_root());
     let _ = store
         .record_rollout(chat_id, &relative, ordinal as i64, None)
         .await;
+    ordinal
 }
 
 pub async fn record_user(
@@ -288,7 +47,7 @@ pub async fn record_user(
     writer: &mut RolloutWriter,
     chat_id: &str,
     content: &str,
-) {
+) -> u64 {
     record(
         store,
         writer,
@@ -305,7 +64,7 @@ pub async fn record_user(
             metadata: None,
         },
     )
-    .await;
+    .await
 }
 
 /// Chronological instruction update. Replayed as a system message and lowered
@@ -315,7 +74,7 @@ pub async fn record_system(
     writer: &mut RolloutWriter,
     chat_id: &str,
     content: &str,
-) {
+) -> u64 {
     record(
         store,
         writer,
@@ -332,7 +91,7 @@ pub async fn record_system(
             metadata: None,
         },
     )
-    .await;
+    .await
 }
 
 pub async fn record_assistant(
@@ -342,9 +101,9 @@ pub async fn record_assistant(
     content: &str,
     model: &str,
     stop_reason: Option<String>,
-) {
+) -> u64 {
     if content.trim().is_empty() {
-        return;
+        return 0;
     }
     record(
         store,
@@ -362,7 +121,7 @@ pub async fn record_assistant(
             metadata: None,
         },
     )
-    .await;
+    .await
 }
 
 pub async fn record_reasoning(
@@ -400,7 +159,7 @@ pub async fn record_function_call(
     name: &str,
     arguments: &str,
     custom_header: Option<&str>,
-) {
+) -> u64 {
     record(
         store,
         writer,
@@ -416,7 +175,7 @@ pub async fn record_function_call(
             metadata: None,
         },
     )
-    .await;
+    .await
 }
 
 pub async fn record_function_output(
@@ -479,21 +238,67 @@ pub async fn record_compacted(
     store: &stark_store::ChatStore,
     writer: &mut RolloutWriter,
     chat_id: &str,
-    summary: &str,
-    retained_tail: Vec<Value>,
-) {
+    payload: CompactedPayload,
+) -> u64 {
+    record(store, writer, chat_id, RolloutItem::Compacted { payload }).await
+}
+
+/// Chronological instruction update, marked `notice: "instructions"` so the
+/// history loader can retire it once a compaction advances the epoch.
+pub async fn record_instructions_update(
+    store: &stark_store::ChatStore,
+    writer: &mut RolloutWriter,
+    chat_id: &str,
+    content: &str,
+) -> u64 {
     record(
         store,
         writer,
         chat_id,
-        RolloutItem::Compacted {
-            payload: CompactedPayload {
-                summary: summary.to_string(),
-                retained_tail,
+        RolloutItem::ResponseItem {
+            payload: ResponseItemPayload::Message {
+                id: None,
+                role: "system".to_string(),
+                content: Value::String(content.to_string()),
+                provider: None,
+                model: None,
+                stop_reason: None,
             },
+            metadata: Some(json!({ "notice": "instructions" })),
         },
     )
-    .await;
+    .await
+}
+
+/// Synthetic context discovered mid-run (e.g. instruction files found by
+/// walking up from a file the tools touched). Replays as a user message.
+pub async fn record_synthetic(
+    store: &stark_store::ChatStore,
+    writer: &mut RolloutWriter,
+    chat_id: &str,
+    text: &str,
+    description: &str,
+    paths: &[String],
+) -> u64 {
+    record(
+        store,
+        writer,
+        chat_id,
+        RolloutItem::ResponseItem {
+            payload: ResponseItemPayload::Message {
+                id: None,
+                role: "system".to_string(),
+                content: Value::String(text.to_string()),
+                provider: None,
+                model: None,
+                stop_reason: None,
+            },
+            metadata: Some(json!({
+                "synthetic": { "description": description, "paths": paths }
+            })),
+        },
+    )
+    .await
 }
 
 pub async fn record_error(
@@ -750,7 +555,9 @@ mod tests {
                 item: RolloutItem::Compacted {
                     payload: CompactedPayload {
                         summary: "summary".to_string(),
+                        status: "completed".to_string(),
                         retained_tail: Vec::new(),
+                        ..Default::default()
                     },
                 },
             },
@@ -986,6 +793,7 @@ mod tests {
                 payload: CompactedPayload {
                     summary: "s".to_string(),
                     retained_tail: vec![entry],
+                    ..Default::default()
                 },
             },
         }];

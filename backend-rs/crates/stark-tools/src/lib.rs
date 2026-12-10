@@ -81,6 +81,7 @@ pub fn sandbox_status(workspace: &Path) -> String {
     SandboxProfile::from_env(workspace).prompt_line()
 }
 pub use mcp::configured_servers;
+pub use mcp::mcp_instruction_summaries;
 pub use mcp::{McpManager, ServerConfig as McpServerConfig, init as init_mcp, search_tools};
 pub use plan::{PlanError, PlanStore, update_plan};
 pub use processes::{ProcessManager, ProcessStatus};
@@ -90,7 +91,8 @@ pub use screen::{
     PendingImage, ScreenBridge, drain_images, latest_continuous_image, queue_image, screen_bridge,
 };
 pub use skills::{
-    SkillEntry, catalog_block_for, catalog_block_for_agent, catalog_entries, skill_names,
+    SkillEntry, SkillSummary, catalog_block_for, catalog_block_for_agent, catalog_entries,
+    skill_names, skill_summaries,
 };
 pub use verify::{AcceptanceVerdict, CriterionStatus, CriterionVerdict, evaluate_acceptance};
 

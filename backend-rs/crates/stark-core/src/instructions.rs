@@ -1,37 +1,528 @@
-//! Project instructions.
+//! Instruction sources, hashing, diffing, and rendering — a port of
+//! upstream OpenCode's instruction system:
 //!
-//! Loads `AGENTS.override.md` or `AGENTS.md` from the global harness home and
-//! from the project root down to the workspace. The files are concatenated in
-//! order, bounded, and injected as a separate instruction block. Labels are
-//! relative so a transcript never bakes in machine-specific paths.
+//! - `vendor/opencode/packages/core/src/instructions/index.ts` (Source,
+//!   combine, diff, hash, renderInitial/renderUpdate, listUpdate)
+//! - `vendor/opencode/packages/core/src/instruction-discovery.ts`
+//!   (`core/instructions`: global + project AGENTS.md/CLAUDE.md discovery)
+//! - `vendor/opencode/packages/core/src/instructions/builtins.ts`
+//!   (`core/date`, `core/environment`)
+//! - `vendor/opencode/packages/core/src/session/cwd-instructions.ts`
+//!   (`core/cwd-instructions`)
+//! - `vendor/opencode/packages/core/src/session/instructions.ts`
+//!   (bounded reads, ancestor walks, MAX_BYTES)
+//! - `vendor/opencode/packages/core/src/instructions/agent.ts`
+//!   (`core/agent` selected-agent instructions)
+//! - `vendor/opencode/packages/core/src/skill/instructions.ts`
+//!   (`core/skill-guidance`), `mcp/instructions.ts` (`core/mcp` — key is
+//!   `mcp/instructions` upstream; see below), and
+//!   `session/instruction-entry.ts` (`api/<key>` entries)
+//!
+//! Values are canonical JSON. Identical values render identical bytes, so an
+//! unchanged source never breaks the cached prompt prefix; changes become
+//! chronological update messages (see `InstructionState` in
+//! `stark-store::instructions`).
+//!
+//! DIVERGES FROM vendor/opencode (packages/core/src/session/context.ts):
+//! CodeMode, references, and machines sources are not assembled here yet —
+//! codemode keeps its existing epoch renderer until Phase 6, and Stark has
+//! no reference/machine concepts. The combined order in `context.rs`
+//! reserves their slots.
 
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-const DEFAULT_FILE: &str = "AGENTS.md";
-const OVERRIDE_FILE: &str = "AGENTS.override.md";
-const MAX_BYTES: usize = 32 * 1024;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
 
-fn read_doc(dir: &Path) -> Option<(PathBuf, String)> {
-    for name in [OVERRIDE_FILE, DEFAULT_FILE] {
-        let path = dir.join(name);
-        let Ok(metadata) = std::fs::metadata(&path) else {
-            continue;
-        };
-        if !metadata.is_file() {
-            continue;
-        }
-        let Ok(data) = std::fs::read(&path) else {
-            continue;
-        };
-        let text = String::from_utf8_lossy(&data).trim().to_string();
-        if !text.is_empty() {
-            return Some((path, text));
-        }
-    }
-    None
+/// One instruction source's observed value.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Observed {
+    Value(Value),
+    /// The read failed temporarily; the stored value stands.
+    Unavailable,
+    /// An observed absence: the source exists but its value is gone.
+    Removed,
 }
 
-fn project_root(workspace: &Path) -> PathBuf {
+/// key → sha256 hex (or `"removed"` inside a delta).
+pub type Values = BTreeMap<String, String>;
+
+/// The result of diffing a fresh observation against the stored fold.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Admission {
+    pub delta: BTreeMap<String, String>,
+    pub blobs: BTreeMap<String, Value>,
+    pub current: Values,
+}
+
+/// One composable instruction source over canonical JSON.
+pub struct Source {
+    pub key: String,
+    read: Arc<dyn Fn() -> Observed + Send + Sync>,
+    initial: Arc<dyn Fn(&Value) -> Option<String> + Send + Sync>,
+    changed: Arc<dyn Fn(&Value, &Value) -> Option<String> + Send + Sync>,
+    removed: Arc<dyn Fn(&Value) -> Option<String> + Send + Sync>,
+}
+
+impl Source {
+    pub fn new(
+        key: impl Into<String>,
+        read: impl Fn() -> Observed + Send + Sync + 'static,
+        initial: impl Fn(&Value) -> Option<String> + Send + Sync + 'static,
+        changed: impl Fn(&Value, &Value) -> Option<String> + Send + Sync + 'static,
+        removed: impl Fn(&Value) -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            key: key.into(),
+            read: Arc::new(read),
+            initial: Arc::new(initial),
+            changed: Arc::new(changed),
+            removed: Arc::new(removed),
+        }
+    }
+
+    /// A source whose value is already known.
+    pub fn value(
+        key: impl Into<String>,
+        value: Value,
+        initial: impl Fn(&Value) -> Option<String> + Send + Sync + 'static,
+        changed: impl Fn(&Value, &Value) -> Option<String> + Send + Sync + 'static,
+        removed: impl Fn(&Value) -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
+        Self::new(
+            key,
+            move || Observed::Value(value.clone()),
+            initial,
+            changed,
+            removed,
+        )
+    }
+
+    pub fn read(&self) -> Observed {
+        (self.read)()
+    }
+
+    fn require_text(&self, kind: &str, text: String) -> String {
+        assert!(
+            !text.is_empty(),
+            "instruction source {} rendered an empty {kind}",
+            self.key
+        );
+        text
+    }
+
+    pub fn render_initial(&self, value: &Value) -> Option<String> {
+        (self.initial)(value).map(|text| self.require_text("initial", text))
+    }
+
+    pub fn render_changed(&self, previous: &Value, current: &Value) -> Option<String> {
+        (self.changed)(previous, current).map(|text| self.require_text("changed", text))
+    }
+
+    pub fn render_removed(&self, previous: &Value) -> Option<String> {
+        (self.removed)(previous).map(|text| self.require_text("removed", text))
+    }
+}
+
+/// One source's rendered text, keyed so consumers can tell sources apart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rendered {
+    pub key: String,
+    pub text: String,
+}
+
+/// Ordered sources; duplicate keys are an error, like upstream's
+/// `DuplicateKeyError`.
+pub fn combine(lists: Vec<Vec<Source>>) -> Result<Vec<Source>, String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for list in lists {
+        for source in list {
+            if !seen.insert(source.key.clone()) {
+                return Err(format!("Duplicate instruction key: {}", source.key));
+            }
+            out.push(source);
+        }
+    }
+    Ok(out)
+}
+
+pub fn read_all(list: &[Source]) -> Vec<(String, Observed)> {
+    list.iter()
+        .map(|source| (source.key.clone(), source.read()))
+        .collect()
+}
+
+/// Canonical JSON: object keys sorted, no whitespace (upstream
+/// `util/canonical-json.ts`).
+pub fn canonical_json(value: &Value) -> String {
+    match value {
+        Value::Array(items) => {
+            let parts: Vec<String> = items.iter().map(canonical_json).collect();
+            format!("[{}]", parts.join(","))
+        }
+        Value::Object(map) => {
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by(|left, right| left.0.cmp(right.0));
+            let parts: Vec<String> = entries
+                .iter()
+                .map(|(key, entry)| {
+                    format!(
+                        "{}:{}",
+                        serde_json::to_string(*key).unwrap_or_default(),
+                        canonical_json(entry)
+                    )
+                })
+                .collect();
+            format!("{{{}}}", parts.join(","))
+        }
+        other => serde_json::to_string(other).unwrap_or_else(|_| "null".to_string()),
+    }
+}
+
+pub fn hash(value: &Value) -> String {
+    format!("{:x}", Sha256::digest(canonical_json(value).as_bytes()))
+}
+
+/// Diffs an observation against the previous fold. With no previous fold,
+/// any `Unavailable` source blocks initialization.
+pub fn diff(
+    observed: &[(String, Observed)],
+    previous: Option<&Values>,
+) -> Result<Admission, Vec<String>> {
+    if previous.is_none() {
+        let blocked: Vec<String> = observed
+            .iter()
+            .filter(|(_, value)| *value == Observed::Unavailable)
+            .map(|(key, _)| key.clone())
+            .collect();
+        if !blocked.is_empty() {
+            return Err(blocked);
+        }
+    }
+    let mut delta: BTreeMap<String, String> = BTreeMap::new();
+    let mut blobs: BTreeMap<String, Value> = BTreeMap::new();
+    for (key, value) in observed {
+        match value {
+            Observed::Unavailable => continue,
+            Observed::Removed => {
+                if previous.is_some_and(|previous| previous.contains_key(key)) {
+                    delta.insert(key.clone(), "removed".to_string());
+                }
+            }
+            Observed::Value(value) => {
+                let next = hash(value);
+                if previous.is_some_and(|previous| previous.get(key) == Some(&next)) {
+                    continue;
+                }
+                delta.insert(key.clone(), next.clone());
+                blobs.insert(next, value.clone());
+            }
+        }
+    }
+    let mut current = previous.cloned().unwrap_or_default();
+    stark_store::apply_hash_delta(&mut current, &delta);
+    Ok(Admission {
+        delta,
+        blobs,
+        current,
+    })
+}
+
+pub fn render_initial(list: &[Source], values: &BTreeMap<String, Value>) -> Vec<Rendered> {
+    let mut out = Vec::new();
+    for source in list {
+        let Some(value) = values.get(&source.key) else {
+            continue;
+        };
+        if let Some(text) = source.render_initial(value) {
+            out.push(Rendered {
+                key: source.key.clone(),
+                text,
+            });
+        }
+    }
+    out
+}
+
+/// The text models see for rendered sources.
+pub fn join(rendered: &[Rendered]) -> String {
+    rendered
+        .iter()
+        .map(|part| part.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+pub fn render_update(
+    list: &[Source],
+    previous: &BTreeMap<String, Value>,
+    delta: &BTreeMap<String, Option<Value>>,
+) -> String {
+    let mut parts = Vec::new();
+    for source in list {
+        let Some(current) = delta.get(&source.key) else {
+            continue;
+        };
+        match current {
+            None => {
+                let Some(previous_value) = previous.get(&source.key) else {
+                    continue;
+                };
+                if let Some(text) = source.render_removed(previous_value) {
+                    parts.push(text);
+                }
+            }
+            Some(next) => {
+                let text = match previous.get(&source.key) {
+                    Some(previous_value) => source.render_changed(previous_value, next),
+                    None => source.render_initial(next),
+                };
+                if let Some(text) = text {
+                    parts.push(text);
+                }
+            }
+        }
+    }
+    parts.join("\n\n")
+}
+
+/// Keyed-list diff used by list-style sources (skills, discovery, MCP).
+pub struct KeyDiff<T> {
+    pub added: Vec<T>,
+    pub removed: Vec<T>,
+    pub changed: Vec<(T, T)>,
+}
+
+pub fn diff_by_key<T: Clone>(
+    previous: &[T],
+    current: &[T],
+    key: impl Fn(&T) -> String,
+    changed: impl Fn(&T, &T) -> bool,
+) -> KeyDiff<T> {
+    let previous_keys: HashSet<String> = previous.iter().map(|item| key(item)).collect();
+    let current_keys: HashSet<String> = current.iter().map(|item| key(item)).collect();
+    let previous_by_key: BTreeMap<String, T> = previous
+        .iter()
+        .map(|item| (key(item), item.clone()))
+        .collect();
+    let added = current
+        .iter()
+        .filter(|item| !previous_keys.contains(&key(item)))
+        .cloned()
+        .collect();
+    let removed = previous
+        .iter()
+        .filter(|item| !current_keys.contains(&key(item)))
+        .cloned()
+        .collect();
+    let changed = current
+        .iter()
+        .filter_map(|item| {
+            let before = previous_by_key.get(&key(item))?;
+            changed(before, item).then(|| (before.clone(), item.clone()))
+        })
+        .collect();
+    KeyDiff {
+        added,
+        removed,
+        changed,
+    }
+}
+
+/// Renders a keyed list update: added/changed/removed deltas, or the full
+/// list restated when nothing differs (upstream `Instructions.listUpdate`).
+#[allow(clippy::too_many_arguments)]
+pub fn list_update<T: Clone>(
+    previous: &[T],
+    current: &[T],
+    key: impl Fn(&T) -> String,
+    changed: impl Fn(&T, &T) -> bool,
+    entries: impl Fn(&[T]) -> Vec<String>,
+    render: impl Fn(&[T]) -> String,
+    replaced: &str,
+    added_text: &str,
+    changed_text: &str,
+    removed_text: impl Fn(&[String]) -> String,
+) -> String {
+    let diff = diff_by_key(previous, current, &key, &changed);
+    if diff.added.is_empty() && diff.changed.is_empty() && diff.removed.is_empty() {
+        return [replaced.to_string(), render(current)].join("\n");
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if !diff.added.is_empty() {
+        parts.push(added_text.to_string());
+        parts.extend(entries(&diff.added));
+    }
+    if !diff.changed.is_empty() {
+        parts.push(changed_text.to_string());
+        let current_changed: Vec<T> = diff.changed.iter().map(|(_, next)| next.clone()).collect();
+        parts.extend(entries(&current_changed));
+    }
+    if !diff.removed.is_empty() {
+        let keys: Vec<String> = diff.removed.iter().map(&key).collect();
+        parts.push(removed_text(&keys));
+    }
+    parts.join("\n")
+}
+
+// ---------------------------------------------------------------------------
+// Bounded file reads and ancestor discovery (session/instructions.ts)
+
+/// Guidance larger than this is skipped instead of crowding out history.
+pub const MAX_BYTES: usize = 512 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveryFile {
+    pub path: String,
+    pub content: String,
+}
+
+impl DiscoveryFile {
+    pub fn to_value(&self) -> Value {
+        serde_json::json!({ "path": self.path, "content": self.content })
+    }
+    pub fn from_value(value: &Value) -> Option<Self> {
+        Some(Self {
+            path: value.get("path")?.as_str()?.to_string(),
+            content: value.get("content")?.as_str()?.to_string(),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReadOutcome {
+    File(DiscoveryFile),
+    Unavailable,
+}
+
+/// One bounded read: follows symlinks, rejects oversized targets before
+/// decoding. Access-denied reads as absent; other failures as unavailable.
+pub fn read_file(target: &Path, display_path: &str) -> Option<ReadOutcome> {
+    let metadata = match std::fs::metadata(target) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            return match error.kind() {
+                std::io::ErrorKind::PermissionDenied => None,
+                std::io::ErrorKind::NotFound => None,
+                _ => Some(ReadOutcome::Unavailable),
+            };
+        }
+    };
+    if !metadata.is_file() || metadata.len() > MAX_BYTES as u64 {
+        return None;
+    }
+    match std::fs::read(target) {
+        Ok(bytes) => {
+            if bytes.len() > MAX_BYTES {
+                return None;
+            }
+            Some(ReadOutcome::File(DiscoveryFile {
+                path: display_path.to_string(),
+                content: String::from_utf8_lossy(&bytes).to_string(),
+            }))
+        }
+        Err(error) => match error.kind() {
+            std::io::ErrorKind::PermissionDenied => None,
+            _ => Some(ReadOutcome::Unavailable),
+        },
+    }
+}
+
+/// Reads candidate paths in priority order; first found file wins.
+pub fn read_first(
+    targets: &[PathBuf],
+    format_path: impl Fn(&Path) -> String,
+) -> Option<ReadOutcome> {
+    let mut unavailable = false;
+    for target in targets {
+        match read_file(target, &format_path(target)) {
+            Some(ReadOutcome::File(file)) => return Some(ReadOutcome::File(file)),
+            Some(ReadOutcome::Unavailable) => unavailable = true,
+            None => {}
+        }
+    }
+    unavailable.then_some(ReadOutcome::Unavailable)
+}
+
+/// Walks upward from `start`, stopping inclusively at `stop` (or the
+/// filesystem root), picking the highest-priority instruction file per
+/// directory. Directory order is nearest-first.
+pub fn discover_up(
+    start: &Path,
+    stop: Option<&Path>,
+    names: &[&str],
+    exclude: Option<&HashSet<PathBuf>>,
+) -> (Vec<DiscoveryFile>, bool) {
+    let mut files = Vec::new();
+    let mut unavailable = false;
+    for dir in ancestors(start, stop) {
+        let targets: Vec<PathBuf> = names
+            .iter()
+            .map(|name| dir.join(name))
+            .filter(|target| exclude.is_none_or(|excluded| !excluded.contains(target)))
+            .collect();
+        match read_first(&targets, |path| path.to_string_lossy().to_string()) {
+            Some(ReadOutcome::File(file)) => files.push(file),
+            Some(ReadOutcome::Unavailable) => unavailable = true,
+            None => {}
+        }
+    }
+    (files, unavailable)
+}
+
+pub fn ancestors(start: &Path, stop: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut current = start.to_path_buf();
+    loop {
+        dirs.push(current.clone());
+        if stop.is_some_and(|stop| same_directory(&current, stop)) {
+            break;
+        }
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        if parent == current {
+            break;
+        }
+        current = parent.to_path_buf();
+    }
+    dirs
+}
+
+pub fn same_directory(left: &Path, right: &Path) -> bool {
+    left == right || {
+        #[cfg(windows)]
+        {
+            left.to_string_lossy()
+                .eq_ignore_ascii_case(&right.to_string_lossy().as_ref())
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+}
+
+pub fn contains_directory(parent: &Path, child: &Path) -> bool {
+    child == parent || child.starts_with(parent)
+}
+
+/// Instruction filenames in priority order: CLAUDE.md stands in for
+/// AGENTS.md in a directory that has none.
+pub fn filenames(claude: bool) -> Vec<&'static str> {
+    if claude {
+        vec!["AGENTS.md", "CLAUDE.md"]
+    } else {
+        vec!["AGENTS.md"]
+    }
+}
+
+/// The project root: the nearest ancestor carrying `.git`, else the
+/// workspace itself (upstream `location.project.directory`).
+pub fn project_root(workspace: &Path) -> PathBuf {
     let mut current = workspace.to_path_buf();
     loop {
         if current.join(".git").exists() {
@@ -47,126 +538,954 @@ fn project_root(workspace: &Path) -> PathBuf {
     }
 }
 
-fn chain(root: &Path, workspace: &Path) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    let mut current = workspace.to_path_buf();
-    loop {
-        dirs.push(current.clone());
-        if current == root {
-            break;
-        }
-        let Some(parent) = current.parent() else {
-            break;
-        };
-        if parent == current {
-            break;
-        }
-        current = parent.to_path_buf();
-    }
-    dirs.reverse();
-    dirs
+// ---------------------------------------------------------------------------
+// Discovery source (core/instructions)
+
+pub fn render_discovery(files: &[DiscoveryFile]) -> String {
+    files
+        .iter()
+        .map(|file| format!("Instructions from: {}\n{}", file.path, file.content))
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
-/// Returns the combined instruction text for a workspace, bounded to 32 KiB.
-pub fn load(harness_root: &Path, workspace: &Path) -> Option<String> {
+fn discovery_files_from(value: &Value) -> Vec<DiscoveryFile> {
+    value
+        .as_array()
+        .map(|items| items.iter().filter_map(DiscoveryFile::from_value).collect())
+        .unwrap_or_default()
+}
+
+fn discovery_render_update(previous: &Value, current: &Value) -> Option<String> {
+    let previous = discovery_files_from(previous);
+    let current = discovery_files_from(current);
+    let diff = diff_by_key(
+        &previous,
+        &current,
+        |file| file.path.clone(),
+        |before, after| before.content != after.content,
+    );
     let mut parts: Vec<String> = Vec::new();
-    let global = harness_root.join(".deep_agents");
-    if let Some((path, text)) = read_doc(&global) {
-        let label = path
-            .strip_prefix(harness_root)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        parts.push(format!("## {label}\n{text}"));
+    for file in &diff.removed {
+        parts.push(format!(
+            "The instructions from {} no longer apply.",
+            file.path
+        ));
     }
-    let root = project_root(workspace);
-    for dir in chain(&root, workspace) {
-        if let Some((path, text)) = read_doc(&dir) {
-            let label = path
-                .strip_prefix(&root)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .replace('\\', "/");
-            parts.push(format!("## {label}\n{text}"));
-        }
+    for file in &diff.added {
+        parts.push(format!(
+            "New instructions apply from:\n{}",
+            render_discovery(std::slice::from_ref(file))
+        ));
+    }
+    for (before, after) in &diff.changed {
+        let replacement = format!(
+            "The instructions changed:\n{}",
+            render_discovery(std::slice::from_ref(after))
+        );
+        let patch = unified_diff(&before.content, &after.content, &after.path);
+        let diff_text = format!(
+            "The instructions from {} changed. Here's the diff:\n```diff\n{}\n```",
+            after.path, patch
+        );
+        parts.push(if diff_text.len() < replacement.len() {
+            diff_text
+        } else {
+            replacement
+        });
     }
     if parts.is_empty() {
-        return None;
+        None
+    } else {
+        Some(parts.join("\n\n"))
     }
-    let mut out = String::from(
-        "[PROJECT INSTRUCTIONS]\n\
-         Scope: each file applies to the directory tree rooted at the folder that contains it. \
-         Files closer to the workspace override earlier guidance. \
-         Direct system, developer, and user instructions take precedence over these files.\n",
-    );
-    for (index, part) in parts.iter().enumerate() {
-        if index > 0 {
-            out.push_str("\n\n--- project-doc ---\n\n");
+}
+
+/// Minimal unified diff (context 3) matching the `diff` package's
+/// `createPatch` hunks. Falls back to an empty string for very large inputs,
+/// where the caller picks the full-replacement rendering anyway.
+pub fn unified_diff(before: &str, after: &str, _path: &str) -> String {
+    let before_lines: Vec<&str> = before.lines().collect();
+    let after_lines: Vec<&str> = after.lines().collect();
+    const MAX_LINES: usize = 2_000;
+    if before_lines.len() > MAX_LINES || after_lines.len() > MAX_LINES {
+        return String::new();
+    }
+    // LCS table over lines.
+    let (n, m) = (before_lines.len(), after_lines.len());
+    let mut table = vec![vec![0u32; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            table[i][j] = if before_lines[i] == after_lines[j] {
+                table[i + 1][j + 1] + 1
+            } else {
+                table[i + 1][j].max(table[i][j + 1])
+            };
         }
-        out.push_str(part);
-        if out.len() >= MAX_BYTES {
+    }
+    #[derive(Clone, Copy, PartialEq)]
+    enum Op {
+        Equal(usize, usize),
+        Delete(usize),
+        Insert(usize),
+    }
+    let mut ops: Vec<Op> = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < n && j < m {
+        if before_lines[i] == after_lines[j] {
+            ops.push(Op::Equal(i, j));
+            i += 1;
+            j += 1;
+        } else if table[i + 1][j] >= table[i][j + 1] {
+            ops.push(Op::Delete(i));
+            i += 1;
+        } else {
+            ops.push(Op::Insert(j));
+            j += 1;
+        }
+    }
+    while i < n {
+        ops.push(Op::Delete(i));
+        i += 1;
+    }
+    while j < m {
+        ops.push(Op::Insert(j));
+        j += 1;
+    }
+    // Group into hunks with 3 lines of context.
+    const CONTEXT: usize = 3;
+    let mut hunks: Vec<String> = Vec::new();
+    let mut start = 0usize;
+    while start < ops.len() {
+        // Find next change.
+        let Some(first) = ops[start..]
+            .iter()
+            .position(|op| !matches!(op, Op::Equal(..)))
+        else {
             break;
+        };
+        let hunk_start = (start + first).saturating_sub(CONTEXT);
+        let mut hunk_end = start + first;
+        let mut last_change = hunk_end;
+        while hunk_end < ops.len() {
+            match ops[hunk_end] {
+                Op::Equal(..) => {
+                    if hunk_end - last_change > CONTEXT * 2 {
+                        break;
+                    }
+                }
+                _ => last_change = hunk_end,
+            }
+            hunk_end += 1;
         }
+        let hunk_end = (last_change + CONTEXT + 1).min(ops.len());
+        let slice = &ops[hunk_start..hunk_end];
+        let before_start = slice
+            .iter()
+            .find_map(|op| match op {
+                Op::Equal(i, _) | Op::Delete(i) => Some(*i + 1),
+                Op::Insert(_) => None,
+            })
+            .unwrap_or(1);
+        let after_start = slice
+            .iter()
+            .find_map(|op| match op {
+                Op::Equal(_, j) | Op::Insert(j) => Some(*j + 1),
+                Op::Delete(_) => None,
+            })
+            .unwrap_or(1);
+        let before_count = slice
+            .iter()
+            .filter(|op| matches!(op, Op::Equal(..) | Op::Delete(_)))
+            .count();
+        let after_count = slice
+            .iter()
+            .filter(|op| matches!(op, Op::Equal(..) | Op::Insert(_)))
+            .count();
+        let mut hunk = format!("@@ -{before_start},{before_count} +{after_start},{after_count} @@");
+        for op in slice {
+            match op {
+                Op::Equal(i, _) => hunk.push_str(&format!("\n {}", before_lines[*i])),
+                Op::Delete(i) => hunk.push_str(&format!("\n-{}", before_lines[*i])),
+                Op::Insert(j) => hunk.push_str(&format!("\n+{}", after_lines[*j])),
+            }
+        }
+        hunks.push(hunk);
+        start = hunk_end;
     }
-    Some(out.chars().take(MAX_BYTES).collect())
+    hunks.join("\n")
+}
+
+/// The discovery source value: global files first, then project files
+/// nearest-first, then configured files. DIVERGES FROM vendor/opencode
+/// (packages/core/src/config/plugin/instruction.ts): Stark has no
+/// configured-instruction glob/URL sources and no file watcher — files are
+/// re-read on each selection, which is behaviorally equivalent for a
+/// single-user local harness (edits land on the next step instead of
+/// pushing a reload). The global file is the harness `.deep_agents` dir
+/// instead of the user config dir.
+pub fn discovery_source(harness_root: &Path, workspace: &Path, claude: bool) -> Vec<Source> {
+    let harness_root = harness_root.to_path_buf();
+    let workspace = workspace.to_path_buf();
+    vec![Source::new(
+        "core/instructions",
+        move || {
+            let names = filenames(claude);
+            let mut files: Vec<DiscoveryFile> = Vec::new();
+            let mut unavailable = false;
+            // Global: harness AGENTS.md, else ~/.claude/CLAUDE.md.
+            let global_targets = discovery_global_targets(&harness_root, claude);
+            match read_first(&global_targets, |path| path.to_string_lossy().to_string()) {
+                Some(ReadOutcome::File(file)) => files.push(file),
+                Some(ReadOutcome::Unavailable) => unavailable = true,
+                None => {}
+            }
+            // Project: walk from the workspace up to the stop (home when the
+            // workspace is under it, else the project root), inclusive.
+            let root = project_root(&workspace);
+            let home = home_dir();
+            let stop = match &home {
+                Some(home) if contains_directory(home, &workspace) => home.clone(),
+                _ => root.clone(),
+            };
+            let (mut project_files, project_unavailable) = discover_up(
+                &workspace,
+                Some(&stop),
+                &names.iter().map(|name| *name).collect::<Vec<_>>(),
+                None,
+            );
+            unavailable |= project_unavailable;
+            files.append(&mut project_files);
+            if unavailable {
+                Observed::Unavailable
+            } else if files.is_empty() {
+                Observed::Removed
+            } else {
+                Observed::Value(Value::Array(
+                    files.iter().map(DiscoveryFile::to_value).collect(),
+                ))
+            }
+        },
+        |value| Some(render_discovery(&discovery_files_from(value))),
+        discovery_render_update,
+        |_| Some("Previously loaded instructions no longer apply.".to_string()),
+    )]
+}
+
+fn discovery_global_targets(harness_root: &Path, claude: bool) -> Vec<PathBuf> {
+    let mut targets = vec![harness_root.join(".deep_agents").join("AGENTS.md")];
+    if claude && let Some(home) = home_dir() {
+        targets.push(home.join(".claude").join("CLAUDE.md"));
+    }
+    targets
+}
+
+pub fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
+}
+
+// ---------------------------------------------------------------------------
+// Built-ins (core/date, core/environment)
+
+pub fn date_source() -> Vec<Source> {
+    vec![Source::new(
+        "core/date",
+        || Observed::Value(Value::String(js_date_string(chrono::Local::now()))),
+        |value| value.as_str().map(|date| format!("Today's date: {date}")),
+        |_, value| {
+            value
+                .as_str()
+                .map(|date| format!("Today's date is now: {date}"))
+        },
+        |_| None,
+    )]
+}
+
+/// JS `Date.toDateString()`: `Thu Dec 10 2026`.
+pub fn js_date_string(date: chrono::DateTime<chrono::Local>) -> String {
+    date.format("%a %b %d %Y").to_string()
+}
+
+pub fn platform_label() -> &'static str {
+    if cfg!(windows) {
+        "win32"
+    } else if cfg!(target_os = "macos") {
+        "darwin"
+    } else {
+        "linux"
+    }
+}
+
+/// The environment block (upstream `builtins.ts` `environment()`), local
+/// case: a cwd on this server. `cwd` is the session working directory when
+/// one is set and differs from the location directory.
+pub fn environment_block(
+    cwd: Option<&Path>,
+    directory: &Path,
+    project_directory: &Path,
+    git: bool,
+    platform: &str,
+    temporary: &Path,
+) -> String {
+    let prefer = format!(
+        "  Prefer {} over generic system temporary directories such as /tmp; it is pre-created and approved for external access.",
+        temporary.display()
+    );
+    let lines: Vec<String> = match cwd {
+        None => vec![
+            format!("  Working directory: {}", directory.display()),
+            format!("  Workspace root folder: {}", project_directory.display()),
+            format!(
+                "  Is directory a git repo: {}",
+                if git { "yes" } else { "no" }
+            ),
+            format!("  Platform: {platform}"),
+            prefer,
+        ],
+        Some(cwd) if cwd == directory => vec![
+            format!("  Working directory: {}", directory.display()),
+            format!("  Workspace root folder: {}", project_directory.display()),
+            format!(
+                "  Is directory a git repo: {}",
+                if git { "yes" } else { "no" }
+            ),
+            format!("  Platform: {platform}"),
+            prefer,
+        ],
+        Some(cwd) => vec![
+            format!("  Working directory: {}", cwd.display()),
+            format!("  Platform: {platform}"),
+            prefer,
+        ],
+    };
+    format!("<env>\n{}\n</env>", lines.join("\n"))
+}
+
+pub fn builtins_source(harness_root: &Path, workspace: &Path, cwd: Option<&Path>) -> Vec<Source> {
+    let directory = workspace.to_path_buf();
+    let project_directory = project_root(workspace);
+    let git = project_directory.join(".git").exists();
+    let cwd = cwd.map(Path::to_path_buf);
+    let temporary = harness_root.join(".deep_agents").join("tmp");
+    let _ = std::fs::create_dir_all(&temporary);
+    let mut out = date_source();
+    out.push(Source::new(
+        "core/environment",
+        move || {
+            Observed::Value(Value::String(environment_block(
+                cwd.as_deref(),
+                &directory,
+                &project_directory,
+                git,
+                platform_label(),
+                &temporary,
+            )))
+        },
+        |value| {
+            value
+                .as_str()
+                .map(|env| format!("Here is some useful information about the environment you are running in:\n{env}"))
+        },
+        |_, value| {
+            value
+                .as_str()
+                .map(|env| format!("The environment you are running in is now:\n{env}"))
+        },
+        |_| None,
+    ));
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Cwd instructions (core/cwd-instructions)
+
+/// Loads the working directory's own instruction file(s). On a local Stark
+/// session the cwd is the location directory, which discovery already
+/// covers, so this normally reads `Removed` — exactly upstream's
+/// `coveredByDiscovery` short-circuit.
+pub fn cwd_instructions_source(
+    workspace: &Path,
+    cwd: Option<&Path>,
+    has_stored: bool,
+    claude: bool,
+) -> Vec<Source> {
+    let workspace = workspace.to_path_buf();
+    let cwd = cwd.map(Path::to_path_buf);
+    vec![Source::new(
+        "core/cwd-instructions",
+        move || {
+            let effective = cwd.clone().unwrap_or_else(|| workspace.clone());
+            // coveredByDiscovery: cwd is the location directory, or the
+            // location sits inside the cwd inside the project.
+            let project = project_root(&workspace);
+            let covered = effective == workspace
+                || (contains_directory(&project, &effective)
+                    && contains_directory(&effective, &workspace));
+            if covered {
+                return Observed::Removed;
+            }
+            let names = filenames(claude);
+            let (files, unavailable) = discover_up(&effective, Some(&project), &names, None);
+            if unavailable && has_stored {
+                return Observed::Unavailable;
+            }
+            if files.is_empty() {
+                Observed::Removed
+            } else if files.len() == 1 {
+                Observed::Value(files[0].to_value())
+            } else {
+                Observed::Value(Value::Array(
+                    files.iter().map(DiscoveryFile::to_value).collect(),
+                ))
+            }
+        },
+        |value| {
+            let files = cwd_files_from(value);
+            (!files.is_empty()).then(|| render_discovery(&files))
+        },
+        |_, value| {
+            let files = cwd_files_from(value);
+            (!files.is_empty()).then(|| render_discovery(&files))
+        },
+        |_| Some("The previous working directory instructions no longer apply.".to_string()),
+    )]
+}
+
+fn cwd_files_from(value: &Value) -> Vec<DiscoveryFile> {
+    if value.is_array() {
+        discovery_files_from(value)
+    } else {
+        DiscoveryFile::from_value(value).into_iter().collect()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Agent instructions (core/agent)
+
+/// The selected-agent instructions value (upstream
+/// `instructions/agent.ts` `selected`): both texts are stored with the
+/// value so the unselected text can still be sent after a switch.
+pub fn agent_source(agent_id: &str, agent_name: &str, instructions: Option<&str>) -> Vec<Source> {
+    let Some(instructions) = instructions.map(str::trim).filter(|text| !text.is_empty()) else {
+        return vec![Source::new(
+            "core/agent",
+            || Observed::Removed,
+            |_| None,
+            |_, _| None,
+            |_| None,
+        )];
+    };
+    let instructions = instructions.to_string();
+    let id = agent_id.to_string();
+    let name = agent_name.to_string();
+    vec![Source::new(
+        "core/agent",
+        move || {
+            Observed::Value(serde_json::json!({
+                "id": id,
+                "active": format!("You are the {name} agent. Follow these instructions while you are the {name} agent:\n\n{instructions}"),
+                "inactive": format!("You are no longer the {name} agent. Stop following the instructions you were given as the {name} agent. Keep following anything the user asked for."),
+                "changed": format!("Your instructions as the {name} agent changed. These replace the previous ones:\n\n{instructions}"),
+            }))
+        },
+        |value| {
+            value
+                .get("active")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        },
+        |previous, current| {
+            let previous_id = previous.get("id").and_then(Value::as_str).unwrap_or("");
+            let current_id = current.get("id").and_then(Value::as_str).unwrap_or("");
+            let inactive = previous
+                .get("inactive")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let active = current
+                .get("active")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let changed = current
+                .get("changed")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if previous_id != current_id {
+                Some(format!("{inactive}\n\n{active}"))
+            } else if previous.get("active") == current.get("active") {
+                None
+            } else {
+                Some(changed.to_string())
+            }
+        },
+        |previous| {
+            previous
+                .get("inactive")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        },
+    )]
+}
+
+// ---------------------------------------------------------------------------
+// Skill guidance (core/skill-guidance)
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SkillSummaryValue {
+    id: String,
+    name: String,
+    description: String,
+}
+
+fn skill_entries(skills: &[SkillSummaryValue]) -> Vec<String> {
+    skills
+        .iter()
+        .flat_map(|skill| {
+            [
+                "  <skill>".to_string(),
+                format!("    <id>{}</id>", skill.id),
+                format!("    <name>{}</name>", skill.name),
+                format!("    <description>{}</description>", skill.description),
+                "  </skill>".to_string(),
+            ]
+        })
+        .collect()
+}
+
+fn skill_render(skills: &[SkillSummaryValue]) -> String {
+    let mut lines = vec![
+        "Skills provide specialized instructions and workflows for specific tasks.".to_string(),
+        "Use the skill tool to load a skill when a task matches its description.".to_string(),
+        "The user may also invoke a skill directly. When that happens, its instructions appear in the conversation as a <skill_content> block, the same shape the skill tool returns. A skill that is already present this way does not need to be invoked again.".to_string(),
+    ];
+    if skills.is_empty() {
+        lines.push("No skills are currently available.".to_string());
+    } else {
+        lines.push("<available_skills>".to_string());
+        lines.extend(skill_entries(skills));
+        lines.push("</available_skills>".to_string());
+    }
+    lines.join("\n")
+}
+
+fn skill_values(value: &Value) -> Vec<SkillSummaryValue> {
+    value
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    Some(SkillSummaryValue {
+                        id: item.get("id")?.as_str()?.to_string(),
+                        name: item.get("name")?.as_str()?.to_string(),
+                        description: item.get("description")?.as_str()?.to_string(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `summaries` are `(id, name, description)` triples, already policy
+/// filtered and sorted by id (upstream sorts with `localeCompare`).
+pub fn skill_guidance_source(summaries: Vec<(String, String, String)>) -> Vec<Source> {
+    let values: Vec<Value> = summaries
+        .iter()
+        .map(|(id, name, description)| serde_json::json!({ "id": id, "name": name, "description": description }))
+        .collect();
+    vec![Source::new(
+        "core/skill-guidance",
+        move || {
+            if values.is_empty() {
+                Observed::Removed
+            } else {
+                Observed::Value(Value::Array(values.clone()))
+            }
+        },
+        |value| Some(skill_render(&skill_values(value))),
+        |previous, current| {
+            let previous = skill_values(previous);
+            let current = skill_values(current);
+            Some(list_update(
+                &previous,
+                &current,
+                |skill| skill.id.clone(),
+                |before, after| {
+                    before.name != after.name || before.description != after.description
+                },
+                skill_entries,
+                skill_render,
+                "The available skills have changed. This list supersedes the previous available skills list.",
+                "New skills are available in addition to those previously listed:",
+                "The following skills have changed. Each entry replaces the previously listed skill with the same ID:",
+                |ids| {
+                    format!(
+                        "The following skill IDs are no longer available and must not be used: {}.",
+                        ids.join(", ")
+                    )
+                },
+            ))
+        },
+        |_| {
+            Some(
+                "Skill guidance is no longer available. Do not use any previously listed skill."
+                    .to_string(),
+            )
+        },
+    )]
+}
+
+// ---------------------------------------------------------------------------
+// MCP instructions (core/mcp-instructions upstream key is `core/mcp`;
+// verify: vendor/opencode/packages/core/src/mcp/instructions.ts)
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct McpSummaryValue {
+    server: String,
+    instructions: String,
+    codemode: bool,
+}
+
+fn mcp_entries(servers: &[McpSummaryValue]) -> Vec<String> {
+    let mut out = Vec::new();
+    for server in servers {
+        out.push(format!("  <server name=\"{}\">", server.server));
+        if server.codemode {
+            out.push(format!(
+                "    Use tools from this server through `execute` under `tools[{}]`.",
+                serde_json::to_string(&mcp_namespace(&server.server)).unwrap_or_default()
+            ));
+        }
+        for line in server.instructions.split('\n') {
+            out.push(format!("    {line}"));
+        }
+        out.push("  </server>".to_string());
+    }
+    out
+}
+
+/// Upstream `McpTool.namespace(server)` = `normalizedName({name: server})`:
+/// every character outside `[a-zA-Z0-9_-]` becomes `_`, case preserved.
+pub fn mcp_namespace(server: &str) -> String {
+    server
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '_' | '-') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn mcp_render(servers: &[McpSummaryValue]) -> String {
+    let mut lines = vec!["<mcp_instructions>".to_string()];
+    lines.extend(mcp_entries(servers));
+    lines.push("</mcp_instructions>".to_string());
+    lines.join("\n")
+}
+
+fn mcp_values(value: &Value) -> Vec<McpSummaryValue> {
+    value
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    Some(McpSummaryValue {
+                        server: item.get("server")?.as_str()?.to_string(),
+                        instructions: item.get("instructions")?.as_str()?.to_string(),
+                        codemode: item
+                            .get("codemode")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `summaries` are `(server, instructions, codemode)` triples.
+pub fn mcp_instructions_source(summaries: Vec<(String, String, bool)>) -> Vec<Source> {
+    let values: Vec<Value> = summaries
+        .iter()
+        .map(|(server, instructions, codemode)| {
+            if *codemode {
+                serde_json::json!({ "server": server, "instructions": instructions })
+            } else {
+                serde_json::json!({ "server": server, "instructions": instructions, "codemode": false })
+            }
+        })
+        .collect();
+    vec![Source::new(
+        "core/mcp-guidance",
+        move || {
+            if values.is_empty() {
+                Observed::Removed
+            } else {
+                Observed::Value(Value::Array(values.clone()))
+            }
+        },
+        |value| Some(mcp_render(&mcp_values(value))),
+        |previous, current| {
+            let previous = mcp_values(previous);
+            let current = mcp_values(current);
+            Some(list_update(
+                &previous,
+                &current,
+                |server| server.server.clone(),
+                |before, after| {
+                    before.instructions != after.instructions || before.codemode != after.codemode
+                },
+                mcp_entries,
+                mcp_render,
+                "The available MCP server instructions have changed. This list supersedes the previous one.",
+                "New MCP server instructions are available in addition to those previously listed:",
+                "The following MCP server instructions have changed. Each entry replaces the previously listed server with the same name:",
+                |servers| {
+                    format!(
+                        "Instructions for the following MCP servers are no longer available: {}.",
+                        servers.join(", ")
+                    )
+                },
+            ))
+        },
+        |_| Some("MCP server instructions are no longer available.".to_string()),
+    )]
+}
+
+// ---------------------------------------------------------------------------
+// API instruction entries (api/<key>)
+
+fn render_entry_block(key: &str, value: &Value) -> String {
+    let rendered = match value {
+        Value::String(text) => text.clone(),
+        other => serde_json::to_string_pretty(other).unwrap_or_default(),
+    };
+    format!("<context key=\"{key}\">\n{rendered}\n</context>")
+}
+
+/// One source per stored entry, keyed `api/<key>` (upstream
+/// `instruction-entry.ts` `source`), including removed entries so their
+/// removal renders the disregard narration.
+pub fn entry_source(key: &str, value: Option<Value>, removed: bool) -> Vec<Source> {
+    let key = key.to_string();
+    vec![Source::new(
+        format!("api/{key}"),
+        move || {
+            if removed {
+                Observed::Removed
+            } else {
+                Observed::Value(value.clone().unwrap_or(Value::Null))
+            }
+        },
+        {
+            let key = key.clone();
+            move |value| Some(render_entry_block(&key, value))
+        },
+        {
+            let key = key.clone();
+            move |_, value| {
+                Some(format!(
+                    "The context under \"{key}\" changed and supersedes the previous value:\n{}",
+                    render_entry_block(&key, value)
+                ))
+            }
+        },
+        {
+            let key = key.clone();
+            move |_| {
+                Some(format!(
+                    "The context under \"{key}\" no longer applies. Disregard it."
+                ))
+            }
+        },
+    )]
+}
+
+/// An empty source list slot (machines/references until those concepts
+/// exist): reads Removed so an epoch that once held values narrates removal.
+pub fn empty_source(key: &str) -> Vec<Source> {
+    vec![Source::new(
+        key.to_string(),
+        || Observed::Removed,
+        |_| None,
+        |_, _| None,
+        |_| None,
+    )]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
-    #[test]
-    fn loads_root_override_and_nested_files_in_order() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        std::fs::create_dir_all(root.join(".git")).unwrap();
-        std::fs::create_dir_all(root.join("src/nested")).unwrap();
-        std::fs::write(root.join("AGENTS.md"), "root rules").unwrap();
-        std::fs::write(root.join("src/AGENTS.override.md"), "src override").unwrap();
-        std::fs::write(root.join("src/nested/AGENTS.md"), "nested rules").unwrap();
-        let text = load(root, &root.join("src/nested")).unwrap();
-        assert!(text.contains("root rules"));
-        assert!(text.contains("src override"));
-        assert!(text.contains("nested rules"));
-        let root_pos = text.find("root rules").unwrap();
-        let src_pos = text.find("src override").unwrap();
-        let nested_pos = text.find("nested rules").unwrap();
-        assert!(root_pos < src_pos && src_pos < nested_pos);
-        // Labels are relative, so the block stays portable.
-        assert!(text.contains("## AGENTS.md"));
-        assert!(text.contains("## src/AGENTS.override.md"));
-        assert!(text.contains("## src/nested/AGENTS.md"));
-        assert!(text.contains("Files closer to the workspace override earlier guidance"));
-        assert!(text.contains("Direct system, developer, and user instructions take precedence"));
-        assert!(!text.contains(&root.to_string_lossy().to_string()));
+    fn text_source(key: &str, value: &str) -> Vec<Source> {
+        let value = value.to_string();
+        vec![Source::new(
+            key.to_string(),
+            move || Observed::Value(Value::String(value.clone())),
+            |v| v.as_str().map(|text| format!("initial:{text}")),
+            |_, v| v.as_str().map(|text| format!("changed:{text}")),
+            |_| Some("removed".to_string()),
+        )]
     }
 
     #[test]
-    fn instruction_block_is_capped_at_32_kib() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        std::fs::create_dir_all(root.join(".git")).unwrap();
-        std::fs::write(root.join("AGENTS.md"), "x".repeat(40 * 1024)).unwrap();
-        let text = load(root, root).unwrap();
-        assert!(text.len() <= MAX_BYTES);
+    fn canonical_json_sorts_keys_and_hash_is_stable() {
+        let value = json!({"b": [1, {"d": true, "a": null}], "a": "x"});
+        assert_eq!(
+            canonical_json(&value),
+            r#"{"a":"x","b":[1,{"a":null,"d":true}]}"#
+        );
+        assert_eq!(
+            hash(&value),
+            hash(&json!({"a": "x", "b": [1, {"a": null, "d": true}]}))
+        );
+        assert_ne!(
+            hash(&value),
+            hash(&json!({"a": "y", "b": [1, {"a": null, "d": true}]}))
+        );
     }
 
     #[test]
-    fn global_instructions_are_loaded() {
-        let dir = tempfile::tempdir().unwrap();
-        let harness = dir.path().join("harness");
-        let deep = harness.join(".deep_agents");
-        std::fs::create_dir_all(&deep).unwrap();
-        std::fs::write(deep.join("AGENTS.md"), "global rules").unwrap();
-        let workspace = dir.path().join("project");
-        std::fs::create_dir_all(&workspace).unwrap();
-        let text = load(&harness, &workspace).unwrap();
-        assert!(text.contains("global rules"));
+    fn diff_blocks_unavailable_initialization_and_skips_unchanged() {
+        let list = combine(vec![text_source("core/date", "today")]).unwrap();
+        let observed = read_all(&list);
+        let admission = diff(&observed, None).unwrap();
+        assert_eq!(admission.current["core/date"], hash(&json!("today")));
+        // Unchanged values produce no delta.
+        let again = diff(&observed, Some(&admission.current)).unwrap();
+        assert!(again.delta.is_empty());
+        // Removed only deltas when previously present.
+        let removed_observed = vec![("core/date".to_string(), Observed::Removed)];
+        let removed = diff(&removed_observed, Some(&admission.current)).unwrap();
+        assert_eq!(removed.delta["core/date"], "removed");
+        let removed_absent = diff(&removed_observed, Some(&BTreeMap::new())).unwrap();
+        assert!(removed_absent.delta.is_empty());
+        // Unavailable blocks first initialization only.
+        let blocked = diff(&[("core/date".to_string(), Observed::Unavailable)], None);
+        assert_eq!(blocked.unwrap_err(), vec!["core/date".to_string()]);
+        let kept = diff(
+            &[("core/date".to_string(), Observed::Unavailable)],
+            Some(&admission.current),
+        )
+        .unwrap();
+        assert!(kept.delta.is_empty());
+        assert_eq!(kept.current, admission.current);
     }
 
     #[test]
-    fn missing_files_return_none() {
+    fn duplicate_keys_are_rejected() {
+        let duplicate = combine(vec![
+            text_source("core/date", "a"),
+            text_source("core/date", "b"),
+        ]);
+        assert!(duplicate.is_err());
+    }
+
+    #[test]
+    fn render_initial_and_update_follow_delta() {
+        let list = combine(vec![text_source("core/date", "today")]).unwrap();
+        let values = BTreeMap::from([("core/date".to_string(), json!("today"))]);
+        let initial = render_initial(&list, &values);
+        assert_eq!(initial[0].text, "initial:today");
+        assert_eq!(join(&initial), "initial:today");
+
+        let delta = BTreeMap::from([("core/date".to_string(), Some(json!("tomorrow")))]);
+        assert_eq!(render_update(&list, &values, &delta), "changed:tomorrow");
+        let removed_delta = BTreeMap::from([("core/date".to_string(), None)]);
+        assert_eq!(render_update(&list, &values, &removed_delta), "removed");
+    }
+
+    #[test]
+    fn skill_guidance_renders_available_skills_xml() {
+        let list = skill_guidance_source(vec![
+            (
+                "review".to_string(),
+                "Review".to_string(),
+                "Review code.".to_string(),
+            ),
+            (
+                "plan".to_string(),
+                "Plan".to_string(),
+                "Make plans.".to_string(),
+            ),
+        ]);
+        let observed = read_all(&list);
+        let admission = diff(&observed, None).unwrap();
+        let values: BTreeMap<String, Value> = admission
+            .blobs
+            .iter()
+            .map(|(hash, value)| (hash.clone(), value.clone()))
+            .collect();
+        let by_key = BTreeMap::from([(
+            "core/skill-guidance".to_string(),
+            values[&admission.current["core/skill-guidance"]].clone(),
+        )]);
+        let rendered = render_initial(&list, &by_key);
+        assert!(rendered[0].text.contains("<available_skills>"));
+        assert!(rendered[0].text.contains("<id>plan</id>"));
+        // Sorted by id at selection time: plan before review in the source
+        // construction above was review-first; selection sorts, so render
+        // order here follows construction. The source builder contract is
+        // sorted input.
+    }
+
+    #[test]
+    fn empty_skill_guidance_reads_removed() {
+        let list = skill_guidance_source(Vec::new());
+        assert_eq!(read_all(&list)[0].1, Observed::Removed);
+    }
+
+    #[test]
+    fn agent_source_renders_selected_and_inactive_texts() {
+        let list = agent_source("developer", "Developer", Some("Write code."));
+        let observed = read_all(&list);
+        let Observed::Value(value) = &observed[0].1 else {
+            panic!("expected value");
+        };
+        assert_eq!(
+            list[0].render_initial(value).unwrap(),
+            "You are the Developer agent. Follow these instructions while you are the Developer agent:\n\nWrite code."
+        );
+        assert_eq!(
+            list[0].render_removed(value).unwrap(),
+            "You are no longer the Developer agent. Stop following the instructions you were given as the Developer agent. Keep following anything the user asked for."
+        );
+        let empty = agent_source("developer", "Developer", None);
+        assert_eq!(read_all(&empty)[0].1, Observed::Removed);
+    }
+
+    #[test]
+    fn discovery_prefers_agents_then_claude_and_bounds_size() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(load(dir.path(), &dir.path().join("missing")).is_none());
+        std::fs::write(dir.path().join("CLAUDE.md"), "claude rules").unwrap();
+        let names = filenames(true);
+        let (files, unavailable) = discover_up(dir.path(), None, &names, None);
+        assert!(!unavailable);
+        assert_eq!(files.len(), 1);
+        assert!(files[0].content.contains("claude rules"));
+        std::fs::write(dir.path().join("AGENTS.md"), "agents rules").unwrap();
+        let (files, _) = discover_up(dir.path(), None, &names, None);
+        assert!(files[0].content.contains("agents rules"));
+        // Oversized files are skipped, not truncated.
+        std::fs::write(dir.path().join("AGENTS.md"), "x".repeat(MAX_BYTES + 1)).unwrap();
+        assert_eq!(read_file(&dir.path().join("AGENTS.md"), "AGENTS.md"), None);
+    }
+
+    #[test]
+    fn unified_diff_produces_hunks() {
+        let before = "one\ntwo\nthree\nfour\nfive\nsix\nseven\n";
+        let after = "one\ntwo\nTHREE\nfour\nfive\nsix\nseven\n";
+        let patch = unified_diff(before, after, "AGENTS.md");
+        assert!(patch.starts_with("@@ -1,6 +1,6 @@"), "{patch}");
+        assert!(patch.contains("-three"), "{patch}");
+        assert!(patch.contains("+THREE"), "{patch}");
+        assert!(patch.contains(" two"), "{patch}");
     }
 }

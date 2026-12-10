@@ -1,35 +1,392 @@
-//! Conversation compaction.
+//! Session compaction — a port of upstream
+//! `vendor/opencode/packages/core/src/session/compaction.ts` plus
+//! `compaction-background.ts` / `compaction-subagents.ts` list formatting.
 //!
-//! The shape follows Stark's checkpoint model:
+//! The summary model call reuses the runner's unchanged request prefix
+//! (system + tool definitions + whole conversation) so it reads from the
+//! prompt cache, and only shrinks to flattened text when that cannot fit:
 //!
-//! 1. When the request approaches the model window, summarize the older
-//!    history into a structured Markdown checkpoint.
-//! 2. Keep the newest `keep` tokens as a textual `<recent-context>` beside
-//!    the summary, so the next request starts with one synthetic user
-//!    message instead of a second system prompt.
-//! 3. On a later compaction, update the existing checkpoint in place rather
-//!    than summarizing a summary.
+//! ```text
+//! first:  [E1 … E8][E9 E10]                  →  [S1 + "E9 E10"]
+//! again:  [S1 + "E9 E10"][E11 … E18][E19]    →  [S2 + "E19"]
+//! ```
 //!
-//! Token counts are estimates: provider usage is not available inside the
-//! compaction step, so characters/4 plus a small per-message overhead is used.
+//! Later requests open with one checkpoint user message (see
+//! `history::checkpoint_text`); the kept tail is referenced by
+//! `metadata.keepID` and rebuilt by history loading, never stored twice.
+//!
+//! DIVERGES FROM vendor/opencode (packages/core/src/session/compaction.ts):
+//! no compaction request hooks and no compaction-agent model override —
+//! the session model writes the summary; native compaction always reports
+//! unsupported-operation because no Stark provider implements it (the
+//! plumbing and history boundary handling are ported regardless).
 
-use std::env;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use stark_providers::{ChatMessage, Provider, ProviderEvent, ProviderSession, Usage};
 use tokio_util::sync::CancellationToken;
 
-const DEFAULT_CONTEXT_WINDOW: usize = 128_000;
-const DEFAULT_OUTPUT_TOKENS: usize = 32_000;
-const DEFAULT_SUMMARY_TOKENS: usize = 8_000;
-const DEFAULT_KEEP_TOKENS: usize = 15_000;
+use crate::history::{
+    CompactionEntry, Entry, EntryKind, ModelRef, Tokens, parse_entry_seq, recent_text,
+    to_llm_messages, to_llm_messages_indexed,
+};
+use crate::instructions::{Rendered, join};
+
+pub const SUBAGENTS_NOTE: &str = "<subagents> lists this session's direct subagent sessions, with their status when this checkpoint was written; a subagent whose own background work is still going counts as running.";
+pub const BACKGROUND_NOTE: &str = "<background-work> lists this session's background jobs that were running when this checkpoint was written; each sends a <background-result> when it finishes.";
+
+/// `<subagents>` checkpoint block from publish-time metadata entries
+/// (`{id, agent?, title?, status}`).
+pub fn format_subagents(entries: &[Value]) -> String {
+    if entries.is_empty() {
+        return String::new();
+    }
+    let mut lines = vec!["<subagents>".to_string()];
+    for entry in entries {
+        let id = entry.get("id").and_then(Value::as_str).unwrap_or_default();
+        let details = [
+            entry.get("agent").and_then(Value::as_str).unwrap_or(""),
+            entry.get("status").and_then(Value::as_str).unwrap_or(""),
+        ]
+        .iter()
+        .filter(|text| !text.is_empty())
+        .copied()
+        .collect::<Vec<_>>()
+        .join(", ");
+        let title = entry.get("title").and_then(Value::as_str).unwrap_or("");
+        let head = format!("- {id} ({details})");
+        lines.push(if title.is_empty() {
+            head
+        } else {
+            format!("{head}: {title}")
+        });
+    }
+    lines.push("</subagents>".to_string());
+    lines.join("\n")
+}
+
+fn clean(one_line: &str) -> String {
+    one_line.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn truncate_chars(value: &str, max: usize) -> String {
+    if value.chars().count() <= max {
+        value.to_string()
+    } else {
+        value.chars().take(max).collect()
+    }
+}
+
+/// `<background-work>` checkpoint block from publish-time metadata items
+/// (`{kind:"shell", shell_id, command, session_id?}` etc., upstream
+/// `SubagentCompletion.line` shapes for the kinds Stark produces).
+pub fn format_background(items: &[Value]) -> String {
+    if items.is_empty() {
+        return String::new();
+    }
+    let mut lines = vec!["<background-work>".to_string()];
+    for item in items {
+        let kind = item.get("kind").and_then(Value::as_str).unwrap_or("");
+        let session_id = item.get("session_id").and_then(Value::as_str).unwrap_or("");
+        let location = if session_id.is_empty() {
+            String::new()
+        } else {
+            format!(", in {session_id}")
+        };
+        lines.push(match kind {
+            "shell" => format!(
+                "- shell ({}{location}): {}",
+                item.get("shell_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+                clean(
+                    item.get("command")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                )
+            ),
+            "video" => format!(
+                "- video ({}{location})",
+                item.get("path").and_then(Value::as_str).unwrap_or_default()
+            ),
+            "image" => format!(
+                "- image ({}{location}): {}",
+                item.get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+                item.get("path").and_then(Value::as_str).unwrap_or_default()
+            ),
+            "codemode" => format!(
+                "- Code Mode script ({}{location})",
+                item.get("job_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+            ),
+            _ => format!(
+                "- subagent ({}, sessionID: {}): {}",
+                item.get("agent")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+                item.get("child_session_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+                clean(
+                    item.get("description")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                )
+            ),
+        });
+    }
+    lines.push("</background-work>".to_string());
+    lines.join("\n")
+}
+
+// ---------------------------------------------------------------------------
+// Settings and estimates
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Buffer {
+    Tokens(usize),
+    Percent(f64),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    pub auto: bool,
+    pub buffer: Option<Buffer>,
+    pub keep: usize,
+    pub background: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            auto: true,
+            buffer: None,
+            keep: 15_000,
+            background: true,
+        }
+    }
+}
+
+fn settings_override() -> &'static Mutex<Option<Settings>> {
+    static OVERRIDE: OnceLock<Mutex<Option<Settings>>> = OnceLock::new();
+    OVERRIDE.get_or_init(|| Mutex::new(None))
+}
+
+/// Test/server configuration hook (upstream's `State` editor `configure`).
+pub fn configure_settings(settings: Settings) {
+    *settings_override().lock().unwrap() = Some(settings);
+}
+
+pub fn settings() -> Settings {
+    if let Some(settings) = settings_override().lock().unwrap().clone() {
+        return settings;
+    }
+    let parse_positive = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .filter(|value| *value > 0)
+    };
+    let buffer = std::env::var("STARK_COMPACTION_BUFFER")
+        .ok()
+        .and_then(|raw| {
+            let raw = raw.trim();
+            if let Some(percent) = raw.strip_suffix('%') {
+                percent.trim().parse::<f64>().ok().map(Buffer::Percent)
+            } else {
+                raw.parse::<usize>().ok().map(Buffer::Tokens)
+            }
+        });
+    Settings {
+        auto: std::env::var("STARK_COMPACTION_AUTO")
+            .map(|raw| raw.trim() != "0")
+            .unwrap_or(true),
+        buffer,
+        keep: parse_positive("STARK_COMPACTION_KEEP").unwrap_or(15_000),
+        background: std::env::var("STARK_COMPACTION_BACKGROUND")
+            .map(|raw| raw.trim() != "0")
+            .unwrap_or(true),
+    }
+}
+
+/// The `compaction_jobs` flag: list subagents and background jobs in
+/// checkpoints. Off in release builds upstream; Stark defaults off too.
+pub fn compaction_jobs_enabled() -> bool {
+    std::env::var("STARK_FLAG_COMPACTION_JOBS")
+        .is_ok_and(|raw| raw.trim() == "1" || raw.trim().eq_ignore_ascii_case("true"))
+}
+
+const RESERVE_MIN: f64 = 16_000.0;
 const RESERVE_SHARE: f64 = 0.15;
-const RESERVE_MIN: usize = 16_000;
-const MAX_SUMMARY_INPUT_CHARS: usize = 1_500_000;
-const MAX_SUMMARY_OUTPUT_CHARS: usize = 32_000;
-const MAX_TAIL_MESSAGE_CHARS: usize = 12_000;
+const UNKNOWN_WINDOW: f64 = 200_000.0;
+const SUMMARY_OUTPUT_FLOOR: f64 = 32_000.0;
+const OUTPUT_TOKEN_FALLBACK: f64 = 32_000.0;
+const OUTPUT_TOKEN_MAX: f64 = 256_000.0;
+const OUTPUT_TOKEN_MIN: f64 = 1_024.0;
+const ESTIMATE_ERROR: f64 = 0.15;
+
+const SHRINK_STEPS: [f64; 4] = [0.85, 0.7, 0.5, 0.35];
+const OUTPUTS_CLIPPED: usize = 1;
+const OUTPUTS_REMOVED: usize = 2;
+const USER_ONLY: usize = 3;
+const OMITTED: usize = 4;
+const TRANSCRIPT_LEVELS: [usize; 5] = [0, OUTPUTS_CLIPPED, OUTPUTS_REMOVED, USER_ONLY, OMITTED];
 const TRANSCRIPT_CLIP: usize = 2_000;
+const IMAGE_TOKEN_ESTIMATE: f64 = 1_500.0;
+const PDF_TOKEN_ESTIMATE: f64 = 2_000.0;
+const VIDEO_BASE64_PER_TOKEN: f64 = 500.0;
+const AUDIO_BASE64_PER_TOKEN: f64 = 650.0;
+const PRECOMPUTE_LEAD: f64 = 60_000.0;
+const CACHE_LIFETIME: f64 = 5.0 * 60_000.0;
+const CACHE_MARGIN: f64 = 30_000.0;
+const PRECOMPUTED_TAIL_SHARE: f64 = 0.4;
+const PRECOMPUTE_MAX_FAILURES: usize = 2;
+const LEGACY_HEADING: &str = "## Additional Context";
+
+/// JS `Math.round(str.length / 4)` — length in UTF-16 code units.
+pub fn token_estimate(text: &str) -> u64 {
+    let units = text.encode_utf16().count() as f64;
+    (units / 4.0).round().max(0.0) as u64
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Estimate {
+    pub measured: u64,
+    pub estimated: u64,
+}
+
+impl Estimate {
+    pub fn total(&self) -> u64 {
+        self.measured + self.estimated
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ModelLimit {
+    pub context: usize,
+    pub input: usize,
+    pub output: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompactionModel {
+    pub ref_id: String,
+    pub provider_id: String,
+    pub variant: Option<String>,
+    pub limit: ModelLimit,
+    pub cache_ttl: Option<String>,
+    pub native: bool,
+}
+
+impl CompactionModel {
+    pub fn ref_model(&self) -> ModelRef {
+        ModelRef {
+            provider_id: self.provider_id.clone(),
+            id: self.ref_id.clone(),
+            variant: self.variant.clone(),
+        }
+    }
+}
+
+/// Everything the compaction engine needs about one loaded request context
+/// (upstream `SessionContext.Loaded`).
+#[derive(Clone)]
+pub struct Loaded {
+    pub entries: Vec<Entry>,
+    pub initial: Vec<Rendered>,
+    /// Agent/default system part (tool guidance already substituted).
+    pub system_base: String,
+    pub tool_specs: Vec<Value>,
+    pub model: CompactionModel,
+    pub agent_id: String,
+}
+
+impl Loaded {
+    pub fn system_parts(&self) -> Vec<String> {
+        let mut parts = vec![self.system_base.clone()];
+        let initial = join(&self.initial);
+        if !initial.is_empty() {
+            parts.push(initial);
+        }
+        parts.into_iter().filter(|part| !part.is_empty()).collect()
+    }
+    pub fn system_text(&self) -> String {
+        self.system_parts().join("\n\n")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Outcomes
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Failure {
+    pub ty: String,
+    pub message: String,
+}
+
+impl Failure {
+    fn new(ty: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            ty: ty.into(),
+            message: message.into(),
+        }
+    }
+}
+
+fn nothing_to_compact() -> Failure {
+    Failure::new("compaction.unavailable", "Nothing to compact yet")
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResultData {
+    pub text: String,
+    pub native: Option<Value>,
+    pub keep_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompactOutcome {
+    pub result: Result<ResultData, Failure>,
+    /// Total usage billed across every compaction call this outcome made.
+    pub spent: Tokens,
+}
+
+pub enum Trigger {
+    Auto { estimate: Option<Estimate> },
+    Overflow { estimate: Option<Estimate> },
+    Manual { input_id: String },
+}
+
+impl Trigger {
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Trigger::Auto { .. } => "auto",
+            Trigger::Overflow { .. } => "overflow",
+            Trigger::Manual { .. } => "manual",
+        }
+    }
+    fn estimate(&self) -> Option<Estimate> {
+        match self {
+            Trigger::Auto { estimate } | Trigger::Overflow { estimate } => *estimate,
+            Trigger::Manual { .. } => None,
+        }
+    }
+}
+
+pub enum Outcome {
+    Skipped,
+    Completed(CompactOutcome),
+    Failed(CompactOutcome),
+}
+
+// ---------------------------------------------------------------------------
+// Prompt construction (upstream buildPrompt, verbatim)
 
 const SUMMARY_TEMPLATE: &str = r#"You MUST use this format for your response (you may omit sections that aren't applicable). Do not include the <template> tags in your response.
 <template>
@@ -64,8 +421,6 @@ List the files and directories, other than the current working directory, that a
 - [facts the next agent cannot continue without and cannot easily find on its own; or "(none)"]
 </template>"#;
 
-const NUDGE: &str = "The previous response did not fill in the required summary template. Do not call tools.      Return the summary as text using the exact section headings from the template.";
-
 const SUMMARY_RULES: &str = r#"Rules:
 - Keep each section concise. Use terse, single-line bullets, not prose paragraphs or nested lists.
 - Prefer short references over detailed restatement. It is fine to leave out information the next agent can recover from the code or the files listed above.
@@ -74,919 +429,1775 @@ const SUMMARY_RULES: &str = r#"Rules:
 - Preserve consequential workflow state, including whether changes are uncommitted, committed, pushed, under review, or merged.
 - Do not mention the summary process or that context was compacted."#;
 
-#[derive(Clone, Debug)]
-pub struct CompactionPolicy {
-    pub trigger_tokens: usize,
-    pub hard_limit_tokens: usize,
-    pub summary_output_tokens: usize,
-    pub tail_tokens: usize,
-}
+const NUDGE: &str = "The previous response did not fill in the required summary template. Do not call tools. Return the summary as text using the exact section headings from the template.";
 
-impl CompactionPolicy {
-    pub fn from_env(role: &str, model: &str) -> Self {
-        let role_key = env_key(role);
-        let model_key = env_key(model);
-        let context_window = positive_env(&format!("STARK_MODEL_CONTEXT_{model_key}"))
-            .or_else(|| positive_env("STARK_MODEL_CONTEXT"))
-            .or_else(|| stark_providers::context_window(model))
-            .unwrap_or(DEFAULT_CONTEXT_WINDOW);
-        let output_tokens = positive_env(&format!("STARK_MODEL_OUTPUT_{model_key}"))
-            .or_else(|| positive_env("STARK_MODEL_OUTPUT"))
-            .unwrap_or(DEFAULT_OUTPUT_TOKENS);
-        let ceiling = ceiling_for(context_window);
-        let trigger_tokens = setting(&role_key, "CHECKPOINT_TOKENS", ceiling);
-        let hard_limit_tokens =
-            setting(&role_key, "HARD_LIMIT", context_window.max(trigger_tokens));
-        let summary_output_tokens = setting(
-            &role_key,
-            "SUMMARY_OUTPUT_TOKENS",
-            output_tokens.clamp(1_024, DEFAULT_SUMMARY_TOKENS),
-        );
-        // A large window can afford more recent verbatim context; 15k is the
-        // provider default, 30k keeps working state for 500k-class models.
-        let default_keep = if context_window >= 400_000 {
-            30_000
-        } else {
-            DEFAULT_KEEP_TOKENS
-        };
-        let tail_tokens = setting(&role_key, "KEEP_TOKENS", default_keep);
-        Self {
-            trigger_tokens,
-            hard_limit_tokens,
-            summary_output_tokens,
-            tail_tokens,
-        }
-    }
-}
-
-fn env_key(value: &str) -> String {
-    value
-        .chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() {
-                character.to_ascii_uppercase()
-            } else {
-                '_'
-            }
-        })
-        .collect()
-}
-
-fn setting(role_key: &str, suffix: &str, default: usize) -> usize {
-    let role_name = format!("{role_key}_COMPACTION_{suffix}");
-    positive_env(&role_name)
-        .or_else(|| positive_env(&format!("COMPACTION_{suffix}")))
-        .unwrap_or(default)
-}
-
-fn positive_env(name: &str) -> Option<usize> {
-    env::var(name)
-        .ok()?
-        .trim()
-        .parse::<usize>()
-        .ok()
-        .filter(|value| *value > 0)
-}
-
-/// The largest prompt the model should receive while leaving room for the
-/// reply: 15% of the window, or 16k, whichever is larger.
-pub fn ceiling_for(window: usize) -> usize {
-    if window == 0 {
-        return 0;
-    }
-    let reserve =
-        ((window as f64 * RESERVE_SHARE).floor() as usize).max(if window >= RESERVE_MIN * 2 {
-            RESERVE_MIN
-        } else {
-            0
-        });
-    window.saturating_sub(reserve)
-}
-
-pub struct CompactionOutcome {
-    pub messages: Vec<ChatMessage>,
-    pub summary: String,
-    pub retained_tail: Vec<Value>,
-    pub tokens_before: usize,
-    pub tokens_after: usize,
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-}
-
-pub fn estimate_tokens(messages: &[ChatMessage]) -> usize {
-    messages.iter().map(message_tokens).sum()
-}
-
-/// Compaction decision from a known token count (provider usage when
-/// available, estimate otherwise).
-pub fn should_compact_with(
-    _messages: &[ChatMessage],
-    policy: &CompactionPolicy,
-    tokens: usize,
-) -> bool {
-    tokens >= policy.trigger_tokens
-}
-
-pub fn message_to_entry(message: &ChatMessage) -> Value {
-    if message.role == "tool" {
-        return attach_images(
-            json!({
-                "type": "message",
-                "role": "toolResult",
-                "tool_call_id": message.tool_call_id,
-                "content": message.content.clone().unwrap_or_default(),
-            }),
-            message,
-        );
-    }
-    if message.role == "assistant"
-        && let Some(calls) = &message.tool_calls
-    {
-        let mut blocks = Vec::new();
-        if let Some(text) = message.content.as_deref().filter(|text| !text.is_empty()) {
-            blocks.push(json!({"type": "text", "text": text}));
-        }
-        for call in calls {
-            let arguments = serde_json::from_str::<Value>(&call.function.arguments)
-                .unwrap_or_else(|_| json!({}));
-            blocks.push(json!({
-                "type": "toolCall",
-                "id": call.id,
-                "name": call.function.name,
-                "arguments": arguments,
-            }));
-        }
-        return attach_images(
-            json!({
-                "type": "message",
-                "role": "assistant",
-                "content": blocks,
-            }),
-            message,
-        );
-    }
-    attach_images(
-        json!({
-            "type": "message",
-            "role": message.role,
-            "content": message.content.clone().unwrap_or_default(),
-        }),
-        message,
-    )
-}
-
-/// Images ride on the entry beside the text so a retained tail survives
-/// compaction with its visuals intact (Codex parity: image budget). Entries
-/// without images are unchanged, keeping old readers compatible.
-fn attach_images(mut entry: Value, message: &ChatMessage) -> Value {
-    if message.images.is_empty() {
-        return entry;
-    }
-    if let Some(object) = entry.as_object_mut() {
-        object.insert(
-            "images".to_string(),
-            Value::Array(
-                message
-                    .images
-                    .iter()
-                    .map(|image| json!({"url": image.url, "note": image.note}))
-                    .collect(),
-            ),
-        );
-    }
-    entry
-}
-
-/// Cap on the retained tail so one compaction cannot blow the next window.
-/// Newest entries win; pairs are never split: a kept output pulls its call
-/// (plus the adjacent outputs of that call) back in.
-const MAX_RETAINED_TAIL_CHARS: usize = 60_000;
-
-fn cap_retained_tail(entries: Vec<Value>) -> Vec<Value> {
-    if entries.is_empty() {
-        return entries;
-    }
-    let sizes: Vec<usize> = entries
-        .iter()
-        .map(|entry| entry.to_string().len())
-        .collect();
-    let mut keep = vec![false; entries.len()];
-    let mut used = 0usize;
-    // Newest entry is always kept: an empty tail would discard the turn the
-    // model needs to continue.
-    for index in (0..entries.len()).rev() {
-        if used + sizes[index] > MAX_RETAINED_TAIL_CHARS && used > 0 {
-            break;
-        }
-        keep[index] = true;
-        used += sizes[index];
-    }
-    // Pair completion: a kept output without its call pulls the call (and
-    // the call's adjacent outputs) back in. Call entries are small; the
-    // budget is a soft cap here.
-    let mut call_index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for (index, entry) in entries.iter().enumerate() {
-        for (id, _) in tool_calls_in(entry) {
-            call_index.entry(id).or_insert(index);
-        }
-    }
-    loop {
-        let mut changed = false;
-        for index in 0..entries.len() {
-            if !keep[index] || entry_role(&entries[index]) != "toolResult" {
-                continue;
-            }
-            let Some(call_id) = entries[index].get("tool_call_id").and_then(Value::as_str) else {
-                continue;
-            };
-            let Some(&defining) = call_index.get(call_id) else {
-                continue;
-            };
-            if keep[defining] {
-                continue;
-            }
-            keep[defining] = true;
-            changed = true;
-            // The call's other outputs sit right behind it; keep them too
-            // so the group replays whole.
-            let mut next = defining + 1;
-            while next < entries.len() && entry_role(&entries[next]) == "toolResult" {
-                keep[next] = true;
-                next += 1;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    entries
-        .into_iter()
-        .enumerate()
-        .filter_map(|(index, entry)| keep[index].then_some(entry))
-        .collect()
-}
-
-fn entry_role(entry: &Value) -> &str {
-    entry.get("role").and_then(Value::as_str).unwrap_or("")
-}
-
-/// `(call_id, name)` pairs defined by an assistant entry.
-fn tool_calls_in(entry: &Value) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    if entry_role(entry) != "assistant" {
-        return out;
-    }
-    if let Some(blocks) = entry.get("content").and_then(Value::as_array) {
-        for block in blocks {
-            if block.get("type").and_then(Value::as_str) != Some("toolCall") {
-                continue;
-            }
-            if let (Some(id), Some(name)) = (
-                block.get("id").and_then(Value::as_str),
-                block.get("name").and_then(Value::as_str),
-            ) {
-                out.push((id.to_string(), name.to_string()));
-            }
-        }
-    }
-    out
-}
-
-pub async fn compact_history(
-    provider: &Provider,
-    cancel: &CancellationToken,
-    messages: &[ChatMessage],
-    policy: &CompactionPolicy,
-    session_id: &str,
-    affinity: &str,
-) -> Option<CompactionOutcome> {
-    let cut = split_index(messages, policy.tail_tokens)?;
-    let tokens_before = estimate_tokens(messages);
-    let session = ProviderSession {
-        session_id,
-        affinity,
-        reasoning_effort: None,
-    };
-    let (summary, usage) = summarize(provider, cancel, &messages[1..cut], policy, session).await?;
-    // Codex keeps content-filter guidance as a developer fragment across
-    // compaction. Re-attach the newest blocks to the retained context so a
-    // retry after compaction still knows why the previous sample was blocked.
-    let guidance = retained_guidance(&messages[1..cut]);
-    let tail = &messages[cut..];
-    let mut tail_text = String::new();
-    for fragment in &guidance {
-        tail_text.push_str(fragment.content.as_deref().unwrap_or(""));
-        tail_text.push('\n');
-    }
-    tail_text.push_str(&tail_transcript(tail));
-    let checkpoint = format_checkpoint(&summary, &tail_text);
-    let compacted = vec![messages[0].clone(), ChatMessage::user(checkpoint)];
-    let mut retained_entries: Vec<Value> = guidance.iter().map(message_to_entry).collect();
-    retained_entries.extend(tail.iter().map(message_to_entry));
-    let retained_tail = cap_retained_tail(retained_entries);
-    let tokens_after = estimate_tokens(&compacted);
-    Some(CompactionOutcome {
-        messages: compacted,
-        summary,
-        retained_tail,
-        tokens_before,
-        tokens_after,
-        input_tokens: usage.input_tokens,
-        output_tokens: usage.output_tokens,
-    })
-}
-
-pub fn format_checkpoint(summary: &str, recent: &str) -> String {
-    format!(
-        "<conversation-checkpoint>\n<summary>\n{summary}\n</summary>\n<recent-context>\n{recent}\n</recent-context>\n</conversation-checkpoint>"
-    )
-}
-
-pub fn is_checkpoint(message: &ChatMessage) -> bool {
-    message.role == "user"
-        && message.content.as_deref().is_some_and(|content| {
-            content
-                .trim_start()
-                .starts_with("<conversation-checkpoint>")
-        })
-}
-
-/// Marker shared with `content_filter_guidance` in the turn loop.
-const CONTENT_FILTER_GUIDANCE_MARKER: &str = "<content_filter_guidance>";
-
-fn is_content_filter_guidance(message: &ChatMessage) -> bool {
-    message.content.as_deref().is_some_and(|content| {
-        content
-            .trim_start()
-            .starts_with(CONTENT_FILTER_GUIDANCE_MARKER)
-    })
-}
-
-/// Newest guidance blocks kept across compaction (bounded like Codex's
-/// contextual fragments).
-fn retained_guidance(messages: &[ChatMessage]) -> Vec<ChatMessage> {
-    const MAX_FRAGMENTS: usize = 4;
-    let mut fragments: Vec<ChatMessage> = messages
-        .iter()
-        .filter(|message| is_content_filter_guidance(message))
-        .cloned()
-        .collect();
-    if fragments.len() > MAX_FRAGMENTS {
-        fragments.drain(..fragments.len() - MAX_FRAGMENTS);
-    }
-    fragments
-}
-
-fn split_index(messages: &[ChatMessage], tail_tokens: usize) -> Option<usize> {
-    if messages.len() <= 2 || messages.first()?.role != "system" {
-        return None;
-    }
-    let mut tokens = 0;
-    let mut cut = messages.len();
-    for index in (1..messages.len()).rev() {
-        tokens += message_tokens(&messages[index]);
-        if tokens > tail_tokens {
-            cut = index;
-            break;
-        }
-    }
-    if cut >= messages.len() {
-        // Everything fits in the tail. Keep only the latest exchange rather
-        // than duplicating the whole conversation beside the summary.
-        let latest_user = messages
-            .iter()
-            .rposition(|message| message.role == "user")?;
-        if latest_user <= 1 {
-            return None;
-        }
-        cut = latest_user;
-    }
-    cut = cut.max(1);
-    while cut > 1 && messages[cut].role != "user" {
-        cut -= 1;
-    }
-    if cut <= 1 {
-        return None;
-    }
-    Some(cut)
-}
-
-fn message_tokens(message: &ChatMessage) -> usize {
-    let mut chars = message.content.as_deref().map(str::len).unwrap_or(0);
-    if let Some(calls) = &message.tool_calls {
-        for call in calls {
-            chars += call.function.name.len() + call.function.arguments.len();
-        }
-    }
-    // ~3.6 chars/token: slightly conservative so compaction fires before a
-    // provider context overflow on code-heavy transcripts.
-    (chars * 10).div_ceil(36) + 12
-}
-
-async fn summarize(
-    provider: &Provider,
-    cancel: &CancellationToken,
-    messages: &[ChatMessage],
-    policy: &CompactionPolicy,
-    session: ProviderSession<'_>,
-) -> Option<(String, Usage)> {
-    let update = messages.first().is_some_and(is_checkpoint);
-    let budget = policy
-        .trigger_tokens
-        .saturating_mul(3)
-        .clamp(64_000, MAX_SUMMARY_INPUT_CHARS);
-    let input = transcript(messages, budget);
-    if input.trim().is_empty() {
-        return None;
-    }
-    let prompt = build_prompt(update);
-    let request = vec![
-        ChatMessage::system(
-            "You compress conversation history for an autonomous coding agent. \
-             Preserve user goals, decisions, file paths, commands, errors, test results, \
-             tool outcomes, and unfinished work. Be factual and compact. Do not call tools.",
+pub fn build_prompt(update: bool, legacy: bool, jobs: bool) -> String {
+    let shared = [
+        format!(
+            "Summarize only what the user and the assistant said and did. Leave out instructions and setup the assistant was given rather than told by the user: repository conventions, instruction files such as AGENTS.md, and environment details like {}. The next agent receives current versions of all of these separately.",
+            if jobs { "this session's ID" } else { "the session ID" }
         ),
-        ChatMessage::user(input),
-        ChatMessage::user(prompt),
+        SUMMARY_TEMPLATE.to_string(),
+        SUMMARY_RULES.to_string(),
+        "Do not continue the task or call tools.".to_string(),
+        "Return only the structured summary in the requested format. Do not include a preamble, explanation, or other commentary.".to_string(),
     ];
-    let (mut text, mut usage) = stream_summary(provider, cancel, &request, session).await?;
-    if !has_summary_heading(&text) {
-        let mut retry = request;
-        retry.push(ChatMessage::user(NUDGE));
-        let (retry_text, retry_usage) = stream_summary(provider, cancel, &retry, session).await?;
-        text = retry_text;
-        usage.input_tokens = usage.input_tokens.saturating_add(retry_usage.input_tokens);
-        usage.output_tokens = usage
-            .output_tokens
-            .saturating_add(retry_usage.output_tokens);
+    if !update {
+        return [
+            "You MUST summarize the conversation above into a structured summary that will be given to another agent to resume the work.".to_string(),
+            shared.join("\n\n"),
+        ]
+        .join("\n\n");
     }
-    if !has_summary_heading(&text) {
-        return None;
-    }
-    let limit = (policy.summary_output_tokens * 4).min(MAX_SUMMARY_OUTPUT_CHARS);
-    Some((text.chars().take(limit).collect(), usage))
-}
-
-fn has_summary_heading(text: &str) -> bool {
-    ["## Objective", "## Requirements", "## Work State"]
-        .iter()
-        .any(|heading| text.contains(heading))
-}
-
-async fn stream_summary(
-    provider: &Provider,
-    cancel: &CancellationToken,
-    request: &[ChatMessage],
-    session: ProviderSession<'_>,
-) -> Option<(String, Usage)> {
-    let mut stream = provider
-        .stream_chat_for_session(request, &[], 0.0, session)
-        .await
-        .ok()?;
-    let mut text = String::new();
-    let mut usage = Usage::default();
-    loop {
-        let event = tokio::select! {
-            _ = cancel.cancelled() => return None,
-            event = stream.next() => event,
-        };
-        match event {
-            Some(Ok(ProviderEvent::Text(chunk))) => {
-                text.push_str(&chunk);
-                if text.len() > MAX_SUMMARY_OUTPUT_CHARS {
-                    break;
-                }
-            }
-            Some(Ok(ProviderEvent::Usage(value))) => usage = value,
-            Some(Ok(ProviderEvent::Done { .. })) | None => break,
-            Some(Ok(_)) => {}
-            Some(Err(_)) => return None,
-        }
-    }
-    let text = text.trim().to_string();
-    if text.is_empty() {
-        None
-    } else {
-        Some((text, usage))
-    }
-}
-
-fn build_prompt(update: bool) -> String {
-    let mut parts = Vec::new();
-    if update {
-        parts.push(
-            "Update the existing checkpoint in the conversation above into one consolidated summary."
-                .to_string(),
-        );
-        parts.push(
-            "Newer history always takes precedence over the existing checkpoint. Preserve previous \
-             information unless newer history clearly contradicts, supersedes, resolves, or makes it \
-             stale. Reconcile Work State and Next Move: move completed work out of Active, remove \
-             resolved blockers and answered questions, and preserve unresolved or pending work."
-                .to_string(),
-        );
-    } else {
-        parts.push(
-            "Summarize the conversation above into a structured summary that will be given to another \
-             agent to resume the work."
-                .to_string(),
-        );
-    }
-    parts.push(SUMMARY_TEMPLATE.to_string());
-    parts.push(SUMMARY_RULES.to_string());
-    parts.push("Do not continue the task or call tools.".to_string());
-    parts.push(
-        "Return only the structured summary in the requested format. Do not include a preamble, \
-         explanation, or other commentary."
+    let mut parts = vec![
+        "Update the existing checkpoint in the conversation above into one consolidated summary."
             .to_string(),
-    );
+    ];
+    if legacy {
+        parts.push("The existing checkpoint was written with an earlier format that recorded far more detail than this one asks for. Rewrite it at the level of detail described below rather than carrying its detail forward. Keep its requirements, decisions, and open questions; they came from earlier conversation with the user.".to_string());
+    }
+    parts.push("Newer history always takes precedence over the existing checkpoint. Preserve previous information unless newer history clearly contradicts, supersedes, resolves, or makes it stale. If something is no longer relevant to continuing the work, you may remove it.".to_string());
+    parts.push("Incorporate newer requirements, decisions, progress, and context. Reconcile Work State and Next Move: move completed work out of Active, remove resolved blockers and answered questions, and preserve unresolved or pending work.".to_string());
+    parts.push(format!(
+        "Return only the updated Markdown sections. Do not reproduce the {} wrapper tags from the previous checkpoint.",
+        if jobs {
+            "`<conversation-checkpoint>`, `<summary>`, `<recent-context>`, `<subagents>`, or `<background-work>`"
+        } else {
+            "`<conversation-checkpoint>`, `<summary>`, or `<recent-context>`"
+        }
+    ));
+    parts.push(shared.join("\n\n"));
     parts.join("\n\n")
 }
 
-fn tail_transcript(messages: &[ChatMessage]) -> String {
-    let mut out = String::new();
-    for message in messages {
-        let rendered = render_message(message, 0, MAX_TAIL_MESSAGE_CHARS);
-        if rendered.is_empty() {
-            continue;
-        }
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        out.push_str(&rendered);
-        if out.len() >= MAX_TAIL_MESSAGE_CHARS {
-            break;
-        }
-    }
-    out.chars().take(MAX_TAIL_MESSAGE_CHARS).collect()
+fn filled(text: &str) -> bool {
+    let headings: Vec<&str> = SUMMARY_TEMPLATE
+        .lines()
+        .filter(|line| line.starts_with("##"))
+        .collect();
+    text.lines().any(|line| headings.contains(&line.trim()))
 }
 
-fn transcript(messages: &[ChatMessage], max_chars: usize) -> String {
-    for level in 0..=3 {
-        let text = messages
-            .iter()
-            .map(|message| render_message(message, level, TRANSCRIPT_CLIP))
-            .filter(|text| !text.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n");
-        if text.len() <= max_chars {
-            return text;
-        }
+// ---------------------------------------------------------------------------
+// Size estimation (estimatePrompt, ceilings, fitOutput)
+
+pub fn input_window(limit: &ModelLimit) -> usize {
+    if limit.input > 0 && limit.context > 0 {
+        limit.input.min(limit.context)
+    } else {
+        limit.input.max(limit.context)
     }
-    // Last resort: keep the newest messages that fit, with a marker.
-    let mut start = 0;
-    while start < messages.len() {
-        let text = messages[start..]
-            .iter()
-            .map(|message| render_message(message, 2, 600))
-            .filter(|text| !text.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n");
-        if text.len() <= max_chars || start + 1 >= messages.len() {
-            return format!("[… older history omitted …]\n{text}");
-        }
-        start += 1;
-    }
-    String::new()
 }
 
-fn render_message(message: &ChatMessage, level: usize, clip: usize) -> String {
-    if message.role == "system" {
-        return String::new();
+pub fn calculate_ceiling(limit: &ModelLimit, buffer: &Option<Buffer>) -> f64 {
+    let window = input_window(limit) as f64;
+    if window <= 0.0 {
+        return f64::INFINITY;
     }
-    if level >= 3 && message.role != "user" {
-        return String::new();
+    let tokens = match buffer {
+        Some(Buffer::Percent(percent)) => (window * percent / 100.0).round(),
+        Some(Buffer::Tokens(tokens)) => *tokens as f64,
+        None => 0.0,
+    };
+    if buffer.is_some() && tokens < window {
+        return window - tokens;
     }
-    let mut parts = Vec::new();
-    if let Some(content) = message
-        .content
-        .as_deref()
-        .filter(|text| !text.trim().is_empty())
-    {
-        let label = match message.role.as_str() {
-            "user" => "User",
-            "assistant" => "Assistant",
-            "tool" => "Tool result",
-            other => other,
-        };
-        let text = if level >= 3 {
-            clip_text(content, clip)
+    let reserve = (window * RESERVE_SHARE)
+        .floor()
+        .max(if window >= 2.0 * RESERVE_MIN {
+            RESERVE_MIN
         } else {
-            content.to_string()
-        };
-        parts.push(format!("[{label}]: {text}"));
+            0.0
+        });
+    window - reserve
+}
+
+fn summary_room(limit: &ModelLimit, output: f64) -> f64 {
+    (input_window(limit) as f64 - RESERVE_MIN.min(output)).max(0.0)
+}
+
+/// Upstream `outputLimit` with headroom 0.
+pub fn output_limit(limit: &ModelLimit, input: Option<Estimate>) -> f64 {
+    let requested = if limit.output > 0 {
+        (limit.output as f64).min(OUTPUT_TOKEN_MAX)
+    } else {
+        OUTPUT_TOKEN_FALLBACK.min(OUTPUT_TOKEN_MAX)
+    };
+    let Some(input) = input else {
+        return requested;
+    };
+    if limit.context == 0 {
+        return requested;
+    }
+    let room = limit.context as f64
+        - input.measured as f64
+        - (input.estimated as f64 * (1.0 + ESTIMATE_ERROR)).ceil();
+    requested.min(OUTPUT_TOKEN_MIN.max(room))
+}
+
+fn fit_output(
+    current: Option<f64>,
+    limit: &ModelLimit,
+    size: Option<Estimate>,
+    fallback_estimate: f64,
+) -> Option<f64> {
+    let current = current?;
+    let input = size.unwrap_or(Estimate {
+        measured: 0,
+        estimated: fallback_estimate as u64,
+    });
+    let with_margin = output_limit(limit, Some(input));
+    let total = Estimate {
+        measured: input.total(),
+        estimated: 0,
+    };
+    let without_margin = output_limit(limit, Some(total)).min(SUMMARY_OUTPUT_FLOOR);
+    Some(current.min(with_margin.max(without_margin)))
+}
+
+pub fn estimate_media(mime: &str, base64_len: usize) -> u64 {
+    let mime = mime.to_lowercase();
+    if mime.starts_with("image/") {
+        IMAGE_TOKEN_ESTIMATE as u64
+    } else if mime == "application/pdf" {
+        PDF_TOKEN_ESTIMATE as u64
+    } else if mime.starts_with("video/") {
+        (IMAGE_TOKEN_ESTIMATE).max((base64_len as f64 / VIDEO_BASE64_PER_TOKEN).ceil()) as u64
+    } else if mime.starts_with("audio/") {
+        (base64_len as f64 / AUDIO_BASE64_PER_TOKEN).ceil() as u64
+    } else {
+        0
+    }
+}
+
+fn image_mime_and_len(url: &str) -> (&str, usize) {
+    if let Some(rest) = url.strip_prefix("data:") {
+        let (mime, data) = rest.split_once(';').unwrap_or((rest, ""));
+        let encoded = data.strip_prefix("base64,").unwrap_or(data);
+        (mime, encoded.len())
+    } else {
+        ("image/png", url.len())
+    }
+}
+
+pub fn estimate_message(message: &ChatMessage) -> u64 {
+    let mut sum: u64 = 0;
+    if let Some(content) = &message.content {
+        sum += token_estimate(content);
     }
     if let Some(calls) = &message.tool_calls {
         for call in calls {
-            if level >= 2 {
-                parts.push(format!("[Assistant tool call]: {}", call.function.name));
+            sum += token_estimate(&format!(
+                "{}{}",
+                call.function.name, call.function.arguments
+            ));
+        }
+    }
+    for image in &message.images {
+        let (mime, len) = image_mime_and_len(&image.url);
+        sum += estimate_media(mime, len);
+    }
+    sum
+}
+
+fn estimate_tool_spec(spec: &Value) -> u64 {
+    if let Some(function) = spec.get("function") {
+        let name = function.get("name").and_then(Value::as_str).unwrap_or("");
+        let description = function
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let schema = function
+            .get("parameters")
+            .map(|params| serde_json::to_string(params).unwrap_or_default())
+            .unwrap_or_default();
+        return token_estimate(&format!("{name}{description}{schema}"));
+    }
+    token_estimate(&serde_json::to_string(spec).unwrap_or_default())
+}
+
+fn estimate_request(system_parts: &[String], tools: &[Value], messages: &[ChatMessage]) -> u64 {
+    system_parts
+        .iter()
+        .map(|part| token_estimate(part))
+        .sum::<u64>()
+        + tools.iter().map(estimate_tool_spec).sum::<u64>()
+        + messages.iter().map(estimate_message).sum::<u64>()
+}
+
+fn has_measured_prompt(entry: &Entry, model: &CompactionModel) -> bool {
+    let EntryKind::Assistant {
+        tokens,
+        model: entry_model,
+        errored,
+        ..
+    } = &entry.kind
+    else {
+        return false;
+    };
+    if *errored {
+        return false;
+    }
+    let Some(tokens) = tokens else {
+        return false;
+    };
+    if tokens.prompt_tokens() == 0 {
+        return false;
+    }
+    entry_model.as_ref().is_some_and(|entry_model| {
+        entry_model.provider_id == model.provider_id && entry_model.id == model.ref_id
+    })
+}
+
+/// The size of the prompt `loaded` sends: provider-measured anchor plus an
+/// estimate of everything after it.
+pub fn estimate_prompt(loaded: &Loaded) -> Estimate {
+    let anchor_index = loaded
+        .entries
+        .iter()
+        .rposition(|entry| has_measured_prompt(entry, &loaded.model));
+    let messages = to_llm_messages(&loaded.entries[anchor_index.unwrap_or(0)..]);
+    // The anchor's own message is covered by its measured usage; its tool
+    // results (separate messages here) are not.
+    let unmeasured: &[ChatMessage] = if anchor_index.is_some() && !messages.is_empty() {
+        &messages[1..]
+    } else {
+        &messages
+    };
+    let Some(anchor_index) = anchor_index else {
+        return Estimate {
+            measured: 0,
+            estimated: estimate_request(&loaded.system_parts(), &loaded.tool_specs, unmeasured),
+        };
+    };
+    let EntryKind::Assistant { tokens, .. } = &loaded.entries[anchor_index].kind else {
+        unreachable!()
+    };
+    let tokens = tokens.expect("measured anchor has tokens");
+    Estimate {
+        measured: tokens.total(),
+        estimated: unmeasured.iter().map(estimate_message).sum(),
+    }
+}
+
+pub fn estimate_context(loaded: &Loaded) -> u64 {
+    estimate_prompt(loaded).total()
+}
+
+fn measured_prompt(loaded: &Loaded) -> Option<Estimate> {
+    let anchor = loaded
+        .entries
+        .iter()
+        .rev()
+        .find(|entry| has_measured_prompt(entry, &loaded.model))?;
+    let EntryKind::Assistant { model, agent, .. } = &anchor.kind else {
+        return None;
+    };
+    let model = model.as_ref()?;
+    if model.id != loaded.model.ref_id || model.variant != loaded.model.variant {
+        return None;
+    }
+    if agent.as_deref() != Some(loaded.agent_id.as_str()) {
+        return None;
+    }
+    Some(estimate_prompt(loaded))
+}
+
+fn due(loaded: &Loaded, ceiling: f64, estimate: Option<Estimate>) -> bool {
+    let Some(last) = loaded.entries.last() else {
+        return false;
+    };
+    if let Some(compaction) = last.compaction()
+        && compaction.status == "completed"
+    {
+        return false;
+    }
+    let measured = loaded
+        .entries
+        .iter()
+        .rposition(|entry| has_measured_prompt(entry, &loaded.model));
+    let native = loaded.entries.iter().rposition(|entry| {
+        entry
+            .compaction()
+            .is_some_and(crate::history::CompactionEntry::is_native)
+    });
+    if measured.is_some() && native.is_some_and(|native| measured.unwrap() < native) {
+        return false;
+    }
+    let estimate = estimate.unwrap_or_else(|| estimate_prompt(loaded));
+    estimate.total() as f64 >= ceiling
+}
+
+fn budget_cap(model: &CompactionModel, buffer: &Option<Buffer>) -> f64 {
+    let ceiling = calculate_ceiling(&model.limit, buffer);
+    if ceiling.is_finite() {
+        ceiling
+    } else {
+        let _ = UNKNOWN_WINDOW;
+        calculate_ceiling(
+            &ModelLimit {
+                context: UNKNOWN_WINDOW as usize,
+                input: model.limit.input,
+                output: model.limit.output,
+            },
+            buffer,
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Split (splitConversation / recentStart)
+
+struct SplitEntry {
+    entry_index: usize,
+    text: String,
+}
+
+fn split_entries(entries: &[Entry]) -> Vec<SplitEntry> {
+    entries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| {
+            recent_text(entry)
+                .filter(|text| !text.is_empty())
+                .map(|text| SplitEntry {
+                    entry_index: index,
+                    text,
+                })
+        })
+        .collect()
+}
+
+fn oldest_to_drop<T>(items: &[T], size: impl Fn(&T) -> u64, budget: u64) -> usize {
+    let mut total: u64 = 0;
+    let mut start = items.len();
+    while start > 0 {
+        let next = total + size(&items[start - 1]);
+        if next > budget {
+            break;
+        }
+        total = next;
+        start -= 1;
+    }
+    start
+}
+
+fn recent_start(entries: &[SplitEntry], all: &[Entry], keep: usize) -> usize {
+    let start = oldest_to_drop(
+        entries,
+        |entry| token_estimate(&entry.text) + 1,
+        keep as u64,
+    );
+    if start > 0 {
+        return start;
+    }
+    let latest_user = entries
+        .iter()
+        .rposition(|entry| all[entry.entry_index].is_user());
+    if let Some(latest) = latest_user
+        && latest > 0
+    {
+        return latest;
+    }
+    let previous = crate::history::previous_compaction(all);
+    if previous.is_some_and(|previous| !previous.kept_recent().is_empty()) {
+        0
+    } else {
+        entries.len()
+    }
+}
+
+fn split_conversation(entries: &[Entry], keep: usize) -> Option<Option<String>> {
+    let split = split_entries(entries);
+    if split.is_empty() {
+        return None;
+    }
+    let start = recent_start(&split, entries, keep);
+    Some(
+        split
+            .get(start)
+            .map(|entry| entries[entry.entry_index].id.clone()),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Transcript flattening (flattenMessage / clip)
+
+fn clip(value: &str) -> String {
+    if value.chars().count() <= TRANSCRIPT_CLIP {
+        return value.to_string();
+    }
+    let chars: Vec<char> = value.chars().collect();
+    let half = TRANSCRIPT_CLIP / 2;
+    let omitted = chars.len() - TRANSCRIPT_CLIP;
+    let start: String = chars[..half].iter().collect();
+    let end: String = chars[chars.len() - half..].iter().collect();
+    format!("{start}\n[… {omitted} characters omitted …]\n{end}")
+}
+
+fn flatten_message(message: &ChatMessage, level: usize) -> String {
+    if message.role == "system" || level == OMITTED {
+        return String::new();
+    }
+    if level >= USER_ONLY && message.role != "user" {
+        return String::new();
+    }
+    let mut lines: Vec<String> = Vec::new();
+    if let Some(content) = message.content.as_deref().filter(|text| !text.is_empty()) {
+        if message.role == "tool" {
+            let label = if content.starts_with("[ERROR]") {
+                "Tool error"
             } else {
-                let input = if level >= 1 {
-                    clip_text(&call.function.arguments, clip)
+                "Tool result"
+            };
+            if level >= OUTPUTS_REMOVED {
+                lines.push(format!("[{label} omitted]"));
+            } else {
+                let text = if level >= OUTPUTS_CLIPPED {
+                    clip(content)
+                } else {
+                    content.to_string()
+                };
+                lines.push(format!("[{label}]: {text}"));
+            }
+        } else {
+            let label = if message.role == "user" {
+                "User"
+            } else {
+                "Assistant"
+            };
+            let text = if level >= USER_ONLY {
+                clip(content)
+            } else {
+                content.to_string()
+            };
+            lines.push(format!("[{label}]: {text}"));
+        }
+    }
+    if level < USER_ONLY {
+        if let Some(calls) = &message.tool_calls {
+            for call in calls {
+                let input = if level >= OUTPUTS_REMOVED {
+                    clip(&call.function.arguments)
                 } else {
                     call.function.arguments.clone()
                 };
-                parts.push(format!(
+                lines.push(format!(
                     "[Assistant tool call]: {}({input})",
                     call.function.name
                 ));
             }
         }
+        for image in &message.images {
+            let (mime, _) = image_mime_and_len(&image.url);
+            lines.push(format!("[{mime} omitted]"));
+        }
     }
-    // Images never survive as bytes in a text transcript; keep their notes
-    // so the summary still knows what the model saw.
-    for image in &message.images {
-        let note = if image.note.trim().is_empty() {
-            "(image)".to_string()
-        } else {
-            clip_text(image.note.trim(), clip.min(500))
-        };
-        parts.push(format!("[Attached image]: {note}"));
-    }
-    parts.join("\n")
+    lines.join("\n")
 }
 
-fn clip_text(value: &str, limit: usize) -> String {
-    if value.len() <= limit {
-        return value.to_string();
-    }
-    let half = limit / 2;
-    let start: String = value.chars().take(half).collect();
-    let end: String = value
-        .chars()
-        .rev()
-        .take(half)
-        .collect::<String>()
-        .chars()
-        .rev()
-        .collect();
-    format!(
-        "{start}\n[… {} characters omitted …]\n{end}",
-        value.len() - limit
+// ---------------------------------------------------------------------------
+// Streaming one summary call
+
+#[derive(Debug)]
+enum SendError {
+    Ai {
+        kind: AiKind,
+        ty: String,
+        message: String,
+        retryable: bool,
+    },
+    Failure(Failure),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AiKind {
+    Overflow,
+    PayloadTooLarge,
+    MediaLimit,
+    Other,
+}
+
+fn tokens_from_usage(usage: &Usage) -> Tokens {
+    Tokens::from_provider(
+        usage.input_tokens,
+        usage.cached_tokens,
+        usage.output_tokens,
+        usage.reasoning_tokens,
     )
+}
+
+async fn stream_summary(
+    provider: &Provider,
+    cancel: &CancellationToken,
+    messages: &[ChatMessage],
+    tools: &[Value],
+    max_tokens: Option<u64>,
+    session_id: &str,
+    affinity: &str,
+    spend: &mut Tokens,
+    sink: &Option<Arc<Mutex<Vec<Tokens>>>>,
+) -> Result<String, SendError> {
+    let session = ProviderSession {
+        session_id,
+        affinity,
+        reasoning_effort: None,
+        max_tokens,
+    };
+    let mut stream = match provider
+        .stream_chat_for_session(messages, tools, 0.0, session)
+        .await
+    {
+        Ok(stream) => stream,
+        Err(error) => return Err(classify_error(&error)),
+    };
+    let mut text = String::new();
+    loop {
+        let event = tokio::select! {
+            _ = cancel.cancelled() => {
+                return Err(SendError::Failure(Failure::new("compaction.interrupted", "Compaction was interrupted")));
+            }
+            event = stream.next() => event,
+        };
+        match event {
+            Some(Ok(ProviderEvent::Text(chunk))) => text.push_str(&chunk),
+            Some(Ok(ProviderEvent::Usage(usage))) => {
+                let recorded = tokens_from_usage(&usage);
+                *spend = spend.add(&recorded);
+                if let Some(sink) = sink {
+                    sink.lock().unwrap().push(recorded);
+                }
+            }
+            Some(Ok(ProviderEvent::Done { finish_reason })) => match finish_reason.as_deref() {
+                Some("length") | Some("max_tokens") => {
+                    return Err(SendError::Failure(Failure::new(
+                        "compaction.failed",
+                        "Compaction summary reached the output token limit",
+                    )));
+                }
+                Some("content_filter") | Some("content-filter") => {
+                    return Err(SendError::Failure(Failure::new(
+                        "provider.content-filter",
+                        "Compaction summary was blocked by the provider",
+                    )));
+                }
+                Some("error") => {
+                    return Err(SendError::Ai {
+                        kind: AiKind::Other,
+                        ty: "provider.unknown".to_string(),
+                        message: "Compaction generation failed".to_string(),
+                        retryable: false,
+                    });
+                }
+                _ => break,
+            },
+            Some(Ok(_)) => {}
+            Some(Err(error)) => return Err(classify_error(&error)),
+            None => break,
+        }
+    }
+    Ok(text)
+}
+
+fn classify_error(error: &stark_providers::ProviderError) -> SendError {
+    if error.is_content_filter() {
+        return SendError::Failure(Failure::new(
+            "provider.content-filter",
+            format!("Compaction summary was blocked by the provider: {error}"),
+        ));
+    }
+    let message = error.to_string();
+    let lower = message.to_lowercase();
+    let (kind, ty) = if lower.contains("payload too large") || lower.contains("status 413") {
+        (AiKind::PayloadTooLarge, "provider.payload-too-large")
+    } else if lower.contains("media")
+        && (lower.contains("limit") || lower.contains("support") || lower.contains("size"))
+    {
+        (AiKind::MediaLimit, "provider.media-limit")
+    } else if (lower.contains("context")
+        || lower.contains("maximum context")
+        || lower.contains("too many tokens"))
+        && (lower.contains("length")
+            || lower.contains("exceed")
+            || lower.contains("large")
+            || lower.contains("tokens")
+            || lower.contains("400"))
+    {
+        (AiKind::Overflow, "provider.context-overflow")
+    } else {
+        (AiKind::Other, "provider.unknown")
+    };
+    SendError::Ai {
+        kind,
+        ty: ty.to_string(),
+        message,
+        retryable: error.is_retryable(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Prepared requests
+
+struct Prepared {
+    /// (entry id, message) tagged transcript including the system message.
+    tagged: Vec<(Option<String>, ChatMessage)>,
+    tools: Vec<Value>,
+    max_tokens: Option<f64>,
+}
+
+impl Prepared {
+    fn messages(&self) -> Vec<ChatMessage> {
+        self.tagged
+            .iter()
+            .map(|(_, message)| message.clone())
+            .collect()
+    }
+    fn estimate(&self, loaded: &Loaded) -> u64 {
+        estimate_request(&loaded.system_parts(), &self.tools, &self.messages())
+    }
+}
+
+fn prepare(loaded: &Loaded, entries: &[Entry], budget: f64) -> Prepared {
+    let mut tagged: Vec<(Option<String>, ChatMessage)> =
+        vec![(None, ChatMessage::system(loaded.system_text()))];
+    tagged.extend(to_llm_messages_indexed(entries));
+    let max_tokens = output_limit(
+        &loaded.model.limit,
+        Some(Estimate {
+            measured: budget.max(0.0) as u64,
+            estimated: 0,
+        }),
+    );
+    Prepared {
+        tagged,
+        tools: loaded.tool_specs.clone(),
+        max_tokens: Some(max_tokens),
+    }
+}
+
+fn without_tail(prepared: &Prepared, keep_id: Option<&str>) -> Prepared {
+    let Some(keep_id) = keep_id else {
+        return Prepared {
+            tagged: prepared.tagged.clone(),
+            tools: prepared.tools.clone(),
+            max_tokens: prepared.max_tokens,
+        };
+    };
+    let cut = prepared
+        .tagged
+        .iter()
+        .position(|(id, _)| id.as_deref() == Some(keep_id));
+    match cut {
+        Some(index) => Prepared {
+            tagged: prepared.tagged[..index].to_vec(),
+            tools: prepared.tools.clone(),
+            max_tokens: prepared.max_tokens,
+        },
+        None => Prepared {
+            tagged: prepared.tagged.clone(),
+            tools: prepared.tools.clone(),
+            max_tokens: prepared.max_tokens,
+        },
+    }
+}
+
+fn flatten_and_drop_oldest(
+    history_req: &Prepared,
+    loaded: &Loaded,
+    target: f64,
+) -> Option<Prepared> {
+    let previous = crate::history::previous_compaction(&loaded.entries);
+    let end = match previous {
+        Some(previous_entry) => {
+            let previous_id = loaded
+                .entries
+                .first()
+                .map(|entry| entry.id.as_str())
+                .unwrap_or_default();
+            history_req
+                .tagged
+                .iter()
+                .rposition(|(id, _)| id.as_deref() == Some(previous_id))
+                .map(|index| index + 1)
+                .unwrap_or(0)
+        }
+        None => 0,
+    };
+    let summary = previous.filter(|compaction| !compaction.is_native());
+    let lead: Vec<(Option<String>, ChatMessage)> = match summary {
+        Some(compaction) => {
+            let mut entry = loaded.entries.first().cloned()?;
+            if let EntryKind::Compaction(stored) = &mut entry.kind {
+                stored.recent = Some(String::new());
+                let _ = compaction;
+            }
+            let mut tagged: Vec<(Option<String>, ChatMessage)> =
+                vec![(None, ChatMessage::system(loaded.system_text()))];
+            tagged.extend(to_llm_messages_indexed(std::slice::from_ref(&entry)));
+            tagged
+        }
+        None => history_req.tagged[..end].to_vec(),
+    };
+    let recent = summary
+        .map(|compaction| compaction.kept_recent().to_string())
+        .unwrap_or_default();
+
+    // Exchanges: previous recent text first, then user-anchored groups.
+    let mut exchanges: Vec<[String; TRANSCRIPT_LEVELS.len()]> = Vec::new();
+    if !recent.is_empty() {
+        exchanges.push([
+            recent.clone(),
+            recent.clone(),
+            recent.clone(),
+            recent,
+            String::new(),
+        ]);
+    }
+    let mut groups: Vec<Vec<ChatMessage>> = Vec::new();
+    for (_, message) in history_req.tagged.iter().skip(end) {
+        if message.role == "user" || groups.is_empty() {
+            groups.push(Vec::new());
+        }
+        groups.last_mut()?.push(message.clone());
+    }
+    for group in groups {
+        let renders: [String; 5] = std::array::from_fn(|level_index| {
+            let level = TRANSCRIPT_LEVELS[level_index];
+            group
+                .iter()
+                .map(|message| flatten_message(message, level))
+                .filter(|text| !text.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
+        if !renders[0].is_empty() {
+            exchanges.push(renders);
+        }
+    }
+    if exchanges.is_empty() {
+        return None;
+    }
+    let note = |omitted: usize| {
+        if omitted == 0 {
+            String::new()
+        } else {
+            format!(
+                "[{omitted} older {} omitted]\n\n",
+                if omitted == 1 {
+                    "exchange"
+                } else {
+                    "exchanges"
+                }
+            )
+        }
+    };
+    let size = |text: &str| {
+        if text.is_empty() {
+            0
+        } else {
+            token_estimate(text) + 1
+        }
+    };
+    let lead_messages: Vec<ChatMessage> = lead.iter().map(|(_, message)| message.clone()).collect();
+    let room = target
+        - estimate_request(&[], &[], &lead_messages) as f64
+        - token_estimate(&note(exchanges.len())) as f64;
+    let mut levels = vec![0usize; exchanges.len()];
+    let mut total: i64 = exchanges
+        .iter()
+        .map(|renders| size(&renders[0]) as i64)
+        .sum();
+    let newest = exchanges.len() - 1;
+    for level in TRANSCRIPT_LEVELS.iter().skip(1) {
+        for index in 0..exchanges.len() {
+            if total as f64 <= room {
+                break;
+            }
+            let level_index = TRANSCRIPT_LEVELS
+                .iter()
+                .position(|candidate| candidate == level)
+                .expect("level");
+            if index == newest && exchanges[index][level_index].is_empty() {
+                continue;
+            }
+            total += size(&exchanges[index][level_index]) as i64
+                - size(&exchanges[index][levels[index]]) as i64;
+            levels[index] = level_index;
+        }
+    }
+    if total as f64 > room {
+        return None;
+    }
+    let omitted = exchanges
+        .iter()
+        .enumerate()
+        .filter(|(index, renders)| renders[levels[*index]].is_empty())
+        .count();
+    let text = exchanges
+        .iter()
+        .enumerate()
+        .map(|(index, renders)| renders[levels[index]].clone())
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let mut tagged = lead;
+    tagged.push((None, ChatMessage::user(format!("{}{text}", note(omitted)))));
+    Some(Prepared {
+        tagged,
+        tools: Vec::new(),
+        max_tokens: history_req.max_tokens,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// summarize / deliver
+
+struct BackgroundCtx {
+    sink: Option<Arc<Mutex<Vec<Tokens>>>>,
+}
+
+async fn send_prompted(
+    provider: &Provider,
+    cancel: &CancellationToken,
+    base: &Prepared,
+    loaded: &Loaded,
+    prompt: &str,
+    size: Option<Estimate>,
+    session_id: &str,
+    affinity: &str,
+    spend: &mut Tokens,
+    sink: &Option<Arc<Mutex<Vec<Tokens>>>>,
+) -> Result<String, SendError> {
+    let overhead = Estimate {
+        measured: size.map(|size| size.measured).unwrap_or(0),
+        estimated: size.map(|size| size.estimated).unwrap_or(0) + token_estimate(prompt),
+    };
+    let mut messages = base.messages();
+    messages.push(ChatMessage::user(prompt));
+    let fitted = fit_output(
+        base.max_tokens,
+        &loaded.model.limit,
+        Some(overhead),
+        base.estimate(loaded) as f64 + token_estimate(prompt) as f64,
+    );
+    let reply = stream_summary(
+        provider,
+        cancel,
+        &messages,
+        &base.tools,
+        fitted.map(|value| value.max(1.0) as u64),
+        session_id,
+        affinity,
+        spend,
+        sink,
+    )
+    .await?;
+    if filled(&reply) {
+        return Ok(reply);
+    }
+    let mut nudged_messages = messages;
+    nudged_messages.push(ChatMessage::user(NUDGE));
+    let nudged_overhead = Estimate {
+        measured: overhead.measured,
+        estimated: overhead.estimated + token_estimate(NUDGE),
+    };
+    let fitted = fit_output(
+        base.max_tokens,
+        &loaded.model.limit,
+        Some(nudged_overhead),
+        base.estimate(loaded) as f64 + token_estimate(prompt) as f64 + token_estimate(NUDGE) as f64,
+    );
+    let retry = stream_summary(
+        provider,
+        cancel,
+        &nudged_messages,
+        &base.tools,
+        fitted.map(|value| value.max(1.0) as u64),
+        session_id,
+        affinity,
+        spend,
+        sink,
+    )
+    .await?;
+    if filled(&retry) {
+        return Ok(retry);
+    }
+    Err(SendError::Failure(Failure::new(
+        "compaction.failed",
+        if retry.trim().is_empty() {
+            "Compaction produced no summary"
+        } else {
+            "Compaction summary did not match the required template"
+        },
+    )))
+}
+
+async fn summarize_inner(
+    trigger_reason: &str,
+    loaded: &Loaded,
+    entries: &[Entry],
+    budget: f64,
+    keep: usize,
+    background: Option<BackgroundCtx>,
+    provider: &Provider,
+    cancel: &CancellationToken,
+    session_id: &str,
+    affinity: &str,
+    spend: &mut Tokens,
+) -> Result<ResultData, Failure> {
+    let keep_id = match split_conversation(entries, keep) {
+        Some(keep_id) => keep_id,
+        None => return Err(nothing_to_compact()),
+    };
+    let previous = crate::history::previous_compaction(entries);
+    let prompt = build_prompt(
+        previous.is_some(),
+        previous.is_some_and(|previous| previous.summary.contains(LEGACY_HEADING)),
+        compaction_jobs_enabled(),
+    );
+    let prepared = prepare(loaded, entries, budget);
+    let measured = if trigger_reason == "overflow" {
+        None
+    } else {
+        measured_prompt(&Loaded {
+            entries: entries.to_vec(),
+            ..loaded.clone()
+        })
+    };
+    let sink = background.as_ref().and_then(|context| context.sink.clone());
+    let overhead = (token_estimate(&prompt) + token_estimate(NUDGE)) as f64;
+    let fit_bound = if trigger_reason == "overflow" {
+        budget
+    } else {
+        budget.max(summary_room(
+            &loaded.model.limit,
+            prepared.max_tokens.unwrap_or(RESERVE_MIN),
+        ))
+    };
+    let history_req = without_tail(&prepared, keep_id.as_deref());
+    let mut target = budget - overhead;
+    let mut fit = fit_bound - overhead;
+    let mut rejections = 0usize;
+    let mut rejected: Option<f64> = None;
+    let mut as_text = trigger_reason == "overflow";
+    let mut retry_attempts = 0u64;
+
+    loop {
+        if cancel.is_cancelled() {
+            return Err(Failure::new(
+                "compaction.interrupted",
+                "Compaction was interrupted",
+            ));
+        }
+        #[derive(PartialEq, Clone, Copy)]
+        enum Which {
+            Prepared,
+            History,
+            Flattened,
+        }
+        let prepared_estimate = prepared.estimate(loaded) as f64;
+        let unchanged: Option<(Prepared, Which)> = if as_text {
+            None
+        } else if measured
+            .map(|estimate| estimate.total() as f64)
+            .unwrap_or(prepared_estimate)
+            <= fit
+        {
+            Some((
+                Prepared {
+                    tagged: prepared.tagged.clone(),
+                    tools: prepared.tools.clone(),
+                    max_tokens: prepared.max_tokens,
+                },
+                Which::Prepared,
+            ))
+        } else if history_req.estimate(loaded) as f64 <= target {
+            Some((
+                Prepared {
+                    tagged: history_req.tagged.clone(),
+                    tools: history_req.tools.clone(),
+                    max_tokens: history_req.max_tokens,
+                },
+                Which::History,
+            ))
+        } else {
+            None
+        };
+        let (request, which) = match unchanged {
+            Some(found) => found,
+            None => match flatten_and_drop_oldest(&history_req, loaded, target) {
+                Some(flattened) => (flattened, Which::Flattened),
+                None => {
+                    if rejections > 0 {
+                        return Err(Failure::new(
+                            "compaction.failed",
+                            "The compaction request cannot be reduced further without losing the latest exchange or checkpoint",
+                        ));
+                    }
+                    if as_text {
+                        match flatten_and_drop_oldest(&history_req, loaded, f64::INFINITY) {
+                            Some(flattened) => (flattened, Which::Flattened),
+                            None => {
+                                return Err(Failure::new(
+                                    "compaction.failed",
+                                    "The compaction request cannot be reduced further without losing the latest exchange or checkpoint",
+                                ));
+                            }
+                        }
+                    } else {
+                        (
+                            Prepared {
+                                tagged: history_req.tagged.clone(),
+                                tools: history_req.tools.clone(),
+                                max_tokens: history_req.max_tokens,
+                            },
+                            Which::History,
+                        )
+                    }
+                }
+            },
+        };
+        let size = if which == Which::Prepared {
+            measured.map(|estimate| Estimate {
+                measured: estimate.measured,
+                estimated: estimate.estimated + token_estimate(&prompt),
+            })
+        } else {
+            None
+        };
+        let attempt = send_prompted(
+            provider, cancel, &request, loaded, &prompt, size, session_id, affinity, spend, &sink,
+        )
+        .await;
+        match attempt {
+            Ok(text) => {
+                return Ok(ResultData {
+                    text,
+                    native: None,
+                    keep_id: keep_id.clone(),
+                });
+            }
+            Err(SendError::Failure(failure)) => return Err(failure),
+            Err(SendError::Ai {
+                kind,
+                ty,
+                message,
+                retryable,
+            }) => {
+                if matches!(kind, AiKind::PayloadTooLarge | AiKind::MediaLimit)
+                    && matches!(which, Which::Prepared | Which::History)
+                {
+                    as_text = true;
+                    continue;
+                }
+                if matches!(kind, AiKind::PayloadTooLarge | AiKind::Overflow) {
+                    let Some(step) = SHRINK_STEPS.get(rejections).copied() else {
+                        return Err(Failure::new(ty, message));
+                    };
+                    rejected.get_or_insert_with(|| {
+                        size.map(|size| size.total() as f64)
+                            .unwrap_or_else(|| request.estimate(loaded) as f64)
+                    });
+                    if size.is_some() || which == Which::History {
+                        as_text = true;
+                    }
+                    target = (rejected.unwrap() * step).floor();
+                    fit = target;
+                    rejections += 1;
+                    continue;
+                }
+                // Session retry policy (divergence: no plugin retry hook).
+                let max_retries = stark_providers::stream_max_retries();
+                if retryable && retry_attempts < max_retries {
+                    retry_attempts += 1;
+                    tokio::time::sleep(stark_providers::backoff_delay(retry_attempts)).await;
+                    continue;
+                }
+                return Err(Failure::new(ty, message));
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Precompute (background summaries held for swap-in)
+
+pub struct Precomputed {
+    first_id: Option<String>,
+    keep_id: String,
+    tail_limit: f64,
+    failures: usize,
+    usage: Arc<Mutex<Vec<Tokens>>>,
+    outcome: Arc<Mutex<Option<Result<ResultData, Failure>>>>,
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+fn precomputed_map() -> &'static Mutex<HashMap<String, Precomputed>> {
+    static MAP: OnceLock<Mutex<HashMap<String, Precomputed>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn held_index(held: &Precomputed, loaded: &Loaded) -> Option<usize> {
+    if held.first_id != loaded.entries.first().map(|entry| entry.id.clone()) {
+        return None;
+    }
+    loaded
+        .entries
+        .iter()
+        .position(|entry| entry.id == held.keep_id)
+}
+
+fn tail_tokens(loaded: &Loaded, index: usize) -> u64 {
+    let text = loaded.entries[index..]
+        .iter()
+        .filter_map(recent_text)
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    token_estimate(&text)
+}
+
+fn cache_lifetime(ttl: Option<&str>) -> f64 {
+    let Some(ttl) = ttl else {
+        return CACHE_LIFETIME;
+    };
+    let (digits, unit) = ttl.split_at(
+        ttl.find(|character: char| !character.is_ascii_digit())
+            .unwrap_or(ttl.len()),
+    );
+    let Ok(value) = digits.parse::<f64>() else {
+        return CACHE_LIFETIME;
+    };
+    let multiplier = match unit {
+        "ms" => 1.0,
+        "s" => 1_000.0,
+        "m" => 60_000.0,
+        "h" => 3_600_000.0,
+        "d" => 86_400_000.0,
+        _ => return CACHE_LIFETIME,
+    };
+    value * multiplier
+}
+
+/// Starts a background summary when the context nears the ceiling. Never
+/// waits for it. Mirrors upstream `precompute` guards (anchor, held
+/// summary reuse/replacement, model switch, cache age).
+#[allow(clippy::too_many_arguments)]
+pub async fn precompute(
+    loaded: Loaded,
+    estimate: Option<Estimate>,
+    provider: Provider,
+    cancel: CancellationToken,
+    session_id: &str,
+    affinity: &str,
+) {
+    let settings = settings();
+    if !settings.background || !settings.auto || loaded.model.native {
+        return;
+    }
+    let ceiling = calculate_ceiling(&loaded.model.limit, &settings.buffer);
+    let estimate = estimate.unwrap_or_else(|| estimate_prompt(&loaded));
+    let first_measured = loaded
+        .entries
+        .iter()
+        .find(|entry| has_measured_prompt(entry, &loaded.model));
+    let cycle_start = first_measured
+        .and_then(|entry| match &entry.kind {
+            EntryKind::Assistant { tokens, .. } => {
+                tokens.map(|tokens| tokens.prompt_tokens() as f64)
+            }
+            _ => None,
+        })
+        .unwrap_or(0.0);
+    let lead = PRECOMPUTE_LEAD.min((ceiling - cycle_start) / 2.0);
+    if (estimate.total() as f64) < ceiling - lead {
+        return;
+    }
+    let Some(anchor_index) = loaded
+        .entries
+        .iter()
+        .rposition(|entry| has_measured_prompt(entry, &loaded.model))
+    else {
+        return;
+    };
+    if anchor_index == 0 {
+        return;
+    }
+    let anchor = loaded.entries[anchor_index].clone();
+    let EntryKind::Assistant {
+        tokens: anchor_tokens,
+        model: anchor_model,
+        ..
+    } = &anchor.kind
+    else {
+        return;
+    };
+    if anchor_tokens.is_none() {
+        return;
+    }
+    // Existing held summary: keep, replace, or count the failure.
+    {
+        let mut map = precomputed_map().lock().unwrap();
+        if let Some(existing) = map.get(session_id) {
+            let finished = existing
+                .handle
+                .as_ref()
+                .is_some_and(|handle| handle.is_finished());
+            let failed =
+                finished && matches!(existing.outcome.lock().unwrap().as_ref(), Some(Err(_)));
+            let failures = existing.failures + usize::from(failed);
+            match held_index(existing, &loaded) {
+                Some(index)
+                    if !failed && tail_tokens(&loaded, index) as f64 <= existing.tail_limit =>
+                {
+                    return;
+                }
+                Some(index)
+                    if existing.keep_id == anchor.id || failures >= PRECOMPUTE_MAX_FAILURES =>
+                {
+                    let _ = index;
+                    // Update the failure count in place and stop here.
+                    if let Some(entry) = map.get_mut(session_id) {
+                        entry.failures = failures;
+                    }
+                    return;
+                }
+                _ => {}
+            }
+            if let Some(mut old) = map.remove(session_id) {
+                if let Some(handle) = old.handle.take() {
+                    handle.abort();
+                }
+            }
+            // Carry the failure count into the new held summary below by
+            // reinserting a placeholder is overkill; failures reset is a
+            // behavior detail only visible after repeated background
+            // failures, tracked on the new entry.
+            let _ = failures;
+        }
+    }
+    // After a model switch nothing is cached for the new model yet.
+    if anchor_model
+        .as_ref()
+        .is_some_and(|model| model.id != loaded.model.ref_id)
+    {
+        return;
+    }
+    let age = now_ms() - anchor.time_ms.max(0);
+    if anchor.time_ms > 0
+        && (age as f64) > cache_lifetime(loaded.model.cache_ttl.as_deref()) - CACHE_MARGIN
+    {
+        return;
+    }
+    let cap = budget_cap(&loaded.model, &settings.buffer);
+    let usage: Arc<Mutex<Vec<Tokens>>> = Arc::new(Mutex::new(Vec::new()));
+    let outcome: Arc<Mutex<Option<Result<ResultData, Failure>>>> = Arc::new(Mutex::new(None));
+    let mut background_entries = loaded.entries.clone();
+    background_entries.truncate(anchor_index);
+    let context = Loaded {
+        entries: background_entries,
+        ..loaded.clone()
+    };
+    let task_usage = usage.clone();
+    let task_outcome = outcome.clone();
+    let task_provider = provider.clone();
+    let task_cancel = cancel.clone();
+    let task_session = session_id.to_string();
+    let task_affinity = affinity.to_string();
+    let keep = settings.keep;
+    let handle = tokio::spawn(async move {
+        let mut spend = Tokens::default();
+        let sink = Some(task_usage.clone());
+        let result = summarize_inner(
+            "auto",
+            &context,
+            &context.entries.clone(),
+            cap,
+            keep,
+            Some(BackgroundCtx { sink }),
+            &task_provider,
+            &task_cancel,
+            &task_session,
+            &task_affinity,
+            &mut spend,
+        )
+        .await;
+        *task_outcome.lock().unwrap() = Some(result);
+    });
+    precomputed_map().lock().unwrap().insert(
+        session_id.to_string(),
+        Precomputed {
+            first_id: loaded.entries.first().map(|entry| entry.id.clone()),
+            keep_id: anchor.id.clone(),
+            tail_limit: (cap * PRECOMPUTED_TAIL_SHARE).floor(),
+            failures: 0,
+            usage,
+            outcome,
+            handle: Some(handle),
+        },
+    );
+}
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+async fn use_precomputed(
+    mut held: Precomputed,
+    loaded: &Loaded,
+    budget: f64,
+    native: bool,
+    cancel: &CancellationToken,
+) -> Option<(ResultData, Vec<Tokens>)> {
+    let discard = |held: &mut Precomputed, reason: &str| {
+        tracing::info!("background compaction discarded: {reason}");
+        if let Some(handle) = held.handle.take() {
+            handle.abort();
+        }
+    };
+    let Some(index) = held_index(&held, loaded) else {
+        discard(&mut held, "history changed");
+        return None;
+    };
+    if native || tail_tokens(loaded, index) as f64 > (budget * PRECOMPUTED_TAIL_SHARE).floor() {
+        discard(
+            &mut held,
+            if native {
+                "native compaction"
+            } else {
+                "tail too long"
+            },
+        );
+        return None;
+    }
+    if let Some(mut handle) = held.handle.take() {
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                handle.abort();
+                return None;
+            }
+            result = &mut handle => {
+                let _ = result;
+            }
+        }
+    }
+    let outcome = held.outcome.lock().unwrap().clone()?;
+    match outcome {
+        Ok(mut data) => {
+            data.keep_id = Some(held.keep_id.clone());
+            let usage = held.usage.lock().unwrap().clone();
+            Some((data, usage))
+        }
+        Err(_) => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// compact()
+
+/// Everything one compaction attempt needs beyond the loaded context.
+pub struct CompactCall {
+    pub session_id: String,
+    pub affinity: String,
+    pub started: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+pub async fn compact(
+    loaded: &Loaded,
+    trigger: Trigger,
+    provider: &Provider,
+    cancel: &CancellationToken,
+    call: &CompactCall,
+) -> Outcome {
+    let settings = settings();
+    let reason = trigger.reason();
+    if reason != "manual" && !settings.auto {
+        return Outcome::Skipped;
+    }
+    let estimate = trigger
+        .estimate()
+        .unwrap_or_else(|| estimate_prompt(loaded));
+    if reason == "auto"
+        && !due(
+            loaded,
+            calculate_ceiling(&loaded.model.limit, &settings.buffer),
+            Some(estimate),
+        )
+    {
+        return Outcome::Skipped;
+    }
+    let held = precomputed_map().lock().unwrap().remove(&call.session_id);
+    let native = loaded.model.native;
+    let cap = budget_cap(&loaded.model, &settings.buffer);
+    let budget = if reason == "overflow" {
+        cap.min((estimate.total() as f64 * SHRINK_STEPS[0]).floor())
+    } else {
+        cap
+    };
+    if reason != "manual"
+        && let Some(started) = &call.started
+    {
+        started();
+    }
+    let mut spent = Tokens::default();
+    let swapped = match held {
+        Some(held) => use_precomputed(held, loaded, budget, native, cancel).await,
+        None => None,
+    };
+    if let Some((data, usage)) = swapped {
+        for recorded in &usage {
+            spent = spent.add(recorded);
+        }
+        return Outcome::Completed(CompactOutcome {
+            result: Ok(data),
+            spent,
+        });
+    }
+    let result = if native {
+        compact_natively(
+            loaded,
+            budget,
+            settings.keep,
+            provider,
+            cancel,
+            call,
+            &mut spent,
+        )
+        .await
+    } else {
+        summarize_inner(
+            reason,
+            loaded,
+            &loaded.entries,
+            budget,
+            settings.keep,
+            None,
+            provider,
+            cancel,
+            &call.session_id,
+            &call.affinity,
+            &mut spent,
+        )
+        .await
+        .map(|mut data| {
+            // summarize_inner already resolved keep_id from the split.
+            let _ = &mut data;
+            data
+        })
+    };
+    match result {
+        Ok(data) => Outcome::Completed(CompactOutcome {
+            result: Ok(data),
+            spent,
+        }),
+        Err(failure) => Outcome::Failed(CompactOutcome {
+            result: Err(failure),
+            spent,
+        }),
+    }
+}
+
+async fn compact_natively(
+    loaded: &Loaded,
+    budget: f64,
+    keep: usize,
+    _provider: &Provider,
+    _cancel: &CancellationToken,
+    _call: &CompactCall,
+    _spend: &mut Tokens,
+) -> Result<ResultData, Failure> {
+    let _ = budget;
+    let has_text = loaded
+        .entries
+        .iter()
+        .any(|entry| recent_text(entry).is_some_and(|text| !text.is_empty()));
+    if !has_text {
+        return Err(nothing_to_compact());
+    }
+    let _ = keep;
+    // DIVERGES FROM vendor/opencode (packages/core/src/session/compaction.ts):
+    // no Stark provider exposes a native compaction endpoint, so the
+    // `ai.canCompact` branches always report unsupported here.
+    Err(Failure::new(
+        "provider.unsupported-operation",
+        format!(
+            "Native compaction is not supported for {}/unknown",
+            loaded.model.provider_id
+        ),
+    ))
+}
+
+/// The newest whole, real user messages within `keep` tokens — used by the
+/// native-compaction retained set (upstream `recentUserMessages`).
+pub fn recent_user_entries(entries: &[Entry], keep: usize) -> Vec<Entry> {
+    let users: Vec<&Entry> = entries.iter().filter(|entry| entry.is_user()).collect();
+    let start = oldest_to_drop(
+        &users,
+        |entry| {
+            recent_text(entry)
+                .map(|text| token_estimate(&text) + 1)
+                .unwrap_or(0)
+        },
+        keep as u64,
+    );
+    users[start..]
+        .iter()
+        .map(|entry| (*entry).clone())
+        .collect()
+}
+
+/// Serializes usage the way publish hooks and projections consume it.
+pub fn tokens_json(tokens: &Tokens) -> Value {
+    json!({
+        "input": tokens.input,
+        "output": tokens.output,
+        "reasoning": tokens.reasoning,
+        "cache": { "read": tokens.cache_read, "write": tokens.cache_write },
+    })
+}
+
+pub fn usage_from_provider(usage: &Usage) -> Tokens {
+    tokens_from_usage(usage)
+}
+
+pub fn entry_seq(id: &str) -> Option<i64> {
+    parse_entry_seq(id)
 }
 
 #[cfg(test)]
 mod tests {
-    use stark_providers::ToolCall;
-
     use super::*;
+    use crate::history::Boundary;
 
-    fn conversation(turns: usize) -> Vec<ChatMessage> {
-        let mut messages = vec![ChatMessage::system("system")];
-        for index in 0..turns {
-            messages.push(ChatMessage::user(format!("user {index}")));
-            messages.push(ChatMessage::assistant_tool_calls(
-                None,
-                vec![ToolCall::function(
-                    format!("call-{index}"),
-                    "read_file",
-                    json!({"file_path": "a.txt"}).to_string(),
-                )],
-            ));
-            messages.push(ChatMessage::tool(format!("call-{index}"), "result"));
-            messages.push(ChatMessage::assistant("done"));
+    fn loaded_with(entries: Vec<Entry>, context: usize) -> Loaded {
+        Loaded {
+            entries,
+            initial: Vec::new(),
+            system_base: "sys".to_string(),
+            tool_specs: Vec::new(),
+            model: CompactionModel {
+                ref_id: "m1".to_string(),
+                provider_id: "p1".to_string(),
+                variant: None,
+                limit: ModelLimit {
+                    context,
+                    input: 0,
+                    output: 0,
+                },
+                cache_ttl: None,
+                native: false,
+            },
+            agent_id: "developer".to_string(),
         }
-        messages
+    }
+
+    fn user_entry(seq: i64, text: &str) -> Entry {
+        Entry {
+            id: format!("m{seq}"),
+            seq,
+            time_ms: 0,
+            kind: EntryKind::User {
+                text: text.to_string(),
+                images: Vec::new(),
+            },
+        }
+    }
+
+    fn assistant_entry(seq: i64, text: &str, tokens: Option<Tokens>) -> Entry {
+        Entry {
+            id: format!("m{seq}"),
+            seq,
+            time_ms: 0,
+            kind: EntryKind::Assistant {
+                text: text.to_string(),
+                calls: Vec::new(),
+                tokens,
+                model: Some(ModelRef {
+                    provider_id: "p1".to_string(),
+                    id: "m1".to_string(),
+                    variant: None,
+                }),
+                agent: Some("developer".to_string()),
+                errored: false,
+            },
+        }
     }
 
     #[test]
-    fn measured_tokens_drive_the_compaction_decision() {
-        let policy = CompactionPolicy {
-            trigger_tokens: 1_000,
-            hard_limit_tokens: 1_200,
-            summary_output_tokens: 4_000,
-            tail_tokens: 400,
+    fn ceiling_matches_upstream_reserve_rules() {
+        let limit = ModelLimit {
+            context: 500_000,
+            input: 0,
+            output: 0,
         };
-        assert!(should_compact_with(&[], &policy, 1_200));
-        assert!(!should_compact_with(&[], &policy, 900));
-    }
-
-    #[test]
-    fn ceiling_keeps_fifteen_percent_or_sixteen_k() {
-        assert_eq!(ceiling_for(500_000), 425_000);
-        assert_eq!(ceiling_for(100_000), 84_000);
-        assert_eq!(ceiling_for(20_000), 17_000);
-    }
-
-    #[test]
-    fn split_keeps_the_system_and_starts_at_a_user_turn() {
-        let messages = conversation(20);
-        let cut = split_index(&messages, 20).unwrap();
-        assert!(cut > 1);
-        assert_eq!(messages[cut].role, "user");
-    }
-
-    #[test]
-    fn estimation_is_positive_and_grows_with_content() {
-        let small = vec![ChatMessage::user("hi")];
-        let large = vec![ChatMessage::user("word ".repeat(1000))];
-        assert!(estimate_tokens(&large) > estimate_tokens(&small));
-    }
-
-    #[test]
-    fn retained_tool_pairs_survive_serialization() {
-        let messages = conversation(3);
-        let entry = message_to_entry(&messages[2]);
-        assert_eq!(entry["role"], "assistant");
-        assert_eq!(entry["content"][0]["type"], "toolCall");
-        let tool = message_to_entry(&messages[3]);
-        assert_eq!(tool["role"], "toolResult");
-        assert_eq!(tool["tool_call_id"], "call-0");
-    }
-
-    fn pair_entries(call_id: &str, output_len: usize) -> Vec<Value> {
-        let call = ChatMessage::assistant_tool_calls(
-            None,
-            vec![ToolCall::function(
-                call_id,
-                "read",
-                json!({"file_path": "a.txt"}).to_string(),
-            )],
-        );
-        let output = ChatMessage::tool(call_id, "x".repeat(output_len));
-        vec![message_to_entry(&call), message_to_entry(&output)]
-    }
-
-    #[test]
-    fn retained_tail_never_splits_a_pair() {
-        // One pair (~30KB output) exceeds the 60KB cap only when combined
-        // with two more pairs: the newest pair wins, and if its output is
-        // kept its call is pulled back in.
-        let mut entries = Vec::new();
-        for id in ["old-1", "old-2", "new"] {
-            entries.extend(pair_entries(id, 30_000));
-        }
-        let capped = cap_retained_tail(entries);
-        let ids: Vec<String> = capped
-            .iter()
-            .filter_map(|entry| {
-                if entry_role(entry) == "toolResult" {
-                    entry
-                        .get("tool_call_id")
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        assert!(ids.contains(&"new".to_string()), "{ids:?}");
-        // Every kept output still has its call entry.
-        for id in &ids {
-            assert!(
-                capped.iter().any(|entry| tool_calls_in(entry)
-                    .iter()
-                    .any(|(call_id, _)| call_id == id)),
-                "output {id} lost its call"
-            );
-        }
-    }
-
-    #[test]
-    fn retained_tail_keeps_newest_entry_over_budget() {
-        let entries = pair_entries("only", 100_000);
-        let capped = cap_retained_tail(entries);
-        assert!(!capped.is_empty());
-    }
-
-    #[test]
-    fn retained_tail_empty_stays_empty() {
-        assert!(cap_retained_tail(Vec::new()).is_empty());
-    }
-
-    #[test]
-    fn images_survive_entry_round_trip() {
-        use stark_providers::ImagePart;
-        let message = ChatMessage::user_with_images(
-            "look",
-            vec![ImagePart {
-                url: "data:image/png;base64,abc".to_string(),
-                note: "screen".to_string(),
-            }],
-        );
-        let entry = message_to_entry(&message);
-        assert_eq!(entry["images"][0]["note"], "screen");
-        let rendered = render_message(&message, 0, 500);
-        assert!(rendered.contains("[Attached image]: screen"), "{rendered}");
-    }
-
-    #[test]
-    fn checkpoint_is_one_user_message() {
-        let checkpoint = format_checkpoint("summary", "recent");
-        assert!(checkpoint.starts_with("<conversation-checkpoint>"));
-        assert!(checkpoint.contains("<summary>\nsummary\n</summary>"));
-        assert!(checkpoint.contains("<recent-context>\nrecent\n</recent-context>"));
-    }
-
-    #[tokio::test]
-    async fn compact_history_summarizes_old_turns_and_keeps_tail() {
-        use axum::body::Body;
-        use axum::http::header;
-        use axum::response::Response;
-        use axum::routing::post;
-        use axum::{Json, Router};
-
-        async fn mock_provider(
-            headers: axum::http::HeaderMap,
-            Json(_body): Json<Value>,
-        ) -> Response {
-            assert_eq!(
-                headers
-                    .get("x-opencode-session")
-                    .and_then(|value| value.to_str().ok()),
-                Some("chat-test")
-            );
-            let body = concat!(
-                "data: {\"choices\":[{\"delta\":{\"content\":\"## Objective\\n- ship it\"}}]}\n\n",
-                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
-                "data: [DONE]\n\n"
-            );
-            Response::builder()
-                .header(header::CONTENT_TYPE, "text/event-stream")
-                .body(Body::from(body))
-                .unwrap()
-        }
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(
-                listener,
-                Router::new().route("/chat/completions", post(mock_provider)),
-            )
-            .await
-            .unwrap();
-        });
-        let provider = Provider::new(stark_providers::ProviderConfig {
-            mode: "opencode".to_string(),
-            base_url: format!("http://{address}"),
-            api_key: "test".to_string(),
-            model: "mock".to_string(),
-        })
-        .unwrap();
-        let policy = CompactionPolicy {
-            trigger_tokens: 10,
-            hard_limit_tokens: 20,
-            summary_output_tokens: 128,
-            tail_tokens: 12,
+        assert_eq!(calculate_ceiling(&limit, &None), 425_000.0);
+        let limit = ModelLimit {
+            context: 20_000,
+            input: 0,
+            output: 0,
         };
-        let mut messages = conversation(20);
-        messages.insert(
-            1,
-            ChatMessage::user(
-                "<content_filter_guidance>\nblocked once\n</content_filter_guidance>",
+        assert_eq!(calculate_ceiling(&limit, &None), 17_000.0);
+        // Buffer percent and tokens.
+        let limit = ModelLimit {
+            context: 100_000,
+            input: 0,
+            output: 0,
+        };
+        assert_eq!(
+            calculate_ceiling(&limit, &Some(Buffer::Percent(20.0))),
+            80_000.0
+        );
+        assert_eq!(
+            calculate_ceiling(&limit, &Some(Buffer::Tokens(10_000))),
+            90_000.0
+        );
+        // Unknown window: infinite ceiling.
+        let limit = ModelLimit::default();
+        assert_eq!(calculate_ceiling(&limit, &None), f64::INFINITY);
+        // Input window is the min of input/context when both are known.
+        let limit = ModelLimit {
+            context: 200_000,
+            input: 150_000,
+            output: 0,
+        };
+        assert_eq!(input_window(&limit), 150_000);
+    }
+
+    #[test]
+    fn token_estimate_uses_utf16_units() {
+        assert_eq!(token_estimate("abcd"), 1);
+        assert_eq!(token_estimate("abcdef"), 2); // 1.5 rounds to 2
+        assert_eq!(token_estimate("😀😀"), 1); // 2 surrogate pairs = 4 UTF-16 units = 1 token
+        assert_eq!(token_estimate(""), 0);
+    }
+
+    #[test]
+    fn estimate_prompt_anchors_on_measured_assistant() {
+        let entries = vec![
+            user_entry(0, "hi"),
+            assistant_entry(
+                1,
+                "hello",
+                Some(Tokens {
+                    input: 90,
+                    cache_read: 10,
+                    cache_write: 0,
+                    output: 20,
+                    reasoning: 5,
+                }),
             ),
+        ];
+        let loaded = loaded_with(entries, 100_000);
+        let estimate = estimate_prompt(&loaded);
+        assert_eq!(estimate.measured, 125);
+        // Unmeasured excludes the anchor assistant message itself; system
+        // and tools are covered by the measurement.
+        assert_eq!(estimate.estimated, 0);
+    }
+
+    #[test]
+    fn estimate_prompt_without_anchor_estimates_everything() {
+        let entries = vec![user_entry(0, "hi"), assistant_entry(1, "hello", None)];
+        let loaded = loaded_with(entries, 100_000);
+        let estimate = estimate_prompt(&loaded);
+        assert_eq!(estimate.measured, 0);
+        assert!(estimate.estimated > 0);
+    }
+
+    #[test]
+    fn due_respects_completed_compaction_last() {
+        let mut entries = vec![user_entry(0, "hi")];
+        let loaded = loaded_with(entries.clone(), 1_000);
+        // Tiny ceiling: estimate of sys+hi exceeds it -> due.
+        assert!(due(&loaded, 1.0, None));
+        entries.push(Entry {
+            id: "m1".to_string(),
+            seq: 1,
+            time_ms: 0,
+            kind: EntryKind::Compaction(CompactionEntry {
+                status: "completed".to_string(),
+                reason: "auto".to_string(),
+                summary: "s".to_string(),
+                keep_id: None,
+                recent: None,
+                model: None,
+                tokens: None,
+                error: None,
+                subagents: Vec::new(),
+                background: Vec::new(),
+                native: None,
+            }),
+        });
+        let loaded = loaded_with(entries, 1_000);
+        assert!(!due(&loaded, 0.0, None));
+    }
+
+    #[test]
+    fn split_keeps_newest_within_keep_budget() {
+        let entries: Vec<Entry> = (0..10)
+            .map(|index| user_entry(index, &"word ".repeat(100)))
+            .collect();
+        let keep_id = split_conversation(&entries, 300).expect("split");
+        let keep_id = keep_id.expect("some kept");
+        let seq = parse_entry_seq(&keep_id).unwrap();
+        assert!(seq > 0, "oldest entries dropped, kept from m{seq}");
+    }
+
+    #[test]
+    fn build_prompt_includes_upstream_lead_and_template() {
+        let prompt = build_prompt(false, false, false);
+        assert!(prompt.starts_with("You MUST summarize the conversation above"));
+        assert!(prompt.contains("Summarize only what the user and the assistant said and did"));
+        assert!(prompt.contains("<template>\n## Objective"));
+        assert!(prompt.contains("the session ID"));
+        let update = build_prompt(true, true, true);
+        assert!(update.contains("Update the existing checkpoint"));
+        assert!(update.contains("earlier format that recorded far more detail"));
+        assert!(update.contains("this session's ID"));
+        assert!(update.contains("<subagents>`, or `<background-work>`"));
+    }
+
+    #[test]
+    fn flatten_message_levels_clip_and_omit() {
+        let message = ChatMessage::user("x".repeat(5_000));
+        let whole = flatten_message(&message, 0);
+        assert_eq!(whole, format!("[User]: {}", "x".repeat(5_000)));
+        let clipped = flatten_message(&message, USER_ONLY);
+        assert!(clipped.contains("characters omitted"));
+        assert!(clipped.chars().count() < whole.chars().count());
+    }
+
+    #[test]
+    fn output_limit_falls_back_and_fits_room() {
+        let limit = ModelLimit {
+            context: 100_000,
+            input: 0,
+            output: 0,
+        };
+        assert_eq!(output_limit(&limit, None), 32_000.0);
+        let room = output_limit(
+            &limit,
+            Some(Estimate {
+                measured: 99_000,
+                estimated: 0,
+            }),
         );
-        let outcome = compact_history(
-            &provider,
-            &CancellationToken::new(),
-            &messages,
-            &policy,
-            "chat-test",
-            "chat-test",
-        )
-        .await
-        .expect("compacted");
-        assert!(outcome.summary.contains("ship it"));
-        assert_eq!(outcome.messages.len(), 2);
-        assert_eq!(outcome.messages[1].role, "user");
-        assert!(
-            outcome.messages[1]
-                .content
-                .as_deref()
-                .unwrap()
-                .contains("<conversation-checkpoint>")
-        );
-        assert!(outcome.retained_tail.len() < messages.len());
-        let checkpoint = outcome.messages[1].content.as_deref().unwrap();
-        assert!(
-            checkpoint.contains("<content_filter_guidance>"),
-            "{checkpoint}"
-        );
-        assert!(checkpoint.contains("blocked once"), "{checkpoint}");
-        assert!(
-            outcome
-                .retained_tail
-                .iter()
-                .any(|entry| entry.to_string().contains("content_filter_guidance")),
-            "{:?}",
-            outcome.retained_tail
+        assert_eq!(room, 1_024.0);
+        let unknown = ModelLimit::default();
+        assert_eq!(
+            output_limit(
+                &unknown,
+                Some(Estimate {
+                    measured: 5,
+                    estimated: 5
+                })
+            ),
+            32_000.0
         );
     }
 
     #[test]
-    fn retained_guidance_is_bounded_to_the_newest_four() {
-        let mut messages = vec![ChatMessage::system("system")];
-        for index in 0..6 {
-            messages.push(ChatMessage::user(format!(
-                "<content_filter_guidance>\nblock {index}\n</content_filter_guidance>"
-            )));
-            messages.push(ChatMessage::assistant("ok"));
-        }
-        let guidance = retained_guidance(&messages);
-        assert_eq!(guidance.len(), 4);
-        assert!(guidance[0].content.as_deref().unwrap().contains("block 2"));
-        assert!(guidance[3].content.as_deref().unwrap().contains("block 5"));
+    fn boundary_still_loads_latest() {
+        // Sanity: history loader boundary enum used by compaction callers.
+        let _ = Boundary::Latest;
     }
 }

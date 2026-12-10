@@ -151,6 +151,7 @@ pub(crate) async fn run_group_planner(state: ServerState, groups: GroupStore, pr
         session_id: &session_key,
         affinity: &session_key,
         reasoning_effort: agent.thinking.as_deref(),
+        max_tokens: None,
     };
     let messages = vec![
         ChatMessage::system(

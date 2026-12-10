@@ -23,18 +23,18 @@ mod agent_tools;
 mod agents;
 mod agents_tools;
 pub mod canvas;
-mod compaction;
+pub mod compaction;
+pub mod context;
 mod delegation;
 pub mod groups;
+pub mod history;
 mod instructions;
-pub mod memory_agent;
 mod notes;
 mod prompt;
 mod rollout_trace;
 mod schedules;
 mod status_budget;
 mod turn_timing;
-mod workspace_state;
 mod workspaces;
 pub mod worktree;
 pub use agent_registry::{
@@ -344,143 +344,6 @@ fn full_codemode_for(ctx: &RunContext) -> bool {
         .unwrap_or(false)
 }
 
-fn session_messages(entries: &[Value]) -> Vec<ChatMessage> {
-    let mut messages = Vec::new();
-    // Resume from the newest compaction: its summary replaces everything that
-    // came before. A fixed message cap (previously 80) discarded real history
-    // on long tasks; token-based compaction is the only limit now.
-    let start = if let Some(index) = entries
-        .iter()
-        .rposition(|entry| entry.get("type").and_then(Value::as_str) == Some("compaction"))
-    {
-        if let Some(summary) = entries[index].get("summary").and_then(Value::as_str)
-            && !summary.is_empty()
-        {
-            messages.push(ChatMessage::user(format!(
-                "<conversation-checkpoint>\n{summary}\n</conversation-checkpoint>"
-            )));
-        }
-        index + 1
-    } else {
-        0
-    };
-    // Legacy: the first entry may be a system summary or a checkpoint.
-    if start == 0
-        && let Some(first) = entries.first()
-    {
-        let role = first.get("role").and_then(Value::as_str).unwrap_or("");
-        if role == "system" {
-            let summary = first.get("content").map(content_text).unwrap_or_default();
-            if !summary.is_empty() {
-                messages.push(ChatMessage::system(summary));
-            }
-        } else if role == "user" {
-            let checkpoint = first.get("content").map(content_text).unwrap_or_default();
-            if checkpoint
-                .trim_start()
-                .starts_with("<conversation-checkpoint>")
-            {
-                messages.push(ChatMessage::user(checkpoint));
-            }
-        }
-    }
-    let mut seen_message = false;
-    for entry in &entries[start..] {
-        let role = entry.get("role").and_then(Value::as_str).unwrap_or("");
-        // A compaction boundary can cut a tool call from its result; drop
-        // leading orphans so the provider never sees an unanswered tool.
-        if !seen_message && role == "toolResult" {
-            continue;
-        }
-        if role == "system" {
-            let content = entry.get("content").map(content_text).unwrap_or_default();
-            if !content.is_empty() {
-                messages.push(ChatMessage::system(content));
-            }
-            continue;
-        }
-        if role == "toolResult" {
-            let call_id = entry
-                .get("tool_call_id")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let content = entry.get("content").map(content_text).unwrap_or_default();
-            messages.push(ChatMessage::tool(call_id, content));
-            continue;
-        }
-        if role != "user" && role != "assistant" {
-            continue;
-        }
-        let content = entry.get("content").cloned().unwrap_or(Value::Null);
-        if role == "user" {
-            let text = content_text(&content);
-            // Legacy rows persisted internal wake prompts as user messages
-            // ([AGENT/GROUP/DELEGATION RESULT]); never feed them back to the
-            // model as if the user typed them.
-            let trimmed = text.trim_start();
-            if trimmed.starts_with("[DELEGATION RESULT]")
-                || trimmed.starts_with("[AGENT RESULT]")
-                || trimmed.starts_with("[GROUP RESULT]")
-            {
-                seen_message = true;
-                continue;
-            }
-            messages.push(ChatMessage::user(text));
-            seen_message = true;
-            continue;
-        }
-        if let Some(blocks) = content.as_array() {
-            let mut text = String::new();
-            let mut calls = Vec::new();
-            for block in blocks {
-                match block.get("type").and_then(Value::as_str) {
-                    Some("text") => {
-                        text.push_str(block.get("text").and_then(Value::as_str).unwrap_or(""))
-                    }
-                    Some("toolCall") => {
-                        let id = block.get("id").and_then(Value::as_str).unwrap_or("");
-                        let name = block.get("name").and_then(Value::as_str).unwrap_or("");
-                        let arguments =
-                            block.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                        calls.push(ToolCall::function(
-                            id,
-                            name,
-                            serde_json::to_string(&arguments).unwrap_or_default(),
-                        ));
-                    }
-                    _ => {}
-                }
-            }
-            if calls.is_empty() {
-                if !text.is_empty() {
-                    messages.push(ChatMessage::assistant(text));
-                }
-            } else {
-                messages.push(ChatMessage::assistant_tool_calls(
-                    (!text.is_empty()).then_some(text),
-                    calls,
-                ));
-            }
-        } else {
-            messages.push(ChatMessage::assistant(content_text(&content)));
-        }
-        seen_message = true;
-    }
-    messages
-}
-
-fn content_text(value: &Value) -> String {
-    match value {
-        Value::String(text) => text.clone(),
-        Value::Array(blocks) => blocks
-            .iter()
-            .filter_map(|block| block.get("text").and_then(Value::as_str))
-            .collect::<Vec<_>>()
-            .join(""),
-        _ => String::new(),
-    }
-}
-
 fn is_internal_followup(prompt: &str) -> bool {
     let trimmed = prompt.trim_start();
     trimmed.starts_with("[DELEGATION RESULT]")
@@ -488,63 +351,173 @@ fn is_internal_followup(prompt: &str) -> bool {
         || trimmed.starts_with("[GROUP RESULT]")
 }
 
-/// The full agent system prompt, including the Code Mode epoch baseline.
-/// Rebuilt after a compaction advances the instruction epoch so this turn's
-/// next request carries the new baseline.
-async fn build_system_prompt(
-    ctx: &RunContext,
-    mode: &str,
-    code_mode_catalog: Option<&str>,
-) -> String {
-    let profile = ctx
-        .config
-        .as_ref()
-        .map(|config| config.prompt_profile.as_str())
-        .filter(|profile| !profile.trim().is_empty())
-        .unwrap_or(if ctx.scope == "developer" {
-            "coding"
-        } else {
-            "general"
-        });
-    let base_instructions = if profile == "coding" {
-        None
-    } else {
-        agent_for_scope(&ctx.scope).map(|agent| agent.instructions)
-    };
-    let persona = ctx
-        .config
-        .as_ref()
-        .and_then(|config| config.persona.as_deref());
+fn spec_names(specs: &[Value]) -> Vec<String> {
+    specs
+        .iter()
+        .filter_map(|spec| {
+            spec.get("function")
+                .and_then(|function| function.get("name"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| spec.get("name").and_then(Value::as_str).map(str::to_string))
+        })
+        .collect()
+}
+
+/// Agent display name + instruction text for the `core/agent` source:
+/// persona wins, compiled scope instructions are the fallback.
+fn agent_identity(ctx: &RunContext) -> (String, Option<String>) {
     let display = ctx
         .config
         .as_ref()
         .map(|config| config.display.as_str())
         .filter(|display| !display.trim().is_empty())
         .or(ctx.role.as_deref())
-        .unwrap_or("Stark");
-    crate::prompt::system_prompt_for_agent(crate::prompt::AgentPrompt {
-        workspace: &ctx.workspace,
-        workspace_id: &ctx.workspace_id,
-        harness_root: ctx.store.harness_root(),
-        model: &ctx.model,
-        mode,
-        depth: ctx.depth,
-        code_mode_catalog,
-        access: ctx.file_access.as_str(),
-        skills: ctx
-            .config
-            .as_ref()
-            .and_then(|config| config.skills.as_deref()),
-        profile,
-        base_instructions,
-        persona,
-        display,
-    })
-    .await
+        .unwrap_or("Stark")
+        .to_string();
+    let persona = ctx
+        .config
+        .as_ref()
+        .and_then(|config| config.persona.as_deref())
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string);
+    let instructions =
+        persona.or_else(|| agent_for_scope(&ctx.scope).map(|spec| spec.instructions.to_string()));
+    (display, instructions)
 }
 
-/// Compose the exact system prompt an agent would receive. The preview API and
-/// the run loop share this function so what the builder shows is what runs.
+struct PreparedContext {
+    sources: Vec<crate::instructions::Source>,
+    initial: Vec<crate::instructions::Rendered>,
+    system_base: String,
+}
+
+/// Selects instruction sources, prepares/commits instruction state, and
+/// records any chronological update ahead of the new user turn (upstream
+/// `InstructionState.prepare` before input promotion). `entries` mirrors
+/// the rollout for in-run compaction; recorded updates append to both.
+async fn prepare_instructions(
+    ctx: &RunContext,
+    mode: &str,
+    tool_names: &[String],
+    entries: &mut Vec<crate::history::Entry>,
+    writer: &mut Option<stark_store::rollout::RolloutWriter>,
+    last_seq: i64,
+) -> PreparedContext {
+    let (display, agent_instructions) = agent_identity(ctx);
+    let skills = stark_tools::skill_summaries(
+        &ctx.workspace,
+        ctx.store.harness_root(),
+        ctx.config
+            .as_ref()
+            .and_then(|config| config.skills.as_deref()),
+    )
+    .into_iter()
+    .map(|skill| (skill.id, skill.name, skill.description))
+    .collect();
+    let mcp = stark_tools::mcp_instruction_summaries(
+        ctx.store.harness_root(),
+        ctx.config.as_ref().and_then(|config| config.mcp.as_deref()),
+        code_mode_for(ctx).enabled(),
+    );
+    let input = crate::context::SelectInput {
+        harness_root: ctx.store.harness_root(),
+        workspace: &ctx.workspace,
+        cwd: None,
+        skills,
+        mcp,
+        agent_id: ctx.scope.clone(),
+        agent_name: display,
+        agent_instructions,
+    };
+    let selection = match crate::context::select(&ctx.store, &ctx.chat_id, input).await {
+        Ok(selection) => selection,
+        Err(error) => {
+            tracing::warn!("instruction selection failed for {}: {error}", ctx.chat_id);
+            return PreparedContext {
+                sources: Vec::new(),
+                initial: Vec::new(),
+                system_base: crate::prompt::system_base(
+                    None,
+                    tool_names,
+                    mode,
+                    ctx.depth,
+                    ctx.file_access.as_str(),
+                    &ctx.workspace,
+                ),
+            };
+        }
+    };
+    let sources = selection.sources;
+    let initial = match crate::context::prepare(&ctx.store, &ctx.chat_id, &sources).await {
+        Ok(prepared) => {
+            let mut seq = last_seq;
+            if let Some(update) = prepared.update_text.as_deref()
+                && let Some(writer) = writer.as_mut()
+            {
+                let ordinal = rollout_trace::record_instructions_update(
+                    &ctx.store,
+                    writer,
+                    &ctx.chat_id,
+                    update,
+                )
+                .await;
+                seq = ordinal as i64;
+                entries.push(crate::history::Entry {
+                    id: format!("m{seq}"),
+                    seq,
+                    time_ms: chrono::Utc::now().timestamp_millis(),
+                    kind: crate::history::EntryKind::System {
+                        text: update.to_string(),
+                        instructions_notice: true,
+                    },
+                });
+            }
+            if let Err(error) =
+                crate::context::commit(&ctx.store, &ctx.chat_id, &prepared, seq).await
+            {
+                tracing::warn!("instruction commit failed for {}: {error}", ctx.chat_id);
+            }
+            match crate::context::initial(&ctx.store, &ctx.chat_id, &sources).await {
+                Ok(initial) => initial,
+                Err(error) => {
+                    tracing::warn!(
+                        "instruction initial render failed for {}: {error}",
+                        ctx.chat_id
+                    );
+                    crate::context::preview_initial(&sources)
+                }
+            }
+        }
+        Err(error) => {
+            // DIVERGES FROM vendor/opencode
+            // (packages/core/src/session/instruction-state.ts): an
+            // InitializationBlocked prepare fails the step upstream; Stark
+            // logs and previews from current values so a transient FS
+            // error cannot brick a chat.
+            tracing::warn!("instruction prepare blocked for {}: {error}", ctx.chat_id);
+            crate::context::preview_initial(&sources)
+        }
+    };
+    PreparedContext {
+        sources,
+        initial,
+        system_base: crate::prompt::system_base(
+            None,
+            tool_names,
+            mode,
+            ctx.depth,
+            ctx.file_access.as_str(),
+            &ctx.workspace,
+        ),
+    }
+}
+
+/// Composes the exact system prompt a new session would receive (agent
+/// system part + current instruction values). The preview API and the run
+/// loop share this assembly so what the builder shows is what runs. No
+/// instruction state is read or written.
 pub async fn preview_system_prompt(
     agent: &stark_config::EffectiveAgent,
     workspace: &std::path::Path,
@@ -552,20 +525,7 @@ pub async fn preview_system_prompt(
     harness_root: &std::path::Path,
     mode: &str,
 ) -> String {
-    let profile = if agent.prompt_profile.trim().is_empty() {
-        if agent.key == "developer" {
-            "coding"
-        } else {
-            "general"
-        }
-    } else {
-        agent.prompt_profile.as_str()
-    };
-    let base_instructions = if profile == "coding" {
-        None
-    } else {
-        agent_for_scope(&agent.key).map(|spec| spec.instructions)
-    };
+    let _ = workspace_id;
     let code_mode = agent
         .code_mode
         .as_deref()
@@ -574,39 +534,173 @@ pub async fn preview_system_prompt(
     let full = code_mode.enabled()
         && (matches!(code_mode, stark_tools::CodeMode::Only)
             || agent.full_codemode.unwrap_or(false));
-    let code_mode_catalog = if code_mode.enabled() {
-        Some(stark_tools::render_code_mode_catalog_full(
-            mode,
-            &agent.key,
-            &agent.access,
-            agent.tools.as_deref(),
-            agent.mcp.as_deref(),
-            full,
-        ))
-    } else {
-        None
-    };
-    crate::prompt::system_prompt_for_agent(crate::prompt::AgentPrompt {
-        workspace,
-        workspace_id,
-        harness_root,
-        model: &agent.model,
+    let tool_specs = stark_tools::tool_specs_for_run_with_code_mode_full(
         mode,
-        depth: 0,
-        code_mode_catalog: code_mode_catalog.as_deref(),
-        access: &agent.access,
-        skills: agent.skills.as_deref(),
-        profile,
-        base_instructions,
-        persona: agent.persona.as_deref(),
-        display: &agent.display,
-    })
-    .await
+        &agent.key,
+        &agent.access,
+        &std::collections::HashSet::new(),
+        agent.tools.as_deref(),
+        agent.mcp.as_deref(),
+        code_mode,
+        full,
+    );
+    let tool_names = spec_names(&tool_specs);
+    let persona = agent
+        .persona
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string);
+    let instructions_text =
+        persona.or_else(|| agent_for_scope(&agent.key).map(|spec| spec.instructions.to_string()));
+    let skills = stark_tools::skill_summaries(workspace, harness_root, agent.skills.as_deref())
+        .into_iter()
+        .map(|skill| (skill.id, skill.name, skill.description))
+        .collect();
+    let mcp = stark_tools::mcp_instruction_summaries(
+        harness_root,
+        agent.mcp.as_deref(),
+        code_mode.enabled(),
+    );
+    let sources = crate::context::assemble(
+        crate::context::SelectInput {
+            harness_root,
+            workspace,
+            cwd: None,
+            skills,
+            mcp,
+            agent_id: agent.key.clone(),
+            agent_name: agent.display.clone(),
+            agent_instructions: instructions_text,
+        },
+        Vec::new(),
+        false,
+    )
+    .unwrap_or_default();
+    let initial = crate::context::preview_initial(&sources);
+    let system_base =
+        crate::prompt::system_base(None, &tool_names, mode, 0, &agent.access, workspace);
+    let mut parts = vec![system_base];
+    let joined = crate::context::join_initial(&initial);
+    if !joined.is_empty() {
+        parts.push(joined);
+    }
+    parts
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 pub fn estimate_prompt_tokens(text: &str) -> usize {
-    // Same conservative ~3.6 chars/token estimate the compaction engine uses.
-    (text.len() * 10).div_ceil(36) + 12
+    compaction::token_estimate(text) as usize
+}
+
+/// The compaction engine's model view for this run. Stark has no
+/// models.dev-style catalog, so input/output limits are unknown (0) and
+/// only the remembered context window is known — upstream's unknown-window
+/// handling then applies.
+fn compaction_model_for(ctx: &RunContext) -> compaction::CompactionModel {
+    compaction::CompactionModel {
+        ref_id: ctx.model.clone(),
+        provider_id: "stark-rs".to_string(),
+        variant: None,
+        limit: compaction::ModelLimit {
+            context: stark_providers::context_window(&ctx.model).unwrap_or(0),
+            input: 0,
+            output: 0,
+        },
+        cache_ttl: None,
+        native: false,
+    }
+}
+
+fn loaded_for_compaction(
+    ctx: &RunContext,
+    entries: &[crate::history::Entry],
+    initial: &[crate::instructions::Rendered],
+    system_base: &str,
+    tool_specs: &[Value],
+) -> compaction::Loaded {
+    compaction::Loaded {
+        entries: entries.to_vec(),
+        initial: initial.to_vec(),
+        system_base: system_base.to_string(),
+        tool_specs: tool_specs.to_vec(),
+        model: compaction_model_for(ctx),
+        agent_id: ctx.scope.clone(),
+    }
+}
+
+/// Publish-time lists for the checkpoint (upstream
+/// `compaction-subagents.ts` / `compaction-background.ts` collectors,
+/// gated by the `compaction_jobs` flag at the call site).
+async fn collect_compaction_lists(ctx: &RunContext) -> (Vec<Value>, Vec<Value>) {
+    let children = ctx.store.child_chats(&ctx.chat_id).await;
+    let mut running: Vec<Value> = Vec::new();
+    let mut idle: Vec<Value> = Vec::new();
+    for child in children {
+        let Some(id) = child.get("id").and_then(Value::as_str).map(str::to_string) else {
+            continue;
+        };
+        let title = child
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let title: String = title.chars().take(120).collect();
+        let agent = child
+            .get("agent_key")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let is_running = child_run_active(&id);
+        let mut entry = json!({ "id": id, "status": if is_running { "running" } else { "idle" } });
+        if !agent.is_empty() {
+            entry["agent"] = Value::String(agent);
+        }
+        if !title.is_empty() {
+            entry["title"] = Value::String(title);
+        }
+        if is_running {
+            running.push(entry);
+        } else {
+            idle.push(entry);
+        }
+    }
+    idle.truncate(10);
+    let mut subagents = running;
+    subagents.extend(idle);
+    subagents.truncate(20);
+
+    let mut background = Vec::new();
+    if let Ok(store) = stark_store::ShellStore::open(ctx.store.harness_root()).await
+        && let Ok(records) = store.list_by_session(&ctx.chat_id, 1_000).await
+    {
+        for record in records {
+            if record.status != "running" {
+                continue;
+            }
+            let command: String = record
+                .command
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(200)
+                .collect();
+            background.push(json!({
+                "kind": "shell",
+                "shell_id": record.id,
+                "command": command,
+                "session_id": ctx.chat_id,
+            }));
+        }
+    }
+    background.truncate(20);
+    (subagents, background)
 }
 
 async fn run_agent_inner(
@@ -619,11 +713,6 @@ async fn run_agent_inner(
     let history = ctx
         .store
         .history(&ctx.chat_id, HISTORY_LIMIT)
-        .await
-        .unwrap_or_default();
-    let session_entries = ctx
-        .store
-        .read_session_entries(&ctx.workspace_id, &ctx.workspace, &ctx.chat_id)
         .await
         .unwrap_or_default();
 
@@ -683,39 +772,9 @@ async fn run_agent_inner(
         // no separate command is needed. Existing rollouts are untouched.
         let lines = stark_store::rollout::read_rollout(writer.path());
         let is_new = lines.len() <= 1;
-        if is_new && (!history.is_empty() || !session_entries.is_empty()) {
-            if !history.is_empty() {
-                for message in &history {
-                    if message.role == "user" || message.role == "assistant" {
-                        rollout_trace::record(
-                            &ctx.store,
-                            writer,
-                            &ctx.chat_id,
-                            stark_store::rollout::RolloutItem::ResponseItem {
-                                payload: stark_store::rollout::ResponseItemPayload::Message {
-                                    id: None,
-                                    role: message.role.clone(),
-                                    content: serde_json::Value::String(message.content.clone()),
-                                    provider: None,
-                                    model: None,
-                                    stop_reason: None,
-                                },
-                                metadata: None,
-                            },
-                        )
-                        .await;
-                    }
-                }
-            } else {
-                for entry in &session_entries {
-                    if entry.get("type").and_then(Value::as_str) != Some("message") {
-                        continue;
-                    }
-                    let role = entry.get("role").and_then(Value::as_str).unwrap_or("");
-                    if role != "user" && role != "assistant" {
-                        continue;
-                    }
-                    let content = entry.get("content").cloned().unwrap_or(Value::Null);
+        if is_new && !history.is_empty() {
+            for message in &history {
+                if message.role == "user" || message.role == "assistant" {
                     rollout_trace::record(
                         &ctx.store,
                         writer,
@@ -723,8 +782,8 @@ async fn run_agent_inner(
                         stark_store::rollout::RolloutItem::ResponseItem {
                             payload: stark_store::rollout::ResponseItemPayload::Message {
                                 id: None,
-                                role: role.to_string(),
-                                content,
+                                role: message.role.clone(),
+                                content: serde_json::Value::String(message.content.clone()),
                                 provider: None,
                                 model: None,
                                 stop_reason: None,
@@ -803,7 +862,75 @@ async fn run_agent_inner(
         .as_ref()
         .map(|writer| stark_store::rollout::read_rollout(writer.path()))
         .unwrap_or_default();
-    let rollout_messages = rollout_trace::messages_from_rollout(&rollout_lines);
+    let last_seq = rollout_lines
+        .iter()
+        .enumerate()
+        .map(|(index, line)| line.ordinal.unwrap_or(index as u64) as i64)
+        .max()
+        .unwrap_or(0);
+    let model_ref_now = crate::history::ModelRef {
+        provider_id: "stark-rs".to_string(),
+        id: ctx.model.clone(),
+        variant: None,
+    };
+    let epoch_start = ctx
+        .store
+        .instruction_epoch_start(&ctx.chat_id)
+        .await
+        .ok()
+        .flatten();
+    let mut entries = crate::history::load_entries(
+        &rollout_lines,
+        &crate::history::Boundary::Model(model_ref_now.clone()),
+        epoch_start,
+    );
+    // Tool surface at run start: names drive the default prompt's tool
+    // guidance, and the specs seed compaction's unchanged-request prefix.
+    let initial_tool_specs = stark_tools::tool_specs_for_run_with_code_mode_full(
+        &mode,
+        &ctx.scope,
+        ctx.file_access.as_str(),
+        &std::collections::HashSet::new(),
+        ctx.config
+            .as_ref()
+            .and_then(|config| config.tools.as_deref()),
+        ctx.config.as_ref().and_then(|config| config.mcp.as_deref()),
+        code_mode,
+        full_codemode,
+    );
+    let initial_tool_names = spec_names(&initial_tool_specs);
+    // InstructionState.prepare runs before input promotion: any rendered
+    // update lands ahead of the user turn as a chronological system entry.
+    let prepared = prepare_instructions(
+        &ctx,
+        &mode,
+        &initial_tool_names,
+        &mut entries,
+        &mut rollout,
+        last_seq,
+    )
+    .await;
+    let instruction_sources = prepared.sources;
+    let mut initial = prepared.initial;
+    let system_base = prepared.system_base;
+    // DIVERGES FROM vendor/opencode (packages/core/src/session/context.ts):
+    // CodeModeInstructions keep their existing epoch renderer until Phase 6
+    // folds them into instruction state as the `core/codemode` source; the
+    // frozen baseline still renders first, matching upstream combine order.
+    if let Some(catalog) = code_mode_instructions
+        .initial
+        .as_deref()
+        .filter(|text| !text.is_empty())
+    {
+        initial.insert(
+            0,
+            crate::instructions::Rendered {
+                key: "core/codemode".to_string(),
+                text: catalog.to_string(),
+            },
+        );
+    }
+    let system_text = join_system_parts(&system_base, &initial);
     let run_id = ctx
         .checkpoint
         .as_ref()
@@ -813,7 +940,9 @@ async fn run_agent_inner(
         .checkpoint
         .as_ref()
         .and_then(|checkpoint| checkpoint.prompt_id());
-    if !is_internal_followup(&prompt) {
+    let internal_prompt = is_internal_followup(&prompt);
+    let mut delivered_prompt_id: Option<String> = None;
+    if !internal_prompt {
         let user_message_id = if let Some(prompt_id) = prompt_id.as_deref() {
             ctx.store
                 .deliver_input(prompt_id, &run_id, "user", &prompt, false, None)
@@ -826,6 +955,7 @@ async fn run_agent_inner(
             )
         };
         if let Some(user_message_id) = user_message_id.as_deref() {
+            delivered_prompt_id = Some(user_message_id.to_string());
             if let Some(checkpoint) = &ctx.checkpoint {
                 checkpoint.set_user_message(user_message_id);
             }
@@ -838,7 +968,17 @@ async fn run_agent_inner(
                 )
                 .await?;
             if let Some(writer) = rollout.as_mut() {
-                rollout_trace::record_user(&ctx.store, writer, &ctx.chat_id, &prompt).await;
+                let seq = rollout_trace::record_user(&ctx.store, writer, &ctx.chat_id, &prompt)
+                    .await as i64;
+                entries.push(crate::history::Entry {
+                    id: format!("m{seq}"),
+                    seq,
+                    time_ms: chrono::Utc::now().timestamp_millis(),
+                    kind: crate::history::EntryKind::User {
+                        text: prompt.clone(),
+                        images: ctx.images.clone(),
+                    },
+                });
             }
             ctx.emit(
                 "inbox.delivered",
@@ -850,52 +990,65 @@ async fn run_agent_inner(
     }
 
     let workspace_label = ctx.workspace.to_string_lossy().to_string();
-    let system_prompt =
-        build_system_prompt(&ctx, &mode, code_mode_instructions.initial.as_deref()).await;
-    let mut messages = vec![ChatMessage::system(system_prompt)];
-    // Rollout is canonical when present; legacy JSONL/SQLite is the fallback.
-    if !rollout_messages.is_empty() {
-        messages.extend(rollout_messages);
-    } else if session_entries.is_empty() {
-        for message in history {
-            if message.role == "user" || message.role == "assistant" {
-                messages.push(ChatMessage {
-                    role: message.role,
-                    content: Some(message.content),
-                    tool_calls: None,
-                    tool_call_id: None,
-                    name: None,
-                    images: Vec::new(),
-                });
-            }
-        }
-    } else {
-        messages.extend(session_messages(&session_entries));
-    }
     // Codex parity: every executing scope, including Developer, sees the
     // current plan progress. Excluding the coding agent let it drift from the
     // plan it was asked to maintain.
-    if let Ok(block) = plan_store.progress_block(&ctx.chat_id, &ctx.scope).await
-        && !block.is_empty()
-    {
-        messages.push(ChatMessage::user(block));
-    }
-    if ctx.images.is_empty() {
-        messages.push(ChatMessage::user(&prompt));
-    } else {
-        messages.push(ChatMessage::user_with_images(&prompt, ctx.images.clone()));
-    }
+    let plan_block_text = plan_store
+        .progress_block(&ctx.chat_id, &ctx.scope)
+        .await
+        .ok()
+        .filter(|block| !block.is_empty());
+    let mut messages = rebuild_messages(
+        &system_text,
+        &entries,
+        plan_block_text.as_deref(),
+        internal_prompt.then_some(prompt.as_str()),
+    );
     let affinity = ctx.affinity().await;
-    maybe_compact(
-        &ctx,
-        &mode,
-        &mut messages,
-        &affinity,
-        None,
-        rollout.as_mut(),
-        timing,
-    )
-    .await;
+    // Manual `/compact` settles through this run's opening prompt, like
+    // upstream's manual compaction inbox item.
+    let manual_compact = !internal_prompt && prompt.trim() == "/compact";
+    let compacted_now = if manual_compact {
+        run_compaction_trigger(
+            &ctx,
+            compaction::Trigger::Manual {
+                input_id: delivered_prompt_id.clone().unwrap_or_default(),
+            },
+            &mut entries,
+            &mut initial,
+            &instruction_sources,
+            &system_base,
+            &initial_tool_specs,
+            &affinity,
+            &mut rollout,
+            timing,
+            code_mode.enabled(),
+        )
+        .await
+    } else {
+        auto_compact_and_precompute(
+            &ctx,
+            &mut entries,
+            &mut initial,
+            &instruction_sources,
+            &system_base,
+            &initial_tool_specs,
+            &affinity,
+            &mut rollout,
+            timing,
+            code_mode.enabled(),
+        )
+        .await
+    };
+    if compacted_now {
+        let rebuilt_system = join_system_parts(&system_base, &initial);
+        messages = rebuild_messages(
+            &rebuilt_system,
+            &entries,
+            plan_block_text.as_deref(),
+            internal_prompt.then_some(prompt.as_str()),
+        );
+    }
 
     let mut state = AppState {
         active_node: "agent".to_string(),
@@ -988,12 +1141,14 @@ async fn run_agent_inner(
     let mut last_continuous_screen: Option<Instant> = None;
     let mut repeat_counts: HashMap<(String, String), usize> = HashMap::new();
     let mut doom_allowed: std::collections::HashSet<String> = std::collections::HashSet::new();
-    // Provider-reported context usage for this turn, when the gateway returns it.
-    let mut measured_tokens: Option<usize> = None;
+    // Provider-reported usage for the step being sampled; attached to the
+    // assistant entry it describes (upstream assistant `tokens`).
+    let mut step_tokens: Option<crate::history::Tokens> = None;
+    let mut step_assistant_open = false;
+    let mut last_tool_specs: Vec<Value> = initial_tool_specs.clone();
     // One reactive compaction retry per run on a context-window rejection.
     let mut overflow_recovered = false;
-    let context_window =
-        compaction::CompactionPolicy::from_env(&ctx.scope, &ctx.model).hard_limit_tokens as u64;
+    let context_window = stark_providers::context_window(&ctx.model).unwrap_or(0) as u64;
     state.context_window = context_window;
     let mut consecutive_errors = 0usize;
     // Failure-shaped repeat guard: identical failing calls are pure waste, so
@@ -1019,6 +1174,8 @@ async fn run_agent_inner(
         }
         // No wall-clock, token, or tool-call budgets: the run continues until
         // the task is done or the user cancels.
+        step_tokens = None;
+        step_assistant_open = false;
 
         let steering_message = { ctx.steering.lock().unwrap().pop_front() };
         if let Some(input) = steering_message {
@@ -1044,7 +1201,18 @@ async fn run_agent_inner(
                     )
                     .await;
                 if let Some(writer) = rollout.as_mut() {
-                    rollout_trace::record_user(&ctx.store, writer, &ctx.chat_id, &input.text).await;
+                    let seq =
+                        rollout_trace::record_user(&ctx.store, writer, &ctx.chat_id, &input.text)
+                            .await as i64;
+                    entries.push(crate::history::Entry {
+                        id: format!("m{seq}"),
+                        seq,
+                        time_ms: chrono::Utc::now().timestamp_millis(),
+                        kind: crate::history::EntryKind::User {
+                            text: input.text.clone(),
+                            images: Vec::new(),
+                        },
+                    });
                 }
                 ctx.emit(
                     "inbox.delivered",
@@ -1092,10 +1260,38 @@ async fn run_agent_inner(
                 }
             }
         }
+        last_tool_specs = tool_specs.clone();
         if previous_tool_count.is_some_and(|previous| previous != tool_specs.len()) {
             timing.record_tools_change();
         }
         previous_tool_count = Some(tool_specs.len());
+
+        // Upstream runner order per step: automatic compaction first (on
+        // completion the context reloads and the step restarts), then a
+        // background precompute for the next threshold approach.
+        if auto_compact_and_precompute(
+            &ctx,
+            &mut entries,
+            &mut initial,
+            &instruction_sources,
+            &system_base,
+            &tool_specs,
+            &affinity,
+            &mut rollout,
+            timing,
+            code_mode.enabled(),
+        )
+        .await
+        {
+            let rebuilt_system = join_system_parts(&system_base, &initial);
+            messages =
+                rebuild_messages(&rebuilt_system, &entries, plan_block_text.as_deref(), None);
+            // Ephemeral in-run messages (plan block re-added above, screen
+            // shares, guidance) do not survive a compaction rebuild; the
+            // durable entries are canonical from here.
+            step_tokens = None;
+            step_assistant_open = false;
+        }
 
         if last_continuous_screen.is_none_or(|last| last.elapsed() >= Duration::from_secs(15))
             && let Some(image) = stark_tools::latest_continuous_image()
@@ -1125,6 +1321,7 @@ async fn run_agent_inner(
                             session_id: &ctx.chat_id,
                             affinity: &affinity,
                             reasoning_effort: ctx.thinking(),
+                            max_tokens: None,
                         },
                     )
                     .await
@@ -1134,15 +1331,37 @@ async fn run_agent_inner(
                         timing.record_sampling_retry();
                         if !overflow_recovered && is_context_overflow(&error) {
                             overflow_recovered = true;
-                            if force_compact(
+                            let estimate = compaction::estimate_prompt(&loaded_for_compaction(
                                 &ctx,
-                                &mut messages,
+                                &entries,
+                                &initial,
+                                &system_base,
+                                &tool_specs,
+                            ));
+                            if run_compaction_trigger(
+                                &ctx,
+                                compaction::Trigger::Overflow {
+                                    estimate: Some(estimate),
+                                },
+                                &mut entries,
+                                &mut initial,
+                                &instruction_sources,
+                                &system_base,
+                                &tool_specs,
                                 &affinity,
-                                rollout.as_mut(),
+                                &mut rollout,
                                 timing,
+                                code_mode.enabled(),
                             )
                             .await
                             {
+                                let rebuilt_system = join_system_parts(&system_base, &initial);
+                                messages = rebuild_messages(
+                                    &rebuilt_system,
+                                    &entries,
+                                    plan_block_text.as_deref(),
+                                    None,
+                                );
                                 // Compaction rewrote history; restart the
                                 // turn with the checkpoint instead of
                                 // retrying the same oversized request.
@@ -1258,7 +1477,12 @@ async fn run_agent_inner(
                 Ok(ProviderEvent::Usage(usage)) => {
                     let cached = usage.cached_tokens.min(usage.input_tokens);
                     let miss = usage.input_tokens.saturating_sub(cached);
-                    measured_tokens = Some((usage.input_tokens + usage.output_tokens) as usize);
+                    step_tokens = Some(crate::history::Tokens::from_provider(
+                        usage.input_tokens,
+                        usage.cached_tokens,
+                        usage.output_tokens,
+                        usage.reasoning_tokens,
+                    ));
                     state.context_tokens = usage.input_tokens + usage.output_tokens;
                     let pricing = pricing_for(&ctx.model);
                     let cost = if usage.cost > 0.0 {
@@ -1459,7 +1683,33 @@ async fn run_agent_inner(
         }
 
         if retry_after_compaction {
-            if force_compact(&ctx, &mut messages, &affinity, rollout.as_mut(), timing).await {
+            let estimate = compaction::estimate_prompt(&loaded_for_compaction(
+                &ctx,
+                &entries,
+                &initial,
+                &system_base,
+                &last_tool_specs,
+            ));
+            if run_compaction_trigger(
+                &ctx,
+                compaction::Trigger::Overflow {
+                    estimate: Some(estimate),
+                },
+                &mut entries,
+                &mut initial,
+                &instruction_sources,
+                &system_base,
+                &last_tool_specs,
+                &affinity,
+                &mut rollout,
+                timing,
+                code_mode.enabled(),
+            )
+            .await
+            {
+                let rebuilt_system = join_system_parts(&system_base, &initial);
+                messages =
+                    rebuild_messages(&rebuilt_system, &entries, plan_block_text.as_deref(), None);
                 continue;
             }
             let message = "Provider rejected the context size and compaction could not reduce it."
@@ -1603,7 +1853,7 @@ async fn run_agent_inner(
                     )
                     .await?;
                 if let Some(writer) = rollout.as_mut() {
-                    rollout_trace::record_assistant(
+                    let seq = rollout_trace::record_assistant(
                         &ctx.store,
                         writer,
                         &ctx.chat_id,
@@ -1611,7 +1861,23 @@ async fn run_agent_inner(
                         &ctx.model,
                         finish_reason.clone(),
                     )
-                    .await;
+                    .await as i64;
+                    if seq > 0 {
+                        entries.push(crate::history::Entry {
+                            id: format!("m{seq}"),
+                            seq,
+                            time_ms: chrono::Utc::now().timestamp_millis(),
+                            kind: crate::history::EntryKind::Assistant {
+                                text: final_text.clone(),
+                                calls: Vec::new(),
+                                tokens: step_tokens.take(),
+                                model: Some(model_ref_now.clone()),
+                                agent: Some(ctx.scope.clone()),
+                                errored: false,
+                            },
+                        });
+                        step_assistant_open = true;
+                    }
                 }
             }
             let next_follow_up = ctx.follow_up.lock().unwrap().pop_front();
@@ -1643,8 +1909,22 @@ async fn run_agent_inner(
                         )
                         .await?;
                     if let Some(writer) = rollout.as_mut() {
-                        rollout_trace::record_user(&ctx.store, writer, &ctx.chat_id, &input.text)
-                            .await;
+                        let seq = rollout_trace::record_user(
+                            &ctx.store,
+                            writer,
+                            &ctx.chat_id,
+                            &input.text,
+                        )
+                        .await as i64;
+                        entries.push(crate::history::Entry {
+                            id: format!("m{seq}"),
+                            seq,
+                            time_ms: chrono::Utc::now().timestamp_millis(),
+                            kind: crate::history::EntryKind::User {
+                                text: input.text.clone(),
+                                images: Vec::new(),
+                            },
+                        });
                     }
                     ctx.emit(
                         "inbox.delivered",
@@ -1675,41 +1955,6 @@ async fn run_agent_inner(
                     None,
                 )
                 .await;
-            }
-            if ctx.depth <= 1
-                && stark_store::memory_enabled()
-                && let Ok(memory) = stark_store::MemoryStore::open(ctx.store.harness_root()).await
-            {
-                let _ = memory
-                    .record(
-                        &ctx.workspace_id,
-                        &ctx.chat_id,
-                        Some(&ctx.scope),
-                        &prompt,
-                        &final_text,
-                    )
-                    .await;
-                // Distillation/consolidation is background work. The
-                // deterministic stage-1 record above is the durable capture;
-                // the model pass only decides what deserves long-term memory.
-                if !cfg!(test) {
-                    let provider = crate::memory_agent::provider_for_memory(&ctx.provider);
-                    let cancel = ctx.cancel.clone();
-                    let memory = memory.clone();
-                    let workspace_id = ctx.workspace_id.clone();
-                    tokio::spawn(async move {
-                        if let Err(error) = crate::memory_agent::maybe_consolidate(
-                            &provider,
-                            &cancel,
-                            &memory,
-                            &workspace_id,
-                        )
-                        .await
-                        {
-                            tracing::warn!("background memory consolidation failed: {error}");
-                        }
-                    });
-                }
             }
             return Ok(());
         }
@@ -1796,7 +2041,7 @@ async fn run_agent_inner(
         if !assistant_text.is_empty()
             && let Some(writer) = rollout.as_mut()
         {
-            rollout_trace::record_assistant(
+            let seq = rollout_trace::record_assistant(
                 &ctx.store,
                 writer,
                 &ctx.chat_id,
@@ -1804,7 +2049,23 @@ async fn run_agent_inner(
                 &ctx.model,
                 finish_reason.clone(),
             )
-            .await;
+            .await as i64;
+            if seq > 0 {
+                entries.push(crate::history::Entry {
+                    id: format!("m{seq}"),
+                    seq,
+                    time_ms: chrono::Utc::now().timestamp_millis(),
+                    kind: crate::history::EntryKind::Assistant {
+                        text: assistant_text.clone(),
+                        calls: Vec::new(),
+                        tokens: step_tokens.take(),
+                        model: Some(model_ref_now.clone()),
+                        agent: Some(ctx.scope.clone()),
+                        errored: false,
+                    },
+                });
+                step_assistant_open = true;
+            }
         }
         if tool_calls.is_empty() {
             if !assistant_text.is_empty() {
@@ -1824,8 +2085,9 @@ async fn run_agent_inner(
             ));
         }
         for call in &tool_calls {
+            let mut call_seq: i64 = 0;
             if let Some(writer) = rollout.as_mut() {
-                rollout_trace::record_function_call(
+                call_seq = rollout_trace::record_function_call(
                     &ctx.store,
                     writer,
                     &ctx.chat_id,
@@ -1834,8 +2096,17 @@ async fn run_agent_inner(
                     &call.function.arguments,
                     call.custom_header.as_deref(),
                 )
-                .await;
+                .await as i64;
             }
+            entry_add_call(
+                &mut entries,
+                call_seq,
+                &model_ref_now,
+                &ctx.scope,
+                &mut step_tokens,
+                &mut step_assistant_open,
+                call,
+            );
         }
 
         let mut assistant_blocks = Vec::new();
@@ -1883,6 +2154,7 @@ async fn run_agent_inner(
             let notice = "[ERROR] Your response hit the output token limit mid-tool-call, so nothing was executed. Retry with a smaller payload: split large files or heredocs into several write/edit/append calls.";
             for call in &tool_calls {
                 messages.push(ChatMessage::tool(&call.id, notice));
+                entry_add_output(&mut entries, &call.id, notice, true);
                 let _ = ctx
                     .store
                     .append_session_entry_for(
@@ -2019,6 +2291,7 @@ async fn run_agent_inner(
                     {
                         let notice = blocked.content;
                         messages.push(ChatMessage::tool(&call.id, &notice));
+                        entry_add_output(&mut entries, &call.id, &notice, true);
                         let _ = ctx
                             .store
                             .append_session_entry_for(
@@ -2260,6 +2533,7 @@ async fn run_agent_inner(
                 )
                 .await;
             }
+            entry_add_output(&mut entries, &call.id, &tool_content, outcome.is_error);
 
             if outcome.is_error {
                 consecutive_errors += 1;
@@ -2319,16 +2593,8 @@ async fn run_agent_inner(
             // Older thinking is in the rollout; live state keeps the newest.
             trim_live_thoughts(&mut state.thoughts);
         }
-        maybe_compact(
-            &ctx,
-            &mode,
-            &mut messages,
-            &affinity,
-            measured_tokens,
-            rollout.as_mut(),
-            timing,
-        )
-        .await;
+        // Automatic compaction runs at the top of the next iteration
+        // (upstream runner order), against the durable entries.
     }
 }
 
@@ -2518,177 +2784,231 @@ fn failure_repair(
     (!extra.is_empty()).then_some(extra)
 }
 
-/// Compact unconditionally (reactive recovery from a context-window 400).
-async fn force_compact(
-    ctx: &RunContext,
-    messages: &mut Vec<ChatMessage>,
-    affinity: &str,
-    writer: Option<&mut stark_store::rollout::RolloutWriter>,
-    timing: &mut turn_timing::TurnTiming,
-) -> bool {
-    let _guard_active = timing.begin_phase(turn_timing::Phase::Compaction);
-    let policy = compaction::CompactionPolicy::from_env(&ctx.scope, &ctx.model);
-    ctx.emit_delta(Delta::status(json!({
-        "kind": "compaction_started",
-        "reason": "context-overflow",
-    })));
-    let Some(outcome) = compaction::compact_history(
-        &ctx.provider,
-        &ctx.cancel,
-        messages,
-        &policy,
-        &ctx.chat_id,
-        affinity,
-    )
-    .await
-    else {
-        ctx.emit_delta(Delta::status(json!({
-            "kind": "compaction_failed",
-            "reason": "context-overflow",
-        })));
-        timing.end_phase(turn_timing::Phase::Compaction);
-        return false;
-    };
-    if compaction::estimate_tokens(&outcome.messages) >= compaction::estimate_tokens(messages) {
-        ctx.emit_delta(Delta::status(json!({
-            "kind": "compaction_failed",
-            "reason": "no-reduction",
-        })));
-        timing.end_phase(turn_timing::Phase::Compaction);
-        return false;
+fn join_system_parts(system_base: &str, initial: &[crate::instructions::Rendered]) -> String {
+    let mut parts = vec![system_base.to_string()];
+    let joined = crate::context::join_initial(initial);
+    if !joined.is_empty() {
+        parts.push(joined);
     }
-    *messages = outcome.messages;
-    let _ = ctx
-        .store
-        .append_message_with_metadata(
-            &ctx.chat_id,
-            "system",
-            "Session compacted",
-            false,
-            Some(&json!({
-                "kind": "compaction",
-                "tokens_before": outcome.tokens_before,
-                "tokens_after": outcome.tokens_after,
-                "input_tokens": outcome.input_tokens,
-                "output_tokens": outcome.output_tokens,
-            })),
-        )
-        .await;
-    let _ = ctx
-        .store
-        .append_session_entry_for(
-            &ctx.workspace_id,
-            &ctx.workspace,
-            &ctx.chat_id,
-            json!({
-                "type": "compaction",
-                "checkpoint_format": "opencode-v1",
-                "summary": outcome.summary,
-                "retained_tail": outcome.retained_tail,
-                "tokens_before": outcome.tokens_before,
-                "first_kept_entry_id": null,
-            }),
-        )
-        .await;
-    if let Some(writer) = writer {
-        rollout_trace::record_compacted(
-            &ctx.store,
-            writer,
-            &ctx.chat_id,
-            &outcome.summary,
-            outcome.retained_tail.clone(),
-        )
-        .await;
-    }
-    ctx.emit_delta(Delta::status(json!({
-        "kind": "compaction_completed",
-        "reason": "context-overflow",
-        "tokens_before": outcome.tokens_before,
-        "tokens_after": outcome.tokens_after,
-        "input_tokens": outcome.input_tokens,
-        "output_tokens": outcome.output_tokens,
-    })));
-    timing.end_phase(turn_timing::Phase::Compaction);
-    true
+    parts
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
-async fn maybe_compact(
-    ctx: &RunContext,
-    mode: &str,
-    messages: &mut Vec<ChatMessage>,
-    affinity: &str,
-    measured_tokens: Option<usize>,
-    writer: Option<&mut stark_store::rollout::RolloutWriter>,
-    timing: &mut turn_timing::TurnTiming,
+/// Rebuilds the provider message list from durable entries after a
+/// compaction (upstream reloads context at the next step boundary).
+fn rebuild_messages(
+    system_text: &str,
+    entries: &[crate::history::Entry],
+    plan_block: Option<&str>,
+    internal_prompt: Option<&str>,
+) -> Vec<ChatMessage> {
+    let mut messages = vec![ChatMessage::system(system_text.to_string())];
+    messages.extend(crate::history::to_llm_messages(entries));
+    if let Some(block) = plan_block {
+        messages.push(ChatMessage::user(block));
+    }
+    if let Some(prompt) = internal_prompt {
+        messages.push(ChatMessage::user(prompt));
+    }
+    messages
+}
+
+fn entry_add_call(
+    entries: &mut Vec<crate::history::Entry>,
+    seq: i64,
+    model_ref: &crate::history::ModelRef,
+    scope: &str,
+    step_tokens: &mut Option<crate::history::Tokens>,
+    open: &mut bool,
+    call: &ToolCall,
 ) {
-    let policy = compaction::CompactionPolicy::from_env(&ctx.scope, &ctx.model);
-    // Provider-reported usage beats the character estimate whenever we have it.
-    let tokens = measured_tokens
-        .filter(|tokens| *tokens > 0)
-        .unwrap_or_else(|| compaction::estimate_tokens(messages));
-    if tokens >= policy.hard_limit_tokens {
-        tracing::warn!(
-            "chat {} is above the compaction hard limit ({} tokens)",
-            ctx.chat_id,
-            tokens
+    let needs_new = !*open
+        || !matches!(
+            entries.last().map(|entry| &entry.kind),
+            Some(crate::history::EntryKind::Assistant { .. })
         );
+    if needs_new {
+        let seq = if seq > 0 {
+            seq
+        } else {
+            entries.last().map(|entry| entry.seq + 1).unwrap_or(1)
+        };
+        entries.push(crate::history::Entry {
+            id: format!("m{seq}"),
+            seq,
+            time_ms: chrono::Utc::now().timestamp_millis(),
+            kind: crate::history::EntryKind::Assistant {
+                text: String::new(),
+                calls: Vec::new(),
+                tokens: step_tokens.take(),
+                model: Some(model_ref.clone()),
+                agent: Some(scope.to_string()),
+                errored: false,
+            },
+        });
+        *open = true;
     }
-    if !compaction::should_compact_with(messages, &policy, tokens) {
-        return;
+    if let Some(crate::history::EntryKind::Assistant { calls, .. }) =
+        entries.last_mut().map(|entry| &mut entry.kind)
+    {
+        calls.push(crate::history::Call {
+            id: call.id.clone(),
+            name: call.function.name.clone(),
+            input: call.function.arguments.clone(),
+            output: None,
+            is_error: false,
+            header: call.custom_header.clone(),
+        });
     }
+}
+
+fn entry_add_output(
+    entries: &mut Vec<crate::history::Entry>,
+    call_id: &str,
+    output: &str,
+    is_error: bool,
+) {
+    for entry in entries.iter_mut().rev() {
+        if let crate::history::EntryKind::Assistant { calls, .. } = &mut entry.kind
+            && let Some(call) = calls.iter_mut().find(|call| call.id == call_id)
+        {
+            call.output = Some(output.to_string());
+            call.is_error = is_error;
+            return;
+        }
+    }
+}
+
+/// Runs one compaction trigger through the engine and publishes the outcome
+/// (durable record, UI projection, instruction epoch advance). Returns
+/// true when a compaction completed and history was rebuilt.
+#[allow(clippy::too_many_arguments)]
+async fn run_compaction_trigger(
+    ctx: &RunContext,
+    trigger: compaction::Trigger,
+    entries: &mut Vec<crate::history::Entry>,
+    initial: &mut Vec<crate::instructions::Rendered>,
+    sources: &[crate::instructions::Source],
+    system_base: &str,
+    tool_specs: &[Value],
+    affinity: &str,
+    rollout: &mut Option<stark_store::rollout::RolloutWriter>,
+    timing: &mut turn_timing::TurnTiming,
+    code_mode_enabled: bool,
+) -> bool {
+    let reason = trigger.reason().to_string();
     let _guard_active = timing.begin_phase(turn_timing::Phase::Compaction);
-    ctx.emit_delta(Delta::status(json!({
-        "kind": "compaction_started",
-        "reason": "context-limit",
-        "tokens_before": tokens,
-    })));
-    let Some(outcome) = compaction::compact_history(
+    let loaded = loaded_for_compaction(ctx, entries, initial, system_base, tool_specs);
+    let agent_label = ctx.agent_label();
+    let started_reason = reason.clone();
+    let tx = ctx.tx.clone();
+    let started = Arc::new(move || {
+        let _ = tx.send(ServerEvent::new(
+            "delta",
+            Delta::status(json!({ "kind": "compaction_started", "reason": started_reason }))
+                .with_agent(agent_label.clone()),
+        ));
+    });
+    let outcome = compaction::compact(
+        &loaded,
+        trigger,
         &ctx.provider,
         &ctx.cancel,
-        messages,
-        &policy,
-        &ctx.chat_id,
-        affinity,
+        &compaction::CompactCall {
+            session_id: ctx.chat_id.clone(),
+            affinity: affinity.to_string(),
+            started: Some(started),
+        },
     )
-    .await
-    else {
-        ctx.emit_delta(Delta::status(json!({
-            "kind": "compaction_failed",
-            "reason": "summarize-failed",
-        })));
-        timing.end_phase(turn_timing::Phase::Compaction);
-        return;
+    .await;
+    match outcome {
+        compaction::Outcome::Skipped => {
+            timing.end_phase(turn_timing::Phase::Compaction);
+            false
+        }
+        compaction::Outcome::Completed(outcome) => {
+            let completed = outcome.result.expect("completed outcome carries data");
+            publish_compaction_completed(
+                ctx,
+                &reason,
+                completed,
+                outcome.spent,
+                entries,
+                initial,
+                sources,
+                rollout,
+                code_mode_enabled,
+            )
+            .await;
+            timing.end_phase(turn_timing::Phase::Compaction);
+            true
+        }
+        compaction::Outcome::Failed(outcome) => {
+            let failure = outcome.result.expect_err("failed outcome carries failure");
+            publish_compaction_failed(ctx, &reason, &failure, outcome.spent, rollout).await;
+            timing.end_phase(turn_timing::Phase::Compaction);
+            false
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn publish_compaction_completed(
+    ctx: &RunContext,
+    reason: &str,
+    data: compaction::ResultData,
+    spent: crate::history::Tokens,
+    entries: &mut Vec<crate::history::Entry>,
+    initial: &mut Vec<crate::instructions::Rendered>,
+    sources: &[crate::instructions::Source],
+    rollout: &mut Option<stark_store::rollout::RolloutWriter>,
+    code_mode_enabled: bool,
+) {
+    let (subagents, background) = if compaction::compaction_jobs_enabled() {
+        collect_compaction_lists(ctx).await
+    } else {
+        (Vec::new(), Vec::new())
     };
-    if compaction::estimate_tokens(&outcome.messages) >= policy.trigger_tokens {
-        tracing::warn!(
-            "chat {} compaction did not reduce the context below the trigger; keeping the previous history",
-            ctx.chat_id
-        );
-        ctx.emit_delta(Delta::status(json!({
-            "kind": "compaction_failed",
-            "reason": "no-reduction",
-            "tokens_before": tokens,
-        })));
-        timing.end_phase(turn_timing::Phase::Compaction);
-        return;
+    let mut metadata = json!({});
+    if !subagents.is_empty() {
+        metadata["subagents"] = Value::Array(subagents);
     }
-    *messages = outcome.messages;
-    // OpenCode advances the instruction epoch with a completed compaction:
-    // the current catalog becomes the baseline because earlier updates are no
-    // longer in history.
-    stark_tools::rebase_code_mode_instructions_for_chat(ctx.store.harness_root(), &ctx.chat_id);
-    // OpenCode reloads the context after a completed compaction, so the next
-    // request's system prompt carries the new epoch baseline. Rebuild it here;
-    // the old baseline may describe updates that are no longer in history.
-    let baseline = stark_tools::code_mode_instructions_baseline_for_chat(
-        ctx.store.harness_root(),
-        &ctx.chat_id,
-    );
-    let prompt = build_system_prompt(ctx, mode, baseline.as_deref()).await;
-    if let Some(first) = messages.first_mut() {
-        *first = ChatMessage::system(prompt);
+    if !background.is_empty() {
+        metadata["background"] = Value::Array(background);
     }
-    if let Err(error) = ctx
+    let has_spend =
+        spent.input + spent.output + spent.reasoning + spent.cache_read + spent.cache_write > 0;
+    let payload = stark_store::rollout::CompactedPayload {
+        summary: data.text.clone(),
+        retained_tail: Vec::new(),
+        status: "completed".to_string(),
+        reason: reason.to_string(),
+        keep_id: data.keep_id.clone(),
+        recent: None,
+        model: Some(ctx.model.clone()),
+        input_tokens: has_spend.then_some(spent.input),
+        output_tokens: has_spend.then_some(spent.output),
+        reasoning_tokens: has_spend.then_some(spent.reasoning),
+        cache_read_tokens: has_spend.then_some(spent.cache_read),
+        cache_write_tokens: has_spend.then_some(spent.cache_write),
+        error: None,
+        metadata: (!metadata.as_object().is_some_and(|object| object.is_empty()))
+            .then_some(metadata),
+        native: data.native.clone(),
+    };
+    let seq = match rollout.as_mut() {
+        Some(writer) => {
+            rollout_trace::record_compacted(&ctx.store, writer, &ctx.chat_id, payload).await as i64
+        }
+        None => entries.last().map(|entry| entry.seq + 1).unwrap_or(1),
+    };
+    // UI projection row (desktop quiet divider reads this metadata).
+    let event_input = spent.input + spent.cache_read + spent.cache_write;
+    let event_output = spent.output + spent.reasoning;
+    let _ = ctx
         .store
         .append_message_with_metadata(
             &ctx.chat_id,
@@ -2697,57 +3017,210 @@ async fn maybe_compact(
             false,
             Some(&json!({
                 "kind": "compaction",
-                "tokens_before": outcome.tokens_before,
-                "tokens_after": outcome.tokens_after,
-                "input_tokens": outcome.input_tokens,
-                "output_tokens": outcome.output_tokens,
+                "status": "completed",
+                "reason": reason,
+                "summary": data.text,
+                "input_tokens": event_input,
+                "output_tokens": event_output,
+                "tokens": {
+                    "input": spent.input,
+                    "output": spent.output,
+                    "reasoning": spent.reasoning,
+                    "cache": { "read": spent.cache_read, "write": spent.cache_write },
+                },
             })),
         )
-        .await
-    {
-        tracing::warn!(
-            "failed to persist compacted marker for {}: {error}",
-            ctx.chat_id
-        );
-    }
-    if let Err(error) = ctx
-        .store
-        .append_session_entry_for(
-            &ctx.workspace_id,
-            &ctx.workspace,
+        .await;
+    ctx.emit_delta(
+        Delta::status(json!({
+            "kind": "compaction_completed",
+            "reason": reason,
+            "input_tokens": event_input,
+            "output_tokens": event_output,
+            "summary": payload_summary(&data),
+        }))
+        .with_agent(ctx.agent_label()),
+    );
+    // The completed compaction advances the instruction epoch: the current
+    // catalog becomes the baseline, and earlier updates retire.
+    let _ = ctx.store.advance_instruction_epoch(&ctx.chat_id, seq).await;
+    if code_mode_enabled {
+        stark_tools::rebase_code_mode_instructions_for_chat(ctx.store.harness_root(), &ctx.chat_id);
+        initial.retain(|rendered| rendered.key != "core/codemode");
+        if let Some(baseline) = stark_tools::code_mode_instructions_baseline_for_chat(
+            ctx.store.harness_root(),
             &ctx.chat_id,
-            json!({
-                "type": "compaction",
-                "checkpoint_format": "opencode-v1",
-                "summary": outcome.summary,
-                "retained_tail": outcome.retained_tail,
-                "tokens_before": outcome.tokens_before,
-                "first_kept_entry_id": null,
+        ) && !baseline.is_empty()
+        {
+            initial.insert(
+                0,
+                crate::instructions::Rendered {
+                    key: "core/codemode".to_string(),
+                    text: baseline,
+                },
+            );
+        }
+    }
+    if let Ok(rendered) = crate::context::initial(&ctx.store, &ctx.chat_id, sources).await {
+        let codemode_front: Vec<crate::instructions::Rendered> = initial
+            .iter()
+            .filter(|rendered| rendered.key == "core/codemode")
+            .cloned()
+            .collect();
+        let mut next = codemode_front;
+        next.extend(rendered);
+        *initial = next;
+    }
+    // Rebuild durable entries: checkpoint first, then the kept tail.
+    let keep_index = data
+        .keep_id
+        .as_deref()
+        .and_then(|keep_id| entries.iter().position(|entry| entry.id == keep_id));
+    let recent = match keep_index {
+        Some(index) => entries[index..]
+            .iter()
+            .filter_map(crate::history::recent_text)
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+        None => String::new(),
+    };
+    let compaction_entry = crate::history::Entry {
+        id: format!("m{seq}"),
+        seq,
+        time_ms: chrono::Utc::now().timestamp_millis(),
+        kind: crate::history::EntryKind::Compaction(crate::history::CompactionEntry {
+            status: "completed".to_string(),
+            reason: reason.to_string(),
+            summary: data.text.clone(),
+            keep_id: data.keep_id.clone(),
+            recent: Some(recent),
+            model: Some(crate::history::ModelRef {
+                provider_id: "stark-rs".to_string(),
+                id: ctx.model.clone(),
+                variant: None,
             }),
-        )
-        .await
-    {
-        tracing::warn!("failed to persist compaction for {}: {error}", ctx.chat_id);
+            tokens: has_spend.then_some(spent),
+            error: None,
+            subagents: Vec::new(),
+            background: Vec::new(),
+            native: data.native.clone(),
+        }),
+    };
+    let kept: Vec<crate::history::Entry> = match keep_index {
+        Some(index) => entries[index..].to_vec(),
+        None => Vec::new(),
+    };
+    *entries = std::iter::once(compaction_entry).chain(kept).collect();
+}
+
+fn payload_summary(data: &compaction::ResultData) -> String {
+    data.text.clone()
+}
+
+async fn publish_compaction_failed(
+    ctx: &RunContext,
+    reason: &str,
+    failure: &compaction::Failure,
+    spent: crate::history::Tokens,
+    rollout: &mut Option<stark_store::rollout::RolloutWriter>,
+) {
+    let has_spend =
+        spent.input + spent.output + spent.reasoning + spent.cache_read + spent.cache_write > 0;
+    let payload = stark_store::rollout::CompactedPayload {
+        summary: String::new(),
+        retained_tail: Vec::new(),
+        status: "failed".to_string(),
+        reason: reason.to_string(),
+        keep_id: None,
+        recent: None,
+        model: Some(ctx.model.clone()),
+        input_tokens: has_spend.then_some(spent.input),
+        output_tokens: has_spend.then_some(spent.output),
+        reasoning_tokens: has_spend.then_some(spent.reasoning),
+        cache_read_tokens: has_spend.then_some(spent.cache_read),
+        cache_write_tokens: has_spend.then_some(spent.cache_write),
+        error: Some(stark_store::rollout::CompactionErrorPayload {
+            ty: failure.ty.clone(),
+            message: failure.message.clone(),
+        }),
+        metadata: None,
+        native: None,
+    };
+    if let Some(writer) = rollout.as_mut() {
+        rollout_trace::record_compacted(&ctx.store, writer, &ctx.chat_id, payload).await;
     }
-    if let Some(writer) = writer {
-        rollout_trace::record_compacted(
-            &ctx.store,
-            writer,
+    let event_input = spent.input + spent.cache_read + spent.cache_write;
+    let event_output = spent.output + spent.reasoning;
+    let _ = ctx
+        .store
+        .append_message_with_metadata(
             &ctx.chat_id,
-            &outcome.summary,
-            outcome.retained_tail.clone(),
+            "system",
+            "Session compaction failed",
+            false,
+            Some(&json!({
+                "kind": "compaction",
+                "status": "failed",
+                "reason": reason,
+                "error": { "type": failure.ty, "message": failure.message },
+                "input_tokens": event_input,
+                "output_tokens": event_output,
+            })),
+        )
+        .await;
+    ctx.emit_delta(
+        Delta::status(json!({
+            "kind": "compaction_failed",
+            "reason": reason,
+            "error": { "type": failure.ty, "message": failure.message },
+        }))
+        .with_agent(ctx.agent_label()),
+    );
+}
+
+/// Automatic compaction for the next step; when skipped as not-due, kicks
+/// off a background precompute (upstream runner order).
+#[allow(clippy::too_many_arguments)]
+async fn auto_compact_and_precompute(
+    ctx: &RunContext,
+    entries: &mut Vec<crate::history::Entry>,
+    initial: &mut Vec<crate::instructions::Rendered>,
+    sources: &[crate::instructions::Source],
+    system_base: &str,
+    tool_specs: &[Value],
+    affinity: &str,
+    rollout: &mut Option<stark_store::rollout::RolloutWriter>,
+    timing: &mut turn_timing::TurnTiming,
+    code_mode_enabled: bool,
+) -> bool {
+    let completed = run_compaction_trigger(
+        ctx,
+        compaction::Trigger::Auto { estimate: None },
+        entries,
+        initial,
+        sources,
+        system_base,
+        tool_specs,
+        affinity,
+        rollout,
+        timing,
+        code_mode_enabled,
+    )
+    .await;
+    if !completed {
+        let loaded = loaded_for_compaction(ctx, entries, initial, system_base, tool_specs);
+        compaction::precompute(
+            loaded,
+            None,
+            ctx.provider.clone(),
+            ctx.cancel.clone(),
+            &ctx.chat_id,
+            affinity,
         )
         .await;
     }
-    ctx.emit_delta(Delta::status(json!({
-        "kind": "compaction_completed",
-        "reason": "context-limit",
-        "tokens_before": outcome.tokens_before,
-        "tokens_after": outcome.tokens_after,
-        "input_tokens": outcome.input_tokens,
-        "output_tokens": outcome.output_tokens,
-    })));
-    timing.end_phase(turn_timing::Phase::Compaction);
+    completed
 }
 
 #[derive(Default)]
@@ -4657,150 +5130,6 @@ return await tools.read({ file_path: "a.txt" })"#;
         assert_eq!(children[0]["title"], "reply DONE");
     }
 
-    #[test]
-    fn session_messages_keep_checkpoint_when_truncating() {
-        let mut entries = vec![json!({
-            "type": "message",
-            "role": "user",
-            "content": "<conversation-checkpoint>
-<summary>s</summary>
-</conversation-checkpoint>"
-        })];
-        for index in 0..100 {
-            entries
-                .push(json!({"type": "message", "role": "user", "content": format!("m{index}")}));
-        }
-        let messages = session_messages(&entries);
-        assert_eq!(messages[0].role, "user");
-        assert!(
-            messages[0]
-                .content
-                .as_deref()
-                .unwrap()
-                .contains("<conversation-checkpoint>")
-        );
-    }
-
-    #[test]
-    fn session_messages_preserve_tool_pairs() {
-        let entries = vec![
-            json!({"type": "message", "role": "user", "content": "read it"}),
-            json!({"type": "message", "role": "assistant", "content": [
-                {"type": "text", "text": "reading"},
-                {"type": "toolCall", "id": "c1", "name": "read_file", "arguments": {"file_path": "a.txt"}}
-            ]}),
-            json!({"type": "message", "role": "toolResult", "tool_call_id": "c1", "tool_name": "read_file", "content": "hello"}),
-            json!({"type": "message", "role": "assistant", "content": "done"}),
-        ];
-        let messages = session_messages(&entries);
-        assert_eq!(messages.len(), 4);
-        assert_eq!(messages[0].role, "user");
-        assert_eq!(messages[1].role, "assistant");
-        assert_eq!(messages[1].tool_calls.as_ref().unwrap().len(), 1);
-        assert_eq!(messages[2].role, "tool");
-        assert_eq!(messages[2].tool_call_id.as_deref(), Some("c1"));
-        assert_eq!(messages[3].content.as_deref(), Some("done"));
-    }
-
-    #[test]
-    fn child_run_registry_exposes_live_handle_and_cancels() {
-        let (tx, _) = broadcast::channel(8);
-        let cancel = CancellationToken::new();
-        child_runs().lock().unwrap().insert(
-            "child-live-registry".to_string(),
-            ChildRunHandle {
-                tx,
-                latest: Arc::new(Mutex::new(None)),
-                cancel: cancel.clone(),
-                started_at: "2026-01-01T00:00:00Z".to_string(),
-            },
-        );
-        assert!(child_run_active("child-live-registry"));
-        assert!(subscribe_child_run("child-live-registry").is_some());
-        assert_eq!(
-            child_run_started_at("child-live-registry").as_deref(),
-            Some("2026-01-01T00:00:00Z")
-        );
-        assert!(cancel_child_run("child-live-registry"));
-        assert!(cancel.is_cancelled());
-        unregister_child_run("child-live-registry");
-        assert!(!child_run_active("child-live-registry"));
-    }
-
-    #[test]
-    fn delegation_and_group_followups_are_internal() {
-        assert!(is_internal_followup("[DELEGATION RESULT] job done"));
-        assert!(is_internal_followup(
-            "[AGENT RESULT] workspace:ws-harness:dev · Developer · completed chat: del-1 4 Review the child result and continue."
-        ));
-        assert!(is_internal_followup(
-            "[GROUP RESULT] project=p item=i (t) status=completed\n\nreport"
-        ));
-        // OpenCode stores the background notice as a synthetic user message,
-        // so it must survive into history rather than stay one-shot.
-        assert!(!is_internal_followup(
-            "<background-result kind=\"codemode\" id=\"cm_1\" state=\"completed\">\ndone\n</background-result>"
-        ));
-        assert!(!is_internal_followup("Hello"));
-        assert!(!is_internal_followup("[TASK] something"));
-    }
-
-    #[test]
-    fn session_messages_skip_legacy_internal_wakes() {
-        let entries = vec![
-            json!({"type": "message", "role": "user", "content": "do the math"}),
-            json!({"type": "message", "role": "user", "content": "[AGENT RESULT] workspace:ws-harness:developer · Developer · completed chat: del-1 4 Review the child result and continue."}),
-            json!({"type": "message", "role": "user", "content": "[GROUP RESULT] project=p item=i (t) status=completed\n\nreport"}),
-            json!({"type": "message", "role": "user", "content": "<background-result kind=\"codemode\" id=\"cm_1\" state=\"completed\">\ndone\n</background-result>"}),
-            json!({"type": "message", "role": "assistant", "content": "done"}),
-        ];
-        let messages = session_messages(&entries);
-        assert_eq!(messages.len(), 3);
-        assert_eq!(messages[0].content.as_deref(), Some("do the math"));
-        assert!(
-            messages[1]
-                .content
-                .as_deref()
-                .unwrap()
-                .starts_with("<background-result")
-        );
-        assert_eq!(messages[2].content.as_deref(), Some("done"));
-    }
-
-    #[test]
-    fn context_overflow_errors_are_detected() {
-        assert!(is_context_overflow(&"maximum context length exceeded"));
-        assert!(is_context_overflow(
-            &"This model's context length is 128000"
-        ));
-        assert!(is_context_overflow(&"context_length_exceeded"));
-        assert!(!is_context_overflow(&"rate limited (HTTP 429)"));
-        assert!(!is_context_overflow(&"connection lost"));
-    }
-
-    #[test]
-    fn session_messages_resume_from_latest_compaction() {
-        let entries = vec![
-            json!({"type": "message", "role": "user", "content": "old work"}),
-            json!({"type": "message", "role": "assistant", "content": "old reply"}),
-            json!({"type": "compaction", "summary": "## Objective\n- coffee site"}),
-            json!({"type": "message", "role": "toolResult", "tool_call_id": "orphan", "content": "stale"}),
-            json!({"type": "message", "role": "user", "content": "continue"}),
-        ];
-        let messages = session_messages(&entries);
-        // Checkpoint summary first, the earlier turns gone, and the orphan
-        // tool result dropped so the provider never sees an unanswered tool.
-        assert_eq!(messages.len(), 2);
-        assert!(
-            messages[0]
-                .content
-                .as_deref()
-                .unwrap()
-                .contains("coffee site")
-        );
-        assert_eq!(messages[1].content.as_deref(), Some("continue"));
-    }
-
     #[tokio::test]
     async fn loop_executes_a_tool_and_finishes() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5442,6 +5771,7 @@ return await tools.read({ file_path: "a.txt" })"#;
                     session_id: "chat",
                     affinity: "chat",
                     reasoning_effort: None,
+                    max_tokens: None,
                 },
             )
             .await
@@ -5485,6 +5815,7 @@ return await tools.read({ file_path: "a.txt" })"#;
                     session_id: "chat",
                     affinity: "chat",
                     reasoning_effort: None,
+                    max_tokens: None,
                 },
             )
             .await

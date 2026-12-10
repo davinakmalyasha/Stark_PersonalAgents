@@ -12,6 +12,7 @@ mod agents;
 mod canvas;
 mod groups;
 mod inbox;
+mod instructions;
 mod jobs;
 mod memory;
 mod migrate;
@@ -23,6 +24,9 @@ pub use agents::{AgentRecord, AgentStore};
 pub use canvas::CanvasStore;
 pub use groups::{GroupStore, NewGroupMessage};
 pub use inbox::InboxRecord;
+pub use instructions::{
+    INSTRUCTION_ENTRY_MAX_BYTES, InstructionEntryRow, InstructionStateRow, apply_hash_delta,
+};
 pub use jobs::{JobRecord, JobStore};
 pub use memory::{
     MemoryEntry, MemoryStore, NewEntry, Stage1Record,
@@ -604,6 +608,7 @@ impl ChatStore {
         )
         .execute(&self.pool)
         .await?;
+        instructions::ensure_instruction_tables(&self.pool).await?;
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_agent_notes_scope ON agent_notes(scope_type, scope_id)",
         )
@@ -1735,6 +1740,29 @@ impl ChatStore {
                     item["lastAgent"] = message;
                 }
                 item
+            })
+            .collect()
+    }
+
+    /// Direct child chats of a parent, most recently updated first
+    /// (compaction checkpoint subagent lists).
+    pub async fn child_chats(&self, parent_chat_id: &str) -> Vec<Value> {
+        let rows = sqlx::query(
+            "SELECT id, title, agent_key, updated_at FROM chats \
+             WHERE parent_chat_id = ? ORDER BY updated_at DESC",
+        )
+        .bind(parent_chat_id)
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default();
+        rows.into_iter()
+            .map(|row| {
+                json!({
+                    "id": row.try_get::<String, _>("id").unwrap_or_default(),
+                    "title": row.try_get::<String, _>("title").unwrap_or_default(),
+                    "agent_key": row.try_get::<String, _>("agent_key").unwrap_or_default(),
+                    "updated_at": row.try_get::<String, _>("updated_at").unwrap_or_default(),
+                })
             })
             .collect()
     }

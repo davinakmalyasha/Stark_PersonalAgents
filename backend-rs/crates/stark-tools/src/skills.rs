@@ -11,7 +11,75 @@ use serde_json::Value;
 
 use crate::{ToolContext, ToolOutcome};
 
-const MAX_SKILL_CHARS: usize = 8192;
+/// The skill body without frontmatter (upstream `Info.content`).
+fn skill_body(text: &str) -> &str {
+    let stripped = text.trim_start_matches('\u{feff}').trim_start();
+    if !stripped.starts_with("---") {
+        return text;
+    }
+    let mut seen_open = false;
+    let mut offset = 0;
+    for chunk in stripped.split_inclusive('\n') {
+        offset += chunk.len();
+        if !seen_open {
+            seen_open = true;
+            continue;
+        }
+        if chunk.trim() == "---" {
+            return &stripped[offset..];
+        }
+    }
+    text
+}
+
+/// Upstream `Skill.toModelOutput`: the `<skill_content>` wrapper the skill
+/// tool returns. Files are the skill directory's files (excluding
+/// SKILL.md), sorted, sampled to ten.
+fn skill_model_output(name: &str, body: &str, directory: &Path, files: &[PathBuf]) -> String {
+    let mut lines = vec![
+        format!("<skill_content name=\"{name}\">"),
+        format!("# Skill: {name}"),
+        String::new(),
+        body.trim().to_string(),
+        String::new(),
+        format!("Base directory for this skill: {}", directory.display()),
+        "Relative paths in this skill (e.g., scripts/, reference/) are relative to this base directory.".to_string(),
+        "Note: file list is sampled.".to_string(),
+        String::new(),
+        "<skill_files>".to_string(),
+    ];
+    for file in files {
+        lines.push(format!("<file>{}</file>", file.display()));
+    }
+    lines.push("</skill_files>".to_string());
+    lines.push("</skill_content>".to_string());
+    lines.join("\n")
+}
+
+fn skill_files(directory: &Path) -> Vec<PathBuf> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
+        if depth > 8 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if is_real_dir(&path) {
+                walk(&path, out, depth + 1);
+            } else if is_real_file(&path) && path.file_name().is_some_and(|name| name != "SKILL.md")
+            {
+                out.push(path);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(directory, &mut out, 0);
+    out.sort();
+    out.truncate(10);
+    out
+}
 
 /// Skills are instructions from the workspace. Reject symlinked entries in
 /// every root: a cloned repo must not be able to point `SKILL.md` at an
@@ -252,6 +320,97 @@ pub async fn catalog_block_for_agent(
     Some(text)
 }
 
+/// One available skill as the upstream skill-guidance source renders it
+/// (`vendor/opencode/packages/core/src/skill/instructions.ts`): id, name,
+/// description. Stark skill names double as ids (the `skill` tool is called
+/// by name).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkillSummary {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+}
+
+/// Synchronous available-skill summaries for instruction selection: same
+/// roots, allowlist, and dedupe as [`catalog_entries`], plus upstream's
+/// `autoinvoke: false` exclusion, sorted by id.
+pub fn skill_summaries(
+    workspace: &Path,
+    harness_root: &Path,
+    allowed: Option<&[String]>,
+) -> Vec<SkillSummary> {
+    let allowed: Option<std::collections::HashSet<String>> = allowed.map(|names| {
+        names
+            .iter()
+            .map(|name| name.trim().to_ascii_lowercase())
+            .filter(|name| !name.is_empty())
+            .collect()
+    });
+    let mut roots = vec![
+        workspace.join(".agents").join("skills"),
+        harness_root.join(".agents").join("skills"),
+        harness_root.join(".deep_agents").join("skills"),
+    ];
+    roots.sort();
+    roots.dedup();
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for root in roots {
+        let Ok(dir) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in dir.flatten() {
+            let path = entry.path();
+            if !is_real_dir(&path) {
+                continue;
+            }
+            let skill_path = path.join("SKILL.md");
+            if !is_real_file(&skill_path) {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&skill_path) else {
+                continue;
+            };
+            let fields = parse_frontmatter(&text);
+            if fields
+                .get("autoinvoke")
+                .is_some_and(|value| value == "false")
+            {
+                continue;
+            }
+            let name = fields
+                .get("name")
+                .cloned()
+                .filter(|value| !value.is_empty())
+                .or_else(|| {
+                    path.file_name()
+                        .map(|name| name.to_string_lossy().to_string())
+                });
+            let Some(name) = name else { continue };
+            if let Some(allowed) = &allowed
+                && !allowed.contains(&name.to_ascii_lowercase())
+            {
+                continue;
+            }
+            if !seen.insert(name.to_ascii_lowercase()) {
+                continue;
+            }
+            let description = fields
+                .get("description")
+                .cloned()
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| fallback_description(&text));
+            out.push(SkillSummary {
+                id: name.clone(),
+                name,
+                description,
+            });
+        }
+    }
+    out.sort_by(|left, right| left.id.cmp(&right.id));
+    out
+}
+
 pub async fn skill(ctx: &ToolContext, args: &Value) -> ToolOutcome {
     let Some(name) = args.get("name").and_then(Value::as_str).map(str::trim) else {
         return ToolOutcome::err("Error: skill requires name");
@@ -318,7 +477,7 @@ pub async fn skill(ctx: &ToolContext, args: &Value) -> ToolOutcome {
                 "Error: skill '{name}' changed (expected sha256 {expected}, found {sha256}); update the agent's skill_hashes"
             ));
         }
-        let text: String = text.chars().take(MAX_SKILL_CHARS).collect();
+        let body = skill_body(&text);
         ctx.audit_event(
             "skill_loaded",
             name,
@@ -327,7 +486,13 @@ pub async fn skill(ctx: &ToolContext, args: &Value) -> ToolOutcome {
                 "source": root.to_string_lossy().replace('\\', "/"),
             }),
         );
-        return ToolOutcome::ok(format!("[SKILL] {name}\n\n{text}"));
+        let display_name = parse_frontmatter(&text)
+            .get("name")
+            .cloned()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| name.to_string());
+        let files = skill_files(&skill_dir);
+        return ToolOutcome::ok(skill_model_output(&display_name, body, &skill_dir, &files));
     }
     ctx.audit_event(
         "skill_denied",

@@ -19,6 +19,7 @@ use stark_store::rollout::{
 /// Rebuilds provider messages from a rollout under the `latest` boundary:
 /// the newest completed compaction replaces earlier history, chronological
 /// instruction updates replay as system messages, and reasoning is skipped.
+#[allow(dead_code)] // exercised by tests; the runner loads entries via history::load_entries
 pub fn messages_from_rollout(lines: &[RolloutLine]) -> Vec<ChatMessage> {
     crate::history::to_llm_messages(&crate::history::load_entries(
         lines,

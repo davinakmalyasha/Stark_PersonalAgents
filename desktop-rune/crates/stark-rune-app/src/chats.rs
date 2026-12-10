@@ -446,6 +446,10 @@ pub struct ChatMsgRow {
     pub event_tokens_before: u64,
     pub event_input: u64,
     pub event_output: u64,
+    pub event_status: String,
+    pub event_summary: String,
+    pub event_error_type: String,
+    pub event_error_message: String,
     /// `metadata.usage` is present: the reference UI renders the per-message token/time
     /// footer only then.
     pub has_usage: bool,
@@ -807,6 +811,28 @@ pub(crate) fn parse_messages(v: &serde_json::Value) -> Vec<ChatMsgRow> {
                             .and_then(|x| x.get("output_tokens"))
                             .and_then(|x| x.as_u64())
                             .unwrap_or(0),
+                        event_status: meta
+                            .and_then(|x| x.get("status"))
+                            .and_then(|x| x.as_str())
+                            .unwrap_or_default()
+                            .to_string(),
+                        event_summary: meta
+                            .and_then(|x| x.get("summary"))
+                            .and_then(|x| x.as_str())
+                            .unwrap_or_default()
+                            .to_string(),
+                        event_error_type: meta
+                            .and_then(|x| x.get("error"))
+                            .and_then(|x| x.get("type"))
+                            .and_then(|x| x.as_str())
+                            .unwrap_or_default()
+                            .to_string(),
+                        event_error_message: meta
+                            .and_then(|x| x.get("error"))
+                            .and_then(|x| x.get("message"))
+                            .and_then(|x| x.as_str())
+                            .unwrap_or_default()
+                            .to_string(),
                         has_usage,
                         tokens_in,
                         tokens_out,

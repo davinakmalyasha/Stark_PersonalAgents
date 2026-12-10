@@ -58,6 +58,7 @@ pub struct Admission {
 }
 
 /// One composable instruction source over canonical JSON.
+#[allow(clippy::type_complexity)]
 pub struct Source {
     pub key: String,
     read: Arc<dyn Fn() -> Observed + Send + Sync>,
@@ -302,8 +303,8 @@ pub fn diff_by_key<T: Clone>(
     key: impl Fn(&T) -> String,
     changed: impl Fn(&T, &T) -> bool,
 ) -> KeyDiff<T> {
-    let previous_keys: HashSet<String> = previous.iter().map(|item| key(item)).collect();
-    let current_keys: HashSet<String> = current.iter().map(|item| key(item)).collect();
+    let previous_keys: HashSet<String> = previous.iter().map(&key).collect();
+    let current_keys: HashSet<String> = current.iter().map(&key).collect();
     let previous_by_key: BTreeMap<String, T> = previous
         .iter()
         .map(|item| (key(item), item.clone()))
@@ -497,7 +498,7 @@ pub fn same_directory(left: &Path, right: &Path) -> bool {
         #[cfg(windows)]
         {
             left.to_string_lossy()
-                .eq_ignore_ascii_case(&right.to_string_lossy().as_ref())
+                .eq_ignore_ascii_case(right.to_string_lossy().as_ref())
         }
         #[cfg(not(windows))]
         {
@@ -748,12 +749,8 @@ pub fn discovery_source(harness_root: &Path, workspace: &Path, claude: bool) -> 
                 Some(home) if contains_directory(home, &workspace) => home.clone(),
                 _ => root.clone(),
             };
-            let (mut project_files, project_unavailable) = discover_up(
-                &workspace,
-                Some(&stop),
-                &names.iter().map(|name| *name).collect::<Vec<_>>(),
-                None,
-            );
+            let (mut project_files, project_unavailable) =
+                discover_up(&workspace, Some(&stop), &names.to_vec(), None);
             unavailable |= project_unavailable;
             files.append(&mut project_files);
             if unavailable {

@@ -25,6 +25,7 @@ mod agents_tools;
 pub mod canvas;
 pub mod compaction;
 pub mod context;
+pub mod context_usage;
 mod delegation;
 pub mod groups;
 pub mod history;
@@ -577,7 +578,27 @@ pub async fn preview_system_prompt(
         false,
     )
     .unwrap_or_default();
-    let initial = crate::context::preview_initial(&sources);
+    // DIVERGES FROM vendor/opencode (packages/core/src/session/context.ts):
+    // CodeModeInstructions keep their existing epoch renderer until Phase 6
+    // folds them into instruction state; previews render the same frozen
+    // catalog text the run loop prepends as the baseline.
+    let mut initial = if code_mode.enabled() {
+        let catalog = stark_tools::render_code_mode_catalog_full(
+            mode,
+            &agent.key,
+            &agent.access,
+            agent.tools.as_deref(),
+            agent.mcp.as_deref(),
+            full,
+        );
+        vec![crate::instructions::Rendered {
+            key: "core/codemode".to_string(),
+            text: catalog,
+        }]
+    } else {
+        Vec::new()
+    };
+    initial.extend(crate::context::preview_initial(&sources));
     let system_base =
         crate::prompt::system_base(None, &tool_names, mode, 0, &agent.access, workspace);
     let mut parts = vec![system_base];
@@ -1089,6 +1110,24 @@ async fn run_agent_inner(
             }
         });
     });
+    // Synthetic instruction injections discovered by reads this run; the
+    // claim set seeds from history so already-injected directories are not
+    // re-injected (upstream `previouslyInjected`).
+    let synthetic_sink: Arc<Mutex<Vec<stark_tools::SyntheticInstruction>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let seeded_instruction_dirs: Vec<String> = entries
+        .iter()
+        .filter_map(|entry| match &entry.kind {
+            crate::history::EntryKind::Synthetic { paths, .. } => Some(paths.iter()),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|path| {
+            std::path::Path::new(path)
+                .parent()
+                .map(stark_tools::instruction_dir_key)
+        })
+        .collect();
     let mut tools = ToolContext::new(
         ctx.workspace.clone(),
         ctx.chat_id.clone(),
@@ -1120,6 +1159,8 @@ async fn run_agent_inner(
     )
     .with_mcp_servers(ctx.config.as_ref().and_then(|config| config.mcp.clone()))
     .with_audit_hook(Some(audit_hook))
+    .with_synthetic_sink(synthetic_sink.clone())
+    .with_injected_instruction_dirs(seeded_instruction_dirs)
     .with_cancel(ctx.cancel.clone());
     if let Some(checkpoint) = &ctx.checkpoint {
         tools = tools.with_checkpoint(checkpoint.clone());
@@ -1145,7 +1186,6 @@ async fn run_agent_inner(
     // assistant entry it describes (upstream assistant `tokens`).
     let mut step_tokens: Option<crate::history::Tokens> = None;
     let mut step_assistant_open = false;
-    let mut last_tool_specs: Vec<Value> = initial_tool_specs.clone();
     // One reactive compaction retry per run on a context-window rejection.
     let mut overflow_recovered = false;
     let context_window = stark_providers::context_window(&ctx.model).unwrap_or(0) as u64;
@@ -1174,8 +1214,6 @@ async fn run_agent_inner(
         }
         // No wall-clock, token, or tool-call budgets: the run continues until
         // the task is done or the user cancels.
-        step_tokens = None;
-        step_assistant_open = false;
 
         let steering_message = { ctx.steering.lock().unwrap().pop_front() };
         if let Some(input) = steering_message {
@@ -1260,7 +1298,6 @@ async fn run_agent_inner(
                 }
             }
         }
-        last_tool_specs = tool_specs.clone();
         if previous_tool_count.is_some_and(|previous| previous != tool_specs.len()) {
             timing.record_tools_change();
         }
@@ -1269,6 +1306,14 @@ async fn run_agent_inner(
         // Upstream runner order per step: automatic compaction first (on
         // completion the context reloads and the step restarts), then a
         // background precompute for the next threshold approach.
+        drain_synthetics(
+            &ctx,
+            &mut entries,
+            &mut messages,
+            &mut rollout,
+            &synthetic_sink,
+        )
+        .await;
         if auto_compact_and_precompute(
             &ctx,
             &mut entries,
@@ -1291,6 +1336,7 @@ async fn run_agent_inner(
             // durable entries are canonical from here.
             step_tokens = None;
             step_assistant_open = false;
+            reset_instruction_claims(&tools, &entries);
         }
 
         if last_continuous_screen.is_none_or(|last| last.elapsed() >= Duration::from_secs(15))
@@ -1362,6 +1408,7 @@ async fn run_agent_inner(
                                     plan_block_text.as_deref(),
                                     None,
                                 );
+                                reset_instruction_claims(&tools, &entries);
                                 // Compaction rewrote history; restart the
                                 // turn with the checkpoint instead of
                                 // retrying the same oversized request.
@@ -1477,6 +1524,7 @@ async fn run_agent_inner(
                 Ok(ProviderEvent::Usage(usage)) => {
                     let cached = usage.cached_tokens.min(usage.input_tokens);
                     let miss = usage.input_tokens.saturating_sub(cached);
+                    step_assistant_open = false;
                     step_tokens = Some(crate::history::Tokens::from_provider(
                         usage.input_tokens,
                         usage.cached_tokens,
@@ -1688,7 +1736,7 @@ async fn run_agent_inner(
                 &entries,
                 &initial,
                 &system_base,
-                &last_tool_specs,
+                &tool_specs,
             ));
             if run_compaction_trigger(
                 &ctx,
@@ -1699,7 +1747,7 @@ async fn run_agent_inner(
                 &mut initial,
                 &instruction_sources,
                 &system_base,
-                &last_tool_specs,
+                &tool_specs,
                 &affinity,
                 &mut rollout,
                 timing,
@@ -1710,6 +1758,7 @@ async fn run_agent_inner(
                 let rebuilt_system = join_system_parts(&system_base, &initial);
                 messages =
                     rebuild_messages(&rebuilt_system, &entries, plan_block_text.as_deref(), None);
+                reset_instruction_claims(&tools, &entries);
                 continue;
             }
             let message = "Provider rejected the context size and compaction could not reduce it."
@@ -2646,7 +2695,6 @@ fn parallel_safe(name: &str) -> bool {
             | "grep"
             | "search_code"
             | "skill"
-            | "memory"
             | "read_pdf"
             | "files_changed"
     )
@@ -2784,6 +2832,73 @@ fn failure_repair(
     (!extra.is_empty()).then_some(extra)
 }
 
+/// Drains synthetic instruction injections discovered by reads during the
+/// previous step: records each durably, appends the entry, and shows it to
+/// the model as the next user message (upstream synthetic messages).
+async fn drain_synthetics(
+    ctx: &RunContext,
+    entries: &mut Vec<crate::history::Entry>,
+    messages: &mut Vec<ChatMessage>,
+    rollout: &mut Option<stark_store::rollout::RolloutWriter>,
+    sink: &Arc<Mutex<Vec<stark_tools::SyntheticInstruction>>>,
+) {
+    let pending: Vec<stark_tools::SyntheticInstruction> = {
+        let Ok(mut guard) = sink.lock() else {
+            return;
+        };
+        std::mem::take(&mut *guard)
+    };
+    for item in pending {
+        let seq = match rollout.as_mut() {
+            Some(writer) => {
+                rollout_trace::record_synthetic(
+                    &ctx.store,
+                    writer,
+                    &ctx.chat_id,
+                    &item.text,
+                    &item.description,
+                    &item.paths,
+                )
+                .await as i64
+            }
+            None => entries.last().map(|entry| entry.seq + 1).unwrap_or(1),
+        };
+        entries.push(crate::history::Entry {
+            id: format!("m{seq}"),
+            seq,
+            time_ms: chrono::Utc::now().timestamp_millis(),
+            kind: crate::history::EntryKind::Synthetic {
+                description: item.description.clone(),
+                paths: item.paths.clone(),
+                text: item.text.clone(),
+            },
+        });
+        messages.push(ChatMessage::user(&item.text));
+    }
+}
+
+/// After a compaction rebuild, instruction claims re-seed from the
+/// surviving history so pre-compaction injections can be re-discovered
+/// (upstream releases claims on settle; synthetics load bounds them).
+fn reset_instruction_claims(tools: &ToolContext, entries: &[crate::history::Entry]) {
+    let dirs: std::collections::HashSet<String> = entries
+        .iter()
+        .filter_map(|entry| match &entry.kind {
+            crate::history::EntryKind::Synthetic { paths, .. } => Some(paths.iter()),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|path| {
+            std::path::Path::new(path)
+                .parent()
+                .map(stark_tools::instruction_dir_key)
+        })
+        .collect();
+    if let Ok(mut set) = tools.injected_instruction_dirs.lock() {
+        *set = dirs;
+    }
+}
+
 fn join_system_parts(system_base: &str, initial: &[crate::instructions::Rendered]) -> String {
     let mut parts = vec![system_base.to_string()];
     let joined = crate::context::join_initial(initial);
@@ -2866,7 +2981,7 @@ fn entry_add_call(
 }
 
 fn entry_add_output(
-    entries: &mut Vec<crate::history::Entry>,
+    entries: &mut [crate::history::Entry],
     call_id: &str,
     output: &str,
     is_error: bool,
@@ -2974,10 +3089,10 @@ async fn publish_compaction_completed(
     };
     let mut metadata = json!({});
     if !subagents.is_empty() {
-        metadata["subagents"] = Value::Array(subagents);
+        metadata["subagents"] = Value::Array(subagents.clone());
     }
     if !background.is_empty() {
-        metadata["background"] = Value::Array(background);
+        metadata["background"] = Value::Array(background.clone());
     }
     let has_spend =
         spent.input + spent.output + spent.reasoning + spent.cache_read + spent.cache_write > 0;
@@ -3071,7 +3186,10 @@ async fn publish_compaction_completed(
         next.extend(rendered);
         *initial = next;
     }
-    // Rebuild durable entries: checkpoint first, then the kept tail.
+    // Rebuild durable entries: the checkpoint alone. The kept tail lives
+    // in its recent text (rebuilt from keepID on later loads), exactly like
+    // a boundary load — keeping tail entries separate would duplicate them
+    // in the next request and re-trigger `due()`.
     let keep_index = data
         .keep_id
         .as_deref()
@@ -3102,16 +3220,12 @@ async fn publish_compaction_completed(
             }),
             tokens: has_spend.then_some(spent),
             error: None,
-            subagents: Vec::new(),
-            background: Vec::new(),
+            subagents,
+            background,
             native: data.native.clone(),
         }),
     };
-    let kept: Vec<crate::history::Entry> = match keep_index {
-        Some(index) => entries[index..].to_vec(),
-        None => Vec::new(),
-    };
-    *entries = std::iter::once(compaction_entry).chain(kept).collect();
+    *entries = vec![compaction_entry];
 }
 
 fn payload_summary(data: &compaction::ResultData) -> String {
@@ -5128,6 +5242,157 @@ return await tools.read({ file_path: "a.txt" })"#;
             .collect();
         assert_eq!(children.len(), 1);
         assert_eq!(children[0]["title"], "reply DONE");
+    }
+
+    #[tokio::test]
+    async fn auto_and_manual_compaction_checkpoint_and_replay() {
+        use axum::body::Body;
+        use axum::http::header;
+        use axum::response::Response;
+        use axum::routing::post;
+        use axum::{Json, Router};
+
+        async fn capturing_provider(
+            axum::extract::State(seen): axum::extract::State<Arc<Mutex<Vec<Value>>>>,
+            Json(body): Json<Value>,
+        ) -> Response {
+            seen.lock().unwrap().push(body.clone());
+            let text = body.to_string();
+            let (content, prompt_tokens) = if text.contains("MUST summarize")
+                || text.contains("Update the existing checkpoint")
+            {
+                (
+                    "## Objective\n- ship it\n\n## Work State\n### Completed\n- setup",
+                    10,
+                )
+            } else {
+                ("ok", 900)
+            };
+            let mut payload = String::new();
+            for frame in [
+                json!({"choices":[{"delta":{"content":content},"finish_reason":null}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+                json!({"choices":[],"usage":{"prompt_tokens":prompt_tokens,"completion_tokens":10,"total_tokens":prompt_tokens + 10}}),
+            ] {
+                payload.push_str(&format!(
+                    "data: {frame}
+
+"
+                ));
+            }
+            payload.push_str(
+                "data: [DONE]
+
+",
+            );
+            Response::builder()
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .body(Body::from(payload))
+                .unwrap()
+        }
+
+        let seen: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let captured = seen.clone();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/chat/completions", post(capturing_provider))
+                    .with_state(captured),
+            )
+            .await
+            .unwrap();
+        });
+        // Window 1000 -> ceiling 850 (15% reserve); run 1 measures 910.
+        stark_providers::remember_context_window("compact-mock-model", 1_000);
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChatStore::open(dir.path()).await.unwrap();
+        let provider = Provider::new(stark_providers::ProviderConfig {
+            mode: "opencode".to_string(),
+            base_url: format!("http://{address}"),
+            api_key: "test".to_string(),
+            model: "compact-mock-model".to_string(),
+        })
+        .unwrap();
+
+        let make_ctx = |store: ChatStore| {
+            let (tx, _rx) = broadcast::channel(256);
+            let latest = Arc::new(Mutex::new(None));
+            RunContext {
+                group: None,
+                chat_id: "chat-compact".to_string(),
+                workspace_id: "ws-harness".to_string(),
+                workspace: dir.path().to_path_buf(),
+                role: None,
+                scope: "agent".to_string(),
+                depth: 0,
+                file_access: crate::FileAccess::Write,
+                model: "compact-mock-model".to_string(),
+                temperature: 0.0,
+                images: Vec::new(),
+                provider: provider.clone(),
+                store,
+                questions: Arc::new(QuestionBroker::new()),
+                tx,
+                latest,
+                steering: Arc::new(Mutex::new(VecDeque::new())),
+                follow_up: Arc::new(Mutex::new(VecDeque::new())),
+                checkpoint: None,
+                cancel: CancellationToken::new(),
+                config: None,
+                on_job_done: None,
+            }
+        };
+
+        // Run 1: plain turn that lands a measured anchor above the ceiling.
+        run_agent(make_ctx(store.clone()), "first task".to_string())
+            .await
+            .unwrap();
+
+        // Run 2: auto-compaction fires before sampling; the request the
+        // model then sees opens with the checkpoint.
+        run_agent(make_ctx(store.clone()), "continue please".to_string())
+            .await
+            .unwrap();
+        let bodies: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|body| body.to_string())
+            .collect();
+        assert!(
+            bodies
+                .iter()
+                .any(|body| body.contains("<conversation-checkpoint>")
+                    && body.contains("<summary>\\n## Objective\\n- ship it")),
+            "run 2 sampling request should carry the checkpoint; bodies: {}",
+            bodies.len()
+        );
+
+        // Run 3: manual /compact updates the checkpoint in place.
+        run_agent(make_ctx(store.clone()), "/compact".to_string())
+            .await
+            .unwrap();
+        let bodies: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|body| body.to_string())
+            .collect();
+        assert!(
+            bodies
+                .iter()
+                .any(|body| body.contains("Update the existing checkpoint")),
+            "manual compaction should use the update prompt"
+        );
+        assert!(
+            bodies
+                .iter()
+                .any(|body| body.contains("<conversation-checkpoint>")),
+            "run 3 should still sample with a checkpoint"
+        );
     }
 
     #[tokio::test]

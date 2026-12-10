@@ -30,8 +30,8 @@ use stark_providers::{ChatMessage, Provider, ProviderEvent, ProviderSession, Usa
 use tokio_util::sync::CancellationToken;
 
 use crate::history::{
-    CompactionEntry, Entry, EntryKind, ModelRef, Tokens, parse_entry_seq, recent_text,
-    to_llm_messages, to_llm_messages_indexed,
+    Entry, EntryKind, ModelRef, Tokens, parse_entry_seq, recent_text, to_llm_messages,
+    to_llm_messages_indexed,
 };
 use crate::instructions::{Rendered, join};
 
@@ -70,14 +70,6 @@ pub fn format_subagents(entries: &[Value]) -> String {
 
 fn clean(one_line: &str) -> String {
     one_line.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn truncate_chars(value: &str, max: usize) -> String {
-    if value.chars().count() <= max {
-        value.to_string()
-    } else {
-        value.chars().take(max).collect()
-    }
 }
 
 /// `<background-work>` checkpoint block from publish-time metadata items
@@ -927,6 +919,7 @@ fn tokens_from_usage(usage: &Usage) -> Tokens {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn stream_summary(
     provider: &Provider,
     cancel: &CancellationToken,
@@ -1108,7 +1101,7 @@ fn flatten_and_drop_oldest(
 ) -> Option<Prepared> {
     let previous = crate::history::previous_compaction(&loaded.entries);
     let end = match previous {
-        Some(previous_entry) => {
+        Some(_) => {
             let previous_id = loaded
                 .entries
                 .first()
@@ -1256,6 +1249,7 @@ struct BackgroundCtx {
     sink: Option<Arc<Mutex<Vec<Tokens>>>>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_prompted(
     provider: &Provider,
     cancel: &CancellationToken,
@@ -1332,6 +1326,7 @@ async fn send_prompted(
     )))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn summarize_inner(
     trigger_reason: &str,
     loaded: &Loaded,
@@ -1663,10 +1658,10 @@ pub async fn precompute(
                 }
                 _ => {}
             }
-            if let Some(mut old) = map.remove(session_id) {
-                if let Some(handle) = old.handle.take() {
-                    handle.abort();
-                }
+            if let Some(mut old) = map.remove(session_id)
+                && let Some(handle) = old.handle.take()
+            {
+                handle.abort();
             }
             // Carry the failure count into the new held summary below by
             // reinserting a placeholder is overkill; failures reset is a
@@ -2113,7 +2108,7 @@ mod tests {
             id: "m1".to_string(),
             seq: 1,
             time_ms: 0,
-            kind: EntryKind::Compaction(CompactionEntry {
+            kind: EntryKind::Compaction(crate::history::CompactionEntry {
                 status: "completed".to_string(),
                 reason: "auto".to_string(),
                 summary: "s".to_string(),

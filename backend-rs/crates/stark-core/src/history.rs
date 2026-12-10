@@ -113,6 +113,7 @@ impl CompactionEntry {
 }
 
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)] // entries are cloned wholesale for compaction loads; boxing the assistant variant would churn every match site
 pub enum EntryKind {
     User {
         text: String,
@@ -981,11 +982,11 @@ pub fn to_llm_messages(entries: &[Entry]) -> Vec<ChatMessage> {
                 if compaction.status != "completed" {
                     continue;
                 }
-                if compaction.native.is_some() {
-                    if let Some(window) = native_messages(compaction) {
-                        out.extend(window);
-                        continue;
-                    }
+                if compaction.native.is_some()
+                    && let Some(window) = native_messages(compaction)
+                {
+                    out.extend(window);
+                    continue;
                 }
                 out.push(ChatMessage::user(checkpoint_text(compaction)));
             }
@@ -1031,7 +1032,7 @@ pub fn to_llm_messages_indexed(entries: &[Entry]) -> Vec<(Option<String>, ChatMe
         let start = out.len();
         let produced = to_llm_messages(std::slice::from_ref(entry));
         for (index, message) in produced.into_iter().enumerate() {
-            out.push((Some(entry.id.clone()).filter(|_| index == 0), message));
+            out.push(((index == 0).then(|| entry.id.clone()), message));
         }
         let _ = start;
     }

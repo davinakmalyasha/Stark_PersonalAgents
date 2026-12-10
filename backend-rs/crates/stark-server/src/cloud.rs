@@ -4,7 +4,7 @@
 //! - the selected chat(s) with messages, rollouts, and upload attachments,
 //! - the portable workspace record (`id`/`rel`/`repo`/branch),
 //! - the work folder snapshot (git bundle + local patch, or a filtered tree),
-//! - workspace memory, and for group projects the `.gp` board snapshot.
+//! - for group projects the `.gp` board snapshot.
 //!
 //! Flow: `POST /api/cloud/send` records a `queued` handoff and builds/pushes it
 //! in the background. When `STARK_CLOUD_URL` + `STARK_CLOUD_TOKEN` (or the
@@ -1057,7 +1057,6 @@ struct PackageData {
     chats: Vec<(String, Value)>,
     rollouts: Vec<(String, Vec<u8>)>,
     uploads: Vec<(String, PathBuf)>,
-    memory: Option<Vec<u8>>,
     group_files: Vec<(String, PathBuf)>,
     workspace_files: Vec<(String, PathBuf)>,
     temp_dir: PathBuf,
@@ -1103,10 +1102,6 @@ fn write_package(data: PackageData, path: &Path) -> Result<BuiltPackage, String>
     for (name, source) in &data.uploads {
         total += add_file(&mut zip, name, source, options)?;
         check_package_size(total)?;
-    }
-    if let Some(memory) = &data.memory {
-        add_bytes(&mut zip, "memory.md", memory, options)?;
-        total += memory.len() as u64;
     }
     for (name, source) in &data.group_files {
         total += add_file(&mut zip, name, source, options)?;
@@ -1228,16 +1223,6 @@ async fn collect_package_data(job: &HandoffJob) -> Result<PackageData, String> {
         return Err("the selected chat has no snapshot".to_string());
     }
 
-    let memory = std::fs::read(
-        harness_root
-            .join(".deep_agents")
-            .join("memory")
-            .join(&record.id)
-            .join("MEMORY.md"),
-    )
-    .ok()
-    .filter(|bytes| !bytes.is_empty());
-
     let temp_dir = tmp_dir(harness_root, &job.id);
     let _ = std::fs::remove_dir_all(&temp_dir);
     std::fs::create_dir_all(&temp_dir).map_err(|error| error.to_string())?;
@@ -1291,7 +1276,6 @@ async fn collect_package_data(job: &HandoffJob) -> Result<PackageData, String> {
         chats,
         rollouts,
         uploads,
-        memory,
         group_files,
         workspace_files,
         temp_dir,
@@ -2569,23 +2553,6 @@ pub async fn receive_package(
             .await;
         let _ = tokio::fs::remove_dir_all(&temp).await;
         result?;
-    }
-
-    if let Ok(mut entry) = archive.by_name("memory.md") {
-        let mut bytes = Vec::new();
-        if entry.read_to_end(&mut bytes).is_ok() && !bytes.is_empty() {
-            let target = harness_root
-                .join(".deep_agents")
-                .join("memory")
-                .join(&record.id)
-                .join("MEMORY.md");
-            if force || !target.is_file() {
-                if let Some(parent) = target.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let _ = std::fs::write(&target, bytes);
-            }
-        }
     }
 
     let handoff = CloudHandoff {

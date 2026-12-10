@@ -78,34 +78,26 @@ pub fn assemble(
     entry_rows: Vec<(String, Option<Value>, bool)>,
     has_stored_cwd: bool,
 ) -> Result<Vec<Source>, String> {
-    let mut lists: Vec<Vec<Source>> = Vec::new();
     // CodeModeInstructions + CodeModeAgents land in Phase 6 (see module doc).
-    lists.push(mcp_instructions_source(input.mcp));
-    lists.push(empty_source("core/reference-guidance"));
-    lists.push(empty_source("core/machines/v2"));
-    lists.push(skill_guidance_source(input.skills));
-    lists.push(discovery_source(input.harness_root, input.workspace, true));
-    lists.push(builtins_source(
-        input.harness_root,
-        input.workspace,
-        input.cwd,
-    ));
-    lists.push(cwd_instructions_source(
-        input.workspace,
-        input.cwd,
-        has_stored_cwd,
-        true,
-    ));
-    let mut entry_lists = Vec::new();
-    for (key, value, removed) in entry_rows {
-        entry_lists.push(entry_source(&key, value, removed));
-    }
-    lists.push(entry_lists.into_iter().flatten().collect());
-    lists.push(agent_source(
-        &input.agent_id,
-        &input.agent_name,
-        input.agent_instructions.as_deref(),
-    ));
+    let entry_lists: Vec<Source> = entry_rows
+        .iter()
+        .flat_map(|(key, value, removed)| entry_source(key, value.clone(), *removed))
+        .collect();
+    let lists = vec![
+        mcp_instructions_source(input.mcp),
+        empty_source("core/reference-guidance"),
+        empty_source("core/machines/v2"),
+        skill_guidance_source(input.skills),
+        discovery_source(input.harness_root, input.workspace, true),
+        builtins_source(input.harness_root, input.workspace, input.cwd),
+        cwd_instructions_source(input.workspace, input.cwd, has_stored_cwd, true),
+        entry_lists,
+        agent_source(
+            &input.agent_id,
+            &input.agent_name,
+            input.agent_instructions.as_deref(),
+        ),
+    ];
     crate::instructions::combine(lists)
 }
 
@@ -321,7 +313,7 @@ mod tests {
         // A changed source renders a chronological update.
         let changed = vec![crate::instructions::Source::value(
             "core/date",
-            json!("Fri Dec 11 2026"),
+            json!("SOME-FIXED-DATE"),
             |v| v.as_str().map(|text| format!("Today's date: {text}")),
             |_, v| {
                 v.as_str()
@@ -332,14 +324,13 @@ mod tests {
         let updated = prepare(&store, "chat-1", &changed).await.unwrap();
         assert_eq!(
             updated.update_text.as_deref(),
-            Some("Today's date is now: Fri Dec 11 2026")
+            Some("Today's date is now: SOME-FIXED-DATE")
         );
         commit(&store, "chat-1", &updated, 5).await.unwrap();
         // Baseline still renders the epoch's original value.
         let initial_rendered2 = initial(&store, "chat-1", &changed).await.unwrap();
-        assert!(initial_rendered2[0].text.contains("2026"));
         assert!(
-            !initial_rendered2[0].text.contains("Fri Dec 11"),
+            !initial_rendered2[0].text.contains("SOME-FIXED-DATE"),
             "epoch baseline frozen: {}",
             initial_rendered2[0].text
         );

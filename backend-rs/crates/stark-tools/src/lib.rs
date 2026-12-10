@@ -13,7 +13,6 @@ mod head_tail;
 mod images;
 mod inventory;
 mod mcp;
-mod memory;
 mod patch;
 mod paths;
 mod permissions;
@@ -80,6 +79,7 @@ pub fn sandbox_prompt_line_for(workspace: &Path, access: &str) -> String {
 pub fn sandbox_status(workspace: &Path) -> String {
     SandboxProfile::from_env(workspace).prompt_line()
 }
+pub use ds_fs::instruction_dir_key;
 pub use mcp::configured_servers;
 pub use mcp::mcp_instruction_summaries;
 pub use mcp::{McpManager, ServerConfig as McpServerConfig, init as init_mcp, search_tools};
@@ -260,6 +260,23 @@ pub struct ToolContext {
     /// half-written file. Codex kills the process group of a cancelled exec
     /// (`core/src/exec.rs`); this is the same contract for Stark tools.
     pub cancel: CancellationToken,
+    /// Synthetic instruction injections discovered by file reads
+    /// (upstream `SessionInstructions.discover` publishes a durable
+    /// synthetic message). The runner drains this before the next step,
+    /// records each item to the rollout, and replays it as a user message.
+    pub synthetic_sink: Arc<Mutex<Vec<SyntheticInstruction>>>,
+    /// Directory keys whose instruction files were already injected this
+    /// session (upstream's in-flight claim set, seeded from history).
+    pub injected_instruction_dirs: Arc<Mutex<HashSet<String>>>,
+}
+
+/// One discovered instruction injection: rendered text, the durable
+/// description (`Loaded …`), and source paths.
+#[derive(Clone, Debug)]
+pub struct SyntheticInstruction {
+    pub text: String,
+    pub description: String,
+    pub paths: Vec<String>,
 }
 
 impl ToolContext {
@@ -298,7 +315,19 @@ impl ToolContext {
             worker_manager: None,
             background_hook: None,
             cancel: CancellationToken::new(),
+            synthetic_sink: Arc::new(Mutex::new(Vec::new())),
+            injected_instruction_dirs: Arc::new(Mutex::new(HashSet::new())),
         }
+    }
+
+    pub fn with_synthetic_sink(mut self, sink: Arc<Mutex<Vec<SyntheticInstruction>>>) -> Self {
+        self.synthetic_sink = sink;
+        self
+    }
+
+    pub fn with_injected_instruction_dirs(mut self, dirs: Vec<String>) -> Self {
+        self.injected_instruction_dirs = Arc::new(Mutex::new(dirs.into_iter().collect()));
+        self
     }
 
     pub fn with_checkpoint(mut self, checkpoint: Arc<Checkpoint>) -> Self {
@@ -1374,19 +1403,6 @@ pub fn read_only_denial(name: &str, args: &Value, ctx: &ToolContext) -> Option<S
                 )),
             }
         }
-        "memory" => {
-            let action = args
-                .get("action")
-                .and_then(Value::as_str)
-                .unwrap_or("index");
-            match action {
-                "remember" | "forget" | "pin" => Some(
-                    "[BLOCKED] Read-only agent cannot write memory. Use read/search instead."
-                        .to_string(),
-                ),
-                _ => None,
-            }
-        }
         "agent" => {
             let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
             match action {
@@ -1695,7 +1711,6 @@ pub async fn dispatch(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcom
         "read_pdf" => docs::read_pdf(ctx, args).await,
         "create_docx" => docs::create_docx(ctx, args).await,
         "create_xlsx" => docs::create_xlsx(ctx, args).await,
-        "memory" => memory::handle(ctx, args).await,
         "personal_os" => personal::personal_os(ctx, args).await,
         other => ToolOutcome::err_class(
             ToolErrorClass::Unknown,
@@ -1897,7 +1912,7 @@ mod tests {
 
         let general = tool_specs_for_scope("build", "general");
         let names = tool_names(&general);
-        assert_eq!(names.len(), 18);
+        assert_eq!(names.len(), 17);
         assert!(names.contains(&"shell"));
         assert!(names.contains(&"read"));
         assert!(names.contains(&"glob"));
@@ -1914,7 +1929,7 @@ mod tests {
 
         let dfd = tool_specs_for_scope("build", "dfd");
         let names = tool_names(&dfd);
-        assert_eq!(names.len(), 9);
+        assert_eq!(names.len(), 8);
         assert!(names.contains(&"workspace"));
         assert!(names.contains(&"dfd_bridge"));
         assert!(names.contains(&"create_client"));
@@ -1924,14 +1939,14 @@ mod tests {
 
         let house = tool_specs_for_scope("build", "house");
         let names = tool_names(&house);
-        assert_eq!(names.len(), 7);
+        assert_eq!(names.len(), 6);
         assert!(names.contains(&"personal_os"));
         assert!(names.contains(&"shell"));
         assert!(!names.contains(&"run_command"));
 
         let orchestrator = tool_specs_for_scope("build", "orchestrator");
         let names = tool_names(&orchestrator);
-        assert_eq!(names.len(), 16);
+        assert_eq!(names.len(), 15);
         assert!(names.contains(&"canvas_mode"));
         assert!(names.contains(&"schedule"));
         assert!(names.contains(&"create_group"));
@@ -1946,14 +1961,14 @@ mod tests {
         assert!(names.contains(&"job_cancel"));
         assert!(names.contains(&"give_note"));
         // The manager inspects only through read-only bash and coordinates.
-        for tool in ["shell", "memory", "ask_user_question"] {
+        for tool in ["shell", "ask_user_question"] {
             assert!(names.contains(&tool), "orchestrator missing {tool}");
         }
         assert!(!names.contains(&"ask_user"));
         assert!(!names.contains(&"agent"));
         assert_eq!(
             tool_names(&tool_specs_for_scope("build", "agent")).len(),
-            41
+            40
         );
     }
 
@@ -2067,7 +2082,6 @@ mod tests {
             "give_note",
             "canvas_mode",
             "shell",
-            "memory",
             "ask_user_question",
         ] {
             assert!(
@@ -2146,13 +2160,6 @@ mod tests {
                 &ctx
             )
             .is_some()
-        );
-        assert!(
-            read_only_denial("memory", &json!({"action": "remember", "text": "x"}), &ctx).is_some()
-        );
-        assert!(
-            read_only_denial("memory", &json!({"action": "read", "topic": "facts"}), &ctx)
-                .is_none()
         );
         assert!(read_only_denial("personal_os", &json!({"action": "overview"}), &ctx).is_none());
         assert!(read_only_denial("personal_os", &json!({"action": "todo_list"}), &ctx).is_none());

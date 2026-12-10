@@ -16,7 +16,7 @@ pub struct ToolMeta {
     /// Blocked at dispatch in plan mode (`PLAN_WRITE_TOOLS` semantics).
     pub plan_write: bool,
     /// Unconditionally blocked for `access == "read"` agents. Conditional
-    /// guards (bash/job/browser_act/memory/agent) stay in `lib.rs`.
+    /// guards (bash/job/browser_act/agent) stay in `lib.rs`.
     pub read_blocked: bool,
     /// Callable from inside a `execute` program. Direct-only tools
     /// (subagents, user questions, jobs, schedules, canvas, `execute` itself)
@@ -397,15 +397,6 @@ pub const INVENTORY: &[ToolMeta] = &[
         codemode: false,
         verb: "Searched tools",
         summary: "searched tools",
-    },
-    ToolMeta {
-        name: "memory",
-        plan_write: false,
-        read_blocked: false,
-        program: true,
-        codemode: true,
-        verb: "Recalled memory",
-        summary: "recalled memory",
     },
     ToolMeta {
         name: "personal_os",

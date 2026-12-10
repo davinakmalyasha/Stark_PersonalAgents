@@ -13,53 +13,34 @@ fn ink(hex: &'static str) -> rune::Color {
     rune::color::hex(hex).unwrap_or(rune::Color::BLACK)
 }
 
-/// Model context limit (`getModelContextLimit`).
-pub fn context_limit(model: &str) -> u64 {
-    let name = model.to_lowercase();
-    if name.contains("gemini-1.5-pro") || name.contains("gemini-3.5-pro") {
-        2_000_000
-    } else if name.contains("gemini")
-        || name.contains("deepseek-v4")
-        || name.contains("deepseek-flash")
-        || name.contains("deepseek-chat")
-        || name.contains("deepseek-v3")
-    {
-        1_000_000
-    } else if name.contains("claude-3") || name.contains("claude-3-5") {
-        200_000
-    } else if name.contains("reasoner")
-        || name.contains("r1")
-        || name.contains("gpt-4")
-        || name.contains("llama")
-    {
-        128_000
-    } else {
-        1_000_000
-    }
-}
-
-/// `1.2M` / `34K` (`formatCompact`).
+/// `Intl.NumberFormat` compact notation with at most one fraction digit,
+/// ported from upstream session-view `compaction::compact`: 999, 1K,
+/// 12.3K, 1.5M.
 pub fn compact(n: u64) -> String {
-    if n >= 1_000_000 {
-        format!(
-            "{:.1$}M",
-            n as f64 / 1_000_000.0,
-            if n >= 10_000_000 { 0 } else { 1 }
-        )
-    } else if n >= 1_000 {
-        format!(
-            "{:.1$}K",
-            n as f64 / 1_000.0,
-            if n >= 100_000 { 0 } else { 1 }
-        )
-    } else {
-        format!("{n}")
+    let mut v = n as f64;
+    let mut unit = 0;
+    const UNITS: [&str; 5] = ["", "K", "M", "B", "T"];
+    while unit + 1 < UNITS.len() && (v * 10.0).round() / 10.0 >= 1000.0 {
+        v /= 1000.0;
+        unit += 1;
     }
+    if unit == 0 {
+        return n.to_string();
+    }
+    let r = v;
+    let s = if r.fract() == 0.0 {
+        format!("{r:.0}")
+    } else {
+        format!("{r:.1}")
+    };
+    format!("{s}{}", UNITS[unit])
 }
 
 /// Totals card (`TokenSummary`): cost header, 4-stat grid, cache bar,
-/// context footer.
-pub fn token_summary(usage: &UsageTotals, model: &str) -> El {
+/// context footer. `context_limit` is the server-learned window for the
+/// session model (0 when unknown — the footer then omits the percentage
+/// instead of inventing one from the model name).
+pub fn token_summary(usage: &UsageTotals, limit: u64) -> El {
     let input = usage.input;
     let output = usage.output;
     let hits = usage.cache_hit;
@@ -71,7 +52,6 @@ pub fn token_summary(usage: &UsageTotals, model: &str) -> El {
     };
     let miss_ratio = if input > 0 { 100.0 - hit_ratio } else { 0.0 };
     let max_ctx = usage.calls.iter().map(|c| c.input).max().unwrap_or(0);
-    let limit = context_limit(model);
     let ctx_pct: f32 = if limit > 0 {
         (max_ctx as f32 / limit as f32) * 100.0
     } else {
@@ -251,10 +231,14 @@ pub fn token_summary(usage: &UsageTotals, model: &str) -> El {
                 .items_center()
                 .gap(10.0)
                 .child(
-                    text(format!(
-                        "Peak context {max_ctx} / {} ({ctx_pct:.1}%)",
-                        compact(limit)
-                    ))
+                    text(if limit > 0 {
+                        format!(
+                            "Peak context {max_ctx} / {} ({ctx_pct:.1}%)",
+                            compact(limit)
+                        )
+                    } else {
+                        format!("Peak context {max_ctx}")
+                    })
                     .grow(1.0)
                     .font(rune::tok::TextStyle::new(11.0, 400.0))
                     .color(ink("#71717a")),
@@ -406,7 +390,7 @@ pub fn call_list(calls: &[UsageCall]) -> El {
 }
 
 /// Stats body (`TokenStats`): empty state or summary + calls.
-pub fn token_stats(usage: &UsageTotals, model: &str) -> El {
+pub fn token_stats(usage: &UsageTotals, context_limit: u64) -> El {
     if usage.calls.is_empty() {
         return col()
             .key("stats-empty")
@@ -433,14 +417,14 @@ pub fn token_stats(usage: &UsageTotals, model: &str) -> El {
         .key("stats-body")
         .w_full()
         .gap(16.0)
-        .child(token_summary(usage, model))
+        .child(token_summary(usage, context_limit))
         .child(call_list(&usage.calls))
 }
 
 /// Stats modal (`TokenStatsModal`): Usage head + body, per thread.
 pub fn stats_sheet<S: 'static>(
     usage: &UsageTotals,
-    model: &str,
+    context_limit: u64,
     on_close: std::rc::Rc<dyn Fn(&mut S)>,
 ) -> El {
     rune::el()
@@ -521,7 +505,7 @@ pub fn stats_sheet<S: 'static>(
                                 }),
                         ),
                 )
-                .child(token_stats(usage, model)),
+                .child(token_stats(usage, context_limit)),
         )
 }
 
@@ -530,17 +514,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn context_limits_match_reference() {
-        assert_eq!(context_limit("deepseek-v4.1-flash"), 1_000_000);
-        assert_eq!(context_limit("claude-3-5-sonnet"), 200_000);
-        assert_eq!(context_limit("gpt-4o"), 128_000);
-        assert_eq!(context_limit("mystery"), 1_000_000);
-    }
-
-    #[test]
     fn compact_shapes() {
         assert_eq!(compact(999), "999");
+        assert_eq!(compact(1000), "1K");
         assert_eq!(compact(1500), "1.5K");
+        assert_eq!(compact(12_300), "12.3K");
+        assert_eq!(compact(1_000_000), "1M");
         assert_eq!(compact(2_500_000), "2.5M");
     }
 
@@ -549,7 +528,6 @@ mod tests {
         use rune::{Env, Runtime};
         struct T {
             usage: UsageTotals,
-            model: String,
             open: bool,
         }
         fn view(s: &T, _: &mut rune::Cx<T>) -> rune::El {
@@ -560,7 +538,7 @@ mod tests {
                 .child(if s.open {
                     stats_sheet::<T>(
                         &s.usage,
-                        &s.model,
+                        1_000_000,
                         std::rc::Rc::new(|s: &mut T| {
                             s.open = false;
                         }),
@@ -588,11 +566,7 @@ mod tests {
             at: "2026-11-09T14:44:00Z".to_string(),
         });
         let mut rt = Runtime::new(
-            T {
-                usage,
-                model: "deepseek-v4.1-flash".to_string(),
-                open: true,
-            },
+            T { usage, open: true },
             view,
             (900.0, 700.0),
             Env::new(true, 1.0),

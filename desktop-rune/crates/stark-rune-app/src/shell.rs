@@ -1681,9 +1681,15 @@ fn active_chat_sheets(s: &ShellState) -> Vec<El> {
         ));
     }
     if t.stats_open {
+        let context_limit = t
+            .models
+            .iter()
+            .find(|model| model.id == t.model)
+            .map(|model| model.context)
+            .unwrap_or(0);
         sheets.push(crate::token_stats::stats_sheet::<ShellState>(
             &t.usage,
-            &t.model,
+            context_limit,
             std::rc::Rc::new(move |s: &mut ShellState| {
                 s.thread_mut(Thread::Open).stats_open = false;
             }),

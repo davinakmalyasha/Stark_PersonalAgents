@@ -1,7 +1,7 @@
 {
   "contract_version": 10,
   "source": "DeepSeek Harness standard core (f3803c9) + Codex multi-agent v2 (79be2e2); Developer Pi-simplified v3 surface; workspace registry v4",
-  "tool_count": 44,
+  "tool_count": 41,
   "tools": [
     {
       "name": "shell",
@@ -724,62 +724,6 @@
         "mode"
       ],
       "doc": "set_screen_share(mode) — Live screen sharing: on / off / continuous (continuous refreshes every few seconds for near-real-time look_at_screen)."
-    },
-    {
-      "name": "update_feature",
-      "description": "Add or update a feature entry in long-term project memory (features.md) after a feature is implemented. file_refs is a list of {\"path\", \"lines\", \"purpose\"} objects.",
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "name": {
-            "type": "string",
-            "description": "Feature name, e.g. 'User Profile Page'."
-          },
-          "description": {
-            "type": "string",
-            "description": "Short description of the feature."
-          },
-          "file_refs": {
-            "type": "array",
-            "description": "List of {\"path\", \"lines\", \"purpose\"} file references."
-          }
-        },
-        "required": [
-          "name"
-        ]
-      },
-      "exposed": false,
-      "required": [
-        "name"
-      ],
-      "doc": null
-    },
-    {
-      "name": "update_project_meta",
-      "description": "Add/update a project metadata section in long-term memory (project.md). Only these keys are allowed: Tech Stack, Frontend, Database, Testing, Architecture, Project Type, Goals.",
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "key": {
-            "type": "string",
-            "description": "Metadata key (Tech Stack, Frontend, Database, Testing, Architecture, Project Type, Goals)."
-          },
-          "value": {
-            "type": "string",
-            "description": "Metadata value."
-          }
-        },
-        "required": [
-          "key",
-          "value"
-        ]
-      },
-      "exposed": false,
-      "required": [
-        "key",
-        "value"
-      ],
-      "doc": null
     },
     {
       "name": "workspace",
@@ -1826,77 +1770,6 @@
       "doc": "agent(action, kind?, agent?, task?, title?, workspace_id?, workspace_path?, agent_id?, message?, quiet?, wait_seconds?) — Durable spawn/list/status/send/report for orchestrator → workspace → subagent."
     },
     {
-      "name": "memory",
-      "description": "Read or update durable workspace memory. The compact MEMORY.md index is injected at run start; use this tool to read topic details, search entries, or explicitly remember/forget/pin a note.",
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "action": {
-            "type": "string",
-            "enum": [
-              "index",
-              "summary",
-              "list",
-              "read",
-              "search",
-              "remember",
-              "forget",
-              "pin",
-              "status"
-            ],
-            "default": "index"
-          },
-          "topic": {
-            "type": "string",
-            "description": "Topic name, e.g. decisions, facts, commands, pitfalls, preferences, tasks, notes."
-          },
-          "query": {
-            "type": "string",
-            "description": "Search text for action=search."
-          },
-          "text": {
-            "type": "string",
-            "description": "Memory text for action=remember."
-          },
-          "kind": {
-            "type": "string",
-            "enum": [
-              "decision",
-              "fact",
-              "command",
-              "pitfall",
-              "preference",
-              "task",
-              "note"
-            ]
-          },
-          "entry_id": {
-            "type": "string",
-            "description": "Entry id for forget/pin."
-          },
-          "pinned": {
-            "type": "boolean",
-            "default": true,
-            "description": "Pin or unpin an entry."
-          },
-          "scope": {
-            "type": "string",
-            "enum": [
-              "user",
-              "project",
-              "session"
-            ],
-            "default": "project",
-            "description": "Memory tier: user (global across workspaces), project (current workspace, default), or session (this chat only)."
-          }
-        },
-        "required": []
-      },
-      "exposed": true,
-      "required": [],
-      "doc": "memory(action?, topic?, query?, text?, kind?, entry_id?, pinned?) — Read/search durable workspace memory or add/forget/pin notes."
-    },
-    {
       "name": "tool_search",
       "description": "Search MCP tools by keyword and enable them for the next request. Use this when a task needs a capability missing from the current tool list (for example GitHub, Supabase, browser automation, or deployment). Returns the matching tool schemas; call them by their full mcp__server__tool name afterwards.",
       "parameters": {
@@ -1956,7 +1829,6 @@
       "look_at_screen",
       "set_screen_share",
       "agent",
-      "memory",
       "skill",
       "tool_search",
       "personal_os"
@@ -1967,7 +1839,6 @@
       "ask_user_question",
       "update_plan",
       "agent",
-      "memory",
       "personal_os"
     ],
     "dfd": [
@@ -1978,8 +1849,7 @@
       "ask_user_question",
       "update_plan",
       "files_changed",
-      "agent",
-      "memory"
+      "agent"
     ],
     "orchestrator": [
       "workspace",
@@ -1995,7 +1865,6 @@
       "schedule",
       "give_note",
       "canvas_mode",
-      "memory",
       "ask_user_question",
       "shell"
     ],
@@ -2005,15 +1874,13 @@
       "edit",
       "glob",
       "grep",
-      "update_plan",
-      "memory"
+      "update_plan"
     ],
     "explore": [
       "read",
       "glob",
       "grep",
-      "shell",
-      "memory"
+      "shell"
     ],
     "ui": [
       "browser_act",
@@ -2024,13 +1891,10 @@
       "edit",
       "ask_user_question",
       "update_plan",
-      "agent",
-      "memory"
+      "agent"
     ]
   },
   "missing_docs": [
-    "update_feature",
-    "update_project_meta",
     "files_changed"
   ],
   "orphan_docs": [

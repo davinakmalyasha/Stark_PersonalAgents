@@ -63,6 +63,8 @@ pub struct JobInfo {
     pub mode: String,
     /// Launched under full Code Mode (the only mode a handoff saves).
     pub full: bool,
+    /// Launched with the codemode-agents extension.
+    pub agents: bool,
     pub allowed_tools: Option<Vec<String>>,
     pub mcp_servers: Option<Vec<String>>,
     /// A handoff saved this run's snapshot; the next server resumes it.
@@ -84,6 +86,7 @@ impl Default for JobInfo {
             access: String::new(),
             mode: String::new(),
             full: false,
+            agents: false,
             allowed_tools: None,
             mcp_servers: None,
             snapshot: false,
@@ -100,6 +103,7 @@ pub struct JobMeta {
     pub access: String,
     pub mode: String,
     pub full: bool,
+    pub agents: bool,
     pub allowed_tools: Option<Vec<String>>,
     pub mcp_servers: Option<Vec<String>>,
 }
@@ -252,6 +256,9 @@ fn write_job(
         if info.full {
             object.insert("full".to_string(), json!(true));
         }
+        if info.agents {
+            object.insert("agents".to_string(), json!(true));
+        }
         if let Some(tools) = &info.allowed_tools {
             object.insert("allowed_tools".to_string(), json!(tools));
         }
@@ -311,6 +318,7 @@ fn job_info_from(id: &str, stored: &Value) -> JobInfo {
         access: strings("access"),
         mode: strings("mode"),
         full: stored.get("full").and_then(Value::as_bool).unwrap_or(false),
+        agents: stored.get("agents").and_then(Value::as_bool).unwrap_or(false),
         allowed_tools: string_list("allowed_tools"),
         mcp_servers: string_list("mcp_servers"),
         snapshot: stored
@@ -376,6 +384,7 @@ impl JobManager {
                     access: meta.access,
                     mode: meta.mode,
                     full: meta.full,
+                    agents: meta.agents,
                     allowed_tools: meta.allowed_tools,
                     mcp_servers: meta.mcp_servers,
                     snapshot: false,

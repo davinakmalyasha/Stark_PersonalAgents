@@ -320,7 +320,101 @@ impl RunContext {
 /// Flips true when the agents extension lands; until then `agent()`/`llm()`
 /// stay out of the mode even when the flag resolves on.
 fn codemode_agents_implemented() -> bool {
-    false
+    true
+}
+
+/// Snapshot of the run context the Code Mode agents hook executes under
+/// (spawn/message/wait resolve the parent agent from this chat).
+struct CodemodeAgentsContext {
+    group: Option<crate::groups::GroupRunContext>,
+    chat_id: String,
+    workspace_id: String,
+    workspace: std::path::PathBuf,
+    role: Option<String>,
+    scope: String,
+    depth: u32,
+    file_access: FileAccess,
+    model: String,
+    temperature: f64,
+    images: Vec<stark_providers::ImagePart>,
+    provider: stark_providers::Provider,
+    store: ChatStore,
+    questions: Arc<QuestionBroker>,
+    tx: broadcast::Sender<ServerEvent>,
+    latest: Arc<Mutex<Option<AppState>>>,
+    steering: Arc<Mutex<VecDeque<RunInput>>>,
+    follow_up: Arc<Mutex<VecDeque<RunInput>>>,
+    checkpoint: Option<Arc<Checkpoint>>,
+    cancel: CancellationToken,
+    config: Option<Arc<stark_config::EffectiveAgent>>,
+    on_job_done: Option<JobDoneHook>,
+}
+
+impl CodemodeAgentsContext {
+    fn from_run(ctx: &RunContext) -> Self {
+        Self {
+            group: ctx.group.clone(),
+            chat_id: ctx.chat_id.clone(),
+            workspace_id: ctx.workspace_id.clone(),
+            workspace: ctx.workspace.clone(),
+            role: ctx.role.clone(),
+            scope: ctx.scope.clone(),
+            depth: ctx.depth,
+            file_access: ctx.file_access,
+            model: ctx.model.clone(),
+            temperature: ctx.temperature,
+            images: ctx.images.clone(),
+            provider: ctx.provider.clone(),
+            store: ctx.store.clone(),
+            questions: ctx.questions.clone(),
+            tx: ctx.tx.clone(),
+            latest: ctx.latest.clone(),
+            steering: ctx.steering.clone(),
+            follow_up: ctx.follow_up.clone(),
+            checkpoint: ctx.checkpoint.clone(),
+            cancel: ctx.cancel.clone(),
+            config: ctx.config.clone(),
+            on_job_done: ctx.on_job_done.clone(),
+        }
+    }
+
+    fn run_context(&self) -> RunContext {
+        RunContext {
+            group: self.group.clone(),
+            chat_id: self.chat_id.clone(),
+            workspace_id: self.workspace_id.clone(),
+            workspace: self.workspace.clone(),
+            role: self.role.clone(),
+            scope: self.scope.clone(),
+            depth: self.depth,
+            file_access: self.file_access,
+            model: self.model.clone(),
+            temperature: self.temperature,
+            images: self.images.clone(),
+            provider: self.provider.clone(),
+            store: self.store.clone(),
+            questions: self.questions.clone(),
+            tx: self.tx.clone(),
+            latest: self.latest.clone(),
+            steering: self.steering.clone(),
+            follow_up: self.follow_up.clone(),
+            checkpoint: self.checkpoint.clone(),
+            cancel: self.cancel.clone(),
+            config: self.config.clone(),
+            on_job_done: self.on_job_done.clone(),
+        }
+    }
+
+    fn hook(self: &Arc<Self>) -> stark_tools::CodemodeAgentsHook {
+        let snapshot = self.clone();
+        Arc::new(move |name: String, args: Value| {
+            let snapshot = snapshot.clone();
+            Box::pin(async move {
+                let ctx = snapshot.run_context();
+                crate::agent_tools::codemode_agents_call(&ctx, &name, &args).await
+            })
+        })
+    }
 }
 
 /// Upstream `context.ts select` mode construction: `full` needs the
@@ -451,6 +545,19 @@ async fn prepare_instructions(
     } else {
         None
     };
+    let codemode_agents_guide = if codemode_mode.agents {
+        let can_spawn = ctx.config.as_ref().is_some_and(|config| config.can_spawn);
+        Some(
+            if can_spawn {
+                stark_tools::codemode_instructions::AGENTS_GUIDE
+            } else {
+                stark_tools::codemode_instructions::LLM_ONLY_GUIDE
+            }
+            .to_string(),
+        )
+    } else {
+        None
+    };
     let input = crate::context::SelectInput {
         harness_root: ctx.store.harness_root(),
         workspace: &ctx.workspace,
@@ -458,7 +565,7 @@ async fn prepare_instructions(
         skills,
         mcp,
         codemode,
-        codemode_agents_guide: None,
+        codemode_agents_guide,
         agent_id: ctx.scope.clone(),
         agent_name: display,
         agent_instructions,
@@ -607,7 +714,18 @@ pub async fn preview_system_prompt(
             skills,
             mcp,
             codemode,
-            codemode_agents_guide: None,
+            codemode_agents_guide: if codemode_mode.agents {
+                Some(
+                    if agent.can_spawn {
+                        stark_tools::codemode_instructions::AGENTS_GUIDE
+                    } else {
+                        stark_tools::codemode_instructions::LLM_ONLY_GUIDE
+                    }
+                    .to_string(),
+                )
+            } else {
+                None
+            },
             agent_id: agent.key.clone(),
             agent_name: agent.display.clone(),
             agent_instructions: instructions_text,
@@ -1122,6 +1240,13 @@ async fn run_agent_inner(
     .with_scope(ctx.scope.clone())
     .with_access(ctx.file_access.as_str())
     .with_codemode(codemode_mode, codemode_available)
+    .with_codemode_agents_hook(if codemode_mode.agents {
+        Some(
+            Arc::new(CodemodeAgentsContext::from_run(&ctx)).hook()
+        )
+    } else {
+        None
+    })
     .with_mode(mode.clone())
     .with_depth(ctx.depth)
     .with_allowed_tools(ctx.config.as_ref().and_then(|config| config.tools.clone()))

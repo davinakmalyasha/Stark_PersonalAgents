@@ -34,6 +34,7 @@ import {
 } from "./opencode/run.ts"
 import { makeFetch } from "./opencode/fetch.ts"
 import { makeBun } from "./opencode/bun.ts"
+import { makeAgents } from "./opencode/agents.ts"
 import { extension as pathExtension } from "./opencode/path.ts"
 import { HostCallError } from "./opencode/host.ts"
 
@@ -98,6 +99,7 @@ const callHost = async (run: RunShape, name: string, args: unknown[]): Promise<u
 
 const bun = makeBun(callHost)
 const fetchExtension = makeFetch(callHost, bun)
+const agentsExt = makeAgents(callHost)
 
 const extensionDisplay = (
   extension: string,
@@ -113,10 +115,22 @@ const extensionDisplay = (
     return { tool: "fetch", input: { method, url: String(input) } }
   }
   if (extension === "bun") return { tool: "Bun", input: bun.display(name, args) }
+  if (extension === "agents") {
+    const shown = agentsExt.display(name, args)
+    return { tool: name, input: shown }
+  }
   return undefined
 }
 
-const extensions = [fetchExtension, pathExtension, bun.extension] as const
+const extensions = [fetchExtension, pathExtension, bun.extension, agentsExt.extension] as const
+
+// Upstream `runExtensions(mode)`: fetch always; path/Bun only in full mode;
+// the agents extension only when the session's mode has it.
+const runExtensions = (full: boolean, agents: boolean) => [
+  fetchExtension,
+  ...(full ? [pathExtension, bun.extension] : []),
+  ...(agents ? [agentsExt.extension] : []),
+]
 
 setProgressSink((run) => {
   const files = run.diffs.files()
@@ -252,6 +266,7 @@ async function runProgram(
       files: run.diffs.files(),
     }
   } finally {
+    await agentsExt.closeRunHandles(run).catch(() => {})
     liveRuns.delete(runId)
   }
 }
@@ -270,7 +285,7 @@ async function runExecute(params: ExecuteParams): Promise<ExecuteResult> {
     params.inputs ? { inputs: params.inputs } : undefined,
     {
       runId: params.runId,
-      ...(params.full ? {} : { extensions: [fetchExtension] }),
+      extensions: runExtensions(params.full, params.agents === true),
     } as never,
   )
   return runProgram(program, run, params.runId, params.collision)
@@ -286,7 +301,7 @@ async function runResume(params: ResumeParams): Promise<ExecuteResult> {
   const bytes = new Uint8Array(Buffer.from(params.stateBase64, "base64"))
   const program = rt.resume(bytes, {
     runId: params.runId,
-    ...(params.full ? {} : { extensions: [fetchExtension] }),
+    extensions: runExtensions(params.full, params.agents === true),
   } as never)
   return runProgram(program, run, params.runId)
 }

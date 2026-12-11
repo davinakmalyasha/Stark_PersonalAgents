@@ -662,8 +662,31 @@ mod api_path_tests {
     }
 }
 
+/// Code Mode agents host calls (`agent()`/`agent.start()`/`llm()`):
+/// stark-core's hook implements them over subagents + the provider.
+/// A `LIMIT:`-prefixed hook error is a usage/rate limit (upstream
+/// `CallError.limit`), which stops the run starting more calls.
+async fn agents_call(host: &RunHost, name: &str, args: &[Value]) -> Result<Value, HostError> {
+    let Some(hook) = &host.ctx.codemode_agents_hook else {
+        return Err(HostError::message(
+            "agent() and llm() are not available in this session.",
+        ));
+    };
+    let value = json!(args);
+    match hook(name.to_string(), value).await {
+        Ok(value) => Ok(value),
+        Err(error) => match error.strip_prefix("LIMIT:") {
+            Some(message) => Err(HostError::coded("limit", message.to_string())),
+            None => Err(HostError::message(error)),
+        },
+    }
+}
+
 pub async fn handle(host: &RunHost, name: &str, args: &[Value]) -> Result<Value, HostError> {
     match name {
+        "agent_start" | "agent_wait" | "agent_cancel" | "agent_worker_start"
+        | "agent_worker_ask" | "agent_worker_jobs" | "agent_worker_stop"
+        | "agent_worker_close" | "llm_call" => agents_call(host, name, args).await,
         "api_fetch" => api_fetch(host, args).await,
         "file_open" => file_open(host, args).await,
         "file_target" => file_target(host, args).await,

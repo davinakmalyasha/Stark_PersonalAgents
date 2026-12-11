@@ -70,6 +70,8 @@ pub struct SuspendedRun {
 pub struct ExecuteRequest {
     pub code: String,
     pub full: bool,
+    /// OpenCode `codemode_agents`: agent()/llm() globals in this run.
+    pub agents: bool,
     pub inputs: Option<std::collections::BTreeMap<String, String>>,
     /// `(line, opener)` of a program line equal to a block tag, 1-based.
     pub collision: Option<(usize, usize)>,
@@ -669,6 +671,7 @@ impl WorkerManager {
             "runId": run_id,
             "cwd": ctx.current_dir().to_string_lossy(),
             "full": request.full,
+            "agents": request.agents,
             "tools": tool_defs_json(tools),
         });
         if let Some(inputs) = &request.inputs {
@@ -827,6 +830,7 @@ impl WorkerManager {
             "runId": run_id,
             "cwd": ctx.current_dir().to_string_lossy(),
             "full": ctx.codemode_full(),
+            "agents": ctx.codemode.agents,
             "tools": tool_defs_json(tools),
             "stateBase64": suspended.state_base64,
             "rows": suspended.rows,

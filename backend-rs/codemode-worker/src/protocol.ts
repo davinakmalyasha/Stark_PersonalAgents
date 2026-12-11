@@ -51,6 +51,8 @@ export interface ExecuteParams {
   cwd: string
   /** OpenCode `full_codemode`: fetch + path + Bun extensions. */
   full: boolean
+  /** OpenCode `codemode_agents`: agent()/agent.start()/llm() globals. */
+  agents?: boolean
   /**
    * Input-block texts parsed host-side, exposed to the program as
    * `inputs.<name>`. Absent when the program has no blocks, so such a
@@ -136,6 +138,8 @@ export interface ResumeParams {
   cwd: string
   /** OpenCode `full_codemode` extensions for the resumed run. */
   full: boolean
+  /** OpenCode `codemode_agents` for the resumed run. */
+  agents?: boolean
   tools?: StarkToolDef[]
   /** Suspended program state (`toBytes`), base64. */
   stateBase64: string

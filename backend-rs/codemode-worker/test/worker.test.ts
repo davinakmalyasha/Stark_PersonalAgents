@@ -909,6 +909,79 @@ describe("codemode-worker", () => {
     }
   })
 
+  test("agent() and llm() round-trip through the agents host hooks", async () => {
+    const peer = new Peer()
+    try {
+      const seen: string[] = []
+      peer.extensionHandler = (params) => {
+        const name = String(params["name"])
+        seen.push(name)
+        if (name === "agent_start") return { ok: true, value: { childSessionID: "child-1", childAgentID: "a1" } }
+        if (name === "agent_wait") return { ok: true, value: "child result" }
+        if (name === "llm_call") return { ok: true, value: "{\"spam\":true}" }
+        return { ok: true, value: null }
+      }
+      await peer.request("initialize", { tools: TOOLS })
+      const run = (code: string, runId: string) =>
+        peer.request("execute", { code, runId, cwd: process.cwd(), full: true, agents: true })
+
+      const agent = (await run(
+        "return await agent('do the thing', { label: 'x' });",
+        "run_agent",
+      )) as { result: { ok: boolean; text: string } }
+      expect(agent.result.ok).toBe(true)
+      expect(agent.result.text).toBe("child result")
+
+      const llm = (await run(
+        "return await llm('is this spam?', { schema: { type: 'object', properties: { spam: { type: 'boolean' } }, required: ['spam'] } });",
+        "run_llm",
+      )) as { result: { ok: boolean; text: string } }
+      expect(llm.result.ok).toBe(true)
+      expect(llm.result.text).toBe(JSON.stringify({ spam: true }))
+
+      expect(seen).toContain("agent_start")
+      expect(seen).toContain("agent_wait")
+      expect(seen).toContain("llm_call")
+    } finally {
+      await peer.close()
+    }
+  })
+
+  test("agents parse errors match upstream texts and limits gate later calls", async () => {
+    const peer = new Peer()
+    try {
+      peer.extensionHandler = () => ({ ok: true, value: "ok" })
+      await peer.request("initialize", { tools: TOOLS })
+      const run = (code: string, runId: string) =>
+        peer.request("execute", { code, runId, cwd: process.cwd(), full: true, agents: true })
+
+      const empty = (await run("return await llm('');", "run_llm_empty")) as {
+        result: { ok: boolean; text: string }
+      }
+      expect(empty.result.ok).toBe(false)
+      expect(empty.result.text).toContain("llm(prompt, options?) needs a non-empty prompt string.")
+
+      const badOption = (await run("return await llm('x', { nope: 1 });", "run_llm_badopt")) as {
+        result: { ok: boolean; text: string }
+      }
+      expect(badOption.result.ok).toBe(false)
+      expect(badOption.result.text).toContain("llm() options are invalid (valid options: model, system, label, schema, retries)")
+
+      peer.extensionHandler = (params) =>
+        String(params["name"]) === "llm_call"
+          ? { ok: false, error: { message: "quota exceeded", code: "limit" } }
+          : { ok: true, value: null }
+      const gated = (await run(
+        "try { await llm('first'); } catch (e) { /* recorded */ } try { await llm('second'); return 'unreachable'; } catch (e) { return e.message; }",
+        "run_llm_limit",
+      )) as { result: { ok: boolean; text: string } }
+      expect(gated.result.ok).toBe(true)
+      expect(gated.result.text).toContain("was not started: an earlier call hit a limit (quota exceeded)")
+    } finally {
+      await peer.close()
+    }
+  })
+
   test("parse errors gain the input-block collision hint", async () => {
     const peer = new Peer()
     try {

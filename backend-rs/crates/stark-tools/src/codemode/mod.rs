@@ -358,6 +358,7 @@ pub async fn handle(ctx: &ToolContext, args: &Value) -> ToolOutcome {
     let request = worker::ExecuteRequest {
         code: parsed.code,
         full,
+        agents: ctx.codemode.agents,
         inputs: parsed.inputs,
         collision: parsed.collision,
     };
@@ -616,6 +617,7 @@ fn job_meta(ctx: &ToolContext, full: bool) -> jobs::JobMeta {
         access: ctx.access.clone(),
         mode: ctx.mode.clone(),
         full,
+        agents: ctx.codemode.agents,
         allowed_tools: names(&ctx.allowed_tools),
         mcp_servers: names(&ctx.mcp_servers),
     }
@@ -695,7 +697,7 @@ pub async fn resume_code_mode_job(
     .with_codemode(
         crate::Mode {
             full: job.full,
-            agents: false,
+            agents: job.agents,
             repl: false,
             subagent: false,
         },

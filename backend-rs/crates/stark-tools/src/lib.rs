@@ -126,6 +126,16 @@ pub struct Mode {
 /// (`<background-result kind="codemode" ...>`). Stark-core wires the run's
 /// `on_job_done` hook here; the worker never blocks on it.
 pub type BackgroundHook = Arc<dyn Fn(String) + Send + Sync>;
+
+/// Host implementation for Code Mode `agent()`/`agent.start()`/`llm()`
+/// (upstream `CodeModeAgents.Implementation`): stark-core wires its
+/// subagent machinery + provider here. Errors prefixed `LIMIT:` mark a
+/// usage/rate limit (upstream `CallError.limit`).
+pub type CodemodeAgentsHook = Arc<
+    dyn Fn(String, serde_json::Value) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<serde_json::Value, String>> + Send>>
+        + Send
+        + Sync,
+>;
 pub type AuditHook = Arc<dyn Fn(&str, &str, serde_json::Value) + Send + Sync>;
 
 /// One in-process API call for Code Mode `opencode://` fetch (upstream
@@ -273,6 +283,9 @@ pub struct ToolContext {
     /// Receives a finished background `execute` script as a follow-up message.
     /// Set from the run's `on_job_done` hook; `None` in tests drops it.
     pub background_hook: Option<BackgroundHook>,
+    /// Code Mode agents host implementation; `None` means agent()/llm()
+    /// are unavailable in this session (upstream no registration).
+    pub codemode_agents_hook: Option<CodemodeAgentsHook>,
     /// Cancels cancel-safe tools when the user stops the run. Tools that
     /// mutate files are deliberately not wrapped: Stop must never leave a
     /// half-written file. Codex kills the process group of a cancelled exec
@@ -332,6 +345,7 @@ impl ToolContext {
             audit_hook: None,
             worker_manager: None,
             background_hook: None,
+            codemode_agents_hook: None,
             cancel: CancellationToken::new(),
             synthetic_sink: Arc::new(Mutex::new(Vec::new())),
             injected_instruction_dirs: Arc::new(Mutex::new(HashSet::new())),
@@ -526,6 +540,11 @@ impl ToolContext {
 
     pub fn with_background_hook(mut self, hook: Option<BackgroundHook>) -> Self {
         self.background_hook = hook;
+        self
+    }
+
+    pub fn with_codemode_agents_hook(mut self, hook: Option<CodemodeAgentsHook>) -> Self {
+        self.codemode_agents_hook = hook;
         self
     }
 
@@ -2989,6 +3008,7 @@ There is no \"read\" tool"
                 &codemode::worker::ExecuteRequest {
                     code: "return await tools.read({ file_path: 'a.txt' });".to_string(),
                     full: false,
+                    agents: false,
                     inputs: None,
                     collision: None,
                 },

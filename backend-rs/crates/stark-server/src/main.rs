@@ -9897,10 +9897,7 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let line = |item: Value| {
             let mut object = serde_json::Map::new();
-            object.insert(
-                "timestamp".to_string(),
-                json!("2026-12-12T00:00:00.000Z"),
-            );
+            object.insert("timestamp".to_string(), json!("2026-12-12T00:00:00.000Z"));
             object.insert("ordinal".to_string(), json!(1));
             object.extend(item.as_object().cloned().unwrap_or_default());
             serde_json::to_string(&Value::Object(object)).unwrap()

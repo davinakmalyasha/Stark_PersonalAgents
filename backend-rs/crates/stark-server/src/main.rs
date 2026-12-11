@@ -9890,21 +9890,46 @@ mod tests {
 
     #[tokio::test]
     async fn state_hydration_includes_a_persisted_plan() {
+        // Stateless todowrite: hydration reads the latest recorded call
+        // from the chat rollout.
         let dir = tempfile::tempdir().unwrap();
-        let tasks = dir.path().join(".deep_agents").join("tasks");
-        std::fs::create_dir_all(&tasks).unwrap();
-        std::fs::write(
-            tasks.join("task_chat-1.json"),
-            serde_json::to_string(&json!({
-                "plan": {"agent": [{"step": "inspect", "status": "in_progress"}]}
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+        let path = stark_store::rollout::new_rollout_path(dir.path(), "chat-1");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let line = |item: Value| {
+            let mut object = serde_json::Map::new();
+            object.insert(
+                "timestamp".to_string(),
+                json!("2026-12-12T00:00:00.000Z"),
+            );
+            object.insert("ordinal".to_string(), json!(1));
+            object.extend(item.as_object().cloned().unwrap_or_default());
+            serde_json::to_string(&Value::Object(object)).unwrap()
+        };
+        let call = line(json!({
+            "type": "response_item",
+            "payload": {
+                "type": "function_call",
+                "call_id": "c1",
+                "name": "todowrite",
+                "arguments": "{\"todos\":[{\"content\":\"inspect\",\"status\":\"in_progress\"}]}",
+            },
+        }));
+        let output = line(json!({
+            "type": "response_item",
+            "payload": {
+                "type": "function_call_output",
+                "call_id": "c1",
+                "name": "todowrite",
+                "output": "Todos updated: 0/1 completed, 1 in progress",
+                "is_error": false,
+            },
+        }));
+        std::fs::write(&path, format!("{call}\n{output}\n")).unwrap();
 
         let mut value = json!({});
         hydrate_plan(dir.path(), &mut value, Some("chat-1")).await;
-        assert_eq!(value["plan"]["agent"][0]["step"], "inspect");
+        assert_eq!(value["plan"]["todo"][0]["step"], "inspect");
+        assert_eq!(value["plan"]["todo"][0]["status"], "in_progress");
     }
 
     #[tokio::test]

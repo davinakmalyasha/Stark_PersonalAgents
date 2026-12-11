@@ -821,9 +821,7 @@ mod tests {
         let cleanup = |dir: &std::path::Path| {
             let _ = std::fs::remove_dir_all(dir);
         };
-        if !stark_sandbox::appcontainer::would_enforce(
-            &stark_sandbox::for_workspace(&dir),
-        ) {
+        if !stark_sandbox::appcontainer::would_enforce(&stark_sandbox::for_workspace(&dir)) {
             eprintln!("skipping AppContainer shell test: backend unavailable");
             cleanup(&dir);
             return;
@@ -837,9 +835,7 @@ mod tests {
 
         let cancel = CancellationToken::new();
         let ctx = context(&dir).with_cancel(cancel.clone());
-        let task = tokio::spawn(async move {
-            shell(&ctx, &json!({"command": "sleep 30"})).await
-        });
+        let task = tokio::spawn(async move { shell(&ctx, &json!({"command": "sleep 30"})).await });
         tokio::time::sleep(std::time::Duration::from_millis(700)).await;
         cancel.cancel();
         let outcome = tokio::time::timeout(std::time::Duration::from_secs(15), task)

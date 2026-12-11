@@ -929,8 +929,10 @@ describe("codemode-worker", () => {
       peer.extensionHandler = (params) => {
         const name = String(params["name"])
         seen.push(name)
-        if (name === "agent_start") return { ok: true, value: { childSessionID: "child-1", childAgentID: "a1" } }
-        if (name === "agent_wait") return { ok: true, value: "child result" }
+        if (name === "agent_start") return { ok: true, value: { childSessionID: "child-1" } }
+        if (name === "agent_resume") return { ok: true, value: { text: "child result" } }
+        if (name === "agent_history") return { ok: true, value: { userTexts: [], onlyAck: false } }
+        if (name === "agent_recorded") return { ok: true, value: [] }
         if (name === "llm_call") return { ok: true, value: "{\"spam\":true}" }
         return { ok: true, value: null }
       }
@@ -953,8 +955,103 @@ describe("codemode-worker", () => {
       expect(llm.result.text).toBe(JSON.stringify({ spam: true }))
 
       expect(seen).toContain("agent_start")
-      expect(seen).toContain("agent_wait")
+      expect(seen).toContain("agent_resume")
+      expect(seen).toContain("agent_close")
       expect(seen).toContain("llm_call")
+    } finally {
+      await peer.close()
+    }
+  })
+
+  test("agent() with a schema returns the recorded structured_output after one reminder", async () => {
+    const peer = new Peer()
+    try {
+      let recordedCalls = 0
+      const prompted: string[] = []
+      peer.extensionHandler = (params) => {
+        const name = String(params["name"])
+        const args = params["args"] as unknown[]
+        if (name === "agent_start") return { ok: true, value: { childSessionID: "child-1" } }
+        if (name === "agent_resume") return { ok: true, value: { text: "plain text answer" } }
+        if (name === "agent_recorded") {
+          recordedCalls++
+          return { ok: true, value: recordedCalls === 1 ? [] : [{ spam: true }] }
+        }
+        if (name === "agent_history") return { ok: true, value: { userTexts: ["task"], onlyAck: false } }
+        if (name === "agent_prompt") {
+          prompted.push(String(args[1]))
+          return { ok: true, value: null }
+        }
+        return { ok: true, value: null }
+      }
+      await peer.request("initialize", { tools: TOOLS })
+      const res = (await peer.request("execute", {
+        code: "return await agent('classify', { schema: { type: 'object', properties: { spam: { type: 'boolean' } }, required: ['spam'] } });",
+        runId: "run_agent_schema",
+        cwd: process.cwd(),
+        full: true,
+        agents: true,
+      })) as { result: { ok: boolean; text: string } }
+      expect(res.result.ok).toBe(true)
+      expect(res.result.text).toBe(JSON.stringify({ spam: true }))
+      expect(prompted).toEqual([
+        "You ended without calling structured_output. Call it now with your result, and do nothing else.",
+      ])
+    } finally {
+      await peer.close()
+    }
+  })
+
+  test("suspend during agent() keeps the durable child and resumes the wait", async () => {
+    const peer = new Peer()
+    try {
+      let starts = 0
+      let resumes = 0
+      peer.extensionHandler = async (params) => {
+        const name = String(params["name"])
+        if (name === "agent_start") {
+          starts++
+          return { ok: true, value: { childSessionID: "child-1" } }
+        }
+        if (name === "agent_resume") {
+          resumes++
+          if (resumes === 1) await new Promise((r) => setTimeout(r, 1500))
+          return { ok: true, value: { text: "child done" } }
+        }
+        if (name === "agent_history") return { ok: true, value: { userTexts: [], onlyAck: false } }
+        return { ok: true, value: null }
+      }
+      await peer.request("initialize", { tools: TOOLS })
+      const executing = peer.request("execute", {
+        code: "return await agent('slow task');",
+        runId: "run_agent_suspend",
+        cwd: process.cwd(),
+        full: true,
+        agents: true,
+      })
+      await new Promise((r) => setTimeout(r, 400))
+      const suspended = (await peer.request("suspend", { runId: "run_agent_suspend" })) as {
+        result?: { stateBase64: string | null; rows?: unknown; callSeq?: number }
+      }
+      expect(suspended.result?.stateBase64).toBeTruthy()
+      const first = (await executing) as { result: { suspended?: boolean } }
+      expect(first.result.suspended).toBe(true)
+
+      const resumed = (await peer.request("resume", {
+        runId: "run_agent_suspend",
+        cwd: process.cwd(),
+        full: true,
+        agents: true,
+        tools: TOOLS,
+        stateBase64: suspended.result!.stateBase64,
+        rows: suspended.result!.rows,
+        callSeq: suspended.result!.callSeq,
+      })) as { result: { ok: boolean; text: string } }
+      expect(resumed.result.ok).toBe(true)
+      expect(resumed.result.text).toBe("child done")
+      // The child started once; the resumed wait reconnected to it.
+      expect(starts).toBe(1)
+      expect(resumes).toBeGreaterThanOrEqual(2)
     } finally {
       await peer.close()
     }

@@ -169,10 +169,10 @@ mod tests {
         let file = ToolSpecFile::load(fixture()).expect("tool contract");
 
         assert_eq!(file.contract_version, 10);
-        assert_eq!(file.tool_count, 41);
-        assert_eq!(file.tools.len(), 41);
+        assert_eq!(file.tool_count, 42);
+        assert_eq!(file.tools.len(), 42);
         assert_eq!(file.scope_map.len(), 8);
-        assert_eq!(file.exposed_tools().count(), 41);
+        assert_eq!(file.exposed_tools().count(), 42);
 
         let hidden: BTreeSet<&str> = file
             .tools

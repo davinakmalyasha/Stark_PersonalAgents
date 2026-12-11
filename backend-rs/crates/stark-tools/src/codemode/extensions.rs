@@ -93,6 +93,25 @@ fn blocked_error(outcome: ToolOutcome) -> HostError {
     HostError::message(outcome.content)
 }
 
+/// Upstream `ask()` rewraps a corrected (user-rejected) permission error
+/// as `The user rejected fetching {url}: {feedback}` so the feedback
+/// reaches the program as the error message. Stark approvals are
+/// select-only (Allow once / session / Deny, no typed feedback), so the
+/// declined case rewraps with a fixed feedback text; rule denials and
+/// policy blocks keep the gate's own text, as upstream's non-corrected
+/// errors do.
+// DIVERGES FROM vendor/opencode (packages/core/src/codemode/fetch.ts):
+// feedback text is synthesized (Stark approvals carry no typed correction).
+fn fetch_rejected(url: &str, blocked: ToolOutcome) -> HostError {
+    if blocked.content.ends_with("was not approved.") {
+        HostError::message(format!(
+            "The user rejected fetching {url}: the request was not approved."
+        ))
+    } else {
+        blocked_error(blocked)
+    }
+}
+
 fn write_denial(ctx: &ToolContext) -> Option<HostError> {
     if ctx.mode == "plan" {
         return Some(HostError::message(
@@ -522,7 +541,7 @@ async fn fetch_check(host: &RunHost, args: &[Value]) -> Result<Value, HostError>
     } else if let Some(blocked) =
         crate::permissions::gate(&host.ctx, "webfetch", &[url.to_string()], &label).await
     {
-        return Err(blocked_error(blocked));
+        return Err(fetch_rejected(url, blocked));
     }
     Ok(json!({"ok": true}))
 }
@@ -604,14 +623,11 @@ async fn api_fetch(host: &RunHost, args: &[Value]) -> Result<Value, HostError> {
         ))
     })?;
     // The call is checked as the `opencode api` command that would make it,
-    // so shell rules for that command cover it too (DIVERGES FROM
-    // vendor/opencode (packages/core/src/codemode/fetch.ts): a Stark gate
-    // denial keeps the gate's own text instead of the corrected-error
-    // rewrap; Stark interactive approvals surface through the same gate).
+    // so shell rules for that command cover it too.
     let resource = format!("opencode api {} {}", method.to_lowercase(), path);
     let label = format!("{method} {url}");
     if let Some(blocked) = crate::permissions::gate(&host.ctx, "shell", &[resource], &label).await {
-        return Err(blocked_error(blocked));
+        return Err(fetch_rejected(url, blocked));
     }
     if !stark_config::flags::enabled("opencode_api") {
         return Err(HostError::message(API_DISABLED));
@@ -636,8 +652,19 @@ async fn api_fetch(host: &RunHost, args: &[Value]) -> Result<Value, HostError> {
 
 pub async fn handle(host: &RunHost, name: &str, args: &[Value]) -> Result<Value, HostError> {
     match name {
-        "agent_start" | "agent_wait" | "agent_cancel" | "agent_worker_start"
-        | "agent_worker_ask" | "agent_worker_jobs" | "agent_worker_stop" | "agent_worker_close"
+        "agent_start"
+        | "agent_resume"
+        | "agent_history"
+        | "agent_recorded"
+        | "agent_prompt"
+        | "agent_close"
+        | "agent_cancel"
+        | "agent_worker_start"
+        | "agent_worker_set_output"
+        | "agent_worker_ask"
+        | "agent_worker_jobs"
+        | "agent_worker_stop"
+        | "agent_worker_close"
         | "llm_call" => agents_call(host, name, args).await,
         "repl_blob_put" => repl_blob_put(host, args).await,
         "repl_blob_get" => repl_blob_get(host, args).await,

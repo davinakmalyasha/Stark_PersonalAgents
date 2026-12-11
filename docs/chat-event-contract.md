@@ -227,6 +227,9 @@ Mirrors upstream `codemode/*` (tool/catalog/instructions/job/fetch/bun):
   channel default; dev builds on, packaged releases off; `opencode_api`
   local-only). Availability is policy: `execute` in the agent's effective
   tools. There is no per-agent code-mode config.
+  Divergence: the `experimental.*` config layer currently reads as unset
+  (no config-document ladder yet); only `OPENCODE_FLAGS` and the channel
+  default resolve (`stark-config/src/flags.rs`).
 - The catalog rides instruction state as the `core/codemode` source
   (summary JSON; inline budget 0 — pinned listings only, the rest via
   `search()`), with `core/codemode-agents` second when agent globals are
@@ -255,20 +258,40 @@ Mirrors upstream `codemode/*` (tool/catalog/instructions/job/fetch/bun):
   shell command; `/api/session/current` names the calling chat.
 - `agent()`/`agent.start()`/`llm()` (flag `codemode_agents`) run Stark
   subagents and one-shot provider calls host-side, with upstream
-  option-parsing texts, limit gating, and schema checking.
-- REPL (flag `codemode_repl`, full only): top-level bindings persist
-  across calls in a session; `modeKey` switches clear state with the
-  empty-REPL notice. Warm caps: 64 sessions / 256 MiB / 30 min idle
-  (5 min subagent).
+  option-parsing texts, limit gating, and schema checking. `agent()` is
+  a durable call: the child carries a `codemodeAgent` marker, schema
+  children answer through the `structured_output` tool (visible only to
+  them, input shaped by their schema), and the wait re-reads recorded
+  outputs from the child rollout with upstream's one-reminder and
+  history-counted retry rules. Schema validation is upstream's Effect
+  codec in the worker; `llm()` schema answers retry up to 3 attempts
+  with the issue list.
+- REPL (flag `codemode_repl`, full only): true psychoscript sessions —
+  top-level bindings persist across calls in a session, committed per
+  cell host-side (snapshot + content-addressed blobs under
+  `.deep_agents/codemode/repl/`); `modeKey` switches clear state with
+  the empty-REPL notice. Warm caps: 64 sessions / 256 MiB / 30 min idle
+  (5 min subagent). Suspended REPL cells resume via
+  `experimental.resume`.
 
-Divergences: REPL sessions replay prior cells (pinned psychoscript has
-no session API — rows accumulate, side effects replay, 50-cell cap);
-`agent()` is not a durable call (suspend during it fails); schema
-answers are final-text JSON, not a `structured_output` tool call;
-`llm()` model overrides ride the run's configured provider; a suspend
-during `fetch` fails (no idempotent predicate on psychoscript 0.2.1);
-foreground scripts interrupted by a restart resume as background
-results instead of settling the original call.
+Divergences: `llm()` model overrides ride the run's configured provider
+(parsed, not honored per call); foreground scripts interrupted by a
+restart resume as background results instead of settling the original
+call; the child marker lives in a sidecar file instead of session
+metadata; `agent.start()` workers get one spawn acknowledgement turn
+(Stark spawn always prompts) which the worker treats as no-turn via
+`onlyAck`; a resumed `agent()` wait's background rounds are trimmed to
+terminal-plus-no-child-jobs (no synthetic-notice polling);
+`structured_output` executes are early-validated host-side with a JSON
+Schema subset checker whose issue wording differs from upstream's
+Effect formatter (`patternProperties` unenforced — the wait-time codec
+check is authoritative); REPL blob writes go through immediately
+instead of staging in the commit transaction (orphan blobs possible);
+the empty-REPL notice derives from persisted state under the other
+modeKey rather than upstream's history-sequence check; a user-declined
+fetch approval rewraps as `The user rejected fetching {url}: ...` with
+synthesized feedback (Stark approvals are select-only, no typed
+correction channel).
 
 ## Invariants
 

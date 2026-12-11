@@ -2,24 +2,17 @@
  * OpenCode `CodeModeAgents.extension`: the `agent()`, `agent.start()` and
  * `llm()` globals (MIT, OpenCode authors).
  *
- * The subagent/LLM implementation is Striker's host side (agent registry,
- * provider), reached over the host RPC like every other extension. Parsing,
- * gating (usage-limit stops + retries), and schema checking mirror
- * upstream `agents.ts`.
- *
- * DIVERGES FROM vendor/opencode (packages/core/src/codemode/agents.ts):
- * - Schema compilation is a minimal JSON-Schema checker rather than
- *   Effect's SchemaRepresentation codec; issue texts differ in wording.
- * - `agent()` check failures are not re-asked to the child (upstream's
- *   implementation retries with feedback); the error reaches the script.
- * - A schema answer is the child's final text parsed as JSON (upstream
- *   `structured_output` tool call) — the prompt demands pure JSON.
- * - `agent()` is a plain async global, not a durable call: a suspend
- *   during `agent()` fails (psychoscript 0.2.1's durableFn has no Effect
- *   environment to reach the run's host bridge). The child session still
- *   exists host-side; the run ends interrupted at the restart.
+ * Port of `packages/core/src/codemode/agents.ts` plus the wait semantics of
+ * `packages/core/src/tool/plugin/codemode-agents.ts`, adapted to Stark's
+ * host bridge: `Implementation` is the Rust host over RPC
+ * (`agent_start`/`agent_resume`/`agent_history`/`agent_recorded`/
+ * `agent_prompt`/`agent_close`), schema checking is upstream's Effect
+ * codec, and a schema child's answer is its completed `structured_output`
+ * call read back from its rollout. `agent()` is a durable call: a suspend
+ * during the wait re-runs the wait from the child's durable history, so
+ * attempt counting and the one-reminder rule survive a restart.
  */
-import { Effect } from "effect"
+import { Effect, JsonSchema, Result, Schema, SchemaIssue, SchemaRepresentation } from "effect"
 import { Extension, Host } from "@opencode/codemode"
 import { isRecord } from "./record.ts"
 import { Run, type RunShape } from "./run.ts"
@@ -33,12 +26,23 @@ class CallError extends Error {
   }
 }
 
-type Output = {
-  readonly json: Record<string, unknown>
+/** The tool a schema child returns its result through (upstream `OUTPUT_TOOL`). */
+const OUTPUT_TOOL = "structured_output"
+const REMINDER_PROMPT = `You ended without calling ${OUTPUT_TOOL}. Call it now with your result, and do nothing else.`
+const LLM_ATTEMPTS = 3
+
+const isLimit = (type: string) => /rate-limit|quota|-limit$/.test(type)
+
+/** A schema a script passed, ready to send to a model and to check its answer against (upstream `Output`). */
+interface Output {
+  /** Sent to the model. Its root is always an object; another root is wrapped as `{ value }`. */
+  readonly json: JsonSchema.JsonSchema
+  /** True when `json` wraps the script's schema in `{ value }`, so the answer is unwrapped before the script gets it. */
   readonly wrapped: boolean
+  readonly codec: Schema.Codec<unknown>
 }
 
-type AgentData = { readonly childSessionID: string; readonly [key: string]: unknown }
+type AgentData = { readonly childSessionID: string }
 
 type RunState = { stopped: string | undefined }
 
@@ -54,14 +58,28 @@ const runState = (run: RunShape): RunState => {
 }
 
 // ---------------------------------------------------------------------------
-// Schema compile/check (minimal JSON Schema validation)
+// Schema compile/check (upstream `compile`/`output`/`check`, verbatim)
 
-const compile = (json: Record<string, unknown>, wrapped: boolean): Output => ({ json, wrapped })
+export function compile(json: JsonSchema.JsonSchema, wrapped: boolean): Result.Result<Output, string> {
+  // Patterns guide the model but are not enforced: a regex written by one model and run on another's output could
+  // block the server.
+  const codec = Result.try(() =>
+    Schema.make<Schema.Codec<unknown>>(
+      SchemaRepresentation.fromJsonSchemaDocument(JsonSchema.fromSchemaDraft2020_12(json), { patterns: "ignore" }).ast,
+    ),
+  )
+  if (Result.isFailure(codec))
+    return Result.fail(`schema is not a JSON Schema this runtime can validate against: ${String(codec.failure)}`)
+  return Result.succeed({ json, wrapped, codec: codec.success })
+}
 
-const outputOf = (schema: unknown): Output | string => {
-  if (!isRecord(schema)) return "schema must be a JSON Schema object."
-  if (schema["type"] === "object") return compile(schema, false)
-  const { $schema, $id, $defs, definitions, ...value } = schema
+export function output(schema: unknown): Result.Result<Output, string> {
+  if (!isRecord(schema)) return Result.fail("schema must be a JSON Schema object.")
+  // A script's JSON Schema is a boundary value: the codec below is what checks that it is usable.
+  const json = schema as JsonSchema.JsonSchema
+  if (json.type === "object") return compile(json, false)
+  // Refs such as `#/$defs/item` resolve against the root, so definitions and root-only keywords move up to the wrapper.
+  const { $schema, $id, $defs, definitions, ...value } = json
   return compile(
     {
       ...($schema === undefined ? {} : { $schema }),
@@ -77,191 +95,126 @@ const outputOf = (schema: unknown): Output | string => {
   )
 }
 
-type Issue = { path: string; message: string }
-
-const resolveRef = (root: unknown, ref: string): unknown => {
-  if (!ref.startsWith("#/")) return undefined
-  let current: unknown = root
-  for (const part of ref.slice(2).split("/")) {
-    if (!isRecord(current) && !Array.isArray(current)) return undefined
-    current = (current as Record<string, unknown>)[part.replaceAll("~1", "/").replaceAll("~0", "~")]
-  }
-  return current
-}
-
-const typeName = (value: unknown): string =>
-  value === null ? "null" : Array.isArray(value) ? "array" : typeof value
-
-function validate(
-  schema: unknown,
-  value: unknown,
-  root: unknown,
-  path: string,
-  issues: Issue[],
-): void {
-  if (!isRecord(schema)) return
-  if (typeof schema["$ref"] === "string") {
-    validate(resolveRef(root, schema["$ref"]), value, root, path, issues)
-    return
-  }
-  const types = schema["type"]
-  const typeList = Array.isArray(types) ? types : typeof types === "string" ? [types] : []
-  if (typeList.length > 0) {
-    const matches = (kind: string) =>
-      kind === "integer"
-        ? typeof value === "number" && Number.isInteger(value)
-        : typeName(value) === kind || (kind === "number" && typeof value === "number")
-    if (!typeList.some((kind) => typeof kind === "string" && matches(kind))) {
-      issues.push({ path, message: `expected ${typeList.join(" or ")}, got ${typeName(value)}` })
-      return
-    }
-  }
-  if ("const" in schema && !deepEqual(value, schema["const"])) {
-    issues.push({ path, message: `expected ${JSON.stringify(schema["const"])}` })
-  }
-  if (Array.isArray(schema["enum"]) && !schema["enum"].some((item) => deepEqual(value, item))) {
-    issues.push({ path, message: "value is not one of the allowed values" })
-  }
-  if (typeof value === "string") {
-    if (typeof schema["minLength"] === "number" && value.length < schema["minLength"])
-      issues.push({ path, message: `string is shorter than ${schema["minLength"]} characters` })
-    if (typeof schema["maxLength"] === "number" && value.length > schema["maxLength"])
-      issues.push({ path, message: `string is longer than ${schema["maxLength"]} characters` })
-  }
-  if (typeof value === "number") {
-    if (typeof schema["minimum"] === "number" && value < schema["minimum"])
-      issues.push({ path, message: `number is less than ${schema["minimum"]}` })
-    if (typeof schema["maximum"] === "number" && value > schema["maximum"])
-      issues.push({ path, message: `number is greater than ${schema["maximum"]}` })
-    if (typeof schema["exclusiveMinimum"] === "number" && value <= schema["exclusiveMinimum"])
-      issues.push({ path, message: `number is not greater than ${schema["exclusiveMinimum"]}` })
-    if (typeof schema["exclusiveMaximum"] === "number" && value >= schema["exclusiveMaximum"])
-      issues.push({ path, message: `number is not less than ${schema["exclusiveMaximum"]}` })
-  }
-  if (Array.isArray(value)) {
-    if (typeof schema["minItems"] === "number" && value.length < schema["minItems"])
-      issues.push({ path, message: `array has fewer than ${schema["minItems"]} items` })
-    if (typeof schema["maxItems"] === "number" && value.length > schema["maxItems"])
-      issues.push({ path, message: `array has more than ${schema["maxItems"]} items` })
-    const items = schema["items"]
-    if (isRecord(items) || typeof items === "boolean")
-      value.forEach((item, index) => {
-        if (items !== false) validate(items, item, root, `${path}[${index}]`, issues)
-      })
-  }
-  if (isRecord(value)) {
-    const properties = isRecord(schema["properties"]) ? schema["properties"] : {}
-    if (Array.isArray(schema["required"])) {
-      for (const key of schema["required"]) {
-        if (typeof key === "string" && !(key in value))
-          issues.push({ path: joinPath(path, key), message: "missing required property" })
-      }
-    }
-    for (const [key, subschema] of Object.entries(properties)) {
-      if (key in value) validate(subschema, value[key], root, joinPath(path, key), issues)
-    }
-    if (schema["additionalProperties"] === false) {
-      for (const key of Object.keys(value)) {
-        if (!(key in properties))
-          issues.push({ path: joinPath(path, key), message: "unexpected property" })
-      }
-    } else if (isRecord(schema["additionalProperties"])) {
-      for (const [key, item] of Object.entries(value)) {
-        if (!(key in properties))
-          validate(schema["additionalProperties"], item, root, joinPath(path, key), issues)
-      }
-    }
-    const patternProps = schema["patternProperties"]
-    if (isRecord(patternProps)) {
-      for (const [pattern, subschema] of Object.entries(patternProps)) {
-        const regex = new RegExp(pattern)
-        for (const [key, item] of Object.entries(value)) {
-          if (regex.test(key)) validate(subschema, item, root, joinPath(path, key), issues)
-        }
-      }
-    }
-  }
-  if (Array.isArray(schema["allOf"]))
-    for (const sub of schema["allOf"]) validate(sub, value, root, path, issues)
-  if (Array.isArray(schema["anyOf"])) {
-    const subs = schema["anyOf"]
-    const ok = subs.some((sub) => {
-      const probe: Issue[] = []
-      validate(sub, value, root, path, probe)
-      return probe.length === 0
-    })
-    if (!ok) issues.push({ path, message: "does not match any of the allowed schemas" })
-  }
-  if (Array.isArray(schema["oneOf"])) {
-    const count = schema["oneOf"].filter((sub) => {
-      const probe: Issue[] = []
-      validate(sub, value, root, path, probe)
-      return probe.length === 0
-    }).length
-    if (count !== 1) issues.push({ path, message: "does not match exactly one schema" })
-  }
-  if ("not" in schema) {
-    const probe: Issue[] = []
-    validate(schema["not"], value, root, path, probe)
-    if (probe.length === 0) issues.push({ path, message: "matches a forbidden schema" })
-  }
-}
-
-const joinPath = (path: string, key: string): string =>
-  typeof key === "string" && /^\d+$/.test(key) ? `${path}[${key}]` : path === "" ? key : `${path}.${key}`
-
-const deepEqual = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b)
-
-/** Checks a value against `output`; failure lists what to fix (upstream `check`). */
-export function check(output: Output, value: unknown): unknown {
-  const issues: Issue[] = []
-  validate(output.json, value, output.json, "", issues)
-  if (issues.length === 0) {
-    return output.wrapped && isRecord(value) ? value["value"] : value
-  }
-  const lines = issues.slice(0, 8).map((issue) => `- ${issue.path || "root"}: ${issue.message}`)
+/** Checks a model's answer against `output`; the failure lists what to fix, for the model to try again. */
+export function check(output: Output, value: unknown): Result.Result<unknown, string> {
+  const decoded = Schema.decodeUnknownResult(output.codec)(value, { errors: "all" })
+  if (Result.isSuccess(decoded))
+    return Result.succeed(output.wrapped && isRecord(decoded.success) ? decoded.success.value : decoded.success)
+  const issues = formatter(decoded.failure.issue).issues
+  const lines = issues.slice(0, 8).map((issue) => `- ${path(output, issue.path) || "root"}: ${issue.message}`)
   if (issues.length > 8) lines.push(`- ...and ${issues.length - 8} more`)
-  throw new Error(lines.join("\n"))
+  return Result.fail(lines.join("\n"))
 }
+
+const formatter = SchemaIssue.makeFormatterStandardSchemaV1()
+
+const path = (output: Output, segments: ReadonlyArray<PropertyKey | { readonly key: PropertyKey }> | undefined) =>
+  (segments ?? [])
+    .map((segment) => (typeof segment === "object" ? segment.key : segment))
+    .slice(output.wrapped ? 1 : 0)
+    .reduce<string>(
+      (text, key) =>
+        typeof key === "number" ? `${text}[${key}]` : text === "" ? String(key) : `${text}.${String(key)}`,
+      "",
+    )
 
 // ---------------------------------------------------------------------------
-// Option parsing (upstream texts where the runtime allows)
+// Option parsing (upstream Schema structs, upstream texts)
 
-type Options = {
-  readonly prompt: string
-  readonly options?: Record<string, unknown>
-}
+const Retries = Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 3 }))
 
-const parseOptions = (name: string, value: unknown, keys: ReadonlyArray<string>): Record<string, unknown> | undefined => {
+const StartOptions = Schema.Struct({
+  agent: Schema.optional(Schema.String),
+  model: Schema.optional(Schema.String),
+  label: Schema.optional(Schema.String),
+})
+
+const AskOptions = Schema.Struct({
+  schema: Schema.optional(Schema.Unknown),
+  retries: Schema.optional(Retries),
+})
+
+const AgentOptions = Schema.Struct({ ...StartOptions.fields, ...AskOptions.fields })
+
+const LlmOptions = Schema.Struct({
+  model: Schema.optional(Schema.String),
+  system: Schema.optional(Schema.String),
+  label: Schema.optional(Schema.String),
+  schema: Schema.optional(Schema.Unknown),
+  retries: Schema.optional(Retries),
+})
+
+type OptionsSchemas = typeof AgentOptions | typeof LlmOptions | typeof StartOptions | typeof AskOptions
+
+const parseOptions = <S extends OptionsSchemas>(
+  options: S,
+  name: string,
+  value: unknown,
+): S["Type"] | undefined => {
   if (value === undefined) return undefined
-  if (!isRecord(value))
-    throw new TypeError(`${name}() options are invalid (valid options: ${keys.join(", ")}): expected an object`)
-  const bad = Object.keys(value).find((key) => !keys.includes(key))
-  if (bad !== undefined)
-    throw new TypeError(
-      `${name}() options are invalid (valid options: ${keys.join(", ")}): unexpected key "${bad}"`,
-    )
-  const retries = value["retries"]
-  if (retries !== undefined && (!Number.isInteger(retries) || (retries as number) < 0 || (retries as number) > 3))
-    throw new TypeError(`${name}() options are invalid (valid options: ${keys.join(", ")}): retries must be an integer between 0 and 3`)
-  return value
+  const decoded = Schema.decodeUnknownResult(options)(value, { errors: "all", onExcessProperty: "error" })
+  if (Result.isSuccess(decoded)) return decoded.success as S["Type"]
+  const keys = Object.keys((options as unknown as { fields: Record<string, unknown> }).fields).join(", ")
+  throw new TypeError(`${name}() options are invalid (valid options: ${keys}): ${decoded.failure.message}`)
 }
 
-const parseInput = (name: string, prompt: unknown, value: unknown, keys: ReadonlyArray<string>): Options => {
+const parseInput = <S extends OptionsSchemas>(
+  options: S,
+  name: string,
+  prompt: unknown,
+  value: unknown,
+): { readonly prompt: string; readonly options: S["Type"] | undefined } => {
   if (typeof prompt !== "string" || prompt.trim() === "")
     throw new TypeError(`${name}(prompt, options?) needs a non-empty prompt string.`)
-  return { prompt, options: parseOptions(name, value, keys) }
+  return { prompt, options: parseOptions(options, name, value) }
 }
 
 const parseOutput = (name: string, schema: unknown): Output | undefined => {
   if (schema === undefined) return undefined
-  const compiled = outputOf(schema)
-  if (typeof compiled === "string") throw new TypeError(`${name}(): ${compiled}`)
-  return compiled
+  const result = output(schema)
+  if (Result.isSuccess(result)) return result.success
+  throw new TypeError(`${name}(): ${result.failure}`)
 }
 
-const retriesOf = (options: Record<string, unknown> | undefined): number =>
-  typeof options?.["retries"] === "number" ? (options["retries"] as number) : 0
+interface AgentInput {
+  readonly prompt: string
+  readonly agent?: string
+  readonly model?: string
+  readonly label?: string
+  readonly output?: Output
+  readonly retries: number
+}
+
+// The arguments cross to start and wait alike, so a resumed wait rebuilds the same input from call.args.
+const parseAgent = (args: ReadonlyArray<unknown>): AgentInput => {
+  const input = parseInput(AgentOptions, "agent", args[0], args[1])
+  const parsed = parseOutput("agent", input.options?.schema)
+  return {
+    prompt: input.prompt,
+    ...(input.options?.agent === undefined ? {} : { agent: input.options.agent }),
+    ...(input.options?.model === undefined ? {} : { model: input.options.model }),
+    ...(input.options?.label === undefined ? {} : { label: input.options.label }),
+    ...(parsed === undefined ? {} : { output: parsed }),
+    retries: input.options?.retries ?? 0,
+  }
+}
+
+// Upstream `frame()`/`followUpStructured()` (codemode-agents.ts), verbatim.
+const frame = (prompt: string, structured: boolean) =>
+  [
+    "You are a subagent started by a Code Mode script. The script reads your response as data as soon as you stop; no person reads it.",
+    "- Do the task below, and only that task.",
+    "- If a background script or shell command is running and your answer depends on it, wait for it before finishing instead of ending your turn early. Anything still running when the worker closes is stopped.",
+    structured
+      ? `- When you are done, call the \`${OUTPUT_TOOL}\` tool once with your result. Its input schema is the shape the script needs; your turn ends as soon as it is accepted. Do not put the result in a text reply.`
+      : "- End with the result itself as your final message: no greetings, confirmations or summary of what you did. If asked for JSON, reply with only the JSON, with no code fence.",
+    "",
+    "Task:",
+    prompt,
+  ].join("\n")
+
+const followUpStructured = (message: string) =>
+  `${message}\n\nWhen you are done, call the \`${OUTPUT_TOOL}\` tool once with your result. Its input schema is the shape the script needs; your turn ends as soon as it is accepted. Do not put the result in a text reply.`
 
 // ---------------------------------------------------------------------------
 
@@ -278,11 +231,20 @@ export function makeAgents(call: HostCall) {
     }
   }
 
+  const notStarted = (kind: "agent" | "llm", stopped: string) =>
+    `${kind}() was not started: an earlier call hit a limit (${stopped}).`
+
   const stoppedError = (run: RunShape): Error | undefined => {
     const stopped = runState(run).stopped
-    return stopped === undefined
-      ? undefined
-      : new Error(`agent() was not started: an earlier call hit a limit (${stopped}).`)
+    return stopped === undefined ? undefined : new Error(notStarted("agent", stopped))
+  }
+
+  const recordLimit = (run: RunShape, error: unknown): boolean => {
+    if (error instanceof CallError && error.limit) {
+      runState(run).stopped ??= error.message
+      return true
+    }
+    return false
   }
 
   // Runs the call unless the run already hit a limit, and retries failures
@@ -290,7 +252,7 @@ export function makeAgents(call: HostCall) {
   const gateCall = async <A>(run: RunShape, kind: "agent" | "llm", retries: number, fn: () => Promise<A>): Promise<A> => {
     const state = runState(run)
     if (state.stopped !== undefined)
-      throw new CallError(`${kind}() was not started: an earlier call hit a limit (${state.stopped}).`, true)
+      throw new CallError(notStarted(kind, state.stopped), true)
     let last: unknown
     for (let attempt = 0; attempt <= retries; attempt++) {
       if (state.stopped !== undefined)
@@ -299,184 +261,299 @@ export function makeAgents(call: HostCall) {
         return await fn()
       } catch (error) {
         last = error
-        if (error instanceof CallError && error.limit) {
-          state.stopped ??= error.message
+        if (recordLimit(run, error))
           throw error
-        }
         if (attempt >= retries) throw error
       }
     }
     throw last
   }
 
-  const checked = (raw: unknown, schema: unknown, name: string): unknown => {
-    if (schema === undefined) return raw
-    const compiled = parseOutput(name, schema) as Output
-    let value: unknown
+  const schemaMissError = (childID: string) =>
+    new CallError(`The agent finished without returning a result that matches the schema (session ${childID}).`, false)
+
+  type ResumeResult = {
+    readonly text: string
+    readonly error?: { readonly message: string; readonly type: string }
+  }
+
+  const resume = async (run: RunShape, childID: string): Promise<ResumeResult> =>
+    (await host(run, "agent_resume", [childID])) as ResumeResult
+
+  const assistantError = (childID: string, error: { readonly message: string; readonly type: string }) =>
+    new CallError(`${error.message} (session ${childID})`, isLimit(error.type))
+
+  /** Newest-first completed `structured_output` inputs that check against `output` (upstream `recordedOutput`). */
+  const recordedValue = async (run: RunShape, childID: string, output: Output, skip = 0) => {
+    const raw = (await host(run, "agent_recorded", [childID])) as unknown[]
+    // Newest first: entries recorded after the `skip` older ones sit at the head.
+    for (const input of raw.slice(0, Math.max(0, raw.length - skip))) {
+      const checked = check(output, input)
+      if (Result.isSuccess(checked)) return { found: true as const, value: checked.success }
+    }
+    return { found: false as const }
+  }
+
+  const history = async (run: RunShape, childID: string) =>
+    (await host(run, "agent_history", [childID])) as { userTexts: string[]; onlyAck: boolean }
+
+  const closeQuiet = async (run: RunShape, childID: string) => {
     try {
-      value = typeof raw === "string" ? JSON.parse(raw) : raw
+      await host(run, "agent_close", [childID])
     } catch {
-      throw new Error(`- root: model did not return JSON matching the schema`)
+      // Best effort: the call is ending either way.
     }
-    // The host prompt asks for JSON matching the script's schema root
-    // value, so validate against the (possibly wrapped) schema directly
-    // and return the value itself.
-    const effective: Output = compiled.wrapped
-      ? compile(
-          (compiled.json["properties"] as Record<string, unknown>)["value"] as Record<
-            string,
-            unknown
-          >,
-          false,
-        )
-      : compiled
-    const issues: Issue[] = []
-    validate(effective.json, value, compiled.json, "", issues)
-    if (issues.length > 0) {
-      const lines = issues.slice(0, 8).map((issue) => `- ${issue.path || "root"}: ${issue.message}`)
-      if (issues.length > 8) lines.push(`- ...and ${issues.length - 8} more`)
-      throw new Error(lines.join("\n"))
-    }
-    return value
   }
 
-  const startWorker = async (run: RunShape, options: Record<string, unknown> | undefined): Promise<string> => {
-    const raw = (await host(run, "agent_worker_start", [
-      {
-        ...(options?.["agent"] === undefined ? {} : { agent: options["agent"] }),
-        ...(options?.["model"] === undefined ? {} : { model: options["model"] }),
-        ...(options?.["label"] === undefined ? {} : { label: options["label"] }),
-      },
-    ])) as { id: string }
-    let set = handles.get(run)
-    if (!set) {
-      set = new Set()
-      handles.set(run, set)
+  // -- durable agent() -------------------------------------------------------
+
+  const startImpl = async (run: RunShape, args: ReadonlyArray<unknown>): Promise<AgentData> => {
+    const input = parseAgent(args)
+    const stopped = stoppedError(run)
+    if (stopped !== undefined) throw stopped
+    try {
+      const data = (await host(run, "agent_start", [
+        {
+          prompt: input.prompt,
+          ...(input.agent === undefined ? {} : { agent: input.agent }),
+          ...(input.model === undefined ? {} : { model: input.model }),
+          ...(input.label === undefined ? {} : { label: input.label }),
+          ...(input.output === undefined
+            ? {}
+            : { output: { json: input.output.json, wrapped: input.output.wrapped } }),
+          retries: input.retries,
+          runID: run.runId,
+        },
+      ])) as { childSessionID?: unknown }
+      return { childSessionID: String(data.childSessionID) }
+    } catch (error) {
+      if (recordLimit(run, error)) throw new Error((error as CallError).message)
+      throw error
     }
-    set.add(raw.id)
-    return raw.id
   }
 
-  const makeHandle = (run: RunShape, id: string) => ({
-    id,
-    ask: async (message: unknown, options?: unknown) => {
-      const parsed = parseInput("handle.ask", message, options, ["schema", "retries"])
-      const schema = parsed.options?.["schema"]
-      parseOutput("handle.ask", schema)
-      const stopped = stoppedError(run)
-      if (stopped !== undefined) throw stopped
-      const raw = await gateCall(run, "agent", retriesOf(parsed.options), async () =>
-        host(run, "agent_worker_ask", [id, { message: parsed.prompt }]),
-      )
-      return checked(raw, schema, "handle.ask")
-    },
-    jobs: async () => host(run, "agent_worker_jobs", [id]),
-    stop: async () => host(run, "agent_worker_stop", [id]),
-    close: async () => host(run, "agent_worker_close", [id]),
-  })
+  const waitImpl = async (run: RunShape, data: AgentData, args: ReadonlyArray<unknown>): Promise<unknown> => {
+    const input = parseAgent(args)
+    const childID = data.childSessionID
+    const output = input.output
+    const task = frame(input.prompt, output !== undefined)
+    const taskPrompts = async () =>
+      (await history(run, childID)).userTexts.filter((text) => text === task).length
 
-  const agentImpl = async (run: RunShape, prompt: unknown, options?: unknown): Promise<unknown> => {
-        const input = parseInput("agent", prompt, options, ["agent", "model", "label", "schema", "retries"])
-        const schema = input.options?.["schema"]
-        parseOutput("agent", schema)
+    // A failed attempt retries the task in the same child while retries
+    // remain, counting attempts already recorded in its history so a
+    // resume never starts the count over (upstream `failed`).
+    const failed = async (error: CallError): Promise<boolean> => {
+      if (error.limit || (await taskPrompts()) > input.retries) return false
+      await host(run, "agent_prompt", [childID, task])
+      return true
+    }
+
+    const attempt = async (): Promise<unknown> => {
+      for (;;) {
+        const resumed = await resume(run, childID)
+        if (resumed.error) {
+          if (await failed(assistantError(childID, resumed.error))) continue
+          throw assistantError(childID, resumed.error)
+        }
+        if (output === undefined) return resumed.text
+        const recorded = await recordedValue(run, childID, output)
+        if (recorded.found) return recorded.value
+        // One reminder per attempt; a resumed wait finds that reminder as
+        // the latest user turn already and fails the attempt instead.
+        const texts = (await history(run, childID)).userTexts
+        if (texts[texts.length - 1] === REMINDER_PROMPT) {
+          if (await failed(schemaMissError(childID))) continue
+          throw schemaMissError(childID)
+        }
+        await host(run, "agent_prompt", [childID, REMINDER_PROMPT])
+        const reminded = await resume(run, childID)
+        if (reminded.error) {
+          if (await failed(assistantError(childID, reminded.error))) continue
+          throw assistantError(childID, reminded.error)
+        }
+        const again = await recordedValue(run, childID, output)
+        if (again.found) return again.value
+        if (await failed(schemaMissError(childID))) continue
+        throw schemaMissError(childID)
+      }
+    }
+
+    // Close and tear down the child on success or terminal failure, never
+    // when suspended: a suspend re-runs this wait from history instead.
+    try {
+      const value = await attempt()
+      await closeQuiet(run, childID)
+      return value
+    } catch (error) {
+      if (error instanceof CallError) {
+        recordLimit(run, error)
+        await closeQuiet(run, childID)
+        throw new Error(error.message)
+      }
+      throw error
+    }
+  }
+
+  const cancelImpl = async (run: RunShape, data: AgentData): Promise<void> => {
+    try {
+      await host(run, "agent_cancel", [data.childSessionID])
+    } catch {
+      // Best effort: the run is aborting either way.
+    }
+  }
+
+  // -- agent.start() workers ---------------------------------------------------
+
+  const makeHandle = (run: RunShape, id: string) => {
+    let closed = false
+    const tracked = (): Set<string> => {
+      let set = handles.get(run)
+      if (!set) {
+        set = new Set()
+        handles.set(run, set)
+      }
+      return set
+    }
+    tracked().add(id)
+
+    const drain = async (text: string): Promise<ResumeResult> => {
+      await host(run, "agent_prompt", [id, text])
+      return resume(run, id)
+    }
+
+    const runAsk = async (message: string, output: Output | undefined): Promise<unknown> => {
+      const before = output === undefined ? 0 : ((await host(run, "agent_recorded", [id])) as unknown[]).length
+      const first = (await history(run, id)).onlyAck
+      const promptText = first
+        ? frame(message, output !== undefined)
+        : output === undefined
+          ? message
+          : followUpStructured(message)
+      if (output === undefined) {
+        const drained = await drain(promptText)
+        if (drained.error) throw assistantError(id, drained.error)
+        return drained.text
+      }
+      if (closed) throw new CallError(`Worker ${id} is closed.`, false)
+      await host(run, "agent_worker_set_output", [id, { json: output.json, wrapped: output.wrapped }])
+      try {
+        const drained = await drain(promptText)
+        if (drained.error) throw assistantError(id, drained.error)
+        const firstTry = await recordedValue(run, id, output, before)
+        if (firstTry.found) return firstTry.value
+        // One reminder: a model that answered in text usually calls the tool when told.
+        const reminded = await drain(REMINDER_PROMPT)
+        if (reminded.error) throw assistantError(id, reminded.error)
+        const secondTry = await recordedValue(run, id, output, before)
+        if (!secondTry.found) throw schemaMissError(id)
+        return secondTry.value
+      } finally {
+        if (!closed) await host(run, "agent_worker_set_output", [id, null]).catch(() => {})
+      }
+    }
+
+    return {
+      id,
+      ask: async (message: unknown, options?: unknown) => {
+        const parsed = parseInput(AskOptions, "handle.ask", message, options)
+        const parsedOutput = parseOutput("handle.ask", parsed.options?.schema)
         const stopped = stoppedError(run)
         if (stopped !== undefined) throw stopped
-        const data = (await host(run, "agent_start", [
-          {
-            prompt: input.prompt,
-            ...(input.options?.["agent"] === undefined ? {} : { agent: input.options["agent"] }),
-            ...(input.options?.["model"] === undefined ? {} : { model: input.options["model"] }),
-            ...(input.options?.["label"] === undefined ? {} : { label: input.options["label"] }),
-            ...(input.options?.["schema"] === undefined ? {} : { schema: input.options["schema"] }),
-            retries: retriesOf(input.options),
-          },
-        ])) as AgentData
-        try {
-          const raw = await gateCall(run, "agent", retriesOf(input.options), async () =>
-            host(run, "agent_wait", [
-              data,
-              {
-                prompt: input.prompt,
-                ...(schema === undefined ? {} : { schema }),
-                retries: retriesOf(input.options),
-              },
-            ]),
-          )
-          return checked(raw, schema, "agent")
-        } catch (error) {
-          if (error instanceof CallError && error.limit) runState(run).stopped ??= error.message
+        return gateCall(run, "agent", parsed.options?.retries ?? 0, () =>
+          runAsk(parsed.prompt, parsedOutput),
+        ).catch((error: unknown) => {
+          if (error instanceof CallError) throw new Error(error.message)
           throw error
-        }
-        }
-
-  const agentFn = (prompt: unknown, options?: unknown) =>
-    Run.use((run) =>
-      Effect.tryPromise({
-        try: () => agentImpl(run, prompt, options),
-        catch: (error) => error,
-      }),
-    )
-
-  const agentStartImpl = async (run: RunShape, options?: unknown): Promise<unknown> => {
-        const parsed = parseOptions("agent.start", options, ["agent", "model", "label"])
-        const stopped = stoppedError(run)
-        if (stopped !== undefined) throw stopped
-        let id: string
-        try {
-          id = await startWorker(run, parsed)
-        } catch (error) {
-          if (error instanceof CallError && error.limit) runState(run).stopped ??= error.message
-          throw error
-        }
-        return makeHandle(run, id)
-        }
-
-  const agentStart = (options?: unknown) =>
-    Run.use((run) =>
-      Effect.tryPromise({
-        try: () => agentStartImpl(run, options),
-        catch: (error) => error,
-      }),
-    )
-
-  const agentGlobal = Object.assign(
-    Host.fn((args) => agentFn(args[0], args[1]), { type: "async" }),
-    {
-      start: Host.fn((args) => agentStart(args[0]), { type: "async" }),
-    },
-  )
-
-  const llmImpl = async (run: RunShape, prompt: unknown, options?: unknown): Promise<unknown> => {
-        const input = parseInput("llm", prompt, options, ["model", "system", "label", "schema", "retries"])
-        const schema = input.options?.["schema"]
-        parseOutput("llm", schema)
-        return await gateCall(run, "llm", retriesOf(input.options), async () => {
-          const raw = await host(run, "llm_call", [
-            {
-              prompt: input.prompt,
-              ...(input.options?.["model"] === undefined ? {} : { model: input.options["model"] }),
-              ...(input.options?.["system"] === undefined ? {} : { system: input.options["system"] }),
-              ...(input.options?.["schema"] === undefined ? {} : { schema: input.options["schema"] }),
-            },
-          ])
-          return checked(raw, schema, "llm")
         })
-        }
+      },
+      jobs: async () => host(run, "agent_worker_jobs", [id]),
+      stop: async () => host(run, "agent_worker_stop", [id]),
+      close: async () => {
+        closed = true
+        tracked().delete(id)
+        await host(run, "agent_worker_close", [id])
+      },
+    }
+  }
 
-  const llm = Host.fn(
-    (args) =>
-      Run.use((run) =>
-        Effect.tryPromise({
-          try: () => llmImpl(run, args[0], args[1]),
-          catch: (error) => error,
-        }),
-      ),
-    { type: "async", idempotent: true },
-  )
+  const workerStartImpl = async (run: RunShape, value: unknown): Promise<unknown> => {
+    const parsed = parseOptions(StartOptions, "agent.start", value)
+    const stopped = stoppedError(run)
+    if (stopped !== undefined) throw stopped
+    try {
+      const created = (await host(run, "agent_worker_start", [
+        {
+          ...(parsed?.agent === undefined ? {} : { agent: parsed.agent }),
+          ...(parsed?.model === undefined ? {} : { model: parsed.model }),
+          ...(parsed?.label === undefined ? {} : { label: parsed.label }),
+        },
+      ])) as { id?: unknown }
+      return makeHandle(run, String(created.id))
+    } catch (error) {
+      if (recordLimit(run, error)) throw new Error((error as CallError).message)
+      throw error
+    }
+  }
+
+  // -- llm() -------------------------------------------------------------------
+
+  const llmImpl = async (run: RunShape, args: ReadonlyArray<unknown>): Promise<unknown> => {
+    const input = parseInput(LlmOptions, "llm", args[0], args[1])
+    const output = parseOutput("llm", input.options?.schema)
+    return gateCall(run, "llm", input.options?.retries ?? 0, async () => {
+      const base = {
+        ...(input.options?.model === undefined ? {} : { model: input.options.model }),
+        ...(input.options?.system === undefined ? {} : { system: input.options.system }),
+      }
+      if (output === undefined) return host(run, "llm_call", [{ prompt: input.prompt, ...base }])
+      // Each attempt tells the model what was wrong with the last answer.
+      let issues: string | undefined
+      for (let attempt = 0; attempt < LLM_ATTEMPTS; attempt++) {
+        const prompt =
+          issues === undefined
+            ? input.prompt
+            : `${input.prompt}\n\nYour previous answer did not match the required schema:\n${issues}\nAnswer again, fixing these.`
+        const raw = (await host(run, "llm_call", [
+          { prompt, ...base, schema: output.json },
+        ])) as string
+        let value: unknown
+        try {
+          value = typeof raw === "string" ? JSON.parse(raw) : raw
+        } catch {
+          issues = "- the answer did not use the required output tool"
+          continue
+        }
+        const checked = check(output, value)
+        if (Result.isSuccess(checked)) return checked.success
+        issues = checked.failure
+      }
+      throw new CallError(
+        `llm() did not return a value that matches the schema after ${LLM_ATTEMPTS} attempts:\n${issues}`,
+        false,
+      )
+    }).catch((error: unknown) => {
+      if (error instanceof CallError) throw new Error(error.message)
+      throw error
+    })
+  }
+
+  const attempt = <A>(fn: (run: RunShape) => Promise<A>) => Run.use((run) => Effect.tryPromise({ try: () => fn(run), catch: (error) => error }))
 
   const extension = Extension.make({
     name: "agents",
-    globals: { agent: agentGlobal, llm },
+    globals: {
+      agent: Host.durableFn({
+        start: (args) => attempt((run) => startImpl(run, args)),
+        wait: (data, call) =>
+          attempt((run) => waitImpl(run, data as AgentData, call.args)),
+        cancel: (data) => attempt((run) => cancelImpl(run, data as AgentData)),
+        properties: {
+          start: Host.fn((args) => attempt((run) => workerStartImpl(run, args[0])), { type: "async" }),
+        },
+      }),
+      llm: Host.fn((args) => attempt((run) => llmImpl(run, args)), { type: "async", idempotent: true }),
+    },
   })
 
   /** Row rendering for the execute call's progress (upstream `display`). */

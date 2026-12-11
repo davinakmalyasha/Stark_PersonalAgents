@@ -1097,6 +1097,10 @@ pub fn tool_specs_for_run_with_code_mode_full(
         // No `execute` contract for this scope: every tool stays direct.
         specs.retain(|spec| spec_name(spec) != "execute");
     }
+    // `structured_output` is never a stock spec: the core run loop shapes
+    // it per child session from the Code Mode marker (upstream context
+    // hook deletes/shapes the registered tool the same way).
+    specs.retain(|spec| spec_name(spec) != "structured_output");
     // The shell description names the selected shell (upstream rebuilds it
     // whenever the selection changes); specs are rebuilt per run here.
     for spec in &mut specs {
@@ -1462,6 +1466,12 @@ async fn repair_direct_program_call(name: &str, args: &Value, ctx: &ToolContext)
 pub async fn dispatch(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcome {
     // `bash` is the pre-shell name; old prompts/configs keep working.
     let name = if name == "bash" { "shell" } else { name };
+    // `structured_output` is handled by the core run loop for direct calls
+    // (it needs the session marker); reaching program dispatch means a
+    // Code Mode script tried to call it (upstream codemode-agents text).
+    if name == "structured_output" {
+        return ToolOutcome::err("structured_output must be called directly, not inside execute.");
+    }
     if !ctx.tool_allowed(name) {
         ctx.audit_event(
             "acl_denied",

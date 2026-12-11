@@ -1,7 +1,7 @@
 {
   "contract_version": 10,
   "source": "DeepSeek Harness standard core (f3803c9) + Codex multi-agent v2 (79be2e2); Developer Pi-simplified v3 surface; workspace registry v4",
-  "tool_count": 41,
+  "tool_count": 42,
   "tools": [
     {
       "name": "shell",
@@ -1793,6 +1793,16 @@
         "query"
       ],
       "doc": "Search MCP tools by keyword and enable them for the next request. Use this when a task needs a capability missing from the current tool list (for example GitHub, Supabase, browser automation, or deployment). Returns the matching tool schemas; call them by their full mcp__server__tool name afterwards."
+    },
+    {
+      "name": "structured_output",
+      "description": "Return your final result to the script that started you. Call it once when your work is done; your turn ends immediately once the result is accepted.",
+      "parameters": {
+        "type": "object"
+      },
+      "exposed": true,
+      "required": [],
+      "doc": null
     }
   ],
   "scope_map": {

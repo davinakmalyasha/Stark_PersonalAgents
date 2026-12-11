@@ -35,6 +35,15 @@ pub struct ToolMeta {
 
 pub const INVENTORY: &[ToolMeta] = &[
     ToolMeta {
+        name: "structured_output",
+        plan_write: false,
+        read_blocked: false,
+        program: false,
+        codemode: false,
+        verb: "Returned result",
+        summary: "returned the result",
+    },
+    ToolMeta {
         name: "update_plan",
         plan_write: false,
         read_blocked: false,
@@ -523,6 +532,7 @@ mod tests {
             "update_plan",
             "skill",
             "agent",
+            "structured_output",
         ];
         for tool in INVENTORY {
             assert_eq!(

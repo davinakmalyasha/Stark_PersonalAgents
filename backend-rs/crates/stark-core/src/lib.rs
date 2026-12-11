@@ -1030,6 +1030,12 @@ async fn run_agent_inner(
         ctx.config.as_ref().and_then(|config| config.mcp.as_deref()),
         codemode_mode,
     );
+    let mut initial_tool_specs = initial_tool_specs;
+    if let Some(spec) =
+        crate::agent_tools::structured_output_spec(ctx.store.harness_root(), &ctx.chat_id)
+    {
+        initial_tool_specs.push(spec);
+    }
     let initial_tool_names = spec_names(&initial_tool_specs);
     // InstructionState.prepare runs before input promotion: any rendered
     // update lands ahead of the user turn as a chronological system entry.
@@ -1375,6 +1381,16 @@ async fn run_agent_inner(
             ctx.config.as_ref().and_then(|config| config.mcp.as_deref()),
             codemode_mode,
         );
+        // A structured Code Mode child carries its own result tool shaped
+        // by its schema (upstream codemode-agents context hook).
+        if let Some(spec) =
+            crate::agent_tools::structured_output_spec(ctx.store.harness_root(), &ctx.chat_id)
+            && !tool_specs
+                .iter()
+                .any(|existing| existing["function"]["name"] == "structured_output")
+        {
+            tool_specs.push(spec);
+        }
         // Group powers are runtime-scoped: only a group item/chat/supervisor
         // run gets them, and they stay direct even when Code Mode is enabled.
         if ctx.group.is_some() {
@@ -2488,6 +2504,8 @@ async fn run_agent_inner(
                 } else {
                     run_subagent_tool(&ctx, &args).await
                 }
+            } else if call.function.name == "structured_output" {
+                agent_tools::structured_output(&ctx, &args).await
             } else if matches!(
                 call.function.name.as_str(),
                 "spawn_agent"

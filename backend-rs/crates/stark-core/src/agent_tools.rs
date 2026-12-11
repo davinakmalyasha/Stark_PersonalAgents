@@ -474,11 +474,26 @@ async fn close_agent(ctx: &RunContext, args: &Value) -> Result<String, String> {
 /// as the multi-agent tools. A `LIMIT:` error prefix marks a usage/rate
 /// limit for the worker-side gate.
 ///
-/// DIVERGES FROM vendor/opencode (packages/core/src/codemode-agents.ts):
-/// the child is a plain Stark subagent session (no `structured_output`
-/// tool): a schema answer is its final text parsed as JSON by the worker.
-/// `model` overrides are parsed but the run's configured provider/model
-/// serves the call (Stark has one active provider per run context).
+/// The durable `agent()` flow mirrors upstream `codemode-agents.ts`: the
+/// child carries a `codemodeAgent` marker (sidecar file keyed by chat,
+/// since Stark agent chats have no session-metadata column), schema
+/// children return through the `structured_output` tool, and the worker's
+/// wait loop re-reads recorded outputs from the child rollout.
+///
+/// DIVERGES FROM vendor/opencode (packages/core/src/tool/plugin/codemode-agents.ts):
+/// - `model` overrides are parsed but the run's configured provider/model
+///   serves the call (Stark has one active provider per run context).
+/// - `agent.start()` workers get one acknowledgement turn at spawn (Stark
+///   spawn always prompts); the worker treats that ack as no-turn via
+///   `agent_history.onlyAck`.
+/// - A resumed `agent()` wait's background rounds are trimmed to waiting
+///   for the child to settle with no Code Mode jobs of its own running;
+///   upstream additionally polls synthetic codemode notices and resumes
+///   the child through them.
+/// - `structured_output` executes are early-validated here with a JSON
+///   Schema subset checker (issue wording differs from upstream's Effect
+///   formatter; `patternProperties` unenforced). The authoritative check
+///   is upstream's Effect codec in the worker's wait scan.
 pub(crate) async fn codemode_agents_call(
     ctx: &RunContext,
     name: &str,
@@ -492,37 +507,45 @@ pub(crate) async fn codemode_agents_call(
     match name {
         "agent_start" => {
             let child = spawn_codemode_child(ctx, &input, None).await?;
-            Ok(json!({
-                "childSessionID": child.chat_id,
-                "childAgentID": child.id,
-            }))
+            Ok(json!({"childSessionID": child.chat_id}))
         }
-        "agent_wait" => {
-            let data = &input;
-            let agent_id = data
-                .get("childAgentID")
+        "agent_resume" => agent_resume(ctx, &input).await,
+        "agent_history" => agent_history(ctx, &input).await,
+        "agent_recorded" => Ok(recorded_outputs(ctx, &input)),
+        "agent_prompt" => {
+            let chat_id = child_chat_id(&input);
+            let text = args
+                .as_array()
+                .and_then(|items| items.get(1))
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string();
-            let text = wait_agent_text(ctx, &agent_id).await?;
-            // Upstream agent() stops anything the child left running.
-            let _ = close_agent(ctx, &json!({"target": agent_id})).await;
-            Ok(Value::String(text))
+            agent_prompt_text(ctx, &chat_id, &text).await?;
+            Ok(Value::Null)
         }
-        "agent_cancel" => {
-            let agent_id = input
-                .get("childAgentID")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            let _ = close_agent(ctx, &json!({"target": agent_id})).await;
+        "agent_close" | "agent_cancel" => {
+            let chat_id = child_chat_id(&input);
+            close_by_chat(ctx, &chat_id).await;
             Ok(Value::Null)
         }
         "agent_worker_start" => {
             let child = spawn_codemode_child(ctx, &input, Some("worker")).await?;
-            Ok(json!({"id": child.chat_id, "childAgentID": child.id}))
+            Ok(json!({"id": child.chat_id}))
+        }
+        "agent_worker_set_output" => {
+            let chat_id = args
+                .as_array()
+                .and_then(|items| items.first())
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let output = args.as_array().and_then(|items| items.get(1)).cloned();
+            set_worker_output(ctx, &chat_id, output.as_ref());
+            Ok(Value::Null)
         }
         "agent_worker_ask" => {
+            // Legacy combined ask (prompt + drain): kept for ad-hoc peers;
+            // the worker's ask loop uses prompt/drain primitives instead.
             let chat_id = args
                 .as_array()
                 .and_then(|items| items.first())
@@ -568,10 +591,8 @@ pub(crate) async fn codemode_agents_call(
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string();
-            let store = store(ctx).await?;
-            if let Some(agent) = store.by_chat(&chat_id).await.map_err(|e| e.to_string())? {
-                let _ = close_agent(ctx, &json!({"target": agent.id})).await;
-            }
+            mark_worker_closed(ctx, &chat_id);
+            close_by_chat(ctx, &chat_id).await;
             Ok(Value::Null)
         }
         "llm_call" => llm_call(ctx, &input).await,
@@ -586,6 +607,588 @@ fn schema_suffix(schema: Option<&Value>) -> String {
             serde_json::to_string(schema).unwrap_or_default()
         ),
         None => String::new(),
+    }
+}
+
+/// The spawn acknowledgement a worker child gets before its first ask
+/// (Stark spawn always prompts; upstream workers start silent).
+const WORKER_ACK_MESSAGE: &str = "You are a Code Mode worker session. Acknowledge briefly in one short message, then wait for instructions.";
+
+/// Upstream `frame()` (codemode-agents.ts): the task prompt a script's
+/// `agent()` child wakes with. The worker recomputes the same text to
+/// count attempts in the child's history.
+fn frame_prompt(prompt: &str, structured: bool) -> String {
+    let tail = if structured {
+        "- When you are done, call the `structured_output` tool once with your result. Its input schema is the shape the script needs; your turn ends as soon as it is accepted. Do not put the result in a text reply."
+    } else {
+        "- End with the result itself as your final message: no greetings, confirmations or summary of what you did. If asked for JSON, reply with only the JSON, with no code fence."
+    };
+    format!(
+        "You are a subagent started by a Code Mode script. The script reads your response as data as soon as you stop; no person reads it.\n- Do the task below, and only that task.\n- If a background script or shell command is running and your answer depends on it, wait for it before finishing instead of ending your turn early. Anything still running when the worker closes is stopped.\n{tail}\n\nTask:\n{prompt}"
+    )
+}
+
+fn marker_path(harness_root: &std::path::Path, chat_id: &str) -> std::path::PathBuf {
+    let safe: String = chat_id
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    harness_root
+        .join(".deep_agents")
+        .join("codemode")
+        .join("markers")
+        .join(format!("{safe}.json"))
+}
+
+/// Upstream `sessionMarker`: the marker is only valid for its own child
+/// and when `structured` is a boolean. Stark keeps markers in sidecar
+/// files keyed by chat id instead of session metadata.
+fn read_marker(harness_root: &std::path::Path, chat_id: &str) -> Option<Value> {
+    let raw = std::fs::read_to_string(marker_path(harness_root, chat_id)).ok()?;
+    let value: Value = serde_json::from_str(&raw).ok()?;
+    let object = value.as_object()?;
+    if object.get("childID").and_then(Value::as_str) != Some(chat_id)
+        || !object.get("structured").is_some_and(Value::is_boolean)
+    {
+        return None;
+    }
+    Some(value)
+}
+
+fn write_marker(harness_root: &std::path::Path, chat_id: &str, marker: &Value) {
+    let path = marker_path(harness_root, chat_id);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, serde_json::to_string(marker).unwrap_or_default());
+}
+
+fn update_marker(
+    harness_root: &std::path::Path,
+    chat_id: &str,
+    f: impl FnOnce(&mut serde_json::Map<String, Value>),
+) {
+    let mut value = read_marker(harness_root, chat_id)
+        .unwrap_or_else(|| json!({"childID": chat_id, "structured": false, "kind": "worker"}));
+    if let Some(object) = value.as_object_mut() {
+        f(object);
+    }
+    write_marker(harness_root, chat_id, &value);
+}
+
+fn mark_worker_closed(ctx: &RunContext, chat_id: &str) {
+    update_marker(ctx.store.harness_root(), chat_id, |object| {
+        object.insert("closed".to_string(), Value::Bool(true));
+    });
+}
+
+fn set_worker_output(ctx: &RunContext, chat_id: &str, output: Option<&Value>) {
+    update_marker(ctx.store.harness_root(), chat_id, |object| match output {
+        Some(output) if output.is_object() => {
+            object.insert("structured".to_string(), Value::Bool(true));
+            if let Some(schema) = output.get("json") {
+                object.insert("schema".to_string(), schema.clone());
+            }
+            object.insert(
+                "wrapped".to_string(),
+                Value::Bool(
+                    output
+                        .get("wrapped")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                ),
+            );
+        }
+        _ => {
+            object.insert("structured".to_string(), Value::Bool(false));
+            object.remove("schema");
+            object.remove("wrapped");
+        }
+    });
+}
+
+/// The `structured_output` tool spec for a run whose session is a
+/// structured Code Mode child (upstream context hook: the tool exists
+/// only there, shaped by the child's own schema). `None` otherwise.
+pub fn structured_output_spec(harness_root: &std::path::Path, chat_id: &str) -> Option<Value> {
+    let marker = read_marker(harness_root, chat_id)?;
+    if marker.get("structured").and_then(Value::as_bool) != Some(true)
+        || marker.get("closed").and_then(Value::as_bool) == Some(true)
+    {
+        return None;
+    }
+    let schema = marker.get("schema")?.clone();
+    Some(json!({
+        "type": "function",
+        "function": {
+            "name": "structured_output",
+            "description": "Return your final result to the script that started you. Call it once when your work is done; your turn ends immediately once the result is accepted.",
+            "parameters": schema,
+        }
+    }))
+}
+
+fn child_chat_id(value: &Value) -> String {
+    if let Some(text) = value.as_str() {
+        return text.to_string();
+    }
+    value
+        .get("childSessionID")
+        .or_else(|| value.get("id"))
+        .or_else(|| value.get("childID"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+async fn close_by_chat(ctx: &RunContext, chat_id: &str) {
+    if let Ok(store) = store(ctx).await
+        && let Ok(Some(agent)) = store.by_chat(chat_id).await
+    {
+        let _ = close_agent(ctx, &json!({"target": agent.id})).await;
+    }
+}
+
+async fn agent_prompt_text(ctx: &RunContext, chat_id: &str, text: &str) -> Result<(), String> {
+    let store = store(ctx).await?;
+    let agent = store
+        .by_chat(chat_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("unknown Code Mode child session {chat_id}"))?;
+    message_agent(
+        ctx,
+        &json!({"target": agent.id, "message": text, "wake": true}),
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Upstream `sessions.resume` + last-assistant read: waits for the
+/// child's current turn to settle (and its own Code Mode jobs to drain),
+/// then reports the final text or the turn's error.
+async fn agent_resume(ctx: &RunContext, input: &Value) -> Result<Value, String> {
+    let chat_id = child_chat_id(input);
+    let store = store(ctx).await?;
+    let agent = store
+        .by_chat(&chat_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("unknown Code Mode child session {chat_id}"))?;
+    let fresh = loop {
+        let Some(current) = store
+            .get(&agent.id)
+            .await
+            .map_err(|error| error.to_string())?
+        else {
+            return Err(format!("unknown agent {}", agent.id));
+        };
+        let mut settled = is_terminal(&current.status);
+        if settled {
+            let jobs = codemode_worker_jobs(ctx, &chat_id).await;
+            settled = jobs.as_array().is_none_or(|jobs| jobs.is_empty());
+        }
+        if settled {
+            break current;
+        }
+        tokio::select! {
+            biased;
+            _ = ctx.cancel.cancelled() => return Err("cancelled by the user".to_string()),
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+    };
+    let text = agent_final_text(ctx, &fresh).await?;
+    if fresh.status == "failed" {
+        let message = if !fresh.result.trim().is_empty() {
+            fresh.result.clone()
+        } else if !text.trim().is_empty() {
+            text.clone()
+        } else {
+            "agent failed".to_string()
+        };
+        return Ok(json!({
+            "text": text,
+            "error": {"message": message, "type": "failed"},
+        }));
+    }
+    Ok(json!({"text": text}))
+}
+
+async fn agent_history(ctx: &RunContext, input: &Value) -> Result<Value, String> {
+    let chat_id = child_chat_id(input);
+    let history = ctx
+        .store
+        .history(&chat_id, 100_000)
+        .await
+        .map_err(|error| error.to_string())?;
+    let user_texts: Vec<String> = history
+        .iter()
+        .filter(|message| message.role == "user")
+        .map(|message| message.content.clone())
+        .collect();
+    let only_ack =
+        !user_texts.is_empty() && user_texts.iter().all(|text| text == WORKER_ACK_MESSAGE);
+    Ok(json!({"userTexts": user_texts, "onlyAck": only_ack}))
+}
+
+/// Upstream `recordedOutput`: completed `structured_output` call inputs,
+/// newest first. Completion is a non-error `function_call_output` for the
+/// same call id in the child's rollout.
+fn recorded_outputs(ctx: &RunContext, input: &Value) -> Value {
+    use stark_store::rollout::{ResponseItemPayload, RolloutItem, find_rollout, read_rollout};
+    let chat_id = child_chat_id(input);
+    let Some(path) = find_rollout(ctx.store.harness_root(), &chat_id) else {
+        return json!([]);
+    };
+    let lines = read_rollout(&path);
+    let mut completed = std::collections::HashSet::new();
+    for line in &lines {
+        if let RolloutItem::ResponseItem {
+            payload:
+                ResponseItemPayload::FunctionCallOutput {
+                    call_id, is_error, ..
+                },
+            ..
+        } = &line.item
+            && !*is_error
+        {
+            completed.insert(call_id.clone());
+        }
+    }
+    let mut inputs: Vec<Value> = Vec::new();
+    for line in &lines {
+        if let RolloutItem::ResponseItem {
+            payload:
+                ResponseItemPayload::FunctionCall {
+                    call_id,
+                    name,
+                    arguments,
+                    ..
+                },
+            ..
+        } = &line.item
+            && name == "structured_output"
+            && completed.contains(call_id)
+            && let Ok(value) = serde_json::from_str::<Value>(arguments)
+        {
+            inputs.push(value);
+        }
+    }
+    inputs.reverse();
+    Value::Array(inputs)
+}
+
+/// The `structured_output` tool (upstream codemode-agents plugin
+/// registration): only a structured Code Mode child of this session may
+/// call it, and the input is checked against the child's schema before
+/// the turn ends.
+pub async fn structured_output(ctx: &RunContext, args: &Value) -> ToolOutcome {
+    let marker = read_marker(ctx.store.harness_root(), &ctx.chat_id)
+        .filter(|marker| marker.get("structured").and_then(Value::as_bool) == Some(true))
+        .filter(|marker| marker.get("closed").and_then(Value::as_bool) != Some(true));
+    let Some(schema) = marker.and_then(|marker| marker.get("schema").cloned()) else {
+        return ToolOutcome::err(
+            "structured_output only works in an agent started by a Code Mode script with a schema.",
+        );
+    };
+    let mut issues = Vec::new();
+    validate_schema(&schema, args, &schema, "", &mut issues, 0);
+    if issues.is_empty() {
+        return ToolOutcome::ok("Result recorded and returned to the script.");
+    }
+    let mut lines: Vec<String> = issues
+        .iter()
+        .take(8)
+        .map(|(path, message)| {
+            format!(
+                "- {}: {}",
+                if path.is_empty() { "root" } else { path },
+                message
+            )
+        })
+        .collect();
+    if issues.len() > 8 {
+        lines.push(format!("- ...and {} more", issues.len() - 8));
+    }
+    ToolOutcome::err(format!(
+        "The result does not match the required schema:\n{}\n\nCall structured_output again with a corrected result.",
+        lines.join("\n")
+    ))
+}
+
+fn schema_type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn resolve_ref(root: &Value, reference: &str) -> Option<Value> {
+    let mut current = root.clone();
+    for part in reference.strip_prefix("#/")?.split('/') {
+        let key = part.replace("~1", "/").replace("~0", "~");
+        current = match &current {
+            Value::Object(object) => object.get(&key)?.clone(),
+            Value::Array(items) => items.get(key.parse::<usize>().ok()?)?.clone(),
+            _ => return None,
+        };
+    }
+    Some(current)
+}
+
+fn join_path(path: &str, key: &str) -> String {
+    if !key.is_empty() && key.bytes().all(|byte| byte.is_ascii_digit()) {
+        format!("{path}[{key}]")
+    } else if path.is_empty() {
+        key.to_string()
+    } else {
+        format!("{path}.{key}")
+    }
+}
+
+/// Early schema validation for `structured_output` (see the divergence
+/// note on `codemode_agents_call`): JSON Schema subset — types, const/
+/// enum, string/number/array bounds, object required/properties/
+/// additionalProperties, combinators, `$ref`. `patternProperties` and
+/// format assertions are not enforced; the worker's upstream codec
+/// check at wait time is authoritative.
+fn validate_schema(
+    schema: &Value,
+    value: &Value,
+    root: &Value,
+    path: &str,
+    issues: &mut Vec<(String, String)>,
+    depth: usize,
+) {
+    if depth > 64 {
+        return;
+    }
+    let Some(schema) = schema.as_object() else {
+        return;
+    };
+    if let Some(reference) = schema.get("$ref").and_then(Value::as_str)
+        && let Some(target) = resolve_ref(root, reference)
+    {
+        validate_schema(&target, value, root, path, issues, depth + 1);
+        return;
+    }
+    let types: Vec<&str> = match schema.get("type") {
+        Some(Value::String(one)) => vec![one.as_str()],
+        Some(Value::Array(many)) => many.iter().filter_map(Value::as_str).collect(),
+        _ => Vec::new(),
+    };
+    if !types.is_empty() {
+        let matches = |kind: &str| match kind {
+            "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
+            "number" => value.is_number(),
+            other => schema_type_name(value) == other,
+        };
+        if !types.iter().any(|kind| matches(kind)) {
+            issues.push((
+                path.to_string(),
+                format!(
+                    "expected {}, got {}",
+                    types.join(" or "),
+                    schema_type_name(value)
+                ),
+            ));
+            return;
+        }
+    }
+    if let Some(constant) = schema.get("const")
+        && value != constant
+    {
+        issues.push((path.to_string(), format!("expected {constant}")));
+    }
+    if let Some(Value::Array(allowed)) = schema.get("enum")
+        && !allowed.iter().any(|item| item == value)
+    {
+        issues.push((
+            path.to_string(),
+            "value is not one of the allowed values".to_string(),
+        ));
+    }
+    if let Value::String(text) = value {
+        let length = text.chars().count() as i64;
+        if let Some(minimum) = schema.get("minLength").and_then(Value::as_i64)
+            && length < minimum
+        {
+            issues.push((
+                path.to_string(),
+                format!("string is shorter than {minimum} characters"),
+            ));
+        }
+        if let Some(maximum) = schema.get("maxLength").and_then(Value::as_i64)
+            && length > maximum
+        {
+            issues.push((
+                path.to_string(),
+                format!("string is longer than {maximum} characters"),
+            ));
+        }
+    }
+    if let Some(number) = value.as_f64() {
+        let bound = |key: &str| schema.get(key).and_then(Value::as_f64);
+        if let Some(minimum) = bound("minimum") {
+            let exclusive = schema.get("exclusiveMinimum").and_then(Value::as_bool) == Some(true);
+            if (exclusive && number <= minimum) || (!exclusive && number < minimum) {
+                issues.push((path.to_string(), format!("number is less than {minimum}")));
+            }
+        }
+        if let Some(maximum) = bound("maximum") {
+            let exclusive = schema.get("exclusiveMaximum").and_then(Value::as_bool) == Some(true);
+            if (exclusive && number >= maximum) || (!exclusive && number > maximum) {
+                issues.push((
+                    path.to_string(),
+                    format!("number is greater than {maximum}"),
+                ));
+            }
+        }
+        if let Some(minimum) = bound("exclusiveMinimum")
+            && schema.get("exclusiveMinimum").is_some_and(Value::is_number)
+            && number <= minimum
+        {
+            issues.push((
+                path.to_string(),
+                format!("number is not greater than {minimum}"),
+            ));
+        }
+        if let Some(maximum) = bound("exclusiveMaximum")
+            && schema.get("exclusiveMaximum").is_some_and(Value::is_number)
+            && number >= maximum
+        {
+            issues.push((
+                path.to_string(),
+                format!("number is not less than {maximum}"),
+            ));
+        }
+    }
+    if let Value::Array(items) = value {
+        if let Some(minimum) = schema.get("minItems").and_then(Value::as_u64)
+            && (items.len() as u64) < minimum
+        {
+            issues.push((
+                path.to_string(),
+                format!("array has fewer than {minimum} items"),
+            ));
+        }
+        if let Some(maximum) = schema.get("maxItems").and_then(Value::as_u64)
+            && (items.len() as u64) > maximum
+        {
+            issues.push((
+                path.to_string(),
+                format!("array has more than {maximum} items"),
+            ));
+        }
+        if let Some(item_schema) = schema.get("items")
+            && item_schema.as_bool() != Some(false)
+        {
+            for (index, item) in items.iter().enumerate() {
+                let item_path = format!("{path}[{index}]");
+                validate_schema(item_schema, item, root, &item_path, issues, depth + 1);
+            }
+        }
+    }
+    if let Value::Object(object) = value {
+        let properties = schema.get("properties").and_then(Value::as_object);
+        if let Some(Value::Array(required)) = schema.get("required") {
+            for key in required.iter().filter_map(Value::as_str) {
+                if !object.contains_key(key) {
+                    issues.push((
+                        join_path(path, key),
+                        "missing required property".to_string(),
+                    ));
+                }
+            }
+        }
+        if let Some(properties) = properties {
+            for (key, subschema) in properties {
+                if let Some(entry) = object.get(key) {
+                    validate_schema(
+                        subschema,
+                        entry,
+                        root,
+                        &join_path(path, key),
+                        issues,
+                        depth + 1,
+                    );
+                }
+            }
+        }
+        match schema.get("additionalProperties") {
+            Some(Value::Bool(false)) => {
+                for key in object.keys() {
+                    if properties.is_none_or(|properties| !properties.contains_key(key)) {
+                        issues.push((join_path(path, key), "unexpected property".to_string()));
+                    }
+                }
+            }
+            Some(additional @ Value::Object(_)) => {
+                for (key, entry) in object {
+                    if properties.is_none_or(|properties| !properties.contains_key(key)) {
+                        validate_schema(
+                            additional,
+                            entry,
+                            root,
+                            &join_path(path, key),
+                            issues,
+                            depth + 1,
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(Value::Array(subs)) = schema.get("allOf") {
+        for sub in subs {
+            validate_schema(sub, value, root, path, issues, depth + 1);
+        }
+    }
+    if let Some(Value::Array(subs)) = schema.get("anyOf")
+        && !subs.iter().any(|sub| {
+            let mut probe_issues = Vec::new();
+            validate_schema(sub, value, root, path, &mut probe_issues, depth + 1);
+            probe_issues.is_empty()
+        })
+    {
+        issues.push((
+            path.to_string(),
+            "does not match any of the allowed schemas".to_string(),
+        ));
+    }
+    if let Some(Value::Array(subs)) = schema.get("oneOf") {
+        let count = subs
+            .iter()
+            .filter(|sub| {
+                let mut probe_issues = Vec::new();
+                validate_schema(sub, value, root, path, &mut probe_issues, depth + 1);
+                probe_issues.is_empty()
+            })
+            .count();
+        if count != 1 {
+            issues.push((
+                path.to_string(),
+                "does not match exactly one schema".to_string(),
+            ));
+        }
+    }
+    if let Some(sub) = schema.get("not") {
+        let mut probe_issues = Vec::new();
+        validate_schema(sub, value, root, path, &mut probe_issues, depth + 1);
+        if probe_issues.is_empty() {
+            issues.push((path.to_string(), "matches a forbidden schema".to_string()));
+        }
     }
 }
 
@@ -605,11 +1208,24 @@ async fn spawn_codemode_child(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
+    // Upstream `Output` travels as {json, wrapped}; a bare `schema` is the
+    // script's schema (unwrapped) from older peers.
+    let (schema_json, wrapped, structured) = match (input.get("output"), input.get("schema")) {
+        (Some(output), _) if output.is_object() => (
+            output.get("json").cloned(),
+            output
+                .get("wrapped")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            true,
+        ),
+        (_, Some(schema)) => (Some(schema.clone()), false, true),
+        _ => (None, false, false),
+    };
     let message = if worker.is_some() {
-        "You are a Code Mode worker session. Acknowledge briefly in one short message, then wait for instructions."
-            .to_string()
+        WORKER_ACK_MESSAGE.to_string()
     } else {
-        format!("{}{}", prompt, schema_suffix(input.get("schema")))
+        frame_prompt(&prompt, structured)
     };
     let agent_type = input
         .get("agent")
@@ -630,12 +1246,32 @@ async fn spawn_codemode_child(
     }
     spawn_agent(ctx, &args).await?;
     let agents = store.list(None).await.map_err(|error| error.to_string())?;
-    agents
+    let child = agents
         .into_iter()
         .filter(|agent| agent.parent_id.as_deref() == Some(current.id.as_str()))
         .filter(|agent| agent.nickname == task_name || agent.path.ends_with(&task_name))
         .max_by_key(|agent| agent.created_at.clone())
-        .ok_or_else(|| "Code Mode child session was not created".to_string())
+        .ok_or_else(|| "Code Mode child session was not created".to_string())?;
+    let mut marker = json!({
+        "childID": child.chat_id,
+        "structured": if worker.is_some() { false } else { structured },
+    });
+    if worker.is_some() {
+        marker["kind"] = json!("worker");
+    } else {
+        marker["kind"] = json!("agent");
+        if let Some(run_id) = input.get("runID").and_then(Value::as_str) {
+            marker["runID"] = json!(run_id);
+        }
+        if structured {
+            if let Some(schema) = &schema_json {
+                marker["schema"] = schema.clone();
+            }
+            marker["wrapped"] = json!(wrapped);
+        }
+    }
+    write_marker(ctx.store.harness_root(), &child.chat_id, &marker);
+    Ok(child)
 }
 
 /// Stark model refs are `provider/model#variant` upstream-style; the run's
@@ -648,27 +1284,6 @@ fn split_model(model: &str) -> (String, Option<String>) {
     };
     let bare = head.rsplit('/').next().unwrap_or(head);
     (bare.to_string(), variant)
-}
-
-async fn wait_agent_text(ctx: &RunContext, agent_id: &str) -> Result<String, String> {
-    let store = store(ctx).await?;
-    loop {
-        let Some(agent) = store
-            .get(agent_id)
-            .await
-            .map_err(|error| error.to_string())?
-        else {
-            return Err(format!("unknown agent {agent_id}"));
-        };
-        if is_terminal(&agent.status) {
-            return agent_final_text(ctx, &agent).await;
-        }
-        tokio::select! {
-            biased;
-            _ = ctx.cancel.cancelled() => return Err("cancelled by the user".to_string()),
-            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
-        }
-    }
 }
 
 fn is_terminal(status: &str) -> bool {
@@ -945,13 +1560,26 @@ mod tests {
     async fn codemode_agents_start_wait_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = context(dir.path()).await;
-        let started = codemode_agents_call(&ctx, "agent_start", &json!([{"prompt": "do it"}]))
-            .await
-            .expect("agent_start");
-        let child_id = started["childAgentID"].as_str().unwrap().to_string();
-        assert!(!started["childSessionID"].as_str().unwrap().is_empty());
+        let started = codemode_agents_call(
+            &ctx,
+            "agent_start",
+            &json!([{"prompt": "do it", "runID": "run-1"}]),
+        )
+        .await
+        .expect("agent_start");
+        let child_session = started["childSessionID"].as_str().unwrap().to_string();
+        assert!(!child_session.is_empty());
+        assert!(started.get("childAgentID").is_none());
 
         let store = AgentStore::open(dir.path()).await.unwrap();
+        let child = store.by_chat(&child_session).await.unwrap().unwrap();
+        let child_id = child.id.clone();
+        // The durable marker records kind/run for the wait reconnect.
+        let marker = read_marker(dir.path(), &child_session).expect("marker");
+        assert_eq!(marker["kind"], json!("agent"));
+        assert_eq!(marker["runID"], json!("run-1"));
+        assert_eq!(marker["structured"], json!(false));
+
         store
             .finish(&child_id, "completed", "child done", json!({}))
             .await
@@ -963,14 +1591,82 @@ mod tests {
             .await
             .unwrap();
 
-        let waited =
-            codemode_agents_call(&ctx, "agent_wait", &json!([started, {"prompt": "do it"}]))
-                .await
-                .expect("agent_wait");
-        assert_eq!(waited, Value::String("child done".to_string()));
+        let resumed = codemode_agents_call(&ctx, "agent_resume", &json!([child_session.clone()]))
+            .await
+            .expect("agent_resume");
+        assert_eq!(resumed, json!({"text": "child done"}));
+        codemode_agents_call(&ctx, "agent_close", &json!([child_session]))
+            .await
+            .expect("agent_close");
         // agent() stops anything the child left running: closed after wait.
         let closed = store.get(&child_id).await.unwrap().unwrap();
         assert_eq!(closed.status, "closed");
+    }
+
+    #[tokio::test]
+    async fn structured_output_validates_against_the_marker_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path()).await;
+        // No marker: the tool does not work in this session.
+        let unmarked = structured_output(&ctx, &json!({"spam": true})).await;
+        assert!(unmarked.is_error);
+        assert!(
+            unmarked
+                .content
+                .contains("only works in an agent started by a Code Mode script")
+        );
+
+        let schema = json!({
+            "type": "object",
+            "properties": {"spam": {"type": "boolean"}},
+            "required": ["spam"],
+            "additionalProperties": false,
+        });
+        write_marker(
+            dir.path(),
+            &ctx.chat_id,
+            &json!({
+                "childID": ctx.chat_id,
+                "structured": true,
+                "kind": "agent",
+                "schema": schema,
+                "wrapped": false,
+            }),
+        );
+        let spec = structured_output_spec(dir.path(), &ctx.chat_id).expect("spec");
+        assert_eq!(spec["function"]["name"], json!("structured_output"));
+        assert_eq!(spec["function"]["parameters"]["required"], json!(["spam"]));
+
+        let ok = structured_output(&ctx, &json!({"spam": true})).await;
+        assert!(!ok.is_error, "{}", ok.content);
+        assert_eq!(ok.content, "Result recorded and returned to the script.");
+
+        let bad = structured_output(&ctx, &json!({"spam": "yes", "extra": 1})).await;
+        assert!(bad.is_error);
+        assert!(
+            bad.content.contains("does not match the required schema"),
+            "{}",
+            bad.content
+        );
+        assert!(bad.content.contains("expected boolean"), "{}", bad.content);
+        assert!(
+            bad.content.contains("unexpected property"),
+            "{}",
+            bad.content
+        );
+        assert!(
+            bad.content.contains("Call structured_output again"),
+            "{}",
+            bad.content
+        );
+
+        // A closed marker stops working (upstream expectedOutput).
+        update_marker(dir.path(), &ctx.chat_id, |object| {
+            object.insert("closed".to_string(), Value::Bool(true));
+        });
+        assert!(structured_output_spec(dir.path(), &ctx.chat_id).is_none());
+        let closed = structured_output(&ctx, &json!({"spam": true})).await;
+        assert!(closed.is_error);
     }
 
     #[tokio::test]

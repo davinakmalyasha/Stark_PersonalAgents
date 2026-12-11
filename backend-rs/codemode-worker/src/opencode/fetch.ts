@@ -5,16 +5,12 @@
  * permission service and `opencode://` API become a host RPC; the request
  * itself runs in the Bun sidecar with the real `Response` object.
  *
- * DIVERGES FROM vendor/opencode (packages/core/src/codemode/fetch.ts):
- * upstream registers fetch via `Host.fn` with an idempotent GET/HEAD
- * predicate (psychoscript 0.15), so a handoff suspend during a slow GET
- * aborts and replays it on resume. The worker pins psychoscript 0.2.1,
- * whose `Host.fn` idempotent flag is a static boolean, so fetch stays
- * `Extension.async` and a suspend during fetch fails (the run ends
- * interrupted at the restart). Pinned by a worker test.
+ * Registered via `Host.fn` with an idempotent GET/HEAD predicate, exactly
+ * as upstream: a handoff suspend during a slow GET aborts it and the
+ * resume sends it again; anything else is not retried.
  */
 import { Effect } from "effect"
-import { Extension } from "@opencode/codemode"
+import { Extension, Host } from "@opencode/codemode"
 import { isRecord } from "./record.ts"
 import { Run, type RunShape } from "./run.ts"
 import type { HostCall } from "./host.ts"
@@ -161,12 +157,28 @@ export function makeFetch(call: HostCall, bun: BunBody) {
     }
   }
 
-  return Extension.make({ name: "fetch", globals: { fetch: Extension.async(fetch) } })
+  return Extension.make({
+    name: "fetch",
+    globals: {
+      fetch: Host.fn((args) => fetch(args[0] as string | URL, (args[1] ?? {}) as Init), {
+        type: "async",
+        idempotent: (args) => {
+          const init = args[1]
+          // fetch only accepts a string method, and a request with anything else may be a write it would reject. Never
+          // treat one as a read: the suspend would abort it and a resume would send it again.
+          if (isRecord(init) && init.method !== undefined && typeof init.method !== "string") return false
+          const method = isRecord(init) && typeof init.method === "string" ? init.method.toUpperCase() : "GET"
+          return method === "GET" || method === "HEAD"
+        },
+        takesFunctions: true,
+      }),
+    },
+  })
 }
 
 /** What to show for a fetch call: its method and URL. */
 export const display = (args: ReadonlyArray<unknown>) => {
   const [input, init] = args
-  const method = isRecord(init) && typeof init.method === "string" ? init.method.toUpperCase() : "GET"
+  const method = isRecord(init) && init.method !== undefined ? String(init.method).toUpperCase() : "GET"
   return { method, url: String(input) }
 }

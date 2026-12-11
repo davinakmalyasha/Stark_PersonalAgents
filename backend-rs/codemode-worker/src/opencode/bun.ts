@@ -8,7 +8,7 @@
  * and diff metadata stay authoritative.
  */
 import { Effect } from "effect"
-import { Extension } from "@opencode/codemode"
+import { Extension, Host } from "@opencode/codemode"
 import fs from "node:fs"
 import { constants } from "node:os"
 import path from "node:path"
@@ -394,8 +394,17 @@ export function makeBun(call: HostCall) {
     globals: {
       Bun: {
         file: open,
-        write: Extension.async(writeTo),
-        Glob: Extension.constructible(makeGlob),
+        write: Host.fn((args) => writeTo(args[0], args[1], args[2] as { readonly createPath?: boolean } | undefined), {
+          type: "async",
+          takesFunctions: true,
+        }),
+        Glob: Host.fn(
+          (args) => {
+            if (typeof args[0] !== "string") throw new TypeError("Bun.Glob expects a pattern string.")
+            return makeGlob(args[0])
+          },
+          { constructible: true },
+        ),
       },
     },
   })

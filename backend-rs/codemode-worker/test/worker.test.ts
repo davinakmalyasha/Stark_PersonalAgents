@@ -317,7 +317,8 @@ describe("codemode-worker", () => {
       const res = await execute(peer, `throw new Error("boom")`, "run_err")
       expect(res.result.ok).toBe(false)
       expect(res.result.error).toBe(true)
-      expect(res.result.text).toBe("Error: boom")
+      // psychoscript 0.16 error messages carry the program frame (upstream keeps it).
+      expect(res.result.text).toMatch(/^Error: boom\n {4}at <program>:1:\d+$/)
     } finally {
       await peer.close()
     }
@@ -327,7 +328,7 @@ describe("codemode-worker", () => {
     const peer = new Peer()
     try {
       const res = await execute(peer, `console.log("before"); throw new Error("boom")`, "run_logs_fail")
-      expect(res.result.text).toBe("Error: boom\n\nLogs:\nbefore")
+      expect(res.result.text).toMatch(/^Error: boom\n {4}at <program>:1:\d+\n\nLogs:\nbefore$/)
     } finally {
       await peer.close()
     }
@@ -873,16 +874,15 @@ describe("codemode-worker", () => {
     }
   })
 
-  // DIVERGENCE (pinned): upstream registers fetch with an idempotent
-  // GET/HEAD predicate (psychoscript 0.15), so a suspend during a slow GET
-  // aborts and replays it on resume. The worker's psychoscript 0.2.1 only
-  // supports a static boolean, so fetch stays Extension.async and a
-  // suspend during fetch fails; the run then ends interrupted at restart.
-  test("suspend during a slow fetch fails while the call is in flight", async () => {
+  // Upstream registers fetch with an idempotent GET/HEAD predicate, so a
+  // suspend during a slow GET aborts it and the resume sends it again.
+  test("suspend during a slow fetch aborts and replays it on resume", async () => {
+    let hits = 0
     const server = Bun.serve({
       port: 0,
       async fetch() {
-        await new Promise((r) => setTimeout(r, 3000))
+        hits++
+        await new Promise((r) => setTimeout(r, 1500))
         return new Response("slow-body")
       },
     })
@@ -896,13 +896,26 @@ describe("codemode-worker", () => {
       })
       await new Promise((r) => setTimeout(r, 500))
       const suspended = (await peer.request("suspend", { runId: "run_slow_fetch" })) as {
-        result?: { stateBase64: string | null }
+        result?: { stateBase64: string | null; rows?: unknown; callSeq?: number }
         error?: { message: string }
       }
-      expect(suspended.result?.stateBase64 ?? null).toBeNull()
+      expect(suspended.result?.stateBase64).toBeTruthy()
       const first = (await executing) as { result: { ok: boolean; text: string; suspended?: boolean } }
-      expect(first.result.suspended).toBeFalsy()
-      expect(first.result.text).toBe("slow-body")
+      expect(first.result.suspended).toBe(true)
+
+      const resumed = (await peer.request("resume", {
+        runId: "run_slow_fetch",
+        cwd: process.cwd(),
+        full: true,
+        tools: TOOLS,
+        stateBase64: suspended.result!.stateBase64,
+        rows: suspended.result!.rows,
+        callSeq: suspended.result!.callSeq,
+      })) as { result: { ok: boolean; text: string; error: boolean } }
+      expect(resumed.result.ok).toBe(true)
+      expect(resumed.result.text).toBe("slow-body")
+      // The in-flight GET was aborted at suspend and sent again on resume.
+      expect(hits).toBe(2)
     } finally {
       await peer.close()
       server.stop(true)

@@ -20,7 +20,7 @@
  *   exists host-side; the run ends interrupted at the restart.
  */
 import { Effect } from "effect"
-import { Extension } from "@opencode/codemode"
+import { Extension, Host } from "@opencode/codemode"
 import { isRecord } from "./record.ts"
 import { Run, type RunShape } from "./run.ts"
 import { HostCallError, type HostCall } from "./host.ts"
@@ -439,9 +439,12 @@ export function makeAgents(call: HostCall) {
       }),
     )
 
-  const agentGlobal = Object.assign(Extension.async(agentFn), {
-    start: Extension.async(agentStart),
-  })
+  const agentGlobal = Object.assign(
+    Host.fn((args) => agentFn(args[0], args[1]), { type: "async" }),
+    {
+      start: Host.fn((args) => agentStart(args[0]), { type: "async" }),
+    },
+  )
 
   const llmImpl = async (run: RunShape, prompt: unknown, options?: unknown): Promise<unknown> => {
         const input = parseInput("llm", prompt, options, ["model", "system", "label", "schema", "retries"])
@@ -460,13 +463,15 @@ export function makeAgents(call: HostCall) {
         })
         }
 
-  const llm = Extension.async((prompt: unknown, options?: unknown) =>
-    Run.use((run) =>
-      Effect.tryPromise({
-        try: () => llmImpl(run, prompt, options),
-        catch: (error) => error,
-      }),
-    ),
+  const llm = Host.fn(
+    (args) =>
+      Run.use((run) =>
+        Effect.tryPromise({
+          try: () => llmImpl(run, args[0], args[1]),
+          catch: (error) => error,
+        }),
+      ),
+    { type: "async", idempotent: true },
   )
 
   const extension = Extension.make({

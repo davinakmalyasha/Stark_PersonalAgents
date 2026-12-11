@@ -1442,16 +1442,16 @@ fn argument_matches(value: &Value, kind: &str) -> bool {
     }
 }
 
-/// OpenCode v2 behavior: a direct call to a Code Mode tool still runs, but
-/// inside an implicit one-call program. The result carries a repair note so
-/// the next turn uses `execute`. Inner timeline deltas are suppressed so the
-/// transcript shows one tool row, not two.
+/// OpenCode v2 behavior: a direct call to a Code Mode tool still runs —
+/// the snapshot path executes the tool directly as a nested call, not via a
+/// worker program — and the result carries a repair note so the next turn
+/// uses `execute`. Inner timeline deltas are suppressed so the transcript
+/// shows one tool row, not two. Direct execution also keeps batch
+/// same-path serialization applied to the repaired call.
 async fn repair_direct_program_call(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcome {
-    let args_json = serde_json::to_string(args).unwrap_or_else(|_| "{}".to_string());
     let expression = code_mode_tool_expression(name);
-    let code = format!("return await {expression}({args_json});");
     let inner = ctx.clone().with_in_program(true).without_code_delta();
-    let outcome = codemode::handle(&inner, &json!({"code": code})).await;
+    let outcome = Box::pin(dispatch(name, args, &inner)).await;
     let mut content = format!(
         "<tool-repair>\nThere is no \"{name}\" tool, so this ran inside execute as {expression}(input). Call it there next time.\n</tool-repair>\n\n"
     );

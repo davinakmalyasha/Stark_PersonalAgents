@@ -238,8 +238,8 @@ Mirrors upstream `codemode/*` (tool/catalog/instructions/job/fetch/bun):
   run; parse failures carry the collision hint. Result metadata is
   exactly `{toolCalls, error?, files?}`; failures name the failed call
   when one of several stopped the script. Direct calls to catalog tools
-  are repaired into a one-call program with the upstream
-  `<tool-repair>` note.
+  execute directly as nested calls (upstream snapshot repair) with the
+  upstream `<tool-repair>` note.
 - In full mode, scripts run as jobs: foreground waits `timeout`
   (default 2 min), then moves to the background with the upstream
   receipt text; completion arrives as `<background-result

@@ -484,7 +484,11 @@ pub(crate) async fn codemode_agents_call(
     name: &str,
     args: &Value,
 ) -> Result<Value, String> {
-    let input = args.as_array().and_then(|items| items.first()).cloned().unwrap_or(Value::Null);
+    let input = args
+        .as_array()
+        .and_then(|items| items.first())
+        .cloned()
+        .unwrap_or(Value::Null);
     match name {
         "agent_start" => {
             let child = spawn_codemode_child(ctx, &input, None).await?;
@@ -592,7 +596,10 @@ async fn spawn_codemode_child(
 ) -> Result<AgentRecord, String> {
     let store = store(ctx).await?;
     let current = current(ctx, &store).await?;
-    let task_name = format!("cmagent_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+    let task_name = format!(
+        "cmagent_{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..10]
+    );
     let prompt = input
         .get("prompt")
         .and_then(Value::as_str)
@@ -646,7 +653,11 @@ fn split_model(model: &str) -> (String, Option<String>) {
 async fn wait_agent_text(ctx: &RunContext, agent_id: &str) -> Result<String, String> {
     let store = store(ctx).await?;
     loop {
-        let Some(agent) = store.get(agent_id).await.map_err(|error| error.to_string())? else {
+        let Some(agent) = store
+            .get(agent_id)
+            .await
+            .map_err(|error| error.to_string())?
+        else {
             return Err(format!("unknown agent {agent_id}"));
         };
         if is_terminal(&agent.status) {
@@ -698,7 +709,11 @@ async fn ask_agent_text(ctx: &RunContext, chat_id: &str, message: &str) -> Resul
     )
     .await?;
     loop {
-        let Some(fresh) = store.get(&agent.id).await.map_err(|error| error.to_string())? else {
+        let Some(fresh) = store
+            .get(&agent.id)
+            .await
+            .map_err(|error| error.to_string())?
+        else {
             return Err(format!("unknown agent {}", agent.id));
         };
         let changed = fresh.result != before.0 || fresh.updated_at != before.1;
@@ -732,7 +747,11 @@ async fn codemode_worker_jobs(ctx: &RunContext, chat_id: &str) -> Value {
             }));
         }
     }
-    let dir = ctx.store.harness_root().join(".deep_agents").join("codemode");
+    let dir = ctx
+        .store
+        .harness_root()
+        .join(".deep_agents")
+        .join("codemode");
     if let Ok(entries) = std::fs::read_dir(&dir) {
         for entry in entries.flatten() {
             let path = entry.path();
@@ -939,11 +958,15 @@ mod tests {
             .unwrap();
         // finish_with_ack flips back to queued while the spawn message is
         // unacked; force the terminal state a real runner would leave.
-        store.set_status(&child_id, "completed", false).await.unwrap();
-
-        let waited = codemode_agents_call(&ctx, "agent_wait", &json!([started, {"prompt": "do it"}]))
+        store
+            .set_status(&child_id, "completed", false)
             .await
-            .expect("agent_wait");
+            .unwrap();
+
+        let waited =
+            codemode_agents_call(&ctx, "agent_wait", &json!([started, {"prompt": "do it"}]))
+                .await
+                .expect("agent_wait");
         assert_eq!(waited, Value::String("child done".to_string()));
         // agent() stops anything the child left running: closed after wait.
         let closed = store.get(&child_id).await.unwrap().unwrap();
@@ -970,9 +993,12 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            axum::serve(listener, Router::new().route("/chat/completions", post(mock_sse)))
-                .await
-                .unwrap();
+            axum::serve(
+                listener,
+                Router::new().route("/chat/completions", post(mock_sse)),
+            )
+            .await
+            .unwrap();
         });
 
         let dir = tempfile::tempdir().unwrap();

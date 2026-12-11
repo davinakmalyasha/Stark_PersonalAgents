@@ -146,7 +146,10 @@ impl WorkerInner {
     /// the live resume host.
     fn remove_host_if(&self, run_id: &str, host: &Arc<RunHost>) {
         let mut runs = self.runs.lock().unwrap();
-        if runs.get(run_id).is_some_and(|current| Arc::ptr_eq(current, host)) {
+        if runs
+            .get(run_id)
+            .is_some_and(|current| Arc::ptr_eq(current, host))
+        {
             runs.remove(run_id);
         }
     }
@@ -985,7 +988,7 @@ pub async fn suspend_code_mode_jobs(harness_root: &Path) -> usize {
             }
             let suspended = match manager.suspend_run(&run_id).await {
                 Ok(Some(suspended)) => suspended,
-                Ok(None) => { continue }
+                Ok(None) => continue,
                 Err(error) => {
                     tracing::warn!(
                         run_id = %run_id,
@@ -995,8 +998,8 @@ pub async fn suspend_code_mode_jobs(harness_root: &Path) -> usize {
                     continue;
                 }
             };
-            let Ok(bytes) = base64::engine::general_purpose::STANDARD
-                .decode(&suspended.state_base64)
+            let Ok(bytes) =
+                base64::engine::general_purpose::STANDARD.decode(&suspended.state_base64)
             else {
                 continue;
             };
@@ -1034,7 +1037,9 @@ pub async fn suspend_code_mode_jobs(harness_root: &Path) -> usize {
 /// sources that define the runtime.
 pub fn worker_fingerprint_cached(harness_root: &Path) -> String {
     static CACHE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| worker_fingerprint(harness_root)).clone()
+    CACHE
+        .get_or_init(|| worker_fingerprint(harness_root))
+        .clone()
 }
 
 pub fn worker_fingerprint(harness_root: &Path) -> String {

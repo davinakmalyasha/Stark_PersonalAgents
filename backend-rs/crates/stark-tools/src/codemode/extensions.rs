@@ -687,7 +687,11 @@ async fn agents_call(host: &RunHost, name: &str, args: &[Value]) -> Result<Value
 fn repl_file(host: &RunHost, session_id: &str, mode_key: &str) -> PathBuf {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(format!("{session_id}\0{mode_key}").as_bytes());
-    let name: String = digest.iter().take(16).map(|byte| format!("{byte:02x}")).collect();
+    let name: String = digest
+        .iter()
+        .take(16)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     host.ctx
         .harness_root
         .join(".deep_agents")
@@ -719,7 +723,9 @@ async fn repl_save(host: &RunHost, args: &[Value]) -> Result<Value, HostError> {
     }
     let text = serde_json::to_string(&json!({"cells": cells})).unwrap_or_default();
     if text.len() > 32 * 1024 * 1024 {
-        return Err(HostError::message("REPL session state is too large to save"));
+        return Err(HostError::message(
+            "REPL session state is too large to save",
+        ));
     }
     let temporary = path.with_extension("tmp");
     std::fs::write(&temporary, &text)
@@ -731,8 +737,8 @@ async fn repl_save(host: &RunHost, args: &[Value]) -> Result<Value, HostError> {
 pub async fn handle(host: &RunHost, name: &str, args: &[Value]) -> Result<Value, HostError> {
     match name {
         "agent_start" | "agent_wait" | "agent_cancel" | "agent_worker_start"
-        | "agent_worker_ask" | "agent_worker_jobs" | "agent_worker_stop"
-        | "agent_worker_close" | "llm_call" => agents_call(host, name, args).await,
+        | "agent_worker_ask" | "agent_worker_jobs" | "agent_worker_stop" | "agent_worker_close"
+        | "llm_call" => agents_call(host, name, args).await,
         "repl_load" => repl_load(host, args).await,
         "repl_save" => repl_save(host, args).await,
         "api_fetch" => api_fetch(host, args).await,

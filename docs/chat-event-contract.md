@@ -170,9 +170,9 @@ Compaction follows upstream `session/compaction.ts`:
   summary, `{{input}} in · {{output}} out`), failures name cancelled /
   interrupted / failed with an error card.
 - Divergences: no compaction hooks or compaction-agent model override,
-  native provider compaction unsupported (boundary handling ported), and
-  the epoch advance also rebases the CodeMode catalog shim (Phase 6 folds
-  codemode into instruction state as the `core/codemode` source).
+  native provider compaction unsupported (boundary handling ported). The
+  epoch advance rebaselines every instruction source, `core/codemode`
+  included, exactly like upstream instruction state.
 
 ## Context usage
 
@@ -215,6 +215,60 @@ Divergences from upstream are marked inline with
 instead of the PTY WebSocket, sandbox-built PTY environment, loopback
 daemon HTTP instead of pipes, Stark permission engine in front of
 shell creation).
+
+## Code Mode (`execute`)
+
+Mirrors upstream `codemode/*` (tool/catalog/instructions/job/fetch/bun):
+
+- Modes are upstream `Mode{full, agents, repl, subagent}` decided per
+  session: `full` needs the `full_codemode` flag and a reachable
+  `execute` policy, `repl` needs full, `subagent` marks child sessions.
+  Flags resolve upstream-style (`OPENCODE_FLAGS` → `experimental.*` →
+  channel default; dev builds on, packaged releases off; `opencode_api`
+  local-only). Availability is policy: `execute` in the agent's effective
+  tools. There is no per-agent code-mode config.
+- The catalog rides instruction state as the `core/codemode` source
+  (summary JSON; inline budget 0 — pinned listings only, the rest via
+  `search()`), with `core/codemode-agents` second when agent globals are
+  available. Updates follow upstream `update()` (restated namespaces
+  full, one shared budget for additions, newly-shown tools as changed).
+- `execute` runs a confined program in the Bun sidecar against the real
+  `@opencode/codemode` runtime. Input blocks
+  (`// @input: name <<'TAG'`) are lifted to `inputs.<name>` before the
+  run; parse failures carry the collision hint. Result metadata is
+  exactly `{toolCalls, error?, files?}`; failures name the failed call
+  when one of several stopped the script. Direct calls to catalog tools
+  are repaired into a one-call program with the upstream
+  `<tool-repair>` note.
+- In full mode, scripts run as jobs: foreground waits `timeout`
+  (default 2 min), then moves to the background with the upstream
+  receipt text; completion arrives as `<background-result
+  kind="codemode">`. A planned handoff suspends live full runs
+  (one attempt, 1500 ms budget) into snapshot files under
+  `.deep_agents/codemode/snapshots/` (magic + header + state, build
+  fingerprint, 64 MiB cap); the next server resumes them and delivers
+  the real result. Unsuspended running jobs deliver
+  `Interrupted by server restart.`; lost/foreign snapshots deliver the
+  upstream `lost` text.
+- `fetch("opencode:///api/...")` goes in-process to this server's own
+  API (already signed in), gated as the `opencode api <method> <path>`
+  shell command; `/api/session/current` names the calling chat.
+- `agent()`/`agent.start()`/`llm()` (flag `codemode_agents`) run Stark
+  subagents and one-shot provider calls host-side, with upstream
+  option-parsing texts, limit gating, and schema checking.
+- REPL (flag `codemode_repl`, full only): top-level bindings persist
+  across calls in a session; `modeKey` switches clear state with the
+  empty-REPL notice. Warm caps: 64 sessions / 256 MiB / 30 min idle
+  (5 min subagent).
+
+Divergences: REPL sessions replay prior cells (pinned psychoscript has
+no session API — rows accumulate, side effects replay, 50-cell cap);
+`agent()` is not a durable call (suspend during it fails); schema
+answers are final-text JSON, not a `structured_output` tool call;
+`llm()` model overrides ride the run's configured provider; a suspend
+during `fetch` fails (no idempotent predicate on psychoscript 0.2.1);
+foreground scripts interrupted by a restart resume as background
+results instead of settling the original call.
 
 ## Invariants
 

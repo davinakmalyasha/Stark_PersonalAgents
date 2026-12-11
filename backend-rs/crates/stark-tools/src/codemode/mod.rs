@@ -471,12 +471,7 @@ pub async fn handle(ctx: &ToolContext, args: &Value) -> ToolOutcome {
         }
         Some(Ok(Err(error))) => {
             if full {
-                job_manager.finish(
-                    &run_id,
-                    jobs::JobStatus::Error,
-                    None,
-                    Some(error.clone()),
-                );
+                job_manager.finish(&run_id, jobs::JobStatus::Error, None, Some(error.clone()));
                 job_manager.mark_delivered(&run_id);
             }
             if error == "CANCELLED" {
@@ -687,7 +682,11 @@ pub async fn resume_code_mode_job(
     } else {
         job.scope.clone()
     })
-    .with_access(if job.access.is_empty() { "write" } else { &job.access })
+    .with_access(if job.access.is_empty() {
+        "write"
+    } else {
+        &job.access
+    })
     .with_mode(if job.mode.is_empty() {
         "build".to_string()
     } else {
@@ -731,20 +730,13 @@ pub async fn resume_and_finish_code_mode_job(
     let result = match resume_code_mode_job(harness_root, job).await {
         Ok(result) => result,
         Err(error) => {
-            job_manager.finish(
-                &job.id,
-                jobs::JobStatus::Error,
-                None,
-                Some(error.clone()),
-            );
-            let finished = job_manager.get(&job.id).unwrap_or_else(|| {
-                jobs::JobInfo {
-                    id: job.id.clone(),
-                    chat_id: job.chat_id.clone(),
-                    status: jobs::JobStatus::Error,
-                    error: Some(error.clone()),
-                    ..jobs::JobInfo::default()
-                }
+            job_manager.finish(&job.id, jobs::JobStatus::Error, None, Some(error.clone()));
+            let finished = job_manager.get(&job.id).unwrap_or_else(|| jobs::JobInfo {
+                id: job.id.clone(),
+                chat_id: job.chat_id.clone(),
+                status: jobs::JobStatus::Error,
+                error: Some(error.clone()),
+                ..jobs::JobInfo::default()
             });
             return Err(jobs::completion_message(&finished));
         }
@@ -752,10 +744,7 @@ pub async fn resume_and_finish_code_mode_job(
     if result.suspended {
         return Ok(None);
     }
-    let truncated = tool_output::truncate(
-        &result.text,
-        &tool_output::directory(harness_root),
-    );
+    let truncated = tool_output::truncate(&result.text, &tool_output::directory(harness_root));
     let status = if result.error {
         jobs::JobStatus::Error
     } else {

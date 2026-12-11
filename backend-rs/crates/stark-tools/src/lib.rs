@@ -44,14 +44,13 @@ pub use browser::browser_preview;
 pub use checkpoint::{Checkpoint, RestoreReport, SnapshotGroup};
 pub use codemode::catalog::{CatalogItem as CodeModeCatalogItem, Summary as CodeModeSummary};
 pub use codemode::instructions as codemode_instructions;
-pub use codemode::worker::{WorkerManager, runtime_status as code_mode_runtime_status};
 pub use codemode::jobs::{
-    JobInfo as CodeModeJobInfo, JobNotice,
-    acknowledge_notice as acknowledge_code_mode_notice,
+    JobInfo as CodeModeJobInfo, JobNotice, acknowledge_notice as acknowledge_code_mode_notice,
     recover_notices as recover_code_mode_notices,
     recover_resumable_jobs as recover_resumable_code_mode_jobs,
 };
 pub use codemode::worker::suspend_code_mode_jobs;
+pub use codemode::worker::{WorkerManager, runtime_status as code_mode_runtime_status};
 pub use codemode::{
     execute_description as code_mode_execute_description,
     resume_and_finish_code_mode_job as resume_code_mode_job_and_finish, resume_code_mode_job,
@@ -132,8 +131,12 @@ pub type BackgroundHook = Arc<dyn Fn(String) + Send + Sync>;
 /// subagent machinery + provider here. Errors prefixed `LIMIT:` mark a
 /// usage/rate limit (upstream `CallError.limit`).
 pub type CodemodeAgentsHook = Arc<
-    dyn Fn(String, serde_json::Value) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<serde_json::Value, String>> + Send>>
-        + Send
+    dyn Fn(
+            String,
+            serde_json::Value,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<serde_json::Value, String>> + Send>,
+        > + Send
         + Sync,
 >;
 pub type AuditHook = Arc<dyn Fn(&str, &str, serde_json::Value) + Send + Sync>;
@@ -2867,12 +2870,7 @@ There is no \"read\" tool"
             },
             true,
         );
-        let first = dispatch(
-            "execute",
-            &json!({"code": "const z = 41;"}),
-            &ctx,
-        )
-        .await;
+        let first = dispatch("execute", &json!({"code": "const z = 41;"}), &ctx).await;
         assert!(!first.is_error, "{}", first.content);
         let second = dispatch("execute", &json!({"code": "return z + 1;"}), &ctx).await;
         assert!(!second.is_error, "{}", second.content);

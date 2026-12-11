@@ -1165,8 +1165,7 @@ async fn main() -> anyhow::Result<()> {
         tracing::info!("shutdown signal received");
         // Handoff first: suspend live full-mode Code Mode jobs so the next
         // server resumes them from their snapshots (upstream suspendAll).
-        let suspended =
-            stark_tools::suspend_code_mode_jobs(&signal_state.harness_root).await;
+        let suspended = stark_tools::suspend_code_mode_jobs(&signal_state.harness_root).await;
         if suspended > 0 {
             tracing::info!("shutdown: suspended {suspended} Code Mode run(s) for resume");
         }
@@ -2352,10 +2351,7 @@ async fn deliver_code_mode_notice(state: &ServerState, job_id: &str, chat_id: &s
     let target = match canvas_target(state, &chat) {
         Ok(target) => target,
         Err(error) => {
-            tracing::warn!(
-                "Code Mode restart notice for {} dropped: {error}",
-                job_id
-            );
+            tracing::warn!("Code Mode restart notice for {} dropped: {error}", job_id);
             stark_tools::acknowledge_code_mode_notice(&state.harness_root, job_id);
             return;
         }

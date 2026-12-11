@@ -66,9 +66,7 @@ fn safe_run_id(run_id: &str) -> bool {
 /// Upstream `CodeModeTool.lost`: a wait whose saved state is gone or from
 /// another build fails with this message.
 pub fn lost_text(run_id: &str) -> String {
-    format!(
-        "Script {run_id} was lost: its saved state is gone or from another OpenCode build."
-    )
+    format!("Script {run_id} was lost: its saved state is gone or from another OpenCode build.")
 }
 
 pub fn write(harness_root: &Path, header: &Header, bytes: &[u8]) -> Result<(), String> {
@@ -102,10 +100,7 @@ pub fn write(harness_root: &Path, header: &Header, bytes: &[u8]) -> Result<(), S
         .map_err(|_error| {
             let _ = std::fs::remove_file(&temporary);
             // Upstream `WriteError.message`.
-            format!(
-                "Could not save Code Mode snapshot {:?}",
-                header.run_id
-            )
+            format!("Could not save Code Mode snapshot {:?}", header.run_id)
         })
 }
 

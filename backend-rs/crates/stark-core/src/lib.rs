@@ -1241,9 +1241,7 @@ async fn run_agent_inner(
     .with_access(ctx.file_access.as_str())
     .with_codemode(codemode_mode, codemode_available)
     .with_codemode_agents_hook(if codemode_mode.agents {
-        Some(
-            Arc::new(CodemodeAgentsContext::from_run(&ctx)).hook()
-        )
+        Some(Arc::new(CodemodeAgentsContext::from_run(&ctx)).hook())
     } else {
         None
     })

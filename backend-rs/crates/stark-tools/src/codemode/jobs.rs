@@ -311,14 +311,20 @@ fn job_info_from(id: &str, stored: &Value) -> JobInfo {
             .get("error")
             .and_then(Value::as_str)
             .map(str::to_string),
-        started_at_ms: stored.get("started_at_ms").and_then(Value::as_u64).unwrap_or(0),
+        started_at_ms: stored
+            .get("started_at_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
         completed_at_ms: stored.get("completed_at_ms").and_then(Value::as_u64),
         cwd: strings("cwd"),
         scope: strings("scope"),
         access: strings("access"),
         mode: strings("mode"),
         full: stored.get("full").and_then(Value::as_bool).unwrap_or(false),
-        agents: stored.get("agents").and_then(Value::as_bool).unwrap_or(false),
+        agents: stored
+            .get("agents")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         allowed_tools: string_list("allowed_tools"),
         mcp_servers: string_list("mcp_servers"),
         snapshot: stored

@@ -124,6 +124,7 @@ pub struct ShellManager {
     store: ShellStore,
     backend: Backend,
     arms: Arc<Mutex<HashMap<String, u64>>>,
+    harness_root: PathBuf,
 }
 
 static MANAGERS: OnceLock<Mutex<HashMap<PathBuf, Arc<ShellManager>>>> = OnceLock::new();
@@ -163,6 +164,7 @@ impl ShellManager {
                 Backend::Local
             },
             arms: Arc::new(Mutex::new(HashMap::new())),
+            harness_root: root.clone(),
         });
         if matches!(manager.backend, Backend::Local) {
             manager.reconcile_local().await;
@@ -188,6 +190,7 @@ impl ShellManager {
             store,
             backend: Backend::Local,
             arms: Arc::new(Mutex::new(HashMap::new())),
+            harness_root: root.clone(),
         });
         manager.reconcile_local_with(killed_reason).await;
         manager
@@ -252,9 +255,31 @@ impl ShellManager {
         }
     }
 
+    fn registry(&self) -> Arc<crate::job_registry::JobRegistry> {
+        crate::job_registry::JobRegistry::for_root(self.harness_root.clone())
+    }
+
+    /// Mirrors a shell record into the generic job registry (upstream
+    /// durable job row for shell jobs). Best-effort: registry writes
+    /// never fail the shell path.
+    fn mirror_register_shell(&self, record: &ShellRecord) {
+        let mut info = crate::job_registry::JobInfo::new(
+            record.id.clone(),
+            crate::job_registry::JobKind::Shell,
+            record.session_id.clone().unwrap_or_default(),
+        );
+        info.title = Some(record.command.clone());
+        info.shell_id = Some(record.id.clone());
+        info.command = Some(record.command.clone());
+        info.time.started = record.started_ms;
+        self.registry().register(info);
+    }
+
     pub async fn create(self: &Arc<Self>, input: CreateShellInput) -> ShellResult<ShellRecord> {
         if let Backend::Daemon(client) = &self.backend {
-            return client.create(&input).await;
+            let record = client.create(&input).await?;
+            self.mirror_register_shell(&record);
+            return Ok(record);
         }
         if !input.cwd.is_dir() {
             return Err(ShellError::Failed(format!(
@@ -336,6 +361,7 @@ impl ShellManager {
         if let Some(deadline) = deadline {
             self.arm(&id, deadline);
         }
+        self.mirror_register_shell(&record);
         self.spawn_monitor(id.clone());
         Ok(record)
     }
@@ -381,6 +407,21 @@ impl ShellManager {
             .store
             .finish(id, final_status, exit.map(i64::from), None, None, now_ms())
             .await;
+        let (job_status, job_error) = match final_status {
+            "killed" => (crate::job_registry::JobStatus::Cancelled, None),
+            "timeout" => (
+                crate::job_registry::JobStatus::Error,
+                Some("timed out".to_string()),
+            ),
+            _ => match exit {
+                Some(0) | None => (crate::job_registry::JobStatus::Completed, None),
+                Some(code) => (
+                    crate::job_registry::JobStatus::Error,
+                    Some(format!("Exit code: {code}")),
+                ),
+            },
+        };
+        self.registry().update(id, job_status, None, job_error);
         let _ = self.store.evict_excess(SHELL_EXITED_LIMIT).await;
     }
 
@@ -624,7 +665,11 @@ impl ShellManager {
 
     pub async fn release(&self, id: &str) -> ShellResult<()> {
         if let Backend::Daemon(client) = &self.backend {
-            return client.release(id).await;
+            let result = client.release(id).await;
+            if result.is_ok() {
+                self.registry().mark_delivered(id);
+            }
+            return result;
         }
         let record = self.get(id).await?;
         if record.retain {
@@ -634,6 +679,7 @@ impl ShellManager {
                 .map_err(|e| ShellError::Failed(e.to_string()))?;
             let _ = self.store.evict_excess(SHELL_EXITED_LIMIT).await;
         }
+        self.registry().mark_delivered(id);
         Ok(())
     }
 

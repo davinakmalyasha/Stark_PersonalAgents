@@ -321,6 +321,26 @@ history-sequence check; a user-declined fetch approval rewraps as
 synthesized feedback (Stark approvals are select-only, no typed
 correction channel).
 
+## Background jobs (experimental)
+
+Mirrors upstream `job.list`/`job.cancel` (`/api/experimental/job`):
+one durable registry row per background job (`.deep_agents/jobs/`)
+for kinds `shell`, `subagent`, `image`, `video`, `codemode`, in the
+upstream `Job.Info` shape. Codemode jobs and shell commands mirror
+into the registry at launch/finish/delivery; durable subagent spawns
+register subagent rows (Code Mode `agent()` children do not — they are
+durable waits, not jobs). List returns running plus
+not-yet-delivered finished rows (delivered rows retained up to 25),
+filtered by `sessionID`/`kind`/`status`, with `descendants=true`
+walking the agent parent chain. Shell/subagent statuses refresh from
+their producer stores at list time. Cancel is 204-idempotent:
+shells stop via the shell manager, Code Mode jobs via the worker
+cancel, subagents via the durable-agent cancel.
+
+Divergences: no `experimental.job.updated` bus events yet (list is
+pull-based); image/video rows have no producers until the generate
+surface lands.
+
 ## Invariants
 
 - One chat has at most one live run.

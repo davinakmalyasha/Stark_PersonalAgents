@@ -418,6 +418,11 @@ impl JobManager {
         );
         drop(jobs);
         self.persist(id);
+        // Mirror into the generic job registry (upstream Job durable row).
+        let mut info =
+            crate::job_registry::JobInfo::new(id, crate::job_registry::JobKind::Codemode, chat_id);
+        info.time.started = now as i64;
+        crate::job_registry::JobRegistry::for_root(self.harness_root.clone()).register(info);
     }
 
     /// Starts a job only when no row exists yet (foreground runs that may
@@ -469,17 +474,29 @@ impl JobManager {
         output: Option<String>,
         error: Option<String>,
     ) {
+        let registry_status = match status {
+            JobStatus::Running => crate::job_registry::JobStatus::Running,
+            JobStatus::Completed => crate::job_registry::JobStatus::Completed,
+            JobStatus::Error => crate::job_registry::JobStatus::Error,
+            JobStatus::Cancelled => crate::job_registry::JobStatus::Cancelled,
+        };
         {
             let mut jobs = self.jobs.lock().unwrap();
             let Some(stored) = jobs.get_mut(id) else {
                 return;
             };
             stored.info.status = status;
-            stored.info.output = output;
-            stored.info.error = error;
+            stored.info.output = output.clone();
+            stored.info.error = error.clone();
             stored.info.completed_at_ms = Some(now_ms());
         }
         self.persist(id);
+        crate::job_registry::JobRegistry::for_root(self.harness_root.clone()).update(
+            id,
+            registry_status,
+            output,
+            error,
+        );
     }
 
     pub fn harness_root(&self) -> &Path {
@@ -505,6 +522,9 @@ impl JobManager {
             }
         }
         let _ = std::fs::remove_file(job_file(&self.harness_root, id));
+        // The generic registry keeps the delivered row (pruned past 25)
+        // even though the codemode-local row is deleted above.
+        crate::job_registry::JobRegistry::for_root(self.harness_root.clone()).mark_delivered(id);
     }
 
     fn persist(&self, id: &str) {

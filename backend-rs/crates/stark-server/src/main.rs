@@ -51,6 +51,7 @@ mod group_runner;
 mod harness_lock;
 mod inbox_loop;
 mod pairing;
+mod pty_daemon;
 mod schedule_runner;
 mod screen_routes;
 mod shell_daemon;
@@ -363,6 +364,13 @@ async fn main() -> anyhow::Result<()> {
     if std::env::args().any(|arg| arg == "shell-daemon") {
         return shell_daemon::run().await;
     }
+    // Detached persistent-PTY daemon mode (`stark-server pty-daemon
+    // --runtime-dir <root> --name <id>`): owns terminal sessions across
+    // server restarts (upstream persistent-pty daemon).
+    if std::env::args().any(|arg| arg == "pty-daemon") {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        std::process::exit(pty_daemon::daemon_main(&args));
+    }
     let _ = tracing_log::LogTracer::init();
     let subscriber = tracing_subscriber::fmt()
         .with_env_filter(
@@ -667,6 +675,17 @@ async fn main() -> anyhow::Result<()> {
     background.push(tokio::spawn(async move {
         deliver_code_mode_restart_notices(codemode_state).await;
     }));
+    if stark_config::flags::enabled("sqlite_fts") {
+        let fts_store = state.store.clone();
+        background.push(tokio::spawn(async move {
+            match fts_store.rebuild_search_index().await {
+                Ok(count) => {
+                    tracing::info!("session search index rebuilt ({count} sessions)")
+                }
+                Err(error) => tracing::warn!("session search index rebuild failed: {error}"),
+            }
+        }));
+    }
     background.push(tokio::spawn(async {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(300)).await;
@@ -754,6 +773,10 @@ async fn main() -> anyhow::Result<()> {
             delete(remove_provider_key_handler),
         )
         .route("/api/provider/usage", get(provider_usage_handler))
+        .route(
+            "/api/experimental/session/stats",
+            get(session_stats_handler),
+        )
         .route(
             "/api/experimental/session/{session_id}/context/usage",
             get(context_usage_handler),
@@ -954,6 +977,11 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/agents", get(agents_handler))
         .route("/api/agents/{agent_id}", get(agent_handler))
         .route("/api/agents/{agent_id}/cancel", post(agent_cancel_handler))
+        .route("/api/experimental/job", get(job_list_handler))
+        .route(
+            "/api/experimental/job/{id}/cancel",
+            post(job_cancel_handler),
+        )
         .route(
             "/api/agents/{agent_id}/message",
             post(agent_message_handler),
@@ -4053,6 +4081,513 @@ async fn agent_cancel_handler(
 }
 
 #[derive(Debug, Deserialize, Default)]
+struct JobListQuery {
+    #[serde(rename = "sessionID", default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    descendants: Option<String>,
+}
+
+/// Refreshes registry shell/subagent rows from their producer stores
+/// (shell records and durable agent records are authoritative for
+/// liveness; registry mirrors can lag a daemon-side finish).
+async fn refresh_job_statuses(
+    state: &ServerState,
+    registry: &stark_tools::job_registry::JobRegistry,
+) {
+    use stark_tools::job_registry::{JobKind, JobStatus};
+    let agent_store = AgentStore::open(&state.harness_root).await.ok();
+    for info in registry.all_infos() {
+        let mapped = match info.kind {
+            JobKind::Shell => {
+                let Some(shell_id) = info.shell_id.as_deref() else {
+                    continue;
+                };
+                let Ok(record) = state.shells.get(shell_id).await else {
+                    continue;
+                };
+                match record.status.as_str() {
+                    "running" => JobStatus::Running,
+                    "killed" => JobStatus::Cancelled,
+                    "exited" if record.exit == Some(0) || record.exit.is_none() => {
+                        JobStatus::Completed
+                    }
+                    _ => JobStatus::Error,
+                }
+            }
+            JobKind::Subagent => {
+                let Some(child) = info.child_session_id.as_deref() else {
+                    continue;
+                };
+                let Some(store) = agent_store.as_ref() else {
+                    continue;
+                };
+                let Ok(Some(agent)) = store.by_chat(child).await else {
+                    continue;
+                };
+                match agent.status.as_str() {
+                    "completed" => JobStatus::Completed,
+                    "failed" => JobStatus::Error,
+                    "cancelled" | "interrupted" | "closed" => JobStatus::Cancelled,
+                    _ => JobStatus::Running,
+                }
+            }
+            _ => continue,
+        };
+        if mapped != info.status {
+            registry.update(&info.id, mapped, None, None);
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct SessionStatsQuery {
+    #[serde(default)]
+    from: Option<i64>,
+    #[serde(default)]
+    to: Option<i64>,
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    timezone: Option<String>,
+    #[serde(default)]
+    tools: Option<String>,
+}
+
+fn stats_day_key(epoch_ms: i64) -> String {
+    // UTC day grouping (upstream default timezone; named zones are
+    // accepted and ignored — documented divergence).
+    chrono::DateTime::from_timestamp_millis(epoch_ms)
+        .map(|time| time.format("%Y-%m-%d").to_string())
+        .unwrap_or_default()
+}
+
+fn stats_longest_streak(days: &[String]) -> i64 {
+    let ordinal = |day: &str| -> i64 {
+        let parts: Vec<i64> = day.split('-').filter_map(|p| p.parse().ok()).collect();
+        if parts.len() != 3 {
+            return 0;
+        }
+        chrono::NaiveDate::from_ymd_opt(parts[0] as i32, parts[1] as u32, parts[2] as u32)
+            .map(|date| date.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp() / 86_400)
+            .unwrap_or(0)
+    };
+    let mut longest = 0i64;
+    let mut current = 0i64;
+    let mut previous: Option<i64> = None;
+    for day in days {
+        let ord = ordinal(day);
+        current = if previous.is_some_and(|prev| ord - prev == 1) {
+            current + 1
+        } else {
+            1
+        };
+        longest = longest.max(current);
+        previous = Some(ord);
+    }
+    longest
+}
+
+fn stats_median(values: &[f64]) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let middle = sorted.len() / 2;
+    Some(if sorted.len().is_multiple_of(2) {
+        (sorted[middle - 1] + sorted[middle]) / 2.0
+    } else {
+        sorted[middle]
+    })
+}
+
+/// Upstream `session.stats` (experimental): aggregate session
+/// activity, token usage, and tool reliability over a time range,
+/// computed from the canonical rollouts (Stark's token records live
+/// there; per-model token attribution follows the preceding assistant
+/// message, and the `timezone` parameter is accepted but day grouping
+/// is UTC — documented divergences).
+async fn session_stats_handler(
+    State(state): State<ServerState>,
+    Query(query): Query<SessionStatsQuery>,
+) -> Response {
+    use stark_store::rollout::{ResponseItemPayload, RolloutItem};
+    use std::collections::{HashMap, HashSet};
+
+    let tool_mode = query.tools.as_deref().unwrap_or("summary");
+    if !matches!(tool_mode, "none" | "summary" | "detail") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": format!("invalid tools mode: {tool_mode}")})),
+        )
+            .into_response();
+    }
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let to = query.to.unwrap_or(now_ms);
+    if query.from.is_some_and(|from| from >= to) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid range: from must be before to"})),
+        )
+            .into_response();
+    }
+
+    // Collect (chat_id, is_root, lines) for every chat in scope.
+    let agent_store = AgentStore::open(&state.harness_root).await.ok();
+    let chats = state.store.all_chats().await;
+    let mut scoped: Vec<(String, bool, Vec<stark_store::rollout::RolloutLine>)> = Vec::new();
+    let mut earliest: Option<i64> = None;
+    for chat in &chats {
+        let Some(chat_id) = chat.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if let Some(project) = &query.project
+            && chat.get("workspace_id").and_then(Value::as_str) != Some(project.as_str())
+        {
+            continue;
+        }
+        let Some(path) = stark_store::rollout::find_rollout(&state.harness_root, chat_id) else {
+            continue;
+        };
+        let lines = stark_store::rollout::read_rollout(&path);
+        let is_root = match (&agent_store, chat_id) {
+            (Some(store), id) => store
+                .by_chat(id)
+                .await
+                .ok()
+                .flatten()
+                .is_none_or(|agent| agent.parent_id.is_none()),
+            _ => true,
+        };
+        for line in &lines {
+            if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(&line.timestamp) {
+                let ms = parsed.timestamp_millis();
+                earliest = Some(earliest.map_or(ms, |min: i64| min.min(ms)));
+            }
+        }
+        scoped.push((chat_id.to_string(), is_root, lines));
+    }
+    let from = query.from.unwrap_or_else(|| earliest.unwrap_or(to));
+    if from >= to {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid range: from must be before to"})),
+        )
+            .into_response();
+    }
+    let in_range = |line: &stark_store::rollout::RolloutLine| -> Option<i64> {
+        let ms = chrono::DateTime::parse_from_rfc3339(&line.timestamp)
+            .ok()?
+            .timestamp_millis();
+        (from..to).contains(&ms).then_some(ms)
+    };
+
+    let mut sessions: HashSet<String> = HashSet::new();
+    let mut subagents: HashSet<String> = HashSet::new();
+    let mut prompts = 0i64;
+    let mut steps = 0i64;
+    let mut tokens = json!({"input": 0i64, "output": 0i64, "reasoning": 0i64, "cache": {"read": 0i64, "write": 0i64}});
+    let mut cost = 0f64;
+    let mut activity: HashMap<String, i64> = HashMap::new();
+    // (provider, model, variant) -> aggregate
+    let mut models: HashMap<(String, String, String), Value> = HashMap::new();
+    let mut tool_totals =
+        json!({"calls": 0i64, "succeeded": 0i64, "failed": 0i64, "unfinished": 0i64});
+    let mut tool_detail: HashMap<String, (i64, i64, i64, i64, Vec<f64>)> = HashMap::new();
+
+    let bump = |map: &mut Value, key: &str, by: i64| {
+        let current = map.get(key).and_then(Value::as_i64).unwrap_or(0);
+        map[key] = json!(current + by);
+    };
+
+    for (chat_id, is_root, lines) in &scoped {
+        // Completed outputs keyed by call id for tool accounting.
+        let mut outputs: HashMap<&str, (bool, i64)> = HashMap::new();
+        for line in lines {
+            if let RolloutItem::ResponseItem {
+                payload:
+                    ResponseItemPayload::FunctionCallOutput {
+                        call_id, is_error, ..
+                    },
+                ..
+            } = &line.item
+                && let Some(ms) = in_range(line)
+            {
+                outputs.insert(call_id.as_str(), (*is_error, ms));
+            }
+        }
+        let mut last_model_key: Option<(String, String, String)> = None;
+        for line in lines {
+            let Some(ms) = in_range(line) else { continue };
+            match &line.item {
+                RolloutItem::ResponseItem {
+                    payload:
+                        ResponseItemPayload::Message {
+                            role,
+                            provider,
+                            model,
+                            ..
+                        },
+                    ..
+                } => {
+                    if *is_root {
+                        sessions.insert(chat_id.clone());
+                    } else {
+                        subagents.insert(chat_id.clone());
+                    }
+                    if role == "user" {
+                        if *is_root {
+                            prompts += 1;
+                        }
+                        last_model_key = None;
+                    } else if role == "assistant" {
+                        steps += 1;
+                        *activity.entry(stats_day_key(ms)).or_insert(0) += 1;
+                        last_model_key = match (provider, model) {
+                            (Some(provider), Some(model))
+                                if !provider.is_empty() && !model.is_empty() =>
+                            {
+                                let key = (provider.clone(), model.clone(), String::new());
+                                let entry = models.entry(key.clone()).or_insert_with(|| {
+                                    json!({
+                                        "model": {"providerID": provider, "id": model},
+                                        "steps": 0i64,
+                                        "tokens": {"input": 0i64, "output": 0i64, "reasoning": 0i64, "cache": {"read": 0i64, "write": 0i64}},
+                                        "cost": 0f64,
+                                    })
+                                });
+                                entry["steps"] = json!(entry["steps"].as_i64().unwrap_or(0) + 1);
+                                Some(key)
+                            }
+                            _ => None,
+                        };
+                    }
+                }
+                RolloutItem::TokenUsageRecord { payload } => {
+                    bump(&mut tokens, "input", payload.input_tokens as i64);
+                    bump(&mut tokens, "output", payload.output_tokens as i64);
+                    bump(
+                        &mut tokens,
+                        "reasoning",
+                        payload.reasoning_tokens.unwrap_or(0) as i64,
+                    );
+                    let read = tokens["cache"]["read"].as_i64().unwrap_or(0)
+                        + payload.cached_tokens.unwrap_or(0) as i64;
+                    tokens["cache"]["read"] = json!(read);
+                    let record_cost = payload.cost.unwrap_or(0.0);
+                    cost += record_cost;
+                    if let Some(key) = &last_model_key
+                        && let Some(entry) = models.get_mut(key)
+                    {
+                        bump(&mut entry["tokens"], "input", payload.input_tokens as i64);
+                        bump(&mut entry["tokens"], "output", payload.output_tokens as i64);
+                        bump(
+                            &mut entry["tokens"],
+                            "reasoning",
+                            payload.reasoning_tokens.unwrap_or(0) as i64,
+                        );
+                        let entry_read = entry["tokens"]["cache"]["read"].as_i64().unwrap_or(0)
+                            + payload.cached_tokens.unwrap_or(0) as i64;
+                        entry["tokens"]["cache"]["read"] = json!(entry_read);
+                        entry["cost"] = json!(entry["cost"].as_f64().unwrap_or(0.0) + record_cost);
+                    }
+                }
+                RolloutItem::ResponseItem {
+                    payload: ResponseItemPayload::FunctionCall { call_id, name, .. },
+                    ..
+                } => {
+                    let (succeeded, failed, duration) = match outputs.get(call_id.as_str()) {
+                        Some((is_error, done_ms)) => {
+                            (!*is_error, *is_error, Some((done_ms - ms) as f64))
+                        }
+                        None => (false, false, None),
+                    };
+                    bump(&mut tool_totals, "calls", 1);
+                    if succeeded {
+                        bump(&mut tool_totals, "succeeded", 1);
+                    } else if failed {
+                        bump(&mut tool_totals, "failed", 1);
+                    } else {
+                        bump(&mut tool_totals, "unfinished", 1);
+                    }
+                    if tool_mode == "detail" {
+                        let entry = tool_detail.entry(name.clone()).or_default();
+                        entry.0 += 1;
+                        if succeeded {
+                            entry.1 += 1;
+                        } else if failed {
+                            entry.2 += 1;
+                        } else {
+                            entry.3 += 1;
+                        }
+                        if let Some(duration) = duration {
+                            entry.4.push(duration);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut days: Vec<(String, i64)> = activity.into_iter().collect();
+    days.sort();
+    let streak = stats_longest_streak(&days.iter().map(|(day, _)| day.clone()).collect::<Vec<_>>());
+    let mut model_rows: Vec<Value> = models.into_values().collect();
+    model_rows.sort_by(|a, b| {
+        let total = |row: &Value| {
+            let t = &row["tokens"];
+            t["input"].as_i64().unwrap_or(0)
+                + t["output"].as_i64().unwrap_or(0)
+                + t["reasoning"].as_i64().unwrap_or(0)
+                + t["cache"]["read"].as_i64().unwrap_or(0)
+                + t["cache"]["write"].as_i64().unwrap_or(0)
+        };
+        total(b).cmp(&total(a))
+    });
+    let tools_json = match tool_mode {
+        "none" => json!({"mode": "none"}),
+        "summary" => json!({"mode": "summary", "totals": tool_totals}),
+        _ => {
+            let mut usage: Vec<Value> = tool_detail
+                .into_iter()
+                .map(
+                    |(name, (calls, succeeded, failed, unfinished, durations))| {
+                        let mut row = json!({
+                            "name": name,
+                            "calls": calls,
+                            "succeeded": succeeded,
+                            "failed": failed,
+                            "unfinished": unfinished,
+                        });
+                        if let Some(p50) = stats_median(&durations) {
+                            row["durationP50"] = json!(p50);
+                        }
+                        row
+                    },
+                )
+                .collect();
+            usage.sort_by_key(|row| -(row["calls"].as_i64().unwrap_or(0)));
+            json!({"mode": "detail", "totals": tool_totals, "usage": usage})
+        }
+    };
+    Json(json!({
+        "data": {
+            "range": {"from": from, "to": to},
+            "sessions": sessions.len(),
+            "subagents": subagents.len(),
+            "prompts": prompts,
+            "steps": steps,
+            "tokens": tokens,
+            "cost": cost,
+            "tools": tools_json,
+            "activeDays": days.len(),
+            "streak": streak,
+            "activity": days.iter().map(|(date, day_steps)| json!({"date": date, "steps": day_steps})).collect::<Vec<_>>(),
+            "models": model_rows,
+        }
+    }))
+    .into_response()
+}
+
+/// Upstream `job.list` (experimental): durable background jobs with
+/// kind/status/session/descendants filters.
+async fn job_list_handler(
+    State(state): State<ServerState>,
+    Query(query): Query<JobListQuery>,
+) -> Response {
+    use stark_tools::job_registry::{JobFilter, JobKind, JobRegistry, JobStatus};
+    if let Some(session_id) = &query.session_id
+        && state
+            .store
+            .chat_mode(session_id)
+            .await
+            .ok()
+            .flatten()
+            .is_none()
+    {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": format!("session not found: {session_id}")})),
+        )
+            .into_response();
+    }
+    let registry = JobRegistry::for_root(state.harness_root.clone());
+    refresh_job_statuses(&state, &registry).await;
+    // Parent chain for the descendants filter: chat -> parent chat.
+    let mut parents: std::collections::HashMap<String, String> = Default::default();
+    if query.descendants.as_deref() == Some("true")
+        && let Ok(store) = AgentStore::open(&state.harness_root).await
+        && let Ok(agents) = store.list(None).await
+    {
+        let chat_by_agent: std::collections::HashMap<&str, &str> = agents
+            .iter()
+            .map(|agent| (agent.id.as_str(), agent.chat_id.as_str()))
+            .collect();
+        for agent in &agents {
+            if let Some(parent_id) = &agent.parent_id
+                && let Some(parent_chat) = chat_by_agent.get(parent_id.as_str())
+            {
+                parents.insert(agent.chat_id.clone(), parent_chat.to_string());
+            }
+        }
+    }
+    let parent_of = |id: &str| parents.get(id).cloned();
+    let filter = JobFilter {
+        session_id: query.session_id.clone(),
+        kind: query.kind.as_deref().and_then(JobKind::parse),
+        status: query.status.as_deref().and_then(JobStatus::parse),
+        descendants: query.descendants.as_deref() == Some("true"),
+    };
+    let data = registry.list(&filter, &parent_of);
+    Json(json!({"data": data})).into_response()
+}
+
+/// Upstream `job.cancel` (experimental): cancelling a finished or
+/// unknown job does nothing (204 either way).
+async fn job_cancel_handler(State(state): State<ServerState>, Path(id): Path<String>) -> Response {
+    use stark_tools::job_registry::{JobKind, JobRegistry, JobStatus};
+    let registry = JobRegistry::for_root(state.harness_root.clone());
+    let Some(info) = registry.get(&id) else {
+        return StatusCode::NO_CONTENT.into_response();
+    };
+    match info.kind {
+        JobKind::Shell => {
+            let shell_id = info.shell_id.clone().unwrap_or_else(|| id.clone());
+            let _ = state.shells.stop(&shell_id, "killed").await;
+            registry.update(&id, JobStatus::Cancelled, None, None);
+        }
+        JobKind::Codemode => {
+            let manager =
+                stark_tools::WorkerManager::for_chat(&state.harness_root, &info.session_id);
+            if !manager.cancel(&id).await {
+                registry.update(&id, JobStatus::Cancelled, None, None);
+            }
+        }
+        JobKind::Subagent => {
+            if let Some(child) = info.child_session_id.as_deref()
+                && let Ok(store) = AgentStore::open(&state.harness_root).await
+                && let Ok(Some(agent)) = store.by_chat(child).await
+            {
+                stark_core::cancel_agent_run(&agent.id);
+                let _ = store.set_status(&agent.id, "cancelled", false).await;
+            }
+            registry.update(&id, JobStatus::Cancelled, None, None);
+        }
+        JobKind::Image | JobKind::Video => {
+            registry.update(&id, JobStatus::Cancelled, None, None);
+        }
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+#[derive(Debug, Deserialize, Default)]
 struct AgentMessageRequest {
     #[serde(default)]
     message: String,
@@ -6139,6 +6674,9 @@ async fn delete_chat_handler(
     Path((_workspace_id, chat_id)): Path<(String, String)>,
 ) -> Json<Value> {
     let ok = state.store.delete_chat(&chat_id).await.unwrap_or(false);
+    if ok {
+        let _ = state.store.remove_session_search(&chat_id).await;
+    }
     state.runs.forget(&chat_id);
     Json(json!({"status": if ok { "ok" } else { "not found" }}))
 }
@@ -6160,6 +6698,10 @@ async fn rename_chat_handler(
         .await
         .map_err(|error| bad_request(error.to_string()))?;
     if ok {
+        let _ = state
+            .store
+            .rename_session_search(&chat_id, &request.title)
+            .await;
         Ok(Json(json!({"status": "ok"})))
     } else {
         Err(not_found("chat not found"))

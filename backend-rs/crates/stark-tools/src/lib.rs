@@ -12,10 +12,12 @@ mod ds_web;
 mod head_tail;
 mod images;
 mod inventory;
+pub mod job_registry;
 mod mcp;
 mod patch;
 mod paths;
 mod permissions;
+pub mod persistent_pty;
 mod personal;
 mod processes;
 pub mod pty;
@@ -61,6 +63,9 @@ pub use inventory::{
     INVENTORY, is_codemode, is_implemented, is_plan_write, is_program, is_read_blocked,
 };
 pub use permissions::doom_loop_gate;
+pub use persistent_pty::{
+    PersistentOptions, PersistentPtyService, PtyServiceError, PtyServiceResult,
+};
 pub use stark_sandbox::{ApprovalPolicy, SandboxMode, SandboxProfile};
 
 /// Prompt line stating the requested sandbox mode and the real backend.

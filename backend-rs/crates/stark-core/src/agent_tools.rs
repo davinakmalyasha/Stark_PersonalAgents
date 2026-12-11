@@ -322,6 +322,25 @@ async fn spawn_agent(ctx: &RunContext, args: &Value) -> Result<String, String> {
         .wake(&agent.id)
         .await
         .map_err(|error| error.to_string())?;
+    // Mirror into the generic job registry as a subagent job (upstream
+    // durable subagent jobs). Code Mode children (cmagent_*) are not
+    // jobs upstream — their waits are durable calls, not job rows.
+    if !task_name.starts_with("cmagent_") {
+        let mut info = stark_tools::job_registry::JobInfo::new(
+            agent.id.clone(),
+            stark_tools::job_registry::JobKind::Subagent,
+            ctx.chat_id.clone(),
+        );
+        info.child_session_id = Some(agent.chat_id.clone());
+        info.agent = Some(spec.key.clone());
+        let line = message.trim().split('\n').next().unwrap_or("");
+        info.description = Some(if line.chars().count() > 60 {
+            format!("{}…", line.chars().take(59).collect::<String>())
+        } else {
+            line.to_string()
+        });
+        stark_tools::job_registry::JobRegistry::for_root(ctx.store.harness_root()).register(info);
+    }
     Ok(json!({"task_name": task_name, "nickname": task_name}).to_string())
 }
 

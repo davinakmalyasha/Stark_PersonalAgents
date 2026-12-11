@@ -315,34 +315,142 @@ impl RunContext {
     }
 }
 
-/// Effective Code Mode policy: configured override, then the scope default,
-/// then a contract check so a non-coding scope can never hide all its tools.
-fn code_mode_for(ctx: &RunContext) -> stark_tools::CodeMode {
-    let configured = ctx
-        .config
-        .as_ref()
-        .and_then(|config| config.code_mode.as_deref())
-        .and_then(stark_tools::CodeMode::parse);
-    let mode = configured.unwrap_or_else(|| stark_tools::default_code_mode(&ctx.scope));
-    let has_execute = ctx
-        .config
-        .as_ref()
-        .and_then(|config| config.tools.as_deref())
-        .is_some_and(stark_tools::has_execute_tool);
-    if mode.enabled() && !stark_tools::supports_execute(&ctx.scope, has_execute) {
-        stark_tools::CodeMode::Off
-    } else {
-        mode
+/// Whether Stark's codemode-agents implementation is registered
+/// (upstream: the plugin registers only when the flag was on at startup).
+/// Flips true when the agents extension lands; until then `agent()`/`llm()`
+/// stay out of the mode even when the flag resolves on.
+fn codemode_agents_implemented() -> bool {
+    true
+}
+
+/// Snapshot of the run context the Code Mode agents hook executes under
+/// (spawn/message/wait resolve the parent agent from this chat).
+struct CodemodeAgentsContext {
+    group: Option<crate::groups::GroupRunContext>,
+    chat_id: String,
+    workspace_id: String,
+    workspace: std::path::PathBuf,
+    role: Option<String>,
+    scope: String,
+    depth: u32,
+    file_access: FileAccess,
+    model: String,
+    temperature: f64,
+    images: Vec<stark_providers::ImagePart>,
+    provider: stark_providers::Provider,
+    store: ChatStore,
+    questions: Arc<QuestionBroker>,
+    tx: broadcast::Sender<ServerEvent>,
+    latest: Arc<Mutex<Option<AppState>>>,
+    steering: Arc<Mutex<VecDeque<RunInput>>>,
+    follow_up: Arc<Mutex<VecDeque<RunInput>>>,
+    checkpoint: Option<Arc<Checkpoint>>,
+    cancel: CancellationToken,
+    config: Option<Arc<stark_config::EffectiveAgent>>,
+    on_job_done: Option<JobDoneHook>,
+}
+
+impl CodemodeAgentsContext {
+    fn from_run(ctx: &RunContext) -> Self {
+        Self {
+            group: ctx.group.clone(),
+            chat_id: ctx.chat_id.clone(),
+            workspace_id: ctx.workspace_id.clone(),
+            workspace: ctx.workspace.clone(),
+            role: ctx.role.clone(),
+            scope: ctx.scope.clone(),
+            depth: ctx.depth,
+            file_access: ctx.file_access,
+            model: ctx.model.clone(),
+            temperature: ctx.temperature,
+            images: ctx.images.clone(),
+            provider: ctx.provider.clone(),
+            store: ctx.store.clone(),
+            questions: ctx.questions.clone(),
+            tx: ctx.tx.clone(),
+            latest: ctx.latest.clone(),
+            steering: ctx.steering.clone(),
+            follow_up: ctx.follow_up.clone(),
+            checkpoint: ctx.checkpoint.clone(),
+            cancel: ctx.cancel.clone(),
+            config: ctx.config.clone(),
+            on_job_done: ctx.on_job_done.clone(),
+        }
+    }
+
+    fn run_context(&self) -> RunContext {
+        RunContext {
+            group: self.group.clone(),
+            chat_id: self.chat_id.clone(),
+            workspace_id: self.workspace_id.clone(),
+            workspace: self.workspace.clone(),
+            role: self.role.clone(),
+            scope: self.scope.clone(),
+            depth: self.depth,
+            file_access: self.file_access,
+            model: self.model.clone(),
+            temperature: self.temperature,
+            images: self.images.clone(),
+            provider: self.provider.clone(),
+            store: self.store.clone(),
+            questions: self.questions.clone(),
+            tx: self.tx.clone(),
+            latest: self.latest.clone(),
+            steering: self.steering.clone(),
+            follow_up: self.follow_up.clone(),
+            checkpoint: self.checkpoint.clone(),
+            cancel: self.cancel.clone(),
+            config: self.config.clone(),
+            on_job_done: self.on_job_done.clone(),
+        }
+    }
+
+    fn hook(self: &Arc<Self>) -> stark_tools::CodemodeAgentsHook {
+        let snapshot = self.clone();
+        Arc::new(move |name: String, args: Value| {
+            let snapshot = snapshot.clone();
+            Box::pin(async move {
+                let ctx = snapshot.run_context();
+                crate::agent_tools::codemode_agents_call(&ctx, &name, &args).await
+            })
+        })
     }
 }
 
-/// OpenCode `full_codemode`: configured override, then the scope default
-/// (off, matching OpenCode release builds; local/dev can opt in).
-fn full_codemode_for(ctx: &RunContext) -> bool {
-    ctx.config
-        .as_ref()
-        .and_then(|config| config.full_codemode)
-        .unwrap_or(false)
+/// Upstream `context.ts select` mode construction: `full` needs the
+/// `full_codemode` flag and an available `execute`; `repl` needs full;
+/// `subagent` marks child sessions under REPL. Availability is policy
+/// (`codeModeAvailable`): the agent's effective tool list.
+pub fn codemode_mode(
+    scope: &str,
+    tools: Option<&[String]>,
+    depth: u32,
+) -> (stark_tools::Mode, bool) {
+    let available =
+        stark_tools::execute_available(scope, tools.is_some_and(stark_tools::has_execute_tool));
+    let flags = stark_config::flags::resolve_env();
+    let flag = |key: &str| flags.get(key).is_some_and(|state| state.enabled);
+    let full = flag("full_codemode") && available;
+    let repl = full && flag("codemode_repl");
+    (
+        stark_tools::Mode {
+            full,
+            agents: flag("codemode_agents") && codemode_agents_implemented(),
+            repl,
+            subagent: repl && depth > 0,
+        },
+        available,
+    )
+}
+
+fn code_mode_for(ctx: &RunContext) -> (stark_tools::Mode, bool) {
+    codemode_mode(
+        &ctx.scope,
+        ctx.config
+            .as_ref()
+            .and_then(|config| config.tools.as_deref()),
+        ctx.depth,
+    )
 }
 
 fn is_internal_followup(prompt: &str) -> bool {
@@ -417,17 +525,47 @@ async fn prepare_instructions(
     .into_iter()
     .map(|skill| (skill.id, skill.name, skill.description))
     .collect();
+    let (codemode_mode, codemode_available) = code_mode_for(ctx);
     let mcp = stark_tools::mcp_instruction_summaries(
         ctx.store.harness_root(),
         ctx.config.as_ref().and_then(|config| config.mcp.as_deref()),
-        code_mode_for(ctx).enabled(),
+        codemode_available,
     );
+    let codemode = if codemode_available {
+        Some(stark_tools::codemode_inventory(
+            mode,
+            &ctx.scope,
+            ctx.file_access.as_str(),
+            ctx.config
+                .as_ref()
+                .and_then(|config| config.tools.as_deref()),
+            ctx.config.as_ref().and_then(|config| config.mcp.as_deref()),
+            codemode_mode.full,
+        ))
+    } else {
+        None
+    };
+    let codemode_agents_guide = if codemode_mode.agents {
+        let can_spawn = ctx.config.as_ref().is_some_and(|config| config.can_spawn);
+        Some(
+            if can_spawn {
+                stark_tools::codemode_instructions::AGENTS_GUIDE
+            } else {
+                stark_tools::codemode_instructions::LLM_ONLY_GUIDE
+            }
+            .to_string(),
+        )
+    } else {
+        None
+    };
     let input = crate::context::SelectInput {
         harness_root: ctx.store.harness_root(),
         workspace: &ctx.workspace,
         cwd: None,
         skills,
         mcp,
+        codemode,
+        codemode_agents_guide,
         agent_id: ctx.scope.clone(),
         agent_name: display,
         agent_instructions,
@@ -527,14 +665,8 @@ pub async fn preview_system_prompt(
     mode: &str,
 ) -> String {
     let _ = workspace_id;
-    let code_mode = agent
-        .code_mode
-        .as_deref()
-        .and_then(stark_tools::CodeMode::parse)
-        .unwrap_or_else(|| stark_tools::default_code_mode(&agent.key));
-    let full = code_mode.enabled()
-        && (matches!(code_mode, stark_tools::CodeMode::Only)
-            || agent.full_codemode.unwrap_or(false));
+    let (codemode_mode, codemode_available) = codemode_mode(&agent.key, agent.tools.as_deref(), 0);
+    let full = codemode_mode.full;
     let tool_specs = stark_tools::tool_specs_for_run_with_code_mode_full(
         mode,
         &agent.key,
@@ -542,8 +674,7 @@ pub async fn preview_system_prompt(
         &std::collections::HashSet::new(),
         agent.tools.as_deref(),
         agent.mcp.as_deref(),
-        code_mode,
-        full,
+        codemode_mode,
     );
     let tool_names = spec_names(&tool_specs);
     let persona = agent
@@ -561,8 +692,20 @@ pub async fn preview_system_prompt(
     let mcp = stark_tools::mcp_instruction_summaries(
         harness_root,
         agent.mcp.as_deref(),
-        code_mode.enabled(),
+        codemode_available,
     );
+    let codemode = if codemode_available {
+        Some(stark_tools::codemode_inventory(
+            mode,
+            &agent.key,
+            &agent.access,
+            agent.tools.as_deref(),
+            agent.mcp.as_deref(),
+            full,
+        ))
+    } else {
+        None
+    };
     let sources = crate::context::assemble(
         crate::context::SelectInput {
             harness_root,
@@ -570,6 +713,19 @@ pub async fn preview_system_prompt(
             cwd: None,
             skills,
             mcp,
+            codemode,
+            codemode_agents_guide: if codemode_mode.agents {
+                Some(
+                    if agent.can_spawn {
+                        stark_tools::codemode_instructions::AGENTS_GUIDE
+                    } else {
+                        stark_tools::codemode_instructions::LLM_ONLY_GUIDE
+                    }
+                    .to_string(),
+                )
+            } else {
+                None
+            },
             agent_id: agent.key.clone(),
             agent_name: agent.display.clone(),
             agent_instructions: instructions_text,
@@ -578,27 +734,7 @@ pub async fn preview_system_prompt(
         false,
     )
     .unwrap_or_default();
-    // DIVERGES FROM vendor/opencode (packages/core/src/session/context.ts):
-    // CodeModeInstructions keep their existing epoch renderer until Phase 6
-    // folds them into instruction state; previews render the same frozen
-    // catalog text the run loop prepends as the baseline.
-    let mut initial = if code_mode.enabled() {
-        let catalog = stark_tools::render_code_mode_catalog_full(
-            mode,
-            &agent.key,
-            &agent.access,
-            agent.tools.as_deref(),
-            agent.mcp.as_deref(),
-            full,
-        );
-        vec![crate::instructions::Rendered {
-            key: "core/codemode".to_string(),
-            text: catalog,
-        }]
-    } else {
-        Vec::new()
-    };
-    initial.extend(crate::context::preview_initial(&sources));
+    let initial = crate::context::preview_initial(&sources);
     let system_base =
         crate::prompt::system_base(None, &tool_names, mode, 0, &agent.access, workspace);
     let mut parts = vec![system_base];
@@ -846,35 +982,11 @@ async fn run_agent_inner(
         .plan_state(&ctx.chat_id)
         .await
         .unwrap_or_default();
-    let code_mode = code_mode_for(&ctx);
-    // `Only` is OpenCode's execute-only full surface, so it always implies
-    // full; `Hybrid` is base unless the flag promotes it.
-    let full_codemode = code_mode.enabled()
-        && (matches!(code_mode, stark_tools::CodeMode::Only) || full_codemode_for(&ctx));
-    // OpenCode `InstructionState.prepare` runs before input promotion: the
-    // rendered update is a chronological system message placed ahead of the
-    // user turn, and the epoch baseline is all the system prompt carries.
-    let code_mode_instructions = if code_mode.enabled() {
-        stark_tools::render_code_mode_instructions_for_chat(
-            ctx.store.harness_root(),
-            &ctx.chat_id,
-            &mode,
-            &ctx.scope,
-            ctx.file_access.as_str(),
-            ctx.config
-                .as_ref()
-                .and_then(|config| config.tools.as_deref()),
-            ctx.config.as_ref().and_then(|config| config.mcp.as_deref()),
-            full_codemode,
-        )
-    } else {
-        stark_tools::remove_code_mode_instructions_for_chat(ctx.store.harness_root(), &ctx.chat_id)
-    };
-    if let Some(update) = code_mode_instructions.update.as_deref()
-        && let Some(writer) = rollout.as_mut()
-    {
-        rollout_trace::record_system(&ctx.store, writer, &ctx.chat_id, update).await;
-    }
+    let (codemode_mode, codemode_available) = code_mode_for(&ctx);
+    // InstructionState.prepare (inside prepare_instructions below) runs
+    // before input promotion: rendered updates, codemode included, are
+    // chronological system messages ahead of the user turn, and the epoch
+    // baseline is all the system prompt carries.
     // Snapshot the provider conversation BEFORE delivering the current prompt.
     // Delivery records this prompt in the rollout; reading afterwards and then
     // appending it again is what showed the model the same user message twice.
@@ -916,8 +1028,7 @@ async fn run_agent_inner(
             .as_ref()
             .and_then(|config| config.tools.as_deref()),
         ctx.config.as_ref().and_then(|config| config.mcp.as_deref()),
-        code_mode,
-        full_codemode,
+        codemode_mode,
     );
     let initial_tool_names = spec_names(&initial_tool_specs);
     // InstructionState.prepare runs before input promotion: any rendered
@@ -934,23 +1045,6 @@ async fn run_agent_inner(
     let instruction_sources = prepared.sources;
     let mut initial = prepared.initial;
     let system_base = prepared.system_base;
-    // DIVERGES FROM vendor/opencode (packages/core/src/session/context.ts):
-    // CodeModeInstructions keep their existing epoch renderer until Phase 6
-    // folds them into instruction state as the `core/codemode` source; the
-    // frozen baseline still renders first, matching upstream combine order.
-    if let Some(catalog) = code_mode_instructions
-        .initial
-        .as_deref()
-        .filter(|text| !text.is_empty())
-    {
-        initial.insert(
-            0,
-            crate::instructions::Rendered {
-                key: "core/codemode".to_string(),
-                text: catalog.to_string(),
-            },
-        );
-    }
     let system_text = join_system_parts(&system_base, &initial);
     let run_id = ctx
         .checkpoint
@@ -1043,7 +1137,7 @@ async fn run_agent_inner(
             &affinity,
             &mut rollout,
             timing,
-            code_mode.enabled(),
+            codemode_available,
         )
         .await
     } else {
@@ -1057,7 +1151,7 @@ async fn run_agent_inner(
             &affinity,
             &mut rollout,
             timing,
-            code_mode.enabled(),
+            codemode_available,
         )
         .await
     };
@@ -1145,8 +1239,12 @@ async fn run_agent_inner(
     .with_workspace_id(ctx.workspace_id.clone())
     .with_scope(ctx.scope.clone())
     .with_access(ctx.file_access.as_str())
-    .with_code_mode(code_mode)
-    .with_full_codemode(full_codemode)
+    .with_codemode(codemode_mode, codemode_available)
+    .with_codemode_agents_hook(if codemode_mode.agents {
+        Some(Arc::new(CodemodeAgentsContext::from_run(&ctx)).hook())
+    } else {
+        None
+    })
     .with_mode(mode.clone())
     .with_depth(ctx.depth)
     .with_allowed_tools(ctx.config.as_ref().and_then(|config| config.tools.clone()))
@@ -1275,8 +1373,7 @@ async fn run_agent_inner(
                 .as_ref()
                 .and_then(|config| config.tools.as_deref()),
             ctx.config.as_ref().and_then(|config| config.mcp.as_deref()),
-            code_mode,
-            full_codemode,
+            codemode_mode,
         );
         // Group powers are runtime-scoped: only a group item/chat/supervisor
         // run gets them, and they stay direct even when Code Mode is enabled.
@@ -1324,7 +1421,7 @@ async fn run_agent_inner(
             &affinity,
             &mut rollout,
             timing,
-            code_mode.enabled(),
+            codemode_available,
         )
         .await
         {
@@ -1397,7 +1494,7 @@ async fn run_agent_inner(
                                 &affinity,
                                 &mut rollout,
                                 timing,
-                                code_mode.enabled(),
+                                codemode_available,
                             )
                             .await
                             {
@@ -1751,7 +1848,7 @@ async fn run_agent_inner(
                 &affinity,
                 &mut rollout,
                 timing,
-                code_mode.enabled(),
+                codemode_available,
             )
             .await
             {
@@ -3012,7 +3109,7 @@ async fn run_compaction_trigger(
     affinity: &str,
     rollout: &mut Option<stark_store::rollout::RolloutWriter>,
     timing: &mut turn_timing::TurnTiming,
-    code_mode_enabled: bool,
+    _code_mode_enabled: bool,
 ) -> bool {
     let reason = trigger.reason().to_string();
     let _guard_active = timing.begin_phase(turn_timing::Phase::Compaction);
@@ -3055,7 +3152,7 @@ async fn run_compaction_trigger(
                 initial,
                 sources,
                 rollout,
-                code_mode_enabled,
+                _code_mode_enabled,
             )
             .await;
             timing.end_phase(turn_timing::Phase::Compaction);
@@ -3080,7 +3177,7 @@ async fn publish_compaction_completed(
     initial: &mut Vec<crate::instructions::Rendered>,
     sources: &[crate::instructions::Source],
     rollout: &mut Option<stark_store::rollout::RolloutWriter>,
-    code_mode_enabled: bool,
+    _code_mode_enabled: bool,
 ) {
     let (subagents, background) = if compaction::compaction_jobs_enabled() {
         collect_compaction_lists(ctx).await
@@ -3159,32 +3256,10 @@ async fn publish_compaction_completed(
     // The completed compaction advances the instruction epoch: the current
     // catalog becomes the baseline, and earlier updates retire.
     let _ = ctx.store.advance_instruction_epoch(&ctx.chat_id, seq).await;
-    if code_mode_enabled {
-        stark_tools::rebase_code_mode_instructions_for_chat(ctx.store.harness_root(), &ctx.chat_id);
-        initial.retain(|rendered| rendered.key != "core/codemode");
-        if let Some(baseline) = stark_tools::code_mode_instructions_baseline_for_chat(
-            ctx.store.harness_root(),
-            &ctx.chat_id,
-        ) && !baseline.is_empty()
-        {
-            initial.insert(
-                0,
-                crate::instructions::Rendered {
-                    key: "core/codemode".to_string(),
-                    text: baseline,
-                },
-            );
-        }
-    }
+    // The epoch advance above rebaselines every source, codemode included;
+    // re-render straight from stored state (upstream combine order).
     if let Ok(rendered) = crate::context::initial(&ctx.store, &ctx.chat_id, sources).await {
-        let codemode_front: Vec<crate::instructions::Rendered> = initial
-            .iter()
-            .filter(|rendered| rendered.key == "core/codemode")
-            .cloned()
-            .collect();
-        let mut next = codemode_front;
-        next.extend(rendered);
-        *initial = next;
+        *initial = rendered;
     }
     // Rebuild durable entries: the checkpoint alone. The kept tail lives
     // in its recent text (rebuilt from keepID on later loads), exactly like
@@ -3306,7 +3381,7 @@ async fn auto_compact_and_precompute(
     affinity: &str,
     rollout: &mut Option<stark_store::rollout::RolloutWriter>,
     timing: &mut turn_timing::TurnTiming,
-    code_mode_enabled: bool,
+    _code_mode_enabled: bool,
 ) -> bool {
     let completed = run_compaction_trigger(
         ctx,
@@ -3319,7 +3394,7 @@ async fn auto_compact_and_precompute(
         affinity,
         rollout,
         timing,
-        code_mode_enabled,
+        _code_mode_enabled,
     )
     .await;
     if !completed {
@@ -3961,12 +4036,11 @@ mod tests {
     use stark_providers::ProviderConfig;
     use stark_providers::ProviderError;
 
-    /// Opt-in OpenCode `full_codemode` surface for tests that exercise the
-    /// execute-only catalog. Production Developer defaults to base mode.
+    /// Agent config for tests that exercise the execute-only catalog.
+    /// Full mode itself comes from the `full_codemode` flag, which
+    /// defaults on in this dev-channel test build.
     fn full_codemode_agent() -> Arc<stark_config::EffectiveAgent> {
-        let mut effective = stark_config::builtin_effective("default");
-        effective.full_codemode = Some(true);
-        Arc::new(effective)
+        Arc::new(stark_config::builtin_effective("default"))
     }
 
     #[test]
@@ -4972,7 +5046,6 @@ return await tools.read({ file_path: "a.txt" })"#;
         let context = |tools: &[&str]| {
             let mut effective = stark_config::builtin_effective("default");
             effective.tools = Some(tools.iter().map(|tool| tool.to_string()).collect());
-            effective.full_codemode = Some(true);
             let (tx, _) = broadcast::channel(64);
             RunContext {
                 group: None,
@@ -5632,7 +5705,7 @@ return await tools.read({ file_path: "a.txt" })"#;
     }
 
     #[tokio::test]
-    async fn developer_request_defaults_to_base_codemode() {
+    async fn developer_request_defaults_to_full_codemode_in_dev() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -5689,10 +5762,12 @@ return await tools.read({ file_path: "a.txt" })"#;
             .filter_map(|tool| tool["function"]["name"].as_str())
             .collect();
         assert!(tool_names.contains(&"execute"), "{tool_names:?}");
+        // Dev channel: `full_codemode` (and `codemode_repl`) default on, so
+        // the developer surface is the execute-only full partition.
         for core in ["read", "edit", "shell", "glob", "grep"] {
             assert!(
-                tool_names.contains(&core),
-                "base lost {core}: {tool_names:?}"
+                !tool_names.contains(&core),
+                "full mode leaked direct {core}: {tool_names:?}"
             );
         }
         assert_eq!(tool_names.last(), Some(&"execute"), "{tool_names:?}");
@@ -5706,17 +5781,17 @@ return await tools.read({ file_path: "a.txt" })"#;
             .expect("execute definition");
         assert_eq!(
             execute["function"]["description"],
-            stark_tools::code_mode_execute_description(false)
+            stark_tools::code_mode_execute_description(true, true)
         );
         assert!(
             execute["function"]["parameters"]["properties"]
                 .get("timeout")
-                .is_none()
+                .is_some()
         );
         assert!(
             execute["function"]["parameters"]["properties"]
                 .get("background")
-                .is_none()
+                .is_some()
         );
         assert!(
             execute["function"]["parameters"]["properties"]
@@ -5732,15 +5807,15 @@ return await tools.read({ file_path: "a.txt" })"#;
             .filter_map(|message| message["content"].as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        // Base mode keeps core tools direct, so the catalog must not repeat
-        // their signatures; the long-tail catalog may still be present.
-        for expression in [
-            "tools.read(",
-            "tools.edit(",
-            "tools.bash(",
-            "tools.glob(",
-            "tools.grep(",
-        ] {
+        // Full mode: pinned catalog listings are inline; glob/grep/webfetch
+        // are hidden everywhere (programs use shell/fetch instead).
+        for expression in ["tools.read({", "tools.edit({", "tools.shell({"] {
+            assert!(
+                system.contains(expression),
+                "{expression} missing: {system}"
+            );
+        }
+        for expression in ["tools.glob(", "tools.grep("] {
             assert!(
                 !system.contains(expression),
                 "{expression} leaked: {system}"

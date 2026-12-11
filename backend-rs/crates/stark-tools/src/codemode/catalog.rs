@@ -14,6 +14,10 @@ pub struct CatalogItem {
     pub description: String,
     pub signature: String,
     pub pinned: bool,
+    /// Description of the tool's first-segment namespace (upstream inventory
+    /// `Namespace.description`, e.g. an MCP server's instructions). `None`
+    /// renders no `// …` suffix on the namespace line.
+    pub namespace_description: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -25,6 +29,7 @@ pub struct Listing {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NamespaceSummary {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     /// Every tool path in this namespace, whether shown or not.
     pub tools: Vec<String>,
@@ -39,8 +44,10 @@ pub struct Summary {
 
 const DESCRIPTION_LIMIT: usize = 2_000;
 const CHARACTERS_PER_TOKEN: usize = 4;
-/// Inline budget: OpenCode `INLINE_BUDGET = 2_000` (tokens).
-pub const INLINE_BUDGET_TOKENS: usize = 2_000;
+/// Inline budget: OpenCode `INLINE_BUDGET = 0` — unpinned tools are found
+/// with `search` unless a caller passes a budget for inline listings; only
+/// pinned listings are inline by default.
+pub const INLINE_BUDGET_TOKENS: usize = 0;
 
 /// Exact `search` signature from `@opencode/codemode` (`searchSignature`).
 pub const SEARCH_SIGNATURE: &str = "search(query: string | {\n  query?: string,\n  namespace?: string,\n  /** @integer @exclusiveMinimum 0 */\n  limit?: number,\n  /** @integer @minimum 0 */\n  offset?: number,\n}): {\n  items: Array<{\n      path: string,\n      description: string,\n      signature: string,\n    }>,\n  /** @integer @minimum 0 */\n  remaining: number,\n  next: {\n      /** @integer @minimum 0 */\n      offset: number,\n    } | null,\n}";
@@ -81,6 +88,25 @@ fn truncate_to(text: &str, max: usize) -> String {
 /// OpenCode `listing` for one prepared catalog item.
 pub fn listing_for_item(item: &CatalogItem) -> Listing {
     listing_for(&item.path, &item.signature, &item.description, item.pinned)
+}
+
+/// OpenCode `unpinnedSuffix`: the first description line, clipped at
+/// `DESCRIPTION_LIMIT`, as ` // …` (or empty).
+fn unpinned_suffix(description: &str) -> String {
+    let first_line = description.split('\n').next().unwrap_or("").trim();
+    let text = if first_line.encode_utf16().count() > DESCRIPTION_LIMIT {
+        format!(
+            "{}...",
+            truncate_to(first_line, DESCRIPTION_LIMIT.saturating_sub(3))
+        )
+    } else {
+        first_line.to_string()
+    };
+    if text.is_empty() {
+        String::new()
+    } else {
+        format!(" // {text}")
+    }
 }
 
 fn listing_for(path: &str, signature: &str, description: &str, pinned: bool) -> Listing {
@@ -127,6 +153,11 @@ fn listing_for(path: &str, signature: &str, description: &str, pinned: bool) -> 
     }
 }
 
+/// Upstream `summarize(inventory)` with the default budget.
+pub fn summarize_default(items: &[CatalogItem]) -> Summary {
+    summarize(items, INLINE_BUDGET_TOKENS)
+}
+
 /// Port of `CodeModeCatalog.summarize`: group by first path segment, keep
 /// every namespace visible, then select full listings one per namespace per
 /// round in path order until the inline budget is exhausted. Pinned tools are
@@ -148,13 +179,20 @@ pub fn summarize(items: &[CatalogItem], budget_tokens: usize) -> Summary {
             .entry(namespace.clone())
             .or_default()
             .push(item);
-        descriptions.entry(namespace).or_insert(None);
+        // Upstream takes the namespace node's own description; every item in
+        // the namespace carries the same one, so the first seen wins.
+        let slot = descriptions.entry(namespace).or_insert(None);
+        if slot.is_none() {
+            *slot = item.namespace_description.clone();
+        }
     }
     struct NamespaceWork {
         name: String,
         description: Option<String>,
         tools: Vec<String>,
-        selection_order: Vec<Listing>,
+        // (listing, unpinned suffix) in path order; the suffix pre-check is
+        // part of upstream's candidate selection.
+        selection_order: Vec<(Listing, String)>,
         selected: Vec<Listing>,
         index: usize,
     }
@@ -164,7 +202,7 @@ pub fn summarize(items: &[CatalogItem], budget_tokens: usize) -> Summary {
         let description = descriptions.remove(&name).flatten();
         let tools: Vec<String> = entries.iter().map(|entry| entry.path.clone()).collect();
         let mut selected: Vec<Listing> = Vec::new();
-        let mut selection_order: Vec<Listing> = Vec::new();
+        let mut selection_order: Vec<(Listing, String)> = Vec::new();
         for entry in &entries {
             let listing = listing_for(
                 &entry.path,
@@ -175,7 +213,7 @@ pub fn summarize(items: &[CatalogItem], budget_tokens: usize) -> Summary {
             if entry.pinned {
                 selected.push(listing);
             } else {
-                selection_order.push(listing);
+                selection_order.push((listing, unpinned_suffix(&entry.description)));
             }
         }
         namespaces.push(NamespaceWork {
@@ -205,28 +243,36 @@ pub fn summarize(items: &[CatalogItem], budget_tokens: usize) -> Summary {
             .flat_map(|namespace| namespace.selected.iter())
             .map(|listing| cost(&listing.line) as isize)
             .sum::<isize>();
-    // Round-robin: one listing per namespace per round, in path order, until
-    // the budget is exhausted (OpenCode `summarize`).
+    // Round-robin (OpenCode `summarize`): one candidate per namespace per
+    // round, in path order. The selection index advances even when a
+    // candidate does not fit — first the suffix-only pre-check, then the
+    // full listing — so a later, cheaper entry can still be shown.
     let mut active: Vec<usize> = (0..namespaces.len()).collect();
-    while !active.is_empty() {
+    while remaining > 0 && !active.is_empty() {
         let mut next_active = Vec::new();
         for index in active {
+            if remaining <= 0 {
+                break;
+            }
             let namespace = &mut namespaces[index];
-            let Some(entry) = namespace.selection_order.get(namespace.index).cloned() else {
+            let Some((entry, suffix)) = namespace.selection_order.get(namespace.index).cloned()
+            else {
                 continue;
             };
-            if cost(&entry.line) as isize > remaining {
-                continue;
-            }
-            remaining -= cost(&entry.line) as isize;
             namespace.index += 1;
-            namespace.selected.push(entry);
             if namespace.index < namespace.selection_order.len() {
                 next_active.push(index);
             }
+            if cost(&format!("  - {suffix}")) as isize > remaining {
+                continue;
+            }
+            let candidate_cost = cost(&entry.line) as isize;
+            if candidate_cost > remaining {
+                continue;
+            }
+            remaining -= candidate_cost;
+            namespace.selected.push(entry);
         }
-        // Namespaces that cannot afford their next listing drop out; the rest
-        // carry over. Indices only advance, so the loop always terminates.
         active = next_active;
     }
     Summary {
@@ -327,12 +373,14 @@ mod tests {
                 signature: "tools.read({\n  file_path: string,\n}): Promise<string | null>"
                     .to_string(),
                 pinned: true,
+            namespace_description: None,
             },
             CatalogItem {
                 path: "search".to_string(),
                 description: "Search ünïcode ✨ and a very long first line that should be clipped only when it exceeds the two thousand character description limit; this one is short enough.".to_string(),
                 signature: "tools.search({ query: string }): Promise<string | null>".to_string(),
                 pinned: false,
+            namespace_description: None,
             },
             CatalogItem {
                 path: "github.create_issue".to_string(),
@@ -340,6 +388,7 @@ mod tests {
                 signature: "tools.github.create_issue({\n  title: string,\n}): Promise<string | null>"
                     .to_string(),
                 pinned: false,
+            namespace_description: None,
             },
             CatalogItem {
                 path: "github.get_issue".to_string(),
@@ -347,12 +396,14 @@ mod tests {
                 signature: "tools.github.get_issue({\n  id: number,\n}): Promise<string | null>"
                     .to_string(),
                 pinned: false,
+            namespace_description: None,
             },
             CatalogItem {
                 path: "github.list_issues".to_string(),
                 description: "List issues.".to_string(),
                 signature: "tools.github.list_issues({}): Promise<string | null>".to_string(),
                 pinned: false,
+            namespace_description: None,
             },
         ]
     }
@@ -391,5 +442,88 @@ mod tests {
         // JS orders UTF-16 units: an astral character (high surrogate D83D)
         // sorts before U+FFFD, though its code point is larger.
         assert_eq!(js_cmp("😀", "�"), std::cmp::Ordering::Less);
+    }
+
+    #[test]
+    fn default_budget_zero_shows_only_pinned() {
+        // Upstream `INLINE_BUDGET = 0`: unpinned tools are found via search.
+        assert_eq!(INLINE_BUDGET_TOKENS, 0);
+        let summary = summarize(&inventory(), INLINE_BUDGET_TOKENS);
+        let read = summary
+            .namespaces
+            .iter()
+            .find(|namespace| namespace.name == "read")
+            .unwrap();
+        assert_eq!(read.entries.len(), 1, "pinned read stays inline");
+        let github = summary
+            .namespaces
+            .iter()
+            .find(|namespace| namespace.name == "github")
+            .unwrap();
+        assert!(github.entries.is_empty(), "unpinned tools are not inline");
+        let rendered = render(&summary);
+        assert!(
+            rendered.contains("- github (3 tools, none shown)"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn expensive_candidate_is_skipped_and_cheaper_later_entry_fits() {
+        // Upstream advances the selection index past a candidate that does
+        // not fit, so a later cheaper listing in the same namespace can show.
+        let expensive = CatalogItem {
+            path: "ns.aaa".to_string(),
+            description: "Expensive.".to_string(),
+            signature: format!(
+                "tools.ns.aaa({{}}): Promise<string | null>{}",
+                "x".repeat(400)
+            ),
+            pinned: false,
+            namespace_description: None,
+        };
+        let cheap = CatalogItem {
+            path: "ns.bbb".to_string(),
+            description: "Cheap.".to_string(),
+            signature: "tools.ns.bbb({}): Promise<string | null>".to_string(),
+            pinned: false,
+            namespace_description: None,
+        };
+        let header = cost(&namespace_line(
+            "ns",
+            None,
+            &["ns.aaa".to_string(), "ns.bbb".to_string()],
+            0,
+        ));
+        let budget = header + cost(&listing_for_item(&cheap).line);
+        let summary = summarize(&[expensive, cheap], budget);
+        let paths: Vec<&str> = summary.namespaces[0]
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect();
+        assert_eq!(paths, ["ns.bbb"]);
+    }
+
+    #[test]
+    fn namespace_description_renders_on_namespace_line() {
+        let mut items = inventory();
+        for item in &mut items {
+            if item.path.starts_with("github.") {
+                item.namespace_description = Some("GitHub issues.".to_string());
+            }
+        }
+        let summary = summarize(&items, 2_000);
+        let github = summary
+            .namespaces
+            .iter()
+            .find(|namespace| namespace.name == "github")
+            .unwrap();
+        assert_eq!(github.description.as_deref(), Some("GitHub issues."));
+        assert!(
+            render(&summary).contains("- github (3 tools) // GitHub issues."),
+            "{}",
+            render(&summary)
+        );
     }
 }

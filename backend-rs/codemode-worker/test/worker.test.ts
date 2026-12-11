@@ -690,4 +690,385 @@ describe("codemode-worker", () => {
       await peer.close()
     }
   })
+
+  test("input blocks arrive as inputs bindings", async () => {
+    const peer = new Peer()
+    try {
+      await peer.request("initialize", { tools: TOOLS })
+      const res = (await peer.request("execute", {
+        code: "return inputs.note",
+        runId: "run_inputs",
+        cwd: process.cwd(),
+        full: true,
+        inputs: { note: "hello\nworld" },
+      })) as { result: { ok: boolean; text: string; error: boolean } }
+      expect(res.result.ok).toBe(true)
+      expect(res.result.text).toBe("hello\nworld")
+    } finally {
+      await peer.close()
+    }
+  })
+
+  test("a failed call among several gets the failed-call suffix", async () => {
+    const peer = new Peer()
+    try {
+      peer.toolHandler = (params) => {
+        if (typeof params.input === "object" && params.input !== null &&
+            (params.input as Msg)["file_path"] === "missing.txt") {
+          return { ok: false, output: "ENOENT: no such file" }
+        }
+        return { ok: true, output: "fine" }
+      }
+      const res = await execute(
+        peer,
+        "await tools.read({ file_path: 'ok.txt' }); return await tools.read({ file_path: 'missing.txt' });",
+        "run_failed_call",
+      )
+      expect(res.result.ok).toBe(false)
+      expect(res.result.text).toContain("Failed call: read(")
+      expect(res.result.text).toContain("Other calls completed: 1. A failed script doesn't undo them.")
+    } finally {
+      await peer.close()
+    }
+  })
+
+  test("opencode:// fetch round-trips through the host api_fetch", async () => {
+    const peer = new Peer()
+    try {
+      const seen: Msg[] = []
+      peer.extensionHandler = (params) => {
+        seen.push(params)
+        return {
+          ok: true,
+          value: {
+            status: 200,
+            headers: [["content-type", "text/plain"]],
+            bodyBase64: Buffer.from("api-hello").toString("base64"),
+          },
+        }
+      }
+      const out = await execute(
+        peer,
+        "const r = await fetch('opencode:///api/state'); return await r.text();",
+        "run_opencode_api",
+      )
+      expect(out.result.ok).toBe(true)
+      expect(out.result.text).toBe("api-hello")
+      const call = seen.find((entry) => entry["name"] === "api_fetch")
+      expect(call).toBeDefined()
+      const args = call?.["args"] as unknown[]
+      expect(args[0]).toBe("opencode:///api/state")
+      expect(args[1]).toBe("GET")
+    } finally {
+      await peer.close()
+    }
+  })
+
+  test("opencode:// host failures reach the program verbatim", async () => {
+    const peer = new Peer()
+    try {
+      peer.extensionHandler = () => ({
+        ok: false,
+        error: {
+          message:
+            'opencode:// URLs are off. In a local or dev build, enable them with OPENCODE_FLAGS=opencode_api or "experimental": { "opencode_api": true }.',
+        },
+      })
+      const out = await execute(
+        peer,
+        "await fetch('opencode:///api/state'); return 'unreachable';",
+        "run_opencode_disabled",
+      )
+      expect(out.result.ok).toBe(false)
+      expect(out.result.text).toContain("opencode:// URLs are off")
+
+      const invalid = await execute(
+        peer,
+        "await fetch('opencode://otherhost/api/state'); return 'unreachable';",
+        "run_opencode_invalid",
+      )
+      expect(invalid.result.ok).toBe(false)
+      expect(invalid.result.text).toContain("Invalid opencode URI")
+    } finally {
+      await peer.close()
+    }
+  })
+
+  test("redirect manual returns the redirect, error throws", async () => {
+    const server = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const url = new URL(req.url)
+        if (url.pathname === "/redir")
+          return new Response(null, { status: 302, headers: { location: "/target" } })
+        return new Response("target-body")
+      },
+    })
+    const peer = new Peer()
+    try {
+      const base = `http://127.0.0.1:${server.port}`
+      const manual = await execute(
+        peer,
+        `const r = await fetch('${base}/redir', { redirect: 'manual' }); return String(r.status);`,
+        "run_redir_manual",
+      )
+      expect(manual.result.text).toBe("302")
+
+      const errored = await execute(
+        peer,
+        `await fetch('${base}/redir', { redirect: 'error' }); return 'unreachable';`,
+        "run_redir_error",
+      )
+      expect(errored.result.ok).toBe(false)
+      expect(errored.result.text).toContain('with redirect: "error"')
+
+      const followed = await execute(
+        peer,
+        `const r = await fetch('${base}/redir'); return await r.text();`,
+        "run_redir_follow",
+      )
+      expect(followed.result.text).toBe("target-body")
+    } finally {
+      await peer.close()
+      server.stop(true)
+    }
+  })
+
+  test("suspend saves state and resume finishes the program", async () => {
+    const peer = new Peer()
+    try {
+      peer.toolHandler = () => ({ ok: true, output: "sent" })
+      await peer.request("initialize", { tools: TOOLS })
+      const executing = peer.request("execute", {
+        code: "await tools.send({ text: 'one' }); let x = 0; while (x < 30000000) { x++; } return String(x);",
+        runId: "run_suspend",
+        cwd: process.cwd(),
+        full: true,
+      })
+      // Let the first tool call finish, then suspend mid-computation.
+      await new Promise((r) => setTimeout(r, 400))
+      const suspended = (await peer.request("suspend", { runId: "run_suspend" })) as {
+        result?: { stateBase64: string | null; rows: unknown[]; callSeq: number }
+        error?: { message: string }
+      }
+      expect(suspended.error).toBeUndefined()
+      expect(suspended.result?.stateBase64).toBeTruthy()
+
+      const first = (await executing) as { result: { suspended?: boolean } }
+      expect(first.result.suspended).toBe(true)
+
+      const resumed = (await peer.request("resume", {
+        runId: "run_suspend",
+        cwd: process.cwd(),
+        full: true,
+        tools: TOOLS,
+        stateBase64: suspended.result!.stateBase64,
+        rows: suspended.result!.rows,
+        callSeq: suspended.result!.callSeq,
+      })) as { result: { ok: boolean; text: string; error: boolean } }
+      expect(resumed.result.ok).toBe(true)
+      expect(resumed.result.text).toBe("30000000")
+    } finally {
+      await peer.close()
+    }
+  })
+
+  // DIVERGENCE (pinned): upstream registers fetch with an idempotent
+  // GET/HEAD predicate (psychoscript 0.15), so a suspend during a slow GET
+  // aborts and replays it on resume. The worker's psychoscript 0.2.1 only
+  // supports a static boolean, so fetch stays Extension.async and a
+  // suspend during fetch fails; the run then ends interrupted at restart.
+  test("suspend during a slow fetch fails while the call is in flight", async () => {
+    const server = Bun.serve({
+      port: 0,
+      async fetch() {
+        await new Promise((r) => setTimeout(r, 3000))
+        return new Response("slow-body")
+      },
+    })
+    const peer = new Peer()
+    try {
+      const executing = peer.request("execute", {
+        code: `const r = await fetch('http://127.0.0.1:${server.port}/'); return await r.text();`,
+        runId: "run_slow_fetch",
+        cwd: process.cwd(),
+        full: true,
+      })
+      await new Promise((r) => setTimeout(r, 500))
+      const suspended = (await peer.request("suspend", { runId: "run_slow_fetch" })) as {
+        result?: { stateBase64: string | null }
+        error?: { message: string }
+      }
+      expect(suspended.result?.stateBase64 ?? null).toBeNull()
+      const first = (await executing) as { result: { ok: boolean; text: string; suspended?: boolean } }
+      expect(first.result.suspended).toBeFalsy()
+      expect(first.result.text).toBe("slow-body")
+    } finally {
+      await peer.close()
+      server.stop(true)
+    }
+  })
+
+  test("agent() and llm() round-trip through the agents host hooks", async () => {
+    const peer = new Peer()
+    try {
+      const seen: string[] = []
+      peer.extensionHandler = (params) => {
+        const name = String(params["name"])
+        seen.push(name)
+        if (name === "agent_start") return { ok: true, value: { childSessionID: "child-1", childAgentID: "a1" } }
+        if (name === "agent_wait") return { ok: true, value: "child result" }
+        if (name === "llm_call") return { ok: true, value: "{\"spam\":true}" }
+        return { ok: true, value: null }
+      }
+      await peer.request("initialize", { tools: TOOLS })
+      const run = (code: string, runId: string) =>
+        peer.request("execute", { code, runId, cwd: process.cwd(), full: true, agents: true })
+
+      const agent = (await run(
+        "return await agent('do the thing', { label: 'x' });",
+        "run_agent",
+      )) as { result: { ok: boolean; text: string } }
+      expect(agent.result.ok).toBe(true)
+      expect(agent.result.text).toBe("child result")
+
+      const llm = (await run(
+        "return await llm('is this spam?', { schema: { type: 'object', properties: { spam: { type: 'boolean' } }, required: ['spam'] } });",
+        "run_llm",
+      )) as { result: { ok: boolean; text: string } }
+      expect(llm.result.ok).toBe(true)
+      expect(llm.result.text).toBe(JSON.stringify({ spam: true }))
+
+      expect(seen).toContain("agent_start")
+      expect(seen).toContain("agent_wait")
+      expect(seen).toContain("llm_call")
+    } finally {
+      await peer.close()
+    }
+  })
+
+  test("agents parse errors match upstream texts and limits gate later calls", async () => {
+    const peer = new Peer()
+    try {
+      peer.extensionHandler = () => ({ ok: true, value: "ok" })
+      await peer.request("initialize", { tools: TOOLS })
+      const run = (code: string, runId: string) =>
+        peer.request("execute", { code, runId, cwd: process.cwd(), full: true, agents: true })
+
+      const empty = (await run("return await llm('');", "run_llm_empty")) as {
+        result: { ok: boolean; text: string }
+      }
+      expect(empty.result.ok).toBe(false)
+      expect(empty.result.text).toContain("llm(prompt, options?) needs a non-empty prompt string.")
+
+      const badOption = (await run("return await llm('x', { nope: 1 });", "run_llm_badopt")) as {
+        result: { ok: boolean; text: string }
+      }
+      expect(badOption.result.ok).toBe(false)
+      expect(badOption.result.text).toContain("llm() options are invalid (valid options: model, system, label, schema, retries)")
+
+      peer.extensionHandler = (params) =>
+        String(params["name"]) === "llm_call"
+          ? { ok: false, error: { message: "quota exceeded", code: "limit" } }
+          : { ok: true, value: null }
+      const gated = (await run(
+        "try { await llm('first'); } catch (e) { /* recorded */ } try { await llm('second'); return 'unreachable'; } catch (e) { return e.message; }",
+        "run_llm_limit",
+      )) as { result: { ok: boolean; text: string } }
+      expect(gated.result.ok).toBe(true)
+      expect(gated.result.text).toContain("was not started: an earlier call hit a limit (quota exceeded)")
+    } finally {
+      await peer.close()
+    }
+  })
+
+  test("REPL bindings persist across calls and modeKey switches clear with notice", async () => {
+    const peer = new Peer()
+    try {
+      const store = new Map<string, string[]>()
+      peer.extensionHandler = (params) => {
+        const name = String(params["name"])
+        const args = params["args"] as unknown[]
+        const key = `${String(args[0])}\0${String(args[1])}`
+        if (name === "repl_load") {
+          const cells = store.get(key)
+          return { ok: true, value: cells ? { cells } : null }
+        }
+        if (name === "repl_save") {
+          store.set(key, args[2] as string[])
+          return { ok: true, value: { ok: true } }
+        }
+        return { ok: true, value: null }
+      }
+      await peer.request("initialize", { tools: TOOLS })
+      const cell = (code: string, runId: string, agents: boolean) =>
+        peer.request("execute", {
+          code,
+          runId,
+          cwd: process.cwd(),
+          full: true,
+          agents,
+          repl: true,
+          sessionId: "chat-repl",
+        })
+
+      const first = (await cell("const x = 41;", "repl_1", false)) as {
+        result: { ok: boolean; text: string }
+      }
+      expect(first.result.ok).toBe(true)
+      const second = (await cell("return x + 1;", "repl_2", false)) as {
+        result: { ok: boolean; text: string }
+      }
+      expect(second.result.ok).toBe(true)
+      expect(second.result.text).toBe("42")
+
+      // Redeclaration across cells works (upstream REPL semantics).
+      const redeclare = (await cell("const x = 1; return x;", "repl_3", false)) as {
+        result: { ok: boolean; text: string }
+      }
+      expect(redeclare.result.ok).toBe(true)
+      expect(redeclare.result.text).toBe("1")
+
+      // A failed cell is not recorded.
+      const failed = (await cell("const y = 9; throw new Error('boom');", "repl_4", false)) as {
+        result: { ok: boolean }
+      }
+      expect(failed.result.ok).toBe(false)
+      const after = (await cell("return typeof y;", "repl_5", false)) as {
+        result: { ok: boolean; text: string }
+      }
+      expect(after.result.text).toBe("undefined")
+
+      // Switching agents mode invalidates the session with the empty notice.
+      const switched = (await cell("return typeof x;", "repl_6", true)) as {
+        result: { ok: boolean; text: string }
+      }
+      expect(switched.result.ok).toBe(true)
+      expect(switched.result.text).toContain("The Code Mode REPL is empty")
+      expect(switched.result.text).toContain("undefined")
+    } finally {
+      await peer.close()
+    }
+  })
+
+  test("parse errors gain the input-block collision hint", async () => {
+    const peer = new Peer()
+    try {
+      await peer.request("initialize", { tools: TOOLS })
+      const res = (await peer.request("execute", {
+        code: "const x = ;",
+        runId: "run_collision",
+        cwd: process.cwd(),
+        full: true,
+        collision: { line: 5, opener: 1 },
+      })) as { result: { ok: boolean; text: string; error: boolean; kind?: string } }
+      expect(res.result.ok).toBe(false)
+      expect(res.result.kind).toBe("ParseError")
+      expect(res.result.text).toContain(
+        "Line 5 equals the tag of the input block opened at line 1; if the block ended early before line 5, pick a tag the text doesn't contain.",
+      )
+    } finally {
+      await peer.close()
+    }
+  })
 })

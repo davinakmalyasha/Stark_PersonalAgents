@@ -140,8 +140,13 @@ const scenarios = []
 for (const scenario of input.scenarios) scenarios.push(await runScenario(scenario))
 
 const executeContract = {
-  source: "opencode v2.4.1 (dev 9964772) packages/core/src/codemode/tool.ts",
-  description: { base: executeDescription(false), full: executeDescription(true) },
+  source: "opencode packages/core/src/codemode/tool.ts (vendor/opencode dev)",
+  description: {
+    base: executeDescription(false, false),
+    full: executeDescription(true, false),
+    repl: executeDescription(false, true),
+    full_repl: executeDescription(true, true),
+  },
   timeout_description: TIMEOUT_DESCRIPTION,
   background_description: BACKGROUND_DESCRIPTION,
 }
@@ -253,7 +258,7 @@ const executeSchema = {
     background: {
       type: "boolean",
       description:
-        "Run the script in the background and return immediately with its job ID (useful for long-running work). You will be notified when it completes. DO NOT poll for completion.",
+        "Start the script in the background and return its job ID at once, for work you don't need to wait on.",
     },
   },
   required: ["code"],

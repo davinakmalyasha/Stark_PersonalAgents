@@ -210,8 +210,7 @@ pub fn settings() -> Settings {
 /// The `compaction_jobs` flag: list subagents and background jobs in
 /// checkpoints. Off in release builds upstream; Stark defaults off too.
 pub fn compaction_jobs_enabled() -> bool {
-    std::env::var("STARK_FLAG_COMPACTION_JOBS")
-        .is_ok_and(|raw| raw.trim() == "1" || raw.trim().eq_ignore_ascii_case("true"))
+    stark_config::flags::enabled("compaction_jobs")
 }
 
 const RESERVE_MIN: f64 = 16_000.0;

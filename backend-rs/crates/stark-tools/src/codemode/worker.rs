@@ -38,6 +38,9 @@ pub struct WorkerToolDef {
     pub description: String,
     pub input_schema: Value,
     pub freeform: bool,
+    /// Safe to re-run after a suspend interrupts it (upstream
+    /// `Tool.idempotent` registrations: read in its full variant).
+    pub idempotent: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -46,8 +49,34 @@ pub struct WorkerExecuteResult {
     pub text: String,
     /// OpenCode `metadata.error` (`!result.ok`).
     pub error: bool,
+    /// The program suspended for a server handoff; its state was saved by
+    /// the suspend path, not settled here.
+    pub suspended: bool,
     pub tool_calls: Vec<Value>,
     pub files: Vec<Value>,
+}
+
+/// A suspended run's saved state plus the display state to restore.
+#[derive(Debug, Clone)]
+pub struct SuspendedRun {
+    pub state_base64: String,
+    pub rows: Vec<Value>,
+    pub files: Vec<Value>,
+    pub call_seq: u64,
+}
+
+/// One prepared execute call for the worker (upstream `prepare` output:
+/// program text with input blocks removed, plus the bindings).
+pub struct ExecuteRequest {
+    pub code: String,
+    pub full: bool,
+    /// OpenCode `codemode_agents`: agent()/llm() globals in this run.
+    pub agents: bool,
+    /// OpenCode `codemode_repl`: persistent bindings for this session.
+    pub repl: bool,
+    pub inputs: Option<std::collections::BTreeMap<String, String>>,
+    /// `(line, opener)` of a program line equal to a block tag, 1-based.
+    pub collision: Option<(usize, usize)>,
 }
 
 type PendingTx = oneshot::Sender<Result<Value, String>>;
@@ -109,6 +138,20 @@ impl WorkerInner {
 
     fn remove_host(&self, run_id: &str) {
         self.runs.lock().unwrap().remove(run_id);
+    }
+
+    /// Removes the host only if it is still the registered instance. A
+    /// resumed run re-registers the same run id while the suspended call's
+    /// cleanup may still be in flight; unconditional removal would evict
+    /// the live resume host.
+    fn remove_host_if(&self, run_id: &str, host: &Arc<RunHost>) {
+        let mut runs = self.runs.lock().unwrap();
+        if runs
+            .get(run_id)
+            .is_some_and(|current| Arc::ptr_eq(current, host))
+        {
+            runs.remove(run_id);
+        }
     }
 
     fn fail_pending(&self, message: &str) {
@@ -619,22 +662,34 @@ impl WorkerManager {
         inner: Arc<WorkerInner>,
         run_id: &str,
         ctx: &ToolContext,
-        code: &str,
-        full: bool,
+        request: &ExecuteRequest,
         tools: &[WorkerToolDef],
     ) -> Result<WorkerExecuteResult, String> {
-        inner.insert_host(run_id, RunHost::new(ctx.clone()));
+        let host = RunHost::new(ctx.clone());
+        inner.insert_host(run_id, host.clone());
         let id = inner.next_id("r");
         // The worker is shared by every session in this harness. Carrying the
         // inventory on the call is what keeps two concurrent agents with
         // different tool sets from executing against each other's runtime.
-        let params = json!({
-            "code": code,
+        let mut params = json!({
+            "code": request.code,
             "runId": run_id,
             "cwd": ctx.current_dir().to_string_lossy(),
-            "full": full,
+            "full": request.full,
+            "agents": request.agents,
             "tools": tool_defs_json(tools),
         });
+        if let Some(inputs) = &request.inputs {
+            params["inputs"] = json!(inputs);
+        }
+        if request.repl {
+            params["repl"] = json!(true);
+            params["sessionId"] = json!(ctx.chat_id);
+            params["subagent"] = json!(ctx.codemode.subagent);
+        }
+        if let Some((line, opener)) = request.collision {
+            params["collision"] = json!({"line": line, "opener": opener});
+        }
         let response = tokio::select! {
             biased;
             _ = ctx.cancel.cancelled() => {
@@ -674,12 +729,12 @@ impl WorkerManager {
                             .await;
                     }
                 }
-                inner.remove_host(run_id);
+                inner.remove_host_if(run_id, &host);
                 return Err("CANCELLED".to_string());
             }
             response = inner.send(&id, "execute", &params) => response,
         };
-        inner.remove_host(run_id);
+        inner.remove_host_if(run_id, &host);
         let result = response?;
         parse_execute_result(&result)
     }
@@ -729,6 +784,87 @@ impl WorkerManager {
     }
 
     /// Drop a run's host context (cancelled or orphaned runs).
+    /// Upstream handoff for one run: save its state and stop it. `None`
+    /// when the run already ended or the save failed (the run then ends
+    /// interrupted at the restart, like upstream).
+    pub async fn suspend_run(&self, run_id: &str) -> Result<Option<SuspendedRun>, String> {
+        let inner = {
+            let guard = self.inner.lock().await;
+            match guard.as_ref() {
+                Some(inner) if !inner.dead.load(Ordering::Acquire) => inner.clone(),
+                _ => return Ok(None),
+            }
+        };
+        let id = inner.next_id("r");
+        let response = tokio::time::timeout(
+            std::time::Duration::from_millis(1_500),
+            inner.send(&id, "suspend", &json!({"runId": run_id})),
+        )
+        .await
+        .map_err(|_| "code mode worker suspend timed out".to_string())??;
+        let state_base64 = response
+            .get("stateBase64")
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string);
+        Ok(state_base64.map(|state_base64| SuspendedRun {
+            state_base64,
+            rows: response
+                .get("rows")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+            files: response
+                .get("files")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+            call_seq: response.get("callSeq").and_then(Value::as_u64).unwrap_or(0),
+        }))
+    }
+
+    /// Resumes a suspended run on a prepared worker (upstream
+    /// `Runtime.resume`): the program continues from its saved state.
+    pub(crate) async fn resume_on(
+        &self,
+        inner: Arc<WorkerInner>,
+        run_id: &str,
+        ctx: &ToolContext,
+        suspended: &SuspendedRun,
+        tools: &[WorkerToolDef],
+    ) -> Result<WorkerExecuteResult, String> {
+        let host = RunHost::new(ctx.clone());
+        inner.insert_host(run_id, host.clone());
+        let id = inner.next_id("r");
+        let params = json!({
+            "runId": run_id,
+            "cwd": ctx.current_dir().to_string_lossy(),
+            "full": ctx.codemode_full(),
+            "agents": ctx.codemode.agents,
+            "tools": tool_defs_json(tools),
+            "stateBase64": suspended.state_base64,
+            "rows": suspended.rows,
+            "files": suspended.files,
+            "callSeq": suspended.call_seq,
+        });
+        let response = inner.send(&id, "resume", &params).await;
+        inner.remove_host_if(run_id, &host);
+        parse_execute_result(&response?)
+    }
+
+    /// Live run ids with hosts on this manager's worker.
+    pub async fn live_run_ids(&self) -> Vec<String> {
+        let inner = { self.inner.lock().await.clone() };
+        match inner {
+            Some(inner) => inner
+                .runs
+                .lock()
+                .map(|runs| runs.keys().cloned().collect())
+                .unwrap_or_default(),
+            None => Vec::new(),
+        }
+    }
+
     pub async fn forget(&self, run_id: &str) {
         let guard = self.inner.lock().await;
         if let Some(inner) = guard.as_ref() {
@@ -748,6 +884,7 @@ fn tool_defs_json(tools: &[WorkerToolDef]) -> Vec<Value> {
                 "description": tool.description,
                 "input_schema": tool.input_schema,
                 "freeform": tool.freeform,
+                "idempotent": tool.idempotent,
             })
         })
         .collect()
@@ -767,6 +904,10 @@ fn parse_execute_result(value: &Value) -> Result<WorkerExecuteResult, String> {
             .unwrap_or_default()
             .to_string(),
         error: value.get("error").and_then(Value::as_bool).unwrap_or(false),
+        suspended: value
+            .get("suspended")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         tool_calls: value
             .get("toolCalls")
             .and_then(Value::as_array)
@@ -818,6 +959,125 @@ impl WorkerLaunch {
             }
         }
     }
+}
+
+/// Server handoff: suspend every live full-mode background job on every
+/// worker of this harness and save its snapshot (upstream `suspendAll`).
+/// Returns how many runs were saved. Runs that cannot suspend (a host call
+/// in flight, oversized state) keep running and end interrupted at the
+/// restart, exactly like upstream.
+pub async fn suspend_code_mode_jobs(harness_root: &Path) -> usize {
+    use base64::Engine as _;
+    let job_manager = super::jobs::JobManager::for_root(harness_root);
+    let managers: Vec<Arc<WorkerManager>> = {
+        let global = WorkerManager::global().lock().unwrap();
+        global
+            .values()
+            .filter(|manager| manager.harness_root == harness_root)
+            .cloned()
+            .collect()
+    };
+    let mut saved_count = 0usize;
+    for manager in managers {
+        for run_id in manager.live_run_ids().await {
+            let Some(info) = job_manager.get(&run_id) else {
+                continue;
+            };
+            if info.status != super::jobs::JobStatus::Running || !info.full {
+                continue;
+            }
+            let suspended = match manager.suspend_run(&run_id).await {
+                Ok(Some(suspended)) => suspended,
+                Ok(None) => continue,
+                Err(error) => {
+                    tracing::warn!(
+                        run_id = %run_id,
+                        error = %error,
+                        "Code Mode suspend failed; run will end interrupted"
+                    );
+                    continue;
+                }
+            };
+            let Ok(bytes) =
+                base64::engine::general_purpose::STANDARD.decode(&suspended.state_base64)
+            else {
+                continue;
+            };
+            let header = super::snapshots::Header {
+                fingerprint: worker_fingerprint_cached(harness_root),
+                run_id: run_id.clone(),
+                session_id: info.chat_id.clone(),
+                state: serde_json::json!({
+                    "toolCalls": suspended.rows,
+                    "files": suspended.files,
+                    "callSeq": suspended.call_seq,
+                }),
+            };
+            match super::snapshots::write(harness_root, &header, &bytes) {
+                Ok(()) => {
+                    job_manager.mark_snapshot_saved(&run_id);
+                    saved_count += 1;
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        run_id = %run_id,
+                        error = %error,
+                        "Code Mode snapshot write failed; run will end interrupted"
+                    );
+                }
+            }
+        }
+    }
+    saved_count
+}
+
+/// The worker build fingerprint written into snapshot headers: a snapshot
+/// from another build is refused at resume (upstream build fingerprint).
+/// The packaged binary is hashed whole; source launches hash the worker
+/// sources that define the runtime.
+pub fn worker_fingerprint_cached(harness_root: &Path) -> String {
+    static CACHE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| worker_fingerprint(harness_root))
+        .clone()
+}
+
+pub fn worker_fingerprint(harness_root: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    if let Some(binary) = binary_candidates(harness_root)
+        .into_iter()
+        .find(|path| path.is_file())
+        && let Ok(bytes) = std::fs::read(&binary)
+    {
+        hasher.update(bytes);
+        return format!("{:x}", hasher.finalize());
+    }
+    let dir = discover_worker_dir(harness_root);
+    let mut files: Vec<PathBuf> = Vec::new();
+    let _ = walk_ts(&dir.join("src"), &mut files);
+    files.sort();
+    for file in files {
+        if let Ok(bytes) = std::fs::read(&file) {
+            hasher.update(bytes);
+        }
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+fn walk_ts(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            walk_ts(&path, out)?;
+        } else if path.extension().and_then(|ext| ext.to_str()) == Some("ts") {
+            out.push(path);
+        }
+    }
+    Ok(())
 }
 
 /// Runtime availability for `/api/health`; discovery only, never spawns.

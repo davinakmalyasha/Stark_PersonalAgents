@@ -970,6 +970,20 @@ impl McpManager {
         self.tool_specs_for_scope_filtered(scope, true)
     }
 
+    /// Server name → instructions text, for Code Mode namespace lines.
+    pub fn namespace_descriptions(&self) -> BTreeMap<String, String> {
+        let Ok(servers) = self.servers.read() else {
+            return BTreeMap::new();
+        };
+        servers
+            .values()
+            .filter_map(|server| {
+                let text = server.config.instructions.trim();
+                (!text.is_empty()).then(|| (server.name.clone(), text.to_string()))
+            })
+            .collect()
+    }
+
     /// Whether one `mcp__server__tool` name belongs to a Code Mode server.
     pub fn is_codemode_tool(&self, name: &str) -> bool {
         let server_name = name
@@ -1473,6 +1487,14 @@ pub fn tool_specs_for_scope(scope: &str) -> Vec<Value> {
 pub fn codemode_tool_specs_for_scope(scope: &str) -> Vec<Value> {
     McpManager::global()
         .map(|manager| manager.codemode_tool_specs_for_scope(scope))
+        .unwrap_or_default()
+}
+
+/// Code Mode namespace descriptions: each connected server's `instructions`
+/// text under its server name (upstream inventory `Namespace.description`).
+pub fn codemode_namespace_descriptions() -> BTreeMap<String, String> {
+    McpManager::global()
+        .map(|manager| manager.namespace_descriptions())
         .unwrap_or_default()
 }
 

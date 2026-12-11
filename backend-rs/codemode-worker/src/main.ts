@@ -10,13 +10,15 @@
  * `@opencode/codemode` and `packages/core/src/codemode` (MIT).
  */
 import { Effect, Fiber } from "effect"
-import { CodeMode, Tool } from "@opencode/codemode"
+import { CodeMode, Tool, toBytes } from "@opencode/codemode"
 import type {
   ExecuteParams,
   ExecuteResult,
   ExtensionCallResult,
+  ResumeParams,
   RpcId,
   StarkToolDef,
+  SuspendResult,
   ToolCallResult,
 } from "./protocol.ts"
 import {
@@ -32,6 +34,8 @@ import {
 } from "./opencode/run.ts"
 import { makeFetch } from "./opencode/fetch.ts"
 import { makeBun } from "./opencode/bun.ts"
+import { makeAgents } from "./opencode/agents.ts"
+import { evalCell } from "./opencode/repl.ts"
 import { extension as pathExtension } from "./opencode/path.ts"
 import { HostCallError } from "./opencode/host.ts"
 
@@ -96,6 +100,7 @@ const callHost = async (run: RunShape, name: string, args: unknown[]): Promise<u
 
 const bun = makeBun(callHost)
 const fetchExtension = makeFetch(callHost, bun)
+const agentsExt = makeAgents(callHost)
 
 const extensionDisplay = (
   extension: string,
@@ -111,10 +116,22 @@ const extensionDisplay = (
     return { tool: "fetch", input: { method, url: String(input) } }
   }
   if (extension === "bun") return { tool: "Bun", input: bun.display(name, args) }
+  if (extension === "agents") {
+    const shown = agentsExt.display(name, args)
+    return { tool: name, input: shown }
+  }
   return undefined
 }
 
-const extensions = [fetchExtension, pathExtension, bun.extension] as const
+const extensions = [fetchExtension, pathExtension, bun.extension, agentsExt.extension] as const
+
+// Upstream `runExtensions(mode)`: fetch always; path/Bun only in full mode;
+// the agents extension only when the session's mode has it.
+const runExtensions = (full: boolean, agents: boolean) => [
+  fetchExtension,
+  ...(full ? [pathExtension, bun.extension] : []),
+  ...(agents ? [agentsExt.extension] : []),
+]
 
 setProgressSink((run) => {
   const files = run.diffs.files()
@@ -137,7 +154,7 @@ type Runtime = ReturnType<typeof CodeMode.make>
 // different inventories from pinning an unbounded set of language runtimes.
 const runtimeCache = new Map<string, Runtime>()
 const RUNTIME_CACHE_LIMIT = 4
-const liveRuns = new Map<string, { run: RunShape; fiber?: any }>()
+const liveRuns = new Map<string, { run: RunShape; fiber?: any; program?: any }>()
 
 function toolDefsKey(defs: StarkToolDef[]): string {
   return JSON.stringify(defs)
@@ -179,7 +196,7 @@ function ensureRuntime(defs: StarkToolDef[]): Runtime {
       input: def.input_schema as never,
       output: { type: ["string", "null"] } as never,
       freeform: def.freeform === true,
-      execute: execute as never,
+      execute: (def.idempotent ? Tool.idempotent(execute as never) : execute) as never,
     })
     provided[def.name] = made as never
   }
@@ -213,19 +230,15 @@ function ensureRuntime(defs: StarkToolDef[]): Runtime {
 // Execute / cancel
 // ---------------------------------------------------------------------------
 
-async function runExecute(params: ExecuteParams): Promise<ExecuteResult> {
-  // Use the inventory carried by this call. Falling back to `tools` keeps the
-  // old protocol usable for tests and ad-hoc peers, but a real execute always
-  // binds its own prepared inventory.
-  const rt = ensureRuntime(params.tools ?? tools)
-  const run = makeRun(params.runId, params.cwd)
-  const live: { run: RunShape; fiber?: any } = { run }
-  liveRuns.set(params.runId, live)
+async function runProgram(
+  program: any,
+  run: RunShape,
+  runId: string,
+  collision?: { line: number; opener: number } | null,
+): Promise<ExecuteResult> {
+  const live: { run: RunShape; fiber?: any; program?: any } = { run, program }
+  liveRuns.set(runId, live)
   try {
-    const program = rt.program(params.code, undefined, {
-      runId: params.runId,
-      ...(params.full ? {} : { extensions: [fetchExtension] }),
-    } as never)
     const fiber = Effect.runFork(
       (program.run as () => Effect.Effect<unknown>)().pipe(Effect.provideService(Run, run)),
     )
@@ -235,13 +248,14 @@ async function runExecute(params: ExecuteParams): Promise<ExecuteResult> {
       flushProgress(run)
       return {
         ok: false,
-        text: "The program suspended, which isn't supported here.",
+        text: "",
         error: true,
+        suspended: true,
         toolCalls: run.rows,
         files: run.diffs.files(),
       }
     }
-    return finalize(run, outcome)
+    return finalize(run, outcome, collision ?? undefined)
   } catch (error) {
     flushProgress(run)
     const message = error instanceof Error ? error.message : String(error)
@@ -253,7 +267,98 @@ async function runExecute(params: ExecuteParams): Promise<ExecuteResult> {
       files: run.diffs.files(),
     }
   } finally {
-    liveRuns.delete(params.runId)
+    await agentsExt.closeRunHandles(run).catch(() => {})
+    liveRuns.delete(runId)
+  }
+}
+
+const runExtensionsOption = (full: boolean) =>
+  (full ? {} : { extensions: [fetchExtension] }) as never
+
+async function runExecute(params: ExecuteParams): Promise<ExecuteResult> {
+  // Use the inventory carried by this call. Falling back to `tools` keeps the
+  // old protocol usable for tests and ad-hoc peers, but a real execute always
+  // binds its own prepared inventory.
+  const rt = ensureRuntime(params.tools ?? tools)
+  const run = makeRun(params.runId, params.cwd)
+  const makeProgram = (code: string) =>
+    rt.program(
+      code,
+      params.inputs ? { inputs: params.inputs } : undefined,
+      {
+        runId: params.runId,
+        extensions: runExtensions(params.full, params.agents === true),
+      } as never,
+    )
+  if (params.repl && params.sessionId) {
+    let result: ExecuteResult | undefined
+    const load = async (r: RunShape, sessionId: string, key: string): Promise<string[] | null> => {
+      const raw = (await callHost(r, "repl_load", [sessionId, key])) as { cells?: string[] } | null
+      return raw?.cells ?? null
+    }
+    const save = async (r: RunShape, sessionId: string, key: string, cells: string[]): Promise<void> => {
+      await callHost(r, "repl_save", [sessionId, key, cells])
+    }
+    const { notice } = await evalCell(
+      run,
+      params.sessionId,
+      params.agents === true,
+      params.subagent === true,
+      params.code,
+      load,
+      save,
+      async (code) => {
+        result = await runProgram(makeProgram(code), run, params.runId, params.collision)
+        return result
+      },
+    )
+    const settled = result as ExecuteResult
+    if (notice) settled.text = notice + (settled.text ? `\n\n${settled.text}` : "")
+    return settled
+  }
+  return runProgram(makeProgram(params.code), run, params.runId, params.collision)
+}
+
+async function runResume(params: ResumeParams): Promise<ExecuteResult> {
+  const rt = ensureRuntime(params.tools ?? tools)
+  const run = makeRun(params.runId, params.cwd, {
+    rows: params.rows ?? [],
+    files: params.files ?? [],
+    callSeq: params.callSeq ?? 0,
+  })
+  const bytes = new Uint8Array(Buffer.from(params.stateBase64, "base64"))
+  const program = rt.resume(bytes, {
+    runId: params.runId,
+    extensions: runExtensions(params.full, params.agents === true),
+  } as never)
+  return runProgram(program, run, params.runId)
+}
+
+/**
+ * Upstream handoff: save one live run's state and stop it. Fails (the run
+ * keeps going) while a host call is in flight or the state is too large.
+ */
+async function runSuspend(runId: string): Promise<SuspendResult> {
+  const live = liveRuns.get(runId)
+  if (!live?.program) {
+    return { stateBase64: null, rows: [], files: [], callSeq: 0 }
+  }
+  const outcome = (await Effect.runPromise(
+    live.program.suspend({ maxBytes: 64 * 1024 * 1024 }),
+  )) as any
+  if (outcome === null || typeof outcome !== "object" || outcome.ok !== "suspended") {
+    return {
+      stateBase64: null,
+      rows: live.run.rows,
+      files: live.run.diffs.files(),
+      callSeq: live.run.callSeq,
+    }
+  }
+  return {
+    stateBase64: Buffer.from(toBytes(outcome.state)).toString("base64"),
+    rows: live.run.rows,
+    files: live.run.diffs.files(),
+    callSeq: live.run.callSeq,
   }
 }
 
@@ -289,6 +394,18 @@ async function handleRequest(id: RpcId, method: string, params: unknown): Promis
         const p = params as ExecuteParams
         if (!p.code || !p.runId) throw new Error("execute requires code and runId")
         respond(id, await runExecute(p))
+        return
+      }
+      case "suspend": {
+        const p = params as { runId?: string }
+        if (!p.runId) throw new Error("suspend requires runId")
+        respond(id, await runSuspend(p.runId))
+        return
+      }
+      case "resume": {
+        const p = params as ResumeParams
+        if (!p.runId || !p.stateBase64) throw new Error("resume requires runId and stateBase64")
+        respond(id, await runResume(p))
         return
       }
       case "cancel": {

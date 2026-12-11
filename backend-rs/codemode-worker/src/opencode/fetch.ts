@@ -4,6 +4,14 @@
  * Port of `packages/core/src/codemode/fetch.ts` (MIT, OpenCode authors). The
  * permission service and `opencode://` API become a host RPC; the request
  * itself runs in the Bun sidecar with the real `Response` object.
+ *
+ * DIVERGES FROM vendor/opencode (packages/core/src/codemode/fetch.ts):
+ * upstream registers fetch via `Host.fn` with an idempotent GET/HEAD
+ * predicate (psychoscript 0.15), so a handoff suspend during a slow GET
+ * aborts and replays it on resume. The worker pins psychoscript 0.2.1,
+ * whose `Host.fn` idempotent flag is a static boolean, so fetch stays
+ * `Extension.async` and a suspend during fetch fails (the run ends
+ * interrupted at the restart). Pinned by a worker test.
  */
 import { Effect } from "effect"
 import { Extension } from "@opencode/codemode"
@@ -19,14 +27,23 @@ type Init = {
   readonly method?: string
   readonly headers?: Record<string, string> | Array<[string, string]>
   readonly body?: string | Uint8Array<ArrayBuffer> | URLSearchParams | Blob
+  readonly redirect?: "follow" | "manual" | "error"
 }
 
 export type BunBody = {
   readonly body: (run: RunShape, value: unknown) => Promise<unknown>
 }
 
-const DISABLED =
-  'opencode:// URLs are off. In a local or dev build, enable them with OPENCODE_FLAGS=opencode_api or "experimental": { "opencode_api": true }.'
+/** Serializes a fetch body for the host `api_fetch` RPC. */
+const encodeBody = async (body: Init["body"]): Promise<unknown> => {
+  if (body === undefined || body === null) return null
+  if (typeof body === "string") return { kind: "text", text: body }
+  if (body instanceof Uint8Array) return { kind: "base64", data: Buffer.from(body).toString("base64") }
+  if (body instanceof URLSearchParams) return { kind: "text", text: body.toString() }
+  if (body instanceof Blob)
+    return { kind: "base64", data: Buffer.from(await body.arrayBuffer()).toString("base64") }
+  return null
+}
 
 export function makeFetch(call: HostCall, bun: BunBody) {
   const fetch = (input: string | URL, given: Init = {}) =>
@@ -65,7 +82,7 @@ export function makeFetch(call: HostCall, bun: BunBody) {
         throw new TypeError(
           `Invalid opencode URI "${url}": use opencode:///api/..., for example "opencode:///api/session".`,
         )
-      throw new Error(DISABLED)
+      return fetchOpencode(run, url, init)
     }
 
     const method = (init.method ?? "GET").toUpperCase()
@@ -78,9 +95,11 @@ export function makeFetch(call: HostCall, bun: BunBody) {
     for (let redirects = 0; ; redirects++) {
       const response = await globalThis.fetch(target, { ...request, redirect: "manual", signal })
       const location = response.headers.get("location")
-      if (!redirectStatuses.has(response.status) || location === null)
+      if (!redirectStatuses.has(response.status) || location === null || init.redirect === "manual")
         return new Extension.StreamingResponse(response, redirects > 0)
       await response.body?.cancel().catch(() => {})
+      if (init.redirect === "error")
+        throw new TypeError(`fetch got a redirect from ${target} with redirect: "error".`)
       if (redirects >= MAX_REDIRECTS)
         throw new Error(`Too many redirects (more than ${MAX_REDIRECTS})`)
       const next = new URL(location, target)
@@ -95,26 +114,54 @@ export function makeFetch(call: HostCall, bun: BunBody) {
     }
   }
 
-  return Extension.make({ name: "fetch", globals: { fetch: Extension.async(fetch) } })
-}
-
-// The request a browser sends after a redirect: 303, and 301/302 after a POST,
-// become a GET without a body, and credentials are not sent to another origin.
-const redirected = (request: Init, status: number, from: string, to: URL): Init => {
-  const method = request.method?.toUpperCase() ?? "GET"
-  const toGet = status === 303 ? method !== "HEAD" : (status === 301 || status === 302) && method === "POST"
-  const headers = new Headers(request.headers)
-  if (toGet)
-    ["content-type", "content-length", "content-encoding", "content-language", "content-location"].forEach(
-      (name) => headers.delete(name),
-    )
-  if (new URL(from).origin !== to.origin)
-    ["authorization", "cookie", "proxy-authorization"].forEach((name) => headers.delete(name))
-  return {
-    method: toGet ? "GET" : request.method,
-    headers: Array.from(headers),
-    body: toGet ? undefined : request.body,
+  /**
+   * OpenCode `fetchOpencode`: an `opencode:///api/...` URL goes to this
+   * process's API in-process. The host owns the permission check (as the
+   * `opencode api` shell command), the `opencode_api` flag, the
+   * `/api/session/current` substitution, and the request itself; here we only
+   * shape headers/body and rebuild a real `Response`. No timeout: the request
+   * ends with the execute call.
+   */
+  const fetchOpencode = async (run: RunShape, url: string, init: Init): Promise<unknown> => {
+    const method = (init.method ?? "GET").toUpperCase()
+    const headers = new Headers(init.headers)
+    const path = url.slice("opencode://".length)
+    if (!headers.has("x-opencode-directory") && !path.includes("location[directory]="))
+      headers.set("x-opencode-directory", encodeURIComponent(run.cwd))
+    const body = method === "GET" || method === "HEAD" ? null : await encodeBody(init.body)
+    const raw = (await call(run, "api_fetch", [
+      url,
+      method,
+      Object.fromEntries(headers),
+      body,
+    ])) as { status: number; headers: Array<[string, string]>; bodyBase64: string }
+    const response = new Response(Buffer.from(raw.bodyBase64, "base64"), {
+      status: raw.status,
+      headers: raw.headers,
+    })
+    return new Extension.StreamingResponse(response, false)
   }
+
+  // The request a browser sends after a redirect: 303, and 301/302 after a POST,
+  // become a GET without a body, and credentials are not sent to another origin.
+  const redirected = (request: Init, status: number, from: string, to: URL): Init => {
+    const method = request.method?.toUpperCase() ?? "GET"
+    const toGet = status === 303 ? method !== "HEAD" : (status === 301 || status === 302) && method === "POST"
+    const headers = new Headers(request.headers)
+    if (toGet)
+      ["content-type", "content-length", "content-encoding", "content-language", "content-location"].forEach(
+        (name) => headers.delete(name),
+      )
+    if (new URL(from).origin !== to.origin)
+      ["authorization", "cookie", "proxy-authorization"].forEach((name) => headers.delete(name))
+    return {
+      method: toGet ? "GET" : request.method,
+      headers: Array.from(headers),
+      body: toGet ? undefined : request.body,
+    }
+  }
+
+  return Extension.make({ name: "fetch", globals: { fetch: Extension.async(fetch) } })
 }
 
 /** What to show for a fetch call: its method and URL. */

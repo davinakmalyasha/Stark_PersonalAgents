@@ -68,33 +68,6 @@ pub async fn record_user(
     .await
 }
 
-/// Chronological instruction update. Replayed as a system message and lowered
-/// by the provider to OpenCode's `<system-update>` user wrapper.
-pub async fn record_system(
-    store: &stark_store::ChatStore,
-    writer: &mut RolloutWriter,
-    chat_id: &str,
-    content: &str,
-) -> u64 {
-    record(
-        store,
-        writer,
-        chat_id,
-        RolloutItem::ResponseItem {
-            payload: ResponseItemPayload::Message {
-                id: None,
-                role: "system".to_string(),
-                content: Value::String(content.to_string()),
-                provider: None,
-                model: None,
-                stop_reason: None,
-            },
-            metadata: None,
-        },
-    )
-    .await
-}
-
 pub async fn record_assistant(
     store: &stark_store::ChatStore,
     writer: &mut RolloutWriter,

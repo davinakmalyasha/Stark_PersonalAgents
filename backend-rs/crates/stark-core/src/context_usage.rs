@@ -219,6 +219,11 @@ async fn prepare(
             cwd: None,
             skills,
             mcp,
+            // Estimated path: only the stored baseline renders here, and
+            // render_initial reads it from blobs by key. The live inventory
+            // would only feed changed(), which usage attribution never calls.
+            codemode: Some(Vec::new()),
+            codemode_agents_guide: None,
             agent_id: scope.to_string(),
             agent_name,
             agent_instructions,

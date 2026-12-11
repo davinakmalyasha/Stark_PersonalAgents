@@ -17,9 +17,11 @@
 
 pub mod catalog;
 pub mod extensions;
+pub mod input_blocks;
 pub mod instructions;
 pub mod jobs;
 pub mod schema;
+pub mod snapshots;
 pub mod tool_output;
 pub mod worker;
 
@@ -39,7 +41,7 @@ pub const EXECUTE_TOOL: &str = "execute";
 
 /// OpenCode `FullInput` timeout description (`2 * 60 * 1_000`).
 const TIMEOUT_DESCRIPTION: &str = "Optional time in milliseconds to wait for the script before moving it to the background (default 120000). The script keeps running in the background after that; it is never stopped. With `background: true` the call returns immediately instead.";
-const BACKGROUND_DESCRIPTION: &str = "Run the script in the background and return immediately with its job ID (useful for long-running work). You will be notified when it completes. DO NOT poll for completion.";
+const BACKGROUND_DESCRIPTION: &str = "Start the script in the background and return its job ID at once, for work you don't need to wait on.";
 
 /// Flat dispatch name -> dotted program path (`mcp__srv__tool` -> `srv.tool`).
 /// Built-ins keep their flat name (they never contain `.`).
@@ -100,6 +102,9 @@ pub fn tool_defs_for_context(ctx: &ToolContext) -> Vec<WorkerToolDef> {
             description,
             input_schema,
             freeform: is_freeform(name),
+            // Upstream registers `read` idempotent in its full variant;
+            // a suspend mid-read aborts and replays it on resume.
+            idempotent: name == "read",
         });
     }
     // Deterministic runtime identity: the worker caches runtimes by this list.
@@ -117,6 +122,9 @@ pub fn catalog_for_specs(specs: &[Value], full: bool) -> Vec<catalog::CatalogIte
     } else {
         HashSet::new()
     };
+    // Upstream inventory namespaces carry descriptions (MCP server
+    // instructions); they render as the `// …` suffix on namespace lines.
+    let namespace_descriptions = crate::mcp::codemode_namespace_descriptions();
     let mut items = Vec::new();
     let mut seen = HashSet::new();
     for spec in specs {
@@ -144,6 +152,16 @@ pub fn catalog_for_specs(specs: &[Value], full: bool) -> Vec<catalog::CatalogIte
         let program_name = to_program_name(name);
         // Stark tools return model-facing text (or null for empty results).
         let output_schema = json!({"type": ["string", "null"]});
+        let namespace = program_name.split('.').next().unwrap_or(&program_name);
+        let namespace_description = namespace_descriptions
+            .get(namespace)
+            .or_else(|| {
+                namespace_descriptions
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case(namespace))
+                    .map(|(_, value)| value)
+            })
+            .cloned();
         items.push(catalog::CatalogItem {
             path: program_name.clone(),
             description,
@@ -154,6 +172,7 @@ pub fn catalog_for_specs(specs: &[Value], full: bool) -> Vec<catalog::CatalogIte
                 is_freeform(name),
             ),
             pinned: pinned.contains(&to_program_name(name)),
+            namespace_description,
         });
     }
     items.sort_by(|left, right| left.path.cmp(&right.path));
@@ -174,8 +193,8 @@ pub fn pinned_program_tools() -> Vec<&'static str> {
     vec!["shell", "read", "edit", "apply_patch"]
 }
 
-/// OpenCode `description(full)`, byte-for-byte.
-pub fn execute_description(full: bool) -> String {
+/// OpenCode `description(full, repl)`, byte-for-byte.
+pub fn execute_description(full: bool, repl: bool) -> String {
     let mut lines = vec![
         if full {
             "Run JavaScript in a confined Code Mode runtime to work with files and data, script tool calls and HTTP requests, and compose their results."
@@ -185,7 +204,12 @@ pub fn execute_description(full: bool) -> String {
         .to_string(),
         "Write plain JavaScript and send it exactly as written: no code fence, and no JSON or other wrapper around it."
             .to_string(),
-        "Each call is a fresh program; nothing carries over from earlier calls.".to_string(),
+        if repl {
+            "This is a persistent JavaScript REPL: top-level variables, functions, and classes persist across calls (and can be redeclared), so keep data you'll reuse in variables instead of re-reading files or re-running commands."
+        } else {
+            "Each call is a fresh program; nothing carries over from earlier calls."
+        }
+        .to_string(),
         if full {
             "`fetch` is available for HTTP requests, and Bun's file APIs (`Bun.file`, `Bun.write`, `Bun.Glob`) for files, in place of Node's `fs`. Imports and timers are unavailable: there is no `setTimeout` or sleep. All other external access goes through `tools`."
         } else {
@@ -198,13 +222,22 @@ pub fn execute_description(full: bool) -> String {
             .to_string(),
         "Prefer an explicit `return`; if omitted, the final top-level expression becomes the result."
             .to_string(),
-        "Await every call whose completion matters; pending calls are interrupted when execution ends. Run independent calls concurrently with `Promise.allSettled`."
+        "Await every call whose completion matters; pending calls are interrupted when execution ends. Do as much as you can in one script: start independent calls together with `Promise.allSettled`, and run dependent steps in order."
             .to_string(),
     ];
     if full {
-        lines.push(
-            "Scripts still running after their timeout move to the background and keep running. Background scripts return a job ID immediately, and you will be notified when they complete; do not poll for them."
-                .to_string(),
+        lines.extend(
+            [
+                "A script still running after its timeout (2 minutes by default) moves to the background and keeps running; with `background: true` it starts there. Its result arrives later as a <background-result> message that wakes this session, even after your turn ends. Meanwhile, do other work or end your turn. Don't poll, sleep, or run it again.",
+                "Put multi-line text in an input block and read it as `inputs.<name>`; nothing in it needs escaping. Pick a tag that doesn't appear in the text. To end the text with a newline, leave an empty line before the closing tag.",
+                "// @input: readme <<'END'",
+                "Run `npm run ${task}` from C:\\work\\app",
+                "END",
+                "await tools.write({ path: \"README.md\", content: inputs.readme })",
+                "A multi-line command works the same way: `tools.shell({ command: inputs.cmd })`.",
+            ]
+            .into_iter()
+            .map(str::to_string),
         );
     }
     lines.join("\n")
@@ -241,13 +274,13 @@ pub fn execute_parameters(full: bool) -> Value {
 }
 
 /// The `execute` function definition for one agent turn.
-pub fn execute_spec(full: bool) -> Value {
+pub fn execute_spec(mode: &crate::Mode) -> Value {
     json!({
         "type": "function",
         "function": {
             "name": EXECUTE_TOOL,
-            "description": execute_description(full),
-            "parameters": execute_parameters(full),
+            "description": execute_description(mode.full, mode.repl),
+            "parameters": execute_parameters(mode.full),
         }
     })
 }
@@ -304,6 +337,33 @@ pub async fn handle(ctx: &ToolContext, args: &Value) -> ToolOutcome {
         BLOCK_TIMEOUT_MS
     };
 
+    // Upstream `prepare`: input blocks come out before the program runs;
+    // a duplicate or unclosed block is a failed execute result, not a
+    // transport error.
+    let parsed = match input_blocks::parse(code) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            return result_outcome(
+                worker::WorkerExecuteResult {
+                    text: message,
+                    error: true,
+                    suspended: false,
+                    tool_calls: Vec::new(),
+                    files: Vec::new(),
+                },
+                &ctx.harness_root,
+            );
+        }
+    };
+    let request = worker::ExecuteRequest {
+        code: parsed.code,
+        full,
+        agents: ctx.codemode.agents,
+        repl: ctx.codemode.repl,
+        inputs: parsed.inputs,
+        collision: parsed.collision,
+    };
+
     let defs = Arc::new(tool_defs_for_context(ctx));
     let manager = match ctx.worker_manager.clone() {
         Some(manager) => manager,
@@ -352,16 +412,23 @@ pub async fn handle(ctx: &ToolContext, args: &Value) -> ToolOutcome {
     let mut script_ctx = ctx.clone().with_in_program(true);
     script_ctx.cancel = script_cancel.clone();
 
+    // Full-mode scripts are jobs from the start (upstream launches every
+    // full script as a job): a handoff suspends them and the next server
+    // resumes from the snapshot. Plain-mode runs are never jobs.
+    let job_manager = jobs::JobManager::for_root(&ctx.harness_root);
+    let meta = job_meta(ctx, full);
+    if full {
+        job_manager.start_if_absent(&run_id, &ctx.chat_id, meta.clone());
+    }
+
     if background {
-        let job_manager = jobs::JobManager::for_root(&ctx.harness_root);
-        job_manager.start(&run_id, &ctx.chat_id);
+        job_manager.start_if_absent(&run_id, &ctx.chat_id, meta);
         let join = spawn_execute(
             manager.clone(),
             inner.clone(),
             run_id.clone(),
             script_ctx,
-            code.to_string(),
-            full,
+            request,
             defs.clone(),
         );
         spawn_background_join(
@@ -370,7 +437,7 @@ pub async fn handle(ctx: &ToolContext, args: &Value) -> ToolOutcome {
             run_id.clone(),
             ctx.background_hook.clone(),
         );
-        return background_outcome(&run_id);
+        return background_outcome(&run_id, jobs::background_started_text(&run_id));
     }
 
     let mut join = spawn_execute(
@@ -378,8 +445,7 @@ pub async fn handle(ctx: &ToolContext, args: &Value) -> ToolOutcome {
         inner.clone(),
         run_id.clone(),
         script_ctx,
-        code.to_string(),
-        full,
+        request,
         defs.clone(),
     );
     let completed = if full {
@@ -397,8 +463,17 @@ pub async fn handle(ctx: &ToolContext, args: &Value) -> ToolOutcome {
         }
     };
     match completed {
-        Some(Ok(Ok(result))) => result_outcome(result, &ctx.harness_root),
+        Some(Ok(Ok(result))) => {
+            if full && !result.suspended {
+                finish_foreground_job(&job_manager, &run_id, &result);
+            }
+            result_outcome(result, &ctx.harness_root)
+        }
         Some(Ok(Err(error))) => {
+            if full {
+                job_manager.finish(&run_id, jobs::JobStatus::Error, None, Some(error.clone()));
+                job_manager.mark_delivered(&run_id);
+            }
             if error == "CANCELLED" {
                 manager.forget(&run_id).await;
                 return crate::cancelled_outcome(EXECUTE_TOOL);
@@ -414,6 +489,15 @@ pub async fn handle(ctx: &ToolContext, args: &Value) -> ToolOutcome {
         ),
         None => {
             if ctx.cancel.is_cancelled() {
+                if full {
+                    job_manager.finish(
+                        &run_id,
+                        jobs::JobStatus::Cancelled,
+                        None,
+                        Some("cancelled".to_string()),
+                    );
+                    job_manager.mark_delivered(&run_id);
+                }
                 script_cancel.cancel();
                 manager.cancel(&run_id).await;
                 return crate::cancelled_outcome(EXECUTE_TOOL);
@@ -421,15 +505,18 @@ pub async fn handle(ctx: &ToolContext, args: &Value) -> ToolOutcome {
             // Foreground timed out: adopt the still-running execution instead
             // of starting a second one (OpenCode: it is never stopped). The
             // script keeps its own token, so a later Stop cannot kill it.
-            let job_manager = jobs::JobManager::for_root(&ctx.harness_root);
-            job_manager.start(&run_id, &ctx.chat_id);
+            job_manager.start_if_absent(&run_id, &ctx.chat_id, meta);
             spawn_background_join(
                 join,
                 job_manager,
                 run_id.clone(),
                 ctx.background_hook.clone(),
             );
-            background_outcome(&run_id)
+            let moved = jobs::background_moved_text(
+                &run_id,
+                (timeout_ms != jobs::BLOCK_TIMEOUT_MS).then_some(timeout_ms),
+            );
+            background_outcome(&run_id, moved)
         }
     }
 }
@@ -441,15 +528,14 @@ fn spawn_execute(
     inner: Arc<worker::WorkerInner>,
     run_id: String,
     ctx: ToolContext,
-    code: String,
-    full: bool,
+    request: worker::ExecuteRequest,
     tools: Arc<Vec<WorkerToolDef>>,
 ) -> tokio::task::JoinHandle<Result<worker::WorkerExecuteResult, String>> {
     tokio::spawn(async move {
         // Keep the manager alive for the whole script: background scripts and
         // in-flight tool calls rely on its child/registry.
         manager
-            .execute_on(inner, &run_id, &ctx, &code, full, &tools)
+            .execute_on(inner, &run_id, &ctx, &request, &tools)
             .await
     })
 }
@@ -475,6 +561,10 @@ fn finish_background(
     result: Result<worker::WorkerExecuteResult, String>,
     hook: Option<&crate::BackgroundHook>,
 ) {
+    // A suspended run keeps its job row: the snapshot owns its result now.
+    if matches!(&result, Ok(result) if result.suspended) {
+        return;
+    }
     match result {
         Ok(result) => {
             // OpenCode `CodeModeJob` truncates the job text before it stores
@@ -505,9 +595,169 @@ fn finish_background(
     }
 }
 
-fn background_outcome(run_id: &str) -> ToolOutcome {
-    let text = jobs::still_running_text(run_id);
+fn background_outcome(run_id: &str, text: String) -> ToolOutcome {
     ToolOutcome::ok(text).with_metadata(json!({"jobID": run_id}))
+}
+
+fn job_meta(ctx: &ToolContext, full: bool) -> jobs::JobMeta {
+    let names = |set: &Option<Arc<std::collections::HashSet<String>>>| {
+        set.as_ref().map(|set| {
+            let mut names: Vec<String> = set.iter().cloned().collect();
+            names.sort();
+            names
+        })
+    };
+    jobs::JobMeta {
+        cwd: ctx.current_dir().to_string_lossy().to_string(),
+        scope: ctx.scope.clone(),
+        access: ctx.access.clone(),
+        mode: ctx.mode.clone(),
+        full,
+        agents: ctx.codemode.agents,
+        allowed_tools: names(&ctx.allowed_tools),
+        mcp_servers: names(&ctx.mcp_servers),
+    }
+}
+
+fn finish_foreground_job(
+    job_manager: &Arc<jobs::JobManager>,
+    run_id: &str,
+    result: &worker::WorkerExecuteResult,
+) {
+    let status = if result.error {
+        jobs::JobStatus::Error
+    } else {
+        jobs::JobStatus::Completed
+    };
+    job_manager.finish(run_id, status, Some(result.text.clone()), None);
+    job_manager.mark_delivered(run_id);
+}
+
+/// Resumes one suspended background job after a server restart (upstream
+/// `waitSaved`): rebuilds the run's tool context from its persisted launch
+/// meta, refuses snapshots from another worker build, and continues the
+/// program from the saved state. The snapshot is spent on resume.
+pub async fn resume_code_mode_job(
+    harness_root: &std::path::Path,
+    job: &jobs::JobInfo,
+) -> Result<worker::WorkerExecuteResult, String> {
+    let Some(saved) = snapshots::read(harness_root, &job.id) else {
+        return Err(snapshots::lost_text(&job.id));
+    };
+    if saved.header.fingerprint != worker::worker_fingerprint(harness_root) {
+        snapshots::remove(harness_root, &job.id);
+        return Err(snapshots::lost_text(&job.id));
+    }
+    let state = &saved.header.state;
+    let suspended = worker::SuspendedRun {
+        state_base64: {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD.encode(&saved.bytes)
+        },
+        rows: state
+            .get("toolCalls")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+        files: state
+            .get("files")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+        call_seq: state.get("callSeq").and_then(Value::as_u64).unwrap_or(0),
+    };
+    let workspace = if job.cwd.is_empty() {
+        harness_root.to_path_buf()
+    } else {
+        std::path::PathBuf::from(&job.cwd)
+    };
+    let mut ctx = ToolContext::new(
+        workspace,
+        job.chat_id.clone(),
+        Arc::new(crate::QuestionBroker::new()),
+    )
+    .with_harness_root(harness_root.to_path_buf())
+    .with_scope(if job.scope.is_empty() {
+        "developer".to_string()
+    } else {
+        job.scope.clone()
+    })
+    .with_access(if job.access.is_empty() {
+        "write"
+    } else {
+        &job.access
+    })
+    .with_mode(if job.mode.is_empty() {
+        "build".to_string()
+    } else {
+        job.mode.clone()
+    })
+    .with_allowed_tools(job.allowed_tools.clone())
+    .with_mcp_servers(job.mcp_servers.clone())
+    .with_codemode(
+        crate::Mode {
+            full: job.full,
+            agents: job.agents,
+            repl: false,
+            subagent: false,
+        },
+        true,
+    )
+    .with_in_program(true);
+    let manager = WorkerManager::for_chat(harness_root, &job.chat_id);
+    ctx = ctx.with_worker_manager(manager.clone());
+    let defs = Arc::new(tool_defs_for_context(&ctx));
+    manager.initialize(&defs).await?;
+    let inner = manager.prepare().await?;
+    let result = manager
+        .resume_on(inner, &job.id, &ctx, &suspended, &defs)
+        .await;
+    // The snapshot is spent once resumed, whatever the outcome.
+    snapshots::remove(harness_root, &job.id);
+    result
+}
+
+/// Resumes a suspended job and settles its durable row (upstream
+/// `waitSaved` + `completeBackground`): `Ok(Some(notice))` carries the
+/// completion message to deliver, `Ok(None)` means the run suspended again
+/// and stays running, `Err(notice)` means the snapshot was lost or foreign
+/// and the row was finished with the `lost` error (notice attached).
+pub async fn resume_and_finish_code_mode_job(
+    harness_root: &std::path::Path,
+    job: &jobs::JobInfo,
+) -> Result<Option<String>, String> {
+    let job_manager = jobs::JobManager::for_root(harness_root);
+    let result = match resume_code_mode_job(harness_root, job).await {
+        Ok(result) => result,
+        Err(error) => {
+            job_manager.finish(&job.id, jobs::JobStatus::Error, None, Some(error.clone()));
+            let finished = job_manager.get(&job.id).unwrap_or_else(|| jobs::JobInfo {
+                id: job.id.clone(),
+                chat_id: job.chat_id.clone(),
+                status: jobs::JobStatus::Error,
+                error: Some(error.clone()),
+                ..jobs::JobInfo::default()
+            });
+            return Err(jobs::completion_message(&finished));
+        }
+    };
+    if result.suspended {
+        return Ok(None);
+    }
+    let truncated = tool_output::truncate(&result.text, &tool_output::directory(harness_root));
+    let status = if result.error {
+        jobs::JobStatus::Error
+    } else {
+        jobs::JobStatus::Completed
+    };
+    let (output, error) = if result.error {
+        (None, Some(truncated.text))
+    } else {
+        (Some(truncated.text), None)
+    };
+    job_manager.finish(&job.id, status, output, error);
+    let finished = job_manager.get(&job.id);
+    Ok(finished.as_ref().map(jobs::completion_message))
 }
 
 /// OpenCode returns program failures as normal tool results with
@@ -517,13 +767,12 @@ fn result_outcome(
     harness_root: &std::path::Path,
 ) -> ToolOutcome {
     let truncated = tool_output::truncate(&result.text, &tool_output::directory(harness_root));
+    // Upstream `ExecuteOutput` metadata is exactly
+    // `{toolCalls, error?, files?}`; output truncation happens at the
+    // registry layer without extra keys.
     let mut metadata = json!({
         "toolCalls": result.tool_calls,
-        "truncated": truncated.truncated,
     });
-    if let Some(path) = &truncated.output_path {
-        metadata["outputPath"] = Value::String(path.to_string_lossy().into_owned());
-    }
     if result.error {
         metadata["error"] = Value::Bool(true);
     }
@@ -555,8 +804,11 @@ mod tests {
 
     #[test]
     fn execute_specs_match_opencode() {
-        let base = execute_spec(false);
-        assert_eq!(base["function"]["description"], execute_description(false));
+        let base = execute_spec(&crate::Mode::PLAIN);
+        assert_eq!(
+            base["function"]["description"],
+            execute_description(false, false)
+        );
         assert!(
             base["function"]["parameters"]["properties"]
                 .get("timeout")
@@ -572,8 +824,16 @@ mod tests {
             json!(false)
         );
 
-        let full = execute_spec(true);
-        assert_eq!(full["function"]["description"], execute_description(true));
+        let full = execute_spec(&crate::Mode {
+            full: true,
+            agents: false,
+            repl: false,
+            subagent: false,
+        });
+        assert_eq!(
+            full["function"]["description"],
+            execute_description(true, false)
+        );
         assert_eq!(
             full["function"]["parameters"]["properties"]["timeout"]["exclusiveMinimum"],
             json!(0)
@@ -590,7 +850,7 @@ mod tests {
             full["function"]["description"]
                 .as_str()
                 .unwrap()
-                .contains("do not poll")
+                .contains("Don't poll")
         );
     }
 
@@ -619,7 +879,7 @@ mod tests {
                     },
                     "background": {
                         "type": "boolean",
-                        "description": "Run the script in the background and return immediately with its job ID (useful for long-running work). You will be notified when it completes. DO NOT poll for completion."
+                        "description": "Start the script in the background and return its job ID at once, for work you don't need to wait on."
                     }
                 },
                 "required": ["code"],
@@ -633,12 +893,20 @@ mod tests {
         let fixture: Value =
             serde_json::from_str(include_str!("testdata/opencode_execute_contract.json")).unwrap();
         assert_eq!(
-            execute_description(false),
+            execute_description(false, false),
             fixture["description"]["base"].as_str().unwrap()
         );
         assert_eq!(
-            execute_description(true),
+            execute_description(true, false),
             fixture["description"]["full"].as_str().unwrap()
+        );
+        assert_eq!(
+            execute_description(false, true),
+            fixture["description"]["repl"].as_str().unwrap()
+        );
+        assert_eq!(
+            execute_description(true, true),
+            fixture["description"]["full_repl"].as_str().unwrap()
         );
         assert_eq!(
             TIMEOUT_DESCRIPTION,
@@ -658,13 +926,5 @@ mod tests {
         .unwrap();
         assert_eq!(execute_parameters(false), fixture["execute_schema"]["base"]);
         assert_eq!(execute_parameters(true), fixture["execute_schema"]["full"]);
-    }
-
-    #[test]
-    fn still_running_text_matches_opencode() {
-        assert_eq!(
-            jobs::still_running_text("cm_abc"),
-            "Script cm_abc is still running; its result will arrive in this session."
-        );
     }
 }

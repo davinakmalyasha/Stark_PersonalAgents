@@ -40,6 +40,8 @@ export interface StarkToolDef {
   input_schema: Record<string, unknown>
   /** OpenCode `Tool.make({ freeform })`: one required string calls directly. */
   freeform?: boolean
+  /** Safe to re-run after a suspend interrupts it (`Tool.idempotent`). */
+  idempotent?: boolean
 }
 
 export interface ExecuteParams {
@@ -49,6 +51,25 @@ export interface ExecuteParams {
   cwd: string
   /** OpenCode `full_codemode`: fetch + path + Bun extensions. */
   full: boolean
+  /** OpenCode `codemode_agents`: agent()/agent.start()/llm() globals. */
+  agents?: boolean
+  /** OpenCode `codemode_repl`: persistent top-level bindings this session. */
+  repl?: boolean
+  /** Session (chat) id scoping REPL state. */
+  sessionId?: string
+  /** Child-session REPLs idle out five times sooner (upstream). */
+  subagent?: boolean
+  /**
+   * Input-block texts parsed host-side, exposed to the program as
+   * `inputs.<name>`. Absent when the program has no blocks, so such a
+   * program sees no `inputs` binding (upstream `prepare`).
+   */
+  inputs?: Record<string, string>
+  /**
+   * `(line, opener)` of a program line equal to a block's tag, when the
+   * host saw one; a parse failure gets the upstream collision hint.
+   */
+  collision?: { line: number; opener: number } | null
   /**
    * The inventory this call was prepared against. A worker serves every
    * session in the harness, so this call must not depend on whichever
@@ -107,6 +128,37 @@ export interface ExecuteResult {
   text: string
   /** OpenCode `metadata.error` (`!result.ok`). */
   error: boolean
+  /** Upstream diagnostic kind (`ParseError`, `ToolFailure`, …) on failure. */
+  kind?: string
+  /**
+   * The program suspended (server handoff): its state was saved host-side
+   * and this execute call has no result text.
+   */
+  suspended?: boolean
   toolCalls: ExecuteCall[]
   files: FileChange[]
+}
+
+export interface ResumeParams {
+  runId: string
+  cwd: string
+  /** OpenCode `full_codemode` extensions for the resumed run. */
+  full: boolean
+  /** OpenCode `codemode_agents` for the resumed run. */
+  agents?: boolean
+  tools?: StarkToolDef[]
+  /** Suspended program state (`toBytes`), base64. */
+  stateBase64: string
+  /** Rows/files/call sequence captured at suspend, restored for display. */
+  rows?: ExecuteCall[]
+  files?: FileChange[]
+  callSeq?: number
+}
+
+export interface SuspendResult {
+  /** Suspended state bytes, base64; null when the run already ended. */
+  stateBase64: string | null
+  rows: ExecuteCall[]
+  files: FileChange[]
+  callSeq: number
 }

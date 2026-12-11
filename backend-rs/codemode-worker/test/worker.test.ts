@@ -690,4 +690,66 @@ describe("codemode-worker", () => {
       await peer.close()
     }
   })
+
+  test("input blocks arrive as inputs bindings", async () => {
+    const peer = new Peer()
+    try {
+      await peer.request("initialize", { tools: TOOLS })
+      const res = (await peer.request("execute", {
+        code: "return inputs.note",
+        runId: "run_inputs",
+        cwd: process.cwd(),
+        full: true,
+        inputs: { note: "hello\nworld" },
+      })) as { result: { ok: boolean; text: string; error: boolean } }
+      expect(res.result.ok).toBe(true)
+      expect(res.result.text).toBe("hello\nworld")
+    } finally {
+      await peer.close()
+    }
+  })
+
+  test("a failed call among several gets the failed-call suffix", async () => {
+    const peer = new Peer()
+    try {
+      peer.toolHandler = (params) => {
+        if (typeof params.input === "object" && params.input !== null &&
+            (params.input as Msg)["file_path"] === "missing.txt") {
+          return { ok: false, output: "ENOENT: no such file" }
+        }
+        return { ok: true, output: "fine" }
+      }
+      const res = await execute(
+        peer,
+        "await tools.read({ file_path: 'ok.txt' }); return await tools.read({ file_path: 'missing.txt' });",
+        "run_failed_call",
+      )
+      expect(res.result.ok).toBe(false)
+      expect(res.result.text).toContain("Failed call: read(")
+      expect(res.result.text).toContain("Other calls completed: 1. A failed script doesn't undo them.")
+    } finally {
+      await peer.close()
+    }
+  })
+
+  test("parse errors gain the input-block collision hint", async () => {
+    const peer = new Peer()
+    try {
+      await peer.request("initialize", { tools: TOOLS })
+      const res = (await peer.request("execute", {
+        code: "const x = ;",
+        runId: "run_collision",
+        cwd: process.cwd(),
+        full: true,
+        collision: { line: 5, opener: 1 },
+      })) as { result: { ok: boolean; text: string; error: boolean; kind?: string } }
+      expect(res.result.ok).toBe(false)
+      expect(res.result.kind).toBe("ParseError")
+      expect(res.result.text).toContain(
+        "Line 5 equals the tag of the input block opened at line 1; if the block ended early before line 5, pick a tag the text doesn't contain.",
+      )
+    } finally {
+      await peer.close()
+    }
+  })
 })

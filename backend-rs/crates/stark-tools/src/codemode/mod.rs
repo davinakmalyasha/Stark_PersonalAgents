@@ -17,6 +17,7 @@
 
 pub mod catalog;
 pub mod extensions;
+pub mod input_blocks;
 pub mod instructions;
 pub mod jobs;
 pub mod schema;
@@ -332,6 +333,31 @@ pub async fn handle(ctx: &ToolContext, args: &Value) -> ToolOutcome {
         BLOCK_TIMEOUT_MS
     };
 
+    // Upstream `prepare`: input blocks come out before the program runs;
+    // a duplicate or unclosed block is a failed execute result, not a
+    // transport error.
+    let parsed = match input_blocks::parse(code) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            return result_outcome(
+                worker::WorkerExecuteResult {
+                    text: message,
+                    error: true,
+                    kind: Some("ParseError".to_string()),
+                    tool_calls: Vec::new(),
+                    files: Vec::new(),
+                },
+                &ctx.harness_root,
+            );
+        }
+    };
+    let request = worker::ExecuteRequest {
+        code: parsed.code,
+        full,
+        inputs: parsed.inputs,
+        collision: parsed.collision,
+    };
+
     let defs = Arc::new(tool_defs_for_context(ctx));
     let manager = match ctx.worker_manager.clone() {
         Some(manager) => manager,
@@ -388,8 +414,7 @@ pub async fn handle(ctx: &ToolContext, args: &Value) -> ToolOutcome {
             inner.clone(),
             run_id.clone(),
             script_ctx,
-            code.to_string(),
-            full,
+            request,
             defs.clone(),
         );
         spawn_background_join(
@@ -398,7 +423,7 @@ pub async fn handle(ctx: &ToolContext, args: &Value) -> ToolOutcome {
             run_id.clone(),
             ctx.background_hook.clone(),
         );
-        return background_outcome(&run_id);
+        return background_outcome(&run_id, jobs::background_started_text(&run_id));
     }
 
     let mut join = spawn_execute(
@@ -406,8 +431,7 @@ pub async fn handle(ctx: &ToolContext, args: &Value) -> ToolOutcome {
         inner.clone(),
         run_id.clone(),
         script_ctx,
-        code.to_string(),
-        full,
+        request,
         defs.clone(),
     );
     let completed = if full {
@@ -457,7 +481,11 @@ pub async fn handle(ctx: &ToolContext, args: &Value) -> ToolOutcome {
                 run_id.clone(),
                 ctx.background_hook.clone(),
             );
-            background_outcome(&run_id)
+            let moved = jobs::background_moved_text(
+                &run_id,
+                (timeout_ms != jobs::BLOCK_TIMEOUT_MS).then_some(timeout_ms),
+            );
+            background_outcome(&run_id, moved)
         }
     }
 }
@@ -469,15 +497,14 @@ fn spawn_execute(
     inner: Arc<worker::WorkerInner>,
     run_id: String,
     ctx: ToolContext,
-    code: String,
-    full: bool,
+    request: worker::ExecuteRequest,
     tools: Arc<Vec<WorkerToolDef>>,
 ) -> tokio::task::JoinHandle<Result<worker::WorkerExecuteResult, String>> {
     tokio::spawn(async move {
         // Keep the manager alive for the whole script: background scripts and
         // in-flight tool calls rely on its child/registry.
         manager
-            .execute_on(inner, &run_id, &ctx, &code, full, &tools)
+            .execute_on(inner, &run_id, &ctx, &request, &tools)
             .await
     })
 }
@@ -533,8 +560,7 @@ fn finish_background(
     }
 }
 
-fn background_outcome(run_id: &str) -> ToolOutcome {
-    let text = jobs::still_running_text(run_id);
+fn background_outcome(run_id: &str, text: String) -> ToolOutcome {
     ToolOutcome::ok(text).with_metadata(json!({"jobID": run_id}))
 }
 
@@ -545,13 +571,12 @@ fn result_outcome(
     harness_root: &std::path::Path,
 ) -> ToolOutcome {
     let truncated = tool_output::truncate(&result.text, &tool_output::directory(harness_root));
+    // Upstream `ExecuteOutput` metadata is exactly
+    // `{toolCalls, error?, files?}`; output truncation happens at the
+    // registry layer without extra keys.
     let mut metadata = json!({
         "toolCalls": result.tool_calls,
-        "truncated": truncated.truncated,
     });
-    if let Some(path) = &truncated.output_path {
-        metadata["outputPath"] = Value::String(path.to_string_lossy().into_owned());
-    }
     if result.error {
         metadata["error"] = Value::Bool(true);
     }

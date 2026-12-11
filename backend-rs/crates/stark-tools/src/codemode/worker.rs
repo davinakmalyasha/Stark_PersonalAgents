@@ -46,8 +46,21 @@ pub struct WorkerExecuteResult {
     pub text: String,
     /// OpenCode `metadata.error` (`!result.ok`).
     pub error: bool,
+    /// Upstream diagnostic kind (`ParseError`, `ToolFailure`, …) when the
+    /// program failed; drives input-block collision hints.
+    pub kind: Option<String>,
     pub tool_calls: Vec<Value>,
     pub files: Vec<Value>,
+}
+
+/// One prepared execute call for the worker (upstream `prepare` output:
+/// program text with input blocks removed, plus the bindings).
+pub struct ExecuteRequest {
+    pub code: String,
+    pub full: bool,
+    pub inputs: Option<std::collections::BTreeMap<String, String>>,
+    /// `(line, opener)` of a program line equal to a block tag, 1-based.
+    pub collision: Option<(usize, usize)>,
 }
 
 type PendingTx = oneshot::Sender<Result<Value, String>>;
@@ -619,8 +632,7 @@ impl WorkerManager {
         inner: Arc<WorkerInner>,
         run_id: &str,
         ctx: &ToolContext,
-        code: &str,
-        full: bool,
+        request: &ExecuteRequest,
         tools: &[WorkerToolDef],
     ) -> Result<WorkerExecuteResult, String> {
         inner.insert_host(run_id, RunHost::new(ctx.clone()));
@@ -628,13 +640,19 @@ impl WorkerManager {
         // The worker is shared by every session in this harness. Carrying the
         // inventory on the call is what keeps two concurrent agents with
         // different tool sets from executing against each other's runtime.
-        let params = json!({
-            "code": code,
+        let mut params = json!({
+            "code": request.code,
             "runId": run_id,
             "cwd": ctx.current_dir().to_string_lossy(),
-            "full": full,
+            "full": request.full,
             "tools": tool_defs_json(tools),
         });
+        if let Some(inputs) = &request.inputs {
+            params["inputs"] = json!(inputs);
+        }
+        if let Some((line, opener)) = request.collision {
+            params["collision"] = json!({"line": line, "opener": opener});
+        }
         let response = tokio::select! {
             biased;
             _ = ctx.cancel.cancelled() => {
@@ -767,6 +785,10 @@ fn parse_execute_result(value: &Value) -> Result<WorkerExecuteResult, String> {
             .unwrap_or_default()
             .to_string(),
         error: value.get("error").and_then(Value::as_bool).unwrap_or(false),
+        kind: value
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(str::to_string),
         tool_calls: value
             .get("toolCalls")
             .and_then(Value::as_array)

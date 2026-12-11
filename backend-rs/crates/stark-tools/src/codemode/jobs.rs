@@ -114,6 +114,46 @@ pub fn still_running_text(id: &str) -> String {
     format!("Script {id} is still running; its result will arrive in this session.")
 }
 
+/// Upstream receipt for `background: true` (`job.ts`): the script started in
+/// the background at once.
+pub fn background_started_text(id: &str) -> String {
+    format!(
+        "Script {id} started in the background. Its result will arrive as a <background-result> message, even after you end your turn."
+    )
+}
+
+/// How long a call waited before its script moved to the background, as its
+/// receipt says it (upstream `waited`).
+fn waited(timeout_ms: Option<u64>) -> String {
+    match timeout_ms {
+        None => "2 minutes".to_string(),
+        Some(ms) if ms % 60_000 == 0 => {
+            let minutes = ms / 60_000;
+            format!("{minutes} minute{}", if minutes == 1 { "" } else { "s" })
+        }
+        Some(ms) => format!("{} seconds", ms as f64 / 1_000.0),
+    }
+}
+
+/// Upstream receipt when the foreground wait expired and the script moved
+/// to the background (`job.ts`).
+pub fn background_moved_text(id: &str, timeout_ms: Option<u64>) -> String {
+    format!(
+        "Script {id} is still running after {waited} and moved to the background. Its result will arrive as a <background-result> message, even after you end your turn. Do other work or end your turn; don't poll or run it again.",
+        waited = waited(timeout_ms)
+    )
+}
+
+/// Upstream `CodeModeJob.noticeID`: `msg_` + the run ID behind its
+/// `cm_`/`cmr_` prefix, so a restart notice sorts with session messages.
+pub fn notice_id(run_id: &str) -> String {
+    let stripped = run_id
+        .strip_prefix("cmr_")
+        .or_else(|| run_id.strip_prefix("cm_"))
+        .unwrap_or(run_id);
+    format!("msg_{stripped}")
+}
+
 fn snapshot_dir(harness_root: &Path) -> PathBuf {
     harness_root.join(".deep_agents").join("codemode")
 }
@@ -434,6 +474,24 @@ mod tests {
         manager.mark_delivered("cm_delivered");
         assert!(manager.get("cm_delivered").is_none());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn background_receipts_match_upstream_job_texts() {
+        assert_eq!(
+            background_started_text("cm_x"),
+            "Script cm_x started in the background. Its result will arrive as a <background-result> message, even after you end your turn."
+        );
+        assert_eq!(
+            background_moved_text("cm_x", None),
+            "Script cm_x is still running after 2 minutes and moved to the background. Its result will arrive as a <background-result> message, even after you end your turn. Do other work or end your turn; don't poll or run it again."
+        );
+        assert!(background_moved_text("cm_x", Some(60_000)).contains("after 1 minute and"));
+        assert!(background_moved_text("cm_x", Some(180_000)).contains("after 3 minutes and"));
+        assert!(background_moved_text("cm_x", Some(45_000)).contains("after 45 seconds and"));
+        assert!(background_moved_text("cm_x", Some(1_500)).contains("after 1.5 seconds and"));
+        assert_eq!(notice_id("cm_abc"), "msg_abc");
+        assert_eq!(notice_id("cmr_abc"), "msg_abc");
     }
 
     #[test]

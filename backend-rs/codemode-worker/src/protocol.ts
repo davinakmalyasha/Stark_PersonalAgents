@@ -50,6 +50,17 @@ export interface ExecuteParams {
   /** OpenCode `full_codemode`: fetch + path + Bun extensions. */
   full: boolean
   /**
+   * Input-block texts parsed host-side, exposed to the program as
+   * `inputs.<name>`. Absent when the program has no blocks, so such a
+   * program sees no `inputs` binding (upstream `prepare`).
+   */
+  inputs?: Record<string, string>
+  /**
+   * `(line, opener)` of a program line equal to a block's tag, when the
+   * host saw one; a parse failure gets the upstream collision hint.
+   */
+  collision?: { line: number; opener: number } | null
+  /**
    * The inventory this call was prepared against. A worker serves every
    * session in the harness, so this call must not depend on whichever
    * `initialize` happened last. Omitted only by older callers/tests.
@@ -107,6 +118,8 @@ export interface ExecuteResult {
   text: string
   /** OpenCode `metadata.error` (`!result.ok`). */
   error: boolean
+  /** Upstream diagnostic kind (`ParseError`, `ToolFailure`, …) on failure. */
+  kind?: string
   toolCalls: ExecuteCall[]
   files: FileChange[]
 }

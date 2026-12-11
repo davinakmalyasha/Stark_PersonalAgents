@@ -18,6 +18,8 @@ export type RunShape = {
   readonly abort: AbortController
   /** Monotonic idempotency-key sequence for this run. */
   callSeq: number
+  /** Characters shown in row inputs so far (upstream `shown` counter). */
+  rowChars: number
   /** OpenCode progress throttling state. */
   lastPublished: number
   trailing: boolean
@@ -120,6 +122,7 @@ export function makeRun(runId: string, cwd: string): RunShape {
     diffs: makeDiffs(),
     abort: new AbortController(),
     callSeq: 0,
+    rowChars: 0,
     lastPublished: Number.NEGATIVE_INFINITY,
     trailing: false,
     timer: undefined,
@@ -157,7 +160,7 @@ export function progressHooks(display: ExtensionDisplay) {
           start(run, call, {
             tool: call.name,
             status: "running",
-            ...(shown ? { input: shown } : {}),
+            ...(shown ? { input: capInput(shown, run) } : {}),
           })
           scheduleProgress(run)
         }),
@@ -200,44 +203,96 @@ export function displayInput(input: unknown): Record<string, unknown> | undefine
   return input as Record<string, unknown>
 }
 
+/** OpenCode row-input budgets: long strings keep a head, and once one script's rows hold the budget, long strings keep a short preview. */
+const ROW_STRING_CHARS = 16_000
+const ROW_BUDGET_CHARS = 1_000_000
+const ROW_PREVIEW_CHARS = 200
+
+export function capInput(input: Record<string, unknown>, run: RunShape): Record<string, unknown> {
+  const cap = (value: unknown): unknown => {
+    if (typeof value === "string") {
+      const limit = run.rowChars < ROW_BUDGET_CHARS ? ROW_STRING_CHARS : ROW_PREVIEW_CHARS
+      run.rowChars += Math.min(value.length, limit)
+      return value.length > limit ? `${value.slice(0, limit)}… [${value.length - limit} more chars]` : value
+    }
+    if (Array.isArray(value)) return value.map(cap)
+    if (typeof value === "object" && value !== null)
+      return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, cap(item)]))
+    return value
+  }
+  return Object.fromEntries(Object.entries(input).map(([key, value]) => [key, cap(value)]))
+}
+
+export type Collision = { line: number; opener: number }
+
 export function finalize(
   run: RunShape,
   outcome: {
     ok: boolean
     value?: unknown
-    error?: { message: string; suggestions?: ReadonlyArray<string> }
+    error?: { kind?: string; message: string; suggestions?: ReadonlyArray<string> }
     logs?: ReadonlyArray<string>
     warnings?: ReadonlyArray<{ kind: string; message: string }>
   },
+  collision?: Collision,
 ): ExecuteResult {
   if (outcome.ok) clearProgress(run)
   else flushProgress(run)
-  const text = formatResult(outcome)
+  const text = formatResult(outcome, run.rows, collision)
   const files = run.diffs.files()
   return {
     ok: outcome.ok,
     text,
     error: !outcome.ok,
+    ...(outcome.error?.kind ? { kind: outcome.error.kind } : {}),
     toolCalls: run.rows,
     files,
   }
 }
 
+/** OpenCode `CodeModeInputBlocks.explain`: a parse failure gains a hint when a program line equals an input block's tag. */
+export function explainCollision(message: string, collision: Collision): string {
+  const at = message.indexOf("\n    at ")
+  const text = at === -1 ? message : message.slice(0, at)
+  return `${text}${text.endsWith(".") ? "" : "."} Line ${collision.line} equals the tag of the input block opened at line ${collision.opener}; if the block ended early before line ${collision.line}, pick a tag the text doesn't contain.${at === -1 ? "" : message.slice(at)}`
+}
+
+/** Which call failed and what already ran, since a script's earlier calls aren't undone. Only when one of several calls failed (upstream `failedCall`). */
+export function failedCall(calls: ReadonlyArray<ExecuteCall>): string[] {
+  const failed = calls.filter((call) => call.status === "error")
+  if (failed.length !== 1 || calls.length < 2) return []
+  const call = failed[0]!
+  const input = JSON.stringify(call.input ?? {})
+  const completed = calls.filter((item) => item.status === "completed").length
+  return [
+    "",
+    `Failed call: ${call.tool}(${input.length > 300 ? `${[...input].slice(0, 300).join("")}…` : input})`,
+    ...(completed > 0 ? [`Other calls completed: ${completed}. A failed script doesn't undo them.`] : []),
+  ]
+}
+
 /** OpenCode `formatResult`, byte-for-byte. */
-function formatResult(result: {
-  ok: boolean
-  value?: unknown
-  error?: { message: string; suggestions?: ReadonlyArray<string> }
-  logs?: ReadonlyArray<string>
-  warnings?: ReadonlyArray<{ kind: string; message: string }>
-}): string {
+function formatResult(
+  result: {
+    ok: boolean
+    value?: unknown
+    error?: { kind?: string; message: string; suggestions?: ReadonlyArray<string> }
+    logs?: ReadonlyArray<string>
+    warnings?: ReadonlyArray<{ kind: string; message: string }>
+  },
+  calls: ReadonlyArray<ExecuteCall>,
+  collision?: Collision,
+): string {
+  const message =
+    result.error?.kind === "ParseError" && collision && result.error
+      ? explainCollision(result.error.message, collision)
+      : (result.error?.message ?? "the program failed")
   const output = result.ok
     ? formatValue(result.value)
     : [
-        result.error?.message ?? "the program failed",
-        ...(result.error?.suggestions ?? []).filter(
-          (hint) => !(result.error?.message ?? "").includes(hint),
-        ),
+        message,
+        ...(result.error?.suggestions ?? []).filter((hint) => !message.includes(hint)),
+        ...(result.error?.kind === "ToolFailure" ? failedCall(calls) : []),
       ]
         .join("\n")
         .trim()

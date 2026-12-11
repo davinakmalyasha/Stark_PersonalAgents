@@ -2717,6 +2717,44 @@ There is no \"read\" tool"),
     }
 
     #[tokio::test]
+    async fn input_blocks_reach_the_program_as_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "from inputs").unwrap();
+        let ctx = coding(dir.path());
+        let outcome = dispatch(
+            "execute",
+            &json!({"code": "// @input: p <<'EOF'\na.txt\nEOF\nreturn await tools.read({ file_path: inputs.p });"}),
+            &ctx,
+        )
+        .await;
+        assert!(!outcome.is_error, "{}", outcome.content);
+        assert!(outcome.content.contains("from inputs"), "{}", outcome.content);
+        assert_eq!(
+            outcome.metadata.as_ref().and_then(|m| m["error"].as_bool()),
+            None,
+            "{outcome:?}"
+        );
+
+        let duplicate = dispatch(
+            "execute",
+            &json!({"code": "// @input: a <<'EOF'\nx\nEOF\n// @input: a <<'EOF'\ny\nEOF\nreturn 1;"}),
+            &ctx,
+        )
+        .await;
+        assert_eq!(
+            duplicate.metadata.as_ref().and_then(|m| m["error"].as_bool()),
+            Some(true)
+        );
+        assert!(
+            duplicate
+                .content
+                .contains("duplicate input block name \"a\" (line 4, col 1)"),
+            "{}",
+            duplicate.content
+        );
+    }
+
+    #[tokio::test]
     async fn nested_calls_reject_direct_only_tools() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = coding(dir.path()).with_in_program(true);
@@ -2867,8 +2905,12 @@ There is no \"read\" tool"),
                 inner,
                 "run_inventory_a",
                 &ctx_a,
-                "return await tools.read({ file_path: 'a.txt' });",
-                false,
+                &codemode::worker::ExecuteRequest {
+                    code: "return await tools.read({ file_path: 'a.txt' });".to_string(),
+                    full: false,
+                    inputs: None,
+                    collision: None,
+                },
                 &defs_a,
             )
             .await
@@ -3017,8 +3059,18 @@ There is no \"read\" tool"),
             outcome.content
         );
         let metadata = outcome.metadata.expect("metadata");
-        assert_eq!(metadata["truncated"], true);
-        let path = metadata["outputPath"].as_str().expect("output path");
+        // Upstream ExecuteOutput metadata carries no truncation keys; the
+        // spill path lives in the notice text itself.
+        assert!(metadata.get("truncated").is_none(), "{metadata}");
+        assert!(metadata.get("outputPath").is_none(), "{metadata}");
+        let path = outcome
+            .content
+            .split("full output saved to ")
+            .nth(1)
+            .expect("spill path in notice")
+            .trim_end_matches(['\n', ']'])
+            .trim_end()
+            .to_string();
         let full = std::fs::read_to_string(path).unwrap();
         assert!(full.starts_with("line 0\n"));
         assert!(full.ends_with("line 2999"));
@@ -3046,7 +3098,11 @@ There is no \"read\" tool"),
         )
         .await;
         assert!(!outcome.is_error, "{}", outcome.content);
-        assert!(outcome.content.contains("still running"));
+        assert!(
+            outcome.content.contains("started in the background"),
+            "{}",
+            outcome.content
+        );
 
         let mut message = String::new();
         for _ in 0..100 {

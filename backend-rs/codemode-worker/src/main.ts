@@ -222,10 +222,14 @@ async function runExecute(params: ExecuteParams): Promise<ExecuteResult> {
   const live: { run: RunShape; fiber?: any } = { run }
   liveRuns.set(params.runId, live)
   try {
-    const program = rt.program(params.code, undefined, {
-      runId: params.runId,
-      ...(params.full ? {} : { extensions: [fetchExtension] }),
-    } as never)
+    const program = rt.program(
+      params.code,
+      params.inputs ? { inputs: params.inputs } : undefined,
+      {
+        runId: params.runId,
+        ...(params.full ? {} : { extensions: [fetchExtension] }),
+      } as never,
+    )
     const fiber = Effect.runFork(
       (program.run as () => Effect.Effect<unknown>)().pipe(Effect.provideService(Run, run)),
     )
@@ -241,7 +245,7 @@ async function runExecute(params: ExecuteParams): Promise<ExecuteResult> {
         files: run.diffs.files(),
       }
     }
-    return finalize(run, outcome)
+    return finalize(run, outcome, params.collision ?? undefined)
   } catch (error) {
     flushProgress(run)
     const message = error instanceof Error ? error.message : String(error)

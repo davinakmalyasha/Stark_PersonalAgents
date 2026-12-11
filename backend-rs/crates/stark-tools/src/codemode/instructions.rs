@@ -1,19 +1,16 @@
-//! OpenCode `CodeModeInstructions` updates, plus durable per-chat instruction
-//! state. Port of `packages/core/src/codemode/instructions.ts` (MIT).
+//! OpenCode `CodeModeInstructions` update rendering (MIT port of
+//! `packages/core/src/codemode/instructions.ts`) plus the
+//! `core/codemode-agents` guide texts (`codemode/agents.ts`).
 //!
-//! Stark rebuilds its system prompt every turn, so it keeps the rendered
-//! instruction sequence per chat and appends OpenCode's initial/update/
-//! removed blocks instead of re-sending a full catalog that OpenCode would
-//! have already replaced with a delta.
+//! The summary itself rides general instruction state as the
+//! `core/codemode` source (value = `Catalog.Summary` JSON); there is no
+//! separate per-chat file state. Epoch baselines and chronological updates
+//! are the instruction-state machine's job.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
 
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-
-use super::catalog::{self, CatalogItem, Listing, NamespaceSummary, Summary};
+pub use super::catalog;
+use super::catalog::{CatalogItem, Listing, NamespaceSummary, Summary};
 
 const UPDATE_BUDGET: usize = 1_000;
 
@@ -21,82 +18,39 @@ const SEARCH_NOTE: &str = "You can also look up tools that aren't listed with th
 
 - ";
 
-const REMOVED: &str = "The `execute` tool is no longer available. Permitted tools are now available as direct tool calls.";
+pub const REMOVED: &str = "The `execute` tool is no longer available. Permitted tools are now available as direct tool calls.";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct Stored {
-    /// Frozen epoch baseline: text rendered from the first observed catalog.
-    /// Empty when Code Mode was already unavailable at the baseline.
-    #[serde(default)]
-    initial: String,
-    /// Current catalog values; `None` is OpenCode's `removed` value.
-    #[serde(default)]
-    summary: Option<Summary>,
-    /// Legacy concatenated text, kept only to migrate old state files.
-    #[serde(default, skip_serializing)]
-    text: String,
-    /// Legacy blocks, kept only to migrate old state files.
-    #[serde(default, skip_serializing)]
-    blocks: Vec<String>,
-    /// Legacy active flag: `false` meant Code Mode had been removed.
-    #[serde(default = "legacy_active", skip_serializing)]
-    active: bool,
-}
+/// `core/codemode-agents` guide while `agent()`/`agent.start()`/`llm()` are
+/// available (upstream `agents.ts` `guide`, verbatim).
+pub const AGENTS_GUIDE: &str = "## agent(), agent.start() and llm() in Code Mode
 
-fn legacy_active() -> bool {
-    true
-}
+Scripts you run with `execute` also have these globals:
+- `await agent(prompt, { schema?, agent?, model?, label?, retries? })` starts a subagent (default `\"general\"`, use `\"explore\"` for read-only work) in its own child session, waits for it, returns its final text or a value checked against `schema` (a JSON Schema object), and stops anything it left running.
+- `await agent.start({ agent?, model?, label? })` starts a reusable worker handle (`id`, `await ask(message, { schema?, retries? })`, `await jobs()`, `await stop()`, `await close()`). Handles close automatically when `execute` returns — put multi-turn `w.ask()` calls in the same `execute` script; closed workers stay readable in history, not promptable.
+- `await llm(prompt, { schema?, system?, model?, label?, retries? })` makes one fast model call with no tools and no history (defaults to the model's low variant). Use it whenever the script already has the text to classify, extract, summarize or verify.
 
-/// One instruction observation: the epoch baseline for the system prompt and,
-/// when the observed catalog changed, the chronological update OpenCode stores
-/// as a system message.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Rendered {
-    pub initial: Option<String>,
-    pub update: Option<String>,
-}
+For speed, put scouting, per-item pipelining (`Promise.all(items.map(async (item) => { const a = await ...; const b = a.flagged ? await ... : null; return ... }))`), and writing final files in ONE `execute` call instead of bouncing intermediate results back to the main session between turns. Read small shared files once in the script and include them in prompts instead of having every worker re-read them. `model` is `\"providerID/modelID\"` or `\"providerID/modelID#variant\"` (for example a `#low` variant for mechanical stages); omit it to inherit. Look ids and variants up with `tools.opencode.models`. After any usage/rate limit, no more calls start.
 
-fn state_lock() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
+Each `agent()` or `agent.start()` worker is a full subagent run. Start agents only when the user asks for parallel agents, multi-agent work or a workflow; otherwise describe what a script would do and ask. Load the `codemode-agents` skill only if you need advanced multi-stage patterns.";
 
-fn state_path(harness_root: &Path, chat_id: &str) -> PathBuf {
-    let digest = Sha256::digest(chat_id.as_bytes());
-    let mut name = String::with_capacity(32);
-    for byte in &digest[..16] {
-        name.push_str(&format!("{byte:02x}"));
-    }
-    harness_root
-        .join(".deep_agents")
-        .join("codemode")
-        .join("instructions")
-        .join(format!("{name}.json"))
-}
+/// Guide while only `llm()` is available (upstream `llmOnlyGuide`, verbatim).
+pub const LLM_ONLY_GUIDE: &str = "## llm() in Code Mode
 
-fn load(path: &Path) -> Option<Stored> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let mut stored: Stored = serde_json::from_str(&text).ok()?;
-    if !stored.active {
-        stored.summary = None;
-    }
-    if stored.initial.is_empty() {
-        stored.initial = stored
-            .blocks
-            .first()
-            .cloned()
-            .unwrap_or_else(|| stored.text.clone());
-    }
-    Some(stored)
-}
+Scripts you run with `execute` also have this global:
+- `await llm(prompt, { schema?, system?, model?, label?, retries? })` makes one fast model call with no tools and no history (defaults to the model's low variant; pass `model: \"providerID/modelID#variant\"` to pick another, see `tools.opencode.models`). Use it whenever the script already has the text to classify, extract, summarize or verify. After any usage/rate limit, no more calls start.";
 
-fn save(path: &Path, stored: &Stored) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(text) = serde_json::to_string_pretty(stored) {
-        let _ = std::fs::write(path, text);
-    }
+/// `core/codemode-agents` removed text (upstream `agents.ts`).
+pub const AGENTS_REMOVED: &str =
+    "agent(), agent.start() and llm() are no longer available in Code Mode scripts.";
+
+/// Upstream `CodeModeCatalog.lookup(inventory)`: every item's listing as the
+/// catalog would show it, keyed by path. Rendered once against the inventory
+/// that produced the current summary and stored with the update.
+pub fn lookup_map(items: &[CatalogItem]) -> HashMap<String, Listing> {
+    items
+        .iter()
+        .map(|item| (item.path.clone(), catalog::listing_for_item(item)))
+        .collect()
 }
 
 fn complete(summary: &Summary) -> bool {
@@ -173,6 +127,7 @@ pub fn update(
         .iter()
         .filter(|namespace| !current_names.contains(namespace.name.as_str()))
         .collect();
+    // A namespace whose description changed is restated as if new.
     let restated: Vec<&NamespaceSummary> = added_namespaces
         .iter()
         .chain(changed_namespaces.iter())
@@ -311,113 +266,6 @@ pub fn update(
         Some(delta)
     } else {
         Some(replacement)
-    }
-}
-
-/// Observes the current Code Mode inventory against this chat's durable
-/// instruction state. `inventory == None` is OpenCode's `removed` observation:
-/// Code Mode is unavailable for the scope or agent.
-///
-/// The returned `initial` is the frozen epoch baseline that belongs in the
-/// system prompt. The returned `update` must be stored once as a chronological
-/// system message, exactly like OpenCode's `session.instructions.updated`.
-pub fn render_for_chat(
-    harness_root: &Path,
-    chat_id: &str,
-    inventory: Option<&[CatalogItem]>,
-) -> Rendered {
-    let _guard = state_lock()
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
-    let path = state_path(harness_root, chat_id);
-    let current =
-        inventory.map(|inventory| catalog::summarize(inventory, catalog::INLINE_BUDGET_TOKENS));
-    let lookup: HashMap<String, Listing> = inventory
-        .map(|inventory| {
-            inventory
-                .iter()
-                .map(|item| (item.path.clone(), catalog::listing_for_item(item)))
-                .collect()
-        })
-        .unwrap_or_default();
-    let Some(stored) = load(&path) else {
-        let initial = current.as_ref().map(catalog::render);
-        save(
-            &path,
-            &Stored {
-                initial: initial.clone().unwrap_or_default(),
-                summary: current,
-                ..Stored::default()
-            },
-        );
-        return Rendered {
-            initial,
-            update: None,
-        };
-    };
-    let initial = (!stored.initial.is_empty()).then(|| stored.initial.clone());
-    if stored.summary == current {
-        return Rendered {
-            initial,
-            update: None,
-        };
-    }
-    let update = match (&stored.summary, &current) {
-        (Some(previous), Some(current)) => update(previous, current, &lookup),
-        (Some(_), None) => Some(REMOVED.to_string()),
-        (None, Some(current)) => Some(catalog::render(current)),
-        (None, None) => None,
-    };
-    save(
-        &path,
-        &Stored {
-            initial: stored.initial,
-            summary: current,
-            ..Stored::default()
-        },
-    );
-    Rendered { initial, update }
-}
-
-/// The current epoch baseline, for rebuilding a system prompt after a
-/// compaction advanced the epoch.
-pub fn baseline_for_chat(harness_root: &Path, chat_id: &str) -> Option<String> {
-    let _guard = state_lock()
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
-    let stored = load(&state_path(harness_root, chat_id))?;
-    (!stored.initial.is_empty()).then_some(stored.initial)
-}
-
-/// OpenCode `InstructionState.advanceEpoch` after a completed compaction:
-/// the current catalog values become the new epoch baseline. History before
-/// the compaction is dropped, so updates folded into that history must be
-/// restated in the baseline instead of disappearing.
-pub fn rebase_for_chat(harness_root: &Path, chat_id: &str) {
-    let _guard = state_lock()
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
-    let path = state_path(harness_root, chat_id);
-    let Some(mut stored) = load(&path) else {
-        return;
-    };
-    stored.initial = stored
-        .summary
-        .as_ref()
-        .map(catalog::render)
-        .unwrap_or_default();
-    save(&path, &stored);
-}
-
-impl Default for Stored {
-    fn default() -> Self {
-        Self {
-            initial: String::new(),
-            summary: None,
-            text: String::new(),
-            blocks: Vec::new(),
-            active: true,
-        }
     }
 }
 
@@ -572,21 +420,6 @@ mod tests {
     }
 
     #[test]
-    fn empty_catalog_state_does_not_grow() {
-        let dir = tempfile::tempdir().unwrap();
-        let first = render_for_chat(dir.path(), "empty", Some(&[]));
-        assert!(
-            first
-                .initial
-                .as_deref()
-                .unwrap()
-                .contains("No Code Mode tools")
-        );
-        assert_eq!(first.update, None);
-        assert_eq!(render_for_chat(dir.path(), "empty", Some(&[])), first);
-    }
-
-    #[test]
     fn restated_namespace_is_shown_in_full_not_budget_split() {
         // Upstream `update`: restated (added/changed) namespaces always show
         // every entry; only tools added to existing namespaces share the
@@ -595,7 +428,10 @@ mod tests {
         let tools: Vec<String> = (0..30).map(|index| format!("big.t{index}")).collect();
         let listing = |path: &str| Listing {
             path: path.to_string(),
-            line: format!("  - tools.{path}({{}}): Promise<string | null> {}", "y".repeat(160)),
+            line: format!(
+                "  - tools.{path}({{}}): Promise<string | null> {}",
+                "y".repeat(160)
+            ),
         };
         let previous = summary(vec![NamespaceSummary {
             name: "big".to_string(),
@@ -651,187 +487,5 @@ mod tests {
         let summary = summary(vec![ns("read", &["read"])]);
         let lookup = HashMap::new();
         assert_eq!(update(&summary, &summary, &lookup), None);
-    }
-
-    #[test]
-    fn instruction_state_is_per_chat_and_removed_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let items = vec![CatalogItem {
-            path: "read".to_string(),
-            description: "Read".to_string(),
-            signature: "tools.read(): Promise<string | null>".to_string(),
-            pinned: false,
-            namespace_description: None,
-        }];
-        let first = render_for_chat(dir.path(), "chat-a", Some(&items));
-        let baseline = first.initial.clone().expect("baseline");
-        assert!(baseline.contains("# Code Mode"));
-        assert_eq!(first.update, None);
-        assert_eq!(render_for_chat(dir.path(), "chat-a", Some(&items)), first);
-        let other = render_for_chat(dir.path(), "chat-b", Some(&items));
-        assert_eq!(other.initial.as_deref(), Some(baseline.as_str()));
-
-        let mut grown = items.clone();
-        grown.push(CatalogItem {
-            path: "write".to_string(),
-            description: "Write".to_string(),
-            signature: "tools.write(): Promise<string | null>".to_string(),
-            pinned: false,
-            namespace_description: None,
-        });
-        let updated = render_for_chat(dir.path(), "chat-a", Some(&grown));
-        assert_eq!(updated.initial.as_deref(), Some(baseline.as_str()));
-        let delta = updated.update.expect("update");
-        assert!(delta.contains("New tools are available"), "{delta}");
-        // Budget 0: the new namespace is named, its listing stays in search.
-        assert!(delta.contains("- write (1 tool, none shown)"), "{delta}");
-        // The rendered update is delivered once; later observations are quiet.
-        assert_eq!(
-            render_for_chat(dir.path(), "chat-a", Some(&grown)).update,
-            None
-        );
-
-        let removed = render_for_chat(dir.path(), "chat-a", None);
-        assert_eq!(removed.initial.as_deref(), Some(baseline.as_str()));
-        assert!(
-            removed
-                .update
-                .as_deref()
-                .unwrap()
-                .contains("no longer available")
-        );
-        assert_eq!(render_for_chat(dir.path(), "chat-a", None).update, None);
-
-        // Re-enabling after removal restates the full catalog as an update,
-        // never as the frozen baseline (OpenCode `initial(next)`).
-        let reenabled = render_for_chat(dir.path(), "chat-a", Some(&items));
-        assert_eq!(reenabled.initial.as_deref(), Some(baseline.as_str()));
-        let restated = reenabled.update.expect("restated catalog");
-        assert!(!restated.contains("catalog has changed"));
-        assert_eq!(restated, baseline);
-    }
-
-    #[test]
-    fn instruction_sequence_matches_opencode_source() {
-        let fixture: serde_json::Value =
-            serde_json::from_str(include_str!("testdata/opencode_instruction_sequence.json"))
-                .unwrap();
-        for scenario in fixture["scenarios"].as_array().unwrap() {
-            let name = scenario["name"].as_str().unwrap();
-            let dir = tempfile::tempdir().unwrap();
-            for (index, step) in scenario["steps"].as_array().unwrap().iter().enumerate() {
-                let inventory = step["inventory"].as_array().map(|items| {
-                    items
-                        .iter()
-                        .map(|item| CatalogItem {
-                            path: item["path"].as_str().unwrap().to_string(),
-                            description: item["description"].as_str().unwrap().to_string(),
-                            signature: item["signature"].as_str().unwrap().to_string(),
-                            pinned: item["pinned"].as_bool().unwrap(),
-                            namespace_description: None,
-                        })
-                        .collect::<Vec<_>>()
-                });
-                let rendered = render_for_chat(dir.path(), name, inventory.as_deref());
-                assert_eq!(
-                    rendered.initial.as_deref(),
-                    step["initial"].as_str(),
-                    "{name} step {index} initial"
-                );
-                assert_eq!(
-                    rendered.update.as_deref(),
-                    step["update"].as_str(),
-                    "{name} step {index} update"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn baseline_started_without_code_mode_stays_empty() {
-        let dir = tempfile::tempdir().unwrap();
-        let items = vec![CatalogItem {
-            path: "read".to_string(),
-            description: "Read".to_string(),
-            signature: "tools.read(): Promise<string | null>".to_string(),
-            pinned: false,
-            namespace_description: None,
-        }];
-        let off = render_for_chat(dir.path(), "chat", None);
-        assert_eq!(off.initial, None);
-        assert_eq!(off.update, None);
-        let on = render_for_chat(dir.path(), "chat", Some(&items));
-        assert_eq!(on.initial, None);
-        assert!(on.update.as_deref().unwrap().contains("# Code Mode"));
-        assert_eq!(
-            render_for_chat(dir.path(), "chat", Some(&items)).update,
-            None
-        );
-    }
-
-    #[test]
-    fn compaction_rebases_the_instruction_epoch() {
-        let dir = tempfile::tempdir().unwrap();
-        let items = vec![CatalogItem {
-            path: "read".to_string(),
-            description: "Read".to_string(),
-            signature: "tools.read(): Promise<string | null>".to_string(),
-            pinned: false,
-            namespace_description: None,
-        }];
-        let _first = render_for_chat(dir.path(), "compact", Some(&items));
-        let mut grown = items.clone();
-        grown.push(CatalogItem {
-            path: "edit".to_string(),
-            description: "Edit".to_string(),
-            signature: "tools.edit(): Promise<string | null>".to_string(),
-            pinned: false,
-            namespace_description: None,
-        });
-        let delta = render_for_chat(dir.path(), "compact", Some(&grown)).update;
-        assert!(delta.unwrap().contains("- edit (1 tool, none shown)"));
-
-        rebase_for_chat(dir.path(), "compact");
-        let rebased = render_for_chat(dir.path(), "compact", Some(&grown));
-        assert_eq!(rebased.update, None);
-        let baseline = rebased.initial.expect("baseline");
-        assert!(baseline.contains("- edit (1 tool, none shown)"), "{baseline}");
-        assert!(!baseline.contains("catalog has changed"), "{baseline}");
-
-        // The original tool list is a delta from the new baseline, not a
-        // restated baseline.
-        let shrunk = render_for_chat(dir.path(), "compact", Some(&items));
-        assert_eq!(shrunk.initial.as_deref(), Some(baseline.as_str()));
-        let removal = shrunk.update.unwrap();
-        assert!(removal.contains("no longer available"), "{removal}");
-        assert!(removal.contains("edit"), "{removal}");
-    }
-
-    #[test]
-    fn legacy_state_migrates_to_a_frozen_baseline() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = state_path(dir.path(), "legacy");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let items = vec![CatalogItem {
-            path: "read".to_string(),
-            description: "Read".to_string(),
-            signature: "tools.read(): Promise<string | null>".to_string(),
-            pinned: false,
-            namespace_description: None,
-        }];
-        let cached = catalog::summarize(&items, catalog::INLINE_BUDGET_TOKENS);
-        let legacy = serde_json::json!({
-            "summary": cached,
-            "text": "# Code Mode\n\nold baseline",
-            "blocks": ["# Code Mode\n\nold baseline", "The Code Mode tool catalog has changed."],
-            "active": true,
-        });
-        std::fs::write(&path, serde_json::to_string(&legacy).unwrap()).unwrap();
-        let rendered = render_for_chat(dir.path(), "legacy", Some(&items));
-        assert_eq!(
-            rendered.initial.as_deref(),
-            Some("# Code Mode\n\nold baseline")
-        );
-        assert_eq!(rendered.update, None);
     }
 }

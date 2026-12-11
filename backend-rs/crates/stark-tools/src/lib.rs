@@ -42,10 +42,11 @@ use tokio_util::sync::CancellationToken;
 pub use approvals::ApprovalCache;
 pub use browser::browser_preview;
 pub use checkpoint::{Checkpoint, RestoreReport, SnapshotGroup};
+pub use codemode::catalog::{CatalogItem as CodeModeCatalogItem, Summary as CodeModeSummary};
+pub use codemode::instructions as codemode_instructions;
 pub use codemode::worker::{WorkerManager, runtime_status as code_mode_runtime_status};
 pub use codemode::{
     execute_description as code_mode_execute_description,
-    instructions::Rendered as CodeModeInstructions,
     jobs::{
         JobNotice, acknowledge_notice as acknowledge_code_mode_notice,
         recover_notices as recover_code_mode_notices,
@@ -1209,46 +1210,20 @@ pub fn program_specs_for_context(ctx: &ToolContext) -> Vec<Value> {
     )
 }
 
-/// Per-chat Code Mode instruction observation: the frozen epoch baseline for
-/// the system prompt plus, when the catalog changed, the chronological update
-/// OpenCode stores as a system message. Persisted under
-/// `.deep_agents/codemode/instructions`.
+/// The Code Mode inventory for one run, for the `core/codemode` instruction
+/// source. Instruction state owns baselines/updates/epochs; there is no
+/// per-chat codemode file state.
 #[allow(clippy::too_many_arguments)]
-pub fn render_code_mode_instructions_for_chat(
-    harness_root: &std::path::Path,
-    chat_id: &str,
+pub fn codemode_inventory(
     mode: &str,
     scope: &str,
     access: &str,
     allowed_tools: Option<&[String]>,
     mcp_servers: Option<&[String]>,
     full: bool,
-) -> CodeModeInstructions {
+) -> Vec<CodeModeCatalogItem> {
     let specs = program_specs_for_run_full(mode, scope, access, allowed_tools, mcp_servers, full);
-    let inventory = codemode::catalog_for_specs(&specs, full);
-    codemode::instructions::render_for_chat(harness_root, chat_id, Some(&inventory))
-}
-
-/// The current Code Mode epoch baseline for rebuilding a system prompt.
-pub fn code_mode_instructions_baseline_for_chat(
-    harness_root: &std::path::Path,
-    chat_id: &str,
-) -> Option<String> {
-    codemode::instructions::baseline_for_chat(harness_root, chat_id)
-}
-
-/// OpenCode `InstructionState.advanceEpoch` after a completed compaction.
-pub fn rebase_code_mode_instructions_for_chat(harness_root: &std::path::Path, chat_id: &str) {
-    codemode::instructions::rebase_for_chat(harness_root, chat_id);
-}
-
-/// OpenCode's `removed` observation when Code Mode is unavailable for this
-/// chat's scope or agent.
-pub fn remove_code_mode_instructions_for_chat(
-    harness_root: &std::path::Path,
-    chat_id: &str,
-) -> CodeModeInstructions {
-    codemode::instructions::render_for_chat(harness_root, chat_id, None)
+    codemode::catalog_for_specs(&specs, full)
 }
 
 /// Catalog text injected into the system prompt. Mirrors OpenCode v2's

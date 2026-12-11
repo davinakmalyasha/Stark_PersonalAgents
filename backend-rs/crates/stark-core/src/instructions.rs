@@ -24,10 +24,11 @@
 //! `stark-store::instructions`).
 //!
 //! DIVERGES FROM vendor/opencode (packages/core/src/session/context.ts):
-//! CodeMode, references, and machines sources are not assembled here yet —
-//! codemode keeps its existing epoch renderer until Phase 6, and Stark has
+//! references and machines sources are not assembled here yet — Stark has
 //! no reference/machine concepts. The combined order in `context.rs`
-//! reserves their slots.
+//! reserves their slots. Codemode sources (`core/codemode`,
+//! `core/codemode-agents`) are assembled by `context.rs` from
+//! `codemode_source`/`codemode_agents_source` below.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1302,6 +1303,89 @@ pub fn entry_source(key: &str, value: Option<Value>, removed: bool) -> Vec<Sourc
             }
         },
     )]
+}
+
+// ---------------------------------------------------------------------------
+// Code Mode sources (core/codemode, core/codemode-agents)
+
+fn codemode_summary_from(value: &Value) -> Option<stark_tools::CodeModeSummary> {
+    serde_json::from_value(value.clone()).ok()
+}
+
+/// `core/codemode`: the catalog summary as a normal instruction source
+/// (upstream `CodeModeInstructions.make`). `None` inventory is upstream's
+/// `removed` observation (execute unavailable for this session).
+pub fn codemode_source(inventory: Option<Vec<stark_tools::CodeModeCatalogItem>>) -> Vec<Source> {
+    match inventory {
+        None => vec![Source::new(
+            "core/codemode",
+            || Observed::Removed,
+            // The epoch baseline still renders from stored values even
+            // while the current observation is removed (upstream
+            // `renderInitial` over `initial_values`).
+            |value| {
+                codemode_summary_from(value)
+                    .map(|summary| stark_tools::codemode_instructions::catalog::render(&summary))
+            },
+            |_, _| None,
+            |_| Some(stark_tools::codemode_instructions::REMOVED.to_string()),
+        )],
+        Some(items) => {
+            let summary = stark_tools::codemode_instructions::catalog::summarize_default(&items);
+            let lookup = stark_tools::codemode_instructions::lookup_map(&items);
+            vec![Source::value(
+                "core/codemode",
+                serde_json::to_value(&summary).unwrap_or(Value::Null),
+                |value| {
+                    codemode_summary_from(value).map(|summary| {
+                        stark_tools::codemode_instructions::catalog::render(&summary)
+                    })
+                },
+                move |previous, current| {
+                    let (previous, current) = (
+                        codemode_summary_from(previous)?,
+                        codemode_summary_from(current)?,
+                    );
+                    stark_tools::codemode_instructions::update(&previous, &current, &lookup)
+                },
+                |_| Some(stark_tools::codemode_instructions::REMOVED.to_string()),
+            )]
+        }
+    }
+}
+
+/// `core/codemode-agents`: the agent()/llm() guide while the agents
+/// extension is available, upstream `CodeModeAgents.instructions`.
+/// `guide == None` reads Removed.
+pub fn codemode_agents_source(guide: Option<String>) -> Vec<Source> {
+    match guide {
+        None => vec![Source::new(
+            "core/codemode-agents",
+            || Observed::Removed,
+            |value| value.as_str().map(str::to_string),
+            |_, _| None,
+            |_| Some(stark_tools::codemode_instructions::AGENTS_REMOVED.to_string()),
+        )],
+        Some(text) => vec![Source::value(
+            "core/codemode-agents",
+            Value::String(text),
+            |value| value.as_str().map(str::to_string),
+            |previous, current| {
+                let previous = previous.as_str().unwrap_or_default();
+                let current = current.as_str().unwrap_or_default();
+                if current == stark_tools::codemode_instructions::LLM_ONLY_GUIDE
+                    && previous.starts_with("## agent()")
+                {
+                    Some(format!(
+                        "agent() and agent.start() are no longer available in Code Mode scripts; llm() still is.\n\n{current}"
+                    ))
+                } else {
+                    Some(current.to_string())
+                }
+            },
+            |_| Some(stark_tools::codemode_instructions::AGENTS_REMOVED.to_string()),
+        )],
+    }
 }
 
 /// An empty source list slot (machines/references until those concepts

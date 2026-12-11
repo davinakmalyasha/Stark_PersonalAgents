@@ -5,15 +5,13 @@
 //!
 //! Instruction sources combine in upstream order, most-shared first so the
 //! baseline stays a reusable prompt-cache prefix:
-//! codemode (Phase 6) → codemode agents → MCP → references → machines →
+//! codemode → codemode agents → MCP → references → machines →
 //! skills → discovery → built-ins → cwd → API entries → agent (last: it
 //! changes on agent switch, so everything above stays cached).
 //!
 //! DIVERGES FROM vendor/opencode (packages/core/src/session/context.ts):
-//! codemode instructions keep their existing epoch renderer until Phase 6
-//! folds them in as the `core/codemode` source; references and machines
-//! have no Stark counterpart and read `Removed` through empty sources that
-//! preserve upstream keys and removal narration.
+//! references and machines have no Stark counterpart and read `Removed`
+//! through empty sources that preserve upstream keys and removal narration.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -23,8 +21,9 @@ use stark_store::ChatStore;
 
 use crate::instructions::{
     Admission, Observed, Rendered, Source, Values, agent_source, builtins_source,
-    cwd_instructions_source, diff, discovery_source, empty_source, entry_source, join,
-    mcp_instructions_source, read_all, render_initial, render_update, skill_guidance_source,
+    codemode_agents_source, codemode_source, cwd_instructions_source, diff, discovery_source,
+    empty_source, entry_source, join, mcp_instructions_source, read_all, render_initial,
+    render_update, skill_guidance_source,
 };
 
 /// Everything instruction selection needs for one run.
@@ -36,6 +35,11 @@ pub struct SelectInput<'a> {
     pub skills: Vec<(String, String, String)>,
     /// `(server, instructions, codemode)` MCP summaries.
     pub mcp: Vec<(String, String, bool)>,
+    /// Code Mode inventory for the `core/codemode` source; `None` is the
+    /// removed observation (execute unavailable for this session).
+    pub codemode: Option<Vec<stark_tools::CodeModeCatalogItem>>,
+    /// Guide text for the `core/codemode-agents` source; `None` reads Removed.
+    pub codemode_agents_guide: Option<String>,
     pub agent_id: String,
     pub agent_name: String,
     pub agent_instructions: Option<String>,
@@ -78,12 +82,13 @@ pub fn assemble(
     entry_rows: Vec<(String, Option<Value>, bool)>,
     has_stored_cwd: bool,
 ) -> Result<Vec<Source>, String> {
-    // CodeModeInstructions + CodeModeAgents land in Phase 6 (see module doc).
     let entry_lists: Vec<Source> = entry_rows
         .iter()
         .flat_map(|(key, value, removed)| entry_source(key, value.clone(), *removed))
         .collect();
     let lists = vec![
+        codemode_source(input.codemode),
+        codemode_agents_source(input.codemode_agents_guide),
         mcp_instructions_source(input.mcp),
         empty_source("core/reference-guidance"),
         empty_source("core/machines/v2"),
@@ -334,6 +339,61 @@ mod tests {
             "epoch baseline frozen: {}",
             initial_rendered2[0].text
         );
+
+        // Epoch advance (compaction) rebaselines onto current values.
+        store.advance_instruction_epoch("chat-1", 9).await.unwrap();
+        let rebased = initial(&store, "chat-1", &changed).await.unwrap();
+        assert!(
+            rebased[0].text.contains("SOME-FIXED-DATE"),
+            "epoch advance rebaselines: {}",
+            rebased[0].text
+        );
+    }
+
+    #[tokio::test]
+    async fn codemode_sequence_matches_opencode_source() {
+        // Differential goldens generated from upstream CodeModeInstructions +
+        // Instructions state machine (codemode-worker parity generator).
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../crates/stark-tools/src/codemode/testdata/opencode_instruction_sequence.json"
+        ))
+        .unwrap();
+        for scenario in fixture["scenarios"].as_array().unwrap() {
+            let name = scenario["name"].as_str().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let store = ChatStore::open(dir.path()).await.unwrap();
+            for (index, step) in scenario["steps"].as_array().unwrap().iter().enumerate() {
+                let inventory = step["inventory"].as_array().map(|items| {
+                    items
+                        .iter()
+                        .map(|item| stark_tools::CodeModeCatalogItem {
+                            path: item["path"].as_str().unwrap().to_string(),
+                            description: item["description"].as_str().unwrap().to_string(),
+                            signature: item["signature"].as_str().unwrap().to_string(),
+                            pinned: item["pinned"].as_bool().unwrap(),
+                            namespace_description: None,
+                        })
+                        .collect::<Vec<_>>()
+                });
+                let sources = crate::instructions::codemode_source(inventory);
+                let prepared = prepare(&store, name, &sources).await.unwrap();
+                if !prepared.initial {
+                    assert_eq!(
+                        prepared.update_text.as_deref(),
+                        step["update"].as_str(),
+                        "{name} step {index} update"
+                    );
+                }
+                commit(&store, name, &prepared, index as i64).await.unwrap();
+                let baseline = initial(&store, name, &sources).await.unwrap();
+                let joined = join_initial(&baseline);
+                let expected = step["initial"].as_str();
+                match expected {
+                    Some(text) => assert_eq!(joined, text, "{name} step {index} initial"),
+                    None => assert!(joined.is_empty(), "{name} step {index} initial empty"),
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -351,6 +411,8 @@ mod tests {
                 cwd: None,
                 skills: Vec::new(),
                 mcp: Vec::new(),
+                codemode: None,
+                codemode_agents_guide: None,
                 agent_id: "developer".to_string(),
                 agent_name: "Developer".to_string(),
                 agent_instructions: Some("Write code.".to_string()),
@@ -364,6 +426,8 @@ mod tests {
             .map(|source| source.key.as_str())
             .collect();
         assert_eq!(keys.last(), Some(&"core/agent"));
+        assert_eq!(keys.first(), Some(&"core/codemode"));
+        assert_eq!(keys.get(1), Some(&"core/codemode-agents"));
         assert!(keys.contains(&"core/skill-guidance"));
         assert!(keys.contains(&"core/instructions"));
         assert!(keys.contains(&"core/date"));

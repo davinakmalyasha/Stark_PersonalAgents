@@ -153,6 +153,11 @@ fn listing_for(path: &str, signature: &str, description: &str, pinned: bool) -> 
     }
 }
 
+/// Upstream `summarize(inventory)` with the default budget.
+pub fn summarize_default(items: &[CatalogItem]) -> Summary {
+    summarize(items, INLINE_BUDGET_TOKENS)
+}
+
 /// Port of `CodeModeCatalog.summarize`: group by first path segment, keep
 /// every namespace visible, then select full listings one per namespace per
 /// round in path order until the inline budget is exhausted. Pinned tools are
@@ -457,7 +462,10 @@ mod tests {
             .unwrap();
         assert!(github.entries.is_empty(), "unpinned tools are not inline");
         let rendered = render(&summary);
-        assert!(rendered.contains("- github (3 tools, none shown)"), "{rendered}");
+        assert!(
+            rendered.contains("- github (3 tools, none shown)"),
+            "{rendered}"
+        );
     }
 
     #[test]
@@ -467,7 +475,10 @@ mod tests {
         let expensive = CatalogItem {
             path: "ns.aaa".to_string(),
             description: "Expensive.".to_string(),
-            signature: format!("tools.ns.aaa({{}}): Promise<string | null>{}", "x".repeat(400)),
+            signature: format!(
+                "tools.ns.aaa({{}}): Promise<string | null>{}",
+                "x".repeat(400)
+            ),
             pinned: false,
             namespace_description: None,
         };
@@ -478,7 +489,12 @@ mod tests {
             pinned: false,
             namespace_description: None,
         };
-        let header = cost(&namespace_line("ns", None, &["ns.aaa".to_string(), "ns.bbb".to_string()], 0));
+        let header = cost(&namespace_line(
+            "ns",
+            None,
+            &["ns.aaa".to_string(), "ns.bbb".to_string()],
+            0,
+        ));
         let budget = header + cost(&listing_for_item(&cheap).line);
         let summary = summarize(&[expensive, cheap], budget);
         let paths: Vec<&str> = summary.namespaces[0]

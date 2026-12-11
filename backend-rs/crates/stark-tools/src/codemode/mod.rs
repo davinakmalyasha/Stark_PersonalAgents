@@ -584,7 +584,10 @@ mod tests {
     #[test]
     fn execute_specs_match_opencode() {
         let base = execute_spec(false);
-        assert_eq!(base["function"]["description"], execute_description(false, false));
+        assert_eq!(
+            base["function"]["description"],
+            execute_description(false, false)
+        );
         assert!(
             base["function"]["parameters"]["properties"]
                 .get("timeout")
@@ -601,7 +604,10 @@ mod tests {
         );
 
         let full = execute_spec(true);
-        assert_eq!(full["function"]["description"], execute_description(true, false));
+        assert_eq!(
+            full["function"]["description"],
+            execute_description(true, false)
+        );
         assert_eq!(
             full["function"]["parameters"]["properties"]["timeout"]["exclusiveMinimum"],
             json!(0)

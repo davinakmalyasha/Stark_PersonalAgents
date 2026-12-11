@@ -417,17 +417,36 @@ async fn prepare_instructions(
     .into_iter()
     .map(|skill| (skill.id, skill.name, skill.description))
     .collect();
+    let code_mode = code_mode_for(ctx);
+    let full_codemode = code_mode.enabled()
+        && (matches!(code_mode, stark_tools::CodeMode::Only) || full_codemode_for(ctx));
     let mcp = stark_tools::mcp_instruction_summaries(
         ctx.store.harness_root(),
         ctx.config.as_ref().and_then(|config| config.mcp.as_deref()),
-        code_mode_for(ctx).enabled(),
+        code_mode.enabled(),
     );
+    let codemode = if code_mode.enabled() {
+        Some(stark_tools::codemode_inventory(
+            mode,
+            &ctx.scope,
+            ctx.file_access.as_str(),
+            ctx.config
+                .as_ref()
+                .and_then(|config| config.tools.as_deref()),
+            ctx.config.as_ref().and_then(|config| config.mcp.as_deref()),
+            full_codemode,
+        ))
+    } else {
+        None
+    };
     let input = crate::context::SelectInput {
         harness_root: ctx.store.harness_root(),
         workspace: &ctx.workspace,
         cwd: None,
         skills,
         mcp,
+        codemode,
+        codemode_agents_guide: None,
         agent_id: ctx.scope.clone(),
         agent_name: display,
         agent_instructions,
@@ -563,6 +582,18 @@ pub async fn preview_system_prompt(
         agent.mcp.as_deref(),
         code_mode.enabled(),
     );
+    let codemode = if code_mode.enabled() {
+        Some(stark_tools::codemode_inventory(
+            mode,
+            &agent.key,
+            &agent.access,
+            agent.tools.as_deref(),
+            agent.mcp.as_deref(),
+            full,
+        ))
+    } else {
+        None
+    };
     let sources = crate::context::assemble(
         crate::context::SelectInput {
             harness_root,
@@ -570,6 +601,8 @@ pub async fn preview_system_prompt(
             cwd: None,
             skills,
             mcp,
+            codemode,
+            codemode_agents_guide: None,
             agent_id: agent.key.clone(),
             agent_name: agent.display.clone(),
             agent_instructions: instructions_text,
@@ -578,27 +611,7 @@ pub async fn preview_system_prompt(
         false,
     )
     .unwrap_or_default();
-    // DIVERGES FROM vendor/opencode (packages/core/src/session/context.ts):
-    // CodeModeInstructions keep their existing epoch renderer until Phase 6
-    // folds them into instruction state; previews render the same frozen
-    // catalog text the run loop prepends as the baseline.
-    let mut initial = if code_mode.enabled() {
-        let catalog = stark_tools::render_code_mode_catalog_full(
-            mode,
-            &agent.key,
-            &agent.access,
-            agent.tools.as_deref(),
-            agent.mcp.as_deref(),
-            full,
-        );
-        vec![crate::instructions::Rendered {
-            key: "core/codemode".to_string(),
-            text: catalog,
-        }]
-    } else {
-        Vec::new()
-    };
-    initial.extend(crate::context::preview_initial(&sources));
+    let initial = crate::context::preview_initial(&sources);
     let system_base =
         crate::prompt::system_base(None, &tool_names, mode, 0, &agent.access, workspace);
     let mut parts = vec![system_base];
@@ -851,30 +864,10 @@ async fn run_agent_inner(
     // full; `Hybrid` is base unless the flag promotes it.
     let full_codemode = code_mode.enabled()
         && (matches!(code_mode, stark_tools::CodeMode::Only) || full_codemode_for(&ctx));
-    // OpenCode `InstructionState.prepare` runs before input promotion: the
-    // rendered update is a chronological system message placed ahead of the
-    // user turn, and the epoch baseline is all the system prompt carries.
-    let code_mode_instructions = if code_mode.enabled() {
-        stark_tools::render_code_mode_instructions_for_chat(
-            ctx.store.harness_root(),
-            &ctx.chat_id,
-            &mode,
-            &ctx.scope,
-            ctx.file_access.as_str(),
-            ctx.config
-                .as_ref()
-                .and_then(|config| config.tools.as_deref()),
-            ctx.config.as_ref().and_then(|config| config.mcp.as_deref()),
-            full_codemode,
-        )
-    } else {
-        stark_tools::remove_code_mode_instructions_for_chat(ctx.store.harness_root(), &ctx.chat_id)
-    };
-    if let Some(update) = code_mode_instructions.update.as_deref()
-        && let Some(writer) = rollout.as_mut()
-    {
-        rollout_trace::record_system(&ctx.store, writer, &ctx.chat_id, update).await;
-    }
+    // InstructionState.prepare (inside prepare_instructions below) runs
+    // before input promotion: rendered updates, codemode included, are
+    // chronological system messages ahead of the user turn, and the epoch
+    // baseline is all the system prompt carries.
     // Snapshot the provider conversation BEFORE delivering the current prompt.
     // Delivery records this prompt in the rollout; reading afterwards and then
     // appending it again is what showed the model the same user message twice.
@@ -934,23 +927,6 @@ async fn run_agent_inner(
     let instruction_sources = prepared.sources;
     let mut initial = prepared.initial;
     let system_base = prepared.system_base;
-    // DIVERGES FROM vendor/opencode (packages/core/src/session/context.ts):
-    // CodeModeInstructions keep their existing epoch renderer until Phase 6
-    // folds them into instruction state as the `core/codemode` source; the
-    // frozen baseline still renders first, matching upstream combine order.
-    if let Some(catalog) = code_mode_instructions
-        .initial
-        .as_deref()
-        .filter(|text| !text.is_empty())
-    {
-        initial.insert(
-            0,
-            crate::instructions::Rendered {
-                key: "core/codemode".to_string(),
-                text: catalog.to_string(),
-            },
-        );
-    }
     let system_text = join_system_parts(&system_base, &initial);
     let run_id = ctx
         .checkpoint
@@ -3012,7 +2988,7 @@ async fn run_compaction_trigger(
     affinity: &str,
     rollout: &mut Option<stark_store::rollout::RolloutWriter>,
     timing: &mut turn_timing::TurnTiming,
-    code_mode_enabled: bool,
+    _code_mode_enabled: bool,
 ) -> bool {
     let reason = trigger.reason().to_string();
     let _guard_active = timing.begin_phase(turn_timing::Phase::Compaction);
@@ -3055,7 +3031,7 @@ async fn run_compaction_trigger(
                 initial,
                 sources,
                 rollout,
-                code_mode_enabled,
+                _code_mode_enabled,
             )
             .await;
             timing.end_phase(turn_timing::Phase::Compaction);
@@ -3080,7 +3056,7 @@ async fn publish_compaction_completed(
     initial: &mut Vec<crate::instructions::Rendered>,
     sources: &[crate::instructions::Source],
     rollout: &mut Option<stark_store::rollout::RolloutWriter>,
-    code_mode_enabled: bool,
+    _code_mode_enabled: bool,
 ) {
     let (subagents, background) = if compaction::compaction_jobs_enabled() {
         collect_compaction_lists(ctx).await
@@ -3159,32 +3135,10 @@ async fn publish_compaction_completed(
     // The completed compaction advances the instruction epoch: the current
     // catalog becomes the baseline, and earlier updates retire.
     let _ = ctx.store.advance_instruction_epoch(&ctx.chat_id, seq).await;
-    if code_mode_enabled {
-        stark_tools::rebase_code_mode_instructions_for_chat(ctx.store.harness_root(), &ctx.chat_id);
-        initial.retain(|rendered| rendered.key != "core/codemode");
-        if let Some(baseline) = stark_tools::code_mode_instructions_baseline_for_chat(
-            ctx.store.harness_root(),
-            &ctx.chat_id,
-        ) && !baseline.is_empty()
-        {
-            initial.insert(
-                0,
-                crate::instructions::Rendered {
-                    key: "core/codemode".to_string(),
-                    text: baseline,
-                },
-            );
-        }
-    }
+    // The epoch advance above rebaselines every source, codemode included;
+    // re-render straight from stored state (upstream combine order).
     if let Ok(rendered) = crate::context::initial(&ctx.store, &ctx.chat_id, sources).await {
-        let codemode_front: Vec<crate::instructions::Rendered> = initial
-            .iter()
-            .filter(|rendered| rendered.key == "core/codemode")
-            .cloned()
-            .collect();
-        let mut next = codemode_front;
-        next.extend(rendered);
-        *initial = next;
+        *initial = rendered;
     }
     // Rebuild durable entries: the checkpoint alone. The kept tail lives
     // in its recent text (rebuilt from keepID on later loads), exactly like
@@ -3306,7 +3260,7 @@ async fn auto_compact_and_precompute(
     affinity: &str,
     rollout: &mut Option<stark_store::rollout::RolloutWriter>,
     timing: &mut turn_timing::TurnTiming,
-    code_mode_enabled: bool,
+    _code_mode_enabled: bool,
 ) -> bool {
     let completed = run_compaction_trigger(
         ctx,
@@ -3319,7 +3273,7 @@ async fn auto_compact_and_precompute(
         affinity,
         rollout,
         timing,
-        code_mode_enabled,
+        _code_mode_enabled,
     )
     .await;
     if !completed {

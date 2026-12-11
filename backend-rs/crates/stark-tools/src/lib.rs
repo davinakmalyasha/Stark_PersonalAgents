@@ -2856,6 +2856,30 @@ There is no \"read\" tool"
     }
 
     #[tokio::test]
+    async fn repl_bindings_persist_across_execute_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = coding(dir.path()).with_codemode(
+            Mode {
+                full: true,
+                agents: false,
+                repl: true,
+                subagent: false,
+            },
+            true,
+        );
+        let first = dispatch(
+            "execute",
+            &json!({"code": "const z = 41;"}),
+            &ctx,
+        )
+        .await;
+        assert!(!first.is_error, "{}", first.content);
+        let second = dispatch("execute", &json!({"code": "return z + 1;"}), &ctx).await;
+        assert!(!second.is_error, "{}", second.content);
+        assert!(second.content.contains("42"), "{}", second.content);
+    }
+
+    #[tokio::test]
     async fn nested_calls_reject_direct_only_tools() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = coding(dir.path()).with_in_program(true);
@@ -3009,6 +3033,7 @@ There is no \"read\" tool"
                     code: "return await tools.read({ file_path: 'a.txt' });".to_string(),
                     full: false,
                     agents: false,
+                    repl: false,
                     inputs: None,
                     collision: None,
                 },

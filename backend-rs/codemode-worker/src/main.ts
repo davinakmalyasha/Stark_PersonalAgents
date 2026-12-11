@@ -35,6 +35,7 @@ import {
 import { makeFetch } from "./opencode/fetch.ts"
 import { makeBun } from "./opencode/bun.ts"
 import { makeAgents } from "./opencode/agents.ts"
+import { evalCell } from "./opencode/repl.ts"
 import { extension as pathExtension } from "./opencode/path.ts"
 import { HostCallError } from "./opencode/host.ts"
 
@@ -280,15 +281,42 @@ async function runExecute(params: ExecuteParams): Promise<ExecuteResult> {
   // binds its own prepared inventory.
   const rt = ensureRuntime(params.tools ?? tools)
   const run = makeRun(params.runId, params.cwd)
-  const program = rt.program(
-    params.code,
-    params.inputs ? { inputs: params.inputs } : undefined,
-    {
-      runId: params.runId,
-      extensions: runExtensions(params.full, params.agents === true),
-    } as never,
-  )
-  return runProgram(program, run, params.runId, params.collision)
+  const makeProgram = (code: string) =>
+    rt.program(
+      code,
+      params.inputs ? { inputs: params.inputs } : undefined,
+      {
+        runId: params.runId,
+        extensions: runExtensions(params.full, params.agents === true),
+      } as never,
+    )
+  if (params.repl && params.sessionId) {
+    let result: ExecuteResult | undefined
+    const load = async (r: RunShape, sessionId: string, key: string): Promise<string[] | null> => {
+      const raw = (await callHost(r, "repl_load", [sessionId, key])) as { cells?: string[] } | null
+      return raw?.cells ?? null
+    }
+    const save = async (r: RunShape, sessionId: string, key: string, cells: string[]): Promise<void> => {
+      await callHost(r, "repl_save", [sessionId, key, cells])
+    }
+    const { notice } = await evalCell(
+      run,
+      params.sessionId,
+      params.agents === true,
+      params.subagent === true,
+      params.code,
+      load,
+      save,
+      async (code) => {
+        result = await runProgram(makeProgram(code), run, params.runId, params.collision)
+        return result
+      },
+    )
+    const settled = result as ExecuteResult
+    if (notice) settled.text = notice + (settled.text ? `\n\n${settled.text}` : "")
+    return settled
+  }
+  return runProgram(makeProgram(params.code), run, params.runId, params.collision)
 }
 
 async function runResume(params: ResumeParams): Promise<ExecuteResult> {

@@ -72,6 +72,8 @@ pub struct ExecuteRequest {
     pub full: bool,
     /// OpenCode `codemode_agents`: agent()/llm() globals in this run.
     pub agents: bool,
+    /// OpenCode `codemode_repl`: persistent bindings for this session.
+    pub repl: bool,
     pub inputs: Option<std::collections::BTreeMap<String, String>>,
     /// `(line, opener)` of a program line equal to a block tag, 1-based.
     pub collision: Option<(usize, usize)>,
@@ -676,6 +678,11 @@ impl WorkerManager {
         });
         if let Some(inputs) = &request.inputs {
             params["inputs"] = json!(inputs);
+        }
+        if request.repl {
+            params["repl"] = json!(true);
+            params["sessionId"] = json!(ctx.chat_id);
+            params["subagent"] = json!(ctx.codemode.subagent);
         }
         if let Some((line, opener)) = request.collision {
             params["collision"] = json!({"line": line, "opener": opener});

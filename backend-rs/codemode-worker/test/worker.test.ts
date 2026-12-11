@@ -982,6 +982,75 @@ describe("codemode-worker", () => {
     }
   })
 
+  test("REPL bindings persist across calls and modeKey switches clear with notice", async () => {
+    const peer = new Peer()
+    try {
+      const store = new Map<string, string[]>()
+      peer.extensionHandler = (params) => {
+        const name = String(params["name"])
+        const args = params["args"] as unknown[]
+        const key = `${String(args[0])}\0${String(args[1])}`
+        if (name === "repl_load") {
+          const cells = store.get(key)
+          return { ok: true, value: cells ? { cells } : null }
+        }
+        if (name === "repl_save") {
+          store.set(key, args[2] as string[])
+          return { ok: true, value: { ok: true } }
+        }
+        return { ok: true, value: null }
+      }
+      await peer.request("initialize", { tools: TOOLS })
+      const cell = (code: string, runId: string, agents: boolean) =>
+        peer.request("execute", {
+          code,
+          runId,
+          cwd: process.cwd(),
+          full: true,
+          agents,
+          repl: true,
+          sessionId: "chat-repl",
+        })
+
+      const first = (await cell("const x = 41;", "repl_1", false)) as {
+        result: { ok: boolean; text: string }
+      }
+      expect(first.result.ok).toBe(true)
+      const second = (await cell("return x + 1;", "repl_2", false)) as {
+        result: { ok: boolean; text: string }
+      }
+      expect(second.result.ok).toBe(true)
+      expect(second.result.text).toBe("42")
+
+      // Redeclaration across cells works (upstream REPL semantics).
+      const redeclare = (await cell("const x = 1; return x;", "repl_3", false)) as {
+        result: { ok: boolean; text: string }
+      }
+      expect(redeclare.result.ok).toBe(true)
+      expect(redeclare.result.text).toBe("1")
+
+      // A failed cell is not recorded.
+      const failed = (await cell("const y = 9; throw new Error('boom');", "repl_4", false)) as {
+        result: { ok: boolean }
+      }
+      expect(failed.result.ok).toBe(false)
+      const after = (await cell("return typeof y;", "repl_5", false)) as {
+        result: { ok: boolean; text: string }
+      }
+      expect(after.result.text).toBe("undefined")
+
+      // Switching agents mode invalidates the session with the empty notice.
+      const switched = (await cell("return typeof x;", "repl_6", true)) as {
+        result: { ok: boolean; text: string }
+      }
+      expect(switched.result.ok).toBe(true)
+      expect(switched.result.text).toContain("The Code Mode REPL is empty")
+      expect(switched.result.text).toContain("undefined")
+    } finally {
+      await peer.close()
+    }
+  })
+
   test("parse errors gain the input-block collision hint", async () => {
     const peer = new Peer()
     try {

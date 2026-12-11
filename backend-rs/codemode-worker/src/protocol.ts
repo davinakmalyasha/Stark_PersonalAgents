@@ -53,6 +53,12 @@ export interface ExecuteParams {
   full: boolean
   /** OpenCode `codemode_agents`: agent()/agent.start()/llm() globals. */
   agents?: boolean
+  /** OpenCode `codemode_repl`: persistent top-level bindings this session. */
+  repl?: boolean
+  /** Session (chat) id scoping REPL state. */
+  sessionId?: string
+  /** Child-session REPLs idle out five times sooner (upstream). */
+  subagent?: boolean
   /**
    * Input-block texts parsed host-side, exposed to the program as
    * `inputs.<name>`. Absent when the program has no blocks, so such a

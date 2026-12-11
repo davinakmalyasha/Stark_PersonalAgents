@@ -359,6 +359,7 @@ pub async fn handle(ctx: &ToolContext, args: &Value) -> ToolOutcome {
         code: parsed.code,
         full,
         agents: ctx.codemode.agents,
+        repl: ctx.codemode.repl,
         inputs: parsed.inputs,
         collision: parsed.collision,
     };

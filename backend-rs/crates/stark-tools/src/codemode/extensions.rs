@@ -682,11 +682,59 @@ async fn agents_call(host: &RunHost, name: &str, args: &[Value]) -> Result<Value
     }
 }
 
+/// REPL session persistence (upstream `codemode_repl_*` tables; Stark
+/// stores cell sources as JSON files, one per session+modeKey).
+fn repl_file(host: &RunHost, session_id: &str, mode_key: &str) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("{session_id}\0{mode_key}").as_bytes());
+    let name: String = digest.iter().take(16).map(|byte| format!("{byte:02x}")).collect();
+    host.ctx
+        .harness_root
+        .join(".deep_agents")
+        .join("codemode")
+        .join("repl")
+        .join(format!("{name}.json"))
+}
+
+async fn repl_load(host: &RunHost, args: &[Value]) -> Result<Value, HostError> {
+    let session_id = args.first().and_then(Value::as_str).unwrap_or("");
+    let mode_key = args.get(1).and_then(Value::as_str).unwrap_or("");
+    let path = repl_file(host, session_id, mode_key);
+    match std::fs::read_to_string(&path) {
+        Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+            Ok(value) if value.get("cells").is_some_and(Value::is_array) => Ok(value),
+            _ => Ok(Value::Null),
+        },
+        Err(_) => Ok(Value::Null),
+    }
+}
+
+async fn repl_save(host: &RunHost, args: &[Value]) -> Result<Value, HostError> {
+    let session_id = args.first().and_then(Value::as_str).unwrap_or("");
+    let mode_key = args.get(1).and_then(Value::as_str).unwrap_or("");
+    let cells = args.get(2).cloned().unwrap_or(json!([]));
+    let path = repl_file(host, session_id, mode_key);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let text = serde_json::to_string(&json!({"cells": cells})).unwrap_or_default();
+    if text.len() > 32 * 1024 * 1024 {
+        return Err(HostError::message("REPL session state is too large to save"));
+    }
+    let temporary = path.with_extension("tmp");
+    std::fs::write(&temporary, &text)
+        .and_then(|()| std::fs::rename(&temporary, &path))
+        .map_err(|error| HostError::message(format!("could not save REPL session: {error}")))?;
+    Ok(json!({"ok": true}))
+}
+
 pub async fn handle(host: &RunHost, name: &str, args: &[Value]) -> Result<Value, HostError> {
     match name {
         "agent_start" | "agent_wait" | "agent_cancel" | "agent_worker_start"
         | "agent_worker_ask" | "agent_worker_jobs" | "agent_worker_stop"
         | "agent_worker_close" | "llm_call" => agents_call(host, name, args).await,
+        "repl_load" => repl_load(host, args).await,
+        "repl_save" => repl_save(host, args).await,
         "api_fetch" => api_fetch(host, args).await,
         "file_open" => file_open(host, args).await,
         "file_target" => file_target(host, args).await,

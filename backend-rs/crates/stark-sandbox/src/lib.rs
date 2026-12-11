@@ -6,14 +6,19 @@
 //! - [`ApprovalPolicy`]: when to ask the user before escalating.
 //!
 //! The hook ([`SandboxProfile::wrap_command`]) is applied to **every** process
-//! Stark spawns (plain pipes and PTY). Today the only backend is the explicit
-//! `none` backend: it reports that enforcement is unavailable instead of
-//! pretending otherwise. AppContainer (Windows) and Landlock (Linux) plug in
-//! behind the same hook without touching the call sites.
+//! Stark spawns (plain pipes and PTY). Linux plugs Landlock into that hook
+//! directly (`STARK_LANDLOCK=1`). Windows has a real AppContainer backend
+//! ([`appcontainer`]), but `std`/`tokio` `Command` exposes no
+//! proc-thread-attribute API to attach it, so the legacy hook cannot enforce
+//! there: those paths stay env-scrubbed only, are reported honestly as not
+//! enforced, and strict mode refuses them. Enforcement on Windows happens
+//! through `appcontainer::Prepared::spawn` instead. Platforms/backends that
+//! cannot enforce report that instead of pretending otherwise.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+pub mod appcontainer;
 pub mod netproxy;
 pub mod process_tree;
 pub mod secrets;
@@ -91,12 +96,16 @@ impl ApprovalPolicy {
 }
 
 /// Which isolation backend this build has. `none` means the hook reports the
-/// mode to the model but cannot enforce it.
+/// mode to the model but cannot enforce it. On Windows the AppContainer
+/// backend is present whenever it is not explicitly disabled; see
+/// [`enforced`] for why that does not make the legacy `Command` hook enforced.
 pub fn backend_name() -> &'static str {
     if cfg!(target_os = "linux") && landlock_enabled() {
         "landlock (opt-in)"
-    } else if cfg!(target_os = "windows") {
-        "none (AppContainer pending)"
+    } else if cfg!(windows) && appcontainer::enabled() {
+        "appcontainer"
+    } else if cfg!(windows) {
+        "none (AppContainer disabled: STARK_APPCONTAINER=0)"
     } else if cfg!(target_os = "linux") {
         "none (Landlock opt-in: STARK_LANDLOCK=1)"
     } else if cfg!(target_os = "macos") {
@@ -116,7 +125,13 @@ fn landlock_enabled() -> bool {
     false
 }
 
-/// True only when a real enforcement backend is compiled in and switched on.
+/// True only when the `wrap_command`/`wrap_tokio_command` hook itself
+/// enforces the profile for a plain `Command` spawn. That is Linux Landlock
+/// (opt-in). It is deliberately *false* on Windows even though the
+/// AppContainer backend exists: std/tokio `Command` cannot carry
+/// `SECURITY_CAPABILITIES`, so claiming enforcement there would be false,
+/// and [`ensure_enforced`] must keep refusing those spawns in strict mode.
+/// Use [`appcontainer::would_enforce`] for the direct-spawn path.
 pub fn enforced() -> bool {
     landlock_enabled()
 }
@@ -159,7 +174,9 @@ impl SandboxProfile {
 
     /// Apply the sandbox hook to a std process. Every spawn path must call
     /// this; a spawn that skips it escapes the policy. Secrets are scrubbed
-    /// first so children never inherit provider keys.
+    /// first so children never inherit provider keys. On Windows this hook
+    /// cannot attach AppContainer attributes to a `Command` (documented
+    /// non-enforcement); use `appcontainer::Prepared::spawn` there instead.
     pub fn wrap_command(&self, command: &mut Command) {
         secrets::scrub_command(command);
         for (key, value) in self.env() {
@@ -204,6 +221,11 @@ impl SandboxProfile {
     pub fn prompt_line(&self) -> String {
         let enforcement = if enforced() {
             "filesystem enforced"
+        } else if cfg!(windows)
+            && appcontainer::enabled()
+            && self.mode != SandboxMode::DangerFullAccess
+        {
+            "filesystem not enforced via the Command/PTY hook (AppContainer available for direct spawns; strict mode refuses Command spawns)"
         } else {
             "filesystem not enforced (no OS backend in this build)"
         };
@@ -238,7 +260,11 @@ mod backend {
     use std::process::Command;
 
     /// Kernel enforcement hook. On Linux with `STARK_LANDLOCK=1` the child is
-    /// confined before exec; otherwise this is a no-op that the prompt reports
+    /// confined before exec. On Windows a `Command` cannot carry
+    /// proc-thread attributes, so this is a documented no-op (env scrubbing
+    /// already happened above) and strict mode refuses such spawns via
+    /// `ensure_enforced`; the AppContainer direct-spawn path is the
+    /// enforcement point there. Otherwise a no-op the prompt reports
     /// honestly as "not enforced".
     pub fn wrap(command: &mut Command, profile: &SandboxProfile) {
         #[cfg(target_os = "linux")]
@@ -252,7 +278,12 @@ mod backend {
                 }
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        {
+            let _ = command;
+            super::appcontainer::note_command_hook_fallback(profile);
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
         let _ = (command, profile);
     }
 
@@ -266,7 +297,12 @@ mod backend {
                 }
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        {
+            let _ = command;
+            super::appcontainer::note_command_hook_fallback(profile);
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
         let _ = (command, profile);
     }
 }
@@ -292,18 +328,33 @@ pub fn strict() -> bool {
         .unwrap_or(false)
 }
 
+/// Pure strict-mode decision, separated from env reads for tests.
+fn strict_refusal(strict: bool, mode: SandboxMode, enforced: bool) -> Option<String> {
+    if strict && mode != SandboxMode::DangerFullAccess && !enforced {
+        Some(format!(
+            "STARK_SANDBOX_STRICT is set but the {0} filesystem backend is not enforcing \
+             this spawn path. Use danger-full-access explicitly, enable the platform \
+             backend (STARK_LANDLOCK=1 on Linux), or use the AppContainer direct \
+             spawn path on Windows.",
+            backend_name()
+        ))
+    } else {
+        None
+    }
+}
+
 /// Returns an error when strict mode is on and the requested mode cannot be
-/// enforced by this build. `danger-full-access` is always allowed.
+/// enforced by this build for the legacy `Command` spawn path.
+/// `danger-full-access` is always allowed. On Windows this refuses in strict
+/// mode even though AppContainer exists, because a `Command` spawn cannot be
+/// containerized; callers using `appcontainer::Prepared::spawn` must gate on
+/// `appcontainer::ensure_enforceable` instead.
 pub fn ensure_enforced(workspace: &Path) -> Result<(), String> {
     let profile = SandboxProfile::from_env(workspace);
-    if strict() && profile.mode != SandboxMode::DangerFullAccess && !enforced() {
-        return Err(format!(
-            "STARK_SANDBOX_STRICT is set but the {0} filesystem backend is not enforcing. \
-             Use danger-full-access explicitly or run on a platform with a real sandbox.",
-            backend_name()
-        ));
+    match strict_refusal(strict(), profile.mode, enforced()) {
+        Some(message) => Err(message),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// Whether model-spawned processes may reach the network.
@@ -366,8 +417,35 @@ mod tests {
         let line = profile.prompt_line();
         assert!(line.contains("workspace-write"));
         assert!(line.contains("network off"));
-        assert!(line.contains("not enforced"), "{line}");
-        assert!(!enforced());
+        if enforced() {
+            assert!(line.contains("filesystem enforced"), "{line}");
+            assert!(!line.contains("not enforced"), "{line}");
+        } else {
+            assert!(line.contains("not enforced"), "{line}");
+        }
+    }
+
+    #[test]
+    fn strict_refusal_covers_command_hook_paths() {
+        // Non-strict never refuses; full access always passes.
+        assert!(strict_refusal(false, SandboxMode::WorkspaceWrite, false).is_none());
+        assert!(strict_refusal(true, SandboxMode::DangerFullAccess, false).is_none());
+        // Strict + confined mode + a hook path that cannot enforce refuses.
+        // (Windows Command spawns land here; the direct AppContainer path
+        // has its own gate in `appcontainer::ensure_enforceable`.)
+        for mode in [SandboxMode::ReadOnly, SandboxMode::WorkspaceWrite] {
+            let message = strict_refusal(true, mode, false).expect("must refuse");
+            assert!(message.contains("STARK_SANDBOX_STRICT"), "{message}");
+        }
+        assert!(strict_refusal(true, SandboxMode::WorkspaceWrite, true).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_backend_is_appcontainer_when_enabled() {
+        if std::env::var_os("STARK_APPCONTAINER").is_none() {
+            assert_eq!(backend_name(), "appcontainer");
+        }
     }
 
     #[test]

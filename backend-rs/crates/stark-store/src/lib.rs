@@ -17,6 +17,7 @@ mod jobs;
 mod migrate;
 pub mod rollout;
 mod schedules;
+mod session_search;
 pub mod shells;
 mod workspaces;
 pub use agents::{AgentRecord, AgentStore};
@@ -30,6 +31,7 @@ pub use jobs::{JobRecord, JobStore};
 pub use schedules::{
     ScheduleRecord, ScheduleStore, parse_time as parse_schedule_time, record_json as schedule_json,
 };
+pub use session_search::SessionHit;
 pub use shells::{
     SHELL_DIR, SHELL_EXITED_LIMIT, SHELL_RETENTION_MS, ShellRecord, ShellStore, new_shell_id,
 };
@@ -2224,6 +2226,45 @@ impl ChatStore {
             .execute(&self.pool)
             .await?;
         Ok(result.rows_affected() > 0)
+    }
+
+    /// (Re)indexes one session for full-text search from its stored
+    /// title/messages. Returns `true` when the index row was rewritten
+    /// (unchanged sessions are skipped via their content hash).
+    pub async fn index_session(&self, session_id: &str) -> Result<bool, StoreError> {
+        session_search::rebuild_session(&self.pool, session_id).await
+    }
+
+    /// Ranked full-text search over indexed session titles + message
+    /// text. Empty queries return no hits (see `session_search` docs).
+    pub async fn search_sessions(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<SessionHit>, StoreError> {
+        session_search::search_sessions(&self.pool, query, limit).await
+    }
+
+    /// Full search-index rebuild over every chat (idempotent; rewrites
+    /// only changed sessions and prunes deleted ones). Returns how many
+    /// sessions were rewritten. Callers spawn this as a background task.
+    pub async fn rebuild_search_index(&self) -> Result<usize, StoreError> {
+        session_search::rebuild_all(&self.pool).await
+    }
+
+    /// Removes one session from the search index.
+    pub async fn remove_session_search(&self, session_id: &str) -> Result<bool, StoreError> {
+        session_search::remove_session(&self.pool, session_id).await
+    }
+
+    /// Patches the indexed title of a session (canonical title stays in
+    /// `chats.title`; update that first, e.g. via `update_chat_title`).
+    pub async fn rename_session_search(
+        &self,
+        session_id: &str,
+        title: &str,
+    ) -> Result<bool, StoreError> {
+        session_search::rename_session(&self.pool, session_id, title).await
     }
 
     pub async fn chat_mode(&self, chat_id: &str) -> Result<Option<String>, StoreError> {

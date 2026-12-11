@@ -1347,16 +1347,13 @@ mod tests {
         // of the test binary: deps/ -> debug/). Skips when unavailable
         // (e.g. libtest-only builds without the bin artifact).
         let exe = std::env::current_exe().unwrap();
-        let server_bin = exe
-            .parent()
-            .and_then(|deps| deps.parent())
-            .map(|debug| {
-                debug.join(if cfg!(windows) {
-                    "stark-server.exe"
-                } else {
-                    "stark-server"
-                })
-            });
+        let server_bin = exe.parent().and_then(|deps| deps.parent()).map(|debug| {
+            debug.join(if cfg!(windows) {
+                "stark-server.exe"
+            } else {
+                "stark-server"
+            })
+        });
         let Some(server_bin) = server_bin.filter(|path| path.exists()) else {
             eprintln!("skipping daemon shell test: no stark-server binary");
             return;
@@ -1389,7 +1386,11 @@ mod tests {
         let settled = manager.wait(&record.id).await.expect("daemon wait");
         assert_eq!(settled.status, "exited", "{settled:?}");
         let output = manager.output(&record.id, 0, 4096).await.expect("output");
-        assert!(output.output.contains("daemon-pipe-ok"), "{}", output.output);
+        assert!(
+            output.output.contains("daemon-pipe-ok"),
+            "{}",
+            output.output
+        );
 
         // Background sleep + stop through the daemon pipe.
         let sleeper = manager
@@ -1408,10 +1409,16 @@ mod tests {
             })
             .await
             .expect("daemon create sleeper");
-        let stopped = manager.stop(&sleeper.id, "killed").await.expect("daemon stop");
+        let stopped = manager
+            .stop(&sleeper.id, "killed")
+            .await
+            .expect("daemon stop");
         // Stop signals now; the record settles on the next refresh.
         let _ = stopped;
-        let settled = manager.wait(&sleeper.id).await.expect("daemon wait sleeper");
+        let settled = manager
+            .wait(&sleeper.id)
+            .await
+            .expect("daemon wait sleeper");
         assert_eq!(settled.status, "killed", "{settled:?}");
     }
 

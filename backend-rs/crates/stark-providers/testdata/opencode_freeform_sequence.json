@@ -216,7 +216,7 @@
                 },
                 "background": {
                   "type": "boolean",
-                  "description": "Run the script in the background and return immediately with its job ID (useful for long-running work). You will be notified when it completes. DO NOT poll for completion."
+                  "description": "Start the script in the background and return its job ID at once, for work you don't need to wait on."
                 }
               },
               "required": [
@@ -251,7 +251,7 @@
           "type": "custom",
           "custom": {
             "name": "execute",
-            "description": "desc\n\nTo set the parameters below, start with a `// @options:` line holding a JSON object of them, then write `code` from the next line. Leave the line out to use the defaults.\n- `timeout` (integer): Optional time in milliseconds to wait for the script before moving it to the background (default 120000). The script keeps running in the background after that; it is never stopped. With `background: true` the call returns immediately instead.\n- `background` (boolean): Run the script in the background and return immediately with its job ID (useful for long-running work). You will be notified when it completes. DO NOT poll for completion.\nFor example:\n// @options: {\"background\": true}\n<code>",
+            "description": "desc\n\nTo set the parameters below, start with a `// @options:` line holding a JSON object of them, then write `code` from the next line. Leave the line out to use the defaults.\n- `timeout` (integer): Optional time in milliseconds to wait for the script before moving it to the background (default 120000). The script keeps running in the background after that; it is never stopped. With `background: true` the call returns immediately instead.\n- `background` (boolean): Start the script in the background and return its job ID at once, for work you don't need to wait on.\nFor example:\n// @options: {\"background\": true}\n<code>",
             "format": {
               "type": "grammar",
               "grammar": {
@@ -302,7 +302,7 @@
                 },
                 "background": {
                   "type": "boolean",
-                  "description": "Run the script in the background and return immediately with its job ID (useful for long-running work). You will be notified when it completes. DO NOT poll for completion."
+                  "description": "Start the script in the background and return its job ID at once, for work you don't need to wait on."
                 }
               },
               "required": [
@@ -337,7 +337,7 @@
           "type": "custom",
           "custom": {
             "name": "execute",
-            "description": "desc\n\nTo set the parameters below, start with a `// @options:` line holding a JSON object of them, then write `code` from the next line. Leave the line out to use the defaults.\n- `timeout` (integer): Optional time in milliseconds to wait for the script before moving it to the background (default 120000). The script keeps running in the background after that; it is never stopped. With `background: true` the call returns immediately instead.\n- `background` (boolean): Run the script in the background and return immediately with its job ID (useful for long-running work). You will be notified when it completes. DO NOT poll for completion.\nFor example:\n// @options: {\"background\": true}\n<code>",
+            "description": "desc\n\nTo set the parameters below, start with a `// @options:` line holding a JSON object of them, then write `code` from the next line. Leave the line out to use the defaults.\n- `timeout` (integer): Optional time in milliseconds to wait for the script before moving it to the background (default 120000). The script keeps running in the background after that; it is never stopped. With `background: true` the call returns immediately instead.\n- `background` (boolean): Start the script in the background and return its job ID at once, for work you don't need to wait on.\nFor example:\n// @options: {\"background\": true}\n<code>",
             "format": {
               "type": "text"
             }
@@ -389,7 +389,7 @@
                 },
                 "background": {
                   "type": "boolean",
-                  "description": "Run the script in the background and return immediately with its job ID (useful for long-running work). You will be notified when it completes. DO NOT poll for completion."
+                  "description": "Start the script in the background and return its job ID at once, for work you don't need to wait on."
                 }
               },
               "required": [
@@ -439,7 +439,7 @@
                 },
                 "background": {
                   "type": "boolean",
-                  "description": "Run the script in the background and return immediately with its job ID (useful for long-running work). You will be notified when it completes. DO NOT poll for completion."
+                  "description": "Start the script in the background and return its job ID at once, for work you don't need to wait on."
                 }
               },
               "required": [
@@ -488,7 +488,7 @@
                 },
                 "background": {
                   "type": "boolean",
-                  "description": "Run the script in the background and return immediately with its job ID (useful for long-running work). You will be notified when it completes. DO NOT poll for completion."
+                  "description": "Start the script in the background and return its job ID at once, for work you don't need to wait on."
                 }
               },
               "required": [
@@ -538,7 +538,7 @@
                 },
                 "background": {
                   "type": "boolean",
-                  "description": "Run the script in the background and return immediately with its job ID (useful for long-running work). You will be notified when it completes. DO NOT poll for completion."
+                  "description": "Start the script in the background and return its job ID at once, for work you don't need to wait on."
                 }
               },
               "required": [
@@ -597,7 +597,7 @@
         },
         "background": {
           "type": "boolean",
-          "description": "Run the script in the background and return immediately with its job ID (useful for long-running work). You will be notified when it completes. DO NOT poll for completion."
+          "description": "Start the script in the background and return its job ID at once, for work you don't need to wait on."
         }
       },
       "required": [

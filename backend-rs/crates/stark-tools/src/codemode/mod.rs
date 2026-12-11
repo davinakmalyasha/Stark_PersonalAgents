@@ -39,7 +39,7 @@ pub const EXECUTE_TOOL: &str = "execute";
 
 /// OpenCode `FullInput` timeout description (`2 * 60 * 1_000`).
 const TIMEOUT_DESCRIPTION: &str = "Optional time in milliseconds to wait for the script before moving it to the background (default 120000). The script keeps running in the background after that; it is never stopped. With `background: true` the call returns immediately instead.";
-const BACKGROUND_DESCRIPTION: &str = "Run the script in the background and return immediately with its job ID (useful for long-running work). You will be notified when it completes. DO NOT poll for completion.";
+const BACKGROUND_DESCRIPTION: &str = "Start the script in the background and return its job ID at once, for work you don't need to wait on.";
 
 /// Flat dispatch name -> dotted program path (`mcp__srv__tool` -> `srv.tool`).
 /// Built-ins keep their flat name (they never contain `.`).
@@ -117,6 +117,9 @@ pub fn catalog_for_specs(specs: &[Value], full: bool) -> Vec<catalog::CatalogIte
     } else {
         HashSet::new()
     };
+    // Upstream inventory namespaces carry descriptions (MCP server
+    // instructions); they render as the `// …` suffix on namespace lines.
+    let namespace_descriptions = crate::mcp::codemode_namespace_descriptions();
     let mut items = Vec::new();
     let mut seen = HashSet::new();
     for spec in specs {
@@ -144,6 +147,16 @@ pub fn catalog_for_specs(specs: &[Value], full: bool) -> Vec<catalog::CatalogIte
         let program_name = to_program_name(name);
         // Stark tools return model-facing text (or null for empty results).
         let output_schema = json!({"type": ["string", "null"]});
+        let namespace = program_name.split('.').next().unwrap_or(&program_name);
+        let namespace_description = namespace_descriptions
+            .get(namespace)
+            .or_else(|| {
+                namespace_descriptions
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case(namespace))
+                    .map(|(_, value)| value)
+            })
+            .cloned();
         items.push(catalog::CatalogItem {
             path: program_name.clone(),
             description,
@@ -154,6 +167,7 @@ pub fn catalog_for_specs(specs: &[Value], full: bool) -> Vec<catalog::CatalogIte
                 is_freeform(name),
             ),
             pinned: pinned.contains(&to_program_name(name)),
+            namespace_description,
         });
     }
     items.sort_by(|left, right| left.path.cmp(&right.path));
@@ -174,8 +188,8 @@ pub fn pinned_program_tools() -> Vec<&'static str> {
     vec!["shell", "read", "edit", "apply_patch"]
 }
 
-/// OpenCode `description(full)`, byte-for-byte.
-pub fn execute_description(full: bool) -> String {
+/// OpenCode `description(full, repl)`, byte-for-byte.
+pub fn execute_description(full: bool, repl: bool) -> String {
     let mut lines = vec![
         if full {
             "Run JavaScript in a confined Code Mode runtime to work with files and data, script tool calls and HTTP requests, and compose their results."
@@ -185,7 +199,12 @@ pub fn execute_description(full: bool) -> String {
         .to_string(),
         "Write plain JavaScript and send it exactly as written: no code fence, and no JSON or other wrapper around it."
             .to_string(),
-        "Each call is a fresh program; nothing carries over from earlier calls.".to_string(),
+        if repl {
+            "This is a persistent JavaScript REPL: top-level variables, functions, and classes persist across calls (and can be redeclared), so keep data you'll reuse in variables instead of re-reading files or re-running commands."
+        } else {
+            "Each call is a fresh program; nothing carries over from earlier calls."
+        }
+        .to_string(),
         if full {
             "`fetch` is available for HTTP requests, and Bun's file APIs (`Bun.file`, `Bun.write`, `Bun.Glob`) for files, in place of Node's `fs`. Imports and timers are unavailable: there is no `setTimeout` or sleep. All other external access goes through `tools`."
         } else {
@@ -198,13 +217,22 @@ pub fn execute_description(full: bool) -> String {
             .to_string(),
         "Prefer an explicit `return`; if omitted, the final top-level expression becomes the result."
             .to_string(),
-        "Await every call whose completion matters; pending calls are interrupted when execution ends. Run independent calls concurrently with `Promise.allSettled`."
+        "Await every call whose completion matters; pending calls are interrupted when execution ends. Do as much as you can in one script: start independent calls together with `Promise.allSettled`, and run dependent steps in order."
             .to_string(),
     ];
     if full {
-        lines.push(
-            "Scripts still running after their timeout move to the background and keep running. Background scripts return a job ID immediately, and you will be notified when they complete; do not poll for them."
-                .to_string(),
+        lines.extend(
+            [
+                "A script still running after its timeout (2 minutes by default) moves to the background and keeps running; with `background: true` it starts there. Its result arrives later as a <background-result> message that wakes this session, even after your turn ends. Meanwhile, do other work or end your turn. Don't poll, sleep, or run it again.",
+                "Put multi-line text in an input block and read it as `inputs.<name>`; nothing in it needs escaping. Pick a tag that doesn't appear in the text. To end the text with a newline, leave an empty line before the closing tag.",
+                "// @input: readme <<'END'",
+                "Run `npm run ${task}` from C:\\work\\app",
+                "END",
+                "await tools.write({ path: \"README.md\", content: inputs.readme })",
+                "A multi-line command works the same way: `tools.shell({ command: inputs.cmd })`.",
+            ]
+            .into_iter()
+            .map(str::to_string),
         );
     }
     lines.join("\n")
@@ -246,7 +274,7 @@ pub fn execute_spec(full: bool) -> Value {
         "type": "function",
         "function": {
             "name": EXECUTE_TOOL,
-            "description": execute_description(full),
+            "description": execute_description(full, false),
             "parameters": execute_parameters(full),
         }
     })
@@ -556,7 +584,7 @@ mod tests {
     #[test]
     fn execute_specs_match_opencode() {
         let base = execute_spec(false);
-        assert_eq!(base["function"]["description"], execute_description(false));
+        assert_eq!(base["function"]["description"], execute_description(false, false));
         assert!(
             base["function"]["parameters"]["properties"]
                 .get("timeout")
@@ -573,7 +601,7 @@ mod tests {
         );
 
         let full = execute_spec(true);
-        assert_eq!(full["function"]["description"], execute_description(true));
+        assert_eq!(full["function"]["description"], execute_description(true, false));
         assert_eq!(
             full["function"]["parameters"]["properties"]["timeout"]["exclusiveMinimum"],
             json!(0)
@@ -590,7 +618,7 @@ mod tests {
             full["function"]["description"]
                 .as_str()
                 .unwrap()
-                .contains("do not poll")
+                .contains("Don't poll")
         );
     }
 
@@ -619,7 +647,7 @@ mod tests {
                     },
                     "background": {
                         "type": "boolean",
-                        "description": "Run the script in the background and return immediately with its job ID (useful for long-running work). You will be notified when it completes. DO NOT poll for completion."
+                        "description": "Start the script in the background and return its job ID at once, for work you don't need to wait on."
                     }
                 },
                 "required": ["code"],
@@ -633,12 +661,20 @@ mod tests {
         let fixture: Value =
             serde_json::from_str(include_str!("testdata/opencode_execute_contract.json")).unwrap();
         assert_eq!(
-            execute_description(false),
+            execute_description(false, false),
             fixture["description"]["base"].as_str().unwrap()
         );
         assert_eq!(
-            execute_description(true),
+            execute_description(true, false),
             fixture["description"]["full"].as_str().unwrap()
+        );
+        assert_eq!(
+            execute_description(false, true),
+            fixture["description"]["repl"].as_str().unwrap()
+        );
+        assert_eq!(
+            execute_description(true, true),
+            fixture["description"]["full_repl"].as_str().unwrap()
         );
         assert_eq!(
             TIMEOUT_DESCRIPTION,

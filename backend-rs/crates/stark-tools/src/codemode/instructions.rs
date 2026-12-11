@@ -110,15 +110,22 @@ fn js_len(text: &str) -> usize {
     text.encode_utf16().count()
 }
 
-fn fit(listings: &[Listing], budget: usize) -> Vec<Listing> {
+/// OpenCode `fit`: the leading listings whose cost fits `budget`, looked up
+/// only until it is spent. Unknown paths are skipped, not fatal.
+fn fit(paths: &[&str], lookup: &HashMap<String, Listing>, budget: usize) -> Vec<Listing> {
+    let mut listings = Vec::new();
     let mut total = 0usize;
-    for (index, entry) in listings.iter().enumerate() {
-        total += catalog::cost(&entry.line);
+    for path in paths {
+        let Some(listing) = lookup.get(*path) else {
+            continue;
+        };
+        total += catalog::cost(&listing.line);
         if total > budget {
-            return listings[..index].to_vec();
+            break;
         }
+        listings.push(listing.clone());
     }
-    listings.to_vec()
+    listings
 }
 
 /// OpenCode `CodeModeInstructions.update`: a delta, a full replacement when
@@ -200,7 +207,15 @@ pub fn update(
         .flat_map(|namespace| namespace.tools.iter().map(String::as_str))
         .filter(|path| kept(path) && !after.contains(path))
         .collect();
-    let changed: Vec<Listing> = previous
+    // `changed` covers listings the model was shown whose text moved, plus
+    // existing tools shown now for the first time (e.g. newly pinned) whose
+    // current listing was never sent before.
+    let shown_before: HashSet<&str> = previous
+        .namespaces
+        .iter()
+        .flat_map(|namespace| namespace.entries.iter().map(|entry| entry.path.as_str()))
+        .collect();
+    let mut changed: Vec<Listing> = previous
         .namespaces
         .iter()
         .flat_map(|namespace| namespace.entries.iter())
@@ -210,38 +225,46 @@ pub fn update(
             (listing.line != entry.line).then(|| listing.clone())
         })
         .collect();
-    let budget = if complete(current) {
-        usize::MAX
-    } else {
-        UPDATE_BUDGET / (restated.len() + usize::from(!added.is_empty())).max(1)
-    };
+    changed.extend(
+        current
+            .namespaces
+            .iter()
+            .flat_map(|namespace| namespace.entries.iter())
+            .filter(|entry| {
+                kept(&entry.path)
+                    && before.contains(entry.path.as_str())
+                    && !shown_before.contains(entry.path.as_str())
+            })
+            .cloned(),
+    );
 
     let mut parts = vec!["The Code Mode tool catalog has changed.".to_string()];
     if !restated.is_empty() {
+        // Restated namespaces are always shown in full (upstream `update`).
         let mut lines = vec!["New tools are available:".to_string()];
         for namespace in &restated {
-            let listings: Vec<Listing> = namespace
-                .tools
-                .iter()
-                .filter_map(|path| lookup.get(path).cloned())
-                .collect();
-            let shown = fit(&listings, budget);
             lines.push(catalog::namespace_line(
                 &namespace.name,
                 namespace.description.as_deref(),
                 &namespace.tools,
-                shown.len(),
+                namespace.entries.len(),
             ));
-            lines.extend(shown.into_iter().map(|entry| entry.line));
+            lines.extend(namespace.entries.iter().map(|entry| entry.line.clone()));
         }
         parts.push(lines.join("\n"));
     }
     if !added.is_empty() {
-        let listings: Vec<Listing> = added
-            .iter()
-            .filter_map(|path| lookup.get(*path).cloned())
-            .collect();
-        let shown = fit(&listings, budget);
+        // Signatures added to existing namespaces share one fixed budget
+        // while the catalog is partial; a complete catalog shows them all.
+        let shown = fit(
+            &added,
+            lookup,
+            if complete(current) {
+                usize::MAX
+            } else {
+                UPDATE_BUDGET
+            },
+        );
         let rest = added.len() - shown.len();
         let mut lines =
             vec!["New tools are available in addition to those previously listed:".to_string()];
@@ -564,6 +587,66 @@ mod tests {
     }
 
     #[test]
+    fn restated_namespace_is_shown_in_full_not_budget_split() {
+        // Upstream `update`: restated (added/changed) namespaces always show
+        // every entry; only tools added to existing namespaces share the
+        // fixed UPDATE_BUDGET. A namespace whose description changed is
+        // restated as if new.
+        let tools: Vec<String> = (0..30).map(|index| format!("big.t{index}")).collect();
+        let listing = |path: &str| Listing {
+            path: path.to_string(),
+            line: format!("  - tools.{path}({{}}): Promise<string | null> {}", "y".repeat(160)),
+        };
+        let previous = summary(vec![NamespaceSummary {
+            name: "big".to_string(),
+            description: Some("Old description.".to_string()),
+            tools: tools.clone(),
+            entries: tools.iter().map(|path| listing(path)).collect(),
+        }]);
+        let current = summary(vec![NamespaceSummary {
+            name: "big".to_string(),
+            description: Some("New description.".to_string()),
+            tools: tools.clone(),
+            entries: tools.iter().map(|path| listing(path)).collect(),
+        }]);
+        let lookup: HashMap<String, Listing> = tools
+            .iter()
+            .map(|path| (path.clone(), listing(path)))
+            .collect();
+        let text = update(&previous, &current, &lookup).expect("restated update");
+        for path in &tools {
+            assert!(text.contains(&format!("tools.{path}")), "{path} missing");
+        }
+    }
+
+    #[test]
+    fn newly_shown_existing_tool_appears_in_changed() {
+        // Upstream `update` second `changed` clause: a tool that existed
+        // before but was not shown (e.g. newly pinned) is listed as changed
+        // with its current listing.
+        let previous = summary(vec![NamespaceSummary {
+            name: "github".to_string(),
+            description: None,
+            tools: vec!["github.get".to_string()],
+            entries: vec![],
+        }]);
+        let shown = Listing {
+            path: "github.get".to_string(),
+            line: "  - tools.github.get(): Promise<string | null>".to_string(),
+        };
+        let current = summary(vec![NamespaceSummary {
+            name: "github".to_string(),
+            description: None,
+            tools: vec!["github.get".to_string()],
+            entries: vec![shown.clone()],
+        }]);
+        let lookup = HashMap::from([("github.get".to_string(), shown.clone())]);
+        let text = update(&previous, &current, &lookup).expect("newly shown update");
+        assert!(text.contains("Changed tool listings supersede"), "{text}");
+        assert!(text.contains("tools.github.get()"), "{text}");
+    }
+
+    #[test]
     fn unchanged_catalog_has_no_delta() {
         let summary = summary(vec![ns("read", &["read"])]);
         let lookup = HashMap::new();
@@ -578,6 +661,7 @@ mod tests {
             description: "Read".to_string(),
             signature: "tools.read(): Promise<string | null>".to_string(),
             pinned: false,
+            namespace_description: None,
         }];
         let first = render_for_chat(dir.path(), "chat-a", Some(&items));
         let baseline = first.initial.clone().expect("baseline");
@@ -593,12 +677,14 @@ mod tests {
             description: "Write".to_string(),
             signature: "tools.write(): Promise<string | null>".to_string(),
             pinned: false,
+            namespace_description: None,
         });
         let updated = render_for_chat(dir.path(), "chat-a", Some(&grown));
         assert_eq!(updated.initial.as_deref(), Some(baseline.as_str()));
         let delta = updated.update.expect("update");
         assert!(delta.contains("New tools are available"), "{delta}");
-        assert!(delta.contains("tools.write"), "{delta}");
+        // Budget 0: the new namespace is named, its listing stays in search.
+        assert!(delta.contains("- write (1 tool, none shown)"), "{delta}");
         // The rendered update is delivered once; later observations are quiet.
         assert_eq!(
             render_for_chat(dir.path(), "chat-a", Some(&grown)).update,
@@ -642,6 +728,7 @@ mod tests {
                             description: item["description"].as_str().unwrap().to_string(),
                             signature: item["signature"].as_str().unwrap().to_string(),
                             pinned: item["pinned"].as_bool().unwrap(),
+                            namespace_description: None,
                         })
                         .collect::<Vec<_>>()
                 });
@@ -668,6 +755,7 @@ mod tests {
             description: "Read".to_string(),
             signature: "tools.read(): Promise<string | null>".to_string(),
             pinned: false,
+            namespace_description: None,
         }];
         let off = render_for_chat(dir.path(), "chat", None);
         assert_eq!(off.initial, None);
@@ -689,6 +777,7 @@ mod tests {
             description: "Read".to_string(),
             signature: "tools.read(): Promise<string | null>".to_string(),
             pinned: false,
+            namespace_description: None,
         }];
         let _first = render_for_chat(dir.path(), "compact", Some(&items));
         let mut grown = items.clone();
@@ -697,15 +786,16 @@ mod tests {
             description: "Edit".to_string(),
             signature: "tools.edit(): Promise<string | null>".to_string(),
             pinned: false,
+            namespace_description: None,
         });
         let delta = render_for_chat(dir.path(), "compact", Some(&grown)).update;
-        assert!(delta.unwrap().contains("tools.edit"));
+        assert!(delta.unwrap().contains("- edit (1 tool, none shown)"));
 
         rebase_for_chat(dir.path(), "compact");
         let rebased = render_for_chat(dir.path(), "compact", Some(&grown));
         assert_eq!(rebased.update, None);
         let baseline = rebased.initial.expect("baseline");
-        assert!(baseline.contains("tools.edit"), "{baseline}");
+        assert!(baseline.contains("- edit (1 tool, none shown)"), "{baseline}");
         assert!(!baseline.contains("catalog has changed"), "{baseline}");
 
         // The original tool list is a delta from the new baseline, not a
@@ -727,6 +817,7 @@ mod tests {
             description: "Read".to_string(),
             signature: "tools.read(): Promise<string | null>".to_string(),
             pinned: false,
+            namespace_description: None,
         }];
         let cached = catalog::summarize(&items, catalog::INLINE_BUDGET_TOKENS);
         let legacy = serde_json::json!({

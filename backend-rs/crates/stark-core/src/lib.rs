@@ -5706,7 +5706,7 @@ return await tools.read({ file_path: "a.txt" })"#;
             .expect("execute definition");
         assert_eq!(
             execute["function"]["description"],
-            stark_tools::code_mode_execute_description(false)
+            stark_tools::code_mode_execute_description(false, false)
         );
         assert!(
             execute["function"]["parameters"]["properties"]

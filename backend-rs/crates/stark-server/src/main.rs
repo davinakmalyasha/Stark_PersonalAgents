@@ -2357,7 +2357,7 @@ async fn deliver_code_mode_notice(state: &ServerState, job_id: &str, chat_id: &s
         }
     };
     let input = RunInput {
-        id: format!("notice-cm-{}", job_id),
+        id: stark_tools::code_mode_notice_id(job_id),
         text: message.to_string(),
     };
     let outcome = enqueue_follow_up(

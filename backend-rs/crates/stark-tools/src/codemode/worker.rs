@@ -1048,11 +1048,10 @@ pub fn worker_fingerprint(harness_root: &Path) -> String {
     if let Some(binary) = binary_candidates(harness_root)
         .into_iter()
         .find(|path| path.is_file())
+        && let Ok(bytes) = std::fs::read(&binary)
     {
-        if let Ok(bytes) = std::fs::read(&binary) {
-            hasher.update(bytes);
-            return format!("{:x}", hasher.finalize());
-        }
+        hasher.update(bytes);
+        return format!("{:x}", hasher.finalize());
     }
     let dir = discover_worker_dir(harness_root);
     let mut files: Vec<PathBuf> = Vec::new();

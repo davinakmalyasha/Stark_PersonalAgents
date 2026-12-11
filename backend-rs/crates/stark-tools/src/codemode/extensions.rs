@@ -634,6 +634,29 @@ async fn api_fetch(host: &RunHost, args: &[Value]) -> Result<Value, HostError> {
     }))
 }
 
+pub async fn handle(host: &RunHost, name: &str, args: &[Value]) -> Result<Value, HostError> {
+    match name {
+        "agent_start" | "agent_wait" | "agent_cancel" | "agent_worker_start"
+        | "agent_worker_ask" | "agent_worker_jobs" | "agent_worker_stop" | "agent_worker_close"
+        | "llm_call" => agents_call(host, name, args).await,
+        "repl_load" => repl_load(host, args).await,
+        "repl_save" => repl_save(host, args).await,
+        "api_fetch" => api_fetch(host, args).await,
+        "file_open" => file_open(host, args).await,
+        "file_target" => file_target(host, args).await,
+        "file_read" => file_read(host, args).await,
+        "file_exists" => file_exists(host, args).await,
+        "file_stat" => file_stat(host, args).await,
+        "file_write" => file_write(host, args).await,
+        "file_unlink" => file_unlink(host, args).await,
+        "glob_prepare" => glob_prepare(host, args).await,
+        "fetch_check" => fetch_check(host, args).await,
+        other => Err(HostError::message(format!(
+            "unknown Code Mode host function: {other}"
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod api_path_tests {
     use super::api_path;
@@ -732,27 +755,4 @@ async fn repl_save(host: &RunHost, args: &[Value]) -> Result<Value, HostError> {
         .and_then(|()| std::fs::rename(&temporary, &path))
         .map_err(|error| HostError::message(format!("could not save REPL session: {error}")))?;
     Ok(json!({"ok": true}))
-}
-
-pub async fn handle(host: &RunHost, name: &str, args: &[Value]) -> Result<Value, HostError> {
-    match name {
-        "agent_start" | "agent_wait" | "agent_cancel" | "agent_worker_start"
-        | "agent_worker_ask" | "agent_worker_jobs" | "agent_worker_stop" | "agent_worker_close"
-        | "llm_call" => agents_call(host, name, args).await,
-        "repl_load" => repl_load(host, args).await,
-        "repl_save" => repl_save(host, args).await,
-        "api_fetch" => api_fetch(host, args).await,
-        "file_open" => file_open(host, args).await,
-        "file_target" => file_target(host, args).await,
-        "file_read" => file_read(host, args).await,
-        "file_exists" => file_exists(host, args).await,
-        "file_stat" => file_stat(host, args).await,
-        "file_write" => file_write(host, args).await,
-        "file_unlink" => file_unlink(host, args).await,
-        "glob_prepare" => glob_prepare(host, args).await,
-        "fetch_check" => fetch_check(host, args).await,
-        other => Err(HostError::message(format!(
-            "unknown Code Mode host function: {other}"
-        ))),
-    }
 }

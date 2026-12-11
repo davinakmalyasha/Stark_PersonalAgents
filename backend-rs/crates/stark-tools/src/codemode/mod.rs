@@ -927,12 +927,4 @@ mod tests {
         assert_eq!(execute_parameters(false), fixture["execute_schema"]["base"]);
         assert_eq!(execute_parameters(true), fixture["execute_schema"]["full"]);
     }
-
-    #[test]
-    fn still_running_text_matches_opencode() {
-        assert_eq!(
-            jobs::still_running_text("cm_abc"),
-            "Script cm_abc is still running; its result will arrive in this session."
-        );
-    }
 }

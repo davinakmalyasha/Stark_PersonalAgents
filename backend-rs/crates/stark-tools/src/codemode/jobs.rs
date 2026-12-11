@@ -163,10 +163,6 @@ pub fn completion_message(info: &JobInfo) -> String {
     .to_string()
 }
 
-pub fn still_running_text(id: &str) -> String {
-    format!("Script {id} is still running; its result will arrive in this session.")
-}
-
 /// Upstream receipt for `background: true` (`job.ts`): the script started in
 /// the background at once.
 pub fn background_started_text(id: &str) -> String {
@@ -364,10 +360,6 @@ impl JobManager {
         });
         managers.insert(key, manager.clone());
         manager
-    }
-
-    pub fn start(&self, id: &str, chat_id: &str) {
-        self.start_with_meta(id, chat_id, JobMeta::default());
     }
 
     /// Starts (or restarts) a job with its launch context.
@@ -668,7 +660,7 @@ mod tests {
     fn delivered_job_row_is_removed() {
         let dir = tempfile::tempdir().unwrap();
         let manager = JobManager::for_root(dir.path());
-        manager.start("cm_delivered", "chat-1");
+        manager.start_with_meta("cm_delivered", "chat-1", JobMeta::default());
         manager.finish(
             "cm_delivered",
             JobStatus::Completed,

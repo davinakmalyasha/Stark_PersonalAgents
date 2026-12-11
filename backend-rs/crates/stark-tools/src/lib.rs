@@ -46,7 +46,7 @@ pub use codemode::catalog::{CatalogItem as CodeModeCatalogItem, Summary as CodeM
 pub use codemode::instructions as codemode_instructions;
 pub use codemode::jobs::{
     JobInfo as CodeModeJobInfo, JobNotice, acknowledge_notice as acknowledge_code_mode_notice,
-    recover_notices as recover_code_mode_notices,
+    notice_id as code_mode_notice_id, recover_notices as recover_code_mode_notices,
     recover_resumable_jobs as recover_resumable_code_mode_jobs,
 };
 pub use codemode::worker::suspend_code_mode_jobs;

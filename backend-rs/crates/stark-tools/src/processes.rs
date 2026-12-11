@@ -76,6 +76,15 @@ struct PipesIo {
     stdin: AsyncMutex<Option<ChildStdin>>,
 }
 
+/// An AppContainer child (Windows): stdio parent ends converted to the
+/// async pump shapes; the `Spawned` owns the Job Object, so dropping it
+/// (or `terminate`) stops the tree.
+#[cfg(windows)]
+struct ContainerIo {
+    spawned: Mutex<Option<stark_sandbox::appcontainer::Spawned>>,
+    stdin: AsyncMutex<Option<tokio::fs::File>>,
+}
+
 struct PtyIo {
     child: Mutex<Option<Box<dyn PtyChild + Send>>>,
     writer: Mutex<Option<Box<dyn Write + Send>>>,
@@ -85,7 +94,18 @@ struct PtyIo {
 enum ProcessIo {
     Pipes(Box<PipesIo>),
     Pty(Box<PtyIo>),
+    #[cfg(windows)]
+    Container(Box<ContainerIo>),
 }
+
+type SpawnIoResult = Result<
+    (
+        ProcessIo,
+        u32,
+        Option<stark_sandbox::process_tree::ProcessTree>,
+    ),
+    String,
+>;
 
 struct ManagedProcess {
     id: i32,
@@ -122,6 +142,17 @@ impl ManagedProcess {
                     Some(child) => child
                         .try_wait()
                         .map(|status| status.map(|status| Some(status.exit_code() as i32)))
+                        .map_err(|error| format!("failed to poll process: {error}")),
+                    None => Ok(Some(None)),
+                }
+            }
+            #[cfg(windows)]
+            ProcessIo::Container(process) => {
+                let spawned = process.spawned.lock().unwrap();
+                match spawned.as_ref() {
+                    Some(spawned) => spawned
+                        .try_wait()
+                        .map(|code| code.map(|code| Some(code as i32)))
                         .map_err(|error| format!("failed to poll process: {error}")),
                     None => Ok(Some(None)),
                 }
@@ -199,6 +230,15 @@ impl ManagedProcess {
                     && !matches!(*self.status.lock().unwrap(), ProcessStatus::Exited(_))
                 {
                     let _ = child.kill();
+                }
+            }
+            #[cfg(windows)]
+            ProcessIo::Container(process) => {
+                let spawned = process.spawned.lock().unwrap();
+                if let Some(spawned) = spawned.as_ref()
+                    && !matches!(*self.status.lock().unwrap(), ProcessStatus::Exited(_))
+                {
+                    let _ = spawned.terminate();
                 }
             }
         }
@@ -305,7 +345,6 @@ impl ProcessManager {
         name: Option<String>,
         tty: bool,
     ) -> Result<SpawnedProcess, String> {
-        stark_sandbox::ensure_enforced(workdir)?;
         if self.by_id.len() >= MAX_PROCESSES {
             return Err(format!(
                 "unified exec process limit reached ({MAX_PROCESSES}). List jobs, read their logs, then kill finished ones before starting another."
@@ -316,9 +355,27 @@ impl ProcessManager {
         let name = name.unwrap_or_else(|| format!("exec-{id}"));
         let output = Arc::new(Mutex::new(HeadTailBuffer::default()));
         let (io, pid, tree) = if tty {
+            stark_sandbox::ensure_enforced(workdir)?;
             self.spawn_pty(spec, workdir, owner, output.clone())?
         } else {
-            self.spawn_pipes(spec, workdir, owner, output.clone())?
+            #[cfg(windows)]
+            {
+                let profile = stark_sandbox::for_workspace(workdir);
+                if stark_sandbox::appcontainer::would_enforce(&profile)
+                    && let Some(result) =
+                        self.spawn_container(&profile, spec, workdir, owner, output.clone())
+                {
+                    result?
+                } else {
+                    stark_sandbox::ensure_enforced(workdir)?;
+                    self.spawn_pipes(spec, workdir, owner, output.clone())?
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                stark_sandbox::ensure_enforced(workdir)?;
+                self.spawn_pipes(spec, workdir, owner, output.clone())?
+            }
         };
         let io = Box::new(io);
         let managed = Arc::new(ManagedProcess {
@@ -339,6 +396,93 @@ impl ProcessManager {
         monitor(managed);
 
         Ok(SpawnedProcess { id, name, pid })
+    }
+
+    /// Launch through the Windows AppContainer when the profile would
+    /// enforce. `None` falls back to the tokio pipes path (profile off /
+    /// full access / preparation failure logged once per attempt).
+    #[cfg(windows)]
+    fn spawn_container(
+        &self,
+        profile: &stark_sandbox::SandboxProfile,
+        spec: &SpawnSpec,
+        workdir: &Path,
+        owner: &str,
+        output: Arc<Mutex<HeadTailBuffer>>,
+    ) -> Option<SpawnIoResult> {
+        use std::ffi::OsString;
+
+        let prepared = match stark_sandbox::appcontainer::Prepared::for_profile(profile) {
+            Ok(Some(prepared)) => prepared,
+            Ok(None) => return None,
+            Err(error) => {
+                tracing::warn!("AppContainer preparation unavailable, falling back: {error}");
+                return None;
+            }
+        };
+        let mut command = stark_sandbox::appcontainer::ContainerCommand::for_profile(
+            profile,
+            spec.program.clone(),
+            spec.args.iter().map(OsString::from).collect(),
+            workdir,
+        );
+        // Container children cannot write the parent TEMP (not granted):
+        // give them a workspace-local temp dir under the DACL grant.
+        let container_tmp = workdir.join(".deep_agents").join("sandbox-tmp");
+        let _ = std::fs::create_dir_all(&container_tmp);
+        command.env.push((
+            OsString::from("TEMP"),
+            container_tmp.as_os_str().to_os_string(),
+        ));
+        command.env.push((
+            OsString::from("TMP"),
+            container_tmp.as_os_str().to_os_string(),
+        ));
+        command.env.push((
+            OsString::from("STARK_WORKSPACE"),
+            workdir.as_os_str().to_os_string(),
+        ));
+        command
+            .env
+            .push((OsString::from("STARK_SESSION_ID"), OsString::from(owner)));
+        for (key, value) in &spec.env {
+            command
+                .env
+                .push((OsString::from(key), OsString::from(value)));
+        }
+        let mut spawned = match prepared.spawn(&command) {
+            Ok(spawned) => spawned,
+            Err(error) => {
+                tracing::warn!("AppContainer launch failed, falling back: {error}");
+                return None;
+            }
+        };
+        let pid = spawned.pid();
+        if let Some(stdout) = spawned.take_stdout() {
+            pump_blocking(
+                stdout,
+                output.clone(),
+                spec.sink.clone(),
+                spec.on_chunk.clone(),
+            );
+        }
+        if let Some(stderr) = spawned.take_stderr() {
+            pump_blocking(
+                stderr,
+                output.clone(),
+                spec.sink.clone(),
+                spec.on_chunk.clone(),
+            );
+        }
+        let stdin = spawned.take_stdin().map(tokio::fs::File::from_std);
+        Some(Ok((
+            ProcessIo::Container(Box::new(ContainerIo {
+                spawned: Mutex::new(Some(spawned)),
+                stdin: AsyncMutex::new(stdin),
+            })),
+            pid,
+            None,
+        )))
     }
 
     fn spawn_pipes(
@@ -785,6 +929,21 @@ impl ProcessManager {
                 tokio::task::spawn_blocking(move || process.write_pty(&input))
                     .await
                     .map_err(|error| format!("failed to join PTY write: {error}"))??;
+            }
+            #[cfg(windows)]
+            ProcessIo::Container(process) => {
+                let mut stdin = process.stdin.lock().await;
+                let Some(stdin) = stdin.as_mut() else {
+                    return Err(format!("process '{target}' has no stdin"));
+                };
+                stdin
+                    .write_all(input.as_bytes())
+                    .await
+                    .map_err(|error| format!("failed to write stdin: {error}"))?;
+                stdin
+                    .flush()
+                    .await
+                    .map_err(|error| format!("failed to flush stdin: {error}"))?;
             }
         }
         Ok(())

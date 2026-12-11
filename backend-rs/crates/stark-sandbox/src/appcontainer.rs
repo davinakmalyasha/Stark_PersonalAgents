@@ -56,10 +56,16 @@
 //!   with both network capability SIDs registered on the profile; the
 //!   per-launch `SECURITY_CAPABILITIES` list derived below is what actually
 //!   populates the child token.
+//! - Workspaces under the system temp directory are declined
+//!   (`Prepared::for_profile` returns `None`): their ancestors
+//!   (`%TEMP%` itself) deny container traversal, and granting traverse
+//!   ACEs there blocks inside `SetNamedSecurityInfoW` on real machines.
+//!   Callers fall back to the unenforced spawn; strict mode still
+//!   refuses (`ensure_enforceable` follows `would_enforce`).
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Once;
 
 use super::{SandboxMode, SandboxProfile};
@@ -141,13 +147,27 @@ pub fn derive(mode: SandboxMode, network: bool) -> Derivation {
     }
 }
 
+/// True when the workspace sits under the system temp directory
+/// (canonical-prefix comparison; uncanonicalizable paths are not temp).
+fn under_temp_dir(workspace: &Path) -> bool {
+    let (Ok(temp), Ok(ws)) = (
+        std::env::temp_dir().canonicalize(),
+        workspace.canonicalize(),
+    ) else {
+        return false;
+    };
+    ws.starts_with(&temp)
+}
+
 /// True when a profile would be confined by the direct AppContainer spawn
 /// path ([`Prepared::spawn`]). This is about backend *availability*; the
 /// profile-creation and DACL steps in `Prepared::for_profile` can still
 /// fail closed at spawn-preparation time. Note this does not claim the
 /// legacy `Command` hook enforces anything on Windows.
 pub fn would_enforce(profile: &SandboxProfile) -> bool {
-    enabled() && derive(profile.mode, profile.network).enforce
+    enabled()
+        && !under_temp_dir(&profile.workspace)
+        && derive(profile.mode, profile.network).enforce
 }
 
 /// Fail-closed gate for callers of the direct spawn path, mirroring
@@ -510,8 +530,24 @@ mod imp {
                 return Ok(());
             }
         }
+        grant_acl(
+            &canonical,
+            sid,
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE,
+            OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+        )?;
+        // NOTE: ancestor traverse ACEs were tried and removed —
+        // SetNamedSecurityInfoW on %TEMP% itself blocks indefinitely on
+        // this machine, and typical profile ancestors already grant
+        // Users traverse. A workspace under a non-traversable ancestor
+        // fails its children with access denied (documented limit).
+        let mut granted = GRANTED.lock().unwrap_or_else(|poison| poison.into_inner());
+        granted.get_or_insert_with(HashSet::new).insert(canonical);
+        Ok(())
+    }
 
-        let path = wide_os(canonical.as_os_str());
+    fn grant_acl(target: &Path, sid: &[u8], mask: u32, inheritance: u32) -> io::Result<()> {
+        let path = wide_os(target.as_os_str());
         let mut old_dacl: *mut ACL = ptr::null_mut();
         let mut security_descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
         // SAFETY: path is NUL-terminated; the returned descriptor owns the
@@ -533,9 +569,9 @@ mod imp {
         }
 
         let explicit = EXPLICIT_ACCESS_W {
-            grfAccessPermissions: FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE,
+            grfAccessPermissions: mask,
             grfAccessMode: SET_ACCESS,
-            grfInheritance: OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+            grfInheritance: inheritance,
             Trustee: TRUSTEE_W {
                 pMultipleTrustee: ptr::null_mut(),
                 MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
@@ -575,8 +611,6 @@ mod imp {
             return Err(io::Error::from_raw_os_error(error as i32));
         }
 
-        let mut granted = GRANTED.lock().unwrap_or_else(|poison| poison.into_inner());
-        granted.get_or_insert_with(HashSet::new).insert(canonical);
         Ok(())
     }
 
@@ -624,7 +658,10 @@ mod imp {
         /// the profile asks for full access. Profile/DACL failures are
         /// errors: an opted-in sandbox must not silently degrade.
         pub fn for_profile(profile: &SandboxProfile) -> io::Result<Option<Self>> {
-            if !super::enabled() || profile.mode == SandboxMode::DangerFullAccess {
+            if !super::enabled()
+                || profile.mode == SandboxMode::DangerFullAccess
+                || super::under_temp_dir(&profile.workspace)
+            {
                 return Ok(None);
             }
             let derivation = super::derive(profile.mode, profile.network);
@@ -840,6 +877,29 @@ mod imp {
             }
         }
 
+        /// Poll for exit without blocking: `Ok(None)` while still running.
+        pub fn try_wait(&self) -> io::Result<Option<u32>> {
+            // SAFETY: process is a live owned handle.
+            let waited = unsafe { WaitForSingleObject(self.process.as_raw_handle() as HANDLE, 0) };
+            if waited == WAIT_OBJECT_0 {
+                let mut code: u32 = 0;
+                // SAFETY: code outlives the call.
+                let ok = unsafe {
+                    GetExitCodeProcess(self.process.as_raw_handle() as HANDLE, &mut code)
+                };
+                if ok == 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(Some(code))
+                }
+            } else if waited == 0x0000_0102 {
+                // WAIT_TIMEOUT: still running.
+                Ok(None)
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        }
+
         /// Terminate the whole job (or just the process if no job is held).
         pub fn terminate(&self) -> io::Result<()> {
             if let Some(job) = &self.job {
@@ -997,9 +1057,12 @@ mod tests {
     fn appcontainer_spawns_a_trivial_command() {
         use std::io::Read;
 
-        // A dedicated directory: workspace-write grants it a container ACE.
-        let dir =
-            std::env::temp_dir().join(format!("stark-appcontainer-test-{}", std::process::id()));
+        // A dedicated directory under the crate target dir (never %TEMP%:
+        // temp workspaces are declined by for_profile). Workspace-write
+        // grants it a container ACE.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("stark-appcontainer-test-{}", std::process::id()));
         if std::fs::create_dir_all(&dir).is_err() {
             eprintln!("skipping AppContainer spawn test: cannot create temp workspace");
             return;

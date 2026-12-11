@@ -806,6 +806,51 @@ mod tests {
         assert!(metadata["shellID"].as_str().unwrap().starts_with("sh_"));
     }
 
+    // Non-Temp workspace: exercises the Windows AppContainer spawn path
+    // (ContainerIo try_wait/kill/pumps). Temp workspaces decline the
+    // container (see stark-sandbox appcontainer docs) and use pipes.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn shell_runs_and_cancels_in_appcontainer_workspace() {
+        use tokio_util::sync::CancellationToken;
+
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("stark-ds-ac-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cleanup = |dir: &std::path::Path| {
+            let _ = std::fs::remove_dir_all(dir);
+        };
+        if !stark_sandbox::appcontainer::would_enforce(
+            &stark_sandbox::for_workspace(&dir),
+        ) {
+            eprintln!("skipping AppContainer shell test: backend unavailable");
+            cleanup(&dir);
+            return;
+        }
+
+        let ctx = context(&dir);
+        let out = shell(&ctx, &json!({"command": "echo stark-ac-ok"})).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("stark-ac-ok"), "{}", out.content);
+        assert_eq!(out.metadata.clone().unwrap()["exitCode"], 0);
+
+        let cancel = CancellationToken::new();
+        let ctx = context(&dir).with_cancel(cancel.clone());
+        let task = tokio::spawn(async move {
+            shell(&ctx, &json!({"command": "sleep 30"})).await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+        cancel.cancel();
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(15), task)
+            .await
+            .expect("cancelled container shell must return promptly")
+            .expect("shell task");
+        assert!(outcome.is_error, "{}", outcome.content);
+        assert_eq!(outcome.class, Some(ToolErrorClass::Cancelled));
+        cleanup(&dir);
+    }
+
     #[tokio::test]
     async fn shell_nonzero_exit_is_notice_not_tool_failure() {
         let dir = tempfile::tempdir().unwrap();

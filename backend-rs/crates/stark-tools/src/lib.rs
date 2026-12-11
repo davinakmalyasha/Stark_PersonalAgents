@@ -45,12 +45,16 @@ pub use checkpoint::{Checkpoint, RestoreReport, SnapshotGroup};
 pub use codemode::catalog::{CatalogItem as CodeModeCatalogItem, Summary as CodeModeSummary};
 pub use codemode::instructions as codemode_instructions;
 pub use codemode::worker::{WorkerManager, runtime_status as code_mode_runtime_status};
+pub use codemode::jobs::{
+    JobInfo as CodeModeJobInfo, JobNotice,
+    acknowledge_notice as acknowledge_code_mode_notice,
+    recover_notices as recover_code_mode_notices,
+    recover_resumable_jobs as recover_resumable_code_mode_jobs,
+};
+pub use codemode::worker::suspend_code_mode_jobs;
 pub use codemode::{
     execute_description as code_mode_execute_description,
-    jobs::{
-        JobNotice, acknowledge_notice as acknowledge_code_mode_notice,
-        recover_notices as recover_code_mode_notices,
-    },
+    resume_and_finish_code_mode_job as resume_code_mode_job_and_finish, resume_code_mode_job,
 };
 pub use docs::preview_document;
 pub use images::{InlineImage, collect_inline_images, is_image_mime, mime_for_ext};
@@ -3154,6 +3158,60 @@ There is no \"read\" tool"
     }
 
     #[tokio::test]
+    async fn suspended_background_job_resumes_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "resume me").unwrap();
+        let manager = crate::WorkerManager::for_chat(dir.path(), "policy-test");
+        let worker_manager = manager.clone();
+        let ctx = coding(dir.path()).with_worker_manager(manager);
+        let outcome = dispatch(
+            "execute",
+            &json!({
+                "background": true,
+                "code": "let x = 0; while (x < 400) { await tools.read({ file_path: 'a.txt' }); x++; } return String(x);"
+            }),
+            &ctx,
+        )
+        .await;
+        assert!(!outcome.is_error, "{}", outcome.content);
+        let run_id = outcome.metadata.as_ref().unwrap()["jobID"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Hand off. A single upstream suspend attempt fails while a host
+        // call is in flight, so the test retries until one lands between
+        // calls (production shutdown gets exactly one attempt per run).
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let mut saved = 0;
+        for _attempt in 0..3 {
+            saved = crate::suspend_code_mode_jobs(dir.path()).await;
+            if saved == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(saved, 1, "one run suspended");
+
+        let resumable = crate::recover_resumable_code_mode_jobs(dir.path());
+        assert_eq!(resumable.len(), 1);
+        assert_eq!(resumable[0].id, run_id);
+        assert!(resumable[0].snapshot);
+        assert!(resumable[0].full);
+        assert!(crate::recover_code_mode_notices(dir.path()).is_empty());
+
+        let notice = crate::resume_code_mode_job_and_finish(dir.path(), &resumable[0])
+            .await
+            .expect("resume")
+            .expect("completion notice");
+        assert!(notice.contains("400"), "{notice}");
+        // Snapshot spent and job row settled on resume.
+        assert!(crate::recover_resumable_code_mode_jobs(dir.path()).is_empty());
+        // Kill the shared worker so it cannot hold the test harness pipe.
+        worker_manager.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn background_job_results_are_truncated_and_delivered_once() {
         use std::sync::Mutex;
 
@@ -3222,7 +3280,7 @@ There is no \"read\" tool"
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut buffer = [0u8; 1024];
             let _ = socket.read(&mut buffer).await;
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             let _ = socket
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
                 .await;

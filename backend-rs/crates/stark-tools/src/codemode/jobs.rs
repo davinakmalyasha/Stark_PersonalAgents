@@ -9,9 +9,11 @@
 //! `<background-result kind="codemode" ...>` message through the run's
 //! background hook.
 //!
-//! OpenCode does **not** resume Code Mode programs after a server restart: a
-//! running job becomes `Interrupted by server restart.` and the session turn
-//! resumes. We persist enough to deliver that notice exactly once.
+//! A running job whose handoff suspended it carries a snapshot
+//! (`snapshots.rs`): the next server resumes it and delivers the real
+//! result. A running job with no snapshot becomes
+//! `Interrupted by server restart.` We persist enough to deliver that
+//! notice exactly once.
 //!
 //! MIT attribution: job shape and notice text © OpenCode authors (MIT).
 
@@ -53,6 +55,53 @@ pub struct JobInfo {
     pub error: Option<String>,
     pub started_at_ms: u64,
     pub completed_at_ms: Option<u64>,
+    /// Session working directory the script ran in (resume context).
+    pub cwd: String,
+    pub scope: String,
+    pub access: String,
+    /// Chat mode at launch (`build`/`plan`).
+    pub mode: String,
+    /// Launched under full Code Mode (the only mode a handoff saves).
+    pub full: bool,
+    pub allowed_tools: Option<Vec<String>>,
+    pub mcp_servers: Option<Vec<String>>,
+    /// A handoff saved this run's snapshot; the next server resumes it.
+    pub snapshot: bool,
+}
+
+impl Default for JobInfo {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            chat_id: String::new(),
+            status: JobStatus::Running,
+            output: None,
+            error: None,
+            started_at_ms: 0,
+            completed_at_ms: None,
+            cwd: String::new(),
+            scope: String::new(),
+            access: String::new(),
+            mode: String::new(),
+            full: false,
+            allowed_tools: None,
+            mcp_servers: None,
+            snapshot: false,
+        }
+    }
+}
+
+/// Launch context persisted beside a job so a restart can rebuild the tool
+/// context a resumed run executes under.
+#[derive(Debug, Clone, Default)]
+pub struct JobMeta {
+    pub cwd: String,
+    pub scope: String,
+    pub access: String,
+    pub mode: String,
+    pub full: bool,
+    pub allowed_tools: Option<Vec<String>>,
+    pub mcp_servers: Option<Vec<String>>,
 }
 
 /// A restart notice owed to a chat. OpenCode's `SessionRestart` delivers these
@@ -172,23 +221,103 @@ fn write_job(
     started_at_ms: u64,
     completed_at_ms: Option<u64>,
     delivered: bool,
+    meta: Option<&JobInfo>,
 ) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    let mut value = json!({
+        "status": status.as_str(),
+        "chat_id": chat_id,
+        "output": output,
+        "error": error,
+        "started_at_ms": started_at_ms,
+        "completed_at_ms": completed_at_ms,
+        "notice_delivered": delivered,
+    });
+    if let Some(info) = meta {
+        let object = value.as_object_mut().expect("job object");
+        if !info.cwd.is_empty() {
+            object.insert("cwd".to_string(), json!(info.cwd));
+        }
+        if !info.scope.is_empty() {
+            object.insert("scope".to_string(), json!(info.scope));
+        }
+        if !info.access.is_empty() {
+            object.insert("access".to_string(), json!(info.access));
+        }
+        if !info.mode.is_empty() {
+            object.insert("mode".to_string(), json!(info.mode));
+        }
+        if info.full {
+            object.insert("full".to_string(), json!(true));
+        }
+        if let Some(tools) = &info.allowed_tools {
+            object.insert("allowed_tools".to_string(), json!(tools));
+        }
+        if let Some(servers) = &info.mcp_servers {
+            object.insert("mcp_servers".to_string(), json!(servers));
+        }
+        if info.snapshot {
+            object.insert("snapshot".to_string(), json!(true));
+        }
+    }
     let _ = std::fs::write(
         path,
-        serde_json::to_string_pretty(&json!({
-            "status": status.as_str(),
-            "chat_id": chat_id,
-            "output": output,
-            "error": error,
-            "started_at_ms": started_at_ms,
-            "completed_at_ms": completed_at_ms,
-            "notice_delivered": delivered,
-        }))
-        .unwrap_or_default(),
+        serde_json::to_string_pretty(&value).unwrap_or_default(),
     );
+}
+
+fn job_info_from(id: &str, stored: &Value) -> JobInfo {
+    let status = match stored.get("status").and_then(Value::as_str) {
+        Some("running") => JobStatus::Running,
+        Some("completed") => JobStatus::Completed,
+        Some("error") => JobStatus::Error,
+        Some("cancelled") => JobStatus::Cancelled,
+        _ => JobStatus::Cancelled,
+    };
+    let strings = |key: &str| {
+        stored
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let string_list = |key: &str| {
+        stored.get(key).and_then(Value::as_array).map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+    };
+    JobInfo {
+        id: id.to_string(),
+        chat_id: strings("chat_id"),
+        status,
+        output: stored
+            .get("output")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        error: stored
+            .get("error")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        started_at_ms: stored.get("started_at_ms").and_then(Value::as_u64).unwrap_or(0),
+        completed_at_ms: stored.get("completed_at_ms").and_then(Value::as_u64),
+        cwd: strings("cwd"),
+        scope: strings("scope"),
+        access: strings("access"),
+        mode: strings("mode"),
+        full: stored.get("full").and_then(Value::as_bool).unwrap_or(false),
+        allowed_tools: string_list("allowed_tools"),
+        mcp_servers: string_list("mcp_servers"),
+        snapshot: stored
+            .get("snapshot")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -224,6 +353,11 @@ impl JobManager {
     }
 
     pub fn start(&self, id: &str, chat_id: &str) {
+        self.start_with_meta(id, chat_id, JobMeta::default());
+    }
+
+    /// Starts (or restarts) a job with its launch context.
+    pub fn start_with_meta(&self, id: &str, chat_id: &str, meta: JobMeta) {
         let now = now_ms();
         let mut jobs = self.jobs.lock().unwrap();
         jobs.insert(
@@ -237,12 +371,62 @@ impl JobManager {
                     error: None,
                     started_at_ms: now,
                     completed_at_ms: None,
+                    cwd: meta.cwd,
+                    scope: meta.scope,
+                    access: meta.access,
+                    mode: meta.mode,
+                    full: meta.full,
+                    allowed_tools: meta.allowed_tools,
+                    mcp_servers: meta.mcp_servers,
+                    snapshot: false,
                 },
                 delivered: false,
             },
         );
         drop(jobs);
         self.persist(id);
+    }
+
+    /// Starts a job only when no row exists yet (foreground runs that may
+    /// be adopted into the background keep their original start).
+    pub fn start_if_absent(&self, id: &str, chat_id: &str, meta: JobMeta) {
+        if self.get(id).is_none() {
+            self.start_with_meta(id, chat_id, meta);
+        }
+    }
+
+    /// Records that a handoff saved this run's snapshot.
+    pub fn mark_snapshot_saved(&self, id: &str) {
+        {
+            let mut jobs = self.jobs.lock().unwrap();
+            if let Some(stored) = jobs.get_mut(id) {
+                stored.info.snapshot = true;
+            }
+        }
+        self.persist(id);
+        if self.get(id).is_none() {
+            // Row only on disk (fresh manager): patch the file directly.
+            let path = job_file(&self.harness_root, id);
+            if let Ok(raw) = std::fs::read_to_string(&path)
+                && let Ok(mut stored) = serde_json::from_str::<Value>(&raw)
+                && let Some(object) = stored.as_object_mut()
+            {
+                object.insert("snapshot".to_string(), json!(true));
+                let _ = std::fs::write(path, stored.to_string());
+            }
+        }
+    }
+
+    /// All running jobs known to this manager (in-memory view).
+    #[allow(dead_code)]
+    pub fn running(&self) -> Vec<JobInfo> {
+        self.jobs
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|stored| stored.info.status == JobStatus::Running)
+            .map(|stored| stored.info.clone())
+            .collect()
     }
 
     pub fn finish(
@@ -302,6 +486,7 @@ impl JobManager {
             stored.info.started_at_ms,
             stored.info.completed_at_ms,
             stored.delivered,
+            Some(&stored.info),
         );
     }
 }
@@ -312,13 +497,62 @@ pub fn acknowledge_notice(harness_root: &Path, id: &str) {
     let _ = std::fs::remove_file(job_file(harness_root, id));
 }
 
-/// Scans persisted Code Mode jobs at server boot. Running jobs become
-/// `Interrupted by server restart.` (OpenCode never resumes the program);
-/// finished jobs whose notice never reached the session are returned too.
-/// A row stays on disk until the server acknowledges delivery, so a crash
-/// between recovery and delivery produces the notice again rather than losing
-/// it.
+/// Scans persisted Code Mode jobs at server boot. Running jobs with a
+/// saved snapshot are resumed by the caller (`recover_resumable_jobs`);
+/// other running jobs become `Interrupted by server restart.`; finished
+/// jobs whose notice never reached the session are returned too. A row
+/// stays on disk until the server acknowledges delivery, so a crash
+/// between recovery and delivery produces the notice again rather than
+/// losing it.
 pub fn recover_notices(harness_root: &Path) -> Vec<JobNotice> {
+    let mut notices = Vec::new();
+    for (id, stored) in persisted_jobs(harness_root) {
+        if stored_delivered(&stored) {
+            // No row should carry this bit now, but a pre-ack build may have
+            // left one. It has already been delivered, so remove it.
+            let _ = std::fs::remove_file(job_file(harness_root, &id));
+            continue;
+        }
+        let info = job_info_from(&id, &stored);
+        if info.chat_id.is_empty() {
+            continue;
+        }
+        if info.status == JobStatus::Running && info.snapshot {
+            continue;
+        }
+        notices.push(JobNotice {
+            job_id: id,
+            chat_id: info.chat_id.clone(),
+            message: completion_message(&info),
+        });
+    }
+    notices
+}
+
+/// Running jobs whose handoff saved a snapshot: the next server resumes
+/// them instead of delivering an interrupted notice.
+pub fn recover_resumable_jobs(harness_root: &Path) -> Vec<JobInfo> {
+    persisted_jobs(harness_root)
+        .into_iter()
+        .filter_map(|(id, stored)| {
+            if stored_delivered(&stored) {
+                return None;
+            }
+            let info = job_info_from(&id, &stored);
+            (info.status == JobStatus::Running && info.snapshot && !info.chat_id.is_empty())
+                .then_some(info)
+        })
+        .collect()
+}
+
+fn stored_delivered(stored: &Value) -> bool {
+    stored
+        .get("notice_delivered")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn persisted_jobs(harness_root: &Path) -> Vec<(String, Value)> {
     let dir = snapshot_dir(harness_root);
     let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
         .into_iter()
@@ -328,7 +562,7 @@ pub fn recover_notices(harness_root: &Path) -> Vec<JobNotice> {
         .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
         .collect();
     paths.sort();
-    let mut notices = Vec::new();
+    let mut jobs = Vec::new();
     for path in paths {
         let Ok(raw) = std::fs::read_to_string(&path) else {
             continue;
@@ -341,55 +575,11 @@ pub fn recover_notices(harness_root: &Path) -> Vec<JobNotice> {
             .and_then(|stem| stem.to_str())
             .unwrap_or("")
             .to_string();
-        if id.is_empty() {
-            continue;
+        if !id.is_empty() {
+            jobs.push((id, stored));
         }
-        let chat_id = stored
-            .get("chat_id")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        if chat_id.is_empty() {
-            continue;
-        }
-        let delivered = stored
-            .get("notice_delivered")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if delivered {
-            // No row should carry this bit now, but a pre-ack build may have
-            // left one. It has already been delivered, so remove it.
-            let _ = std::fs::remove_file(&path);
-            continue;
-        }
-        let status = match stored.get("status").and_then(Value::as_str) {
-            Some("running") => JobStatus::Running,
-            Some("completed") => JobStatus::Completed,
-            Some("error") => JobStatus::Error,
-            Some("cancelled") => JobStatus::Cancelled,
-            _ => JobStatus::Cancelled,
-        };
-        let output = stored.get("output").and_then(Value::as_str);
-        let error = stored.get("error").and_then(Value::as_str);
-        let info = JobInfo {
-            id: id.clone(),
-            chat_id: chat_id.clone(),
-            status: status.clone(),
-            output: output.map(str::to_string),
-            error: error.map(str::to_string),
-            started_at_ms: stored
-                .get("started_at_ms")
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
-            completed_at_ms: stored.get("completed_at_ms").and_then(Value::as_u64),
-        };
-        notices.push(JobNotice {
-            job_id: id,
-            chat_id,
-            message: completion_message(&info),
-        });
     }
-    notices
+    jobs
 }
 
 /// OpenCode `Identifier.create(false)`: 12 lowercase hex characters encoding
@@ -443,6 +633,7 @@ mod tests {
             1,
             None,
             false,
+            None,
         );
         let notices = recover_notices(dir.path());
         assert_eq!(notices.len(), 1);
@@ -495,6 +686,41 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_running_job_resumes_instead_of_interrupted_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut info = JobInfo {
+            id: "cm_resume".to_string(),
+            chat_id: "chat-9".to_string(),
+            status: JobStatus::Running,
+            started_at_ms: 1,
+            cwd: dir.path().to_string_lossy().to_string(),
+            scope: "developer".to_string(),
+            full: true,
+            snapshot: true,
+            ..JobInfo::default()
+        };
+        info.id = "cm_resume".to_string();
+        write_job(
+            &job_file(dir.path(), "cm_resume"),
+            &info.status,
+            &info.chat_id,
+            None,
+            None,
+            1,
+            None,
+            false,
+            Some(&info),
+        );
+        assert!(recover_notices(dir.path()).is_empty());
+        let resumable = recover_resumable_jobs(dir.path());
+        assert_eq!(resumable.len(), 1);
+        assert_eq!(resumable[0].id, "cm_resume");
+        assert_eq!(resumable[0].scope, "developer");
+        assert!(resumable[0].full);
+        assert!(resumable[0].snapshot);
+    }
+
+    #[test]
     fn restart_completed_script_reports_its_result_once() {
         let dir = tempfile::tempdir().unwrap();
         let path = job_file(dir.path(), "cm_done");
@@ -507,6 +733,7 @@ mod tests {
             1,
             Some(2),
             false,
+            None,
         );
         let notices = recover_notices(dir.path());
         assert_eq!(notices.len(), 1);

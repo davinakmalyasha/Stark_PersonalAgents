@@ -21,6 +21,7 @@ pub mod input_blocks;
 pub mod instructions;
 pub mod jobs;
 pub mod schema;
+pub mod snapshots;
 pub mod tool_output;
 pub mod worker;
 
@@ -101,6 +102,9 @@ pub fn tool_defs_for_context(ctx: &ToolContext) -> Vec<WorkerToolDef> {
             description,
             input_schema,
             freeform: is_freeform(name),
+            // Upstream registers `read` idempotent in its full variant;
+            // a suspend mid-read aborts and replays it on resume.
+            idempotent: name == "read",
         });
     }
     // Deterministic runtime identity: the worker caches runtimes by this list.
@@ -343,6 +347,7 @@ pub async fn handle(ctx: &ToolContext, args: &Value) -> ToolOutcome {
                 worker::WorkerExecuteResult {
                     text: message,
                     error: true,
+                    suspended: false,
                     tool_calls: Vec::new(),
                     files: Vec::new(),
                 },
@@ -405,9 +410,17 @@ pub async fn handle(ctx: &ToolContext, args: &Value) -> ToolOutcome {
     let mut script_ctx = ctx.clone().with_in_program(true);
     script_ctx.cancel = script_cancel.clone();
 
+    // Full-mode scripts are jobs from the start (upstream launches every
+    // full script as a job): a handoff suspends them and the next server
+    // resumes from the snapshot. Plain-mode runs are never jobs.
+    let job_manager = jobs::JobManager::for_root(&ctx.harness_root);
+    let meta = job_meta(ctx, full);
+    if full {
+        job_manager.start_if_absent(&run_id, &ctx.chat_id, meta.clone());
+    }
+
     if background {
-        let job_manager = jobs::JobManager::for_root(&ctx.harness_root);
-        job_manager.start(&run_id, &ctx.chat_id);
+        job_manager.start_if_absent(&run_id, &ctx.chat_id, meta);
         let join = spawn_execute(
             manager.clone(),
             inner.clone(),
@@ -448,8 +461,22 @@ pub async fn handle(ctx: &ToolContext, args: &Value) -> ToolOutcome {
         }
     };
     match completed {
-        Some(Ok(Ok(result))) => result_outcome(result, &ctx.harness_root),
+        Some(Ok(Ok(result))) => {
+            if full && !result.suspended {
+                finish_foreground_job(&job_manager, &run_id, &result);
+            }
+            result_outcome(result, &ctx.harness_root)
+        }
         Some(Ok(Err(error))) => {
+            if full {
+                job_manager.finish(
+                    &run_id,
+                    jobs::JobStatus::Error,
+                    None,
+                    Some(error.clone()),
+                );
+                job_manager.mark_delivered(&run_id);
+            }
             if error == "CANCELLED" {
                 manager.forget(&run_id).await;
                 return crate::cancelled_outcome(EXECUTE_TOOL);
@@ -465,6 +492,15 @@ pub async fn handle(ctx: &ToolContext, args: &Value) -> ToolOutcome {
         ),
         None => {
             if ctx.cancel.is_cancelled() {
+                if full {
+                    job_manager.finish(
+                        &run_id,
+                        jobs::JobStatus::Cancelled,
+                        None,
+                        Some("cancelled".to_string()),
+                    );
+                    job_manager.mark_delivered(&run_id);
+                }
                 script_cancel.cancel();
                 manager.cancel(&run_id).await;
                 return crate::cancelled_outcome(EXECUTE_TOOL);
@@ -472,8 +508,7 @@ pub async fn handle(ctx: &ToolContext, args: &Value) -> ToolOutcome {
             // Foreground timed out: adopt the still-running execution instead
             // of starting a second one (OpenCode: it is never stopped). The
             // script keeps its own token, so a later Stop cannot kill it.
-            let job_manager = jobs::JobManager::for_root(&ctx.harness_root);
-            job_manager.start(&run_id, &ctx.chat_id);
+            job_manager.start_if_absent(&run_id, &ctx.chat_id, meta);
             spawn_background_join(
                 join,
                 job_manager,
@@ -529,6 +564,10 @@ fn finish_background(
     result: Result<worker::WorkerExecuteResult, String>,
     hook: Option<&crate::BackgroundHook>,
 ) {
+    // A suspended run keeps its job row: the snapshot owns its result now.
+    if matches!(&result, Ok(result) if result.suspended) {
+        return;
+    }
     match result {
         Ok(result) => {
             // OpenCode `CodeModeJob` truncates the job text before it stores
@@ -561,6 +600,172 @@ fn finish_background(
 
 fn background_outcome(run_id: &str, text: String) -> ToolOutcome {
     ToolOutcome::ok(text).with_metadata(json!({"jobID": run_id}))
+}
+
+fn job_meta(ctx: &ToolContext, full: bool) -> jobs::JobMeta {
+    let names = |set: &Option<Arc<std::collections::HashSet<String>>>| {
+        set.as_ref().map(|set| {
+            let mut names: Vec<String> = set.iter().cloned().collect();
+            names.sort();
+            names
+        })
+    };
+    jobs::JobMeta {
+        cwd: ctx.current_dir().to_string_lossy().to_string(),
+        scope: ctx.scope.clone(),
+        access: ctx.access.clone(),
+        mode: ctx.mode.clone(),
+        full,
+        allowed_tools: names(&ctx.allowed_tools),
+        mcp_servers: names(&ctx.mcp_servers),
+    }
+}
+
+fn finish_foreground_job(
+    job_manager: &Arc<jobs::JobManager>,
+    run_id: &str,
+    result: &worker::WorkerExecuteResult,
+) {
+    let status = if result.error {
+        jobs::JobStatus::Error
+    } else {
+        jobs::JobStatus::Completed
+    };
+    job_manager.finish(run_id, status, Some(result.text.clone()), None);
+    job_manager.mark_delivered(run_id);
+}
+
+/// Resumes one suspended background job after a server restart (upstream
+/// `waitSaved`): rebuilds the run's tool context from its persisted launch
+/// meta, refuses snapshots from another worker build, and continues the
+/// program from the saved state. The snapshot is spent on resume.
+pub async fn resume_code_mode_job(
+    harness_root: &std::path::Path,
+    job: &jobs::JobInfo,
+) -> Result<worker::WorkerExecuteResult, String> {
+    let Some(saved) = snapshots::read(harness_root, &job.id) else {
+        return Err(snapshots::lost_text(&job.id));
+    };
+    if saved.header.fingerprint != worker::worker_fingerprint(harness_root) {
+        snapshots::remove(harness_root, &job.id);
+        return Err(snapshots::lost_text(&job.id));
+    }
+    let state = &saved.header.state;
+    let suspended = worker::SuspendedRun {
+        state_base64: {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD.encode(&saved.bytes)
+        },
+        rows: state
+            .get("toolCalls")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+        files: state
+            .get("files")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+        call_seq: state.get("callSeq").and_then(Value::as_u64).unwrap_or(0),
+    };
+    let workspace = if job.cwd.is_empty() {
+        harness_root.to_path_buf()
+    } else {
+        std::path::PathBuf::from(&job.cwd)
+    };
+    let mut ctx = ToolContext::new(
+        workspace,
+        job.chat_id.clone(),
+        Arc::new(crate::QuestionBroker::new()),
+    )
+    .with_harness_root(harness_root.to_path_buf())
+    .with_scope(if job.scope.is_empty() {
+        "developer".to_string()
+    } else {
+        job.scope.clone()
+    })
+    .with_access(if job.access.is_empty() { "write" } else { &job.access })
+    .with_mode(if job.mode.is_empty() {
+        "build".to_string()
+    } else {
+        job.mode.clone()
+    })
+    .with_allowed_tools(job.allowed_tools.clone())
+    .with_mcp_servers(job.mcp_servers.clone())
+    .with_codemode(
+        crate::Mode {
+            full: job.full,
+            agents: false,
+            repl: false,
+            subagent: false,
+        },
+        true,
+    )
+    .with_in_program(true);
+    let manager = WorkerManager::for_chat(harness_root, &job.chat_id);
+    ctx = ctx.with_worker_manager(manager.clone());
+    let defs = Arc::new(tool_defs_for_context(&ctx));
+    manager.initialize(&defs).await?;
+    let inner = manager.prepare().await?;
+    let result = manager
+        .resume_on(inner, &job.id, &ctx, &suspended, &defs)
+        .await;
+    // The snapshot is spent once resumed, whatever the outcome.
+    snapshots::remove(harness_root, &job.id);
+    result
+}
+
+/// Resumes a suspended job and settles its durable row (upstream
+/// `waitSaved` + `completeBackground`): `Ok(Some(notice))` carries the
+/// completion message to deliver, `Ok(None)` means the run suspended again
+/// and stays running, `Err(notice)` means the snapshot was lost or foreign
+/// and the row was finished with the `lost` error (notice attached).
+pub async fn resume_and_finish_code_mode_job(
+    harness_root: &std::path::Path,
+    job: &jobs::JobInfo,
+) -> Result<Option<String>, String> {
+    let job_manager = jobs::JobManager::for_root(harness_root);
+    let result = match resume_code_mode_job(harness_root, job).await {
+        Ok(result) => result,
+        Err(error) => {
+            job_manager.finish(
+                &job.id,
+                jobs::JobStatus::Error,
+                None,
+                Some(error.clone()),
+            );
+            let finished = job_manager.get(&job.id).unwrap_or_else(|| {
+                jobs::JobInfo {
+                    id: job.id.clone(),
+                    chat_id: job.chat_id.clone(),
+                    status: jobs::JobStatus::Error,
+                    error: Some(error.clone()),
+                    ..jobs::JobInfo::default()
+                }
+            });
+            return Err(jobs::completion_message(&finished));
+        }
+    };
+    if result.suspended {
+        return Ok(None);
+    }
+    let truncated = tool_output::truncate(
+        &result.text,
+        &tool_output::directory(harness_root),
+    );
+    let status = if result.error {
+        jobs::JobStatus::Error
+    } else {
+        jobs::JobStatus::Completed
+    };
+    let (output, error) = if result.error {
+        (None, Some(truncated.text))
+    } else {
+        (Some(truncated.text), None)
+    };
+    job_manager.finish(&job.id, status, output, error);
+    let finished = job_manager.get(&job.id);
+    Ok(finished.as_ref().map(jobs::completion_message))
 }
 
 /// OpenCode returns program failures as normal tool results with

@@ -4,6 +4,14 @@
  * Port of `packages/core/src/codemode/fetch.ts` (MIT, OpenCode authors). The
  * permission service and `opencode://` API become a host RPC; the request
  * itself runs in the Bun sidecar with the real `Response` object.
+ *
+ * DIVERGES FROM vendor/opencode (packages/core/src/codemode/fetch.ts):
+ * upstream registers fetch via `Host.fn` with an idempotent GET/HEAD
+ * predicate (psychoscript 0.15), so a handoff suspend during a slow GET
+ * aborts and replays it on resume. The worker pins psychoscript 0.2.1,
+ * whose `Host.fn` idempotent flag is a static boolean, so fetch stays
+ * `Extension.async` and a suspend during fetch fails (the run ends
+ * interrupted at the restart). Pinned by a worker test.
  */
 import { Effect } from "effect"
 import { Extension } from "@opencode/codemode"

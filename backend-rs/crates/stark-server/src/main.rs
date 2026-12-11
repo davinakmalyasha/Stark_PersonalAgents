@@ -1163,6 +1163,13 @@ async fn main() -> anyhow::Result<()> {
     let signal_task = tokio::spawn(async move {
         shutdown_signal().await;
         tracing::info!("shutdown signal received");
+        // Handoff first: suspend live full-mode Code Mode jobs so the next
+        // server resumes them from their snapshots (upstream suspendAll).
+        let suspended =
+            stark_tools::suspend_code_mode_jobs(&signal_state.harness_root).await;
+        if suspended > 0 {
+            tracing::info!("shutdown: suspended {suspended} Code Mode run(s) for resume");
+        }
         signal_shutdown.cancel();
         let runs = signal_state.runs.cancel_all();
         let children = stark_core::cancel_all_child_runs();
@@ -2303,51 +2310,79 @@ fn job_hook(state: ServerState, target: RunTarget) -> stark_core::JobDoneHook {
     })
 }
 
-/// OpenCode's `SessionRestart` Code Mode branch: every script still running
-/// when the server stopped becomes `Interrupted by server restart.`, and a
-/// finished script whose notice never reached the session is delivered once.
+/// OpenCode's `SessionRestart` Code Mode branch: scripts whose handoff
+/// saved a snapshot resume in the new process and report their real
+/// result; every other script still running when the server stopped
+/// becomes `Interrupted by server restart.`, and a finished script whose
+/// notice never reached the session is delivered once.
 async fn deliver_code_mode_restart_notices(state: ServerState) {
+    for job in stark_tools::recover_resumable_code_mode_jobs(&state.harness_root) {
+        let resume_state = state.clone();
+        tokio::spawn(async move {
+            resume_suspended_code_mode_job(resume_state, job).await;
+        });
+    }
     let notices = stark_tools::recover_code_mode_notices(&state.harness_root);
     for notice in notices {
-        let chat = match state.store.get_chat(&notice.chat_id).await {
-            Ok(Some(chat)) => chat,
-            _ => continue,
-        };
-        let target = match canvas_target(&state, &chat) {
-            Ok(target) => target,
-            Err(error) => {
-                tracing::warn!(
-                    "Code Mode restart notice for {} dropped: {error}",
-                    notice.job_id
-                );
-                stark_tools::acknowledge_code_mode_notice(&state.harness_root, &notice.job_id);
-                continue;
-            }
-        };
-        let input = RunInput {
-            id: format!("notice-cm-{}", notice.job_id),
-            text: notice.message,
-        };
-        let outcome = enqueue_follow_up(
-            &state,
-            &target,
-            input,
-            "notice",
-            Delivery::Queue,
-            json!({"kind": "code_mode_restart", "job_id": notice.job_id}),
-        )
-        .await;
-        match outcome {
-            FollowUpOutcome::Admitted
-            | FollowUpOutcome::Attached
-            | FollowUpOutcome::Queued
-            | FollowUpOutcome::Rejected => {
-                stark_tools::acknowledge_code_mode_notice(&state.harness_root, &notice.job_id);
-                tracing::info!("delivered Code Mode restart notice for {}", notice.job_id);
-            }
-            FollowUpOutcome::Stopped => {
-                tracing::warn!("Code Mode restart notice for {} left queued", notice.job_id);
-            }
+        deliver_code_mode_notice(&state, &notice.job_id, &notice.chat_id, &notice.message).await;
+    }
+}
+
+async fn resume_suspended_code_mode_job(state: ServerState, job: stark_tools::CodeModeJobInfo) {
+    let job_id = job.id.clone();
+    let chat_id = job.chat_id.clone();
+    match stark_tools::resume_code_mode_job_and_finish(&state.harness_root, &job).await {
+        Ok(Some(message)) => {
+            deliver_code_mode_notice(&state, &job_id, &chat_id, &message).await;
+        }
+        Ok(None) => {
+            tracing::info!("Code Mode job {job_id} suspended again; left running");
+        }
+        Err(message) => {
+            deliver_code_mode_notice(&state, &job_id, &chat_id, &message).await;
+        }
+    }
+}
+
+async fn deliver_code_mode_notice(state: &ServerState, job_id: &str, chat_id: &str, message: &str) {
+    let chat = match state.store.get_chat(chat_id).await {
+        Ok(Some(chat)) => chat,
+        _ => return,
+    };
+    let target = match canvas_target(state, &chat) {
+        Ok(target) => target,
+        Err(error) => {
+            tracing::warn!(
+                "Code Mode restart notice for {} dropped: {error}",
+                job_id
+            );
+            stark_tools::acknowledge_code_mode_notice(&state.harness_root, job_id);
+            return;
+        }
+    };
+    let input = RunInput {
+        id: format!("notice-cm-{}", job_id),
+        text: message.to_string(),
+    };
+    let outcome = enqueue_follow_up(
+        state,
+        &target,
+        input,
+        "notice",
+        Delivery::Queue,
+        json!({"kind": "code_mode_restart", "job_id": job_id}),
+    )
+    .await;
+    match outcome {
+        FollowUpOutcome::Admitted
+        | FollowUpOutcome::Attached
+        | FollowUpOutcome::Queued
+        | FollowUpOutcome::Rejected => {
+            stark_tools::acknowledge_code_mode_notice(&state.harness_root, job_id);
+            tracing::info!("delivered Code Mode restart notice for {}", job_id);
+        }
+        FollowUpOutcome::Stopped => {
+            tracing::warn!("Code Mode restart notice for {} left queued", job_id);
         }
     }
 }

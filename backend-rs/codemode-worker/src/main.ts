@@ -10,13 +10,15 @@
  * `@opencode/codemode` and `packages/core/src/codemode` (MIT).
  */
 import { Effect, Fiber } from "effect"
-import { CodeMode, Tool } from "@opencode/codemode"
+import { CodeMode, Tool, toBytes } from "@opencode/codemode"
 import type {
   ExecuteParams,
   ExecuteResult,
   ExtensionCallResult,
+  ResumeParams,
   RpcId,
   StarkToolDef,
+  SuspendResult,
   ToolCallResult,
 } from "./protocol.ts"
 import {
@@ -137,7 +139,7 @@ type Runtime = ReturnType<typeof CodeMode.make>
 // different inventories from pinning an unbounded set of language runtimes.
 const runtimeCache = new Map<string, Runtime>()
 const RUNTIME_CACHE_LIMIT = 4
-const liveRuns = new Map<string, { run: RunShape; fiber?: any }>()
+const liveRuns = new Map<string, { run: RunShape; fiber?: any; program?: any }>()
 
 function toolDefsKey(defs: StarkToolDef[]): string {
   return JSON.stringify(defs)
@@ -179,7 +181,7 @@ function ensureRuntime(defs: StarkToolDef[]): Runtime {
       input: def.input_schema as never,
       output: { type: ["string", "null"] } as never,
       freeform: def.freeform === true,
-      execute: execute as never,
+      execute: (def.idempotent ? Tool.idempotent(execute as never) : execute) as never,
     })
     provided[def.name] = made as never
   }
@@ -213,23 +215,15 @@ function ensureRuntime(defs: StarkToolDef[]): Runtime {
 // Execute / cancel
 // ---------------------------------------------------------------------------
 
-async function runExecute(params: ExecuteParams): Promise<ExecuteResult> {
-  // Use the inventory carried by this call. Falling back to `tools` keeps the
-  // old protocol usable for tests and ad-hoc peers, but a real execute always
-  // binds its own prepared inventory.
-  const rt = ensureRuntime(params.tools ?? tools)
-  const run = makeRun(params.runId, params.cwd)
-  const live: { run: RunShape; fiber?: any } = { run }
-  liveRuns.set(params.runId, live)
+async function runProgram(
+  program: any,
+  run: RunShape,
+  runId: string,
+  collision?: { line: number; opener: number } | null,
+): Promise<ExecuteResult> {
+  const live: { run: RunShape; fiber?: any; program?: any } = { run, program }
+  liveRuns.set(runId, live)
   try {
-    const program = rt.program(
-      params.code,
-      params.inputs ? { inputs: params.inputs } : undefined,
-      {
-        runId: params.runId,
-        ...(params.full ? {} : { extensions: [fetchExtension] }),
-      } as never,
-    )
     const fiber = Effect.runFork(
       (program.run as () => Effect.Effect<unknown>)().pipe(Effect.provideService(Run, run)),
     )
@@ -239,13 +233,14 @@ async function runExecute(params: ExecuteParams): Promise<ExecuteResult> {
       flushProgress(run)
       return {
         ok: false,
-        text: "The program suspended, which isn't supported here.",
+        text: "",
         error: true,
+        suspended: true,
         toolCalls: run.rows,
         files: run.diffs.files(),
       }
     }
-    return finalize(run, outcome, params.collision ?? undefined)
+    return finalize(run, outcome, collision ?? undefined)
   } catch (error) {
     flushProgress(run)
     const message = error instanceof Error ? error.message : String(error)
@@ -257,7 +252,70 @@ async function runExecute(params: ExecuteParams): Promise<ExecuteResult> {
       files: run.diffs.files(),
     }
   } finally {
-    liveRuns.delete(params.runId)
+    liveRuns.delete(runId)
+  }
+}
+
+const runExtensionsOption = (full: boolean) =>
+  (full ? {} : { extensions: [fetchExtension] }) as never
+
+async function runExecute(params: ExecuteParams): Promise<ExecuteResult> {
+  // Use the inventory carried by this call. Falling back to `tools` keeps the
+  // old protocol usable for tests and ad-hoc peers, but a real execute always
+  // binds its own prepared inventory.
+  const rt = ensureRuntime(params.tools ?? tools)
+  const run = makeRun(params.runId, params.cwd)
+  const program = rt.program(
+    params.code,
+    params.inputs ? { inputs: params.inputs } : undefined,
+    {
+      runId: params.runId,
+      ...(params.full ? {} : { extensions: [fetchExtension] }),
+    } as never,
+  )
+  return runProgram(program, run, params.runId, params.collision)
+}
+
+async function runResume(params: ResumeParams): Promise<ExecuteResult> {
+  const rt = ensureRuntime(params.tools ?? tools)
+  const run = makeRun(params.runId, params.cwd, {
+    rows: params.rows ?? [],
+    files: params.files ?? [],
+    callSeq: params.callSeq ?? 0,
+  })
+  const bytes = new Uint8Array(Buffer.from(params.stateBase64, "base64"))
+  const program = rt.resume(bytes, {
+    runId: params.runId,
+    ...(params.full ? {} : { extensions: [fetchExtension] }),
+  } as never)
+  return runProgram(program, run, params.runId)
+}
+
+/**
+ * Upstream handoff: save one live run's state and stop it. Fails (the run
+ * keeps going) while a host call is in flight or the state is too large.
+ */
+async function runSuspend(runId: string): Promise<SuspendResult> {
+  const live = liveRuns.get(runId)
+  if (!live?.program) {
+    return { stateBase64: null, rows: [], files: [], callSeq: 0 }
+  }
+  const outcome = (await Effect.runPromise(
+    live.program.suspend({ maxBytes: 64 * 1024 * 1024 }),
+  )) as any
+  if (outcome === null || typeof outcome !== "object" || outcome.ok !== "suspended") {
+    return {
+      stateBase64: null,
+      rows: live.run.rows,
+      files: live.run.diffs.files(),
+      callSeq: live.run.callSeq,
+    }
+  }
+  return {
+    stateBase64: Buffer.from(toBytes(outcome.state)).toString("base64"),
+    rows: live.run.rows,
+    files: live.run.diffs.files(),
+    callSeq: live.run.callSeq,
   }
 }
 
@@ -293,6 +351,18 @@ async function handleRequest(id: RpcId, method: string, params: unknown): Promis
         const p = params as ExecuteParams
         if (!p.code || !p.runId) throw new Error("execute requires code and runId")
         respond(id, await runExecute(p))
+        return
+      }
+      case "suspend": {
+        const p = params as { runId?: string }
+        if (!p.runId) throw new Error("suspend requires runId")
+        respond(id, await runSuspend(p.runId))
+        return
+      }
+      case "resume": {
+        const p = params as ResumeParams
+        if (!p.runId || !p.stateBase64) throw new Error("resume requires runId and stateBase64")
+        respond(id, await runResume(p))
         return
       }
       case "cancel": {

@@ -40,6 +40,8 @@ export interface StarkToolDef {
   input_schema: Record<string, unknown>
   /** OpenCode `Tool.make({ freeform })`: one required string calls directly. */
   freeform?: boolean
+  /** Safe to re-run after a suspend interrupts it (`Tool.idempotent`). */
+  idempotent?: boolean
 }
 
 export interface ExecuteParams {
@@ -120,6 +122,33 @@ export interface ExecuteResult {
   error: boolean
   /** Upstream diagnostic kind (`ParseError`, `ToolFailure`, …) on failure. */
   kind?: string
+  /**
+   * The program suspended (server handoff): its state was saved host-side
+   * and this execute call has no result text.
+   */
+  suspended?: boolean
   toolCalls: ExecuteCall[]
   files: FileChange[]
+}
+
+export interface ResumeParams {
+  runId: string
+  cwd: string
+  /** OpenCode `full_codemode` extensions for the resumed run. */
+  full: boolean
+  tools?: StarkToolDef[]
+  /** Suspended program state (`toBytes`), base64. */
+  stateBase64: string
+  /** Rows/files/call sequence captured at suspend, restored for display. */
+  rows?: ExecuteCall[]
+  files?: FileChange[]
+  callSeq?: number
+}
+
+export interface SuspendResult {
+  /** Suspended state bytes, base64; null when the run already ended. */
+  stateBase64: string | null
+  rows: ExecuteCall[]
+  files: FileChange[]
+  callSeq: number
 }

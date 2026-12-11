@@ -834,6 +834,81 @@ describe("codemode-worker", () => {
     }
   })
 
+  test("suspend saves state and resume finishes the program", async () => {
+    const peer = new Peer()
+    try {
+      peer.toolHandler = () => ({ ok: true, output: "sent" })
+      await peer.request("initialize", { tools: TOOLS })
+      const executing = peer.request("execute", {
+        code: "await tools.send({ text: 'one' }); let x = 0; while (x < 30000000) { x++; } return String(x);",
+        runId: "run_suspend",
+        cwd: process.cwd(),
+        full: true,
+      })
+      // Let the first tool call finish, then suspend mid-computation.
+      await new Promise((r) => setTimeout(r, 400))
+      const suspended = (await peer.request("suspend", { runId: "run_suspend" })) as {
+        result?: { stateBase64: string | null; rows: unknown[]; callSeq: number }
+        error?: { message: string }
+      }
+      expect(suspended.error).toBeUndefined()
+      expect(suspended.result?.stateBase64).toBeTruthy()
+
+      const first = (await executing) as { result: { suspended?: boolean } }
+      expect(first.result.suspended).toBe(true)
+
+      const resumed = (await peer.request("resume", {
+        runId: "run_suspend",
+        cwd: process.cwd(),
+        full: true,
+        tools: TOOLS,
+        stateBase64: suspended.result!.stateBase64,
+        rows: suspended.result!.rows,
+        callSeq: suspended.result!.callSeq,
+      })) as { result: { ok: boolean; text: string; error: boolean } }
+      expect(resumed.result.ok).toBe(true)
+      expect(resumed.result.text).toBe("30000000")
+    } finally {
+      await peer.close()
+    }
+  })
+
+  // DIVERGENCE (pinned): upstream registers fetch with an idempotent
+  // GET/HEAD predicate (psychoscript 0.15), so a suspend during a slow GET
+  // aborts and replays it on resume. The worker's psychoscript 0.2.1 only
+  // supports a static boolean, so fetch stays Extension.async and a
+  // suspend during fetch fails; the run then ends interrupted at restart.
+  test("suspend during a slow fetch fails while the call is in flight", async () => {
+    const server = Bun.serve({
+      port: 0,
+      async fetch() {
+        await new Promise((r) => setTimeout(r, 3000))
+        return new Response("slow-body")
+      },
+    })
+    const peer = new Peer()
+    try {
+      const executing = peer.request("execute", {
+        code: `const r = await fetch('http://127.0.0.1:${server.port}/'); return await r.text();`,
+        runId: "run_slow_fetch",
+        cwd: process.cwd(),
+        full: true,
+      })
+      await new Promise((r) => setTimeout(r, 500))
+      const suspended = (await peer.request("suspend", { runId: "run_slow_fetch" })) as {
+        result?: { stateBase64: string | null }
+        error?: { message: string }
+      }
+      expect(suspended.result?.stateBase64 ?? null).toBeNull()
+      const first = (await executing) as { result: { ok: boolean; text: string; suspended?: boolean } }
+      expect(first.result.suspended).toBeFalsy()
+      expect(first.result.text).toBe("slow-body")
+    } finally {
+      await peer.close()
+      server.stop(true)
+    }
+  })
+
   test("parse errors gain the input-block collision hint", async () => {
     const peer = new Peer()
     try {

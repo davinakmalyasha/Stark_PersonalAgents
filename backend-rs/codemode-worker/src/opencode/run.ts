@@ -114,14 +114,20 @@ export function makeDiffs() {
   }
 }
 
-export function makeRun(runId: string, cwd: string): RunShape {
+export function makeRun(
+  runId: string,
+  cwd: string,
+  seed?: { rows?: ExecuteCall[]; files?: FileChange[]; callSeq?: number },
+): RunShape {
+  const diffs = makeDiffs()
+  for (const file of seed?.files ?? []) diffs.record(file)
   return {
     runId,
     cwd,
-    rows: [],
-    diffs: makeDiffs(),
+    rows: seed?.rows ?? [],
+    diffs,
     abort: new AbortController(),
-    callSeq: 0,
+    callSeq: seed?.callSeq ?? 0,
     rowChars: 0,
     lastPublished: Number.NEGATIVE_INFINITY,
     trailing: false,

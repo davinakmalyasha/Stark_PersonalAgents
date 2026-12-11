@@ -73,6 +73,51 @@ const SSE_HEARTBEAT: Duration = Duration::from_secs(15);
 
 type RegistryCache = Arc<Mutex<Option<(u64, Arc<AgentRegistry>)>>>;
 
+/// Single-use persistent-PTY connect tickets (upstream `PtyTicket`
+/// cache: TTL 60s, capacity 10_000, atomic consume scoped to one PTY).
+#[derive(Default)]
+struct PtyTickets {
+    map: Mutex<std::collections::HashMap<String, (String, std::time::Instant)>>,
+}
+
+const PTY_TICKET_TTL: Duration = Duration::from_secs(60);
+const PTY_TICKET_CAPACITY: usize = 10_000;
+
+impl PtyTickets {
+    fn issue(&self, pty_id: &str) -> String {
+        let ticket = format!("ptyt_{}", uuid::Uuid::new_v4().simple());
+        let mut map = self.map.lock().unwrap_or_else(|poison| poison.into_inner());
+        if map.len() >= PTY_TICKET_CAPACITY {
+            let now = std::time::Instant::now();
+            map.retain(|_, (_, expiry)| *expiry > now);
+        }
+        map.insert(
+            ticket.clone(),
+            (
+                pty_id.to_string(),
+                std::time::Instant::now() + PTY_TICKET_TTL,
+            ),
+        );
+        ticket
+    }
+
+    fn consume(&self, ticket: &str, pty_id: &str) -> bool {
+        let mut map = self.map.lock().unwrap_or_else(|poison| poison.into_inner());
+        match map.remove(ticket) {
+            Some((target, expiry)) => target == pty_id && expiry > std::time::Instant::now(),
+            None => false,
+        }
+    }
+}
+
+fn persistent_pty_service(
+    harness_root: &std::path::Path,
+) -> Arc<stark_tools::persistent_pty::PersistentPtyService> {
+    Arc::new(stark_tools::persistent_pty::PersistentPtyService::new(
+        harness_root.join(".deep_agents").join("pty"),
+    ))
+}
+
 #[derive(Clone)]
 struct ServerState {
     store: ChatStore,
@@ -90,6 +135,10 @@ struct ServerState {
     ptys: Arc<stark_tools::pty::PtyManager>,
     /// Durable shell commands (upstream Shell service).
     shells: Arc<stark_tools::shell::ShellManager>,
+    /// Persistent PTY terminals + connect tickets (upstream
+    /// PersistentPty service).
+    persistent_ptys: Arc<stark_tools::persistent_pty::PersistentPtyService>,
+    pty_tickets: Arc<PtyTickets>,
     /// Registry snapshot keyed by `ConfigStore::revision()`.
     registry_cache: RegistryCache,
     registry: WorkspaceRegistry,
@@ -369,7 +418,12 @@ async fn main() -> anyhow::Result<()> {
     // server restarts (upstream persistent-pty daemon).
     if std::env::args().any(|arg| arg == "pty-daemon") {
         let args: Vec<String> = std::env::args().skip(1).collect();
-        std::process::exit(pty_daemon::daemon_main(&args));
+        // daemon_main builds its own runtime; run it off this thread so
+        // starting it inside #[tokio::main] cannot nest runtimes.
+        let code = std::thread::spawn(move || pty_daemon::daemon_main(&args))
+            .join()
+            .unwrap_or(1);
+        std::process::exit(code);
     }
     let _ = tracing_log::LogTracer::init();
     let subscriber = tracing_subscriber::fmt()
@@ -658,6 +712,8 @@ async fn main() -> anyhow::Result<()> {
         runs: Arc::new(RunManager::from_env(Arc::new(command_ledger))),
         ptys: Arc::new(stark_tools::pty::PtyManager::new()),
         shells: shells_manager,
+        persistent_ptys: persistent_pty_service(&harness_root),
+        pty_tickets: Arc::default(),
         registry_cache: Arc::new(Mutex::new(None)),
         registry: WorkspaceRegistry::new(&harness_root),
         groups: GroupStore::default_root(),
@@ -981,6 +1037,40 @@ async fn main() -> anyhow::Result<()> {
         .route(
             "/api/experimental/job/{id}/cancel",
             post(job_cancel_handler),
+        )
+        .route(
+            "/api/experimental/session/{session_id}/terminal/read",
+            get(persistent_pty_read_handler),
+        )
+        .route(
+            "/api/experimental/session/{session_id}/terminal",
+            get(persistent_pty_list_handler).post(persistent_pty_create_handler),
+        )
+        .route(
+            "/api/experimental/persistent-pty/shutdown",
+            post(persistent_pty_shutdown_handler),
+        )
+        .route(
+            "/api/experimental/persistent-pty/handoff",
+            post(persistent_pty_handoff_handler),
+        )
+        .route(
+            "/api/experimental/persistent-pty/{pty_id}",
+            get(persistent_pty_get_handler)
+                .put(persistent_pty_update_handler)
+                .delete(persistent_pty_remove_handler),
+        )
+        .route(
+            "/api/experimental/persistent-pty/{pty_id}/snapshot",
+            get(persistent_pty_snapshot_handler),
+        )
+        .route(
+            "/api/experimental/persistent-pty/{pty_id}/connect-token",
+            post(persistent_pty_connect_token_handler),
+        )
+        .route(
+            "/api/experimental/persistent-pty/{pty_id}/connect",
+            get(persistent_pty_connect_handler),
         )
         .route(
             "/api/agents/{agent_id}/message",
@@ -4493,6 +4583,501 @@ async fn session_stats_handler(
             "models": model_rows,
         }
     }))
+    .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Persistent PTY (experimental) — upstream handlers/persistent-pty.ts over
+// the stark-tools PersistentPtyService. Auth note: Stark has no server
+// auth layer, so the WS connect ticket is the only gate when present
+// (upstream additionally falls back to ServerAuth — absent here).
+
+fn pty_error_response(error: stark_tools::persistent_pty::PtyServiceError) -> Response {
+    use stark_tools::persistent_pty::PtyServiceError;
+    match error {
+        PtyServiceError::NotFound(id) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": format!("PTY session not found: {id}")})),
+        )
+            .into_response(),
+        PtyServiceError::InvalidCwd(_, message) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": message, "kind": "invalid_cwd", "field": "cwd"})),
+        )
+            .into_response(),
+        other => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": other.to_string(), "service": "opencode-pty"})),
+        )
+            .into_response(),
+    }
+}
+
+fn pty_origin_allowed(headers: &HeaderMap) -> bool {
+    // Upstream: no Origin always allowed; same-host Origin allowed;
+    // otherwise the CORS allowlist decides. Stark has no CORS allowlist
+    // config: loopback origins (desktop web) count as same-host.
+    let Some(origin) = headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return true;
+    };
+    let Ok(url) = url::Url::parse(origin) else {
+        return false;
+    };
+    let host = url.host_str().unwrap_or_default();
+    if headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value == url.host_str().unwrap_or_default())
+    {
+        return true;
+    }
+    matches!(host, "localhost" | "127.0.0.1" | "[::1]" | "::1")
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct PtyReadQuery {
+    #[serde(default)]
+    lines: Option<u16>,
+}
+
+async fn persistent_pty_read_handler(
+    State(state): State<ServerState>,
+    Path(session_id): Path<String>,
+    Query(query): Query<PtyReadQuery>,
+) -> Response {
+    if query.lines == Some(0) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "lines must be an integer between 1 and 65535"})),
+        )
+            .into_response();
+    }
+    match state.persistent_ptys.read(&session_id, query.lines).await {
+        Ok(Some(read)) => Json(json!({
+            "data": {
+                "ptyID": read.pty_id,
+                "title": read.title,
+                "cwd": read.cwd,
+                "foregroundProcess": read.foreground_process,
+                "screen": {
+                    "text": read.text,
+                    "cols": read.cols,
+                    "rows": read.rows,
+                    "cursor": {"x": read.cursor_x, "y": read.cursor_y},
+                },
+            }
+        }))
+        .into_response(),
+        Ok(None) => Json(json!({"data": Value::Null})).into_response(),
+        Err(error) => pty_error_response(error),
+    }
+}
+
+async fn persistent_pty_list_handler(
+    State(state): State<ServerState>,
+    Path(session_id): Path<String>,
+) -> Response {
+    match state.persistent_ptys.list(Some(&session_id)).await {
+        Ok(items) => Json(json!({
+            "data": items.iter().map(|info| info.to_json()).collect::<Vec<_>>()
+        }))
+        .into_response(),
+        Err(error) => pty_error_response(error),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct PersistentPtySizeInput {
+    cols: u16,
+    rows: u16,
+}
+
+#[derive(Debug, Deserialize)]
+struct PersistentPtyCreateRequest {
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    env: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    size: Option<PersistentPtySizeInput>,
+}
+
+async fn persistent_pty_create_handler(
+    State(state): State<ServerState>,
+    Path(session_id): Path<String>,
+    Json(request): Json<PersistentPtyCreateRequest>,
+) -> Response {
+    let input = stark_tools::persistent_pty::CreatePtyInput {
+        command: request.command,
+        args: request.args,
+        cwd: request.cwd.map(PathBuf::from),
+        title: request.title,
+        env: request.env,
+        cols: request.size.as_ref().map(|size| size.cols),
+        rows: request.size.as_ref().map(|size| size.rows),
+    };
+    match state.persistent_ptys.create(&session_id, input).await {
+        Ok(info) => Json(json!({"data": info.to_json()})).into_response(),
+        Err(error) => pty_error_response(error),
+    }
+}
+
+async fn persistent_pty_get_handler(
+    State(state): State<ServerState>,
+    Path(pty_id): Path<String>,
+) -> Response {
+    match state.persistent_ptys.get(&pty_id).await {
+        Ok(info) => Json(json!({"data": info.to_json()})).into_response(),
+        Err(error) => pty_error_response(error),
+    }
+}
+
+async fn persistent_pty_update_handler(
+    State(state): State<ServerState>,
+    Path(pty_id): Path<String>,
+    Json(request): Json<Value>,
+) -> Response {
+    // Upstream update: resize when size present, rename when the title
+    // key is present (null clears), otherwise re-read.
+    let attachment_id = request
+        .get("attachmentID")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let size = request.get("size").and_then(|size| {
+        Some((
+            size.get("cols")?.as_u64()? as u16,
+            size.get("rows")?.as_u64()? as u16,
+        ))
+    });
+    let title_present = request.get("title").is_some();
+    let title = request
+        .get("title")
+        .and_then(|value| value.as_str().map(str::to_string));
+    let input = stark_tools::persistent_pty::UpdateTerminalInput {
+        title: title_present.then_some(title),
+        size,
+        attachment_id,
+    };
+    match state.persistent_ptys.update(&pty_id, input).await {
+        Ok(info) => Json(json!({"data": info.to_json()})).into_response(),
+        Err(error) => pty_error_response(error),
+    }
+}
+
+async fn persistent_pty_snapshot_handler(
+    State(state): State<ServerState>,
+    Path(pty_id): Path<String>,
+) -> Response {
+    match state.persistent_ptys.snapshot(&pty_id).await {
+        Ok(snapshot) => Json(json!({
+            "data": {
+                "info": snapshot.info.to_json(),
+                "text": snapshot.text,
+                // Base64 like the daemon wire/resized events (upstream
+                // Snapshot.checkpoint is a Uint8Array; the daemon
+                // checkpoint itself is a Stark text-model state, not a
+                // ghostty checkpoint — see pty_daemon module docs).
+                "checkpoint": stark_tools::persistent_pty::base64_encode(&snapshot.checkpoint),
+                "cursor": {"x": snapshot.cursor_x, "y": snapshot.cursor_y},
+            }
+        }))
+        .into_response(),
+        Err(error) => pty_error_response(error),
+    }
+}
+
+async fn persistent_pty_remove_handler(
+    State(state): State<ServerState>,
+    Path(pty_id): Path<String>,
+) -> Response {
+    match state.persistent_ptys.remove(&pty_id).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => pty_error_response(error),
+    }
+}
+
+async fn persistent_pty_shutdown_handler(State(state): State<ServerState>) -> Response {
+    match state.persistent_ptys.shutdown().await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => pty_error_response(error),
+    }
+}
+
+async fn persistent_pty_handoff_handler(State(state): State<ServerState>) -> Response {
+    // Trimmed upstream flow: suspend Code Mode scripts first (their
+    // saving eats the client budget, leaving the daemon 1s), then
+    // prepare the daemon ticket; concurrent-call dedupe and the
+    // discard-on-failure reset are not replicated (documented in
+    // job_registry-adjacent divergence notes; service.handoff_prepared
+    // exists for clients that cache).
+    let saved_count = stark_tools::suspend_code_mode_jobs(&state.harness_root).await;
+    let prepared = if saved_count > 0 {
+        match tokio::time::timeout(Duration::from_secs(1), state.persistent_ptys.handoff()).await {
+            Ok(result) => result,
+            Err(_) => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({
+                        "error": "process daemon handoff preparation timed out",
+                        "service": "opencode-pty",
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        state.persistent_ptys.handoff().await
+    };
+    match prepared {
+        Ok(handoff) => Json(json!({"handoff": handoff})).into_response(),
+        Err(error) => pty_error_response(error),
+    }
+}
+
+async fn persistent_pty_connect_token_handler(
+    State(state): State<ServerState>,
+    Path(pty_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let header_ok = headers
+        .get("x-opencode-ticket")
+        .and_then(|value| value.to_str().ok())
+        == Some("1");
+    if !header_ok || !pty_origin_allowed(&headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": "Invalid persistent PTY connect token request"})),
+        )
+            .into_response();
+    }
+    if let Err(error) = state.persistent_ptys.get(&pty_id).await {
+        return pty_error_response(error);
+    }
+    let ticket = state.pty_tickets.issue(&pty_id);
+    Json(json!({
+        "data": {"ticket": ticket, "expires_in": PTY_TICKET_TTL.as_secs()}
+    }))
+    .into_response()
+}
+
+async fn persistent_pty_connect_handler(
+    State(state): State<ServerState>,
+    Path(pty_id): Path<String>,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+    headers: HeaderMap,
+    ws: axum::extract::ws::WebSocketUpgrade,
+) -> Response {
+    use stark_tools::persistent_pty::{AttachInput, AttachmentRole};
+    if !pty_origin_allowed(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if let Some(ticket) = params.get("ticket")
+        && !state.pty_tickets.consume(ticket, &pty_id)
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let cursor: u64 = match params.get("cursor") {
+        Some(raw) => match raw.parse() {
+            Ok(cursor) => cursor,
+            Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+        },
+        None => 0,
+    };
+    let role = if params.get("role").is_some_and(|value| value == "observer") {
+        AttachmentRole::Observer
+    } else {
+        AttachmentRole::Controller
+    };
+    let framed_input = params
+        .get("input_protocol")
+        .is_some_and(|value| value == "1");
+    let attachment_id = params
+        .get("attachment_id")
+        .cloned()
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let takeover = params.get("takeover").is_some_and(|value| value == "true");
+    let service = state.persistent_ptys.clone();
+    ws.on_upgrade(move |socket| async move {
+        use axum::extract::ws::Message;
+        use futures_util::{SinkExt, StreamExt};
+
+        let mut attachment = match service
+            .attach(
+                &pty_id,
+                AttachInput {
+                    cursor,
+                    attachment_id: attachment_id.clone(),
+                    role,
+                    takeover,
+                },
+            )
+            .await
+        {
+            Ok(attachment) => attachment,
+            Err(_) => return,
+        };
+        let (mut sender, mut receiver) = socket.split();
+        let role_name = match attachment.role {
+            AttachmentRole::Controller => "controller",
+            AttachmentRole::Observer => "observer",
+        };
+        let attached = json!({
+            "type": "attached",
+            "attachmentID": attachment_id,
+            "inputProtocol": if framed_input { 1 } else { 0 },
+            "info": attachment.info.to_json(),
+            "role": role_name,
+            "generation": attachment.generation,
+            "replay": {
+                "requestedOffset": attachment.replay.requested_offset,
+                "availableOffset": attachment.replay.available_offset,
+                "endOffset": attachment.replay.end_offset,
+                "truncated": attachment.replay.truncated,
+            },
+        });
+        if sender
+            .send(Message::Text(attached.to_string().into()))
+            .await
+            .is_err()
+        {
+            attachment.detach();
+            return;
+        }
+        if !attachment.replay.bytes.is_empty() {
+            let replay = attachment.replay.bytes.clone();
+            if sender.send(Message::Binary(replay.into())).await.is_err() {
+                attachment.detach();
+                return;
+            }
+        }
+        let end_offset = attachment.replay.end_offset;
+        if sender
+            .send(Message::Text(
+                json!({"type": "replay_complete", "endOffset": end_offset})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .is_err()
+        {
+            attachment.detach();
+            return;
+        }
+        let info_cols = attachment.info.size_cols;
+        let info_rows = attachment.info.size_rows;
+        // Move the event receiver out (dummy replaced; detach handle stays).
+        let mut events = std::mem::replace(&mut attachment.events, tokio::sync::mpsc::channel(1).1);
+        let outbound = tokio::spawn(async move {
+            while let Some(event) = events.recv().await {
+                use stark_tools::persistent_pty::StreamEvent;
+                let message = match event {
+                    StreamEvent::Output { data, .. } => Message::Binary(data.into()),
+                    StreamEvent::Resized {
+                        cols,
+                        rows,
+                        generation,
+                        checkpoint,
+                    } => Message::Text(
+                        json!({
+                            "type": "resized",
+                            "cols": cols,
+                            "rows": rows,
+                            "generation": generation,
+                            "checkpoint": stark_tools::persistent_pty::base64_encode(&checkpoint),
+                        })
+                        .to_string()
+                        .into(),
+                    ),
+                    StreamEvent::ControllerChanged {
+                        attachment_id,
+                        generation,
+                    } => {
+                        let mut frame = json!({
+                            "type": "controller_changed",
+                            "generation": generation,
+                        });
+                        if let Some(id) = attachment_id {
+                            frame["attachmentID"] = json!(id);
+                        }
+                        Message::Text(frame.to_string().into())
+                    }
+                    StreamEvent::TitleChanged { title } => Message::Text(
+                        json!({"type": "title_changed", "title": title})
+                            .to_string()
+                            .into(),
+                    ),
+                    StreamEvent::ForegroundProcessChanged { process } => Message::Text(
+                        json!({"type": "foreground_process_changed", "process": process})
+                            .to_string()
+                            .into(),
+                    ),
+                    StreamEvent::Exited(exit) => {
+                        let mut frame = json!({
+                            "type": "exited",
+                            "finalOffset": exit.final_offset,
+                        });
+                        if let Some(code) = exit.exit_code {
+                            frame["exitCode"] = json!(code);
+                        }
+                        if sender
+                            .send(Message::Text(frame.to_string().into()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        let _ = sender
+                            .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                                code: 1000,
+                                reason: "".into(),
+                            })))
+                            .await;
+                        break;
+                    }
+                };
+                if sender.send(message).await.is_err() {
+                    break;
+                }
+            }
+        });
+        while let Some(Ok(message)) = receiver.next().await {
+            let data: Vec<u8> = match message {
+                Message::Binary(data) => data.to_vec(),
+                Message::Text(text) => text.to_string().into_bytes(),
+                Message::Close(_) => break,
+                _ => continue,
+            };
+            if framed_input {
+                match stark_tools::persistent_pty::parse_framed_input(&data) {
+                    Some((0, cols, rows, _)) => {
+                        let _ = service.control(&pty_id, &attachment_id, cols, rows).await;
+                    }
+                    Some((1, cols, rows, payload)) => {
+                        let payload = payload.to_vec();
+                        let _ = service
+                            .input(&pty_id, &attachment_id, cols, rows, &payload)
+                            .await;
+                    }
+                    _ => {}
+                }
+            } else {
+                let _ = service
+                    .input(&pty_id, &attachment_id, info_cols, info_rows, &data)
+                    .await;
+            }
+        }
+        outbound.abort();
+        attachment.detach();
+    })
     .into_response()
 }
 
@@ -9744,6 +10329,8 @@ mod tests {
             runs: Arc::new(RunManager::default()),
             ptys: Arc::new(stark_tools::pty::PtyManager::new()),
             shells: stark_tools::shell::ShellManager::for_harness(root).await,
+            persistent_ptys: persistent_pty_service(root),
+            pty_tickets: Arc::default(),
             registry_cache: Arc::new(Mutex::new(None)),
             registry: WorkspaceRegistry::new(root),
             groups: GroupStore::new(root.join("projects")),
@@ -10381,6 +10968,8 @@ mod tests {
             runs: Arc::new(RunManager::default()),
             ptys: Arc::new(stark_tools::pty::PtyManager::new()),
             shells: stark_tools::shell::ShellManager::for_harness(dir.path()).await,
+            persistent_ptys: persistent_pty_service(dir.path()),
+            pty_tickets: Arc::default(),
             registry_cache: Arc::new(Mutex::new(None)),
             registry: WorkspaceRegistry::new(dir.path()),
             groups: GroupStore::new(dir.path().join("projects")),
@@ -10428,6 +11017,125 @@ mod tests {
                 })
             })
         }));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn persistent_pty_routes_full_lifecycle() {
+        // The transport spawns `stark-server pty-daemon` from
+        // STARK_PTY_BIN; point it at the built server binary next to
+        // the test binary (deps/ -> debug/).
+        let exe = std::env::current_exe().unwrap();
+        let server_bin = exe
+            .parent()
+            .and_then(|deps| deps.parent())
+            .map(|debug| debug.join("stark-server.exe"));
+        let Some(server_bin) = server_bin.filter(|path| path.exists()) else {
+            eprintln!("skipping persistent PTY route test: no stark-server binary");
+            return;
+        };
+        // SAFETY: unique env read by the PTY transport binary resolver.
+        unsafe { std::env::set_var("STARK_PTY_BIN", &server_bin) };
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
+        let body_text = |resp: Response| async move {
+            let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap_or_default();
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
+
+        let created = persistent_pty_create_handler(
+            State(state.clone()),
+            Path("chat-route".to_string()),
+            Json(PersistentPtyCreateRequest {
+                command: Some("cmd".to_string()),
+                args: vec!["/C".to_string(), "echo route-ok".to_string()],
+                cwd: None,
+                title: "route-test".to_string(),
+                env: Default::default(),
+                size: None,
+            }),
+        )
+        .await;
+        assert_eq!(created.status(), StatusCode::OK);
+        let created_body: Value = serde_json::from_str(&body_text(created).await).unwrap();
+        let pty_id = created_body["data"]["id"].as_str().unwrap().to_string();
+        assert!(pty_id.starts_with("pty_persistent_"), "{pty_id}");
+
+        let listed =
+            persistent_pty_list_handler(State(state.clone()), Path("chat-route".to_string())).await;
+        assert_eq!(listed.status(), StatusCode::OK);
+        let listed_body: Value = serde_json::from_str(&body_text(listed).await).unwrap();
+        assert_eq!(listed_body["data"].as_array().unwrap().len(), 1);
+
+        // Attach as controller first (upstream: create alone does not
+        // make the terminal the session's current one for `read`).
+        let mut attachment = state
+            .persistent_ptys
+            .attach(
+                &pty_id,
+                stark_tools::persistent_pty::AttachInput {
+                    cursor: 0,
+                    attachment_id: "route-test-attachment".to_string(),
+                    role: stark_tools::persistent_pty::AttachmentRole::Controller,
+                    takeover: false,
+                },
+            )
+            .await
+            .expect("attach controller");
+        // Read polls until the echo lands in the retained rows.
+        let mut read_text = String::new();
+        for _ in 0..30 {
+            let read = persistent_pty_read_handler(
+                State(state.clone()),
+                Path("chat-route".to_string()),
+                Query(PtyReadQuery { lines: Some(20) }),
+            )
+            .await;
+            assert_eq!(read.status(), StatusCode::OK);
+            let body: Value = serde_json::from_str(&body_text(read).await).unwrap();
+            read_text = body["data"]["screen"]["text"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            if read_text.contains("route-ok") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert!(read_text.contains("route-ok"), "read text: {read_text:?}");
+        attachment.detach();
+
+        // Connect token: header gate + issue.
+        let mut headers = HeaderMap::new();
+        headers.insert("x-opencode-ticket", HeaderValue::from_static("1"));
+        let token = persistent_pty_connect_token_handler(
+            State(state.clone()),
+            Path(pty_id.clone()),
+            headers,
+        )
+        .await;
+        assert_eq!(token.status(), StatusCode::OK);
+        let token_body: Value = serde_json::from_str(&body_text(token).await).unwrap();
+        let ticket = token_body["data"]["ticket"].as_str().unwrap().to_string();
+        assert!(!ticket.is_empty());
+        assert!(state.pty_tickets.consume(&ticket, &pty_id));
+        // Single-use: second consume fails.
+        assert!(!state.pty_tickets.consume(&ticket, &pty_id));
+
+        let removed =
+            persistent_pty_remove_handler(State(state.clone()), Path(pty_id.clone())).await;
+        assert_eq!(removed.status(), StatusCode::NO_CONTENT);
+        let gone = persistent_pty_get_handler(State(state.clone()), Path(pty_id.clone())).await;
+        assert_eq!(
+            gone.status(),
+            StatusCode::NOT_FOUND,
+            "body: {}",
+            body_text(gone).await
+        );
+        let _ = state.persistent_ptys.shutdown().await;
     }
 
     #[tokio::test]

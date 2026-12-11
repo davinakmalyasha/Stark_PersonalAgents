@@ -2836,7 +2836,21 @@ fn parse_daemon_args(args: &[String]) -> Result<DaemonArgs, String> {
     let mut runtime_root: Option<PathBuf> = None;
     let mut name: Option<String> = None;
     let mut handoff_ticket: Option<String> = None;
-    let mut iter = args.iter();
+    // Accept `--flag value`, `--flag=value`, the `pty-daemon` subcommand
+    // token, and a leading program-name token if the caller passes the
+    // whole argv.
+    let mut expanded: Vec<String> = Vec::with_capacity(args.len());
+    for arg in args {
+        if let Some((flag, value)) = arg.split_once('=')
+            && flag.starts_with("--")
+        {
+            expanded.push(flag.to_string());
+            expanded.push(value.to_string());
+        } else {
+            expanded.push(arg.clone());
+        }
+    }
+    let mut iter = expanded.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "pty-daemon" | "daemon" => {}
@@ -2865,6 +2879,9 @@ fn parse_daemon_args(args: &[String]) -> Result<DaemonArgs, String> {
                     "usage: stark-server pty-daemon --runtime-dir DIR --name NAME [--handoff-ticket TICKET]"
                         .to_string(),
                 );
+            }
+            other if !other.starts_with('-') => {
+                // Program name / subcommand token.
             }
             other => return Err(format!("unknown pty-daemon argument {other:?}")),
         }
@@ -2912,20 +2929,41 @@ pub fn daemon_main(args: &[String]) -> i32 {
         handoff_ticket_hint: parsed.handoff_ticket.clone(),
         ..DaemonConfig::default()
     };
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => runtime,
+    // Run the serve loop on a dedicated thread with its own runtime:
+    // callers may invoke `daemon_main` from inside an existing async
+    // (`#[tokio::main]`) entry point, where `block_on` on the calling
+    // thread would panic ("Cannot start a runtime from within a runtime").
+    let worker = std::thread::Builder::new()
+        .name("stark-pty-daemon".to_string())
+        .spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    eprintln!("stark-pty: failed to build runtime: {error}");
+                    return 1;
+                }
+            };
+            match runtime.block_on(run_daemon_at(directory, config)) {
+                Ok(()) => 0,
+                Err(error) => {
+                    eprintln!("stark-pty: {error}");
+                    1
+                }
+            }
+        });
+    match worker {
+        Ok(worker) => match worker.join() {
+            Ok(code) => code,
+            Err(_) => {
+                eprintln!("stark-pty: daemon thread panicked");
+                1
+            }
+        },
         Err(error) => {
-            eprintln!("stark-pty: failed to build runtime: {error}");
-            return 1;
-        }
-    };
-    match runtime.block_on(run_daemon_at(directory, config)) {
-        Ok(()) => 0,
-        Err(error) => {
-            eprintln!("stark-pty: {error}");
+            eprintln!("stark-pty: failed to spawn daemon thread: {error}");
             1
         }
     }
@@ -3262,6 +3300,66 @@ mod tests {
             .await
             .expect("join task");
         assert_eq!(code, 0);
+    }
+
+    #[tokio::test]
+    async fn service_spawns_detached_binary_daemon() {
+        // Production path: the client service spawns the real
+        // `stark-server pty-daemon` binary detached and claims it.
+        if std::env::var("STARK_SKIP_PTY_DAEMON_TEST").is_ok() {
+            return;
+        }
+        let exe_name = if cfg!(windows) {
+            "stark-server.exe"
+        } else {
+            "stark-server"
+        };
+        let Some(server_exe) = std::env::current_exe()
+            .ok()
+            .and_then(|exe| {
+                exe.parent()
+                    .and_then(|deps| deps.parent())
+                    .map(|dir| dir.join(exe_name))
+            })
+            .filter(|exe| exe.is_file())
+        else {
+            eprintln!("stark-server binary not built next to the test harness; skipping");
+            return;
+        };
+        let root = tempfile::tempdir().unwrap();
+        let service = PersistentPtyService::with_options(PersistentOptions {
+            root: root.path().to_path_buf(),
+            binary: Some(server_exe),
+            instance_id: None,
+            handoff: None,
+        });
+        let output_path = root.path().join("spawn.out");
+        let (program, args) = pipe_echo_program();
+        let record = service
+            .create_pipe(CreatePipeInput {
+                program,
+                args,
+                cwd: root.path().to_path_buf(),
+                env: [(
+                    "PATH".to_string(),
+                    std::env::var("PATH").unwrap_or_default(),
+                )]
+                .into_iter()
+                .collect(),
+                group_id: "spawn-test".to_string(),
+                output_path: output_path.clone(),
+                metadata: serde_json::json!({}).as_object().unwrap().clone(),
+            })
+            .await
+            .expect("create pipe via spawned daemon");
+        let exit = service.wait_pipe(record.id).await.expect("wait pipe");
+        assert_eq!(exit.exit_code, Some(0));
+        assert!(
+            std::fs::read_to_string(&output_path)
+                .unwrap_or_default()
+                .contains("pipe-hello-stark")
+        );
+        service.shutdown().await.expect("shutdown spawned daemon");
     }
 
     #[tokio::test]

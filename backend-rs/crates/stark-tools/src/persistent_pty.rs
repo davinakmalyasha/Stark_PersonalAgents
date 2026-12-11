@@ -1464,6 +1464,26 @@ impl Transport {
         role: AttachmentRole,
         takeover: bool,
     ) -> Result<DaemonAttachment, DaemonError> {
+        match self
+            .subscribe_once(id, cursor, attachment_id, role, takeover)
+            .await
+        {
+            Err(error) if error.kind == DaemonErrorKind::Registration => {
+                self.subscribe_once(id, cursor, attachment_id, role, takeover)
+                    .await
+            }
+            other => other,
+        }
+    }
+
+    async fn subscribe_once(
+        &self,
+        id: u64,
+        cursor: u64,
+        attachment_id: &str,
+        role: AttachmentRole,
+        takeover: bool,
+    ) -> Result<DaemonAttachment, DaemonError> {
         let current = self.connect_registration(false).await?;
         let mut stream = connect_stream(&current.socket).await?;
         let envelope = Envelope {
@@ -1507,7 +1527,13 @@ impl Transport {
                         .map_err(|error| failure(DaemonErrorKind::Connect, error))?,
                 },
             ),
-            Response::Error { message } => return Err(response_error(message)),
+            Response::Error { message } => {
+                let error = response_error(message);
+                if error.kind == DaemonErrorKind::Registration {
+                    self.clear_registration(&current).await;
+                }
+                return Err(error);
+            }
             other => {
                 return Err(DaemonError::new(
                     DaemonErrorKind::Connect,
@@ -1920,11 +1946,20 @@ impl PersistentPtyService {
     }
 
     async fn lookup(&self, id: u64) -> Result<Option<ProcessInfo>, PtyServiceError> {
-        let response = self
+        let response = match self
             .transport
             .request_if_running(&Request::Get { id })
             .await
-            .map_err(unavailable)?;
+        {
+            Ok(response) => response,
+            // The transport turns daemon error responses into errors;
+            // a not-found error response means the process is absent
+            // (upstream `lookup` yields undefined in that case).
+            Err(error) if error.kind == DaemonErrorKind::Request => {
+                return Ok(None);
+            }
+            Err(error) => return Err(unavailable(error)),
+        };
         match response {
             None => Ok(None),
             Some(Response::Process { process }) => Ok(Some(process)),

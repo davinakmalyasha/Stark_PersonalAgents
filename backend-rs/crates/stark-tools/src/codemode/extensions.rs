@@ -657,38 +657,6 @@ pub async fn handle(host: &RunHost, name: &str, args: &[Value]) -> Result<Value,
     }
 }
 
-#[cfg(test)]
-mod api_path_tests {
-    use super::api_path;
-
-    #[test]
-    fn api_paths_match_upstream() {
-        assert_eq!(
-            api_path("opencode:///api/session", "chat-1").as_deref(),
-            Some("/api/session")
-        );
-        assert_eq!(
-            api_path("opencode:///api/session/current", "chat-1").as_deref(),
-            Some("/api/session/chat-1")
-        );
-        assert_eq!(
-            api_path("opencode:///api/session/current/messages?limit=2", "chat-1").as_deref(),
-            Some("/api/session/chat-1/messages?limit=2")
-        );
-        assert_eq!(
-            api_path("opencode:///api/session/currentness", "chat-1").as_deref(),
-            Some("/api/session/currentness")
-        );
-        assert_eq!(api_path("opencode://host/api/session", "chat-1"), None);
-        assert_eq!(api_path("opencode:///other/session", "chat-1"), None);
-        assert_eq!(api_path("https://example.com/api/session", "chat-1"), None);
-    }
-}
-
-/// Code Mode agents host calls (`agent()`/`agent.start()`/`llm()`):
-/// stark-core's hook implements them over subagents + the provider.
-/// A `LIMIT:`-prefixed hook error is a usage/rate limit (upstream
-/// `CallError.limit`), which stops the run starting more calls.
 async fn agents_call(host: &RunHost, name: &str, args: &[Value]) -> Result<Value, HostError> {
     let Some(hook) = &host.ctx.codemode_agents_hook else {
         return Err(HostError::message(
@@ -755,4 +723,32 @@ async fn repl_save(host: &RunHost, args: &[Value]) -> Result<Value, HostError> {
         .and_then(|()| std::fs::rename(&temporary, &path))
         .map_err(|error| HostError::message(format!("could not save REPL session: {error}")))?;
     Ok(json!({"ok": true}))
+}
+
+#[cfg(test)]
+mod api_path_tests {
+    use super::api_path;
+
+    #[test]
+    fn api_paths_match_upstream() {
+        assert_eq!(
+            api_path("opencode:///api/session", "chat-1").as_deref(),
+            Some("/api/session")
+        );
+        assert_eq!(
+            api_path("opencode:///api/session/current", "chat-1").as_deref(),
+            Some("/api/session/chat-1")
+        );
+        assert_eq!(
+            api_path("opencode:///api/session/current/messages?limit=2", "chat-1").as_deref(),
+            Some("/api/session/chat-1/messages?limit=2")
+        );
+        assert_eq!(
+            api_path("opencode:///api/session/currentness", "chat-1").as_deref(),
+            Some("/api/session/currentness")
+        );
+        assert_eq!(api_path("opencode://host/api/session", "chat-1"), None);
+        assert_eq!(api_path("opencode:///other/session", "chat-1"), None);
+        assert_eq!(api_path("https://example.com/api/session", "chat-1"), None);
+    }
 }

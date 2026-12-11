@@ -55,7 +55,7 @@ Schema: [`backend-rs/specs/agent-def.schema.json`](../backend-rs/specs/agent-def
     "profile": "coding",
     "persona": "You own backend-rs. Rust only. Read before editing."
   },
-  "tools": ["shell", "read", "apply_patch", "edit", "glob", "grep", "update_plan"],
+  "tools": ["shell", "read", "apply_patch", "edit", "glob", "grep", "todowrite"],
   "skills": ["supabase"],
   "skill_hashes": {
     "supabase": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"

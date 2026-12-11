@@ -13,7 +13,7 @@ use stark_providers::{
     pricing_for,
 };
 use stark_store::{AgentStore, ChatStore, StoreError};
-use stark_tools::{Checkpoint, PlanStore, QuestionBroker, ToolContext, ToolOutcome};
+use stark_tools::{Checkpoint, QuestionBroker, ToolContext, ToolOutcome};
 use thiserror::Error;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
@@ -652,7 +652,7 @@ pub async fn preview_system_prompt(
     let _ = workspace_id;
     let (codemode_mode, codemode_available) = codemode_mode(&agent.key, agent.tools.as_deref(), 0);
     let full = codemode_mode.full;
-    let tool_specs = stark_tools::tool_specs_for_run_with_code_mode_full(
+    let mut tool_specs = stark_tools::tool_specs_for_run_with_code_mode_full(
         mode,
         &agent.key,
         &agent.access,
@@ -661,6 +661,9 @@ pub async fn preview_system_prompt(
         agent.mcp.as_deref(),
         codemode_mode,
     );
+    if !stark_config::flags::enabled("todo") {
+        tool_specs.retain(|spec| spec["function"]["name"] != "todowrite");
+    }
     let tool_names = spec_names(&tool_specs);
     let persona = agent
         .persona
@@ -955,7 +958,6 @@ async fn run_agent_inner(
             .await;
         }
     }
-    let plan_store = PlanStore::new(ctx.store.harness_root().to_path_buf());
     let mode = ctx
         .store
         .chat_mode(&ctx.chat_id)
@@ -963,10 +965,6 @@ async fn run_agent_inner(
         .ok()
         .flatten()
         .unwrap_or_else(|| "build".to_string());
-    let initial_plan = plan_store
-        .plan_state(&ctx.chat_id)
-        .await
-        .unwrap_or_default();
     let (codemode_mode, codemode_available) = code_mode_for(&ctx);
     // InstructionState.prepare (inside prepare_instructions below) runs
     // before input promotion: rendered updates, codemode included, are
@@ -1020,6 +1018,9 @@ async fn run_agent_inner(
         crate::agent_tools::structured_output_spec(ctx.store.harness_root(), &ctx.chat_id)
     {
         initial_tool_specs.push(spec);
+    }
+    if !stark_config::flags::enabled("todo") {
+        initial_tool_specs.retain(|spec| spec["function"]["name"] != "todowrite");
     }
     let initial_tool_names = spec_names(&initial_tool_specs);
     // InstructionState.prepare runs before input promotion: any rendered
@@ -1096,18 +1097,11 @@ async fn run_agent_inner(
     }
 
     let workspace_label = ctx.workspace.to_string_lossy().to_string();
-    // Codex parity: every executing scope, including Developer, sees the
-    // current plan progress. Excluding the coding agent let it drift from the
-    // plan it was asked to maintain.
-    let plan_block_text = plan_store
-        .progress_block(&ctx.chat_id, &ctx.scope)
-        .await
-        .ok()
-        .filter(|block| !block.is_empty());
+    // Upstream todowrite is stateless: no CURRENT PLAN reinjection — the
+    // model reads its own todowrite calls from history.
     let mut messages = rebuild_messages(
         &system_text,
         &entries,
-        plan_block_text.as_deref(),
         internal_prompt.then_some(prompt.as_str()),
     );
     let affinity = ctx.affinity().await;
@@ -1151,11 +1145,33 @@ async fn run_agent_inner(
         messages = rebuild_messages(
             &rebuilt_system,
             &entries,
-            plan_block_text.as_deref(),
             internal_prompt.then_some(prompt.as_str()),
         );
     }
 
+    // Seed the published plan from the latest recorded todowrite (the
+    // rollout is the only store; the task-file PlanStore is gone).
+    let initial_plan = stark_store::rollout::latest_todowrite(&rollout_lines).map(|todos| {
+        let items: Vec<stark_contract::PlanItem> = todos
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        Some(stark_contract::PlanItem {
+                            step: item.get("content")?.as_str()?.to_string(),
+                            status: item
+                                .get("status")
+                                .and_then(Value::as_str)
+                                .unwrap_or("pending")
+                                .to_string(),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        BTreeMap::from([(ctx.scope.trim().to_lowercase(), items)])
+    });
     let mut state = AppState {
         active_node: "agent".to_string(),
         next_agent: String::new(),
@@ -1164,7 +1180,7 @@ async fn run_agent_inner(
         selected_model: ctx.model.clone(),
         selected_temp: ctx.temperature,
         outputs: json!({}),
-        plan: (!initial_plan.is_empty()).then_some(initial_plan),
+        plan: initial_plan,
         ..AppState::default()
     };
     ctx.emit_state(&mut state);
@@ -1218,7 +1234,6 @@ async fn run_agent_inner(
         ctx.chat_id.clone(),
         ctx.questions.clone(),
     )
-    .with_plan_store(Arc::new(plan_store))
     .with_harness_root(ctx.store.harness_root().to_path_buf())
     // One worker per harness in production; tests get a disposable one so the
     // sidecar does not keep the test process alive.
@@ -1376,6 +1391,10 @@ async fn run_agent_inner(
         {
             tool_specs.push(spec);
         }
+        // todowrite is opt-in-only upstream (the `todo` flag registers it).
+        if !stark_config::flags::enabled("todo") {
+            tool_specs.retain(|spec| spec["function"]["name"] != "todowrite");
+        }
         // Group powers are runtime-scoped: only a group item/chat/supervisor
         // run gets them, and they stay direct even when Code Mode is enabled.
         if ctx.group.is_some() {
@@ -1427,8 +1446,7 @@ async fn run_agent_inner(
         .await
         {
             let rebuilt_system = join_system_parts(&system_base, &initial);
-            messages =
-                rebuild_messages(&rebuilt_system, &entries, plan_block_text.as_deref(), None);
+            messages = rebuild_messages(&rebuilt_system, &entries, None);
             // Ephemeral in-run messages (plan block re-added above, screen
             // shares, guidance) do not survive a compaction rebuild; the
             // durable entries are canonical from here.
@@ -1500,12 +1518,7 @@ async fn run_agent_inner(
                             .await
                             {
                                 let rebuilt_system = join_system_parts(&system_base, &initial);
-                                messages = rebuild_messages(
-                                    &rebuilt_system,
-                                    &entries,
-                                    plan_block_text.as_deref(),
-                                    None,
-                                );
+                                messages = rebuild_messages(&rebuilt_system, &entries, None);
                                 reset_instruction_claims(&tools, &entries);
                                 // Compaction rewrote history; restart the
                                 // turn with the checkpoint instead of
@@ -1854,8 +1867,7 @@ async fn run_agent_inner(
             .await
             {
                 let rebuilt_system = join_system_parts(&system_base, &initial);
-                messages =
-                    rebuild_messages(&rebuilt_system, &entries, plan_block_text.as_deref(), None);
+                messages = rebuild_messages(&rebuilt_system, &entries, None);
                 reset_instruction_claims(&tools, &entries);
                 continue;
             }
@@ -3017,14 +3029,10 @@ fn join_system_parts(system_base: &str, initial: &[crate::instructions::Rendered
 fn rebuild_messages(
     system_text: &str,
     entries: &[crate::history::Entry],
-    plan_block: Option<&str>,
     internal_prompt: Option<&str>,
 ) -> Vec<ChatMessage> {
     let mut messages = vec![ChatMessage::system(system_text.to_string())];
     messages.extend(crate::history::to_llm_messages(entries));
-    if let Some(block) = plan_block {
-        messages.push(ChatMessage::user(block));
-    }
     if let Some(prompt) = internal_prompt {
         messages.push(ChatMessage::user(prompt));
     }
@@ -4234,10 +4242,11 @@ mod tests {
             // sixth failure exhausts the five-retry budget.
             vec![json!({"choices":[{"delta":{"content":"partial"},"finish_reason":null}]})]
         } else if success_index < 6 {
-            let arguments =
-                format!(r#"{{"plan":[{{"step":"step-{success_index}","status":"in_progress"}}]}}"#);
+            let arguments = format!(
+                r#"{{"todos":[{{"content":"step-{success_index}","status":"in_progress"}}]}}"#
+            );
             vec![
-                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":format!("c{success_index}"),"function":{"name":"update_plan","arguments":arguments}}]},"finish_reason":null}]}),
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":format!("c{success_index}"),"function":{"name":"todowrite","arguments":arguments}}]},"finish_reason":null}]}),
                 json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
             ]
         } else {
@@ -4366,7 +4375,7 @@ return await tools.read({ file_path: "a.txt" })"#;
         let turn = counter.fetch_add(1, Ordering::SeqCst);
         let payload = if turn == 0 {
             vec![
-                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"update_plan","arguments":"{\"plan\":[{\"step\":\"inspect\",\"status\":\"in_progress\"}]}"}}]},"finish_reason":null}]}),
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"todowrite","arguments":"{\"todos\":[{\"content\":\"inspect\",\"status\":\"in_progress\"}]}"}}]},"finish_reason":null}]}),
                 json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
             ]
         } else {
@@ -5201,7 +5210,7 @@ return await tools.read({ file_path: "a.txt" })"#;
     }
 
     #[tokio::test]
-    async fn update_plan_populates_run_state_and_task_file() {
+    async fn todowrite_populates_run_state_without_a_task_file() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let counter = Arc::new(AtomicUsize::new(0));
@@ -5253,14 +5262,14 @@ return await tools.read({ file_path: "a.txt" })"#;
         let state = latest.lock().unwrap().clone().unwrap();
         let plan = state.plan.expect("plan in state");
         assert_eq!(plan["agent"][0].step, "inspect");
-        let task = std::fs::read_to_string(
-            dir.path()
+        // Stateless like upstream: no per-chat task file is written.
+        assert!(
+            !dir.path()
                 .join(".deep_agents")
                 .join("tasks")
-                .join("task_plan-chat.json"),
-        )
-        .unwrap();
-        assert!(task.contains("\"inspect\""));
+                .join("task_plan-chat.json")
+                .exists()
+        );
     }
 
     #[tokio::test]

@@ -35,7 +35,7 @@ use stark_store::{
     AgentRecord, AgentStore, CanvasStore, ChatStore, GroupStore, ScheduleRecord, ScheduleStore,
     WorkspaceRegistry, parse_schedule_time, schedule_json,
 };
-use stark_tools::{Checkpoint, PlanStore, QuestionBroker, evaluate_acceptance};
+use stark_tools::{Checkpoint, QuestionBroker, evaluate_acceptance};
 use tokio::sync::{broadcast, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
@@ -3396,13 +3396,42 @@ async fn state_handler(
 }
 
 async fn hydrate_plan(harness_root: &std::path::Path, value: &mut Value, chat_id: Option<&str>) {
-    if let Some(chat_id) = chat_id.filter(|chat_id| !chat_id.is_empty())
-        && let Ok(plan) = PlanStore::new(harness_root.to_path_buf())
-            .plan_state(chat_id)
-            .await
-        && !plan.is_empty()
-    {
-        value["plan"] = serde_json::to_value(plan).unwrap_or(Value::Null);
+    // Stateless todowrite (upstream): the plan is the latest recorded
+    // todowrite call in the chat rollout, keyed "todo".
+    let Some(chat_id) = chat_id.filter(|chat_id| !chat_id.is_empty()) else {
+        return;
+    };
+    let Some(path) = stark_store::rollout::find_rollout(harness_root, chat_id) else {
+        return;
+    };
+    let lines = stark_store::rollout::read_rollout(&path);
+    let Some(todos) = stark_store::rollout::latest_todowrite(&lines) else {
+        return;
+    };
+    let items: Vec<stark_contract::PlanItem> = todos
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    Some(stark_contract::PlanItem {
+                        step: item.get("content")?.as_str()?.to_string(),
+                        status: item
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("pending")
+                            .to_string(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if !items.is_empty() {
+        value["plan"] = serde_json::to_value(std::collections::BTreeMap::from([(
+            "todo".to_string(),
+            items,
+        )]))
+        .unwrap_or(Value::Null);
     }
 }
 

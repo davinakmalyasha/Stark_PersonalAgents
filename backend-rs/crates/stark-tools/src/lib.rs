@@ -17,7 +17,6 @@ mod patch;
 mod paths;
 mod permissions;
 mod personal;
-mod plan;
 mod processes;
 pub mod pty;
 mod questions;
@@ -28,6 +27,7 @@ pub mod search;
 pub mod shell;
 pub mod shell_select;
 mod skills;
+mod todo;
 mod truncate;
 mod verify;
 
@@ -87,7 +87,6 @@ pub use ds_fs::instruction_dir_key;
 pub use mcp::configured_servers;
 pub use mcp::mcp_instruction_summaries;
 pub use mcp::{McpManager, ServerConfig as McpServerConfig, init as init_mcp, search_tools};
-pub use plan::{PlanError, PlanStore, update_plan};
 pub use processes::{ProcessManager, ProcessStatus};
 pub use questions::QuestionBroker;
 pub use retention::{RetentionPolicy, RetentionReport, free_bytes, sweep_harness};
@@ -98,6 +97,7 @@ pub use skills::{
     SkillEntry, SkillSummary, catalog_block_for, catalog_block_for_agent, catalog_entries,
     skill_names, skill_summaries,
 };
+pub use todo::todowrite;
 pub use verify::{AcceptanceVerdict, CriterionStatus, CriterionVerdict, evaluate_acceptance};
 
 /// Tool membership and guard flags live in [`inventory`]: one `ToolMeta`
@@ -242,7 +242,6 @@ pub struct ToolContext {
     pub processes: Arc<ProcessManager>,
     pub checkpoint: Option<Arc<Checkpoint>>,
     pub approvals: Arc<ApprovalCache>,
-    pub plan_store: Arc<PlanStore>,
     pub harness_root: PathBuf,
     pub scope: String,
     pub mode: String,
@@ -321,7 +320,6 @@ impl ToolContext {
     ) -> Self {
         let workspace = workspace.into();
         Self {
-            plan_store: Arc::new(PlanStore::new(&workspace)),
             harness_root: workspace.clone(),
             cwd: Arc::new(Mutex::new(workspace.clone())),
             read_paths: Arc::new(Mutex::new(HashSet::new())),
@@ -367,11 +365,6 @@ impl ToolContext {
 
     pub fn with_checkpoint(mut self, checkpoint: Arc<Checkpoint>) -> Self {
         self.checkpoint = Some(checkpoint);
-        self
-    }
-
-    pub fn with_plan_store(mut self, plan_store: Arc<PlanStore>) -> Self {
-        self.plan_store = plan_store;
         self
     }
 
@@ -1495,7 +1488,8 @@ pub async fn dispatch(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcom
         ("run_command", "shell"),
         ("ask_user", "ask_user_question"),
         ("call_subagent", "spawn_agent"),
-        ("todo_write", "update_plan"),
+        ("todo_write", "todowrite"),
+        ("update_plan", "todowrite"),
     ];
     if let Some((legacy, replacement)) = LEGACY_REPLACEMENTS
         .iter()
@@ -1701,7 +1695,7 @@ pub async fn dispatch(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcom
         "ask_user_question" => ds_session::ask_user_question(ctx, args).await,
         "skill" => skills::skill(ctx, args).await,
         "tool_search" => mcp::search_tools(ctx, args).await,
-        "update_plan" => update_plan(ctx, args).await,
+        "todowrite" => todowrite(ctx, args).await,
         "browser_act" => cancelable(ctx, "browser_act", browser::browser_act(ctx, args)).await,
         "dfd_bridge" => dfd::dfd_bridge(ctx, args).await,
         "create_client" => dfd::create_client(ctx, args).await,
@@ -1855,7 +1849,7 @@ mod tests {
         assert!(properties.get("workdir").is_some());
         assert!(properties.get("timeout").is_some());
         assert!(properties.get("background").is_some());
-        assert!(tool_names(&specs).contains(&"update_plan"));
+        assert!(tool_names(&specs).contains(&"todowrite"));
     }
 
     #[test]
@@ -1870,7 +1864,7 @@ mod tests {
         assert!(tool_names(&plan).contains(&"spawn_agent"));
         assert!(tool_names(&plan).contains(&"execute"));
         assert!(!tool_names(&plan).contains(&"agent"));
-        assert!(tool_names(&plan).contains(&"update_plan"));
+        assert!(tool_names(&plan).contains(&"todowrite"));
         assert!(tool_names(&plan).contains(&"shell"));
 
         // Legacy scopes keep the old plan filter.
@@ -1904,7 +1898,7 @@ mod tests {
         assert!(names.contains(&"apply_patch"));
         assert!(names.contains(&"edit"));
         assert!(names.contains(&"spawn_agent"));
-        assert!(names.contains(&"update_plan"));
+        assert!(names.contains(&"todowrite"));
         assert!(!names.contains(&"web_fetch"));
         assert!(!names.contains(&"web_search"));
         assert!(!names.contains(&"read_file"));
@@ -1917,7 +1911,7 @@ mod tests {
         assert!(names.contains(&"read"));
         assert!(names.contains(&"glob"));
         assert!(names.contains(&"grep"));
-        assert!(names.contains(&"update_plan"));
+        assert!(names.contains(&"todowrite"));
         assert!(names.contains(&"read_pdf"));
         assert!(names.contains(&"create_docx"));
         assert!(names.contains(&"look_at_screen"));
@@ -2487,7 +2481,7 @@ mod v2_surface_tests {
             "wait_agent",
             "interrupt_agent",
             "close_agent",
-            "update_plan",
+            "todowrite",
             "execute",
         ];
         // execute is appended last by the surface builder.
@@ -2617,7 +2611,7 @@ mod code_mode_policy_tests {
         for direct in [
             "execute",
             "job",
-            "update_plan",
+            "todowrite",
             "skill",
             "ask_user_question",
             "spawn_agent",

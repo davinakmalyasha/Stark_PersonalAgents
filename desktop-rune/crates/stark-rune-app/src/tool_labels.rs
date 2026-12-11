@@ -47,7 +47,7 @@ pub fn verb(name: &str) -> &str {
         "skill" => "Loaded skill",
         "spawn_agent" => "Spawned agent",
         "tool_search" => "Searched tools",
-        "update_plan" => "Updated plan",
+        "todowrite" => "Updated todos",
         "wait_agent" => "Waited for agent",
         "web_fetch" => "Fetched",
         "web_search" => "Searched web",
@@ -113,7 +113,7 @@ pub fn summary(name: &str) -> &str {
         "skill" => "loaded a skill",
         "spawn_agent" => "created an agent",
         "tool_search" => "searched tools",
-        "update_plan" => "updated the plan",
+        "todowrite" => "updated the todo list",
         "wait_agent" => "waited for an agent",
         "web_fetch" => "fetched pages",
         "web_search" => "searched the web",
@@ -145,7 +145,7 @@ pub fn icon_kind(name: &str) -> IconKind {
         "glob" | "list_files" => IconKind::Folder,
         "read" | "read_image" | "read_file" | "read_pdf" => IconKind::File,
         "write" | "write_file" | "edit" | "edit_file" | "apply_patch" | "create_docx"
-        | "create_xlsx" | "update_plan" => IconKind::FileEdit,
+        | "create_xlsx" | "todowrite" => IconKind::FileEdit,
         "browser_act" | "look_at_screen" | "set_screen_share" => IconKind::Globe,
         "agent" | "delegate" | "spawn_agent" | "message_agent" | "interrupt_agent"
         | "close_agent" | "wait_agent" | "delegation_status" => IconKind::Bot,

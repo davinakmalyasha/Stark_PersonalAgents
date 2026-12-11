@@ -624,6 +624,46 @@ pub fn read_rollout(path: &Path) -> Vec<RolloutLine> {
     parse_rollout_text(&text)
 }
 
+/// The most recent completed `todowrite` call's `todos` array (upstream
+/// todowrite is stateless: the rollout history is the only store).
+pub fn latest_todowrite(lines: &[RolloutLine]) -> Option<Value> {
+    let mut completed = std::collections::HashSet::new();
+    for line in lines {
+        if let RolloutItem::ResponseItem {
+            payload:
+                ResponseItemPayload::FunctionCallOutput {
+                    call_id, is_error, ..
+                },
+            ..
+        } = &line.item
+            && !*is_error
+        {
+            completed.insert(call_id.clone());
+        }
+    }
+    let mut latest = None;
+    for line in lines {
+        if let RolloutItem::ResponseItem {
+            payload:
+                ResponseItemPayload::FunctionCall {
+                    call_id,
+                    name,
+                    arguments,
+                    ..
+                },
+            ..
+        } = &line.item
+            && name == "todowrite"
+            && completed.contains(call_id)
+            && let Ok(parsed) = serde_json::from_str::<Value>(arguments)
+            && let Some(todos) = parsed.get("todos").filter(|todos| todos.is_array())
+        {
+            latest = Some(todos.clone());
+        }
+    }
+    latest
+}
+
 pub fn parse_rollout_text(text: &str) -> Vec<RolloutLine> {
     let mut lines = Vec::new();
     let mut raw_lines: Vec<&str> = text.lines().collect();

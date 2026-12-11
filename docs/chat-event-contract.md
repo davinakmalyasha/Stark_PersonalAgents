@@ -220,8 +220,8 @@ Shell execution mirrors upstream OpenCode (`Shell`/`Pty` services):
 - The `shell` tool is the model-facing surface: foreground timeouts move
   to the background and notify the session (`<background-result
   kind="shell">`); an explicit background timeout stops the command.
-  Shells run under the detached shell daemon when one is registered
-  (`.deep_agents/shell/daemon.json`), so they outlive server restarts;
+  Shells run as pipes in the detached persistent-PTY daemon
+  (protocol v9, `.deep_agents/pty/`), so they outlive server restarts;
   `STARK_SHELL_DAEMON=0` forces the in-process runner.
 - PTY sessions: `POST /api/pty` `{command?, args?, cwd?, title?, env?,
   size?}` (or Stark's `workspace_id` for cwd resolution),
@@ -232,13 +232,16 @@ Shell execution mirrors upstream OpenCode (`Shell`/`Pty` services):
   stay readable until 25 are retained.
 
 Divergences from upstream are marked inline with
-`// DIVERGES FROM vendor/opencode (<path>): <reason>` (poll transport
-instead of the PTY WebSocket — exited-session attach returns remaining
-output instead of closing — sandbox-built PTY environment, loopback
-daemon HTTP instead of pipes with in-process fallback when no daemon is
-registered, Stark permission engine in front of shell creation, legacy
-`bash` arguments (`timeoutMs`, `run_in_background`, `description`) still
-accepted).
+`// DIVERGES FROM vendor/opencode (<path>): <reason>` (legacy poll
+transport on `/api/pty` instead of the PTY WebSocket — exited-session
+attach returns remaining output instead of closing — sandbox-built PTY
+environment, in-process shell fallback when `STARK_SHELL_DAEMON=0` or
+the daemon binary cannot spawn, Stark permission engine in front of
+shell creation, legacy `bash` arguments (`timeoutMs`,
+`run_in_background`, `description`) still accepted). The persistent
+PTY surface (`/api/experimental/persistent-pty/*`) is protocol v9 over
+the daemon; its snapshot checkpoint is a Stark text-model state, not a
+ghostty checkpoint, and `foregroundProcess` is not tracked yet.
 
 ## Code Mode (`execute`)
 

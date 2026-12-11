@@ -5,17 +5,17 @@
 //! Behavior mirrors upstream: durable records, file-backed output with
 //! cursor paging, `result` bounded ends with a cut note, graceful stop
 //! (SIGTERM → SIGKILL after 3 s), timeout arming, retained/exited caps,
-//! and 7-day retention. Execution runs in-process locally, or in the
-//! detached shell daemon when one is registered for the harness
-//! (`.deep_agents/shell/daemon.json`) so commands outlive server
-//! restarts like upstream's process daemon.
+//! and 7-day retention. Execution runs in the detached persistent-PTY
+//! daemon's pipes (protocol v9) so commands outlive server restarts
+//! like upstream's process daemon; records stay in the local store.
 //!
 //! Stark divergence: the permission/sandbox decision happens in the tool
 //! layer before `create` (upstream's `prepare` hook point); this service
 //! only executes.
-//! DIVERGES FROM vendor/opencode (packages/core/src/shell.ts): in-process
-//! fallback when no daemon is registered, and daemon IPC over loopback
-//! HTTP instead of the persistent-pty pipe transport.
+//! DIVERGES FROM vendor/opencode (packages/core/src/shell.ts): an
+//! in-process fallback backend remains for `STARK_SHELL_DAEMON=0` and
+//! environments where the daemon binary cannot spawn (upstream always
+//! uses the daemon).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -215,10 +215,8 @@ impl ShellManager {
     }
 
     /// Age sweep: terminal records older than retention lose row + file.
+    /// (Backend-agnostic: records live in the local store either way.)
     pub async fn prune(&self) -> ShellResult<()> {
-        if let Backend::Daemon(client) = &self.backend {
-            return client.prune().await;
-        }
         let cutoff = now_ms() - SHELL_RETENTION_MS;
         let files = self
             .store
@@ -622,10 +620,9 @@ impl ShellManager {
     }
 
     /// Replace the running command's timeout from now; 0 clears it.
+    /// (Backend-agnostic: the arm timer stops through `stop`, which
+    /// dispatches per backend.)
     pub async fn timeout(self: &Arc<Self>, id: &str, duration_ms: i64) -> ShellResult<ShellRecord> {
-        if let Backend::Daemon(client) = &self.backend {
-            return client.timeout(id, duration_ms).await;
-        }
         let record = self.get(id).await?;
         if record.is_terminal() || record.stop_reason.is_some() {
             return Ok(record);
@@ -664,13 +661,6 @@ impl ShellManager {
     }
 
     pub async fn release(&self, id: &str) -> ShellResult<()> {
-        if let Backend::Daemon(client) = &self.backend {
-            let result = client.release(id).await;
-            if result.is_ok() {
-                self.registry().mark_delivered(id);
-            }
-            return result;
-        }
         let record = self.get(id).await?;
         if record.retain {
             self.store
@@ -1008,135 +998,257 @@ pub fn page_output(bytes: &[u8], cursor: i64, limit: i64, running: bool) -> Shel
 }
 
 // ---------------------------------------------------------------------------
-// Daemon client (loopback HTTP to `stark-server shell-daemon`).
+// Daemon client (persistent-PTY daemon pipes, protocol v9).
+//
+// Shell processes run inside the detached `stark-server pty-daemon`
+// (upstream `packages/core/src/persistent-pty` pipe surface) instead of
+// the old loopback-HTTP shell daemon. Records stay in the local
+// ShellStore; the daemon owns only the live processes. Pipe identity is
+// kept in memory and recovered from daemon pipe metadata (`shellID`)
+// after a server restart.
 
-#[derive(Clone)]
 pub struct DaemonClient {
-    base: String,
-    token: String,
-    client: reqwest::Client,
+    service: Arc<crate::persistent_pty::PersistentPtyService>,
+    store: ShellStore,
     harness_root: PathBuf,
+    pipes: Arc<Mutex<HashMap<String, u64>>>,
 }
 
 impl DaemonClient {
-    pub fn daemon_file(root: &Path) -> PathBuf {
-        root.join(".deep_agents").join("shell").join("daemon.json")
-    }
-
     pub async fn from_file(root: &Path) -> Option<Self> {
-        let text = tokio::fs::read_to_string(Self::daemon_file(root))
-            .await
-            .ok()?;
-        let value: Value = serde_json::from_str(&text).ok()?;
-        let port = value.get("port")?.as_u64()?;
-        let token = value.get("token")?.as_str()?.to_string();
-        let client = Self {
-            base: format!("http://127.0.0.1:{port}"),
-            token,
-            client: reqwest::Client::new(),
+        let store = ShellStore::open(root).await.ok()?;
+        let service = Arc::new(crate::persistent_pty::PersistentPtyService::new(
+            root.join(".deep_agents").join("pty"),
+        ));
+        // Available when a daemon is already answering, or when the
+        // spawn binary is the real server binary (src/bin) / an explicit
+        // STARK_PTY_BIN override — the transport then spawns the daemon
+        // lazily on first use. In unit tests current_exe is the test
+        // binary, whose `pty-daemon` arg would be eaten by libtest, so
+        // stay on the local backend there.
+        let ping_ok = service.ping().await.is_ok();
+        let spawnable = std::env::var_os("STARK_PTY_BIN").is_some_and(|value| !value.is_empty())
+            || std::env::current_exe()
+                .ok()
+                .and_then(|path| {
+                    path.file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                })
+                .is_some_and(|name| name.starts_with("stark-server"));
+        (ping_ok || spawnable).then(|| Self {
+            service,
+            store,
             harness_root: root.to_path_buf(),
-        };
-        client.health().await.then_some(client)
+            pipes: Arc::new(Mutex::new(HashMap::new())),
+        })
     }
 
-    async fn health(&self) -> bool {
-        self.request(reqwest::Method::GET, "/health", None)
-            .await
-            .is_ok()
+    fn registry(&self) -> Arc<crate::job_registry::JobRegistry> {
+        crate::job_registry::JobRegistry::for_root(self.harness_root.clone())
     }
 
-    async fn request(
-        &self,
-        method: reqwest::Method,
-        path: &str,
-        body: Option<Value>,
-    ) -> ShellResult<Value> {
-        let mut builder = self
-            .client
-            .request(method, format!("{}{path}", self.base))
-            .header("x-stark-shell-token", &self.token)
-            .timeout(Duration::from_secs(30));
-        if let Some(body) = body {
-            builder = builder.json(&body);
+    async fn pipe_id(&self, shell_id: &str) -> Option<u64> {
+        if let Some(id) = self.pipes.lock().unwrap().get(shell_id).copied() {
+            return Some(id);
         }
-        let response = builder
-            .send()
-            .await
-            .map_err(|e| ShellError::Failed(format!("shell daemon unreachable: {e}")))?;
-        let status = response.status();
-        let text = response
-            .text()
+        let pipes = self.service.list_pipes().await.ok()?;
+        let found = pipes
+            .iter()
+            .find(|pipe| pipe.metadata.get("shellID").and_then(Value::as_str) == Some(shell_id));
+        found.map(|pipe| {
+            self.pipes
+                .lock()
+                .unwrap()
+                .insert(shell_id.to_string(), pipe.id);
+            pipe.id
+        })
+    }
+
+    /// Syncs a running record from its daemon pipe (upstream daemon is
+    /// authoritative for liveness once spawned).
+    async fn refresh(&self, record: &ShellRecord) -> ShellResult<ShellRecord> {
+        if record.is_terminal() {
+            return Ok(record.clone());
+        }
+        let Some(pipe_id) = self.pipe_id(&record.id).await else {
+            return Ok(record.clone());
+        };
+        let pipes = self.service.list_pipes().await.unwrap_or_default();
+        let Some(pipe) = pipes.iter().find(|pipe| pipe.id == pipe_id) else {
+            return Ok(record.clone());
+        };
+        let (final_status, exit) = match &pipe.lifecycle {
+            crate::persistent_pty::TerminalLifecycle::Running => return Ok(record.clone()),
+            crate::persistent_pty::TerminalLifecycle::Exited { exit_code, .. } => {
+                let status = match record.stop_reason.as_deref() {
+                    Some("timeout") => "timeout",
+                    Some("killed") => "killed",
+                    _ => "exited",
+                };
+                (status, exit_code.map(i64::from))
+            }
+            crate::persistent_pty::TerminalLifecycle::Failed { .. } => ("exited", None),
+        };
+        self.store
+            .finish(&record.id, final_status, exit, None, None, now_ms())
             .await
             .map_err(|e| ShellError::Failed(e.to_string()))?;
-        let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-        if status.as_u16() == 404 {
-            return Err(ShellError::NotFound(path.to_string()));
-        }
-        if !status.is_success() {
-            let message = value
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("shell daemon error")
-                .to_string();
-            return Err(ShellError::Failed(message));
-        }
-        Ok(value)
-    }
-
-    fn record(&self, info: &Value) -> ShellRecord {
-        record_from_info(info)
+        let (job_status, job_error) = match final_status {
+            "killed" => (crate::job_registry::JobStatus::Cancelled, None),
+            "timeout" => (
+                crate::job_registry::JobStatus::Error,
+                Some("timed out".to_string()),
+            ),
+            _ => match exit {
+                Some(0) | None => (crate::job_registry::JobStatus::Completed, None),
+                Some(code) => (
+                    crate::job_registry::JobStatus::Error,
+                    Some(format!("Exit code: {code}")),
+                ),
+            },
+        };
+        self.registry()
+            .update(&record.id, job_status, None, job_error);
+        self.store
+            .get(&record.id)
+            .await
+            .map_err(|e| ShellError::Failed(e.to_string()))?
+            .ok_or_else(|| ShellError::NotFound(record.id.clone()))
     }
 
     async fn create(&self, input: &CreateShellInput) -> ShellResult<ShellRecord> {
-        let body = json!({
-            "command": input.command,
-            "cwd": input.cwd.to_string_lossy(),
-            "timeout_ms": input.timeout_ms,
-            "shell_program": input.shell_program,
-            "compat": input.compat,
-            "env_extra": input.env_extra,
-            "metadata": input.metadata,
-            "tool_call": input.tool_call,
-            "session_id": input.session_id,
-            "call_id": input.call_id,
-            "retain": input.retain,
-        });
-        let info = self
-            .request(reqwest::Method::POST, "/shells", Some(body))
-            .await?;
-        Ok(self.record(&info))
+        if !input.cwd.is_dir() {
+            return Err(ShellError::Failed(format!(
+                "Working directory does not exist: {}",
+                input.cwd.display()
+            )));
+        }
+        let id = new_shell_id();
+        let program = match &input.shell_program {
+            Some(program) => program.clone(),
+            None => crate::shell_select::resolve(if input.compat {
+                crate::shell_select::ShellPriority::Compat
+            } else {
+                crate::shell_select::ShellPriority::Config
+            }),
+        };
+        let args = crate::shell_select::args(&program, &input.command);
+        let file = self.store.output_path(&id);
+        if let Some(parent) = file.parent() {
+            let _ = tokio::fs::create_dir_all(parent).await;
+        }
+        let _ = tokio::fs::write(&file, []).await;
+        // Base = sandbox secret allowlist (SystemRoot & friends — managed
+        // shells such as Windows PowerShell will not even load without
+        // them), exactly like the local wrap path; then our markers and
+        // per-spawn extras override.
+        let mut env: HashMap<String, String> = stark_sandbox::secrets::env_pairs()
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        env.insert("TERM".to_string(), "xterm-256color".to_string());
+        env.insert("OPENCODE_TERMINAL".to_string(), "1".to_string());
+        env.insert("STARK_TERMINAL".to_string(), "1".to_string());
+        for (key, value) in &input.env_extra {
+            env.insert(key.clone(), value.clone());
+        }
+        let mut metadata = serde_json::Map::new();
+        metadata.insert("shellID".to_string(), json!(id.clone()));
+        let pipe = self
+            .service
+            .create_pipe(crate::persistent_pty::CreatePipeInput {
+                program: program.clone(),
+                args: args.clone(),
+                cwd: input.cwd.clone(),
+                env,
+                group_id: input.session_id.clone().unwrap_or_else(|| "shell".to_string()),
+                output_path: file.clone(),
+                metadata,
+            })
+            .await
+            .map_err(|error| {
+                ShellError::Failed(format!(
+                    "failed to start process: {error}. If bash is missing, install Git Bash or set STARK_BASH to a bash executable."
+                ))
+            })?;
+        self.pipes.lock().unwrap().insert(id.clone(), pipe.id);
+        let started = now_ms();
+        let deadline = (input.timeout_ms > 0).then(|| started + input.timeout_ms);
+        let record = ShellRecord {
+            id: id.clone(),
+            command: input.command.clone(),
+            cwd: input.cwd.to_string_lossy().to_string(),
+            shell: program,
+            file: file.to_string_lossy().to_string(),
+            pid: pipe.pid.map(i64::from),
+            status: "running".to_string(),
+            exit: None,
+            signal: None,
+            killed: None,
+            metadata: input.metadata.clone(),
+            tool_call: input.tool_call.clone(),
+            session_id: input.session_id.clone(),
+            call_id: input.call_id.clone(),
+            timeout_deadline_ms: deadline,
+            stop_reason: None,
+            retain: input.retain,
+            started_ms: started,
+            completed_ms: None,
+            read_cursor: 0,
+        };
+        self.store
+            .create(&record)
+            .await
+            .map_err(|e| ShellError::Failed(e.to_string()))?;
+        Ok(record)
     }
 
     async fn get(&self, id: &str) -> ShellResult<ShellRecord> {
-        let info = self
-            .request(reqwest::Method::GET, &format!("/shells/{id}"), None)
-            .await?;
-        Ok(self.record(&info))
+        let record = self
+            .store
+            .get(id)
+            .await
+            .map_err(|e| ShellError::Failed(e.to_string()))?
+            .ok_or_else(|| ShellError::NotFound(id.to_string()))?;
+        self.refresh(&record).await
     }
 
     async fn list(&self) -> ShellResult<Vec<ShellRecord>> {
-        let value = self.request(reqwest::Method::GET, "/shells", None).await?;
-        Ok(value
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .map(|info| self.record(info))
-            .collect())
+        let running = self
+            .store
+            .list_running()
+            .await
+            .map_err(|e| ShellError::Failed(e.to_string()))?;
+        let mut out = Vec::with_capacity(running.len());
+        for record in &running {
+            if let Ok(fresh) = self.refresh(record).await
+                && fresh.status == "running"
+            {
+                out.push(fresh);
+            }
+        }
+        Ok(out)
     }
 
     async fn list_by_session(
         &self,
         session_id: &str,
-        _limit: usize,
+        limit: usize,
     ) -> ShellResult<Vec<ShellRecord>> {
-        // The daemon filters by session metadata; fall back to its list and
-        // filter locally (session lists are small).
-        let all = self.list().await?;
-        Ok(all
-            .into_iter()
-            .filter(|record| record.session_id.as_deref() == Some(session_id))
-            .collect())
+        let rows = self
+            .store
+            .list_by_session(session_id, limit)
+            .await
+            .map_err(|e| ShellError::Failed(e.to_string()))?;
+        let mut out = Vec::with_capacity(rows.len());
+        for record in &rows {
+            out.push(
+                self.refresh(record)
+                    .await
+                    .unwrap_or_else(|_| record.clone()),
+            );
+        }
+        Ok(out)
     }
 
     async fn by_tool_call(
@@ -1144,17 +1256,15 @@ impl DaemonClient {
         session_id: &str,
         call_id: &str,
     ) -> ShellResult<Option<ShellRecord>> {
-        let value = self
-            .request(
-                reqwest::Method::GET,
-                &format!("/shells/by-tool-call?session_id={session_id}&call_id={call_id}"),
-                None,
-            )
-            .await?;
-        if value.is_null() {
-            return Ok(None);
+        let record = self
+            .store
+            .by_tool_call(session_id, call_id)
+            .await
+            .map_err(|e| ShellError::Failed(e.to_string()))?;
+        match record {
+            Some(record) => Ok(Some(self.refresh(&record).await?)),
+            None => Ok(None),
         }
-        Ok(Some(self.record(&value)))
     }
 
     async fn wait(&self, id: &str) -> ShellResult<ShellRecord> {
@@ -1168,114 +1278,142 @@ impl DaemonClient {
     }
 
     async fn output(&self, id: &str, cursor: i64, limit: i64) -> ShellResult<ShellOutput> {
-        let value = self
-            .request(
-                reqwest::Method::GET,
-                &format!("/shells/{id}/output?cursor={cursor}&limit={limit}"),
-                None,
-            )
-            .await?;
-        Ok(ShellOutput {
-            output: value
-                .get("output")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
-            cursor: value.get("cursor").and_then(Value::as_i64).unwrap_or(0),
-            size: value.get("size").and_then(Value::as_i64).unwrap_or(0),
-            truncated: value
-                .get("truncated")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-        })
+        let record = self.get(id).await?;
+        let bytes = tokio::fs::read(&record.file).await.unwrap_or_default();
+        Ok(crate::shell::page_output(
+            &bytes,
+            cursor,
+            limit,
+            record.status == "running",
+        ))
     }
 
     async fn stop(&self, id: &str, reason: &str) -> ShellResult<ShellRecord> {
-        let info = self
-            .request(
-                reqwest::Method::POST,
-                &format!("/shells/{id}/stop"),
-                Some(json!({"reason": reason})),
-            )
-            .await?;
-        Ok(self.record(&info))
-    }
-
-    async fn timeout(&self, id: &str, duration_ms: i64) -> ShellResult<ShellRecord> {
-        let info = self
-            .request(
-                reqwest::Method::POST,
-                &format!("/shells/{id}/timeout"),
-                Some(json!({"duration_ms": duration_ms})),
-            )
-            .await?;
-        Ok(self.record(&info))
+        let record = self.get(id).await?;
+        if record.is_terminal() || record.stop_reason.is_some() {
+            return Ok(record);
+        }
+        self.store
+            .set_stop_reason(id, reason)
+            .await
+            .map_err(|e| ShellError::Failed(e.to_string()))?;
+        if let Some(pipe_id) = self.pipe_id(id).await {
+            match self
+                .service
+                .signal_pipe(pipe_id, crate::persistent_pty::ProcessSignal::Term)
+                .await
+            {
+                Ok(()) => {
+                    let service = self.service.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(STOP_GRACE).await;
+                        let _ = service.terminate_pipe(pipe_id).await;
+                    });
+                }
+                Err(_) => {
+                    let _ = self.service.terminate_pipe(pipe_id).await;
+                }
+            }
+        }
+        self.get(id).await
     }
 
     async fn remove(&self, id: &str) -> ShellResult<()> {
-        let _ = self
-            .request(reqwest::Method::DELETE, &format!("/shells/{id}"), None)
-            .await?;
+        let record = self.get(id).await?;
+        if let Some(pipe_id) = self.pipe_id(id).await {
+            let _ = self.service.terminate_pipe(pipe_id).await;
+            self.pipes.lock().unwrap().remove(id);
+        }
+        if let Some(file) = self
+            .store
+            .delete(id)
+            .await
+            .map_err(|e| ShellError::Failed(e.to_string()))?
+        {
+            let _ = tokio::fs::remove_file(&file).await;
+        }
+        let _ = record;
         Ok(())
-    }
-
-    async fn release(&self, id: &str) -> ShellResult<()> {
-        let _ = self
-            .request(
-                reqwest::Method::POST,
-                &format!("/shells/{id}/release"),
-                None,
-            )
-            .await?;
-        Ok(())
-    }
-
-    async fn prune(&self) -> ShellResult<()> {
-        let _ = self.harness_root;
-        Ok(())
-    }
-}
-
-fn record_from_info(info: &Value) -> ShellRecord {
-    let text = |key: &str| info.get(key).and_then(Value::as_str).map(str::to_string);
-    ShellRecord {
-        id: text("id").unwrap_or_default(),
-        command: text("command").unwrap_or_default(),
-        cwd: text("cwd").unwrap_or_default(),
-        shell: text("shell").unwrap_or_default(),
-        file: text("file").unwrap_or_default(),
-        pid: info.get("pid").and_then(Value::as_i64),
-        status: text("status").unwrap_or_default(),
-        exit: info.get("exit").and_then(Value::as_i64),
-        signal: text("signal"),
-        killed: None,
-        metadata: info.get("metadata").cloned().unwrap_or_else(|| json!({})),
-        tool_call: None,
-        session_id: info
-            .get("metadata")
-            .and_then(|m| m.get("sessionID"))
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        call_id: None,
-        timeout_deadline_ms: None,
-        stop_reason: None,
-        retain: false,
-        started_ms: info
-            .get("time")
-            .and_then(|t| t.get("started"))
-            .and_then(Value::as_i64)
-            .unwrap_or(0),
-        completed_ms: info
-            .get("time")
-            .and_then(|t| t.get("completed"))
-            .and_then(Value::as_i64),
-        read_cursor: 0,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn daemon_backend_runs_shells_through_persistent_pipes() {
+        // Point the transport at the built stark-server binary (sibling
+        // of the test binary: deps/ -> debug/). Skips when unavailable
+        // (e.g. libtest-only builds without the bin artifact).
+        let exe = std::env::current_exe().unwrap();
+        let server_bin = exe
+            .parent()
+            .and_then(|deps| deps.parent())
+            .map(|debug| {
+                debug.join(if cfg!(windows) {
+                    "stark-server.exe"
+                } else {
+                    "stark-server"
+                })
+            });
+        let Some(server_bin) = server_bin.filter(|path| path.exists()) else {
+            eprintln!("skipping daemon shell test: no stark-server binary");
+            return;
+        };
+        // SAFETY: unique env read by the PTY transport binary resolver.
+        unsafe { std::env::set_var("STARK_PTY_BIN", &server_bin) };
+
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let manager = ShellManager::for_harness(dir.path()).await;
+        assert!(manager.is_daemon(), "expected daemon backend");
+
+        let record = manager
+            .create(CreateShellInput {
+                command: "echo daemon-pipe-ok".to_string(),
+                cwd: work.clone(),
+                timeout_ms: 0,
+                shell_program: None,
+                compat: true,
+                env_extra: vec![],
+                metadata: json!({}),
+                tool_call: None,
+                session_id: Some("chat-daemon".to_string()),
+                call_id: None,
+                retain: false,
+            })
+            .await
+            .expect("daemon create");
+        let settled = manager.wait(&record.id).await.expect("daemon wait");
+        assert_eq!(settled.status, "exited", "{settled:?}");
+        let output = manager.output(&record.id, 0, 4096).await.expect("output");
+        assert!(output.output.contains("daemon-pipe-ok"), "{}", output.output);
+
+        // Background sleep + stop through the daemon pipe.
+        let sleeper = manager
+            .create(CreateShellInput {
+                command: "sleep 30".to_string(),
+                cwd: work.clone(),
+                timeout_ms: 0,
+                shell_program: None,
+                compat: true,
+                env_extra: vec![],
+                metadata: json!({}),
+                tool_call: None,
+                session_id: Some("chat-daemon".to_string()),
+                call_id: None,
+                retain: false,
+            })
+            .await
+            .expect("daemon create sleeper");
+        let stopped = manager.stop(&sleeper.id, "killed").await.expect("daemon stop");
+        // Stop signals now; the record settles on the next refresh.
+        let _ = stopped;
+        let settled = manager.wait(&sleeper.id).await.expect("daemon wait sleeper");
+        assert_eq!(settled.status, "killed", "{settled:?}");
+    }
 
     #[test]
     fn capture_whole_output_is_untouched() {

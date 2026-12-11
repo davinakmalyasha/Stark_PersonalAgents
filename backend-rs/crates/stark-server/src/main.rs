@@ -54,7 +54,6 @@ mod pairing;
 mod pty_daemon;
 mod schedule_runner;
 mod screen_routes;
-mod shell_daemon;
 mod voice;
 use durable_agents::agent_loop;
 use group_runner::group_loop;
@@ -113,9 +112,33 @@ impl PtyTickets {
 fn persistent_pty_service(
     harness_root: &std::path::Path,
 ) -> Arc<stark_tools::persistent_pty::PersistentPtyService> {
-    Arc::new(stark_tools::persistent_pty::PersistentPtyService::new(
-        harness_root.join(".deep_agents").join("pty"),
-    ))
+    let root = harness_root.join(".deep_agents").join("pty");
+    // Restart adoption: a handoff prepared before the last shutdown is
+    // persisted beside the daemon runtime dir; claim it on first
+    // connect (upstream client-driven handoff; the daemon stops when
+    // its owner vanishes without a ticket, so this file is the only
+    // restart-survival path for terminal sessions).
+    if let Ok(text) = std::fs::read_to_string(root.join("handoff.json"))
+        && let Ok(handoff) = serde_json::from_str::<stark_tools::persistent_pty::Handoff>(&text)
+        && handoff.expires_at > stark_tools::persistent_pty::unix_now_ms()
+    {
+        return Arc::new(
+            stark_tools::persistent_pty::PersistentPtyService::with_handoff(root, handoff),
+        );
+    }
+    Arc::new(stark_tools::persistent_pty::PersistentPtyService::new(root))
+}
+
+fn persist_pty_handoff(
+    harness_root: &std::path::Path,
+    handoff: &stark_tools::persistent_pty::Handoff,
+) {
+    let root = harness_root.join(".deep_agents").join("pty");
+    let _ = std::fs::create_dir_all(&root);
+    let _ = std::fs::write(
+        root.join("handoff.json"),
+        serde_json::to_string(handoff).unwrap_or_default(),
+    );
 }
 
 #[derive(Clone)]
@@ -408,11 +431,6 @@ fn build_provider_map(config: &ConfigStore) -> HashMap<String, Provider> {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    // Detached shell daemon mode (`stark-server shell-daemon`): owns shell
-    // commands so they outlive server restarts.
-    if std::env::args().any(|arg| arg == "shell-daemon") {
-        return shell_daemon::run().await;
-    }
     // Detached persistent-PTY daemon mode (`stark-server pty-daemon
     // --runtime-dir <root> --name <id>`): owns terminal sessions across
     // server restarts (upstream persistent-pty daemon).
@@ -695,7 +713,8 @@ async fn main() -> anyhow::Result<()> {
             }
         }));
     }
-    shell_daemon::ensure(&harness_root).await;
+    // The persistent-PTY daemon (shell pipes + terminals) spawns lazily
+    // on first use via the transport; nothing to ensure at boot.
     let shells_manager = stark_tools::shell::ShellManager::for_harness(&harness_root).await;
     let command_ledger = FileCommandLedger::open_or_empty(
         harness_root
@@ -4838,7 +4857,12 @@ async fn persistent_pty_handoff_handler(State(state): State<ServerState>) -> Res
         state.persistent_ptys.handoff().await
     };
     match prepared {
-        Ok(handoff) => Json(json!({"handoff": handoff})).into_response(),
+        Ok(handoff) => {
+            if let Some(handoff) = &handoff {
+                persist_pty_handoff(&state.harness_root, handoff);
+            }
+            Json(json!({"handoff": handoff})).into_response()
+        }
         Err(error) => pty_error_response(error),
     }
 }

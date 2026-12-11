@@ -9,6 +9,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 mod agents;
+mod blob_store;
 mod canvas;
 mod groups;
 mod inbox;
@@ -21,6 +22,10 @@ mod session_search;
 pub mod shells;
 mod workspaces;
 pub use agents::{AgentRecord, AgentStore};
+pub use blob_store::{
+    BlobData, BlobInfo, LIST_DEFAULT_LIMIT, LIST_MAX_LIMIT, MAX_BLOB_BYTES, blob_hash,
+    detect_media_type,
+};
 pub use canvas::CanvasStore;
 pub use groups::{GroupStore, NewGroupMessage};
 pub use inbox::InboxRecord;
@@ -1177,6 +1182,26 @@ impl ChatStore {
             .await
     }
 
+    /// Links a chat under a parent chat (session import with parentID).
+    pub async fn set_parent_chat(
+        &self,
+        chat_id: &str,
+        parent_chat_id: &str,
+        parent_workspace_id: &str,
+    ) -> Result<(), StoreError> {
+        validate_chat_id(chat_id)?;
+        sqlx::query(
+            "UPDATE chats SET parent_chat_id = ?, parent_workspace_id = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(parent_chat_id)
+        .bind(parent_workspace_id)
+        .bind(now_iso())
+        .bind(chat_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     pub async fn set_chat_agent_with_hash(
         &self,
         chat_id: &str,
@@ -2265,6 +2290,56 @@ impl ChatStore {
         title: &str,
     ) -> Result<bool, StoreError> {
         session_search::rename_session(&self.pool, session_id, title).await
+    }
+
+    /// Stores `data` as a content-addressed blob (SHA-256 hex key).
+    /// Identical bytes dedup: the existing row is returned with
+    /// `deduplicated: true`. Mime is sniffed from the first 64 bytes,
+    /// falling back to `mime`, then `application/octet-stream`.
+    /// Payloads over `MAX_BLOB_BYTES` are rejected (see `blob_store`).
+    pub async fn put_blob(&self, data: &[u8], mime: Option<&str>) -> Result<BlobInfo, StoreError> {
+        blob_store::put_blob(&self.pool, data, mime).await
+    }
+
+    /// The stored bytes for `hash`, or `None` when absent. A malformed
+    /// hash (not 64 lowercase hex chars) is an `Invalid` error.
+    pub async fn get_blob(&self, hash: &str) -> Result<Option<BlobData>, StoreError> {
+        blob_store::get_blob(&self.pool, hash).await
+    }
+
+    /// Metadata only (no bytes) for `hash`, or `None` when absent.
+    pub async fn blob_info(&self, hash: &str) -> Result<Option<BlobInfo>, StoreError> {
+        blob_store::blob_info(&self.pool, hash).await
+    }
+
+    /// Deletes the blob named `hash`; returns whether a row was removed.
+    /// Unconditional: there is no in-use check yet (see `blob_store`).
+    pub async fn delete_blob(&self, hash: &str) -> Result<bool, StoreError> {
+        blob_store::delete_blob(&self.pool, hash).await
+    }
+
+    /// Newest-first page of blobs, optionally filtered by literal
+    /// case-sensitive mime prefix. `limit` defaults to 50 (see
+    /// `LIST_DEFAULT_LIMIT`) and is clamped to `1..=LIST_MAX_LIMIT`.
+    pub async fn list_blobs(
+        &self,
+        mime: Option<&str>,
+        limit: Option<usize>,
+        offset: usize,
+    ) -> Result<Vec<BlobInfo>, StoreError> {
+        blob_store::list_blobs(&self.pool, mime, limit, offset).await
+    }
+
+    /// Updates client-owned name/metadata (outer `None` = unchanged,
+    /// inner `None` = clear). Returns the updated info, or `None` when
+    /// the blob does not exist.
+    pub async fn update_blob_meta(
+        &self,
+        hash: &str,
+        name: Option<Option<&str>>,
+        metadata: Option<Option<&Value>>,
+    ) -> Result<Option<BlobInfo>, StoreError> {
+        blob_store::update_blob_meta(&self.pool, hash, name, metadata).await
     }
 
     pub async fn chat_mode(&self, chat_id: &str) -> Result<Option<String>, StoreError> {

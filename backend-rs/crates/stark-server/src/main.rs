@@ -853,6 +853,53 @@ async fn main() -> anyhow::Result<()> {
             get(session_stats_handler),
         )
         .route(
+            "/api/session",
+            get(session_list_handler).post(session_create_handler),
+        )
+        .route("/api/session/active", get(session_active_handler))
+        .route(
+            "/api/session/{session_id}",
+            get(session_get_handler).delete(session_remove_handler),
+        )
+        .route("/api/session/{session_id}/fork", post(session_fork_handler))
+        .route(
+            "/api/session/{session_id}/message",
+            get(session_messages_handler),
+        )
+        .route(
+            "/api/session/{session_id}/message/{message_id}",
+            get(session_message_get_handler),
+        )
+        .route(
+            "/api/experimental/session/{session_id}/wait",
+            post(session_wait_handler),
+        )
+        .route(
+            "/api/experimental/session/{session_id}/export",
+            get(session_export_handler),
+        )
+        .route(
+            "/api/experimental/session/import",
+            post(session_import_handler),
+        )
+        .route(
+            "/api/experimental/blob",
+            get(blob_list_handler)
+                .post(blob_create_handler)
+                .layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .route(
+            "/api/experimental/blob/{blob_id}",
+            get(blob_get_handler)
+                .patch(blob_update_handler)
+                .delete(blob_remove_handler),
+        )
+        .route(
+            "/api/experimental/blob/{blob_id}/content",
+            get(blob_content_handler),
+        )
+        .route("/api/experimental/media/{hash}", get(media_get_handler))
+        .route(
             "/api/experimental/session/{session_id}/context/usage",
             get(context_usage_handler),
         )
@@ -5103,6 +5150,1754 @@ async fn persistent_pty_connect_handler(
         attachment.detach();
     })
     .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Session surface (`/api/session/*`) mapped onto Stark chats: a chat is
+// the session, workspace_id is the project, parent_chat_id the parent
+// session. Shapes follow upstream PublicSessionInfo / message unions;
+// Stark-specific fields (mode, pinned, agent_hash) are not exposed.
+
+fn session_ms(value: &Value) -> i64 {
+    value
+        .as_str()
+        .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
+        .map(|parsed| parsed.timestamp_millis())
+        .unwrap_or(0)
+}
+
+fn session_model_ref(model: &str, active_provider: &str) -> Option<Value> {
+    let model = model.trim();
+    if model.is_empty() {
+        return None;
+    }
+    let (head, variant) = match model.split_once('#') {
+        Some((head, variant)) => (head, Some(variant.to_string())),
+        None => (model, None),
+    };
+    let (provider, id) = match head.split_once('/') {
+        Some((provider, id)) => (provider.to_string(), id.to_string()),
+        None => (active_provider.to_string(), head.to_string()),
+    };
+    let mut reference = json!({"providerID": provider, "id": id});
+    if let Some(variant) = variant.filter(|variant| !variant.is_empty()) {
+        reference["variant"] = json!(variant);
+    }
+    Some(reference)
+}
+
+fn session_model_string(model: Option<&Value>) -> String {
+    let Some(model) = model else {
+        return String::new();
+    };
+    let provider = model
+        .get("providerID")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let id = model.get("id").and_then(Value::as_str).unwrap_or("");
+    let variant = model.get("variant").and_then(Value::as_str).unwrap_or("");
+    let base = match (provider.is_empty(), id.is_empty()) {
+        (true, _) => id.to_string(),
+        (_, true) => provider.to_string(),
+        _ => format!("{provider}/{id}"),
+    };
+    if variant.is_empty() {
+        base
+    } else {
+        format!("{base}#{variant}")
+    }
+}
+
+fn session_rollout_usage(harness_root: &std::path::Path, chat_id: &str) -> (Value, f64) {
+    use stark_store::rollout::RolloutItem;
+    let mut tokens = json!({"input": 0i64, "output": 0i64, "reasoning": 0i64, "cache": {"read": 0i64, "write": 0i64}});
+    let mut cost = 0f64;
+    let Some(path) = stark_store::rollout::find_rollout(harness_root, chat_id) else {
+        return (tokens, cost);
+    };
+    for line in stark_store::rollout::read_rollout(&path) {
+        if let RolloutItem::TokenUsageRecord { payload } = line.item {
+            tokens["input"] =
+                json!(tokens["input"].as_i64().unwrap_or(0) + payload.input_tokens as i64);
+            tokens["output"] =
+                json!(tokens["output"].as_i64().unwrap_or(0) + payload.output_tokens as i64);
+            tokens["reasoning"] = json!(
+                tokens["reasoning"].as_i64().unwrap_or(0)
+                    + payload.reasoning_tokens.unwrap_or(0) as i64
+            );
+            tokens["cache"]["read"] = json!(
+                tokens["cache"]["read"].as_i64().unwrap_or(0)
+                    + payload.cached_tokens.unwrap_or(0) as i64
+            );
+            cost += payload.cost.unwrap_or(0.0);
+        }
+    }
+    (tokens, cost)
+}
+
+fn session_info(
+    harness_root: &std::path::Path,
+    row: &Value,
+    agent_role: Option<&str>,
+    active_provider: &str,
+) -> Value {
+    // Rows come in two shapes: get_chat (camelCase) and all_chats
+    // (snake_case columns). Accept both.
+    let field = |camel: &str, snake: &str| row.get(camel).or_else(|| row.get(snake));
+    let chat_id = row.get("id").and_then(Value::as_str).unwrap_or_default();
+    let (tokens, cost) = session_rollout_usage(harness_root, chat_id);
+    let workspace_id = field("workspaceId", "workspace_id")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let mut info = json!({
+        "id": chat_id,
+        "projectID": workspace_id,
+        "cost": cost,
+        "tokens": tokens,
+        "time": {
+            "created": session_ms(field("createdAt", "created_at").unwrap_or(&Value::Null)),
+            "updated": session_ms(field("updatedAt", "updated_at").unwrap_or(&Value::Null)),
+        },
+        "location": {
+            "directory": field("workspacePath", "workspace_path").cloned().unwrap_or(Value::Null),
+            "workspaceID": workspace_id,
+        },
+    });
+    if let Some(parent) = field("parentChatId", "parent_chat_id")
+        .and_then(Value::as_str)
+        .filter(|parent| !parent.is_empty())
+    {
+        info["parentID"] = json!(parent);
+    }
+    if let Some(title) = row
+        .get("title")
+        .and_then(Value::as_str)
+        .filter(|title| !title.is_empty())
+    {
+        info["title"] = json!(title);
+    }
+    let agent = agent_role
+        .filter(|agent| !agent.is_empty())
+        .or_else(|| field("agentKey", "agent_key").and_then(Value::as_str));
+    if let Some(agent) = agent {
+        info["agent"] = json!(agent);
+    }
+    if let Some(model) = row
+        .get("model")
+        .and_then(Value::as_str)
+        .and_then(|model| session_model_ref(model, active_provider))
+    {
+        info["model"] = model;
+    }
+    info
+}
+
+async fn session_row(
+    state: &ServerState,
+    chat_id: &str,
+) -> Result<Value, (StatusCode, Json<Value>)> {
+    match state.store.get_chat(chat_id).await {
+        Ok(Some(row)) => Ok(row),
+        Ok(None) => Err(not_found(format!("session not found: {chat_id}"))),
+        Err(error) => Err(bad_request(error.to_string())),
+    }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn hex_decode(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok())
+        .collect()
+}
+
+fn session_cursor_encode(id: &str, dir: &str, order: &str) -> String {
+    let payload =
+        serde_json::to_string(&json!({"id": id, "dir": dir, "order": order})).unwrap_or_default();
+    hex_encode(payload.as_bytes())
+}
+
+fn session_cursor_decode(cursor: &str) -> Option<(String, String, String)> {
+    let bytes = hex_decode(cursor)?;
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    Some((
+        value.get("id")?.as_str()?.to_string(),
+        value.get("dir")?.as_str()?.to_string(),
+        value.get("order")?.as_str()?.to_string(),
+    ))
+}
+
+/// SQL-LIKE match (`%` any run, `_` any single char), case-insensitive.
+fn session_like_match(pattern: &str, text: &str) -> bool {
+    fn inner(pattern: &[char], text: &[char]) -> bool {
+        if pattern.is_empty() {
+            return text.is_empty();
+        }
+        match pattern[0] {
+            '%' => (0..=text.len()).any(|skip| inner(&pattern[1..], &text[skip..])),
+            '_' => !text.is_empty() && inner(&pattern[1..], &text[1..]),
+            wanted => {
+                !text.is_empty()
+                    && text[0].eq_ignore_ascii_case(&wanted)
+                    && inner(&pattern[1..], &text[1..])
+            }
+        }
+    }
+    let pattern: Vec<char> = pattern.chars().collect();
+    inner(&pattern, &text.chars().collect::<Vec<_>>())
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct SessionListQuery {
+    #[serde(default)]
+    limit: Option<u64>,
+    #[serde(default)]
+    order: Option<String>,
+    #[serde(default)]
+    search: Option<String>,
+    #[serde(default)]
+    parent_id: Option<String>,
+    #[serde(default)]
+    archived: Option<String>,
+    #[serde(default)]
+    directory: Option<String>,
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    subpath: Option<String>,
+    #[serde(default)]
+    cursor: Option<String>,
+}
+
+async fn session_list_handler(
+    State(state): State<ServerState>,
+    Query(query): Query<SessionListQuery>,
+) -> Response {
+    // Cursor carries its own order (upstream); other filters are
+    // re-applied from this request (documented simplification).
+    let decoded_cursor = match &query.cursor {
+        Some(cursor) => match session_cursor_decode(cursor) {
+            Some(decoded) => Some(decoded),
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": "invalid cursor"})),
+                )
+                    .into_response();
+            }
+        },
+        None => None,
+    };
+    let order = decoded_cursor
+        .as_ref()
+        .map(|(_, _, order)| order.clone())
+        .or_else(|| query.order.clone())
+        .unwrap_or_else(|| "desc".to_string());
+    let limit = query.limit.unwrap_or(50).clamp(1, 500) as usize;
+
+    let agent_roles: std::collections::HashMap<String, String> =
+        match AgentStore::open(&state.harness_root).await {
+            Ok(store) => store
+                .list(None)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|agent| (agent.chat_id, agent.role))
+                .collect(),
+            Err(_) => Default::default(),
+        };
+
+    let mut rows = state.store.all_chats().await;
+    if query.archived.as_deref() == Some("true") {
+        // Stark chats have no archived state yet.
+        rows.retain(|_| false);
+    }
+    if let Some(project) = &query.project {
+        rows.retain(|row| {
+            row.get("workspace_id").and_then(Value::as_str) == Some(project.as_str())
+        });
+    }
+    if let Some(directory) = &query.directory {
+        rows.retain(|row| {
+            row.get("workspace_path").and_then(Value::as_str) == Some(directory.as_str())
+        });
+    }
+    if let Some(parent_id) = &query.parent_id {
+        if parent_id == "null" {
+            rows.retain(|row| {
+                row.get("parent_chat_id")
+                    .and_then(Value::as_str)
+                    .is_none_or(|parent| parent.is_empty())
+            });
+        } else {
+            rows.retain(|row| {
+                row.get("parent_chat_id").and_then(Value::as_str) == Some(parent_id.as_str())
+            });
+        }
+    }
+    if let Some(search) = &query.search {
+        rows.retain(|row| {
+            row.get("title")
+                .and_then(Value::as_str)
+                .is_some_and(|title| session_like_match(search, title))
+        });
+    }
+    rows.sort_by(|a, b| {
+        let left = a.get("created_at").and_then(Value::as_str).unwrap_or("");
+        let right = b.get("created_at").and_then(Value::as_str).unwrap_or("");
+        if order == "asc" {
+            left.cmp(right)
+        } else {
+            right.cmp(left)
+        }
+    });
+
+    let (start, end) = match &decoded_cursor {
+        Some((anchor_id, dir, _)) => {
+            let Some(index) = rows
+                .iter()
+                .position(|row| row.get("id").and_then(Value::as_str) == Some(anchor_id.as_str()))
+            else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": "invalid cursor"})),
+                )
+                    .into_response();
+            };
+            if dir == "prev" {
+                (index.saturating_sub(limit), index)
+            } else {
+                (index + 1, (index + 1 + limit).min(rows.len()))
+            }
+        }
+        None => (0, limit.min(rows.len())),
+    };
+    let page = &rows[start..end];
+    let active_provider = state.config.active_provider();
+    let data: Vec<Value> = page
+        .iter()
+        .map(|row| {
+            let id = row.get("id").and_then(Value::as_str).unwrap_or_default();
+            session_info(
+                &state.harness_root,
+                row,
+                agent_roles.get(id).map(|role| role.as_str()),
+                &active_provider,
+            )
+        })
+        .collect();
+    let mut cursor = json!({});
+    if start > 0 {
+        cursor["previous"] = json!(session_cursor_encode(
+            rows[start]
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            "prev",
+            &order,
+        ));
+    }
+    if end < rows.len() {
+        cursor["next"] = json!(session_cursor_encode(
+            rows[end - 1]
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            "next",
+            &order,
+        ));
+    }
+    Json(json!({"data": data, "cursor": cursor})).into_response()
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct SessionCreateRequest {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(rename = "parentID", default)]
+    parent_id: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    agent: Option<String>,
+    #[serde(default)]
+    model: Option<Value>,
+    #[serde(default)]
+    location: Option<Value>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    metadata: Option<Value>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    permissions: Option<Value>,
+}
+
+fn session_resolve_workspace(
+    state: &ServerState,
+    directory: &std::path::Path,
+    workspace_id: Option<&str>,
+) -> (String, PathBuf) {
+    if let Some(id) = workspace_id
+        && let Some(record) = state.registry.get(id)
+    {
+        return (record.id, PathBuf::from(record.path));
+    }
+    if let Some(record) = state.registry.find_by_path(&directory.to_string_lossy()) {
+        return (record.id, PathBuf::from(record.path));
+    }
+    if directory == state.harness_root.as_path() {
+        return ("ws-harness".to_string(), directory.to_path_buf());
+    }
+    match state.registry.add(&directory.to_string_lossy(), "") {
+        Ok(record) => (record.id, PathBuf::from(record.path)),
+        Err(_) => ("ws-harness".to_string(), directory.to_path_buf()),
+    }
+}
+
+async fn session_create_handler(
+    State(state): State<ServerState>,
+    Json(request): Json<SessionCreateRequest>,
+) -> Response {
+    let model = session_model_string(request.model.as_ref());
+    let active_provider = state.config.active_provider();
+    let chat_id = if let Some(parent_id) = &request.parent_id {
+        let parent = match session_row(&state, parent_id).await {
+            Ok(row) => row,
+            Err(response) => return response.into_response(),
+        };
+        let workspace_id = parent
+            .get("workspace_id")
+            .and_then(Value::as_str)
+            .unwrap_or("ws-harness")
+            .to_string();
+        let workspace_path = parent
+            .get("workspace_path")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let title = request.title.clone().unwrap_or_default();
+        match state
+            .store
+            .create_child_chat(&workspace_id, &workspace_path, &title, &model, parent_id)
+            .await
+        {
+            Ok(created) => created
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            Err(error) => return bad_request(error.to_string()).into_response(),
+        }
+    } else if let Some(id) = &request.id
+        && state.store.get_chat(id).await.ok().flatten().is_some()
+    {
+        // Idempotent create: an existing session ID returns unchanged.
+        id.clone()
+    } else {
+        let directory = request
+            .location
+            .as_ref()
+            .and_then(|location| location.get("directory"))
+            .and_then(Value::as_str)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| state.harness_root.clone());
+        let location_workspace = request
+            .location
+            .as_ref()
+            .and_then(|location| location.get("workspaceID"))
+            .and_then(Value::as_str);
+        let (workspace_id, workspace_path) =
+            session_resolve_workspace(&state, &directory, location_workspace);
+        let chat_id = request.id.clone().unwrap_or_else(|| {
+            format!("chat-{}", &uuid::Uuid::new_v4().simple().to_string()[..12])
+        });
+        let title = request
+            .title
+            .clone()
+            .unwrap_or_else(|| "New session".to_string());
+        if let Err(error) = state
+            .store
+            .ensure_chat(
+                &chat_id,
+                &workspace_id,
+                &workspace_path.to_string_lossy(),
+                &model,
+                &title,
+            )
+            .await
+        {
+            return bad_request(error.to_string()).into_response();
+        }
+        chat_id
+    };
+    if let Some(agent) = &request.agent {
+        let _ = state.store.set_chat_agent(&chat_id, agent).await;
+    }
+    match session_row(&state, &chat_id).await {
+        Ok(row) => {
+            let role = row
+                .get("agent_key")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            Json(json!({
+                "data": session_info(&state.harness_root, &row, role.as_deref(), &active_provider)
+            }))
+            .into_response()
+        }
+        Err(response) => response.into_response(),
+    }
+}
+
+async fn session_get_handler(
+    State(state): State<ServerState>,
+    Path(session_id): Path<String>,
+) -> Response {
+    match session_row(&state, &session_id).await {
+        Ok(row) => {
+            let active_provider = state.config.active_provider();
+            let role = row
+                .get("agent_key")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            Json(json!({
+                "data": session_info(&state.harness_root, &row, role.as_deref(), &active_provider)
+            }))
+            .into_response()
+        }
+        Err(response) => response.into_response(),
+    }
+}
+
+async fn session_remove_handler(
+    State(state): State<ServerState>,
+    Path(session_id): Path<String>,
+) -> Response {
+    if session_row(&state, &session_id).await.is_err() {
+        return not_found(format!("session not found: {session_id}")).into_response();
+    }
+    // Delete the subtree (upstream deletes child sessions too).
+    let chats = state.store.all_chats().await;
+    let mut parents: std::collections::HashMap<String, String> = Default::default();
+    for row in &chats {
+        if let (Some(id), Some(parent)) = (
+            row.get("id").and_then(Value::as_str),
+            row.get("parent_chat_id").and_then(Value::as_str),
+        ) && !parent.is_empty()
+        {
+            parents.insert(id.to_string(), parent.to_string());
+        }
+    }
+    let mut stack = vec![session_id.clone()];
+    let mut doomed: Vec<String> = Vec::new();
+    while let Some(current) = stack.pop() {
+        doomed.push(current.clone());
+        for (child, parent) in &parents {
+            if parent == &current {
+                stack.push(child.clone());
+            }
+        }
+    }
+    for id in &doomed {
+        let _ = state.store.delete_chat(id).await;
+        let _ = state.store.remove_session_search(id).await;
+        state.runs.forget(id);
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn session_active_handler(State(state): State<ServerState>) -> Response {
+    let mut data = serde_json::Map::new();
+    for row in state.store.all_chats().await {
+        if let Some(id) = row.get("id").and_then(Value::as_str)
+            && state.runs.is_running(id)
+        {
+            data.insert(id.to_string(), json!({"type": "running"}));
+        }
+    }
+    Json(json!({"data": Value::Object(data)})).into_response()
+}
+
+async fn session_fork_handler(
+    State(state): State<ServerState>,
+    Path(session_id): Path<String>,
+    Json(request): Json<Value>,
+) -> Response {
+    let row = match session_row(&state, &session_id).await {
+        Ok(row) => row,
+        Err(response) => return response.into_response(),
+    };
+    if state.runs.is_running(&session_id) {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"error": "This chat is still running. Stop it before forking."})),
+        )
+            .into_response();
+    }
+    let workspace_id = row
+        .get("workspace_id")
+        .and_then(Value::as_str)
+        .unwrap_or("ws-harness")
+        .to_string();
+    let workspace_path = row
+        .get("workspace_path")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let before = request
+        .get("before")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    match state
+        .store
+        .fork_chat(
+            &workspace_id,
+            &workspace_path,
+            &session_id,
+            "",
+            before.as_deref(),
+        )
+        .await
+    {
+        Ok(forked) => {
+            let active_provider = state.config.active_provider();
+            // fork_chat returns the new chat row (with messages).
+            let mut info_row = forked.clone();
+            if info_row.get("id").is_none()
+                && let Some(id) = forked.get("chat_id").and_then(Value::as_str)
+                && let Ok(Some(row)) = state.store.get_chat(id).await
+            {
+                info_row = row;
+            }
+            Json(json!({
+                "data": session_info(&state.harness_root, &info_row, None, &active_provider)
+            }))
+            .into_response()
+        }
+        Err(error) => bad_request(error.to_string()).into_response(),
+    }
+}
+
+async fn session_wait_handler(
+    State(state): State<ServerState>,
+    Path(session_id): Path<String>,
+) -> Response {
+    if session_row(&state, &session_id).await.is_err() {
+        return not_found(format!("session not found: {session_id}")).into_response();
+    }
+    while state.runs.is_running(&session_id) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+fn rollout_content_text(content: &Value) -> String {
+    match content {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join(""),
+        _ => String::new(),
+    }
+}
+
+/// Maps a chat rollout to upstream-shaped session messages. Tool parts
+/// attach to the preceding assistant message; token records attach
+/// tokens/cost there too. Simplified ToolState shapes (completed
+/// {input, output}, error {input, error}) — see module divergence note.
+fn map_rollout_messages(harness_root: &std::path::Path, chat_id: &str) -> Vec<Value> {
+    use stark_store::rollout::{ResponseItemPayload, RolloutItem};
+    let Some(path) = stark_store::rollout::find_rollout(harness_root, chat_id) else {
+        return Vec::new();
+    };
+    let lines = stark_store::rollout::read_rollout(&path);
+    let mut outputs: std::collections::HashMap<String, (bool, String)> = Default::default();
+    for line in &lines {
+        if let RolloutItem::ResponseItem {
+            payload:
+                ResponseItemPayload::FunctionCallOutput {
+                    call_id,
+                    output,
+                    is_error,
+                    ..
+                },
+            ..
+        } = &line.item
+        {
+            outputs.insert(call_id.clone(), (*is_error, output.clone()));
+        }
+    }
+    let mut messages: Vec<Value> = Vec::new();
+    let mut last_assistant: Option<usize> = None;
+    for (index, line) in lines.iter().enumerate() {
+        let created = chrono::DateTime::parse_from_rfc3339(&line.timestamp)
+            .map(|parsed| parsed.timestamp_millis())
+            .unwrap_or(0);
+        let ordinal = line.ordinal.unwrap_or(index as u64 + 1);
+        let message_id = |payload_id: &Option<String>| {
+            payload_id.clone().unwrap_or_else(|| format!("m{ordinal}"))
+        };
+        match &line.item {
+            RolloutItem::ResponseItem {
+                payload:
+                    ResponseItemPayload::Message {
+                        id,
+                        role,
+                        content,
+                        provider,
+                        model,
+                        ..
+                    },
+                ..
+            } => {
+                let base = json!({
+                    "id": message_id(id),
+                    "sessionID": chat_id,
+                    "time": {"created": created},
+                });
+                match role.as_str() {
+                    "user" => {
+                        let mut message = base;
+                        message["type"] = json!("user");
+                        message["text"] = json!(rollout_content_text(content));
+                        message["files"] = json!([]);
+                        messages.push(message);
+                        last_assistant = None;
+                    }
+                    "assistant" => {
+                        let mut message = base;
+                        message["type"] = json!("assistant");
+                        if let (Some(provider), Some(model)) = (provider, model) {
+                            message["model"] =
+                                session_model_ref(&format!("{provider}/{model}"), provider)
+                                    .unwrap_or(Value::Null);
+                        }
+                        message["cost"] = json!(0f64);
+                        let text = rollout_content_text(content);
+                        message["content"] = if text.is_empty() {
+                            json!([])
+                        } else {
+                            json!([{"type": "text", "text": text}])
+                        };
+                        messages.push(message);
+                        last_assistant = Some(messages.len() - 1);
+                    }
+                    "system" => {
+                        let mut message = base;
+                        message["type"] = json!("system");
+                        message["text"] = json!(rollout_content_text(content));
+                        messages.push(message);
+                        last_assistant = None;
+                    }
+                    _ => {}
+                }
+            }
+            RolloutItem::ResponseItem {
+                payload: ResponseItemPayload::Reasoning { summary, .. },
+                ..
+            } => {
+                let text = summary
+                    .iter()
+                    .map(|part| part.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("");
+                if !text.is_empty() {
+                    let part =
+                        json!({"type": "reasoning", "text": text, "time": {"created": created}});
+                    match last_assistant {
+                        Some(idx) => {
+                            if let Some(content) = messages[idx]["content"].as_array_mut() {
+                                content.push(part);
+                            }
+                        }
+                        None => {
+                            let mut message = json!({
+                                "id": format!("m{ordinal}"),
+                                "sessionID": chat_id,
+                                "type": "assistant",
+                                "time": {"created": created},
+                                "cost": 0f64,
+                                "content": [part],
+                            });
+                            messages.push(std::mem::take(&mut message));
+                            last_assistant = Some(messages.len() - 1);
+                        }
+                    }
+                }
+            }
+            RolloutItem::ResponseItem {
+                payload:
+                    ResponseItemPayload::FunctionCall {
+                        call_id,
+                        name,
+                        arguments,
+                        ..
+                    },
+                ..
+            } => {
+                let input: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
+                let state = match outputs.get(call_id) {
+                    Some((false, output)) => {
+                        json!({"status": "completed", "input": input, "output": output})
+                    }
+                    Some((true, output)) => {
+                        json!({"status": "error", "input": input, "error": output})
+                    }
+                    None => json!({"status": "running", "input": input}),
+                };
+                let part = json!({
+                    "type": "tool",
+                    "id": call_id,
+                    "name": name,
+                    "state": state,
+                    "time": {"created": created},
+                });
+                match last_assistant {
+                    Some(idx) => {
+                        if let Some(content) = messages[idx]["content"].as_array_mut() {
+                            content.push(part);
+                        }
+                    }
+                    None => {
+                        let mut message = json!({
+                            "id": format!("m{ordinal}"),
+                            "sessionID": chat_id,
+                            "type": "assistant",
+                            "time": {"created": created},
+                            "cost": 0f64,
+                            "content": [part],
+                        });
+                        messages.push(std::mem::take(&mut message));
+                        last_assistant = Some(messages.len() - 1);
+                    }
+                }
+            }
+            RolloutItem::TokenUsageRecord { payload } => {
+                if let Some(idx) = last_assistant {
+                    let message = &mut messages[idx];
+                    message["tokens"] = json!({
+                        "input": payload.input_tokens,
+                        "output": payload.output_tokens,
+                        "reasoning": payload.reasoning_tokens.unwrap_or(0),
+                        "cache": {"read": payload.cached_tokens.unwrap_or(0), "write": 0},
+                    });
+                    message["cost"] = json!(payload.cost.unwrap_or(0.0));
+                }
+            }
+            RolloutItem::Compacted { payload } => {
+                messages.push(json!({
+                    "id": format!("m{ordinal}"),
+                    "sessionID": chat_id,
+                    "type": "compaction",
+                    "time": {"created": created},
+                    "summary": payload.summary,
+                }));
+                last_assistant = None;
+            }
+            RolloutItem::EventMsg {
+                payload: stark_store::rollout::EventMsgPayload::Error { message, .. },
+            } => {
+                messages.push(json!({
+                    "id": format!("m{ordinal}"),
+                    "sessionID": chat_id,
+                    "type": "system",
+                    "time": {"created": created},
+                    "text": message,
+                }));
+                last_assistant = None;
+            }
+            _ => {}
+        }
+    }
+    messages
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct SessionMessagesQuery {
+    #[serde(default)]
+    limit: Option<u64>,
+    #[serde(default)]
+    order: Option<String>,
+    #[serde(default)]
+    cursor: Option<String>,
+    #[serde(rename = "type", default)]
+    message_type: Option<String>,
+}
+
+type SessionPage = (Vec<Value>, Option<String>, Option<String>);
+
+fn session_messages_page(
+    messages: &[Value],
+    query: &SessionMessagesQuery,
+) -> Result<SessionPage, String> {
+    let order = query.order.as_deref().unwrap_or("desc");
+    if !matches!(order, "asc" | "desc") {
+        return Err("invalid order".to_string());
+    }
+    let limit = query.limit.unwrap_or(50);
+    if limit == 0 || limit > 200 {
+        return Err("limit must be between 1 and 200".to_string());
+    }
+    let limit = limit as usize;
+    let mut ordered: Vec<&Value> = messages.iter().collect();
+    if order == "desc" {
+        ordered.reverse();
+    }
+    if let Some(message_type) = &query.message_type {
+        ordered.retain(|message| {
+            message.get("type").and_then(Value::as_str) == Some(message_type.as_str())
+        });
+    }
+    let (start, end) = match &query.cursor {
+        Some(cursor) => {
+            let bytes = hex_decode(cursor).ok_or_else(|| "invalid cursor".to_string())?;
+            let value: Value =
+                serde_json::from_slice(&bytes).map_err(|_| "invalid cursor".to_string())?;
+            let anchor_id = value
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "invalid cursor".to_string())?
+                .to_string();
+            let dir = value
+                .get("dir")
+                .and_then(Value::as_str)
+                .unwrap_or("next")
+                .to_string();
+            let index = ordered
+                .iter()
+                .position(|message| {
+                    message.get("id").and_then(Value::as_str) == Some(anchor_id.as_str())
+                })
+                .ok_or_else(|| "invalid cursor".to_string())?;
+            if dir == "prev" {
+                (index.saturating_sub(limit), index)
+            } else {
+                (index + 1, (index + 1 + limit).min(ordered.len()))
+            }
+        }
+        None => (0, limit.min(ordered.len())),
+    };
+    let page: Vec<Value> = ordered[start..end]
+        .iter()
+        .map(|message| (*message).clone())
+        .collect();
+    let previous = (start > 0).then(|| {
+        session_cursor_encode(
+            ordered[start]["id"].as_str().unwrap_or_default(),
+            "prev",
+            order,
+        )
+    });
+    let next = (end < ordered.len()).then(|| {
+        session_cursor_encode(
+            ordered[end - 1]["id"].as_str().unwrap_or_default(),
+            "next",
+            order,
+        )
+    });
+    Ok((page, previous, next))
+}
+
+async fn session_messages_handler(
+    State(state): State<ServerState>,
+    Path(session_id): Path<String>,
+    Query(query): Query<SessionMessagesQuery>,
+) -> Response {
+    if session_row(&state, &session_id).await.is_err() {
+        return not_found(format!("session not found: {session_id}")).into_response();
+    }
+    let messages = map_rollout_messages(&state.harness_root, &session_id);
+    match session_messages_page(&messages, &query) {
+        Ok((page, previous, next)) => {
+            let mut cursor = json!({});
+            if let Some(previous) = previous {
+                cursor["previous"] = json!(previous);
+            }
+            if let Some(next) = next {
+                cursor["next"] = json!(next);
+            }
+            Json(json!({"data": page, "cursor": cursor})).into_response()
+        }
+        Err(error) => bad_request(error).into_response(),
+    }
+}
+
+async fn session_message_get_handler(
+    State(state): State<ServerState>,
+    Path((session_id, message_id)): Path<(String, String)>,
+) -> Response {
+    if session_row(&state, &session_id).await.is_err() {
+        return not_found(format!("session not found: {session_id}")).into_response();
+    }
+    let messages = map_rollout_messages(&state.harness_root, &session_id);
+    match messages
+        .iter()
+        .find(|message| message.get("id").and_then(Value::as_str) == Some(message_id.as_str()))
+    {
+        Some(message) => Json(json!({"data": message})).into_response(),
+        None => not_found(format!("message not found: {message_id}")).into_response(),
+    }
+}
+
+fn session_sanitize(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map.iter_mut() {
+                if matches!(
+                    key.as_str(),
+                    "text" | "title" | "directory" | "output" | "error" | "summary"
+                ) && child.is_string()
+                {
+                    *child = Value::String(String::new());
+                } else {
+                    session_sanitize(child);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                session_sanitize(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct SessionExportQuery {
+    #[serde(default)]
+    sanitize: Option<String>,
+}
+
+async fn session_export_handler(
+    State(state): State<ServerState>,
+    Path(session_id): Path<String>,
+    Query(query): Query<SessionExportQuery>,
+) -> Response {
+    let row = match session_row(&state, &session_id).await {
+        Ok(row) => row,
+        Err(response) => return response.into_response(),
+    };
+    let active_provider = state.config.active_provider();
+    let role = row
+        .get("agent_key")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let mut transfer = json!({
+        "info": session_info(&state.harness_root, &row, role.as_deref(), &active_provider),
+        "messages": map_rollout_messages(&state.harness_root, &session_id),
+    });
+    if query.sanitize.as_deref() == Some("true") {
+        session_sanitize(&mut transfer);
+    }
+    Json(json!({"data": transfer})).into_response()
+}
+
+async fn session_import_handler(
+    State(state): State<ServerState>,
+    Json(request): Json<Value>,
+) -> Response {
+    use stark_store::rollout::{ReasoningSummary, ResponseItemPayload, RolloutItem};
+    let info = request.get("info").cloned().unwrap_or(Value::Null);
+    let Some(session_id) = info.get("id").and_then(Value::as_str).map(str::to_string) else {
+        return bad_request("import requires info.id".to_string()).into_response();
+    };
+    if state
+        .store
+        .get_chat(&session_id)
+        .await
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": format!("Session already exists: {session_id}"),
+                "resource": session_id,
+            })),
+        )
+            .into_response();
+    }
+    let parent_id = info
+        .get("parentID")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let parent_row = match &parent_id {
+        Some(parent_id) => match state.store.get_chat(parent_id).await {
+            Ok(Some(row)) => Some(row),
+            _ => {
+                return not_found(format!("session not found: {parent_id}")).into_response();
+            }
+        },
+        None => None,
+    };
+    let location = request.get("location").cloned().unwrap_or(Value::Null);
+    let directory = location
+        .get("directory")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            info.get("location")
+                .and_then(|loc| loc.get("directory"))
+                .and_then(Value::as_str)
+        })
+        .map(PathBuf::from)
+        .unwrap_or_else(|| state.harness_root.clone());
+    let location_workspace = location
+        .get("workspaceID")
+        .and_then(Value::as_str)
+        .or_else(|| info.get("projectID").and_then(Value::as_str));
+    let (workspace_id, workspace_path) = match &parent_row {
+        Some(parent) => (
+            parent
+                .get("workspace_id")
+                .and_then(Value::as_str)
+                .unwrap_or("ws-harness")
+                .to_string(),
+            PathBuf::from(
+                parent
+                    .get("workspace_path")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            ),
+        ),
+        None => session_resolve_workspace(&state, &directory, location_workspace),
+    };
+    let model = session_model_string(info.get("model"));
+    let title = info
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("Imported session")
+        .to_string();
+    if let Err(error) = state
+        .store
+        .ensure_chat(
+            &session_id,
+            &workspace_id,
+            &workspace_path.to_string_lossy(),
+            &model,
+            &title,
+        )
+        .await
+    {
+        return bad_request(error.to_string()).into_response();
+    }
+    if let (Some(parent_id), Some(parent)) = (&parent_id, &parent_row) {
+        let parent_workspace = parent
+            .get("workspace_id")
+            .and_then(Value::as_str)
+            .unwrap_or("ws-harness");
+        let _ = state
+            .store
+            .set_parent_chat(&session_id, parent_id, parent_workspace)
+            .await;
+    }
+    if let Some(agent) = info.get("agent").and_then(Value::as_str) {
+        let _ = state.store.set_chat_agent(&session_id, agent).await;
+    }
+
+    // Project messages into the canonical rollout.
+    let messages = request
+        .get("messages")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut writer = match stark_store::rollout::RolloutWriter::open(
+        &state.harness_root,
+        &session_id,
+        &workspace_id,
+        &workspace_path,
+        &model,
+    )
+    .await
+    {
+        Ok(writer) => writer,
+        Err(error) => return bad_request(error.to_string()).into_response(),
+    };
+    let message_item = |role: &str, text: &str, source: &Value| {
+        let provider = source
+            .get("model")
+            .and_then(|model| model.get("providerID"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let model_id = source
+            .get("model")
+            .and_then(|model| model.get("id"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        RolloutItem::ResponseItem {
+            payload: ResponseItemPayload::Message {
+                id: source.get("id").and_then(Value::as_str).map(str::to_string),
+                role: role.to_string(),
+                content: json!(text),
+                provider,
+                model: model_id,
+                stop_reason: None,
+            },
+            metadata: None,
+        }
+    };
+    for message in &messages {
+        let message_type = message.get("type").and_then(Value::as_str).unwrap_or("");
+        let text_of = |value: &Value| -> String {
+            value
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_default()
+        };
+        match message_type {
+            "user" | "system" | "synthetic" => {
+                let role = if message_type == "user" {
+                    "user"
+                } else {
+                    "system"
+                };
+                let _ = writer
+                    .append(message_item(role, &text_of(message), message))
+                    .await;
+            }
+            "assistant" => {
+                let content = message
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let text: String = content
+                    .iter()
+                    .filter(|part| part.get("type").and_then(Value::as_str) == Some("text"))
+                    .map(text_of)
+                    .collect::<Vec<_>>()
+                    .join("");
+                let _ = writer
+                    .append(message_item("assistant", &text, message))
+                    .await;
+                for part in &content {
+                    match part.get("type").and_then(Value::as_str) {
+                        Some("reasoning") => {
+                            let _ = writer
+                                .append(RolloutItem::ResponseItem {
+                                    payload: ResponseItemPayload::Reasoning {
+                                        id: None,
+                                        summary: vec![ReasoningSummary {
+                                            text: text_of(part),
+                                        }],
+                                        content: None,
+                                    },
+                                    metadata: None,
+                                })
+                                .await;
+                        }
+                        Some("tool") => {
+                            let call_id = part
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("call")
+                                .to_string();
+                            let name = part
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string();
+                            let input = part
+                                .get("state")
+                                .and_then(|state| state.get("input"))
+                                .cloned()
+                                .unwrap_or(Value::Null);
+                            let _ = writer
+                                .append(RolloutItem::ResponseItem {
+                                    payload: ResponseItemPayload::FunctionCall {
+                                        id: None,
+                                        call_id: call_id.clone(),
+                                        name: name.clone(),
+                                        arguments: serde_json::to_string(&input)
+                                            .unwrap_or_default(),
+                                        custom_header: None,
+                                    },
+                                    metadata: None,
+                                })
+                                .await;
+                            let state = part.get("state").cloned().unwrap_or(Value::Null);
+                            let (output, is_error) = (
+                                state
+                                    .get("output")
+                                    .or_else(|| state.get("error"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_string(),
+                                state.get("status").and_then(Value::as_str) == Some("error"),
+                            );
+                            let _ = writer
+                                .append(RolloutItem::ResponseItem {
+                                    payload: ResponseItemPayload::FunctionCallOutput {
+                                        call_id,
+                                        name,
+                                        output,
+                                        is_error,
+                                    },
+                                    metadata: None,
+                                })
+                                .await;
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(tokens) = message.get("tokens") {
+                    let _ = writer
+                        .append(RolloutItem::TokenUsageRecord {
+                            payload: stark_store::rollout::TokenUsagePayload {
+                                input_tokens: tokens
+                                    .get("input")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0),
+                                output_tokens: tokens
+                                    .get("output")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0),
+                                cached_tokens: tokens
+                                    .get("cache")
+                                    .and_then(|cache| cache.get("read"))
+                                    .and_then(Value::as_u64),
+                                reasoning_tokens: tokens.get("reasoning").and_then(Value::as_u64),
+                                total_tokens: None,
+                                cost: message.get("cost").and_then(Value::as_f64),
+                            },
+                        })
+                        .await;
+                }
+            }
+            "compaction" => {
+                let summary = text_of(message);
+                let _ = writer
+                    .append(RolloutItem::Compacted {
+                        payload: stark_store::rollout::CompactedPayload {
+                            summary,
+                            retained_tail: Vec::new(),
+                            status: "completed".to_string(),
+                            reason: "manual".to_string(),
+                            keep_id: None,
+                            recent: None,
+                            model: None,
+                            input_tokens: None,
+                            output_tokens: None,
+                            reasoning_tokens: None,
+                            cache_read_tokens: None,
+                            cache_write_tokens: None,
+                            error: None,
+                            metadata: None,
+                            native: None,
+                        },
+                    })
+                    .await;
+            }
+            // Unsupported message types (idle/agent-selected/...) are
+            // skipped on import; Stark's history lowering needs only
+            // user/assistant/tool/compaction items.
+            _ => {}
+        }
+    }
+    drop(writer);
+    if stark_config::flags::enabled("sqlite_fts") {
+        let _ = state.store.index_session(&session_id).await;
+    }
+    match session_row(&state, &session_id).await {
+        Ok(row) => {
+            let active_provider = state.config.active_provider();
+            let role = row
+                .get("agent_key")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            Json(json!({
+                "data": session_info(&state.harness_root, &row, role.as_deref(), &active_provider)
+            }))
+            .into_response()
+        }
+        Err(response) => response.into_response(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Blob + media (experimental) — upstream handlers/blob.ts over the
+// stark-store media_blob table. Divergences: blob IDs are the content
+// hash (upstream ids are random `blob_…` rows sharing one file per
+// hash; Stark collapses to one row per hash), image/video dimensions
+// and durations are not probed, list cursors are offsets carrying no
+// filter (upstream anchors carry filter+direction), delete has no
+// in-use check yet (no blob_ref table), and the media route serves any
+// stored hash (upstream serves only referenced blobs).
+
+fn blob_info_json(info: &stark_store::BlobInfo) -> Value {
+    let ty = if info.mime.starts_with("image/") {
+        "image"
+    } else if info.mime.starts_with("video/") {
+        "video"
+    } else if info.mime.starts_with("audio/") {
+        "audio"
+    } else {
+        "file"
+    };
+    let mut value = json!({
+        "type": ty,
+        "id": info.hash,
+        "hash": info.hash,
+        "mime": info.mime,
+        "bytes": info.size,
+        "time": {"created": info.created_at, "updated": info.created_at},
+    });
+    if let Some(name) = &info.name {
+        value["name"] = json!(name);
+    }
+    if let Some(metadata) = &info.metadata {
+        value["metadata"] = metadata.clone();
+    }
+    value
+}
+
+fn blob_http_error(error: stark_store::StoreError) -> Response {
+    match error {
+        stark_store::StoreError::Invalid(message) => {
+            (StatusCode::BAD_REQUEST, Json(json!({"error": message}))).into_response()
+        }
+        other => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": other.to_string(), "service": "blob"})),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct BlobListQuery {
+    #[serde(default)]
+    #[allow(dead_code)]
+    session_id: Option<String>,
+    #[serde(default)]
+    mime: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    cursor: Option<String>,
+}
+
+async fn blob_list_handler(
+    State(state): State<ServerState>,
+    Query(query): Query<BlobListQuery>,
+) -> Response {
+    // Offset cursor (documented divergence from upstream anchors).
+    let offset: usize = match &query.cursor {
+        Some(cursor) => {
+            let Some(bytes) = hex_decode(cursor) else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": "invalid cursor"})),
+                )
+                    .into_response();
+            };
+            let parsed: Result<Value, _> = serde_json::from_slice(&bytes);
+            parsed
+                .ok()
+                .and_then(|v| v.get("o").and_then(Value::as_u64))
+                .map(|o| o as usize)
+                .unwrap_or(0)
+        }
+        None => 0,
+    };
+    let limit = query.limit.unwrap_or(50);
+    match state
+        .store
+        .list_blobs(query.mime.as_deref(), Some(limit + 1), offset)
+        .await
+    {
+        Ok(mut rows) => {
+            let has_next = rows.len() > limit;
+            rows.truncate(limit);
+            let mut cursor = json!({});
+            if has_next {
+                let next_offset = offset + rows.len();
+                cursor["next"] = json!(hex_encode(
+                    serde_json::to_string(&json!({"o": next_offset}))
+                        .unwrap_or_default()
+                        .as_bytes()
+                ));
+            }
+            if offset > 0 {
+                cursor["previous"] = json!(hex_encode(
+                    serde_json::to_string(&json!({"o": offset.saturating_sub(limit)}))
+                        .unwrap_or_default()
+                        .as_bytes()
+                ));
+            }
+            Json(json!({
+                "data": rows.iter().map(blob_info_json).collect::<Vec<_>>(),
+                "cursor": cursor,
+            }))
+            .into_response()
+        }
+        Err(error) => blob_http_error(error),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct BlobCreateQuery {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
+}
+
+async fn blob_create_handler(
+    State(state): State<ServerState>,
+    Query(query): Query<BlobCreateQuery>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Some(session_id) = &query.session_id
+        && state
+            .store
+            .get_chat(session_id)
+            .await
+            .ok()
+            .flatten()
+            .is_none()
+    {
+        return not_found(format!("session not found: {session_id}")).into_response();
+    }
+    let claimed = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok());
+    match state.store.put_blob(&body, claimed).await {
+        Ok(mut info) => {
+            if let Some(name) = &query.name {
+                match state
+                    .store
+                    .update_blob_meta(&info.hash, Some(Some(name.as_str())), None)
+                    .await
+                {
+                    Ok(Some(updated)) => info = updated,
+                    Ok(None) => {
+                        return not_found(format!("blob not found: {}", info.hash)).into_response();
+                    }
+                    Err(error) => return blob_http_error(error),
+                }
+            }
+            Json(json!({"data": blob_info_json(&info)})).into_response()
+        }
+        Err(error) => blob_http_error(error),
+    }
+}
+
+async fn blob_get_handler(
+    State(state): State<ServerState>,
+    Path(blob_id): Path<String>,
+) -> Response {
+    match state.store.blob_info(&blob_id).await {
+        Ok(Some(info)) => Json(json!({"data": blob_info_json(&info)})).into_response(),
+        Ok(None) => not_found(format!("blob not found: {blob_id}")).into_response(),
+        Err(error) => blob_http_error(error),
+    }
+}
+
+/// Byte-range parse ported from upstream `handlers/range.ts`:
+/// `None` = serve whole body, `Some(Err(()))` = unsatisfiable.
+fn blob_parse_range(header: Option<&str>, size: i64) -> Option<Result<(i64, i64), ()>> {
+    let header = header?.trim();
+    let rest = header.strip_prefix("bytes=")?;
+    let (start_s, end_s) = rest.split_once('-')?;
+    let start_s = start_s.trim();
+    let end_s = end_s.trim();
+    if start_s.is_empty() && end_s.is_empty() {
+        return None;
+    }
+    if start_s.is_empty() {
+        let suffix: i64 = end_s.parse().ok()?;
+        if suffix == 0 || size == 0 {
+            return Some(Err(()));
+        }
+        return Some(Ok(((size - suffix).max(0), size - 1)));
+    }
+    let start: i64 = start_s.parse().ok()?;
+    let end: i64 = if end_s.is_empty() {
+        size - 1
+    } else {
+        end_s.parse().ok()?
+    };
+    if start > end || start >= size {
+        return Some(Err(()));
+    }
+    Some(Ok((start, end.min(size - 1))))
+}
+
+async fn blob_content_response(
+    state: &ServerState,
+    blob_id: &str,
+    headers: &HeaderMap,
+) -> Response {
+    let info = match state.store.blob_info(blob_id).await {
+        Ok(Some(info)) => info,
+        Ok(None) => return not_found(format!("blob not found: {blob_id}")).into_response(),
+        Err(error) => return blob_http_error(error),
+    };
+    let etag = format!("\"{}\"", info.hash);
+    let mut response_headers: Vec<(String, String)> = vec![
+        (
+            "content-type".to_string(),
+            if info.mime.to_ascii_lowercase().contains("html")
+                || info.mime.to_ascii_lowercase().contains("javascript")
+                || info.mime.to_ascii_lowercase().ends_with("+xml")
+                || info.mime.to_ascii_lowercase().contains("/xml")
+            {
+                "text/plain; charset=utf-8".to_string()
+            } else {
+                info.mime.clone()
+            },
+        ),
+        ("content-disposition".to_string(), "attachment".to_string()),
+        (
+            "content-security-policy".to_string(),
+            "default-src 'none'; img-src 'self'; media-src 'self'; sandbox".to_string(),
+        ),
+        ("referrer-policy".to_string(), "no-referrer".to_string()),
+        ("x-content-type-options".to_string(), "nosniff".to_string()),
+        (
+            "cache-control".to_string(),
+            "private, max-age=31536000, immutable".to_string(),
+        ),
+        ("etag".to_string(), etag.clone()),
+        ("accept-ranges".to_string(), "bytes".to_string()),
+    ];
+    let if_none_match = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok());
+    if if_none_match.is_some_and(|value| {
+        value
+            .split(',')
+            .any(|tag| tag.trim() == "*" || tag.trim().trim_start_matches("W/") == etag)
+    }) {
+        let mut response = StatusCode::NOT_MODIFIED.into_response();
+        for (key, value) in &response_headers {
+            if let Ok(name) = HeaderName::from_bytes(key.as_bytes())
+                && let Ok(val) = HeaderValue::from_str(value)
+            {
+                response.headers_mut().insert(name, val);
+            }
+        }
+        return response;
+    }
+    let range_header = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    let if_range = headers.get(header::IF_RANGE).and_then(|v| v.to_str().ok());
+    let range = if if_range.is_none_or(|value| value.trim() == etag) {
+        blob_parse_range(range_header, info.size)
+    } else {
+        None
+    };
+    let (start, end, status) = match range {
+        Some(Err(())) => {
+            let mut response = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+            response.headers_mut().insert(
+                header::CONTENT_RANGE,
+                HeaderValue::from_str(&format!("bytes */{}", info.size))
+                    .unwrap_or_else(|_| HeaderValue::from_static("bytes */0")),
+            );
+            return response;
+        }
+        Some(Ok((start, end))) => (start, end, StatusCode::PARTIAL_CONTENT),
+        None => (0, info.size - 1, StatusCode::OK),
+    };
+    let data = match state.store.get_blob(blob_id).await {
+        Ok(Some(blob)) => blob.data,
+        Ok(None) => return not_found(format!("blob not found: {blob_id}")).into_response(),
+        Err(error) => return blob_http_error(error),
+    };
+    let slice = if info.size == 0 || data.is_empty() || start as usize >= data.len() {
+        Vec::new()
+    } else {
+        data[start as usize..=(end as usize).min(data.len() - 1)].to_vec()
+    };
+    if status == StatusCode::PARTIAL_CONTENT {
+        response_headers.push((
+            "content-range".to_string(),
+            format!("bytes {start}-{end}/{}", info.size),
+        ));
+    }
+    let mut response = (status, slice).into_response();
+    for (key, value) in &response_headers {
+        if let Ok(name) = HeaderName::from_bytes(key.as_bytes())
+            && let Ok(val) = HeaderValue::from_str(value)
+        {
+            response.headers_mut().insert(name, val);
+        }
+    }
+    response
+}
+
+async fn blob_content_handler(
+    State(state): State<ServerState>,
+    Path(blob_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    blob_content_response(&state, &blob_id, &headers).await
+}
+
+async fn media_get_handler(
+    State(state): State<ServerState>,
+    Path(hash): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    blob_content_response(&state, &hash, &headers).await
+}
+
+async fn blob_update_handler(
+    State(state): State<ServerState>,
+    Path(blob_id): Path<String>,
+    Json(request): Json<Value>,
+) -> Response {
+    const METADATA_LIMIT: usize = 100 * 1024;
+    let metadata = request.get("metadata").filter(|value| !value.is_null());
+    if let Some(metadata) = metadata
+        && serde_json::to_string(metadata)
+            .map(|text| text.len())
+            .unwrap_or(usize::MAX)
+            > METADATA_LIMIT
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!("metadata must be at most {METADATA_LIMIT} bytes as JSON"),
+                "field": "metadata",
+            })),
+        )
+            .into_response();
+    }
+    let name = request.get("name").and_then(Value::as_str);
+    let has_name = request.get("name").is_some();
+    let result = state
+        .store
+        .update_blob_meta(&blob_id, has_name.then_some(name), metadata.map(Some))
+        .await;
+    match result {
+        Ok(Some(info)) => Json(json!({"data": blob_info_json(&info)})).into_response(),
+        Ok(None) => not_found(format!("blob not found: {blob_id}")).into_response(),
+        Err(error) => blob_http_error(error),
+    }
+}
+
+async fn blob_remove_handler(
+    State(state): State<ServerState>,
+    Path(blob_id): Path<String>,
+) -> Response {
+    match state.store.delete_blob(&blob_id).await {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => not_found(format!("blob not found: {blob_id}")).into_response(),
+        Err(error) => blob_http_error(error),
+    }
 }
 
 /// Upstream `job.list` (experimental): durable background jobs with
@@ -11160,6 +12955,294 @@ mod tests {
             body_text(gone).await
         );
         let _ = state.persistent_ptys.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn session_routes_crud_fork_export_import_round_trip() {
+        use stark_store::rollout::{ResponseItemPayload, RolloutItem};
+
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
+
+        // Create (idempotent by id).
+        let created = session_create_handler(
+            State(state.clone()),
+            Json(SessionCreateRequest {
+                id: Some("ses-route-1".to_string()),
+                parent_id: None,
+                title: Some("Route session".to_string()),
+                agent: Some("developer".to_string()),
+                model: None,
+                location: Some(json!({"directory": work.to_string_lossy()})),
+                metadata: None,
+                permissions: None,
+            }),
+        )
+        .await;
+        assert_eq!(created.status(), StatusCode::OK);
+        let created_body = axum::body::to_bytes(created.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let created_value: Value = serde_json::from_slice(&created_body).unwrap();
+        assert_eq!(created_value["data"]["id"], "ses-route-1");
+        assert_eq!(created_value["data"]["agent"], "developer");
+
+        let again = session_create_handler(
+            State(state.clone()),
+            Json(SessionCreateRequest {
+                id: Some("ses-route-1".to_string()),
+                parent_id: None,
+                title: Some("Changed".to_string()),
+                agent: None,
+                model: None,
+                location: None,
+                metadata: None,
+                permissions: None,
+            }),
+        )
+        .await;
+        assert_eq!(again.status(), StatusCode::OK);
+
+        // Seed a rollout: user + assistant + tokens.
+        let mut writer = stark_store::rollout::RolloutWriter::open(
+            dir.path(),
+            "ses-route-1",
+            "ws-harness",
+            &work,
+            "mock",
+        )
+        .await
+        .unwrap();
+        writer
+            .append(RolloutItem::ResponseItem {
+                payload: ResponseItemPayload::Message {
+                    id: Some("m-user-1".to_string()),
+                    role: "user".to_string(),
+                    content: json!("hello there"),
+                    provider: None,
+                    model: None,
+                    stop_reason: None,
+                },
+                metadata: None,
+            })
+            .await
+            .unwrap();
+        writer
+            .append(RolloutItem::ResponseItem {
+                payload: ResponseItemPayload::Message {
+                    id: Some("m-asst-1".to_string()),
+                    role: "assistant".to_string(),
+                    content: json!("general reply"),
+                    provider: Some("mock-provider".to_string()),
+                    model: Some("mock-model".to_string()),
+                    stop_reason: None,
+                },
+                metadata: None,
+            })
+            .await
+            .unwrap();
+        writer
+            .append(RolloutItem::TokenUsageRecord {
+                payload: stark_store::rollout::TokenUsagePayload {
+                    input_tokens: 11,
+                    output_tokens: 7,
+                    cached_tokens: Some(2),
+                    reasoning_tokens: Some(3),
+                    total_tokens: None,
+                    cost: Some(0.5),
+                },
+            })
+            .await
+            .unwrap();
+        drop(writer);
+
+        // Message list + get.
+        let listed = session_messages_handler(
+            State(state.clone()),
+            Path("ses-route-1".to_string()),
+            Query(SessionMessagesQuery::default()),
+        )
+        .await;
+        assert_eq!(listed.status(), StatusCode::OK);
+        let listed_body = axum::body::to_bytes(listed.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let listed_value: Value = serde_json::from_slice(&listed_body).unwrap();
+        let messages = listed_value["data"].as_array().unwrap();
+        assert_eq!(messages.len(), 2, "{listed_value}");
+        // Default order is desc: assistant first.
+        assert_eq!(messages[0]["type"], "assistant");
+        assert_eq!(messages[0]["tokens"]["input"], 11);
+        assert_eq!(messages[0]["cost"], 0.5);
+
+        let single = session_message_get_handler(
+            State(state.clone()),
+            Path(("ses-route-1".to_string(), "m-user-1".to_string())),
+        )
+        .await;
+        assert_eq!(single.status(), StatusCode::OK);
+
+        // List sessions contains it.
+        let listed_sessions =
+            session_list_handler(State(state.clone()), Query(SessionListQuery::default())).await;
+        assert_eq!(listed_sessions.status(), StatusCode::OK);
+
+        // Wait returns immediately (idle).
+        let waited =
+            session_wait_handler(State(state.clone()), Path("ses-route-1".to_string())).await;
+        assert_eq!(waited.status(), StatusCode::NO_CONTENT);
+
+        // Fork.
+        let forked = session_fork_handler(
+            State(state.clone()),
+            Path("ses-route-1".to_string()),
+            Json(json!({})),
+        )
+        .await;
+        assert_eq!(forked.status(), StatusCode::OK);
+        let fork_body = axum::body::to_bytes(forked.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let fork_value: Value = serde_json::from_slice(&fork_body).unwrap();
+        let fork_id = fork_value["data"]["id"].as_str().unwrap().to_string();
+        assert_ne!(fork_id, "ses-route-1");
+
+        // Export -> import round trip under a new id.
+        let exported = session_export_handler(
+            State(state.clone()),
+            Path("ses-route-1".to_string()),
+            Query(SessionExportQuery::default()),
+        )
+        .await;
+        assert_eq!(exported.status(), StatusCode::OK);
+        let export_body = axum::body::to_bytes(exported.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let mut transfer: Value = serde_json::from_slice(&export_body).unwrap();
+        transfer["data"]["info"]["id"] = json!("ses-imported");
+        // Import payload shape is {info, messages, location?} at top level.
+        let payload = transfer["data"].clone();
+        let imported = session_import_handler(State(state.clone()), Json(payload.clone())).await;
+        assert_eq!(imported.status(), StatusCode::OK, "{imported:?}");
+        let imported_again = session_import_handler(State(state.clone()), Json(payload)).await;
+        assert_eq!(imported_again.status(), StatusCode::CONFLICT);
+
+        let imported_messages = session_messages_handler(
+            State(state.clone()),
+            Path("ses-imported".to_string()),
+            Query(SessionMessagesQuery {
+                order: Some("asc".to_string()),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(imported_messages.status(), StatusCode::OK);
+        let imported_body = axum::body::to_bytes(imported_messages.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let imported_value: Value = serde_json::from_slice(&imported_body).unwrap();
+        assert_eq!(imported_value["data"].as_array().unwrap().len(), 2);
+
+        // Remove root also removes fork/imported? No — fork is not a
+        // child (parent_chat_id unset by fork_chat), imported has no
+        // parent either. Removing the root returns 204 and get 404s.
+        let removed =
+            session_remove_handler(State(state.clone()), Path("ses-route-1".to_string())).await;
+        assert_eq!(removed.status(), StatusCode::NO_CONTENT);
+        let gone = session_get_handler(State(state.clone()), Path("ses-route-1".to_string())).await;
+        assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn blob_routes_create_read_range_update_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
+        let body_text = |resp: Response| async move {
+            let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap_or_default();
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        let created = blob_create_handler(
+            State(state.clone()),
+            Query(BlobCreateQuery {
+                name: Some("greeting.txt".to_string()),
+                session_id: None,
+            }),
+            headers.clone(),
+            axum::body::Bytes::from_static(b"hello blob world"),
+        )
+        .await;
+        assert_eq!(created.status(), StatusCode::OK);
+        let created_body: Value = serde_json::from_str(&body_text(created).await).unwrap();
+        let hash = created_body["data"]["hash"].as_str().unwrap().to_string();
+        assert_eq!(created_body["data"]["name"], "greeting.txt");
+        assert_eq!(created_body["data"]["bytes"], 16);
+
+        // Dedup: same bytes -> same hash.
+        let dup = blob_create_handler(
+            State(state.clone()),
+            Query(BlobCreateQuery::default()),
+            headers.clone(),
+            axum::body::Bytes::from_static(b"hello blob world"),
+        )
+        .await;
+        assert_eq!(dup.status(), StatusCode::OK);
+        let dup_body: Value = serde_json::from_str(&body_text(dup).await).unwrap();
+        assert_eq!(dup_body["data"]["hash"], hash);
+
+        // Content + range + etag.
+        let content =
+            blob_content_handler(State(state.clone()), Path(hash.clone()), headers.clone()).await;
+        assert_eq!(content.status(), StatusCode::OK);
+        assert_eq!(content.headers()["etag"], format!("\"{hash}\""));
+        assert_eq!(body_text(content).await, "hello blob world");
+
+        let mut range_headers = headers.clone();
+        range_headers.insert(header::RANGE, HeaderValue::from_static("bytes=6-9"));
+        let ranged =
+            blob_content_handler(State(state.clone()), Path(hash.clone()), range_headers).await;
+        assert_eq!(ranged.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(ranged.headers()["content-range"], "bytes 6-9/16");
+        assert_eq!(body_text(ranged).await, "blob");
+
+        let mut bad_range = headers.clone();
+        bad_range.insert(header::RANGE, HeaderValue::from_static("bytes=99-100"));
+        let unsat = blob_content_handler(State(state.clone()), Path(hash.clone()), bad_range).await;
+        assert_eq!(unsat.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+
+        // Update metadata, then delete.
+        let updated = blob_update_handler(
+            State(state.clone()),
+            Path(hash.clone()),
+            Json(json!({"metadata": {"source": "test"}})),
+        )
+        .await;
+        assert_eq!(updated.status(), StatusCode::OK);
+        let updated_body: Value = serde_json::from_str(&body_text(updated).await).unwrap();
+        assert_eq!(updated_body["data"]["metadata"]["source"], "test");
+
+        let listed = blob_list_handler(
+            State(state.clone()),
+            Query(BlobListQuery {
+                mime: Some("text/".to_string()),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(listed.status(), StatusCode::OK);
+        let listed_body: Value = serde_json::from_str(&body_text(listed).await).unwrap();
+        assert_eq!(listed_body["data"].as_array().unwrap().len(), 1);
+
+        let removed = blob_remove_handler(State(state.clone()), Path(hash.clone())).await;
+        assert_eq!(removed.status(), StatusCode::NO_CONTENT);
+        let gone = blob_get_handler(State(state.clone()), Path(hash)).await;
+        assert_eq!(gone.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

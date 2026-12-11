@@ -5239,14 +5239,9 @@ async fn preview_agent_handler(
     let skills =
         stark_tools::catalog_entries(&workspace, &state.harness_root, effective.skills.as_deref())
             .await;
-    let code_mode = effective
-        .code_mode
-        .as_deref()
-        .and_then(stark_tools::CodeMode::parse)
-        .unwrap_or_default();
-    let full = code_mode.enabled()
-        && (matches!(code_mode, stark_tools::CodeMode::Only)
-            || effective.full_codemode.unwrap_or(false));
+    let (codemode_mode, codemode_available) =
+        stark_core::codemode_mode(&canonical, effective.tools.as_deref(), 0);
+    let full = codemode_mode.full;
     let direct = stark_tools::tool_specs_for_run_with_code_mode_full(
         mode,
         &canonical,
@@ -5254,10 +5249,9 @@ async fn preview_agent_handler(
         &HashSet::new(),
         effective.tools.as_deref(),
         effective.mcp.as_deref(),
-        code_mode,
-        full,
+        codemode_mode,
     );
-    let program = if code_mode.enabled() {
+    let program = if codemode_available {
         stark_tools::program_specs_for_run_full(
             mode,
             &canonical,
@@ -5352,23 +5346,14 @@ async fn duplicate_agent_handler(
     });
     file.system_prompt = None;
     let read_only = source.access == "read";
-    let source_mode = source
-        .code_mode
-        .as_deref()
-        .and_then(stark_tools::CodeMode::parse)
-        .unwrap_or_default();
-    let copy_code_mode = source_mode.enabled()
-        && source
-            .tools
-            .as_deref()
-            .is_some_and(stark_tools::has_execute_tool);
+    // The tool list copies verbatim (minus read-blocked tools for read-only
+    // customs): `execute` in the list is the Code Mode capability.
     file.tools = source.tools.as_ref().map(|tools| {
         tools
             .iter()
             // A read-only custom agent cannot carry mutating tools. Built-in
             // read-only agents enforce the same rule at the surface layer.
             .filter(|tool| !read_only || !stark_tools::is_read_blocked(tool))
-            .filter(|tool| copy_code_mode || tool.as_str() != "execute")
             .cloned()
             .collect()
     });
@@ -5402,8 +5387,6 @@ async fn duplicate_agent_handler(
         paths: source.routing_paths.clone(),
         repos: source.routing_repos.clone(),
     });
-    file.code_mode = Some(if copy_code_mode { "hybrid" } else { "off" }.to_string());
-    file.full_codemode = None;
     let check = validate_definition(
         &state.config,
         &state.harness_root,
@@ -5466,7 +5449,6 @@ async fn agent_catalog_handler(State(state): State<ServerState>) -> Json<Value> 
                 "access": agent.access,
                 "prompt_profile": agent.prompt_profile,
                 "tools": agent.tools,
-                "code_mode": agent.code_mode,
                 "ui_order": agent.ui_order,
                 "routing": {
                     "workspace_kinds": agent.routing_workspace_kinds,
@@ -10125,7 +10107,6 @@ mod tests {
         .unwrap();
         let tools = developer.0["effective"]["tools"].as_array().unwrap();
         assert!(tools.iter().any(|tool| tool == "execute"));
-        assert_eq!(developer.0["effective"]["code_mode"], "hybrid");
         assert_eq!(developer.0["effective"]["prompt_profile"], "coding");
 
         let house = duplicate_agent_handler(
@@ -10144,7 +10125,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn custom_hybrid_code_mode_previews_direct_and_program_tools() {
+    async fn custom_execute_tool_previews_direct_and_program_tools() {
         let dir = tempfile::tempdir().unwrap();
         let state = group_test_state(dir.path(), "http://127.0.0.1:9".to_string()).await;
         let file: AgentFile = serde_json::from_value(json!({
@@ -10153,8 +10134,7 @@ mod tests {
             "access": "read",
             "tools": ["read", "files_changed", "execute"],
             "skills": [],
-            "mcp": [],
-            "code_mode": "hybrid"
+            "mcp": []
         }))
         .unwrap();
         let saved = save_agent_handler(
@@ -10168,7 +10148,8 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(saved.0["effective"]["code_mode"], "hybrid");
+        let saved_tools = saved.0["effective"]["tools"].as_array().unwrap();
+        assert!(saved_tools.iter().any(|tool| tool == "execute"));
         let preview = preview_agent_handler(
             State(state),
             Path("hybrid".to_string()),
@@ -10186,8 +10167,9 @@ mod tests {
             .iter()
             .filter_map(Value::as_str)
             .collect();
-        assert!(direct.contains(&"read"), "{direct:?}");
-        assert!(direct.contains(&"execute"), "{direct:?}");
+        // Dev channel defaults full_codemode on: program tools all move
+        // behind execute; only execute stays direct.
+        assert_eq!(direct, vec!["execute"], "{direct:?}");
         assert!(!direct.contains(&"files_changed"), "{direct:?}");
         let program: Vec<&str> = preview.0["tools"]["program"]
             .as_array()
@@ -10195,14 +10177,18 @@ mod tests {
             .iter()
             .filter_map(Value::as_str)
             .collect();
-        assert_eq!(program, vec!["files_changed"]);
+        assert!(program.contains(&"read"), "{program:?}");
+        assert!(program.contains(&"files_changed"), "{program:?}");
         let prompt = preview.0["system_prompt"].as_str().unwrap();
         assert!(prompt.contains("# Code Mode"), "{prompt}");
-        assert!(prompt.contains("tools.files_changed"), "{prompt}");
+        assert!(
+            prompt.contains("- files_changed (1 tool, none shown)"),
+            "{prompt}"
+        );
     }
 
     #[tokio::test]
-    async fn custom_hybrid_code_mode_advertises_execute_and_catalog() {
+    async fn custom_execute_tool_advertises_full_partition_and_catalog() {
         use axum::Router;
         use axum::body::Body;
         use axum::http::header;
@@ -10246,8 +10232,7 @@ mod tests {
             "access": "read",
             "tools": ["read", "files_changed", "execute"],
             "skills": [],
-            "mcp": [],
-            "code_mode": "hybrid"
+            "mcp": []
         }))
         .unwrap();
         let _ = save_agent_handler(
@@ -10298,12 +10283,15 @@ mod tests {
                     .map(str::to_string)
             })
             .collect();
-        assert!(tools.contains(&"read".to_string()), "{tools:?}");
-        assert!(tools.contains(&"execute".to_string()), "{tools:?}");
-        assert!(!tools.contains(&"files_changed".to_string()), "{tools:?}");
+        // Dev channel: full_codemode defaults on, so every program tool
+        // (read included) leaves the direct surface; execute is the door.
+        assert_eq!(tools, vec!["execute".to_string()], "{tools:?}");
         let system = body["messages"][0]["content"].as_str().unwrap_or("");
         assert!(system.contains("# Code Mode"), "{system}");
-        assert!(system.contains("tools.files_changed"), "{system}");
+        // Pinned read listing is inline; unpinned files_changed is named
+        // as a namespace and found via search inside execute.
+        assert!(system.contains("tools.read({"), "{system}");
+        assert!(system.contains("- files_changed (1 tool, none shown)"), "{system}");
         // The opening prompt is delivered once and sent to the provider once.
         // A regression here showed the model the same user turn twice.
         let opening_prompts = body["messages"]

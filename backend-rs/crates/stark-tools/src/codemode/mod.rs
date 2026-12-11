@@ -269,13 +269,13 @@ pub fn execute_parameters(full: bool) -> Value {
 }
 
 /// The `execute` function definition for one agent turn.
-pub fn execute_spec(full: bool) -> Value {
+pub fn execute_spec(mode: &crate::Mode) -> Value {
     json!({
         "type": "function",
         "function": {
             "name": EXECUTE_TOOL,
-            "description": execute_description(full, false),
-            "parameters": execute_parameters(full),
+            "description": execute_description(mode.full, mode.repl),
+            "parameters": execute_parameters(mode.full),
         }
     })
 }
@@ -583,7 +583,7 @@ mod tests {
 
     #[test]
     fn execute_specs_match_opencode() {
-        let base = execute_spec(false);
+        let base = execute_spec(&crate::Mode::PLAIN);
         assert_eq!(
             base["function"]["description"],
             execute_description(false, false)
@@ -603,7 +603,7 @@ mod tests {
             json!(false)
         );
 
-        let full = execute_spec(true);
+        let full = execute_spec(&crate::Mode { full: true, agents: false, repl: false, subagent: false });
         assert_eq!(
             full["function"]["description"],
             execute_description(true, false)

@@ -578,7 +578,7 @@ pub async fn shell(ctx: &ToolContext, args: &Value) -> ToolOutcome {
             tool_call: None,
             session_id: Some(ctx.chat_id.clone()),
             call_id: None,
-            retain: ctx.full_codemode,
+            retain: ctx.codemode_full(),
         })
         .await
     {

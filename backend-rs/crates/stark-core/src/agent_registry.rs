@@ -12,8 +12,9 @@
 //!   "all tools"; an explicit empty list is a talk-only agent.
 //! - Custom MCP/skills default to none, not all.
 //! - Invalid definitions are quarantined, never partially applied.
-//! - Custom Code Mode is opt-in hybrid and requires the explicit `execute`
-//!   tool; custom `only`/`full_codemode` stay built-in Developer features.
+//! - Code Mode availability is policy: an agent can use `execute` exactly
+//!   when its effective tool list contains it (upstream
+//!   `codeModeAvailable`); full mode is a global flag, never per-agent.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -450,27 +451,6 @@ impl AgentRegistry {
             .map(|file| file.skill_hashes.clone())
             .unwrap_or_default();
         effective.mcp = file.and_then(|file| file.mcp.clone());
-        let code_mode = file
-            .and_then(|file| file.code_mode.as_deref())
-            .and_then(stark_tools::CodeMode::parse)
-            .unwrap_or_else(|| stark_tools::default_code_mode(key));
-        let code_mode = if code_mode.enabled() && !stark_tools::scope_supports_code_mode(key) {
-            self.issues.push(format!(
-                "{key}: Code Mode is not available for this built-in; using off"
-            ));
-            stark_tools::CodeMode::Off
-        } else {
-            code_mode
-        };
-        effective.code_mode = Some(code_mode.as_str().to_string());
-        if !code_mode.enabled()
-            && let Some(tools) = effective.tools.as_mut()
-        {
-            tools.retain(|tool| tool != "execute");
-        }
-        effective.full_codemode = file
-            .and_then(|file| file.full_codemode)
-            .filter(|_| code_mode.enabled());
         effective.definition_hash = agent_definition_hash("builtin", key, file);
     }
 
@@ -539,12 +519,11 @@ impl AgentRegistry {
             "custom agents must declare an explicit tools list (use [] for none)".to_string()
         })?;
         let tools = validate_custom_tools(tools, access, true)?;
-        let code_mode = custom_code_mode(file, &tools)?;
-        if matches!(code_mode, stark_tools::CodeMode::Hybrid)
+        if stark_tools::has_execute_tool(&tools)
             && !tools.iter().any(|tool| stark_tools::is_codemode(tool))
         {
             self.warnings.push(format!(
-                "{key}: hybrid Code Mode has no catalog tools; add a program-capable tool or use off"
+                "{key}: execute has no catalog tools; add a program-capable tool or remove execute"
             ));
         }
         let delegation = file.delegation.clone().unwrap_or_default();
@@ -573,8 +552,6 @@ impl AgentRegistry {
             ));
         }
         effective.mcp = Some(mcp);
-        effective.code_mode = Some(code_mode.as_str().to_string());
-        effective.full_codemode = None;
         effective.delegatable = delegation.delegatable.unwrap_or(false);
         effective.can_delegate = can_delegate;
         effective.can_spawn = can_spawn;
@@ -1034,33 +1011,6 @@ fn custom_skill_hashes(
     Ok((hashes, warnings))
 }
 
-fn custom_code_mode(file: &AgentFile, tools: &[String]) -> Result<stark_tools::CodeMode, String> {
-    let mode = file
-        .code_mode
-        .as_deref()
-        .and_then(stark_tools::CodeMode::parse)
-        .unwrap_or_default();
-    if matches!(mode, stark_tools::CodeMode::Only) {
-        return Err(
-            "custom agents support code_mode off or hybrid; 'only' is built-in Developer only"
-                .to_string(),
-        );
-    }
-    if file.full_codemode == Some(true) {
-        return Err("full_codemode is built-in Developer only".to_string());
-    }
-    let has_execute = stark_tools::has_execute_tool(tools);
-    match mode {
-        stark_tools::CodeMode::Hybrid if !has_execute => {
-            Err("code_mode 'hybrid' requires the execute tool in the custom tools list".to_string())
-        }
-        stark_tools::CodeMode::Off if has_execute => {
-            Err("the execute tool requires code_mode 'hybrid' for custom agents".to_string())
-        }
-        _ => Ok(mode),
-    }
-}
-
 fn validate_capability_tools(
     tools: &[String],
     can_delegate: bool,
@@ -1203,17 +1153,6 @@ fn builtin_override_errors(spec: &AgentSpec, file: &AgentFile) -> Vec<String> {
             }
         }
     }
-    let mode = file
-        .code_mode
-        .as_deref()
-        .and_then(stark_tools::CodeMode::parse)
-        .unwrap_or_else(|| stark_tools::default_code_mode(spec.key));
-    if mode.enabled() && !stark_tools::scope_supports_code_mode(spec.key) {
-        errors.push(format!(
-            "Code Mode is not available for the '{}' built-in",
-            spec.key
-        ));
-    }
     errors
 }
 
@@ -1354,17 +1293,13 @@ pub fn validate_definition_in(
                     ) {
                         check.errors.push(error);
                     }
-                    match custom_code_mode(file, &tools) {
-                        Ok(stark_tools::CodeMode::Hybrid) => {
-                            if !tools.iter().any(|tool| stark_tools::is_codemode(tool)) {
-                                check.warnings.push(
-                                    "hybrid Code Mode has no catalog tools; add a program-capable tool or use off"
-                                        .to_string(),
-                                );
-                            }
-                        }
-                        Ok(_) => {}
-                        Err(error) => check.errors.push(error),
+                    if stark_tools::has_execute_tool(&tools)
+                        && !tools.iter().any(|tool| stark_tools::is_codemode(tool))
+                    {
+                        check.warnings.push(
+                            "execute has no catalog tools; add a program-capable tool or remove execute"
+                                .to_string(),
+                        );
                     }
                     if tools.is_empty() {
                         check
@@ -1475,7 +1410,6 @@ mod tests {
                 .unwrap()
                 .contains(&"execute".to_string())
         );
-        assert_eq!(developer.code_mode.as_deref(), Some("hybrid"));
         let house = registry.get("house").unwrap();
         assert_eq!(house.access, "read");
         assert!(
@@ -1536,7 +1470,6 @@ mod tests {
         );
         assert_eq!(backend.skills.as_deref(), Some(&[][..]));
         assert_eq!(backend.mcp.as_deref(), Some(&[][..]));
-        assert_eq!(backend.code_mode.as_deref(), Some("off"));
         assert_eq!(backend.persona.as_deref(), Some("Own this domain."));
         assert!(
             registry
@@ -1753,49 +1686,13 @@ mod tests {
     }
 
     #[test]
-    fn custom_code_mode_requires_execute_and_hybrid() {
+    fn custom_execute_tool_is_the_codemode_capability() {
+        // Upstream policy: `execute` in the tool list is the capability.
+        // There is no per-agent code_mode/full_codemode config anymore.
         let dir = tempfile::tempdir().unwrap();
         let config = ConfigStore::open(dir.path());
         let registry = AgentRegistry::load(&config, dir.path());
-        let no_execute = AgentFile {
-            code_mode: Some("hybrid".to_string()),
-            tools: Some(vec!["read".to_string()]),
-            ..AgentFile::default()
-        };
-        let check = validate_definition(&config, dir.path(), "backend", &no_execute, &registry);
-        assert!(
-            check
-                .errors
-                .iter()
-                .any(|error| error.contains("requires the execute"))
-        );
-        let only = AgentFile {
-            code_mode: Some("only".to_string()),
-            tools: Some(vec!["read".to_string(), "execute".to_string()]),
-            ..AgentFile::default()
-        };
-        let check = validate_definition(&config, dir.path(), "backend", &only, &registry);
-        assert!(
-            check
-                .errors
-                .iter()
-                .any(|error| error.contains("built-in Developer only"))
-        );
-        let full = AgentFile {
-            code_mode: Some("hybrid".to_string()),
-            full_codemode: Some(true),
-            tools: Some(vec!["read".to_string(), "execute".to_string()]),
-            ..AgentFile::default()
-        };
-        let check = validate_definition(&config, dir.path(), "backend", &full, &registry);
-        assert!(
-            check
-                .errors
-                .iter()
-                .any(|error| error.contains("full_codemode"))
-        );
-        let hybrid = AgentFile {
-            code_mode: Some("hybrid".to_string()),
+        let with_execute = AgentFile {
             tools: Some(vec![
                 "read".to_string(),
                 "files_changed".to_string(),
@@ -1803,10 +1700,9 @@ mod tests {
             ]),
             ..AgentFile::default()
         };
-        let check = validate_definition(&config, dir.path(), "backend", &hybrid, &registry);
+        let check = validate_definition(&config, dir.path(), "backend", &with_execute, &registry);
         assert!(check.errors.is_empty(), "{:?}", check.errors);
-        let effective = resolve_definition(&config, dir.path(), "backend", &hybrid).unwrap();
-        assert_eq!(effective.code_mode.as_deref(), Some("hybrid"));
+        let effective = resolve_definition(&config, dir.path(), "backend", &with_execute).unwrap();
         assert!(
             effective
                 .tools
@@ -1814,6 +1710,21 @@ mod tests {
                 .unwrap()
                 .contains(&"execute".to_string())
         );
+        assert!(stark_tools::execute_available(
+            "backend",
+            stark_tools::has_execute_tool(effective.tools.as_deref().unwrap())
+        ));
+
+        let without_execute = AgentFile {
+            tools: Some(vec!["read".to_string()]),
+            ..AgentFile::default()
+        };
+        let effective =
+            resolve_definition(&config, dir.path(), "backend", &without_execute).unwrap();
+        assert!(!stark_tools::execute_available(
+            "backend",
+            stark_tools::has_execute_tool(effective.tools.as_deref().unwrap())
+        ));
     }
 
     #[test]

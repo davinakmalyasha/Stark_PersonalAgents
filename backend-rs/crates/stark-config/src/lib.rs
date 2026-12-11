@@ -24,6 +24,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+pub mod flags;
+
 pub const CONFIG_VERSION: u32 = 1;
 /// Agent definitions are versioned independently from the provider file. v1
 /// files remain readable; every save writes v2.
@@ -606,12 +608,6 @@ pub struct AgentFile {
     pub ui: Option<AgentUiFile>,
     /// Custom-agent routing. Built-ins keep compiled routing.
     pub routing: Option<AgentRoutingFile>,
-    /// Code Mode partition: `off`, `hybrid`, or `only`. `null` inherits the
-    /// scope default.
-    pub code_mode: Option<String>,
-    /// OpenCode `full_codemode`: Bun/path globals, `timeout`/`background`
-    /// script jobs, and the pinned file/shell catalog.
-    pub full_codemode: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -654,11 +650,6 @@ pub struct EffectiveAgent {
     pub routing_workspace_kinds: Vec<String>,
     pub routing_paths: Vec<String>,
     pub routing_repos: Vec<String>,
-    /// Resolved Code Mode partition (`off`, `hybrid`, or `only`).
-    pub code_mode: Option<String>,
-    /// Resolved OpenCode `full_codemode` override. `None` inherits the scope
-    /// default (coding agents default to on).
-    pub full_codemode: Option<bool>,
     /// OpenCode freeform formats advertised by the selected model.
     pub freeform: Vec<String>,
     /// Environment variable names that can hold this provider's key.
@@ -705,8 +696,6 @@ pub enum ConfigError {
     NoModels(String),
     #[error("invalid thinking level '{level}' (use inherit/none/minimal/low/medium/high)")]
     InvalidThinking { level: String },
-    #[error("invalid code mode '{value}' (use off/hybrid/only)")]
-    InvalidCodeMode { value: String },
     #[error("invalid agent key '{0}' (lowercase letters, digits, '_' or '-')")]
     InvalidAgentKey(String),
     #[error("invalid agent alias '{0}' (lowercase letters, digits, '_' or '-')")]
@@ -939,8 +928,6 @@ pub fn builtin_effective(tier: &str) -> EffectiveAgent {
         routing_workspace_kinds: Vec::new(),
         routing_paths: Vec::new(),
         routing_repos: Vec::new(),
-        code_mode: None,
-        full_codemode: None,
         key_env: provider.key_names(),
         has_key: false,
         definition_hash: String::new(),
@@ -1313,8 +1300,6 @@ impl ConfigStore {
                 .iter()
                 .filter_map(|repo| normalize_repo_identity(repo))
                 .collect(),
-            code_mode: agent.code_mode.clone(),
-            full_codemode: agent.full_codemode,
             key_env,
             has_key,
             definition_hash: String::new(),
@@ -1945,14 +1930,6 @@ fn validate_agent(providers: &ProvidersFile, agent: &AgentFile) -> Result<(), Co
     {
         validate_thinking(thinking)?;
     }
-    if let Some(code_mode) = agent
-        .code_mode
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        validate_code_mode(code_mode)?;
-    }
     if let Some(access) = agent
         .access
         .as_deref()
@@ -2027,15 +2004,6 @@ fn validate_agent(providers: &ProvidersFile, agent: &AgentFile) -> Result<(), Co
         providers.resolve_model(&provider_id, model)?;
     }
     Ok(())
-}
-
-fn validate_code_mode(value: &str) -> Result<(), ConfigError> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "off" | "none" | "disabled" | "hybrid" | "both" | "preferred" | "only" | "strict" => Ok(()),
-        _ => Err(ConfigError::InvalidCodeMode {
-            value: value.to_string(),
-        }),
-    }
 }
 
 fn validate_thinking(level: &str) -> Result<Option<String>, ConfigError> {
@@ -2288,61 +2256,6 @@ mod tests {
         assert_eq!(
             store.effective("developer", "workspace").unwrap().provider,
             "opencode"
-        );
-    }
-
-    #[test]
-    fn code_mode_round_trips_and_rejects_unknown_values() {
-        let (_dir, store) = temp_root();
-        store
-            .save_agent(
-                "developer",
-                AgentFile {
-                    code_mode: Some("only".to_string()),
-                    ..AgentFile::default()
-                },
-            )
-            .unwrap();
-        assert_eq!(
-            store
-                .effective("developer", "workspace")
-                .unwrap()
-                .code_mode
-                .as_deref(),
-            Some("only")
-        );
-        let invalid = store.save_agent(
-            "developer",
-            AgentFile {
-                code_mode: Some("turbo".to_string()),
-                ..AgentFile::default()
-            },
-        );
-        assert!(matches!(invalid, Err(ConfigError::InvalidCodeMode { .. })));
-    }
-
-    #[test]
-    fn full_codemode_round_trips() {
-        let (_dir, store) = temp_root();
-        store
-            .save_agent(
-                "developer",
-                AgentFile {
-                    full_codemode: Some(false),
-                    ..AgentFile::default()
-                },
-            )
-            .unwrap();
-        assert_eq!(
-            store
-                .effective("developer", "workspace")
-                .unwrap()
-                .full_codemode,
-            Some(false)
-        );
-        assert_eq!(
-            store.effective("ui", "workspace").unwrap().full_codemode,
-            None
         );
     }
 

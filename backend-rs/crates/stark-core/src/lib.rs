@@ -315,34 +315,46 @@ impl RunContext {
     }
 }
 
-/// Effective Code Mode policy: configured override, then the scope default,
-/// then a contract check so a non-coding scope can never hide all its tools.
-fn code_mode_for(ctx: &RunContext) -> stark_tools::CodeMode {
-    let configured = ctx
-        .config
-        .as_ref()
-        .and_then(|config| config.code_mode.as_deref())
-        .and_then(stark_tools::CodeMode::parse);
-    let mode = configured.unwrap_or_else(|| stark_tools::default_code_mode(&ctx.scope));
-    let has_execute = ctx
-        .config
-        .as_ref()
-        .and_then(|config| config.tools.as_deref())
-        .is_some_and(stark_tools::has_execute_tool);
-    if mode.enabled() && !stark_tools::supports_execute(&ctx.scope, has_execute) {
-        stark_tools::CodeMode::Off
-    } else {
-        mode
-    }
+/// Whether Stark's codemode-agents implementation is registered
+/// (upstream: the plugin registers only when the flag was on at startup).
+/// Flips true when the agents extension lands; until then `agent()`/`llm()`
+/// stay out of the mode even when the flag resolves on.
+fn codemode_agents_implemented() -> bool {
+    false
 }
 
-/// OpenCode `full_codemode`: configured override, then the scope default
-/// (off, matching OpenCode release builds; local/dev can opt in).
-fn full_codemode_for(ctx: &RunContext) -> bool {
-    ctx.config
-        .as_ref()
-        .and_then(|config| config.full_codemode)
-        .unwrap_or(false)
+/// Upstream `context.ts select` mode construction: `full` needs the
+/// `full_codemode` flag and an available `execute`; `repl` needs full;
+/// `subagent` marks child sessions under REPL. Availability is policy
+/// (`codeModeAvailable`): the agent's effective tool list.
+pub fn codemode_mode(
+    scope: &str,
+    tools: Option<&[String]>,
+    depth: u32,
+) -> (stark_tools::Mode, bool) {
+    let available =
+        stark_tools::execute_available(scope, tools.is_some_and(stark_tools::has_execute_tool));
+    let flags = stark_config::flags::resolve_env();
+    let flag = |key: &str| flags.get(key).is_some_and(|state| state.enabled);
+    let full = flag("full_codemode") && available;
+    let repl = full && flag("codemode_repl");
+    (
+        stark_tools::Mode {
+            full,
+            agents: flag("codemode_agents") && codemode_agents_implemented(),
+            repl,
+            subagent: repl && depth > 0,
+        },
+        available,
+    )
+}
+
+fn code_mode_for(ctx: &RunContext) -> (stark_tools::Mode, bool) {
+    codemode_mode(
+        &ctx.scope,
+        ctx.config.as_ref().and_then(|config| config.tools.as_deref()),
+        ctx.depth,
+    )
 }
 
 fn is_internal_followup(prompt: &str) -> bool {
@@ -417,15 +429,13 @@ async fn prepare_instructions(
     .into_iter()
     .map(|skill| (skill.id, skill.name, skill.description))
     .collect();
-    let code_mode = code_mode_for(ctx);
-    let full_codemode = code_mode.enabled()
-        && (matches!(code_mode, stark_tools::CodeMode::Only) || full_codemode_for(ctx));
+    let (codemode_mode, codemode_available) = code_mode_for(ctx);
     let mcp = stark_tools::mcp_instruction_summaries(
         ctx.store.harness_root(),
         ctx.config.as_ref().and_then(|config| config.mcp.as_deref()),
-        code_mode.enabled(),
+        codemode_available,
     );
-    let codemode = if code_mode.enabled() {
+    let codemode = if codemode_available {
         Some(stark_tools::codemode_inventory(
             mode,
             &ctx.scope,
@@ -434,7 +444,7 @@ async fn prepare_instructions(
                 .as_ref()
                 .and_then(|config| config.tools.as_deref()),
             ctx.config.as_ref().and_then(|config| config.mcp.as_deref()),
-            full_codemode,
+            codemode_mode.full,
         ))
     } else {
         None
@@ -546,14 +556,9 @@ pub async fn preview_system_prompt(
     mode: &str,
 ) -> String {
     let _ = workspace_id;
-    let code_mode = agent
-        .code_mode
-        .as_deref()
-        .and_then(stark_tools::CodeMode::parse)
-        .unwrap_or_else(|| stark_tools::default_code_mode(&agent.key));
-    let full = code_mode.enabled()
-        && (matches!(code_mode, stark_tools::CodeMode::Only)
-            || agent.full_codemode.unwrap_or(false));
+    let (codemode_mode, codemode_available) =
+        codemode_mode(&agent.key, agent.tools.as_deref(), 0);
+    let full = codemode_mode.full;
     let tool_specs = stark_tools::tool_specs_for_run_with_code_mode_full(
         mode,
         &agent.key,
@@ -561,8 +566,7 @@ pub async fn preview_system_prompt(
         &std::collections::HashSet::new(),
         agent.tools.as_deref(),
         agent.mcp.as_deref(),
-        code_mode,
-        full,
+        codemode_mode,
     );
     let tool_names = spec_names(&tool_specs);
     let persona = agent
@@ -580,9 +584,9 @@ pub async fn preview_system_prompt(
     let mcp = stark_tools::mcp_instruction_summaries(
         harness_root,
         agent.mcp.as_deref(),
-        code_mode.enabled(),
+        codemode_available,
     );
-    let codemode = if code_mode.enabled() {
+    let codemode = if codemode_available {
         Some(stark_tools::codemode_inventory(
             mode,
             &agent.key,
@@ -859,11 +863,7 @@ async fn run_agent_inner(
         .plan_state(&ctx.chat_id)
         .await
         .unwrap_or_default();
-    let code_mode = code_mode_for(&ctx);
-    // `Only` is OpenCode's execute-only full surface, so it always implies
-    // full; `Hybrid` is base unless the flag promotes it.
-    let full_codemode = code_mode.enabled()
-        && (matches!(code_mode, stark_tools::CodeMode::Only) || full_codemode_for(&ctx));
+    let (codemode_mode, codemode_available) = code_mode_for(&ctx);
     // InstructionState.prepare (inside prepare_instructions below) runs
     // before input promotion: rendered updates, codemode included, are
     // chronological system messages ahead of the user turn, and the epoch
@@ -909,8 +909,7 @@ async fn run_agent_inner(
             .as_ref()
             .and_then(|config| config.tools.as_deref()),
         ctx.config.as_ref().and_then(|config| config.mcp.as_deref()),
-        code_mode,
-        full_codemode,
+        codemode_mode,
     );
     let initial_tool_names = spec_names(&initial_tool_specs);
     // InstructionState.prepare runs before input promotion: any rendered
@@ -1019,7 +1018,7 @@ async fn run_agent_inner(
             &affinity,
             &mut rollout,
             timing,
-            code_mode.enabled(),
+            codemode_available,
         )
         .await
     } else {
@@ -1033,7 +1032,7 @@ async fn run_agent_inner(
             &affinity,
             &mut rollout,
             timing,
-            code_mode.enabled(),
+            codemode_available,
         )
         .await
     };
@@ -1121,8 +1120,7 @@ async fn run_agent_inner(
     .with_workspace_id(ctx.workspace_id.clone())
     .with_scope(ctx.scope.clone())
     .with_access(ctx.file_access.as_str())
-    .with_code_mode(code_mode)
-    .with_full_codemode(full_codemode)
+    .with_codemode(codemode_mode, codemode_available)
     .with_mode(mode.clone())
     .with_depth(ctx.depth)
     .with_allowed_tools(ctx.config.as_ref().and_then(|config| config.tools.clone()))
@@ -1251,8 +1249,7 @@ async fn run_agent_inner(
                 .as_ref()
                 .and_then(|config| config.tools.as_deref()),
             ctx.config.as_ref().and_then(|config| config.mcp.as_deref()),
-            code_mode,
-            full_codemode,
+            codemode_mode,
         );
         // Group powers are runtime-scoped: only a group item/chat/supervisor
         // run gets them, and they stay direct even when Code Mode is enabled.
@@ -1300,7 +1297,7 @@ async fn run_agent_inner(
             &affinity,
             &mut rollout,
             timing,
-            code_mode.enabled(),
+            codemode_available,
         )
         .await
         {
@@ -1373,7 +1370,7 @@ async fn run_agent_inner(
                                 &affinity,
                                 &mut rollout,
                                 timing,
-                                code_mode.enabled(),
+                                codemode_available,
                             )
                             .await
                             {
@@ -1727,7 +1724,7 @@ async fn run_agent_inner(
                 &affinity,
                 &mut rollout,
                 timing,
-                code_mode.enabled(),
+                codemode_available,
             )
             .await
             {
@@ -3915,12 +3912,11 @@ mod tests {
     use stark_providers::ProviderConfig;
     use stark_providers::ProviderError;
 
-    /// Opt-in OpenCode `full_codemode` surface for tests that exercise the
-    /// execute-only catalog. Production Developer defaults to base mode.
+    /// Agent config for tests that exercise the execute-only catalog.
+    /// Full mode itself comes from the `full_codemode` flag, which
+    /// defaults on in this dev-channel test build.
     fn full_codemode_agent() -> Arc<stark_config::EffectiveAgent> {
-        let mut effective = stark_config::builtin_effective("default");
-        effective.full_codemode = Some(true);
-        Arc::new(effective)
+        Arc::new(stark_config::builtin_effective("default"))
     }
 
     #[test]
@@ -4926,7 +4922,6 @@ return await tools.read({ file_path: "a.txt" })"#;
         let context = |tools: &[&str]| {
             let mut effective = stark_config::builtin_effective("default");
             effective.tools = Some(tools.iter().map(|tool| tool.to_string()).collect());
-            effective.full_codemode = Some(true);
             let (tx, _) = broadcast::channel(64);
             RunContext {
                 group: None,
@@ -5586,7 +5581,7 @@ return await tools.read({ file_path: "a.txt" })"#;
     }
 
     #[tokio::test]
-    async fn developer_request_defaults_to_base_codemode() {
+    async fn developer_request_defaults_to_full_codemode_in_dev() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -5643,10 +5638,12 @@ return await tools.read({ file_path: "a.txt" })"#;
             .filter_map(|tool| tool["function"]["name"].as_str())
             .collect();
         assert!(tool_names.contains(&"execute"), "{tool_names:?}");
+        // Dev channel: `full_codemode` (and `codemode_repl`) default on, so
+        // the developer surface is the execute-only full partition.
         for core in ["read", "edit", "shell", "glob", "grep"] {
             assert!(
-                tool_names.contains(&core),
-                "base lost {core}: {tool_names:?}"
+                !tool_names.contains(&core),
+                "full mode leaked direct {core}: {tool_names:?}"
             );
         }
         assert_eq!(tool_names.last(), Some(&"execute"), "{tool_names:?}");
@@ -5660,17 +5657,17 @@ return await tools.read({ file_path: "a.txt" })"#;
             .expect("execute definition");
         assert_eq!(
             execute["function"]["description"],
-            stark_tools::code_mode_execute_description(false, false)
+            stark_tools::code_mode_execute_description(true, true)
         );
         assert!(
             execute["function"]["parameters"]["properties"]
                 .get("timeout")
-                .is_none()
+                .is_some()
         );
         assert!(
             execute["function"]["parameters"]["properties"]
                 .get("background")
-                .is_none()
+                .is_some()
         );
         assert!(
             execute["function"]["parameters"]["properties"]
@@ -5686,15 +5683,12 @@ return await tools.read({ file_path: "a.txt" })"#;
             .filter_map(|message| message["content"].as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        // Base mode keeps core tools direct, so the catalog must not repeat
-        // their signatures; the long-tail catalog may still be present.
-        for expression in [
-            "tools.read(",
-            "tools.edit(",
-            "tools.bash(",
-            "tools.glob(",
-            "tools.grep(",
-        ] {
+        // Full mode: pinned catalog listings are inline; glob/grep/webfetch
+        // are hidden everywhere (programs use shell/fetch instead).
+        for expression in ["tools.read({", "tools.edit({", "tools.shell({"] {
+            assert!(system.contains(expression), "{expression} missing: {system}");
+        }
+        for expression in ["tools.glob(", "tools.grep("] {
             assert!(
                 !system.contains(expression),
                 "{expression} leaked: {system}"

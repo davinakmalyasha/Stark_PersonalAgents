@@ -105,44 +105,33 @@ pub const MCP_EAGER_LIMIT: usize = 8;
 
 static CONTRACT: OnceLock<ToolSpecFile> = OnceLock::new();
 
-/// How an agent surfaces tools to the model.
-///
-/// Mirrors OpenCode v2's Code Mode partition at the agent level:
-/// - `Off`: every tool is a direct call and `execute` is not exposed.
-/// - `Hybrid`: OpenCode base Code Mode. Core tools stay direct; the long-tail
-///   catalog is callable only from inside `execute`.
-/// - `Only`: OpenCode's execute-only full surface. Core tools move into the
-///   catalog and `glob`/`grep` are hidden; direct calls are repaired into a
-///   one-call program.
+/// OpenCode `CodeModeTool.Mode` (`packages/core/src/codemode/tool.ts`):
+/// decided per session from flags and policy in `context.ts select` —
+/// `full` requires `full_codemode` and an available `execute`, `repl`
+/// requires full, `subagent` marks a child session under REPL. Plain mode
+/// keeps core tools direct and catalogs only the long tail.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum CodeMode {
-    #[default]
-    Off,
-    Hybrid,
-    Only,
+pub struct Mode {
+    pub full: bool,
+    pub agents: bool,
+    pub repl: bool,
+    pub subagent: bool,
 }
 
-impl CodeMode {
-    pub fn parse(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "off" | "none" | "disabled" => Some(Self::Off),
-            "hybrid" | "both" | "preferred" => Some(Self::Hybrid),
-            "only" | "strict" => Some(Self::Only),
-            _ => None,
-        }
-    }
+/// Delivers a finished background Code Mode script as a follow-up message
+/// (`<background-result kind="codemode" ...>`). Stark-core wires the run's
+/// `on_job_done` hook here; the worker never blocks on it.
+pub type BackgroundHook = Arc<dyn Fn(String) + Send + Sync>;
+pub type AuditHook = Arc<dyn Fn(&str, &str, serde_json::Value) + Send + Sync>;
 
-    pub fn enabled(self) -> bool {
-        !matches!(self, Self::Off)
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Hybrid => "hybrid",
-            Self::Only => "only",
-        }
-    }
+impl Mode {
+    /// Upstream `CodeModeTool.plain`.
+    pub const PLAIN: Mode = Mode {
+        full: false,
+        agents: false,
+        repl: false,
+        subagent: false,
+    };
 }
 
 /// Canonical scope for Code Mode policy. Mirrors the compatibility aliases in
@@ -156,39 +145,21 @@ pub fn canonical_code_mode_scope(scope: &str) -> &str {
     }
 }
 
-/// Coding workspace agents use OpenCode's base Code Mode: core tools stay
-/// direct and the long-tail catalog runs through `execute`. Every other scope
-/// keeps direct tool calls until its contract opts in.
-pub fn default_code_mode(scope: &str) -> CodeMode {
-    match canonical_code_mode_scope(scope)
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "developer" => CodeMode::Hybrid,
-        _ => CodeMode::Off,
-    }
-}
-
-/// Delivers a finished background Code Mode script as a follow-up message
-/// (`<background-result kind="codemode" ...>`). Stark-core wires the run's
-/// `on_job_done` hook here; the worker never blocks on it.
-pub type BackgroundHook = Arc<dyn Fn(String) + Send + Sync>;
-pub type AuditHook = Arc<dyn Fn(&str, &str, serde_json::Value) + Send + Sync>;
-
-/// Whether the frozen contract for this scope exposes `execute`. Guards
-/// against an agent config enabling Code Mode on a scope that has no program
-/// tool to call.
-pub fn scope_supports_code_mode(scope: &str) -> bool {
+/// Whether the frozen contract for this scope exposes `execute` at all.
+fn scope_supports_execute(scope: &str) -> bool {
     contract()
         .scope_map
         .get(&canonical_code_mode_scope(scope).to_ascii_lowercase())
         .is_some_and(|tools| tools.iter().any(|tool| tool == "execute"))
 }
 
-/// Custom agents have no frozen contract scope. Their explicit `execute` tool
-/// is the capability marker; built-ins keep the contract-based check.
-pub fn supports_execute(scope: &str, has_execute: bool) -> bool {
-    scope_supports_code_mode(scope) || has_execute
+/// Upstream `Tool.codeModeAvailable(policy)`: the session policy leaves
+/// `execute` reachable. Stark's policy is the agent's effective tool set:
+/// an explicit `execute` in the tool list, or a scope whose contract
+/// includes it. Custom agents have no frozen contract scope; their
+/// explicit `execute` entry is the policy.
+pub fn execute_available(scope: &str, has_execute: bool) -> bool {
+    scope_supports_execute(scope) || has_execute
 }
 
 /// Whether an explicit tool-name list contains the Code Mode capability.
@@ -222,12 +193,14 @@ pub struct ToolContext {
     pub depth: u32,
     /// "read" blocks writes at dispatch; "write"/"worktree" allow them.
     pub access: String,
-    /// Agent-level Code Mode partition. `Only` hides program-capable tools
-    /// from the provider and repairs direct calls into `execute`.
-    pub code_mode: CodeMode,
-    /// OpenCode `full_codemode`: `fetch` plus `path`/`Bun` globals, script
-    /// `timeout`/`background`, and the pinned file/shell catalog.
-    pub full_codemode: bool,
+    /// OpenCode `CodeModeTool.Mode` for this run (flags + policy, decided
+    /// where the run context is built). In full mode, program-capable tools
+    /// leave the direct surface and direct calls are repaired into execute.
+    pub codemode: Mode,
+    /// Upstream `codeModeAvailable(policy)`: execute is reachable under
+    /// this agent's tool policy. Unavailable means no `execute` tool and
+    /// every tool direct.
+    pub codemode_available: bool,
     /// True while dispatching a tool call made from inside a `execute`
     /// program. The direct-call gate ignores program tools in this mode.
     pub in_program: bool,
@@ -303,8 +276,8 @@ impl ToolContext {
             mode: "build".to_string(),
             depth: 0,
             access: "write".to_string(),
-            code_mode: CodeMode::Off,
-            full_codemode: false,
+            codemode: Mode::PLAIN,
+            codemode_available: false,
             in_program: false,
             active_mcp: Arc::new(Mutex::new(HashSet::new())),
             allowed_tools: None,
@@ -371,20 +344,14 @@ impl ToolContext {
         self
     }
 
-    pub fn with_code_mode(mut self, code_mode: CodeMode) -> Self {
-        self.code_mode = code_mode;
+    pub fn with_codemode(mut self, codemode: Mode, available: bool) -> Self {
+        self.codemode = codemode;
+        self.codemode_available = available;
         self
     }
 
-    pub fn with_full_codemode(mut self, full: bool) -> Self {
-        self.full_codemode = full;
-        self
-    }
-
-    /// `Only` is OpenCode's execute-only full surface, so it implies full
-    /// even when the flag was not repeated on the context.
     fn codemode_full(&self) -> bool {
-        self.full_codemode || matches!(self.code_mode, CodeMode::Only)
+        self.codemode.full
     }
 
     pub fn with_in_program(mut self, in_program: bool) -> Self {
@@ -470,15 +437,7 @@ impl ToolContext {
         // The dispatcher is infrastructure, not an optional tool: when Code
         // Mode is on, `tools: ["read"]` must not silently hide the only way
         // to call `read`. Turn Code Mode off instead.
-        if name == "execute"
-            && self.code_mode.enabled()
-            && supports_execute(
-                &self.scope,
-                self.allowed_tools
-                    .as_ref()
-                    .is_some_and(|tools| tools.iter().any(|tool| tool == "execute")),
-            )
-        {
+        if name == "execute" && self.codemode_available {
             return true;
         }
         // MCP tools are governed by the server allowlist, not the tool list:
@@ -756,7 +715,7 @@ pub fn tool_specs_for_scope_with_access(mode: &str, scope: &str, access: &str) -
         &HashSet::new(),
         None,
         None,
-        CodeMode::Hybrid,
+        Mode::PLAIN,
     )
 }
 
@@ -1010,7 +969,7 @@ pub fn tool_specs_for_run(
         active_mcp,
         allowed_tools,
         mcp_servers,
-        CodeMode::Hybrid,
+        Mode::PLAIN,
     )
 }
 
@@ -1021,7 +980,7 @@ pub fn tool_specs_for_run_with_code_mode(
     active_mcp: &HashSet<String>,
     allowed_tools: Option<&[String]>,
     mcp_servers: Option<&[String]>,
-    code_mode: CodeMode,
+    codemode: Mode,
 ) -> Vec<Value> {
     tool_specs_for_run_with_code_mode_full(
         mode,
@@ -1030,8 +989,7 @@ pub fn tool_specs_for_run_with_code_mode(
         active_mcp,
         allowed_tools,
         mcp_servers,
-        code_mode,
-        false,
+        codemode,
     )
 }
 
@@ -1043,17 +1001,15 @@ pub fn tool_specs_for_run_with_code_mode_full(
     active_mcp: &HashSet<String>,
     allowed_tools: Option<&[String]>,
     mcp_servers: Option<&[String]>,
-    code_mode: CodeMode,
-    full: bool,
+    codemode: Mode,
 ) -> Vec<Value> {
-    // OpenCode enables Code Mode only where `execute` is reachable. Without
-    // it, every tool (including catalog tools) stays direct.
-    let code_mode_enabled = code_mode.enabled();
+    // OpenCode enables Code Mode only where `execute` is reachable
+    // (`codeModeAvailable(policy)`). Without it, every tool (including
+    // catalog tools) stays direct. Full mode additionally requires the
+    // flag, already folded into `codemode` by the caller.
     let explicit_execute = allowed_tools.is_some_and(has_execute_tool);
-    let partition = code_mode_enabled && supports_execute(scope, explicit_execute);
-    // `Only` is the execute-only full surface; `Hybrid` is the base surface
-    // unless `full_codemode` promotes it.
-    let full = partition && (full || matches!(code_mode, CodeMode::Only));
+    let partition = execute_available(scope, explicit_execute);
+    let full = partition && codemode.full;
     let mut specs =
         visible_specs_for_run(mode, scope, access, active_mcp, allowed_tools, mcp_servers);
     if full {
@@ -1062,21 +1018,15 @@ pub fn tool_specs_for_run_with_code_mode_full(
         specs.retain(|spec| !matches!(spec_name(spec), "glob" | "grep" | "webfetch"));
     }
     if partition {
-        match code_mode {
-            CodeMode::Off => {}
-            CodeMode::Only => specs.retain(|spec| !is_program_tool(spec_name(spec))),
-            CodeMode::Hybrid => {
-                if full {
-                    specs.retain(|spec| !is_program_tool(spec_name(spec)));
-                } else {
-                    // Base Code Mode: core tools stay direct; only the
-                    // long-tail catalog moves behind `execute`.
-                    specs.retain(|spec| !is_codemode_catalog_tool(spec_name(spec)));
-                }
-            }
+        if full {
+            specs.retain(|spec| !is_program_tool(spec_name(spec)));
+        } else {
+            // Plain Code Mode: core tools stay direct; only the long-tail
+            // catalog moves behind `execute`.
+            specs.retain(|spec| !is_codemode_catalog_tool(spec_name(spec)));
         }
         specs.retain(|spec| spec_name(spec) != "execute");
-        specs.push(codemode::execute_spec(full));
+        specs.push(codemode::execute_spec(&Mode { full, ..codemode }));
     } else {
         // No `execute` contract for this scope: every tool stays direct.
         specs.retain(|spec| spec_name(spec) != "execute");
@@ -1437,7 +1387,7 @@ async fn repair_direct_program_call(name: &str, args: &Value, ctx: &ToolContext)
     let inner = ctx.clone().with_in_program(true).without_code_delta();
     let outcome = codemode::handle(&inner, &json!({"code": code})).await;
     let mut content = format!(
-        "<tool-repair>{name} is a Code Mode tool, so this ran inside execute as {expression}(input). Call it there next time.</tool-repair>\n\n"
+        "<tool-repair>\nThere is no \"{name}\" tool, so this ran inside execute as {expression}(input). Call it there next time.\n</tool-repair>\n\n"
     );
     content.push_str(&outcome.content);
     ToolOutcome { content, ..outcome }
@@ -1611,7 +1561,7 @@ pub async fn dispatch(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcom
                 "execute cannot be called from inside execute. Return a value instead.",
             );
         }
-        if !ctx.code_mode.enabled() {
+        if !ctx.codemode_available {
             ctx.audit_event(
                 "acl_denied",
                 name,
@@ -1635,8 +1585,7 @@ pub async fn dispatch(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcom
         );
     }
     if !ctx.in_program
-        && ctx.code_mode.enabled()
-        && scope_supports_code_mode(&ctx.scope)
+        && ctx.codemode_available
         && codemode_tool_is_catalog(name, ctx.codemode_full())
     {
         return repair_direct_program_call(name, args, ctx).await;
@@ -2561,12 +2510,19 @@ mod code_mode_policy_tests {
         ToolContext::new(workspace, "policy-test", Arc::new(QuestionBroker::new()))
             .with_scope("developer")
             .with_mode("build")
-            .with_code_mode(CodeMode::Only)
-            .with_full_codemode(true)
+            .with_codemode(
+                Mode {
+                    full: true,
+                    agents: false,
+                    repl: false,
+                    subagent: false,
+                },
+                true,
+            )
     }
 
     #[test]
-    fn only_mode_hides_program_tools_and_keeps_direct_tools() {
+    fn full_mode_hides_program_tools_and_keeps_direct_tools() {
         let specs = tool_specs_for_run_with_code_mode(
             "build",
             "developer",
@@ -2574,7 +2530,12 @@ mod code_mode_policy_tests {
             &HashSet::new(),
             None,
             None,
-            CodeMode::Only,
+            Mode {
+                full: true,
+                agents: false,
+                repl: false,
+                subagent: false,
+            },
         );
         let names = names(&specs);
         for direct in [
@@ -2593,42 +2554,43 @@ mod code_mode_policy_tests {
     }
 
     #[test]
-    fn hybrid_and_off_modes_keep_the_expected_surface() {
-        let hybrid = tool_specs_for_run_with_code_mode(
+    fn plain_and_unavailable_keep_the_expected_surface() {
+        let plain = tool_specs_for_run_with_code_mode(
             "build",
             "developer",
             "write",
             &HashSet::new(),
             None,
             None,
-            CodeMode::Hybrid,
+            Mode::PLAIN,
         );
-        let hybrid = names(&hybrid);
-        assert!(hybrid.contains(&"read"));
-        assert!(hybrid.contains(&"execute"));
+        let plain = names(&plain);
+        assert!(plain.contains(&"read"));
+        assert!(plain.contains(&"execute"));
 
-        let off = tool_specs_for_run_with_code_mode(
+        // Unavailable (`codeModeAvailable` false): no execute anywhere,
+        // every tool direct. The general contract has no execute entry.
+        let unavailable = tool_specs_for_run_with_code_mode(
             "build",
-            "developer",
+            "general",
             "write",
             &HashSet::new(),
             None,
             None,
-            CodeMode::Off,
+            Mode::PLAIN,
         );
-        let off = names(&off);
-        assert!(off.contains(&"read"));
-        assert!(!off.contains(&"execute"));
+        let unavailable = names(&unavailable);
+        assert!(unavailable.contains(&"read"));
+        assert!(!unavailable.contains(&"execute"));
     }
 
     #[test]
     fn removed_coder_scope_keeps_developer_codemode() {
         // Compatibility alias (mirrors `stark_core::agents`): old sessions
         // and configs on `"coder"` must not silently fall back to `Off`.
-        assert_eq!(default_code_mode("coder"), CodeMode::Hybrid);
-        assert_eq!(default_code_mode("Coder"), CodeMode::Hybrid);
-        assert_eq!(default_code_mode("dev"), CodeMode::Hybrid);
-        assert!(scope_supports_code_mode("coder"));
+        assert!(execute_available("coder", false));
+        assert!(execute_available("Coder", false));
+        assert!(execute_available("dev", false));
         let direct = tool_specs_for_run_with_code_mode(
             "build",
             "coder",
@@ -2636,7 +2598,7 @@ mod code_mode_policy_tests {
             &HashSet::new(),
             None,
             None,
-            default_code_mode("coder"),
+            Mode::PLAIN,
         );
         let direct_names = names(&direct);
         assert!(direct_names.contains(&"execute"), "{direct_names:?}");
@@ -2658,7 +2620,6 @@ mod code_mode_policy_tests {
 
     #[test]
     fn base_codemode_keeps_core_tools_direct_and_catalogs_only_long_tail() {
-        assert_eq!(default_code_mode("developer"), CodeMode::Hybrid);
         let direct = tool_specs_for_run_with_code_mode(
             "build",
             "developer",
@@ -2666,7 +2627,7 @@ mod code_mode_policy_tests {
             &HashSet::new(),
             None,
             None,
-            CodeMode::Hybrid,
+            Mode::PLAIN,
         );
         let direct_names = names(&direct);
         for core in ["shell", "read", "edit", "apply_patch", "glob", "grep"] {
@@ -2727,7 +2688,12 @@ mod code_mode_policy_tests {
             &HashSet::new(),
             Some(&allowed),
             None,
-            CodeMode::Only,
+            Mode {
+                full: true,
+                agents: false,
+                repl: false,
+                subagent: false,
+            },
         );
         assert_eq!(names(&direct), vec!["execute"]);
     }
@@ -2742,7 +2708,8 @@ mod code_mode_policy_tests {
         assert!(
             outcome
                 .content
-                .starts_with("<tool-repair>read is a Code Mode tool"),
+                .starts_with("<tool-repair>
+There is no \"read\" tool"),
             "{}",
             outcome.content
         );
@@ -2769,7 +2736,7 @@ mod code_mode_policy_tests {
         );
 
         let ctx = coding(dir.path());
-        let off = ctx.with_code_mode(CodeMode::Off);
+        let off = ctx.with_codemode(Mode::PLAIN, false);
         let outcome = dispatch("execute", &json!({"code": "return 1;"}), &off).await;
         assert!(outcome.is_error, "{}", outcome.content);
         assert!(
@@ -2850,7 +2817,6 @@ mod code_mode_policy_tests {
         let dir = tempfile::tempdir().unwrap();
         let manager = crate::WorkerManager::local(dir.path());
         let ctx = coding(dir.path())
-            .with_full_codemode(true)
             .with_worker_manager(manager);
         let outcome = dispatch(
             "execute",
@@ -3066,7 +3032,6 @@ mod code_mode_policy_tests {
         let notices: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let captured = notices.clone();
         let ctx = coding(dir.path())
-            .with_full_codemode(true)
             .with_worker_manager(crate::WorkerManager::local(dir.path()))
             .with_background_hook(Some(Arc::new(move |message| {
                 captured.lock().unwrap().push(message);
@@ -3136,7 +3101,6 @@ mod code_mode_policy_tests {
         let deltas: Arc<Mutex<Vec<stark_contract::Delta>>> = Arc::new(Mutex::new(Vec::new()));
         let progress = deltas.clone();
         let ctx = coding(dir.path())
-            .with_full_codemode(true)
             .with_worker_manager(crate::WorkerManager::local(dir.path()))
             .with_code_delta(Arc::new(move |delta| {
                 progress.lock().unwrap().push(delta);
@@ -3203,7 +3167,6 @@ mod code_mode_policy_tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = coding(dir.path())
             .with_mode("plan")
-            .with_full_codemode(true)
             .with_worker_manager(crate::WorkerManager::local(dir.path()));
         let outcome = dispatch(
             "execute",
@@ -3223,7 +3186,6 @@ mod code_mode_policy_tests {
 
         let read_only = coding(dir.path())
             .with_access("read")
-            .with_full_codemode(true)
             .with_worker_manager(crate::WorkerManager::local(dir.path()));
         let outcome = dispatch(
             "execute",
@@ -3251,8 +3213,12 @@ mod code_mode_policy_tests {
             &HashSet::new(),
             None,
             None,
-            CodeMode::Only,
-            true,
+            Mode {
+                full: true,
+                agents: false,
+                repl: false,
+                subagent: false,
+            },
         );
         let direct_names = names(&direct);
         assert_eq!(direct_names.last(), Some(&"execute"), "{direct_names:?}");
@@ -3311,7 +3277,7 @@ mod code_mode_policy_tests {
     }
 
     #[test]
-    fn custom_scope_can_opt_into_hybrid_code_mode_with_execute() {
+    fn custom_scope_with_execute_in_tools_gets_plain_code_mode() {
         let tools = vec![
             "read".to_string(),
             "files_changed".to_string(),
@@ -3324,7 +3290,7 @@ mod code_mode_policy_tests {
             &HashSet::new(),
             Some(&tools),
             Some(&[]),
-            CodeMode::Hybrid,
+            Mode::PLAIN,
         );
         let direct_names = names(&direct);
         assert!(direct_names.contains(&"read"), "{direct_names:?}");
@@ -3350,7 +3316,7 @@ mod code_mode_policy_tests {
             &HashSet::new(),
             Some(&tools),
             Some(&[]),
-            CodeMode::Off,
+            Mode::PLAIN,
         );
         let names = names(&specs);
         assert_eq!(names, vec!["read", "grep"]);
@@ -3364,7 +3330,7 @@ mod code_mode_policy_tests {
             &HashSet::new(),
             None,
             None,
-            CodeMode::Off,
+            Mode::PLAIN,
         );
         assert!(names_of(&none).is_empty());
     }

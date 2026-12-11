@@ -35,7 +35,7 @@ import {
 import { makeFetch } from "./opencode/fetch.ts"
 import { makeBun } from "./opencode/bun.ts"
 import { makeAgents } from "./opencode/agents.ts"
-import { evalCell } from "./opencode/repl.ts"
+import { evalCell, resumeCell } from "./opencode/repl.ts"
 import { extension as pathExtension } from "./opencode/path.ts"
 import { HostCallError } from "./opencode/host.ts"
 
@@ -292,23 +292,18 @@ async function runExecute(params: ExecuteParams): Promise<ExecuteResult> {
     )
   if (params.repl && params.sessionId) {
     let result: ExecuteResult | undefined
-    const load = async (r: RunShape, sessionId: string, key: string): Promise<string[] | null> => {
-      const raw = (await callHost(r, "repl_load", [sessionId, key])) as { cells?: string[] } | null
-      return raw?.cells ?? null
-    }
-    const save = async (r: RunShape, sessionId: string, key: string, cells: string[]): Promise<void> => {
-      await callHost(r, "repl_save", [sessionId, key, cells])
-    }
     const { notice } = await evalCell(
       run,
       params.sessionId,
       params.agents === true,
       params.subagent === true,
       params.code,
-      load,
-      save,
-      async (code) => {
-        result = await runProgram(makeProgram(code), run, params.runId, params.collision)
+      params.inputs as never,
+      rt,
+      runExtensions(params.full, params.agents === true) as never,
+      callHost,
+      async (program) => {
+        result = await runProgram(program as never, run, params.runId, params.collision)
         return result
       },
     )
@@ -327,8 +322,20 @@ async function runResume(params: ResumeParams): Promise<ExecuteResult> {
     callSeq: params.callSeq ?? 0,
   })
   const bytes = new Uint8Array(Buffer.from(params.stateBase64, "base64"))
+  if (params.repl && params.sessionId) {
+    return resumeCell(
+      run,
+      params.sessionId,
+      params.agents === true,
+      params.subagent === true,
+      bytes,
+      rt,
+      runExtensions(params.full, params.agents === true) as never,
+      callHost,
+      async (program) => runProgram(program as never, run, params.runId),
+    )
+  }
   const program = rt.resume(bytes, {
-    runId: params.runId,
     extensions: runExtensions(params.full, params.agents === true),
   } as never)
   return runProgram(program, run, params.runId)

@@ -998,18 +998,27 @@ describe("codemode-worker", () => {
   test("REPL bindings persist across calls and modeKey switches clear with notice", async () => {
     const peer = new Peer()
     try {
-      const store = new Map<string, string[]>()
+      const states = new Map<string, string>()
+      const blobs = new Map<string, string>()
       peer.extensionHandler = (params) => {
         const name = String(params["name"])
         const args = params["args"] as unknown[]
         const key = `${String(args[0])}\0${String(args[1])}`
-        if (name === "repl_load") {
-          const cells = store.get(key)
-          return { ok: true, value: cells ? { cells } : null }
+        if (name === "repl_state_load") {
+          const stateBase64 = states.get(key)
+          return { ok: true, value: stateBase64 ? { stateBase64 } : null }
         }
-        if (name === "repl_save") {
-          store.set(key, args[2] as string[])
+        if (name === "repl_state_save") {
+          states.set(key, args[2] as string)
           return { ok: true, value: { ok: true } }
+        }
+        if (name === "repl_blob_put") {
+          blobs.set(String(args[0]), args[1] as string)
+          return { ok: true, value: { ok: true } }
+        }
+        if (name === "repl_blob_get") {
+          const dataBase64 = blobs.get(String(args[0]))
+          return { ok: true, value: dataBase64 ? { dataBase64 } : null }
         }
         return { ok: true, value: null }
       }
@@ -1042,7 +1051,9 @@ describe("codemode-worker", () => {
       expect(redeclare.result.ok).toBe(true)
       expect(redeclare.result.text).toBe("1")
 
-      // A failed cell is not recorded.
+      // A failed cell keeps the declarations it already ran (live-interpreter
+      // semantics, upstream psychoscript sessions): `y` was assigned before
+      // the throw, so it stays bound.
       const failed = (await cell("const y = 9; throw new Error('boom');", "repl_4", false)) as {
         result: { ok: boolean }
       }
@@ -1050,7 +1061,7 @@ describe("codemode-worker", () => {
       const after = (await cell("return typeof y;", "repl_5", false)) as {
         result: { ok: boolean; text: string }
       }
-      expect(after.result.text).toBe("undefined")
+      expect(after.result.text).toBe("number")
 
       // Switching agents mode invalidates the session with the empty notice.
       const switched = (await cell("return typeof x;", "repl_6", true)) as {

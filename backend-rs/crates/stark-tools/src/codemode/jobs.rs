@@ -65,6 +65,10 @@ pub struct JobInfo {
     pub full: bool,
     /// Launched with the codemode-agents extension.
     pub agents: bool,
+    /// Launched as a REPL-mode execute (resume needs the session path).
+    pub repl: bool,
+    /// Launched from a subagent session (REPL idle TTL class).
+    pub subagent: bool,
     pub allowed_tools: Option<Vec<String>>,
     pub mcp_servers: Option<Vec<String>>,
     /// A handoff saved this run's snapshot; the next server resumes it.
@@ -87,6 +91,8 @@ impl Default for JobInfo {
             mode: String::new(),
             full: false,
             agents: false,
+            repl: false,
+            subagent: false,
             allowed_tools: None,
             mcp_servers: None,
             snapshot: false,
@@ -104,6 +110,8 @@ pub struct JobMeta {
     pub mode: String,
     pub full: bool,
     pub agents: bool,
+    pub repl: bool,
+    pub subagent: bool,
     pub allowed_tools: Option<Vec<String>>,
     pub mcp_servers: Option<Vec<String>>,
 }
@@ -255,6 +263,12 @@ fn write_job(
         if info.agents {
             object.insert("agents".to_string(), json!(true));
         }
+        if info.repl {
+            object.insert("repl".to_string(), json!(true));
+        }
+        if info.subagent {
+            object.insert("subagent".to_string(), json!(true));
+        }
         if let Some(tools) = &info.allowed_tools {
             object.insert("allowed_tools".to_string(), json!(tools));
         }
@@ -321,6 +335,11 @@ fn job_info_from(id: &str, stored: &Value) -> JobInfo {
             .get("agents")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        repl: stored.get("repl").and_then(Value::as_bool).unwrap_or(false),
+        subagent: stored
+            .get("subagent")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         allowed_tools: string_list("allowed_tools"),
         mcp_servers: string_list("mcp_servers"),
         snapshot: stored
@@ -383,6 +402,8 @@ impl JobManager {
                     mode: meta.mode,
                     full: meta.full,
                     agents: meta.agents,
+                    repl: meta.repl,
+                    subagent: meta.subagent,
                     allowed_tools: meta.allowed_tools,
                     mcp_servers: meta.mcp_servers,
                     snapshot: false,

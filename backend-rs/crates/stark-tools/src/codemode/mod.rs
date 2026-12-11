@@ -614,6 +614,8 @@ fn job_meta(ctx: &ToolContext, full: bool) -> jobs::JobMeta {
         mode: ctx.mode.clone(),
         full,
         agents: ctx.codemode.agents,
+        repl: ctx.codemode.repl,
+        subagent: ctx.codemode.subagent,
         allowed_tools: names(&ctx.allowed_tools),
         mcp_servers: names(&ctx.mcp_servers),
     }
@@ -698,8 +700,8 @@ pub async fn resume_code_mode_job(
         crate::Mode {
             full: job.full,
             agents: job.agents,
-            repl: false,
-            subagent: false,
+            repl: job.repl,
+            subagent: job.subagent,
         },
         true,
     )

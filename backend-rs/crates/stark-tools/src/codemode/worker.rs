@@ -836,7 +836,7 @@ impl WorkerManager {
         let host = RunHost::new(ctx.clone());
         inner.insert_host(run_id, host.clone());
         let id = inner.next_id("r");
-        let params = json!({
+        let mut params = json!({
             "runId": run_id,
             "cwd": ctx.current_dir().to_string_lossy(),
             "full": ctx.codemode_full(),
@@ -847,6 +847,11 @@ impl WorkerManager {
             "files": suspended.files,
             "callSeq": suspended.call_seq,
         });
+        if ctx.codemode.repl {
+            params["repl"] = json!(true);
+            params["sessionId"] = json!(ctx.chat_id);
+            params["subagent"] = json!(ctx.codemode.subagent);
+        }
         let response = inner.send(&id, "resume", &params).await;
         inner.remove_host_if(run_id, &host);
         parse_execute_result(&response?)
@@ -1056,8 +1061,18 @@ pub fn worker_fingerprint(harness_root: &Path) -> String {
     let dir = discover_worker_dir(harness_root);
     let mut files: Vec<PathBuf> = Vec::new();
     let _ = walk_ts(&dir.join("src"), &mut files);
+    // The runtime is also defined by its dependency pins: a bare dep bump
+    // must not keep the old fingerprint (a foreign snapshot could then
+    // reach psychoscript, whose own build check is the only guard left).
+    for extra in ["package.json", "bun.lock"] {
+        let path = dir.join(extra);
+        if path.is_file() {
+            files.push(path);
+        }
+    }
     files.sort();
     for file in files {
+        hasher.update(file.to_string_lossy().as_bytes());
         if let Ok(bytes) = std::fs::read(&file) {
             hasher.update(bytes);
         }

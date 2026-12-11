@@ -146,6 +146,10 @@ export interface ResumeParams {
   full: boolean
   /** OpenCode `codemode_agents` for the resumed run. */
   agents?: boolean
+  /** Resume is a suspended REPL cell of `sessionId` (upstream `CodeModeRepl.resume`). */
+  repl?: boolean
+  sessionId?: string
+  subagent?: boolean
   tools?: StarkToolDef[]
   /** Suspended program state (`toBytes`), base64. */
   stateBase64: string

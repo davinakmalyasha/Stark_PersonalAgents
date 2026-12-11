@@ -639,8 +639,10 @@ pub async fn handle(host: &RunHost, name: &str, args: &[Value]) -> Result<Value,
         "agent_start" | "agent_wait" | "agent_cancel" | "agent_worker_start"
         | "agent_worker_ask" | "agent_worker_jobs" | "agent_worker_stop" | "agent_worker_close"
         | "llm_call" => agents_call(host, name, args).await,
-        "repl_load" => repl_load(host, args).await,
-        "repl_save" => repl_save(host, args).await,
+        "repl_blob_put" => repl_blob_put(host, args).await,
+        "repl_blob_get" => repl_blob_get(host, args).await,
+        "repl_state_load" => repl_state_load(host, args).await,
+        "repl_state_save" => repl_state_save(host, args).await,
         "api_fetch" => api_fetch(host, args).await,
         "file_open" => file_open(host, args).await,
         "file_target" => file_target(host, args).await,
@@ -674,7 +676,8 @@ async fn agents_call(host: &RunHost, name: &str, args: &[Value]) -> Result<Value
 }
 
 /// REPL session persistence (upstream `codemode_repl_*` tables; Stark
-/// stores cell sources as JSON files, one per session+modeKey).
+/// stores one psychoscript session snapshot per session+modeKey plus
+/// content-addressed blob files for unloaded bindings).
 fn repl_file(host: &RunHost, session_id: &str, mode_key: &str) -> PathBuf {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(format!("{session_id}\0{mode_key}").as_bytes());
@@ -688,40 +691,99 @@ fn repl_file(host: &RunHost, session_id: &str, mode_key: &str) -> PathBuf {
         .join(".deep_agents")
         .join("codemode")
         .join("repl")
-        .join(format!("{name}.json"))
+        .join(format!("{name}.state"))
 }
 
-async fn repl_load(host: &RunHost, args: &[Value]) -> Result<Value, HostError> {
-    let session_id = args.first().and_then(Value::as_str).unwrap_or("");
-    let mode_key = args.get(1).and_then(Value::as_str).unwrap_or("");
-    let path = repl_file(host, session_id, mode_key);
-    match std::fs::read_to_string(&path) {
-        Ok(raw) => match serde_json::from_str::<Value>(&raw) {
-            Ok(value) if value.get("cells").is_some_and(Value::is_array) => Ok(value),
-            _ => Ok(Value::Null),
-        },
+fn repl_blob_file(host: &RunHost, hash: &str) -> Option<PathBuf> {
+    if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(
+        host.ctx
+            .harness_root
+            .join(".deep_agents")
+            .join("codemode")
+            .join("repl")
+            .join("blobs")
+            .join(hash),
+    )
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), HostError> {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let temporary = path.with_extension("tmp");
+    std::fs::write(&temporary, bytes)
+        .and_then(|()| std::fs::rename(&temporary, path))
+        .map_err(|error| HostError::message(format!("could not save REPL state: {error}")))
+}
+
+fn decode_base64(text: &str) -> Result<Vec<u8>, HostError> {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD
+        .decode(text)
+        .map_err(|error| HostError::message(format!("invalid base64 REPL state: {error}")))
+}
+
+async fn repl_blob_put(host: &RunHost, args: &[Value]) -> Result<Value, HostError> {
+    let hash = args.first().and_then(Value::as_str).unwrap_or("");
+    let Some(path) = repl_blob_file(host, hash) else {
+        return Err(HostError::message("invalid REPL blob hash"));
+    };
+    let bytes = decode_base64(args.get(1).and_then(Value::as_str).unwrap_or(""))?;
+    {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(&bytes);
+        let actual: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        if actual != hash {
+            return Err(HostError::message("REPL blob hash mismatch"));
+        }
+    }
+    if !path.exists() {
+        write_atomic(&path, &bytes)?;
+    }
+    Ok(json!({"ok": true}))
+}
+
+async fn repl_blob_get(host: &RunHost, args: &[Value]) -> Result<Value, HostError> {
+    let hash = args.first().and_then(Value::as_str).unwrap_or("");
+    let Some(path) = repl_blob_file(host, hash) else {
+        return Err(HostError::message("invalid REPL blob hash"));
+    };
+    use base64::Engine as _;
+    match std::fs::read(&path) {
+        Ok(bytes) => Ok(json!({
+            "dataBase64": base64::engine::general_purpose::STANDARD.encode(bytes),
+        })),
         Err(_) => Ok(Value::Null),
     }
 }
 
-async fn repl_save(host: &RunHost, args: &[Value]) -> Result<Value, HostError> {
+async fn repl_state_load(host: &RunHost, args: &[Value]) -> Result<Value, HostError> {
     let session_id = args.first().and_then(Value::as_str).unwrap_or("");
     let mode_key = args.get(1).and_then(Value::as_str).unwrap_or("");
-    let cells = args.get(2).cloned().unwrap_or(json!([]));
     let path = repl_file(host, session_id, mode_key);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    use base64::Engine as _;
+    match std::fs::read(&path) {
+        Ok(bytes) => Ok(json!({
+            "stateBase64": base64::engine::general_purpose::STANDARD.encode(bytes),
+        })),
+        Err(_) => Ok(Value::Null),
     }
-    let text = serde_json::to_string(&json!({"cells": cells})).unwrap_or_default();
-    if text.len() > 32 * 1024 * 1024 {
+}
+
+async fn repl_state_save(host: &RunHost, args: &[Value]) -> Result<Value, HostError> {
+    let session_id = args.first().and_then(Value::as_str).unwrap_or("");
+    let mode_key = args.get(1).and_then(Value::as_str).unwrap_or("");
+    let bytes = decode_base64(args.get(2).and_then(Value::as_str).unwrap_or(""))?;
+    if bytes.len() > 512 * 1024 * 1024 {
         return Err(HostError::message(
             "REPL session state is too large to save",
         ));
     }
-    let temporary = path.with_extension("tmp");
-    std::fs::write(&temporary, &text)
-        .and_then(|()| std::fs::rename(&temporary, &path))
-        .map_err(|error| HostError::message(format!("could not save REPL session: {error}")))?;
+    let path = repl_file(host, session_id, mode_key);
+    write_atomic(&path, &bytes)?;
     Ok(json!({"ok": true}))
 }
 

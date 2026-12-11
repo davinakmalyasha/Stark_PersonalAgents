@@ -732,6 +732,108 @@ describe("codemode-worker", () => {
     }
   })
 
+  test("opencode:// fetch round-trips through the host api_fetch", async () => {
+    const peer = new Peer()
+    try {
+      const seen: Msg[] = []
+      peer.extensionHandler = (params) => {
+        seen.push(params)
+        return {
+          ok: true,
+          value: {
+            status: 200,
+            headers: [["content-type", "text/plain"]],
+            bodyBase64: Buffer.from("api-hello").toString("base64"),
+          },
+        }
+      }
+      const out = await execute(
+        peer,
+        "const r = await fetch('opencode:///api/state'); return await r.text();",
+        "run_opencode_api",
+      )
+      expect(out.result.ok).toBe(true)
+      expect(out.result.text).toBe("api-hello")
+      const call = seen.find((entry) => entry["name"] === "api_fetch")
+      expect(call).toBeDefined()
+      const args = call?.["args"] as unknown[]
+      expect(args[0]).toBe("opencode:///api/state")
+      expect(args[1]).toBe("GET")
+    } finally {
+      await peer.close()
+    }
+  })
+
+  test("opencode:// host failures reach the program verbatim", async () => {
+    const peer = new Peer()
+    try {
+      peer.extensionHandler = () => ({
+        ok: false,
+        error: {
+          message:
+            'opencode:// URLs are off. In a local or dev build, enable them with OPENCODE_FLAGS=opencode_api or "experimental": { "opencode_api": true }.',
+        },
+      })
+      const out = await execute(
+        peer,
+        "await fetch('opencode:///api/state'); return 'unreachable';",
+        "run_opencode_disabled",
+      )
+      expect(out.result.ok).toBe(false)
+      expect(out.result.text).toContain("opencode:// URLs are off")
+
+      const invalid = await execute(
+        peer,
+        "await fetch('opencode://otherhost/api/state'); return 'unreachable';",
+        "run_opencode_invalid",
+      )
+      expect(invalid.result.ok).toBe(false)
+      expect(invalid.result.text).toContain("Invalid opencode URI")
+    } finally {
+      await peer.close()
+    }
+  })
+
+  test("redirect manual returns the redirect, error throws", async () => {
+    const server = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const url = new URL(req.url)
+        if (url.pathname === "/redir")
+          return new Response(null, { status: 302, headers: { location: "/target" } })
+        return new Response("target-body")
+      },
+    })
+    const peer = new Peer()
+    try {
+      const base = `http://127.0.0.1:${server.port}`
+      const manual = await execute(
+        peer,
+        `const r = await fetch('${base}/redir', { redirect: 'manual' }); return String(r.status);`,
+        "run_redir_manual",
+      )
+      expect(manual.result.text).toBe("302")
+
+      const errored = await execute(
+        peer,
+        `await fetch('${base}/redir', { redirect: 'error' }); return 'unreachable';`,
+        "run_redir_error",
+      )
+      expect(errored.result.ok).toBe(false)
+      expect(errored.result.text).toContain('with redirect: "error"')
+
+      const followed = await execute(
+        peer,
+        `const r = await fetch('${base}/redir'); return await r.text();`,
+        "run_redir_follow",
+      )
+      expect(followed.result.text).toBe("target-body")
+    } finally {
+      await peer.close()
+      server.stop(true)
+    }
+  })
+
   test("parse errors gain the input-block collision hint", async () => {
     const peer = new Peer()
     try {

@@ -124,6 +124,46 @@ pub struct Mode {
 pub type BackgroundHook = Arc<dyn Fn(String) + Send + Sync>;
 pub type AuditHook = Arc<dyn Fn(&str, &str, serde_json::Value) + Send + Sync>;
 
+/// One in-process API call for Code Mode `opencode://` fetch (upstream
+/// `CodeModeApi.Interface.fetch`): the server provides the real router.
+#[derive(Debug, Clone)]
+pub struct ApiFetchRequest {
+    pub method: String,
+    /// API path + query, e.g. `/api/session?x=1` (already substituted).
+    pub path: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ApiFetchResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+pub type ApiFetchHook = Arc<
+    dyn Fn(
+            ApiFetchRequest,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<ApiFetchResponse, String>> + Send>,
+        > + Send
+        + Sync,
+>;
+
+static API_FETCH_HOOK: std::sync::OnceLock<ApiFetchHook> = std::sync::OnceLock::new();
+
+/// Registers this process's API router for `opencode://` fetch. One server
+/// runs per process; later installs are ignored.
+pub fn install_api_fetch_hook(hook: ApiFetchHook) {
+    let _ = API_FETCH_HOOK.set(hook);
+}
+
+/// The registered in-process API hook, if the server installed one.
+pub fn api_fetch_hook() -> Option<ApiFetchHook> {
+    API_FETCH_HOOK.get().cloned()
+}
+
 impl Mode {
     /// Upstream `CodeModeTool.plain`.
     pub const PLAIN: Mode = Mode {
@@ -2706,10 +2746,10 @@ mod code_mode_policy_tests {
         let outcome = dispatch("read", &json!({"file_path": "a.txt"}), &ctx).await;
         assert!(!outcome.is_error, "{}", outcome.content);
         assert!(
-            outcome
-                .content
-                .starts_with("<tool-repair>
-There is no \"read\" tool"),
+            outcome.content.starts_with(
+                "<tool-repair>
+There is no \"read\" tool"
+            ),
             "{}",
             outcome.content
         );
@@ -2728,7 +2768,11 @@ There is no \"read\" tool"),
         )
         .await;
         assert!(!outcome.is_error, "{}", outcome.content);
-        assert!(outcome.content.contains("from inputs"), "{}", outcome.content);
+        assert!(
+            outcome.content.contains("from inputs"),
+            "{}",
+            outcome.content
+        );
         assert_eq!(
             outcome.metadata.as_ref().and_then(|m| m["error"].as_bool()),
             None,
@@ -2742,7 +2786,10 @@ There is no \"read\" tool"),
         )
         .await;
         assert_eq!(
-            duplicate.metadata.as_ref().and_then(|m| m["error"].as_bool()),
+            duplicate
+                .metadata
+                .as_ref()
+                .and_then(|m| m["error"].as_bool()),
             Some(true)
         );
         assert!(
@@ -2752,6 +2799,37 @@ There is no \"read\" tool"),
             "{}",
             duplicate.content
         );
+    }
+
+    #[tokio::test]
+    async fn opencode_fetch_reaches_the_in_process_api_hook() {
+        // The server installs its router here in production; a fake stands
+        // in so the whole worker -> host -> API path is exercised.
+        crate::install_api_fetch_hook(Arc::new(|request| {
+            Box::pin(async move {
+                assert_eq!(request.method, "GET");
+                assert_eq!(request.path, "/api/ping");
+                Ok(crate::ApiFetchResponse {
+                    status: 200,
+                    headers: vec![("content-type".to_string(), "text/plain".to_string())],
+                    body: b"pong".to_vec(),
+                })
+            })
+        }));
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = coding(dir.path());
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            dispatch(
+                "execute",
+                &json!({"code": "const r = await fetch('opencode:///api/ping'); return await r.text();"}),
+                &ctx,
+            ),
+        )
+        .await
+        .expect("opencode fetch timed out");
+        assert!(!outcome.is_error, "{}", outcome.content);
+        assert!(outcome.content.contains("pong"), "{}", outcome.content);
     }
 
     #[tokio::test]
@@ -2854,8 +2932,7 @@ There is no \"read\" tool"),
     async fn full_codemode_bun_and_fetch_cross_the_rust_host() {
         let dir = tempfile::tempdir().unwrap();
         let manager = crate::WorkerManager::local(dir.path());
-        let ctx = coding(dir.path())
-            .with_worker_manager(manager);
+        let ctx = coding(dir.path()).with_worker_manager(manager);
         let outcome = dispatch(
             "execute",
             &json!({

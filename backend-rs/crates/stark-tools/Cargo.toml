@@ -9,6 +9,7 @@ rust-version.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 shlex = "1.3"
+stark-config = { path = "../stark-config" }
 stark-sandbox = { path = "../stark-sandbox" }
 base64 = "0.22"
 chrono.workspace = true

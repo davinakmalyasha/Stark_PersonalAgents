@@ -527,8 +527,144 @@ async fn fetch_check(host: &RunHost, args: &[Value]) -> Result<Value, HostError>
     Ok(json!({"ok": true}))
 }
 
+/// Upstream `CodeModeApi.disabled` / `.unavailable` failure texts.
+const API_DISABLED: &str = "opencode:// URLs are off. In a local or dev build, enable them with OPENCODE_FLAGS=opencode_api or \"experimental\": { \"opencode_api\": true }.";
+const API_UNAVAILABLE: &str = "opencode:// URLs are unavailable in this environment.";
+
+/// Upstream `CodeModeApi.path`: the API path + query an
+/// `opencode:///api/...` URL names, with `/api/session/current` naming the
+/// calling session. Only that form is accepted: no host, nothing outside
+/// `/api/`.
+fn api_path(raw: &str, session_id: &str) -> Option<String> {
+    let rest = raw.strip_prefix("opencode:///")?;
+    let pathname = format!("/{rest}");
+    let (pathname, search) = match pathname.find('?') {
+        Some(at) => (&pathname[..at], &pathname[at..]),
+        None => (pathname.as_str(), ""),
+    };
+    if !pathname.starts_with("/api/") {
+        return None;
+    }
+    let pathname = pathname
+        .strip_prefix("/api/session/current")
+        .and_then(|tail| {
+            (tail.is_empty() || tail.starts_with('/'))
+                .then(|| format!("/api/session/{session_id}{tail}"))
+        })
+        .unwrap_or_else(|| pathname.to_string());
+    Some(format!("{pathname}{search}"))
+}
+
+/// Host side of upstream `fetchOpencode`: permission is checked as the
+/// `opencode api` shell command, then the request goes to this process's
+/// API in-process (already signed in), never over the network.
+async fn api_fetch(host: &RunHost, args: &[Value]) -> Result<Value, HostError> {
+    let url = args
+        .first()
+        .and_then(Value::as_str)
+        .ok_or_else(|| HostError::message("api_fetch expects a URL"))?;
+    let method = args
+        .get(1)
+        .and_then(Value::as_str)
+        .unwrap_or("GET")
+        .to_ascii_uppercase();
+    let headers: Vec<(String, String)> = args
+        .get(2)
+        .and_then(Value::as_object)
+        .map(|map| {
+            map.iter()
+                .filter_map(|(key, value)| {
+                    value.as_str().map(|text| (key.clone(), text.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let body: Vec<u8> = match args.get(3) {
+        None | Some(Value::Null) => Vec::new(),
+        Some(body) => {
+            let kind = body.get("kind").and_then(Value::as_str).unwrap_or("text");
+            match kind {
+                "base64" => body
+                    .get("data")
+                    .and_then(Value::as_str)
+                    .and_then(|data| base64::engine::general_purpose::STANDARD.decode(data).ok())
+                    .ok_or_else(|| HostError::message("api_fetch body is not valid base64"))?,
+                _ => body
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .as_bytes()
+                    .to_vec(),
+            }
+        }
+    };
+    let path = api_path(url, &host.ctx.chat_id).ok_or_else(|| {
+        HostError::message(format!(
+            "Invalid opencode URI \"{url}\": use opencode:///api/..., for example \"opencode:///api/session\"."
+        ))
+    })?;
+    // The call is checked as the `opencode api` command that would make it,
+    // so shell rules for that command cover it too (DIVERGES FROM
+    // vendor/opencode (packages/core/src/codemode/fetch.ts): a Stark gate
+    // denial keeps the gate's own text instead of the corrected-error
+    // rewrap; Stark interactive approvals surface through the same gate).
+    let resource = format!("opencode api {} {}", method.to_lowercase(), path);
+    let label = format!("{method} {url}");
+    if let Some(blocked) = crate::permissions::gate(&host.ctx, "shell", &[resource], &label).await {
+        return Err(blocked_error(blocked));
+    }
+    if !stark_config::flags::enabled("opencode_api") {
+        return Err(HostError::message(API_DISABLED));
+    }
+    let Some(hook) = crate::api_fetch_hook() else {
+        return Err(HostError::message(API_UNAVAILABLE));
+    };
+    let response = hook(crate::ApiFetchRequest {
+        method,
+        path,
+        headers,
+        body,
+    })
+    .await
+    .map_err(HostError::message)?;
+    Ok(json!({
+        "status": response.status,
+        "headers": response.headers,
+        "bodyBase64": base64::engine::general_purpose::STANDARD.encode(response.body),
+    }))
+}
+
+#[cfg(test)]
+mod api_path_tests {
+    use super::api_path;
+
+    #[test]
+    fn api_paths_match_upstream() {
+        assert_eq!(
+            api_path("opencode:///api/session", "chat-1").as_deref(),
+            Some("/api/session")
+        );
+        assert_eq!(
+            api_path("opencode:///api/session/current", "chat-1").as_deref(),
+            Some("/api/session/chat-1")
+        );
+        assert_eq!(
+            api_path("opencode:///api/session/current/messages?limit=2", "chat-1").as_deref(),
+            Some("/api/session/chat-1/messages?limit=2")
+        );
+        assert_eq!(
+            api_path("opencode:///api/session/currentness", "chat-1").as_deref(),
+            Some("/api/session/currentness")
+        );
+        assert_eq!(api_path("opencode://host/api/session", "chat-1"), None);
+        assert_eq!(api_path("opencode:///other/session", "chat-1"), None);
+        assert_eq!(api_path("https://example.com/api/session", "chat-1"), None);
+    }
+}
+
 pub async fn handle(host: &RunHost, name: &str, args: &[Value]) -> Result<Value, HostError> {
     match name {
+        "api_fetch" => api_fetch(host, args).await,
         "file_open" => file_open(host, args).await,
         "file_target" => file_target(host, args).await,
         "file_read" => file_read(host, args).await,

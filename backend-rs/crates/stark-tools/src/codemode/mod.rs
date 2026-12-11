@@ -343,7 +343,6 @@ pub async fn handle(ctx: &ToolContext, args: &Value) -> ToolOutcome {
                 worker::WorkerExecuteResult {
                     text: message,
                     error: true,
-                    kind: Some("ParseError".to_string()),
                     tool_calls: Vec::new(),
                     files: Vec::new(),
                 },
@@ -628,7 +627,12 @@ mod tests {
             json!(false)
         );
 
-        let full = execute_spec(&crate::Mode { full: true, agents: false, repl: false, subagent: false });
+        let full = execute_spec(&crate::Mode {
+            full: true,
+            agents: false,
+            repl: false,
+            subagent: false,
+        });
         assert_eq!(
             full["function"]["description"],
             execute_description(true, false)

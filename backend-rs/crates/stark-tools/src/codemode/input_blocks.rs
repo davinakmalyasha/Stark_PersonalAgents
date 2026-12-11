@@ -230,7 +230,14 @@ mod tests {
 
     #[test]
     fn late_block_after_code_and_unclosed_comment() {
-        let source = ["const before = 1", "// @input: late <<'EOF'", "late `x` ${y}", "EOF", "return inputs.late"].join("\n");
+        let source = [
+            "const before = 1",
+            "// @input: late <<'EOF'",
+            "late `x` ${y}",
+            "EOF",
+            "return inputs.late",
+        ]
+        .join("\n");
         let parsed = parse(&source).unwrap();
         assert_eq!(parsed.inputs.unwrap()["late"], "late `x` ${y}");
 
@@ -243,7 +250,15 @@ mod tests {
 
     #[test]
     fn duplicate_and_unclosed_diagnostics_match_upstream() {
-        let source = ["// @input: a <<'EOF'", "x", "EOF", "// @input: a <<'EOF'", "y", "EOF"].join("\n");
+        let source = [
+            "// @input: a <<'EOF'",
+            "x",
+            "EOF",
+            "// @input: a <<'EOF'",
+            "y",
+            "EOF",
+        ]
+        .join("\n");
         assert_eq!(
             parse(&source).unwrap_err(),
             "SyntaxError: duplicate input block name \"a\" (line 4, col 1)"

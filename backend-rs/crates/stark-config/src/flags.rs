@@ -131,10 +131,7 @@ pub fn resolve(
         } else {
             (!opt_in_only && on_by_default(channel), Source::Default)
         };
-        out.insert(
-            key.to_string(),
-            State { enabled, source },
-        );
+        out.insert(key.to_string(), State { enabled, source });
     }
     out
 }
@@ -148,9 +145,7 @@ pub fn resolve_env() -> BTreeMap<String, State> {
 /// Whether one flag is enabled in the process environment right now.
 /// Unregistered keys are always false (upstream map access by key).
 pub fn enabled(key: &str) -> bool {
-    resolve_env()
-        .get(key)
-        .is_some_and(|state| state.enabled)
+    resolve_env().get(key).is_some_and(|state| state.enabled)
 }
 
 #[cfg(test)]

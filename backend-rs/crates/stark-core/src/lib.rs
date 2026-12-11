@@ -352,7 +352,9 @@ pub fn codemode_mode(
 fn code_mode_for(ctx: &RunContext) -> (stark_tools::Mode, bool) {
     codemode_mode(
         &ctx.scope,
-        ctx.config.as_ref().and_then(|config| config.tools.as_deref()),
+        ctx.config
+            .as_ref()
+            .and_then(|config| config.tools.as_deref()),
         ctx.depth,
     )
 }
@@ -556,8 +558,7 @@ pub async fn preview_system_prompt(
     mode: &str,
 ) -> String {
     let _ = workspace_id;
-    let (codemode_mode, codemode_available) =
-        codemode_mode(&agent.key, agent.tools.as_deref(), 0);
+    let (codemode_mode, codemode_available) = codemode_mode(&agent.key, agent.tools.as_deref(), 0);
     let full = codemode_mode.full;
     let tool_specs = stark_tools::tool_specs_for_run_with_code_mode_full(
         mode,
@@ -5686,7 +5687,10 @@ return await tools.read({ file_path: "a.txt" })"#;
         // Full mode: pinned catalog listings are inline; glob/grep/webfetch
         // are hidden everywhere (programs use shell/fetch instead).
         for expression in ["tools.read({", "tools.edit({", "tools.shell({"] {
-            assert!(system.contains(expression), "{expression} missing: {system}");
+            assert!(
+                system.contains(expression),
+                "{expression} missing: {system}"
+            );
         }
         for expression in ["tools.glob(", "tools.grep("] {
             assert!(

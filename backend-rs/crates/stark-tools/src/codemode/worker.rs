@@ -46,9 +46,6 @@ pub struct WorkerExecuteResult {
     pub text: String,
     /// OpenCode `metadata.error` (`!result.ok`).
     pub error: bool,
-    /// Upstream diagnostic kind (`ParseError`, `ToolFailure`, …) when the
-    /// program failed; drives input-block collision hints.
-    pub kind: Option<String>,
     pub tool_calls: Vec<Value>,
     pub files: Vec<Value>,
 }
@@ -785,10 +782,6 @@ fn parse_execute_result(value: &Value) -> Result<WorkerExecuteResult, String> {
             .unwrap_or_default()
             .to_string(),
         error: value.get("error").and_then(Value::as_bool).unwrap_or(false),
-        kind: value
-            .get("kind")
-            .and_then(Value::as_str)
-            .map(str::to_string),
         tool_calls: value
             .get("toolCalls")
             .and_then(Value::as_array)

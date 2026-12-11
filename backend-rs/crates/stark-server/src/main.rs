@@ -1083,6 +1083,62 @@ async fn main() -> anyhow::Result<()> {
 
     let app = app.with_state(state.clone());
 
+    // Code Mode `opencode://` fetch reaches this process's API in-process,
+    // already signed in (upstream `CodeModeApi`): a loopback ConnectInfo
+    // keeps the pairing middleware's local exemption, exactly like a call
+    // from this machine. The permission gate runs host-side before this.
+    {
+        let api_app = app.clone();
+        stark_tools::install_api_fetch_hook(std::sync::Arc::new(move |request| {
+            let api_app = api_app.clone();
+            Box::pin(async move {
+                use tower::ServiceExt;
+                let method = request
+                    .method
+                    .parse::<axum::http::Method>()
+                    .map_err(|error| error.to_string())?;
+                let mut builder = axum::http::Request::builder()
+                    .method(method)
+                    .uri(request.path.as_str());
+                for (name, value) in &request.headers {
+                    builder = builder.header(name.as_str(), value.as_str());
+                }
+                let mut http_request = builder
+                    .body(axum::body::Body::from(request.body))
+                    .map_err(|error| error.to_string())?;
+                http_request
+                    .extensions_mut()
+                    .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                        [127, 0, 0, 1],
+                        0,
+                    ))));
+                let response = api_app
+                    .oneshot(http_request)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let status = response.status().as_u16();
+                let headers: Vec<(String, String)> = response
+                    .headers()
+                    .iter()
+                    .filter_map(|(name, value)| {
+                        value
+                            .to_str()
+                            .ok()
+                            .map(|text| (name.as_str().to_string(), text.to_string()))
+                    })
+                    .collect();
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                Ok(stark_tools::ApiFetchResponse {
+                    status,
+                    headers,
+                    body: body.to_vec(),
+                })
+            })
+        }));
+    }
+
     let host = std::env::var("STARK_HOST")
         .or_else(|_| std::env::var("STARK_BIND"))
         .unwrap_or_else(|_| "127.0.0.1".to_string());
@@ -10291,7 +10347,10 @@ mod tests {
         // Pinned read listing is inline; unpinned files_changed is named
         // as a namespace and found via search inside execute.
         assert!(system.contains("tools.read({"), "{system}");
-        assert!(system.contains("- files_changed (1 tool, none shown)"), "{system}");
+        assert!(
+            system.contains("- files_changed (1 tool, none shown)"),
+            "{system}"
+        );
         // The opening prompt is delivered once and sent to the provider once.
         // A regression here showed the model the same user turn twice.
         let opening_prompts = body["messages"]

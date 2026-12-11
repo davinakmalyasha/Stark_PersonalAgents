@@ -78,7 +78,7 @@ fn attach_button<S: 'static>(attach: PressTx<S>) -> El {
         .center()
         .hover(ink("#ffffff12"))
         .hover_group()
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| attach(s, tx))
+        .on_press(move |s: &mut S, tx: &mut Tx| attach(s, tx))
         .child(crate::motion::hover_icon(
             18.0,
             plus(ink("#b4b4bc")),
@@ -222,7 +222,7 @@ fn attachment_add<S: 'static>(attach: PressTx<S>, hover: &crate::motion::HoverSe
             });
             tx.live_only();
         })
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| attach(s, tx))
+        .on_press(move |s: &mut S, tx: &mut Tx| attach(s, tx))
         .child({
             let plus = |color: rune::Color| {
                 rune::Shape::new()

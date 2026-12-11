@@ -1111,7 +1111,10 @@ fn code_block<S: TranscriptHost + 'static>(
         use rune_kit::syntax::{Paint, Syntax};
         let theme = syntax_theme();
         let rust = matches!(lang.to_ascii_lowercase().as_str(), "rust" | "rs");
-        for (range, paint) in rune_kit::syntax::highlight(Some(lang), code).iter() {
+        for (range, paint) in rune_kit::syntax::Highlighter::builtin()
+            .highlight(Some(lang), code)
+            .iter()
+        {
             let mut paint = *paint;
             if rust {
                 // Prism's Rust grammar folds primitive types into `keyword`, paints
@@ -1201,7 +1204,7 @@ fn code_block<S: TranscriptHost + 'static>(
         .hover_group()
         .pin(None, Some(8.0), Some(8.0), None)
         .child(icon)
-        .on_press_tx(move |s: &mut S, tx: &mut rune::Tx| {
+        .on_press(move |s: &mut S, tx: &mut rune::Tx| {
             let t = s.thread_mut(which);
             t.copied_code = Some(copy_key.clone());
             t.copied_at = Some(crate::clock::now_millis());
@@ -1253,7 +1256,7 @@ fn diff_rows<'a>(files: &'a [rune_kit::diff::FileDiff]) -> Vec<DiffRow<'a>> {
             }
         }
         rows.push(DiffRow::File { path, add, del });
-        let lang = file.language();
+        let lang = rune_kit::syntax::lang_for_path(path);
         for hunk in &file.hunks {
             rows.push(DiffRow::Hunk {
                 text: hunk.header(),
@@ -1309,10 +1312,13 @@ fn diff_spans(line: &rune_kit::diff::Line, lang: Option<&str>) -> Vec<rune::Span
     let mut spans = Vec::new();
     if let Some(lang) = lang.filter(|lang| rune_kit::syntax::known(lang)) {
         let theme = syntax_theme();
-        for (range, paint) in rune_kit::syntax::highlight(Some(lang), &line.text).iter() {
-            let color = match paint {
-                Paint::Kind(kind) => theme.color(*kind),
-                Paint::Color(color) => *color,
+        for (range, paint) in rune_kit::syntax::Highlighter::builtin()
+            .highlight(Some(lang), &line.text)
+            .iter()
+        {
+            let color = match *paint {
+                Paint::Kind(kind) => theme.color(kind),
+                Paint::Color(color) => color,
             };
             let mut span = rune::Span::new(range.start, range.end).color(color);
             if *paint == Paint::Kind(Syntax::Comment) {
@@ -1841,7 +1847,9 @@ mod streaming_tests {
             "the rune-kit syntax feature must be on for code fences"
         );
         assert!(
-            !rune_kit::syntax::highlight(Some("rust"), "fn main() {}").is_empty(),
+            !rune_kit::syntax::Highlighter::builtin()
+                .highlight(Some("rust"), "fn main() {}")
+                .is_empty(),
             "the built-in Rust lexer must paint tokens"
         );
     }

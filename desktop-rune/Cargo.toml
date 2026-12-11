@@ -20,19 +20,19 @@ edition = "2021"
 license = "MIT"
 version = "2.7.0"
 
-# Rune upgrade: track upstream `a990f2b9ad5f2644a9b69ee7c245f4829a0343c5`
-# (the current `dev` head; opencode-rune pins `8a2083a`, 15 commits behind).
+# Rune upgrade: track upstream `3c6fb2a3f0a5a0d528fc260517f177b041e9f9fa`
+# (the rev `vendor/opencode-rune` pins at `eb86c276`; see `vendor/VENDOR.md`).
 # Stark uses git deps like opencode-rune; a dependency's `[patch]` doesn't
 # apply to the workspace that depends on it, so re-patch here at the same rev.
 # Keep every fork rev equal to the `rune` rev.
 [patch.crates-io]
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "a990f2b9ad5f2644a9b69ee7c245f4829a0343c5" }
-winit = { git = "https://github.com/anomalyco/rune", rev = "a990f2b9ad5f2644a9b69ee7c245f4829a0343c5" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "a990f2b9ad5f2644a9b69ee7c245f4829a0343c5" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "a990f2b9ad5f2644a9b69ee7c245f4829a0343c5" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "a990f2b9ad5f2644a9b69ee7c245f4829a0343c5" }
-# Rune's AccessKit forks (the `accessibility` feature is on): headings and
-# landmarks reach UIA / VoiceOver, and AT-SPI cells keep their set positions.
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "a990f2b9ad5f2644a9b69ee7c245f4829a0343c5" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "a990f2b9ad5f2644a9b69ee7c245f4829a0343c5" }
-accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "a990f2b9ad5f2644a9b69ee7c245f4829a0343c5" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "3c6fb2a3f0a5a0d528fc260517f177b041e9f9fa" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "3c6fb2a3f0a5a0d528fc260517f177b041e9f9fa" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "3c6fb2a3f0a5a0d528fc260517f177b041e9f9fa" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "3c6fb2a3f0a5a0d528fc260517f177b041e9f9fa" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "3c6fb2a3f0a5a0d528fc260517f177b041e9f9fa" }
+# No AccessKit fork patches at `3c6fb2a3`: upstream `vendor/opencode-rune`
+# dropped the `accesskit_windows`/`accesskit_macos`/`accesskit_atspi_common`
+# patch lines at this rev (those packages no longer exist in the Rune repo
+# at this rev), so the `accessibility` feature resolves them from crates.io
+# exactly as upstream does.

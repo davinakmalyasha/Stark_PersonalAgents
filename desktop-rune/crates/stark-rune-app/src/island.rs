@@ -796,7 +796,7 @@ pub fn island_poll(s: &mut IslandState, _clock: f64, tx: &mut Tx) -> bool {
 
 /// The Rune overlay spec. `prewarm` makes the first reveal instant; the
 /// window is transparent and excludes itself from the taskbar.
-pub fn island_spec() -> impl Into<rune::ConfiguredOverlay<IslandState>> {
+pub fn island_spec() -> rune::OverlaySpec<IslandState> {
     let mut spec = rune::OverlaySpec::new("Stark Island", ISLAND_WINDOW, island_view);
     spec.interactive = true;
     spec.options(rune::OverlayOptions {

@@ -259,7 +259,7 @@ fn header<S: ProjectsHost + 'static>(
                 "Open folder",
                 crate::icons::folder_open(15.0, ink("#71717a")),
             )
-            .on_press_tx({
+            .on_press({
                 let path = folder_path.clone();
                 move |s: &mut S, tx: &mut rune::Tx| {
                     let _ = &tx;

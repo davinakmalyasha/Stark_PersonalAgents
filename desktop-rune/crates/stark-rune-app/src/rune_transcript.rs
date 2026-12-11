@@ -4151,7 +4151,7 @@ fn home_audio_row<S: TranscriptHost + 'static>(
                     .center()
                     .hover(home_rgba(255.0, 255.0, 255.0, 0.08))
                     .hover_group()
-                    .on_press_tx(move |_s: &mut S, tx: &mut rune::Tx| {
+                    .on_press(move |_s: &mut S, tx: &mut rune::Tx| {
                         let _ = tx.open_url(&url);
                     })
                     .child(
@@ -4388,7 +4388,7 @@ fn home_message_attachments<S: TranscriptHost + 'static>(
                     crate::document_preview::start(s.thread_mut(which), file.clone());
                 });
         } else if let Some(url) = open {
-            chip = chip.on_press_tx(move |_: &mut S, tx: &mut rune::Tx| {
+            chip = chip.on_press(move |_: &mut S, tx: &mut rune::Tx| {
                 let _ = tx.open_url(&url);
             });
         }
@@ -5318,7 +5318,7 @@ fn home_user_row<S: TranscriptHost + 'static>(s: &S, which: Thread, r: &RowData,
             .center()
             .hover(home_rgba(255.0, 255.0, 255.0, 0.07))
             .hover_group()
-            .on_press_tx(move |s: &mut S, tx: &mut rune::Tx| {
+            .on_press(move |s: &mut S, tx: &mut rune::Tx| {
                 copy_message(s, which, &copy_key, copy_text.clone(), tx);
             })
             .child(if copied {
@@ -5385,7 +5385,7 @@ fn home_user_row<S: TranscriptHost + 'static>(s: &S, which: Thread, r: &RowData,
                 .radius(6.0)
                 .fill(home_rgba(239.0, 68.0, 68.0, 0.15))
                 // The reference UI's confirm button has no hover state of its own.
-                .on_press_tx(move |s: &mut S, _tx: &mut rune::Tx| {
+                .on_press(move |s: &mut S, _tx: &mut rune::Tx| {
                     start_rewind(
                         s.thread_mut(which),
                         rewind_key.clone(),
@@ -5422,7 +5422,7 @@ fn home_user_row<S: TranscriptHost + 'static>(s: &S, which: Thread, r: &RowData,
                 .center()
                 .hover(home_rgba(239.0, 68.0, 68.0, 0.1))
                 .hover_group()
-                .on_press_tx(move |s: &mut S, tx: &mut rune::Tx| {
+                .on_press(move |s: &mut S, tx: &mut rune::Tx| {
                     arm_rewind(s, which, &rewind_key, tx);
                 })
                 .child(crate::motion::hover_icon(
@@ -6373,7 +6373,7 @@ fn agent_copy_action<S: TranscriptHost + 'static>(
         .center()
         .hover(home_ink("#27272a"))
         .hover_group()
-        .on_press_tx(move |s: &mut S, tx: &mut rune::Tx| {
+        .on_press(move |s: &mut S, tx: &mut rune::Tx| {
             copy_message(s, which, &copy_key, copy_text.clone(), tx);
         })
         .press_scale(0.96)
@@ -6458,7 +6458,7 @@ fn home_error_row<S: TranscriptHost + 'static>(
         .border(1.0, home_rgba(248.0, 113.0, 113.0, 0.15))
         .border_layout()
         .fill(home_rgba(248.0, 113.0, 113.0, 0.06))
-        .on_press_tx(move |s: &mut S, _tx: &mut rune::Tx| {
+        .on_press(move |s: &mut S, _tx: &mut rune::Tx| {
             stage_send_prompt(s.thread_mut(which), retry_prompt.clone());
         })
         .child(
@@ -6489,7 +6489,7 @@ fn home_error_row<S: TranscriptHost + 'static>(
         .py(4.0)
         .radius(6.0)
         .hover(home_rgba(255.0, 255.0, 255.0, 0.06))
-        .on_press_tx(move |s: &mut S, tx: &mut rune::Tx| {
+        .on_press(move |s: &mut S, tx: &mut rune::Tx| {
             copy_message(s, which, &copy_key, copy_text.clone(), tx);
         })
         .child(rune::el().size(10.0, 10.0).inert().shape(if copied {
@@ -6707,7 +6707,7 @@ fn home_session_event<S: TranscriptHost + 'static>(
                 .border_layout()
                 .fill(home_rgba(255.0, 255.0, 255.0, 0.04))
                 .hover(home_rgba(255.0, 255.0, 255.0, 0.1))
-                .on_press_tx(move |s: &mut S, _tx: &mut rune::Tx| {
+                .on_press(move |s: &mut S, _tx: &mut rune::Tx| {
                     stage_send_prompt(s.thread_mut(which), retry_prompt.clone());
                 })
                 .child(
@@ -6952,7 +6952,7 @@ fn conversation_rail<S: TranscriptHost + 'static>(
             .role("button")
             .focusable(true)
             .label("Jump to this message")
-            .on_press_tx(move |_s: &mut S, tx: &mut rune::Tx| {
+            .on_press(move |_s: &mut S, tx: &mut rune::Tx| {
                 tx.scroll_into_view(jump_key.clone());
             })
             .on_hover_change(move |s: &mut S, inside, _tx| {
@@ -8226,7 +8226,7 @@ fn transcript_body_with<S: TranscriptHost + crate::settings::SettingsHost + 'sta
                         },
                     )
                     .live_opacity(&s.scroll_pill)
-                    .on_press_tx(|_: &mut S, tx: &mut rune::Tx| {
+                    .on_press(|_: &mut S, tx: &mut rune::Tx| {
                         tx.scroll_to_bottom("transcript-viewport");
                     })
                     .child(

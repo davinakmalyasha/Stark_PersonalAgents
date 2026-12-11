@@ -1010,7 +1010,7 @@ fn action_button<S: SettingsHost + 'static>(
     if disabled {
         el.disabled(true).opacity(0.5)
     } else {
-        el.on_press_tx(press)
+        el.on_press(press)
     }
 }
 
@@ -1126,7 +1126,7 @@ fn toggle_row<S: SettingsHost + 'static>(
     let knob = if on { ink("#3ddc97") } else { ink("#8a8a93") };
     row_card(key)
         .items_center()
-        .on_press_tx(press)
+        .on_press(press)
         .child(
             col()
                 .grow(1.0)
@@ -1188,7 +1188,7 @@ fn microphone_choice<S: SettingsHost + 'static>(
         }));
     let card = row_card(&key)
         .items_center()
-        .on_press_tx(move |s: &mut S, _tx: &mut rune::Tx| {
+        .on_press(move |s: &mut S, _tx: &mut rune::Tx| {
             s.settings_mut().set_input_device(value.clone());
         });
     let card = if selected {
@@ -1282,7 +1282,7 @@ fn vocabulary_card<S: SettingsHost + 'static>(s: &SettingsState) -> El {
                     rgba(1.0, 1.0, 1.0, 0.04)
                 })
                 .hover(rgba(1.0, 1.0, 1.0, 0.09))
-                .on_press_tx(move |s: &mut S, _tx: &mut rune::Tx| {
+                .on_press(move |s: &mut S, _tx: &mut rune::Tx| {
                     s.settings_mut().set_vocabulary_boost(boost);
                 }),
         );
@@ -1751,7 +1751,7 @@ pub fn settings_sheet<S: SettingsHost + 'static>(s: &SettingsState, width: f32, 
                     ))
                     .child(
                         file_row("settings-backup-file", s.backup_file.as_ref())
-                            .on_press_tx(|s: &mut S, tx: &mut rune::Tx| pick_backup::<S>(s, tx)),
+                            .on_press(|s: &mut S, tx: &mut rune::Tx| pick_backup::<S>(s, tx)),
                     )
                     .child(
                         rune::text_input(&s.backup_root, text_style(11.0, 400.0))

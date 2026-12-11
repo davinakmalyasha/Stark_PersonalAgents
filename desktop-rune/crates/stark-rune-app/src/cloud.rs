@@ -3480,7 +3480,7 @@ fn handoff_detail<S: CloudHost + 'static>(s: &CloudState, h: &CloudHandoff) -> E
                     .fill(ink("#ffffff08"))
                     .font(rune::tok::TextStyle::new(8.5, 500.0))
                     .color(ink("#d4d4d8"))
-                    .on_press_tx(move |_s: &mut S, tx: &mut rune::Tx| {
+                    .on_press(move |_s: &mut S, tx: &mut rune::Tx| {
                         tx.copy(path.clone());
                     }),
             );

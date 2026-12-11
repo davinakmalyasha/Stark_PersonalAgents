@@ -2836,7 +2836,7 @@ fn mini_bubble<S: CanvasHost + 'static>(
                 .center()
                 .hover(ink("#ffffff13"))
                 .hover_group()
-                .on_press_tx(move |s: &mut S, tx: &mut rune::Tx| {
+                .on_press(move |s: &mut S, tx: &mut rune::Tx| {
                     tx.copy(copy_text.clone());
                     let now = crate::clock::now_millis();
                     if let Some(thread) = s.canvas_mut().sessions.threads.get_mut(&copy_target) {
@@ -2870,7 +2870,7 @@ fn mini_bubble<S: CanvasHost + 'static>(
                     .px(7.0)
                     .radius(6.0)
                     .fill(ink("#fb718524"))
-                    .on_press_tx(move |s: &mut S, _tx: &mut rune::Tx| {
+                    .on_press(move |s: &mut S, _tx: &mut rune::Tx| {
                         let c = s.canvas_mut();
                         if let Some(thread) = c.sessions.threads.get_mut(&rewind_target) {
                             crate::rune_transcript::rewind_row(
@@ -2908,7 +2908,7 @@ fn mini_bubble<S: CanvasHost + 'static>(
                     .hover_group()
                     .disabled(!can_rewind)
                     .opacity(if can_rewind { 1.0 } else { 0.4 })
-                    .on_press_tx(move |s: &mut S, tx: &mut rune::Tx| {
+                    .on_press(move |s: &mut S, tx: &mut rune::Tx| {
                         if !can_rewind {
                             return;
                         }
@@ -3389,7 +3389,7 @@ fn card_view<S: CanvasHost + crate::rune_transcript::TranscriptHost + 'static>(
             .center()
             .hover(ink("#ffffff12"))
             .hover_group()
-            .on_press_tx(move |s: &mut S, tx: &mut rune::Tx| {
+            .on_press(move |s: &mut S, tx: &mut rune::Tx| {
                 pick_card_attachments::<S>(s, &pick_id, tx);
             })
             .child(
@@ -4579,8 +4579,8 @@ pub fn canvas_body<S: CanvasHost + crate::rune_transcript::TranscriptHost + 'sta
             .items_center()
             .gap(1.0)
             .child(
-                hud_icon("zoom-out", "Zoom out", icon_minus(ink("#81848d"))).on_press_tx(
-                    move |s: &mut S, tx| {
+                hud_icon("zoom-out", "Zoom out", icon_minus(ink("#81848d"))).on_press(
+                    move |s: &mut S, tx: &mut rune::Tx| {
                         let c = s.canvas_mut();
                         c.cam_auto = false;
                         c.cam.zoom_by(0.86);
@@ -4591,8 +4591,8 @@ pub fn canvas_body<S: CanvasHost + crate::rune_transcript::TranscriptHost + 'sta
                 ),
             )
             .child(
-                hud_icon("zoom-in", "Zoom in", icon_plus(ink("#81848d"))).on_press_tx(
-                    move |s: &mut S, tx| {
+                hud_icon("zoom-in", "Zoom in", icon_plus(ink("#81848d"))).on_press(
+                    move |s: &mut S, tx: &mut rune::Tx| {
                         let c = s.canvas_mut();
                         c.cam_auto = false;
                         c.cam.zoom_by(1.16);
@@ -4602,8 +4602,8 @@ pub fn canvas_body<S: CanvasHost + crate::rune_transcript::TranscriptHost + 'sta
                 ),
             )
             .child(
-                hud_icon("fit", "Fit to view", icon_scan(ink("#81848d"))).on_press_tx(
-                    move |s: &mut S, tx| {
+                hud_icon("fit", "Fit to view", icon_scan(ink("#81848d"))).on_press(
+                    move |s: &mut S, tx: &mut rune::Tx| {
                         let c = s.canvas_mut();
                         let cards = c.cards.clone();
                         let (vw, vh) = (c.view_w, c.view_h);

@@ -499,7 +499,7 @@ fn palette_row<S: PaletteHost>(entry: &PaletteEntry, selected: bool) -> El {
     }
 
     let action = entry.action.clone();
-    item.on_press_tx(move |s: &mut S, tx: &mut rune::Tx| {
+    item.on_press(move |s: &mut S, tx: &mut rune::Tx| {
         s.palette_mut().close();
         s.palette_run(action.clone(), tx);
     })

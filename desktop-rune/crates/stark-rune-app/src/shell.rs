@@ -1008,7 +1008,7 @@ fn session_tab(
         .radius(8.0)
         .border(1.0, ink(if active { "#ffffff24" } else { "#00000000" }))
         .hover_group()
-        .on_press_tx(move |s: &mut ShellState, tx: &mut rune::Tx| {
+        .on_press(move |s: &mut ShellState, tx: &mut rune::Tx| {
             s.canvas.select_card(&select);
             tx.scroll_into_view(format!("session-{select}"));
         });
@@ -1874,7 +1874,7 @@ fn shell_topbar(s: &ShellState, cx: &mut Cx<ShellState>, w: f32) -> El {
                 .fill(ink("#ffffff0d"))
                 .hover(ink("#ffffff1a"))
                 .hover_group()
-                .on_press_tx(move |s: &mut ShellState, tx: &mut rune::Tx| {
+                .on_press(move |s: &mut ShellState, tx: &mut rune::Tx| {
                     // The Settings restart has always bypassed the draft/run
                     // guard; the titlebar offer now does the same. A staged
                     // build is an explicit user action, not a background quit.
@@ -2387,7 +2387,7 @@ fn pairing_gate(s: &ShellState, w: f32, h: f32) -> El {
         .fill(ink(if can_submit { "#f4f4f5" } else { "#3f3f46" }))
         .opacity(if can_submit { 1.0 } else { 0.45 })
         .disabled(!can_submit)
-        .on_press_tx(move |s: &mut ShellState, tx: &mut rune::Tx| {
+        .on_press(move |s: &mut ShellState, tx: &mut rune::Tx| {
             submit_pairing(s, tx);
         })
         .child(rune::el().size(18.0, 18.0).inert().shape(icon_arrow_right(

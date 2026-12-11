@@ -477,7 +477,7 @@ fn thought_row<S: TranscriptHost + 'static>(
         .radius(4.0)
         .hover(home_rgba(255.0, 255.0, 255.0, 0.045))
         .hover_group()
-        .on_press_tx({
+        .on_press({
             let row_key = row_key.to_string();
             let item_key = key.clone();
             move |s: &mut S, tx: &mut rune::Tx| {
@@ -632,7 +632,7 @@ fn tool_group<S: TranscriptHost + 'static>(
         .radius(7.0)
         .hover(home_rgba(255.0, 255.0, 255.0, 0.045))
         .hover_group()
-        .on_press_tx({
+        .on_press({
             let row_key = row_key.to_string();
             let item_key = group_key.to_string();
             let header_key = header_key.clone();
@@ -1121,14 +1121,14 @@ fn tool_panel<S: TranscriptHost + 'static>(
             .radius(5.0)
             .center()
             .hover(home_rgba(255.0, 255.0, 255.0, 0.07))
-            .on_press_tx(move |_: &mut S, tx: &mut rune::Tx| {
+            .on_press(move |_: &mut S, tx: &mut rune::Tx| {
                 tx.copy(copy_text.clone());
             })
             .child(icon_box(11.0, home_icon_copy(11.0, home_ink("#777b85")))),
     );
     // The copy control is keyboard/pointer inert in the headless shell only
     // when the app cannot reach a clipboard; in the real app the runtime
-    // handles it through `on_press_tx`. Keep the visual shape identical.
+    // handles it through `on_press`. Keep the visual shape identical.
     let mut panel = col()
         .key(key)
         .w_full()

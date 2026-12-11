@@ -11,7 +11,7 @@ port relies on, and the architecture. The code is the source of truth.
 Pinned upstream revision:
 
 ```
-a990f2b9ad5f2644a9b69ee7c245f4829a0343c5
+3c6fb2a3f0a5a0d528fc260517f177b041e9f9fa
 ```
 
 Pin table and update workflow live in [`vendor/VENDOR.md`](../vendor/VENDOR.md):

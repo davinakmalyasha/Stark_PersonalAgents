@@ -2399,7 +2399,7 @@ pub fn new_project_dialog<S: ProjectsHost + 'static>(s: &ProjectsState, w: f32, 
             });
             tx.live_only();
         })
-        .on_press_tx(|s: &mut S, tx: &mut rune::Tx| pick_project_folder::<S>(s, tx))
+        .on_press(|s: &mut S, tx: &mut rune::Tx| pick_project_folder::<S>(s, tx))
         .child(
             rune::el()
                 .key("new-project-browse-icon")

@@ -1009,7 +1009,7 @@ pub fn provider_keys_sheet<S: crate::rune_transcript::TranscriptHost + 'static>(
                 .radius(7.0)
                 .fill(ink("#f4f4f5"))
                 .hover(ink("#ffffff"))
-                .on_press_tx(move |s: &mut S, tx: &mut rune::Tx| {
+                .on_press(move |s: &mut S, tx: &mut rune::Tx| {
                     let st = &mut s.thread_mut(which).provider_keys;
                     st.add_open = !st.add_open;
                     st.error = None;

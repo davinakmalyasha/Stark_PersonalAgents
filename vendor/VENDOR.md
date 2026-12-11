@@ -7,15 +7,15 @@ constants, dark theme) and Stark-owned backend concepts may differ.
 
 | Reference | Submodule | Upstream branch | Pinned SHA (update on pull) |
 |---|---|---|---|
-| opencode-rune (Rust desktop UI) | `vendor/opencode-rune` | `dev` | `f964e33b9326145b117b8e0f7053cec2e1800750` |
-| opencode (agent backend/CLI) | `vendor/opencode` | `dev` | `97c1d139333aa15f8fe260f4230e3c828c2e02b4` |
+| opencode-rune (Rust desktop UI) | `vendor/opencode-rune` | `dev` | `eb86c2765536f00f94ccd755a787b9782cb8b9eb` |
+| opencode (agent backend/CLI) | `vendor/opencode` | `dev` | `c02cfe446325e4deb93684ead2b76c7d9639989d` |
 
 Rune framework revs (must stay in lockstep):
 
 | Consumer | Rune rev |
 |---|---|
-| `vendor/opencode-rune` pins | `3a642a498114e136700108f12353105ea5d81f60` |
-| `desktop-rune` pins (`desktop-rune/Cargo.toml` + `Cargo.lock`) | `a990f2b9ad5f2644a9b69ee7c245f4829a0343c5` |
+| `vendor/opencode-rune` pins | `3c6fb2a3f0a5a0d528fc260517f177b041e9f9fa` |
+| `desktop-rune` pins (`desktop-rune/Cargo.toml` + `Cargo.lock`) | `3c6fb2a3f0a5a0d528fc260517f177b041e9f9fa` |
 
 ## What follows upstream byte-identical
 

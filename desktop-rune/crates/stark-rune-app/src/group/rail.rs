@@ -1274,7 +1274,7 @@ fn details<S: ProjectsHost + 'static>(g: &GroupState, detail: &GroupDetail) -> E
                 .label("Open project folder")
                 .focusable(true)
                 .focus_ring(2.0, 2.0, rgba(255.0, 255.0, 255.0, 0.55))
-                .on_press_tx({
+                .on_press({
                     let path = path.clone();
                     move |s: &mut S, _tx: &mut rune::Tx| {
                         #[cfg(target_os = "windows")]

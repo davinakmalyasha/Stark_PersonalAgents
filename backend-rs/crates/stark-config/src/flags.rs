@@ -7,11 +7,16 @@
 //! flags (`opencode_api`, `google_ai_plan`) are off outside local/dev
 //! whatever the environment says.
 //!
+//! The `experimental.*` layer is fed from the process-global config
+//! documents (`document::refresh_global`, refreshed at config-store
+//! open/reload): the highest-priority global-layer document that sets
+//! `experimental` wins wholesale, as upstream.
+//!
 //! DIVERGES FROM vendor/opencode (packages/core/src/flag/resolve.ts):
-//! Stark has no upstream config-document ladder, so the `experimental.*`
-//! and `all_flags` config layers read as unset; `OPENCODE_FLAGS` and the
-//! channel default carry the resolution. The pure `resolve` function
-//! keeps the upstream layering so a config source can slot in.
+//! upstream resolves flags per Location from every document layer
+//! including project documents; Stark's flags are process-global, so
+//! project-layer `experimental` keys feed instruction selection only,
+//! never flag resolution.
 
 use std::collections::BTreeMap;
 
@@ -136,10 +141,29 @@ pub fn resolve(
     out
 }
 
+static GLOBAL_EXPERIMENTAL: std::sync::OnceLock<std::sync::RwLock<BTreeMap<String, bool>>> =
+    std::sync::OnceLock::new();
+
+/// Replaces the process-global `experimental.*` layer (set by
+/// `document::refresh_global` at config-store open/reload).
+pub fn set_global_experimental(map: BTreeMap<String, bool>) {
+    let cell = GLOBAL_EXPERIMENTAL.get_or_init(|| std::sync::RwLock::new(BTreeMap::new()));
+    if let Ok(mut guard) = cell.write() {
+        *guard = map;
+    }
+}
+
+pub fn global_experimental() -> BTreeMap<String, bool> {
+    GLOBAL_EXPERIMENTAL
+        .get()
+        .and_then(|cell| cell.read().ok().map(|guard| guard.clone()))
+        .unwrap_or_default()
+}
+
 /// Resolve from the process environment on Stark's build channel.
 pub fn resolve_env() -> BTreeMap<String, State> {
     let overrides = std::env::var("OPENCODE_FLAGS").ok();
-    resolve(overrides.as_deref(), &BTreeMap::new(), channel())
+    resolve(overrides.as_deref(), &global_experimental(), channel())
 }
 
 /// Whether one flag is enabled in the process environment right now.

@@ -134,6 +134,11 @@ fn now_ms() -> u64 {
 
 /// OpenCode `CodeModeJob.notice`: state mapping is byte-identical, including
 /// `"Interrupted by server restart."` for jobs that were running.
+///
+/// DIVERGES FROM vendor/opencode (packages/core/src/codemode/job.ts):
+/// foreground scripts interrupted by a restart resume as background
+/// results (the snapshot settles the job row) instead of settling the
+/// original foreground call, which no longer exists after a restart.
 pub fn notice(id: &str, status: &JobStatus, output: Option<&str>, error: Option<&str>) -> Value {
     let state = match status {
         JobStatus::Running => "cancelled",

@@ -24,6 +24,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+pub mod document;
 pub mod flags;
 
 pub const CONFIG_VERSION: u32 = 1;
@@ -957,11 +958,13 @@ impl ConfigStore {
         let root = root.into();
         let signature = Signature::read(&root);
         let loaded = Self::load(&root, &signature);
-        Self {
+        let store = Self {
             root,
             state: Arc::new(RwLock::new(loaded)),
             signature: Arc::new(Mutex::new(signature)),
-        }
+        };
+        document::refresh_global(&store.root);
+        store
     }
 
     fn load(root: &Path, _signature: &Signature) -> Loaded {
@@ -1707,6 +1710,7 @@ impl ConfigStore {
         if let Ok(mut current) = self.signature.lock() {
             *current = signature;
         }
+        document::refresh_global(&self.root);
     }
 
     pub fn has_file(&self) -> bool {

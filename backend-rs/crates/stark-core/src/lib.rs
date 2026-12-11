@@ -513,7 +513,7 @@ async fn prepare_instructions(
     entries: &mut Vec<crate::history::Entry>,
     writer: &mut Option<stark_store::rollout::RolloutWriter>,
     last_seq: i64,
-) -> PreparedContext {
+) -> Result<PreparedContext, RunError> {
     let (display, agent_instructions) = agent_identity(ctx);
     let skills = stark_tools::skill_summaries(
         &ctx.workspace,
@@ -570,24 +570,12 @@ async fn prepare_instructions(
         agent_name: display,
         agent_instructions,
     };
-    let selection = match crate::context::select(&ctx.store, &ctx.chat_id, input).await {
-        Ok(selection) => selection,
-        Err(error) => {
+    let selection = crate::context::select(&ctx.store, &ctx.chat_id, input)
+        .await
+        .map_err(|error| {
             tracing::warn!("instruction selection failed for {}: {error}", ctx.chat_id);
-            return PreparedContext {
-                sources: Vec::new(),
-                initial: Vec::new(),
-                system_base: crate::prompt::system_base(
-                    None,
-                    tool_names,
-                    mode,
-                    ctx.depth,
-                    ctx.file_access.as_str(),
-                    &ctx.workspace,
-                ),
-            };
-        }
-    };
+            RunError::Message(error)
+        })?;
     let sources = selection.sources;
     let initial = match crate::context::prepare(&ctx.store, &ctx.chat_id, &sources).await {
         Ok(prepared) => {
@@ -630,16 +618,13 @@ async fn prepare_instructions(
             }
         }
         Err(error) => {
-            // DIVERGES FROM vendor/opencode
-            // (packages/core/src/session/instruction-state.ts): an
-            // InitializationBlocked prepare fails the step upstream; Stark
-            // logs and previews from current values so a transient FS
-            // error cannot brick a chat.
+            // Upstream `InstructionState.prepare`: a blocked prepare
+            // (InitializationBlocked) fails the step.
             tracing::warn!("instruction prepare blocked for {}: {error}", ctx.chat_id);
-            crate::context::preview_initial(&sources)
+            return Err(RunError::Message(error));
         }
     };
-    PreparedContext {
+    Ok(PreparedContext {
         sources,
         initial,
         system_base: crate::prompt::system_base(
@@ -650,7 +635,7 @@ async fn prepare_instructions(
             ctx.file_access.as_str(),
             &ctx.workspace,
         ),
-    }
+    })
 }
 
 /// Composes the exact system prompt a new session would receive (agent
@@ -1047,7 +1032,7 @@ async fn run_agent_inner(
         &mut rollout,
         last_seq,
     )
-    .await;
+    .await?;
     let instruction_sources = prepared.sources;
     let mut initial = prepared.initial;
     let system_base = prepared.system_base;

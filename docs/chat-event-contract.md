@@ -138,12 +138,31 @@ Model context follows upstream OpenCode (`session/context.ts`,
   prepare time, and retire when a compaction advances the epoch.
 - Discovery reads `AGENTS.md` (else `CLAUDE.md`) per directory: the
   harness-global file first, then project files nearest-first (512 KiB per
-  file skipped above the cap). Reading a file below the working directory
+  file skipped above the cap), then files named by the layered config
+  documents' `instructions` arrays (globs resolved upward from the
+  workspace to the project root, absolute globs, `~/` expansion, and
+  http(s) URLs fetched when the config changes with last-good
+  retention). Reading a file below the working directory
   additionally injects nearby instruction files once per session as a
   durable synthetic message (`Loaded …` description), re-injected after a
   compaction boundary.
-- There is no workspace memory store or `memory` tool. Durable context is
-  instructions + skills + compaction checkpoints, exactly as upstream.
+- There is no workspace memory store in core and no `memory` tool.
+  Durable context is instructions + skills + compaction checkpoints, as
+  upstream core; upstream's `home_memory` is a flagged plugin (ported
+  with the plugin host).
+- Divergences: `references`/`machines` have no Stark counterpart and read
+  `Removed` through empty sources preserving upstream keys/removal
+  narration; discovery has no file watcher
+  (files are re-read per selection, so edits land on the next step) and the
+  global file is the harness `.deep_agents` dir instead of the user config
+  dir; the default
+  system text is upstream `system.txt` with only the `OpenCode`→`Stark`
+  product name changed, followed by Stark-appended plan-mode, subagent,
+  read-only, and sandbox sections on the agent part.
+- History lowering diverges: Stark assistant messages have no per-part
+  native metadata or reasoning replay, and dangling tool calls get a
+  synthesized interrupted result (upstream drops unran calls on a cut
+  tail).
 
 ## Compaction
 
@@ -184,8 +203,10 @@ shell, media, compaction, codemode, …), cache totals, and the model
 window (`limit`, `compactionTrigger`, `reserve`, `measured`). The
 response envelope is `{data: …}`. Local-only, like the rest of the
 experimental surface. Divergences: the prompt side is the estimated path
-(stored instruction blobs), and Stark tool-result media has no blob store
-to measure.
+(stored instruction blobs), skill activations and reasoning parts are not
+recorded as Stark entries, system updates carry no `instructionSources`
+routing metadata (they bucket as notices), and Stark tool-result media
+has no blob store to measure.
 
 ## Shell commands and PTY sessions
 Shell execution mirrors upstream OpenCode (`Shell`/`Pty` services):
@@ -212,9 +233,12 @@ Shell execution mirrors upstream OpenCode (`Shell`/`Pty` services):
 
 Divergences from upstream are marked inline with
 `// DIVERGES FROM vendor/opencode (<path>): <reason>` (poll transport
-instead of the PTY WebSocket, sandbox-built PTY environment, loopback
-daemon HTTP instead of pipes, Stark permission engine in front of
-shell creation).
+instead of the PTY WebSocket — exited-session attach returns remaining
+output instead of closing — sandbox-built PTY environment, loopback
+daemon HTTP instead of pipes with in-process fallback when no daemon is
+registered, Stark permission engine in front of shell creation, legacy
+`bash` arguments (`timeoutMs`, `run_in_background`, `description`) still
+accepted).
 
 ## Code Mode (`execute`)
 
@@ -227,9 +251,12 @@ Mirrors upstream `codemode/*` (tool/catalog/instructions/job/fetch/bun):
   channel default; dev builds on, packaged releases off; `opencode_api`
   local-only). Availability is policy: `execute` in the agent's effective
   tools. There is no per-agent code-mode config.
-  Divergence: the `experimental.*` config layer currently reads as unset
-  (no config-document ladder yet); only `OPENCODE_FLAGS` and the channel
-  default resolve (`stark-config/src/flags.rs`).
+  The `experimental.*`/`all_flags` layer is fed from the
+  process-global config documents (harness global, `OPENCODE_CONFIG`,
+  inline content; highest document that sets `experimental` wins
+  wholesale). Divergence: upstream resolves flags per Location
+  including project documents; Stark flags are process-global, so
+  project-layer `experimental` keys do not feed flag resolution.
 - The catalog rides instruction state as the `core/codemode` source
   (summary JSON; inline budget 0 — pinned listings only, the rest via
   `search()`), with `core/codemode-agents` second when agent globals are
@@ -288,8 +315,9 @@ Effect formatter (`patternProperties` unenforced — the wait-time codec
 check is authoritative); REPL blob writes go through immediately
 instead of staging in the commit transaction (orphan blobs possible);
 the empty-REPL notice derives from persisted state under the other
-modeKey rather than upstream's history-sequence check; a user-declined
-fetch approval rewraps as `The user rejected fetching {url}: ...` with
+modeKey (or unrestorable persisted state) rather than upstream's
+history-sequence check; a user-declined fetch approval rewraps as
+`The user rejected fetching {url}: the request was not approved.` with
 synthesized feedback (Stark approvals are select-only, no typed
 correction channel).
 

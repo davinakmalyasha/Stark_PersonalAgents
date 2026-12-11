@@ -753,6 +753,10 @@ fn decode_base64(text: &str) -> Result<Vec<u8>, HostError> {
         .map_err(|error| HostError::message(format!("invalid base64 REPL state: {error}")))
 }
 
+// DIVERGES FROM vendor/opencode (packages/core/src/codemode/repl.ts):
+// upstream stages blob writes in memory and flushes them inside the
+// commit transaction; Stark writes through immediately (content-addressed
+// orphan blobs are never referenced by a committed snapshot).
 async fn repl_blob_put(host: &RunHost, args: &[Value]) -> Result<Value, HostError> {
     let hash = args.first().and_then(Value::as_str).unwrap_or("");
     let Some(path) = repl_blob_file(host, hash) else {

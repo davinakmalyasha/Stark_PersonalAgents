@@ -494,6 +494,8 @@ async fn close_agent(ctx: &RunContext, args: &Value) -> Result<String, String> {
 ///   Schema subset checker (issue wording differs from upstream's Effect
 ///   formatter; `patternProperties` unenforced). The authoritative check
 ///   is upstream's Effect codec in the worker's wait scan.
+/// - The child marker is a sidecar file keyed by chat id, not session
+///   metadata (Stark agent chats have no metadata column).
 pub(crate) async fn codemode_agents_call(
     ctx: &RunContext,
     name: &str,

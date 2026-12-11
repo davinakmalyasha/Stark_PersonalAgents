@@ -30,9 +30,9 @@
 //! `core/codemode-agents`) are assembled by `context.rs` from
 //! `codemode_source`/`codemode_agents_source` below.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -718,14 +718,285 @@ pub fn unified_diff(before: &str, after: &str, _path: &str) -> String {
     hunks.join("\n")
 }
 
+fn is_instruction_url(source: &str) -> bool {
+    reqwest::Url::parse(source).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+}
+
+fn globset_for(pattern: &str) -> Option<globset::GlobSet> {
+    let glob = globset::GlobBuilder::new(pattern)
+        .literal_separator(true)
+        .build()
+        .ok()?;
+    globset::GlobSetBuilder::new().add(glob).build().ok()
+}
+
+fn glob_walk(
+    dir: &Path,
+    set: &globset::GlobSet,
+    base: &Path,
+    absolute: bool,
+    out: &mut Vec<PathBuf>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            if entry.file_name() == ".git" {
+                continue;
+            }
+            glob_walk(&path, set, base, absolute, out);
+            continue;
+        }
+        if !file_type.is_file() {
+            continue;
+        }
+        let candidate = if absolute {
+            path.clone()
+        } else {
+            path.strip_prefix(base).unwrap_or(&path).to_path_buf()
+        };
+        let name = entry.file_name();
+        if set.is_match(&candidate) || (!absolute && set.is_match(Path::new(&name))) {
+            out.push(path);
+        }
+    }
+}
+
+fn glob_in_dir(dir: &Path, pattern: &str) -> Vec<PathBuf> {
+    let Some(set) = globset_for(pattern) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    glob_walk(dir, &set, dir, false, &mut out);
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn glob_up_pattern(pattern: &str, start: &Path, stop: &Path) -> Vec<PathBuf> {
+    let Some(set) = globset_for(pattern) else {
+        return Vec::new();
+    };
+    let mut out: Vec<PathBuf> = Vec::new();
+    for dir in ancestors(start, Some(stop)) {
+        let mut found = Vec::new();
+        glob_walk(&dir, &set, &dir, false, &mut found);
+        found.sort();
+        out.extend(found);
+    }
+    out
+}
+
+fn glob_absolute(pattern: &str) -> Vec<PathBuf> {
+    let path = Path::new(pattern);
+    if let Some(parent) = path.parent()
+        && parent.is_dir()
+        && let Some(name) = path.file_name().and_then(|name| name.to_str())
+    {
+        // Literal parent: match the basename pattern in it, recursively
+        // (upstream scans with the basename as the pattern).
+        let mut found = glob_in_dir(parent, name);
+        found.retain(|candidate| candidate.is_file());
+        return found;
+    }
+    // Whole-pattern glob from the literal prefix directory.
+    let mut prefix = PathBuf::new();
+    for component in path.components() {
+        let text = component.as_os_str().to_string_lossy();
+        if text.contains(['*', '?', '[']) {
+            break;
+        }
+        prefix.push(component.as_os_str());
+    }
+    if prefix.as_os_str().is_empty() || !prefix.is_dir() {
+        return Vec::new();
+    }
+    let Some(set) = globset_for(pattern) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    glob_walk(&prefix, &set, &prefix, true, &mut out);
+    out.sort();
+    out.dedup();
+    out
+}
+
+static REMOTE_INSTRUCTIONS: OnceLock<Mutex<(String, HashMap<String, String>)>> = OnceLock::new();
+
+/// Remote instruction contents keyed by URL (upstream `configured.remote`):
+/// fetched when the config signature changes, last good copy kept on
+/// failure. Fetches run on a side thread (reqwest blocking cannot start
+/// inside the async prepare) with a bounded wait.
+fn remote_instruction_files(urls: &[String], signature: &str) -> HashMap<String, String> {
+    let cell = REMOTE_INSTRUCTIONS.get_or_init(|| Mutex::new((String::new(), HashMap::new())));
+    {
+        let guard = cell.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.0 == signature {
+            return urls
+                .iter()
+                .filter_map(|url| {
+                    guard
+                        .1
+                        .get(url)
+                        .map(|content| (url.clone(), content.clone()))
+                })
+                .collect();
+        }
+    }
+    let wanted: Vec<String> = urls.to_vec();
+    let (tx, rx) = std::sync::mpsc::channel::<HashMap<String, String>>();
+    std::thread::spawn(move || {
+        let mut fetched = HashMap::new();
+        if let Ok(client) = reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+        {
+            for url in &wanted {
+                if let Ok(response) = client.get(url).send()
+                    && response.status().is_success()
+                    && let Ok(bytes) = response.bytes()
+                {
+                    fetched.insert(url.clone(), String::from_utf8_lossy(&bytes).into_owned());
+                }
+            }
+        }
+        let _ = tx.send(fetched);
+    });
+    let wait = std::time::Duration::from_secs(5 * urls.len() as u64 + 5);
+    let fetched = rx.recv_timeout(wait).unwrap_or_default();
+    let mut guard = cell.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.0 == signature {
+        // Another selection refreshed first; keep the fresher cache.
+        return urls
+            .iter()
+            .filter_map(|url| {
+                guard
+                    .1
+                    .get(url)
+                    .map(|content| (url.clone(), content.clone()))
+            })
+            .collect();
+    }
+    for (url, content) in fetched {
+        guard.1.insert(url, content);
+    }
+    guard.0 = signature.to_string();
+    urls.iter()
+        .filter_map(|url| {
+            guard
+                .1
+                .get(url)
+                .map(|content| (url.clone(), content.clone()))
+        })
+        .collect()
+}
+
+/// Files from the documents' `instructions` arrays: union in document
+/// order, globs resolved upward from the workspace (or absolute),
+/// sorted per source, later duplicates by resolved path dropped.
+fn configured_instruction_files(
+    docs: &[stark_config::document::ConfigEntry],
+    workspace: &Path,
+    project_root: &Path,
+) -> (Vec<DiscoveryFile>, bool) {
+    let mut sources: Vec<String> = Vec::new();
+    for entry in docs {
+        if let Some(Value::Array(items)) = entry.value.get("instructions") {
+            for item in items.iter().filter_map(Value::as_str) {
+                if !sources.iter().any(|seen| seen == item) {
+                    sources.push(item.to_string());
+                }
+            }
+        }
+    }
+    if sources.is_empty() {
+        return (Vec::new(), false);
+    }
+    let urls: Vec<String> = sources
+        .iter()
+        .filter(|source| is_instruction_url(source))
+        .cloned()
+        .collect();
+    let remote = if urls.is_empty() {
+        HashMap::new()
+    } else {
+        let signature_value = Value::Array(
+            docs.iter()
+                .map(|entry| {
+                    serde_json::json!({
+                        "source": entry.source,
+                        "instructions": entry.value.get("instructions").cloned().unwrap_or(Value::Null),
+                    })
+                })
+                .collect(),
+        );
+        let signature_text = serde_json::to_string(&signature_value).unwrap_or_default();
+        let mut hasher = Sha256::new();
+        hasher.update(signature_text.as_bytes());
+        let signature: String = hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        remote_instruction_files(&urls, &signature)
+    };
+
+    let mut files: Vec<DiscoveryFile> = Vec::new();
+    let mut unavailable = false;
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    for source in &sources {
+        if is_instruction_url(source) {
+            if let Some(content) = remote.get(source) {
+                files.push(DiscoveryFile {
+                    path: source.clone(),
+                    content: content.clone(),
+                });
+            }
+            continue;
+        }
+        let expanded = match source.strip_prefix("~/") {
+            Some(rest) => home_dir()
+                .map(|home| home.join(rest).to_string_lossy().into_owned())
+                .unwrap_or_else(|| source.clone()),
+            None => source.clone(),
+        };
+        let matched = if Path::new(&expanded).is_absolute() {
+            glob_absolute(&expanded)
+        } else {
+            glob_up_pattern(&expanded, workspace, project_root)
+        };
+        for path in matched {
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            match read_file(&path, &path.to_string_lossy()) {
+                Some(ReadOutcome::File(file)) => files.push(file),
+                Some(ReadOutcome::Unavailable) => unavailable = true,
+                None => {}
+            }
+        }
+    }
+    (files, unavailable)
+}
+
 /// The discovery source value: global files first, then project files
-/// nearest-first, then configured files. DIVERGES FROM vendor/opencode
-/// (packages/core/src/config/plugin/instruction.ts): Stark has no
-/// configured-instruction glob/URL sources and no file watcher — files are
-/// re-read on each selection, which is behaviorally equivalent for a
-/// single-user local harness (edits land on the next step instead of
-/// pushing a reload). The global file is the harness `.deep_agents` dir
-/// instead of the user config dir.
+/// nearest-first, then configured files from the layered config
+/// documents' `instructions` arrays (glob patterns resolved upward
+/// from the workspace, absolute globs, `~/` expansion, and http(s) URLs
+/// fetched on config-signature change with last-good retention —
+/// upstream `config/plugin/instruction.ts`).
+///
+/// DIVERGES FROM vendor/opencode
+/// (packages/core/src/config/plugin/instruction.ts): no file watcher —
+/// files are re-read on each selection, which is behaviorally
+/// equivalent for a single-user local harness (edits land on the next
+/// step instead of pushing a reload). The global file is the harness
+/// `.deep_agents` dir instead of the user config dir.
 pub fn discovery_source(harness_root: &Path, workspace: &Path, claude: bool) -> Vec<Source> {
     let harness_root = harness_root.to_path_buf();
     let workspace = workspace.to_path_buf();
@@ -754,6 +1025,24 @@ pub fn discovery_source(harness_root: &Path, workspace: &Path, claude: bool) -> 
                 discover_up(&workspace, Some(&stop), &names.to_vec(), None);
             unavailable |= project_unavailable;
             files.append(&mut project_files);
+            // Configured `instructions` sources (glob/URL) from every
+            // layered config document, in document order.
+            let docs = stark_config::document::load_documents(&harness_root, Some(&workspace));
+            let (mut configured, configured_unavailable) =
+                configured_instruction_files(&docs, &workspace, &root);
+            unavailable |= configured_unavailable;
+            files.append(&mut configured);
+            // Upstream editors key files by path: a later add for the
+            // same path replaces the value in place.
+            let mut deduped: Vec<DiscoveryFile> = Vec::new();
+            for file in files {
+                if let Some(existing) = deduped.iter_mut().find(|seen| seen.path == file.path) {
+                    existing.content = file.content;
+                } else {
+                    deduped.push(file);
+                }
+            }
+            let files = deduped;
             if unavailable {
                 Observed::Unavailable
             } else if files.is_empty() {
@@ -1557,6 +1846,53 @@ mod tests {
         // Oversized files are skipped, not truncated.
         std::fs::write(dir.path().join("AGENTS.md"), "x".repeat(MAX_BYTES + 1)).unwrap();
         assert_eq!(read_file(&dir.path().join("AGENTS.md"), "AGENTS.md"), None);
+    }
+
+    #[test]
+    fn configured_instruction_globs_resolve_upward_sorted_and_deduped() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        let nested = root.join("sub").join("deep");
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(root.join("docs").join("b.md"), "B").unwrap();
+        std::fs::write(root.join("docs").join("a.md"), "A").unwrap();
+        std::fs::write(nested.join("note.md"), "N").unwrap();
+        let docs = vec![stark_config::document::ConfigEntry {
+            source: "test".to_string(),
+            value: serde_json::json!({
+                "instructions": ["docs/*.md", "docs/*.md", "**/note.md"]
+            }),
+        }];
+        let (files, unavailable) = configured_instruction_files(&docs, &nested, &root);
+        assert!(!unavailable);
+        let paths: Vec<&str> = files.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(paths.len(), 3, "{paths:?}");
+        assert!(files[0].path.ends_with("a.md") && files[0].content == "A");
+        assert!(files[1].path.ends_with("b.md") && files[1].content == "B");
+        assert!(files[2].path.ends_with("note.md") && files[2].content == "N");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn configured_instruction_url_fetches_content() {
+        use axum::{Router, routing::get};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let app = Router::new().route("/rules.md", get(|| async { "remote rules" }));
+            axum::serve(listener, app).await.unwrap();
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("http://{address}/rules.md?cfg=instruction-url-test");
+        let docs = vec![stark_config::document::ConfigEntry {
+            source: "test-url".to_string(),
+            value: serde_json::json!({"instructions": [url]}),
+        }];
+        let (files, unavailable) = configured_instruction_files(&docs, dir.path(), dir.path());
+        assert!(!unavailable);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, url);
+        assert_eq!(files[0].content, "remote rules");
     }
 
     #[test]

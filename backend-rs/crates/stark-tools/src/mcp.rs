@@ -1493,9 +1493,16 @@ pub fn codemode_tool_specs_for_scope(scope: &str) -> Vec<Value> {
 /// Code Mode namespace descriptions: each connected server's `instructions`
 /// text under its server name (upstream inventory `Namespace.description`).
 pub fn codemode_namespace_descriptions() -> BTreeMap<String, String> {
-    McpManager::global()
-        .map(|manager| manager.namespace_descriptions())
-        .unwrap_or_default()
+    // Built-in namespace descriptions (upstream draft.namespace calls in
+    // tool plugins), extended with live MCP server instructions.
+    let mut descriptions: BTreeMap<String, String> = BTreeMap::from([(
+        "opencode".to_string(),
+        "Tools for managing OpenCode itself, such as working with sessions and worktrees, searching the available models, and reading MCP resources.".to_string(),
+    )]);
+    if let Some(manager) = McpManager::global() {
+        descriptions.extend(manager.namespace_descriptions());
+    }
+    descriptions
 }
 
 pub fn is_codemode_tool(name: &str) -> bool {

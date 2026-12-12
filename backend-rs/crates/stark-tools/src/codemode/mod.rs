@@ -190,7 +190,13 @@ pub fn render_catalog_for_specs(specs: &[Value], full: bool) -> String {
 /// The pinned program tools with `full_codemode` (OpenCode read/edit/patch/
 /// shell). Stark has no `write`; `apply_patch` is its patch tool.
 pub fn pinned_program_tools() -> Vec<&'static str> {
-    vec!["shell", "read", "edit", "apply_patch"]
+    vec![
+        "shell",
+        "read",
+        "edit",
+        "apply_patch",
+        "opencode.session.move",
+    ]
 }
 
 /// OpenCode `description(full, repl)`, byte-for-byte.

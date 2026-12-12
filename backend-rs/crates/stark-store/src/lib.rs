@@ -2378,6 +2378,26 @@ impl ChatStore {
         }))
     }
 
+    /// Moves a chat to another workspace directory/id (session move).
+    pub async fn set_chat_workspace(
+        &self,
+        chat_id: &str,
+        workspace_id: &str,
+        workspace_path: &str,
+    ) -> Result<bool, StoreError> {
+        validate_chat_id(chat_id)?;
+        let result = sqlx::query(
+            "UPDATE chats SET workspace_id = ?, workspace_path = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(workspace_id)
+        .bind(workspace_path)
+        .bind(now_iso())
+        .bind(chat_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     pub async fn set_chat_workspace_path(
         &self,
         chat_id: &str,

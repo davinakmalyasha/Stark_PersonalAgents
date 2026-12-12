@@ -1,7 +1,7 @@
 {
   "contract_version": 10,
   "source": "DeepSeek Harness standard core (f3803c9) + Codex multi-agent v2 (79be2e2); Developer Pi-simplified v3 surface; workspace registry v4",
-  "tool_count": 42,
+  "tool_count": 47,
   "tools": [
     {
       "name": "shell",
@@ -1765,6 +1765,188 @@
       "exposed": true,
       "required": [],
       "doc": null
+    },
+    {
+      "name": "opencode.models",
+      "description": "Search the models available to use. Use this to turn a model name the user mentions into an exact reference for a tool that takes a model. Check your own provider first. Prefer the standard offering unless the user explicitly requests another tier. Use the listed pricing to compare costs when available; missing pricing does not mean free.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "Text to search for in model names and IDs."
+          },
+          "provider": {
+            "type": "string",
+            "description": "Provider ID or name to filter by. Try your own provider first."
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "chat",
+              "image",
+              "video",
+              "decision"
+            ],
+            "description": "Which kind of model to list. Defaults to \"chat\".\n\"chat\": a language model (LLM). Powers sessions, agents and subagents, and can call tools.\n\"image\": generates or edits images from a prompt. It can't chat or call tools.\n\"video\": generates videos from a prompt. It can't chat or call tools.\n\"decision\": a classifier that answers questions with probabilities, for the classify tool. It can't chat or call tools."
+          },
+          "all": {
+            "type": "boolean",
+            "description": "Include older versions of each model family. By default only the newest version is listed."
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "description": "Maximum number of models to return. Defaults to 20."
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Number of models to skip, for paging through results."
+          }
+        }
+      },
+      "exposed": true,
+      "required": [],
+      "doc": null
+    },
+    {
+      "name": "opencode.session.rename",
+      "description": "Rename a session, or omit sessionID to rename the current session. Use a short, specific title that summarizes the work being done.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "sessionID": {
+            "type": "string",
+            "description": "Omit to rename the current session."
+          },
+          "title": {
+            "type": "string",
+            "description": "New session title."
+          }
+        },
+        "required": [
+          "title"
+        ]
+      },
+      "exposed": true,
+      "required": [
+        "title"
+      ],
+      "doc": null
+    },
+    {
+      "name": "opencode.session.move",
+      "description": "Move a session to another directory, or omit sessionID to move the current session. The current session moves at the next safe boundary; do not run destination-dependent tools in the same execute call.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "sessionID": {
+            "type": "string",
+            "description": "Omit to move the current session."
+          },
+          "directory": {
+            "type": "string",
+            "description": "Destination directory, relative to the target session's directory or absolute. Supports ~."
+          }
+        },
+        "required": [
+          "directory"
+        ]
+      },
+      "exposed": true,
+      "required": [
+        "directory"
+      ],
+      "doc": null
+    },
+    {
+      "name": "opencode.session.search",
+      "description": "Find the user's past sessions, in this project unless scope is \"all\". With query: full-text search over session titles, user and assistant messages, and compaction summaries. Matches any query word, ranked so messages with more and rarer words come first; supports \"exact phrase\", prefix*, AND, OR, NOT. Returns the best-matching sessions with up to 3 snippets and messageIDs each. Without query: lists sessions, most recently updated first. Filter either way by directory. Follow up with opencode.session.read({ sessionID, messageID }).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "Distinctive keywords, names, numbers or phrases. Omit to list sessions."
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "project",
+              "all"
+            ],
+            "description": "Which sessions to cover: \"project\" (default) for this project, \"all\" for every project."
+          },
+          "sessionID": {
+            "type": "string",
+            "description": "Search only inside this session, in any project."
+          },
+          "directory": {
+            "type": "string",
+            "description": "Only sessions in this directory or below it."
+          },
+          "subagents": {
+            "type": "boolean",
+            "description": "When listing, include subagent sessions (default false). Searches include them by default."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Max sessions. Default 5 when searching (max 20), 20 when listing (max 100)."
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "When listing, skip this many sessions."
+          }
+        }
+      },
+      "exposed": true,
+      "required": [],
+      "doc": null
+    },
+    {
+      "name": "opencode.session.read",
+      "description": "Read messages from one session, including history from before compaction. With messageID (from opencode.session.search), returns messages around it; direction \"before\" or \"after\" reads only one side. Without messageID, reads the newest messages, or the oldest with direction \"after\". Tool calls are one-line summaries in calls unless full is true. To keep reading, pass older as messageID with direction \"before\", or newer with direction \"after\"; pages never repeat.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "sessionID": {
+            "type": "string",
+            "description": "Session to read."
+          },
+          "messageID": {
+            "type": "string",
+            "description": "Anchor message, from session.search or a cursor. Omit to start from the newest or oldest message."
+          },
+          "direction": {
+            "type": "string",
+            "enum": [
+              "around",
+              "before",
+              "after"
+            ],
+            "description": "Which messages to read relative to the anchor (default \"around\"). Without messageID, \"around\" and \"before\" read the newest messages and \"after\" the oldest."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Number of messages. Default 7, at most 50."
+          },
+          "full": {
+            "type": "boolean",
+            "description": "Show each tool call's full input, output and error, and include system messages. Default false."
+          }
+        },
+        "required": [
+          "sessionID"
+        ]
+      },
+      "exposed": true,
+      "required": [
+        "sessionID"
+      ],
+      "doc": null
     }
   ],
   "scope_map": {
@@ -1784,7 +1966,12 @@
       "wait_agent",
       "interrupt_agent",
       "close_agent",
-      "execute"
+      "execute",
+      "opencode.models",
+      "opencode.session.rename",
+      "opencode.session.move",
+      "opencode.session.search",
+      "opencode.session.read"
     ],
     "general": [
       "shell",
@@ -1803,7 +1990,12 @@
       "agent",
       "skill",
       "tool_search",
-      "personal_os"
+      "personal_os",
+      "opencode.models",
+      "opencode.session.rename",
+      "opencode.session.move",
+      "opencode.session.search",
+      "opencode.session.read"
     ],
     "house": [
       "shell",
@@ -1811,7 +2003,12 @@
       "ask_user_question",
       "todowrite",
       "agent",
-      "personal_os"
+      "personal_os",
+      "opencode.models",
+      "opencode.session.rename",
+      "opencode.session.move",
+      "opencode.session.search",
+      "opencode.session.read"
     ],
     "dfd": [
       "dfd_bridge",
@@ -1821,7 +2018,12 @@
       "ask_user_question",
       "todowrite",
       "files_changed",
-      "agent"
+      "agent",
+      "opencode.models",
+      "opencode.session.rename",
+      "opencode.session.move",
+      "opencode.session.search",
+      "opencode.session.read"
     ],
     "orchestrator": [
       "workspace",
@@ -1838,7 +2040,12 @@
       "give_note",
       "canvas_mode",
       "ask_user_question",
-      "shell"
+      "shell",
+      "opencode.models",
+      "opencode.session.rename",
+      "opencode.session.move",
+      "opencode.session.search",
+      "opencode.session.read"
     ],
     "devops": [
       "shell",
@@ -1846,13 +2053,23 @@
       "edit",
       "glob",
       "grep",
-      "todowrite"
+      "todowrite",
+      "opencode.models",
+      "opencode.session.rename",
+      "opencode.session.move",
+      "opencode.session.search",
+      "opencode.session.read"
     ],
     "explore": [
       "read",
       "glob",
       "grep",
-      "shell"
+      "shell",
+      "opencode.models",
+      "opencode.session.rename",
+      "opencode.session.move",
+      "opencode.session.search",
+      "opencode.session.read"
     ],
     "ui": [
       "browser_act",
@@ -1863,7 +2080,12 @@
       "edit",
       "ask_user_question",
       "todowrite",
-      "agent"
+      "agent",
+      "opencode.models",
+      "opencode.session.rename",
+      "opencode.session.move",
+      "opencode.session.search",
+      "opencode.session.read"
     ]
   },
   "missing_docs": [

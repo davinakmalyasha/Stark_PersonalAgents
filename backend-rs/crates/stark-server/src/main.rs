@@ -4404,7 +4404,11 @@ async fn session_stats_handler(
             continue;
         };
         if let Some(project) = &query.project
-            && chat.get("workspace_id").and_then(Value::as_str) != Some(project.as_str())
+            && chat
+                .get("workspaceId")
+                .or_else(|| chat.get("workspace_id"))
+                .and_then(Value::as_str)
+                != Some(project.as_str())
         {
             continue;
         }
@@ -5419,26 +5423,38 @@ async fn session_list_handler(
         // Stark chats have no archived state yet.
         rows.retain(|_| false);
     }
+    // all_chats rows are camelCase (workspaceId/workspacePath/
+    // parentChatId/createdAt); accept snake_case too for safety.
     if let Some(project) = &query.project {
         rows.retain(|row| {
-            row.get("workspace_id").and_then(Value::as_str) == Some(project.as_str())
+            row.get("workspaceId")
+                .or_else(|| row.get("workspace_id"))
+                .and_then(Value::as_str)
+                == Some(project.as_str())
         });
     }
     if let Some(directory) = &query.directory {
         rows.retain(|row| {
-            row.get("workspace_path").and_then(Value::as_str) == Some(directory.as_str())
+            row.get("workspacePath")
+                .or_else(|| row.get("workspace_path"))
+                .and_then(Value::as_str)
+                == Some(directory.as_str())
         });
     }
     if let Some(parent_id) = &query.parent_id {
         if parent_id == "null" {
             rows.retain(|row| {
-                row.get("parent_chat_id")
+                row.get("parentChatId")
+                    .or_else(|| row.get("parent_chat_id"))
                     .and_then(Value::as_str)
                     .is_none_or(|parent| parent.is_empty())
             });
         } else {
             rows.retain(|row| {
-                row.get("parent_chat_id").and_then(Value::as_str) == Some(parent_id.as_str())
+                row.get("parentChatId")
+                    .or_else(|| row.get("parent_chat_id"))
+                    .and_then(Value::as_str)
+                    == Some(parent_id.as_str())
             });
         }
     }
@@ -5450,8 +5466,16 @@ async fn session_list_handler(
         });
     }
     rows.sort_by(|a, b| {
-        let left = a.get("created_at").and_then(Value::as_str).unwrap_or("");
-        let right = b.get("created_at").and_then(Value::as_str).unwrap_or("");
+        let left = a
+            .get("createdAt")
+            .or_else(|| a.get("created_at"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let right = b
+            .get("createdAt")
+            .or_else(|| b.get("created_at"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         if order == "asc" {
             left.cmp(right)
         } else {
@@ -5688,7 +5712,9 @@ async fn session_remove_handler(
     for row in &chats {
         if let (Some(id), Some(parent)) = (
             row.get("id").and_then(Value::as_str),
-            row.get("parent_chat_id").and_then(Value::as_str),
+            row.get("parentChatId")
+                .or_else(|| row.get("parent_chat_id"))
+                .and_then(Value::as_str),
         ) && !parent.is_empty()
         {
             parents.insert(id.to_string(), parent.to_string());

@@ -7,11 +7,11 @@
 //!
 //! Divergences from upstream:
 //! - `opencode.models` reads Stark's providers.json catalog: no
-//!   release dates, variants, families, or pricing (all zeroed), and
-//!   only `type: "chat"` yields entries (no image/video/decision
-//!   catalogs yet). Results are returned as a JSON string (every Stark
-//!   tool's program value is its text content; metadata carries the
-//!   same object structured).
+//!   release dates, variants, families, or pricing (all zeroed).
+//!   Model `type` is honored from the catalog's per-model `type`
+//!   field (default `chat`). Results are returned as a JSON string
+//!   (every Stark tool's program value is its text content;
+//!   metadata carries the same object structured).
 //! - `opencode.session.move` does not refuse workspace-confined
 //!   sessions (every Stark chat carries a workspace_id; refusing would
 //!   make the tool unusable) — the directory/workspace update applies
@@ -90,7 +90,10 @@ pub async fn models(ctx: &ToolContext, args: &Value) -> ToolOutcome {
         .clamp(1, 100) as usize;
     let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
 
-    if model_type != "chat" {
+    if !matches!(
+        model_type,
+        "chat" | "image" | "video" | "decision" | "transcription"
+    ) {
         let output = json!({"total": 0, "next": Value::Null, "providers": []});
         return ToolOutcome::ok(output.to_string()).with_metadata(output);
     }
@@ -131,6 +134,9 @@ pub async fn models(ctx: &ToolContext, args: &Value) -> ToolOutcome {
             continue;
         }
         for model in spec.models.values() {
+            if model.model_kind() != model_type {
+                continue;
+            }
             let text = format!("{provider_id}/{} {}", model.id, model.label).to_ascii_lowercase();
             if !terms.iter().all(|term| text.contains(term.as_str())) {
                 continue;
@@ -142,6 +148,7 @@ pub async fn models(ctx: &ToolContext, args: &Value) -> ToolOutcome {
                     "id": format!("{provider_id}/{}", model.id),
                     "name": if model.label.is_empty() { model.id.clone() } else { model.label.clone() },
                     "released": 0,
+                    "type": model.model_kind(),
                     "variants": [],
                     "cost": {"input": 0, "output": 0, "cache": {"read": 0, "write": 0}},
                     "status": "active",

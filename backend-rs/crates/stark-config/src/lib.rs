@@ -173,6 +173,14 @@ pub struct ModelSpec {
     /// Upstream model variants with optional settings.
     #[serde(default)]
     pub variants: Vec<ModelVariantSpec>,
+    /// Upstream model type (`chat` default, `image`, `video`,
+    /// `decision`, `transcription`) — drives generate resolution.
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub model_type: Option<String>,
+    /// Input modalities this model accepts beyond text (upstream
+    /// `capabilities.input`, e.g. `image`, `audio`, `video`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input_modalities: Vec<String>,
 }
 
 /// One named model variant (upstream `Model.13on` variants).
@@ -184,6 +192,14 @@ pub struct ModelVariantSpec {
 }
 
 impl ModelSpec {
+    /// Upstream model type (`chat` when undeclared).
+    pub fn model_kind(&self) -> &str {
+        self.model_type
+            .as_deref()
+            .filter(|kind| !kind.is_empty())
+            .unwrap_or("chat")
+    }
+
     pub fn matches(&self, requested: &str) -> bool {
         self.id.eq_ignore_ascii_case(requested)
             || self.label.eq_ignore_ascii_case(requested)
@@ -283,6 +299,8 @@ impl ProvidersFile {
                             package: None,
                             settings: None,
                             variants: Vec::new(),
+                            model_type: None,
+                            input_modalities: Vec::new(),
                         },
                     ),
                     (
@@ -300,6 +318,8 @@ impl ProvidersFile {
                             package: None,
                             settings: None,
                             variants: Vec::new(),
+                            model_type: None,
+                            input_modalities: Vec::new(),
                         },
                     ),
                     (
@@ -317,6 +337,8 @@ impl ProvidersFile {
                             package: None,
                             settings: None,
                             variants: Vec::new(),
+                            model_type: None,
+                            input_modalities: Vec::new(),
                         },
                     ),
                     (
@@ -331,6 +353,8 @@ impl ProvidersFile {
                             package: None,
                             settings: None,
                             variants: Vec::new(),
+                            model_type: None,
+                            input_modalities: Vec::new(),
                         },
                     ),
                 ]),
@@ -362,6 +386,8 @@ impl ProvidersFile {
                         package: None,
                         settings: None,
                         variants: Vec::new(),
+                        model_type: None,
+                        input_modalities: Vec::new(),
                     },
                 )]),
                 default_model: "flash".to_string(),
@@ -386,6 +412,8 @@ impl ProvidersFile {
                         package: None,
                         settings: None,
                         variants: Vec::new(),
+                        model_type: None,
+                        input_modalities: Vec::new(),
                     },
                 )]),
                 default_model: "chat".to_string(),
@@ -410,6 +438,8 @@ impl ProvidersFile {
                         package: None,
                         settings: None,
                         variants: Vec::new(),
+                        model_type: None,
+                        input_modalities: Vec::new(),
                     },
                 )]),
                 default_model: "flash".to_string(),

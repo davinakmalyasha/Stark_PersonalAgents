@@ -256,6 +256,9 @@ pub struct ToolContext {
     pub harness_root: PathBuf,
     pub scope: String,
     pub mode: String,
+    /// Session model reference (`provider/model#variant`), for
+    /// generate resolution preference. `None` in unit contexts.
+    pub model: Option<String>,
     /// Agent depth. Subagents run with non-interactive approvals.
     pub depth: u32,
     /// "read" blocks writes at dispatch; "write"/"worktree" allow them.
@@ -346,6 +349,7 @@ impl ToolContext {
             approvals: Arc::new(ApprovalCache::new()),
             scope: "agent".to_string(),
             mode: "build".to_string(),
+            model: None,
             depth: 0,
             access: "write".to_string(),
             codemode: Mode::PLAIN,
@@ -395,6 +399,12 @@ impl ToolContext {
 
     pub fn with_scope(mut self, scope: impl Into<String>) -> Self {
         self.scope = scope.into();
+        self
+    }
+
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        let model = model.into();
+        self.model = (!model.is_empty()).then_some(model);
         self
     }
 
@@ -1993,7 +2003,7 @@ mod tests {
 
         let general = tool_specs_for_scope("build", "general");
         let names = tool_names(&general);
-        assert_eq!(names.len(), 28);
+        assert_eq!(names.len(), 31);
         assert!(names.contains(&"shell"));
         assert!(names.contains(&"read"));
         assert!(names.contains(&"glob"));
@@ -2010,7 +2020,7 @@ mod tests {
 
         let dfd = tool_specs_for_scope("build", "dfd");
         let names = tool_names(&dfd);
-        assert_eq!(names.len(), 19);
+        assert_eq!(names.len(), 22);
         assert!(names.contains(&"workspace"));
         assert!(names.contains(&"dfd_bridge"));
         assert!(names.contains(&"create_client"));
@@ -2020,14 +2030,14 @@ mod tests {
 
         let house = tool_specs_for_scope("build", "house");
         let names = tool_names(&house);
-        assert_eq!(names.len(), 17);
+        assert_eq!(names.len(), 20);
         assert!(names.contains(&"personal_os"));
         assert!(names.contains(&"shell"));
         assert!(!names.contains(&"run_command"));
 
         let orchestrator = tool_specs_for_scope("build", "orchestrator");
         let names = tool_names(&orchestrator);
-        assert_eq!(names.len(), 26);
+        assert_eq!(names.len(), 29);
         assert!(names.contains(&"canvas_mode"));
         assert!(names.contains(&"schedule"));
         assert!(names.contains(&"create_group"));
@@ -2049,7 +2059,7 @@ mod tests {
         assert!(!names.contains(&"agent"));
         assert_eq!(
             tool_names(&tool_specs_for_scope("build", "agent")).len(),
-            51
+            54
         );
     }
 
@@ -2833,7 +2843,10 @@ mod code_mode_policy_tests {
                 "artifact_create",
                 "artifact_read",
                 "artifact_update",
-                "artifact_delete"
+                "artifact_delete",
+                "generate_image",
+                "generate_video",
+                "classify"
             ]
         );
         for spec in &catalog {

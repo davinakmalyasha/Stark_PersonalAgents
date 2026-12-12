@@ -3650,6 +3650,7 @@ dependencies = [
  "hyper-util",
  "js-sys",
  "log",
+ "mime_guess",
  "percent-encoding",
  "pin-project-lite",
  "quinn",
@@ -4702,6 +4703,7 @@ name = "stark-providers"
 version = "0.1.0"
 dependencies = [
  "async-stream",
+ "base64 0.22.1",
  "chrono",
  "eventsource-stream",
  "futures-util",

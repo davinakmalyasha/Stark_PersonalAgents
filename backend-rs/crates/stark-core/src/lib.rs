@@ -27,6 +27,7 @@ pub mod compaction;
 pub mod context;
 pub mod context_usage;
 mod delegation;
+pub mod generate;
 pub mod groups;
 pub mod history;
 mod instructions;
@@ -463,6 +464,23 @@ fn is_internal_followup(prompt: &str) -> bool {
         || trimmed.starts_with("[GROUP RESULT]")
 }
 
+/// Generate tools register only while a model of their kind exists
+/// in the catalog (upstream tool registration gating).
+fn filter_generate_specs(specs: Vec<Value>, harness_root: &Path) -> Vec<Value> {
+    let has_image = crate::generate::catalog_has_kind(harness_root, "image");
+    let has_video = crate::generate::catalog_has_kind(harness_root, "video");
+    specs
+        .into_iter()
+        .filter(|spec| {
+            let name = spec
+                .pointer("/function/name")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            (name != "generate_image" || has_image) && (name != "generate_video" || has_video)
+        })
+        .collect()
+}
+
 fn spec_names(specs: &[Value]) -> Vec<String> {
     specs
         .iter()
@@ -691,14 +709,17 @@ pub async fn preview_system_prompt(
     let _ = workspace_id;
     let (codemode_mode, codemode_available) = codemode_mode(&agent.key, agent.tools.as_deref(), 0);
     let full = codemode_mode.full;
-    let mut tool_specs = stark_tools::tool_specs_for_run_with_code_mode_full(
-        mode,
-        &agent.key,
-        &agent.access,
-        &std::collections::HashSet::new(),
-        agent.tools.as_deref(),
-        agent.mcp.as_deref(),
-        codemode_mode,
+    let mut tool_specs = filter_generate_specs(
+        stark_tools::tool_specs_for_run_with_code_mode_full(
+            mode,
+            &agent.key,
+            &agent.access,
+            &std::collections::HashSet::new(),
+            agent.tools.as_deref(),
+            agent.mcp.as_deref(),
+            codemode_mode,
+        ),
+        harness_root,
     );
     if !stark_config::flags::enabled("todo") {
         tool_specs.retain(|spec| spec["function"]["name"] != "todowrite");
@@ -1059,16 +1080,19 @@ async fn run_agent_inner(
     );
     // Tool surface at run start: names drive the default prompt's tool
     // guidance, and the specs seed compaction's unchanged-request prefix.
-    let initial_tool_specs = stark_tools::tool_specs_for_run_with_code_mode_full(
-        &mode,
-        &ctx.scope,
-        ctx.file_access.as_str(),
-        &std::collections::HashSet::new(),
-        ctx.config
-            .as_ref()
-            .and_then(|config| config.tools.as_deref()),
-        ctx.config.as_ref().and_then(|config| config.mcp.as_deref()),
-        codemode_mode,
+    let initial_tool_specs = filter_generate_specs(
+        stark_tools::tool_specs_for_run_with_code_mode_full(
+            &mode,
+            &ctx.scope,
+            ctx.file_access.as_str(),
+            &std::collections::HashSet::new(),
+            ctx.config
+                .as_ref()
+                .and_then(|config| config.tools.as_deref()),
+            ctx.config.as_ref().and_then(|config| config.mcp.as_deref()),
+            codemode_mode,
+        ),
+        ctx.store.harness_root(),
     );
     let mut initial_tool_specs = initial_tool_specs;
     if let Some(spec) =
@@ -1302,6 +1326,7 @@ async fn run_agent_inner(
         ctx.questions.clone(),
     )
     .with_harness_root(ctx.store.harness_root().to_path_buf())
+    .with_model(ctx.model.clone())
     .with_session_env(
         ctx.store
             .session_environment(&ctx.chat_id)
@@ -1443,16 +1468,19 @@ async fn run_agent_inner(
             .lock()
             .map(|set| set.clone())
             .unwrap_or_default();
-        let mut tool_specs = stark_tools::tool_specs_for_run_with_code_mode_full(
-            &mode,
-            &ctx.scope,
-            ctx.file_access.as_str(),
-            &active_mcp,
-            ctx.config
-                .as_ref()
-                .and_then(|config| config.tools.as_deref()),
-            ctx.config.as_ref().and_then(|config| config.mcp.as_deref()),
-            codemode_mode,
+        let mut tool_specs = filter_generate_specs(
+            stark_tools::tool_specs_for_run_with_code_mode_full(
+                &mode,
+                &ctx.scope,
+                ctx.file_access.as_str(),
+                &active_mcp,
+                ctx.config
+                    .as_ref()
+                    .and_then(|config| config.tools.as_deref()),
+                ctx.config.as_ref().and_then(|config| config.mcp.as_deref()),
+                codemode_mode,
+            ),
+            ctx.store.harness_root(),
         );
         // A structured Code Mode child carries its own result tool shaped
         // by its schema (upstream codemode-agents context hook).
@@ -2717,6 +2745,14 @@ async fn run_agent_inner(
                 groups::group_task(&ctx, &args).await
             } else if call.function.name == "group_standup" {
                 groups::group_standup(&ctx, &args).await
+            } else if call.function.name == "generate_image" {
+                crate::generate::generate_image_tool(&tools, &args).await
+            } else if call.function.name == "generate_video" {
+                ToolOutcome::err(
+                    "Error: video generation is not available in Stark yet (no video provider configured).",
+                )
+            } else if call.function.name == "classify" {
+                crate::generate::classify_tool(&tools, &args).await
             } else if call.function.name == "schedule" {
                 schedules::schedule(&ctx, &args).await
             } else if call.function.name == "give_note" {

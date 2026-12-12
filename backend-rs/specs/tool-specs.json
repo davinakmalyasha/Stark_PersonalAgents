@@ -1,7 +1,7 @@
 {
   "contract_version": 10,
   "source": "DeepSeek Harness standard core (f3803c9) + Codex multi-agent v2 (79be2e2); Developer Pi-simplified v3 surface; workspace registry v4",
-  "tool_count": 53,
+  "tool_count": 56,
   "tools": [
     {
       "name": "shell",
@@ -2126,6 +2126,102 @@
         "id"
       ],
       "doc": null
+    },
+    {
+      "name": "generate_image",
+      "description": "Generates a new image, or edits existing ones.\nOnly call this when the user asks you to create or edit an image. If you think an image would help but the user didn't ask for one, ask them first instead of generating it.\nImages you pass are used as the source to edit, or as references for style and subject.\nEach call makes one image. For several images, call it once per image.\nDon't repeat a request unless the user asks.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "prompt": {
+            "type": "string",
+            "description": "What to create, or for edits, what to change. Be specific about subject, style, composition and any text that should appear in the image."
+          },
+          "images": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Images to edit, or to use as references for style and subject when creating a new image, in order. Local file paths (relative to the session directory or absolute) or http(s) URLs."
+          },
+          "model": {
+            "type": "string",
+            "description": "NEVER set this unless the user explicitly asks for a particular image model or variant. The value is written as \"providerID/modelID\", or \"providerID/modelID#variant\" to include a variant. Do not guess the ID: look it up with the models tool using type: \"image\", filtering to your own provider first."
+          },
+          "path": {
+            "type": "string",
+            "description": "Where to save the image, relative to the session directory or absolute. The extension is replaced with the image's real format, and existing files are overwritten. Defaults to a new file in the session's images folder."
+          }
+        }
+      },
+      "exposed": true,
+      "required": [
+        "prompt"
+      ],
+      "doc": null
+    },
+    {
+      "name": "generate_video",
+      "description": "Generates a video from a prompt and optional start/end frames. Only call this when the user asks you to create a video.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "prompt": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string",
+            "description": "\"providerID/modelID\" (see the models tool with type: \"video\")."
+          },
+          "start": {
+            "type": "string",
+            "description": "Image the video starts on exactly (local path)."
+          },
+          "end": {
+            "type": "string",
+            "description": "Image the video ends on exactly (local path)."
+          },
+          "duration": {
+            "type": "integer"
+          },
+          "aspect": {
+            "type": "string"
+          },
+          "resolution": {
+            "type": "string"
+          }
+        }
+      },
+      "exposed": true,
+      "required": [
+        "prompt"
+      ],
+      "doc": null
+    },
+    {
+      "name": "classify",
+      "description": "A fast classifier: labels content, answers yes/no and rates on a scale, with probabilities instead of text. It can't reason or write.\nUse it instead of judging items yourself to label, filter or rate many of them, or for a calibrated yes/no.\n\"predicate\": how likely a statement is true. \"choice\": one value from a fixed set. \"score\": ordered levels, lowest first.\nSplit vague judgments into small checkable ones and combine them in code: instead of \"Is this review negative?\", ask \"The reviewer asks for a refund.\", \"The reviewer mentions a defect.\" and score their tone.\nAsk every question about one input in one call; run inputs in parallel.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "input": {
+            "description": "The content to classify: text, parts ({type:\"text\",text} or {type:\"json\",value}), or one JSON object."
+          },
+          "questions": {
+            "type": "array",
+            "description": "Question objects: {type:\"predicate\",name,instructions,criteria?}, {type:\"choice\",name,instructions,choices:[{value,description?}]}, or {type:\"score\",name,instructions,levels:[{label,description?}]}."
+          },
+          "model": {
+            "type": "string"
+          }
+        }
+      },
+      "exposed": true,
+      "required": [
+        "input",
+        "questions"
+      ],
+      "doc": null
     }
   ],
   "scope_map": {
@@ -2153,6 +2249,9 @@
       "artifact_read",
       "artifact_update",
       "artifact_delete",
+      "generate_image",
+      "generate_video",
+      "classify",
       "opencode.session.rename",
       "opencode.session.move",
       "opencode.session.search",
@@ -2183,6 +2282,9 @@
       "artifact_read",
       "artifact_update",
       "artifact_delete",
+      "generate_image",
+      "generate_video",
+      "classify",
       "opencode.session.rename",
       "opencode.session.move",
       "opencode.session.search",
@@ -2202,6 +2304,9 @@
       "artifact_read",
       "artifact_update",
       "artifact_delete",
+      "generate_image",
+      "generate_video",
+      "classify",
       "opencode.session.rename",
       "opencode.session.move",
       "opencode.session.search",
@@ -2223,6 +2328,9 @@
       "artifact_read",
       "artifact_update",
       "artifact_delete",
+      "generate_image",
+      "generate_video",
+      "classify",
       "opencode.session.rename",
       "opencode.session.move",
       "opencode.session.search",
@@ -2251,6 +2359,9 @@
       "artifact_read",
       "artifact_update",
       "artifact_delete",
+      "generate_image",
+      "generate_video",
+      "classify",
       "opencode.session.rename",
       "opencode.session.move",
       "opencode.session.search",
@@ -2270,6 +2381,9 @@
       "artifact_read",
       "artifact_update",
       "artifact_delete",
+      "generate_image",
+      "generate_video",
+      "classify",
       "opencode.session.rename",
       "opencode.session.move",
       "opencode.session.search",
@@ -2287,6 +2401,9 @@
       "artifact_read",
       "artifact_update",
       "artifact_delete",
+      "generate_image",
+      "generate_video",
+      "classify",
       "opencode.session.rename",
       "opencode.session.move",
       "opencode.session.search",
@@ -2309,6 +2426,9 @@
       "artifact_read",
       "artifact_update",
       "artifact_delete",
+      "generate_image",
+      "generate_video",
+      "classify",
       "opencode.session.rename",
       "opencode.session.move",
       "opencode.session.search",

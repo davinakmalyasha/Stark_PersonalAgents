@@ -329,6 +329,22 @@ fn merge_into(target: &mut Value, source: &Value) {
 /// The `experimental.*` flag layer (upstream flag resolver): the whole
 /// `experimental` object of the highest-priority document that sets
 /// one, as boolean entries (including `all_flags` when present).
+/// Reads `experimental.<key>.model` from the highest-priority
+/// document that sets it (upstream `experimental.<kind>_generate`
+/// accepts `bool | { model }`; only the object form is retained
+/// here — the bool form stays in flag resolution).
+pub fn experimental_model(entries: &[ConfigEntry], key: &str) -> Option<String> {
+    entries.iter().rev().find_map(|entry| {
+        entry
+            .value
+            .get("experimental")
+            .and_then(|experimental| experimental.get(key))
+            .and_then(|value| value.get("model"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    })
+}
+
 pub fn experimental_flags(entries: &[ConfigEntry]) -> BTreeMap<String, bool> {
     let mut out = BTreeMap::new();
     let Some(entry) = entries.iter().rev().find(|entry| {

@@ -1378,6 +1378,31 @@ async fn main() -> anyhow::Result<()> {
             axum::routing::put(push_settings_handler),
         )
         .route(
+            "/api/experimental/generate/text",
+            post(generate_text_handler),
+        )
+        .route("/api/experimental/generate", post(generate_text_handler))
+        .route(
+            "/api/experimental/generate/image",
+            post(generate_image_handler),
+        )
+        .route(
+            "/api/experimental/generate/transcription",
+            post(generate_transcription_handler),
+        )
+        .route(
+            "/api/experimental/generate/video",
+            post(generate_video_handler),
+        )
+        .route(
+            "/api/experimental/generate/video/{video_id}",
+            get(generate_video_get_handler),
+        )
+        .route(
+            "/api/experimental/generate/decisions",
+            post(generate_decisions_handler),
+        )
+        .route(
             "/api/schedules/{schedule_id}",
             delete(delete_schedule_handler),
         )
@@ -11798,6 +11823,292 @@ async fn push_settings_handler(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Generate (upstream experimental generate group). Video has no Stark
+// provider kind yet: routes resolve models and fail typed (documented
+// divergence in docs/chat-event-contract.md).
+
+fn generate_error_response(error: &stark_core::generate::GenerateError) -> Response {
+    use stark_core::generate::GenerateError as G;
+    let (tag, mut body) = match error {
+        G::ModelNotFound {
+            provider_id,
+            model_id,
+            message,
+        } => (
+            "ModelNotFoundError",
+            json!({"providerID": provider_id, "modelID": model_id, "message": message}),
+        ),
+        G::Unsupported {
+            provider_id,
+            model_id,
+            capability,
+            message,
+        } => (
+            "UnsupportedModelError",
+            json!({"providerID": provider_id, "modelID": model_id, "capability": capability, "message": message}),
+        ),
+        G::Invalid { message, field } => {
+            let mut body = json!({"message": message});
+            if let Some(field) = field {
+                body["field"] = json!(field);
+            }
+            ("InvalidRequestError", body)
+        }
+        G::Provider {
+            provider_id,
+            message,
+            status,
+            retry_after_ms,
+        } => {
+            let mut body =
+                json!({"providerID": provider_id, "reason": "provider", "message": message});
+            if let Some(status) = status {
+                body["status"] = json!(status);
+            }
+            if let Some(retry) = retry_after_ms {
+                body["retryAfterMs"] = json!(retry);
+            }
+            ("ProviderRequestError", body)
+        }
+        G::Unavailable { message, service } => {
+            let mut body = json!({"message": message});
+            if let Some(service) = service {
+                body["service"] = json!(service);
+            }
+            ("ServiceUnavailableError", body)
+        }
+    };
+    body["_tag"] = json!(tag);
+    (
+        StatusCode::from_u16(error.http_status()).unwrap_or(StatusCode::BAD_REQUEST),
+        Json(body),
+    )
+        .into_response()
+}
+
+fn generate_model_ref(request: &Value) -> Option<String> {
+    request
+        .get("model")
+        .and_then(|model| {
+            let provider = model.get("providerID").and_then(Value::as_str)?;
+            let id = model.get("id").and_then(Value::as_str)?;
+            let variant = model.get("variant").and_then(Value::as_str);
+            Some(match variant {
+                Some(variant) => format!("{provider}/{id}#{variant}"),
+                None => format!("{provider}/{id}"),
+            })
+        })
+        .or_else(|| {
+            request
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+}
+
+#[allow(clippy::result_large_err)]
+fn generate_file_parts(value: Option<&Value>) -> Result<Vec<(Vec<u8>, String, String)>, Response> {
+    let mut out: Vec<(Vec<u8>, String, String)> = Vec::new();
+    let Some(items) = value.and_then(Value::as_array) else {
+        return Ok(out);
+    };
+    for item in items {
+        let data_b64 = item.get("data").and_then(Value::as_str).unwrap_or_default();
+        let compact: String = data_b64.chars().filter(|c| !c.is_whitespace()).collect();
+        let bytes =
+            match base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &compact) {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    return Err(bad_request("file data must be base64".to_string()).into_response());
+                }
+            };
+        let mime = item
+            .get("mime")
+            .and_then(Value::as_str)
+            .unwrap_or("application/octet-stream")
+            .to_string();
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        out.push((bytes, mime, name));
+    }
+    Ok(out)
+}
+
+async fn generate_text_handler(
+    State(state): State<ServerState>,
+    Json(request): Json<Value>,
+) -> Response {
+    let prompt = request.get("prompt").and_then(Value::as_str).unwrap_or("");
+    if prompt.trim().is_empty() {
+        return bad_request("prompt is required".to_string()).into_response();
+    }
+    let model_ref = generate_model_ref(&request);
+    match stark_core::generate::text(
+        &state.harness_root,
+        None,
+        model_ref.as_deref(),
+        None,
+        prompt,
+    )
+    .await
+    {
+        Ok(text) => Json(json!({"data": {"text": text}})).into_response(),
+        Err(error) => generate_error_response(&error),
+    }
+}
+
+async fn generate_image_handler(
+    State(state): State<ServerState>,
+    Json(request): Json<Value>,
+) -> Response {
+    let prompt = request.get("prompt").and_then(Value::as_str).unwrap_or("");
+    if prompt.trim().is_empty() {
+        return bad_request("prompt is required".to_string()).into_response();
+    }
+    let images = match generate_file_parts(request.get("images")) {
+        Ok(images) => images,
+        Err(response) => return response,
+    };
+    let model_ref = generate_model_ref(&request);
+    let n = request.get("n").and_then(Value::as_u64).unwrap_or(1) as u32;
+    match stark_core::generate::image(
+        &state.harness_root,
+        None,
+        model_ref.as_deref(),
+        None,
+        prompt,
+        &images,
+        n,
+        request.get("aspect").and_then(Value::as_str),
+        request.get("resolution").and_then(Value::as_str),
+    )
+    .await
+    {
+        Ok(result) => Json(json!({"data": result})).into_response(),
+        Err(error) => generate_error_response(&error),
+    }
+}
+
+async fn generate_transcription_handler(
+    State(state): State<ServerState>,
+    Json(request): Json<Value>,
+) -> Response {
+    let Some(audio) = request.get("audio") else {
+        return bad_request("audio is required".to_string()).into_response();
+    };
+    let files = match generate_file_parts(Some(&json!([audio]))) {
+        Ok(files) => files,
+        Err(response) => return response,
+    };
+    let Some((bytes, mime, name)) = files.into_iter().next() else {
+        return bad_request("audio is required".to_string()).into_response();
+    };
+    let filename = if name.is_empty() {
+        "audio".to_string()
+    } else {
+        name
+    };
+    let model_ref = generate_model_ref(&request);
+    match stark_core::generate::transcription(
+        &state.harness_root,
+        None,
+        model_ref.as_deref(),
+        None,
+        &bytes,
+        &filename,
+        &mime,
+        request.get("language").and_then(Value::as_str),
+        request.get("prompt").and_then(Value::as_str),
+    )
+    .await
+    {
+        Ok(result) => Json(json!({"data": result})).into_response(),
+        Err(error) => generate_error_response(&error),
+    }
+}
+
+async fn generate_video_handler(
+    State(state): State<ServerState>,
+    Json(request): Json<Value>,
+) -> Response {
+    let model_ref = generate_model_ref(&request);
+    match stark_core::generate::resolve_generate_model(
+        &state.harness_root,
+        None,
+        "video",
+        model_ref.as_deref(),
+        None,
+    ) {
+        Ok(_) => generate_error_response(&stark_core::generate::GenerateError::Unavailable {
+            message: "video generation has no Stark provider yet".to_string(),
+            service: Some("video".to_string()),
+        }),
+        Err(error) => generate_error_response(&error),
+    }
+}
+
+async fn generate_video_get_handler(Path(video_id): Path<String>) -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({
+            "_tag": "VideoNotFoundError",
+            "videoID": video_id,
+            "message": format!("No video job with ID {video_id}"),
+        })),
+    )
+        .into_response()
+}
+
+async fn generate_decisions_handler(
+    State(state): State<ServerState>,
+    Json(request): Json<Value>,
+) -> Response {
+    let Some(questions) = request.get("questions").and_then(Value::as_array).cloned() else {
+        return bad_request("questions are required".to_string()).into_response();
+    };
+    if questions.is_empty() {
+        return bad_request("questions must not be empty".to_string()).into_response();
+    }
+    let names: std::collections::HashSet<&str> = questions
+        .iter()
+        .filter_map(|q| q.get("name").and_then(Value::as_str))
+        .collect();
+    if names.len() != questions.len() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "_tag": "InvalidRequestError",
+                "message": "Decision question names must be unique",
+                "field": "questions",
+            })),
+        )
+            .into_response();
+    }
+    let input_parts: Vec<Value> = request
+        .get("input")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let model_ref = generate_model_ref(&request);
+    match stark_core::generate::decisions(
+        &state.harness_root,
+        None,
+        model_ref.as_deref(),
+        None,
+        &input_parts,
+        &questions,
+    )
+    .await
+    {
+        Ok(result) => Json(json!({"data": result})).into_response(),
+        Err(error) => generate_error_response(&error),
+    }
+}
+
 async fn schedules_handler(
     State(state): State<ServerState>,
     Query(query): Query<ScheduleQuery>,
@@ -16044,8 +16355,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
         // NIST P-256 base point as a fixed valid uncompressed key.
-        let phone_key =
-            "BGsX0fLhLEJH+Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT+NC4v4af5uO5+tKfA+eFivOM1drMV7Oy7ZAaDe/UfU=";
+        let phone_key = "BGsX0fLhLEJH+Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT+NC4v4af5uO5+tKfA+eFivOM1drMV7Oy7ZAaDe/UfU=";
         let device_id = "11111111-2222-3333-4444-555555555555";
         let future = chrono::Utc::now().timestamp_millis() + 3_600_000;
         let registered = push_device_register_handler(
@@ -16061,7 +16371,9 @@ mod tests {
         )
         .await;
         assert_eq!(registered.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(registered.into_body(), 1024 * 1024).await.unwrap();
+        let body = axum::body::to_bytes(registered.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
         let value: Value = serde_json::from_slice(&body).unwrap();
         let server_key = value["data"]["publicKey"].as_str().expect("server key");
         assert_eq!(server_key.len(), 88);
@@ -16083,7 +16395,9 @@ mod tests {
 
         // Info lists the device without callback URL or keys.
         let info = push_get_handler(State(state.clone())).await;
-        let body = axum::body::to_bytes(info.into_body(), 1024 * 1024).await.unwrap();
+        let body = axum::body::to_bytes(info.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
         let text = String::from_utf8_lossy(&body);
         assert!(text.contains(device_id), "{text}");
         assert!(!text.contains("callbackURL"), "{text}");
@@ -16097,19 +16411,13 @@ mod tests {
         )
         .await;
         assert_eq!(bell.status(), StatusCode::OK);
-        let settings = push_settings_handler(
-            State(state.clone()),
-            Json(json!({"paused": true})),
-        )
-        .await;
+        let settings =
+            push_settings_handler(State(state.clone()), Json(json!({"paused": true}))).await;
         assert_eq!(settings.status(), StatusCode::OK);
 
         // Remove device.
-        let removed = push_device_remove_handler(
-            State(state.clone()),
-            Path(device_id.to_string()),
-        )
-        .await;
+        let removed =
+            push_device_remove_handler(State(state.clone()), Path(device_id.to_string())).await;
         assert_eq!(removed.status(), StatusCode::NO_CONTENT);
     }
 

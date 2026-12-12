@@ -566,6 +566,23 @@ finished/failed (subagent-running suppression), permission/form
 batches, clears on answer/new prompt/view (>5s)/delete. Push
 `send` plugin hooks are not honored yet.
 
+## Generate
+
+`/api/experimental/generate/{text,image,transcription,decisions,
+video}` (plus legacy `/generate` = text) mirrors upstream:
+resolution is explicit model → `experimental.<kind>_generate`
+config preference → session provider's first of kind → active →
+any; typed errors (model-not-found 404, unsupported-kind 400,
+provider 502, unavailable 503). Image runs over the
+OpenAI-compatible images API (generations/edits, URL results
+downloaded inline); transcription over `/audio/transcriptions`;
+decisions over chat completions with probability validation.
+Tools: `generate_image` (foreground — divergence from upstream's
+background job + synthetic notice), `classify` (decision model
+with chat fallback), `generate_video` (registered only when a
+video-typed model exists; no Stark video provider kind yet, so
+routes resolve-then-fail typed and the tool is filtered out).
+
 ## Plugin RPC
 
 `POST /api/rpc/{rpcID}/{method}` with body `{input}` dispatches to

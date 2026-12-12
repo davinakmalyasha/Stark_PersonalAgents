@@ -962,6 +962,30 @@ pub struct ProviderSession<'a> {
     pub text_verbosity: Option<&'a str>,
 }
 
+fn mime_extension(mime: &str) -> &'static str {
+    match mime.to_ascii_lowercase().as_str() {
+        "image/png" => ".png",
+        "image/jpeg" => ".jpg",
+        "image/gif" => ".gif",
+        "image/webp" => ".webp",
+        _ => ".png",
+    }
+}
+
+fn sniff_image_mime(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(&[0x89, 0x50, 0x4e, 0x47]) {
+        "image/png"
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        "image/jpeg"
+    } else if bytes.starts_with(b"GIF8") {
+        "image/gif"
+    } else if bytes.len() >= 12 && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else {
+        "image/png"
+    }
+}
+
 fn models_url(base_url: &str) -> String {
     format!("{}/models", base_url.trim_end_matches('/'))
 }
@@ -1883,6 +1907,170 @@ impl Provider {
     /// Collect a non-tool stream into one text result. Memory extraction and
     /// consolidation never call tools, so a plain helper keeps those paths
     /// small and testable.
+    fn generate_endpoint(&self, suffix: &str) -> String {
+        format!("{}/{suffix}", self.config.base_url.trim_end_matches('/'))
+    }
+
+    fn generate_request(&self, url: &str) -> reqwest::RequestBuilder {
+        let mut request = self.client.post(url);
+        if !self.config.api_key.trim().is_empty() {
+            request = request.bearer_auth(&self.config.api_key);
+        }
+        request
+    }
+
+    async fn generate_response_json(
+        &self,
+        response: reqwest::Response,
+    ) -> Result<Value, ProviderError> {
+        let status = response.status().as_u16();
+        let body_text = response.text().await.unwrap_or_default();
+        if !(200..300).contains(&status) {
+            return Err(ProviderError::HttpStatus {
+                status,
+                body: body_text.chars().take(2000).collect(),
+                retry_after: None,
+            });
+        }
+        serde_json::from_str(&body_text)
+            .map_err(|error| ProviderError::Transport(format!("invalid provider JSON: {error}")))
+    }
+
+    /// Image generation/edit over the OpenAI-compatible images API
+    /// (`/images/generations` text-only, `/images/edits` multipart
+    /// with reference images). URLs in responses are downloaded so
+    /// callers always get inline bytes.
+    pub async fn generate_image_for(
+        &self,
+        model: &str,
+        prompt: &str,
+        images: &[(Vec<u8>, String, String)],
+        n: u32,
+        size: Option<&str>,
+    ) -> Result<Vec<(Vec<u8>, String)>, ProviderError> {
+        use base64::Engine as _;
+        let response = if images.is_empty() {
+            let mut body = json!({
+                "model": model,
+                "prompt": prompt,
+                "n": n.max(1),
+                "response_format": "b64_json",
+            });
+            if let Some(size) = size {
+                body["size"] = json!(size);
+            }
+            self.generate_request(&self.generate_endpoint("images/generations"))
+                .json(&body)
+                .send()
+                .await
+                .map_err(ProviderError::from)?
+        } else {
+            let mut form = reqwest::multipart::Form::new()
+                .text("model", model.to_string())
+                .text("prompt", prompt.to_string())
+                .text("n", n.max(1).to_string());
+            if let Some(size) = size {
+                form = form.text("size", size.to_string());
+            }
+            for (bytes, mime, name) in images {
+                let part = reqwest::multipart::Part::bytes(bytes.clone())
+                    .file_name(if name.is_empty() {
+                        format!("image{}", mime_extension(mime))
+                    } else {
+                        name.clone()
+                    })
+                    .mime_str(mime)
+                    .map_err(|error| ProviderError::Transport(error.to_string()))?;
+                form = form.part("image", part);
+            }
+            self.generate_request(&self.generate_endpoint("images/edits"))
+                .multipart(form)
+                .send()
+                .await
+                .map_err(ProviderError::from)?
+        };
+        let value = self.generate_response_json(response).await?;
+        let Some(data) = value.get("data").and_then(Value::as_array) else {
+            return Err(ProviderError::Transport(
+                "image provider response has no data array".to_string(),
+            ));
+        };
+        let mut out: Vec<(Vec<u8>, String)> = Vec::new();
+        for item in data {
+            if let Some(b64) = item.get("b64_json").and_then(Value::as_str) {
+                let compact: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(&compact)
+                    .map_err(|error| ProviderError::Transport(error.to_string()))?;
+                let mime = sniff_image_mime(&bytes).to_string();
+                out.push((bytes, mime));
+            } else if let Some(url) = item.get("url").and_then(Value::as_str) {
+                let bytes = self
+                    .client
+                    .get(url)
+                    .send()
+                    .await
+                    .map_err(ProviderError::from)?
+                    .bytes()
+                    .await
+                    .map_err(ProviderError::from)?
+                    .to_vec();
+                let mime = sniff_image_mime(&bytes).to_string();
+                out.push((bytes, mime));
+            }
+        }
+        if out.is_empty() {
+            return Err(ProviderError::Transport(
+                "image provider returned no images".to_string(),
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Speech-to-text over the OpenAI-compatible audio API
+    /// (`/audio/transcriptions`, multipart file upload).
+    pub async fn transcribe_for(
+        &self,
+        model: &str,
+        audio: &[u8],
+        filename: &str,
+        mime: &str,
+        language: Option<&str>,
+        prompt: Option<&str>,
+    ) -> Result<(String, Option<String>, Option<f64>), ProviderError> {
+        let part = reqwest::multipart::Part::bytes(audio.to_vec())
+            .file_name(filename.to_string())
+            .mime_str(mime)
+            .map_err(|error| ProviderError::Transport(error.to_string()))?;
+        let mut form = reqwest::multipart::Form::new()
+            .part("file", part)
+            .text("model", model.to_string());
+        if let Some(language) = language.filter(|value| !value.is_empty()) {
+            form = form.text("language", language.to_string());
+        }
+        if let Some(prompt) = prompt.filter(|value| !value.is_empty()) {
+            form = form.text("prompt", prompt.to_string());
+        }
+        let response = self
+            .generate_request(&self.generate_endpoint("audio/transcriptions"))
+            .multipart(form)
+            .send()
+            .await
+            .map_err(ProviderError::from)?;
+        let value = self.generate_response_json(response).await?;
+        let text = value
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let language = value
+            .get("language")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let duration = value.get("duration").and_then(Value::as_f64);
+        Ok((text, language, duration))
+    }
+
     pub async fn complete_text_for_session(
         &self,
         messages: &[ChatMessage],

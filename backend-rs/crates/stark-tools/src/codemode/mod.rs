@@ -107,6 +107,7 @@ pub fn tool_defs_for_context(ctx: &ToolContext) -> Vec<WorkerToolDef> {
             // MCP resource tools are likewise registered idempotent.
             idempotent: name == "read"
                 || name == "artifact_read"
+                || name == "classify"
                 || (name.starts_with("opencode.") && name.ends_with("_mcp_resource"))
                 || crate::mcp::tool_idempotent_global(name),
         });

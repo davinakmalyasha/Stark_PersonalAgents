@@ -7351,6 +7351,30 @@ async fn session_command_handler(
             .and_then(Value::as_str)
             .unwrap_or_default(),
     );
+    // Built-in commands (upstream `opencode.command`): /init and
+    // /review prompt templates with ${path} = workspace directory
+    // and upstream append semantics for $ARGUMENTS.
+    if name == "init" || name == "review" {
+        let template = if name == "init" {
+            include_str!("command_templates/initialize.txt")
+        } else {
+            include_str!("command_templates/review.txt")
+        };
+        let text = request.get("text").and_then(Value::as_str).unwrap_or("").trim();
+        let rendered = template.replace("${path}", &workspace.to_string_lossy());
+        let rendered = if rendered.contains("$ARGUMENTS") {
+            rendered.replace("$ARGUMENTS", text)
+        } else if text.is_empty() {
+            rendered.clone()
+        } else {
+            format!("{rendered}\n\n{text}")
+        };
+        let delivery = session_delivery(&request);
+        return match admit_chat_input(&state, &session_id, None, delivery, &rendered).await {
+            Ok(_) => StatusCode::NO_CONTENT.into_response(),
+            Err(error) => bad_request(error).into_response(),
+        };
+    }
     // MCP prompt commands (`<server>:<prompt>`, sanitized — upstream
     // command plugin): required-arg validation, then prompts/get
     // rendered to a prompt delivery.
@@ -14398,6 +14422,23 @@ mod tests {
         )
         .await;
         assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+
+        // Built-in /init template: ${path} substituted, $ARGUMENTS replaced.
+        let init = session_command_handler(
+            State(state.clone()),
+            Path("ses-tier2".to_string()),
+            Json(json!({"name": "init", "text": "focus on tests"})),
+        )
+        .await;
+        assert_eq!(init.status(), StatusCode::NO_CONTENT);
+        let inputs = state.store.list_inputs("ses-tier2").await.unwrap();
+        let rendered = inputs
+            .iter()
+            .map(|row| row.body.clone())
+            .find(|body| body.contains("Create or update `AGENTS.md`"))
+            .expect("init prompt admitted");
+        assert!(!rendered.contains("${path}"), "{rendered}");
+        assert!(rendered.contains("focus on tests"), "{rendered}");
 
         // Background endpoint accepts without a running job.
         let backgrounded =

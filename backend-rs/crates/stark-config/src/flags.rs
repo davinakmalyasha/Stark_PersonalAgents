@@ -23,14 +23,19 @@ use std::collections::BTreeMap;
 /// Upstream `ConfigFlag.wildcard`: enables every flag except opt-in-only.
 pub const WILDCARD: &str = "all";
 
-/// Upstream `ConfigFlag.registry` keys, in registry order.
+/// Upstream `ConfigFlag.registry` keys, in registry order, plus two
+/// Stark extensions (`mcp_skills`, `google_ai_plan`) kept at their
+/// historical positions.
 pub const REGISTRY: &[&str] = &[
     "todo",
     "media_blob",
     "artifacts",
     "console_watches",
+    "model_promotions",
+    "model_speeds",
     "full_codemode",
     "codemode_repl",
+    "codemode_shell_timeout",
     "codemode_agents",
     "machines",
     "home_memory",
@@ -38,16 +43,33 @@ pub const REGISTRY: &[&str] = &[
     "opencode_api",
     "mcp_skills",
     "compaction_jobs",
+    "session_tools",
     "sqlite_fts",
     "google_ai_plan",
+    "portkey",
+    "kong",
     "browser_stream_tunnel",
     "rich_media",
+    "mcp_apps",
+    "sidebar_multi_select",
+    "env_secrets",
+];
+
+/// Upstream `ConfigFlag.ui`: flags reported to clients so they can
+/// adapt their UI.
+pub const UI_FLAGS: &[&str] = &[
+    "full_codemode",
+    "mcp_apps",
+    "env_secrets",
+    "sidebar_multi_select",
 ];
 
 /// Flags that skip both wildcards and default off on every channel.
-pub const OPT_IN_ONLY: &[&str] = &["todo"];
+pub const OPT_IN_ONLY: &[&str] = &["todo", "env_secrets", "model_speeds"];
 
-/// Flags that stay off outside local/dev builds, whatever overrides say.
+/// Flags that stay off outside local/dev builds, whatever overrides
+/// say. Upstream is `{opencode_api}`; `google_ai_plan` is a Stark
+/// extension kept local-only by the same rule.
 pub const LOCAL_ONLY: &[&str] = &["opencode_api", "google_ai_plan"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -225,6 +247,36 @@ mod tests {
         assert_eq!(state(&map, "google_ai_plan"), (false, Source::Default));
         let map = resolve(Some("opencode_api"), &BTreeMap::new(), "dev");
         assert_eq!(state(&map, "opencode_api"), (true, Source::Env));
+    }
+
+    #[test]
+    fn registry_matches_upstream_plus_stark_extensions() {
+        // 24 upstream keys + mcp_skills + google_ai_plan.
+        assert_eq!(REGISTRY.len(), 26);
+        for key in [
+            "model_promotions",
+            "model_speeds",
+            "codemode_shell_timeout",
+            "session_tools",
+            "portkey",
+            "kong",
+            "mcp_apps",
+            "sidebar_multi_select",
+            "env_secrets",
+        ] {
+            assert!(REGISTRY.contains(&key), "missing {key}");
+        }
+        // Opt-in-only keys skip the wildcard in every channel.
+        let map = resolve(Some("all"), &BTreeMap::new(), "local");
+        assert_eq!(state(&map, "env_secrets"), (false, Source::Default));
+        assert_eq!(state(&map, "model_speeds"), (false, Source::Default));
+        let map = resolve(Some("env_secrets,model_speeds"), &BTreeMap::new(), "release");
+        assert_eq!(state(&map, "env_secrets"), (true, Source::Env));
+        assert_eq!(state(&map, "model_speeds"), (true, Source::Env));
+        // New default-on keys follow the channel.
+        let map = resolve(None, &BTreeMap::new(), "dev");
+        assert_eq!(state(&map, "mcp_apps"), (true, Source::Default));
+        assert_eq!(state(&map, "session_tools"), (true, Source::Default));
     }
 
     #[test]

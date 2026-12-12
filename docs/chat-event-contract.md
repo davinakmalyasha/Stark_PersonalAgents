@@ -385,6 +385,15 @@ command route with upstream required-argument validation and
 `prompts/get` text extraction (embedded text resources included,
 binary/media excluded).
 
+Elicitation advertises form + URL capabilities: form asks one
+broker question per schema property (enum/boolean become options,
+answers typed back per property type; unanswered cancels), URL
+mode asks for confirmation after the user completes the external
+flow (rmcp has no completion-notification channel — documented
+divergence). Negotiated initialize `instructions` are captured at
+install and preferred over config-file instructions;
+`serverInfo.title` rides the status snapshot.
+
 ## Internal plugins
 
 Stark ports upstream internal plugins as compiled Rust built-ins

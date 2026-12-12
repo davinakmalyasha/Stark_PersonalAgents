@@ -94,6 +94,39 @@ pub fn mcp_instruction_summaries(
     allowed: Option<&[String]>,
     codemode: bool,
 ) -> Vec<(String, String, bool)> {
+    let live = live_instructions_from_global();
+    mcp_instruction_summaries_with_live(root, allowed, codemode, &live)
+}
+
+/// Negotiated initialize instructions per server from the global
+/// manager (empty when no manager has been initialized).
+fn live_instructions_from_global() -> BTreeMap<String, String> {
+    let Some(manager) = McpManager::global() else {
+        return BTreeMap::new();
+    };
+    let Ok(servers) = manager.servers.read() else {
+        return BTreeMap::new();
+    };
+    servers
+        .iter()
+        .filter_map(|(name, server)| {
+            server
+                .server_instructions
+                .read()
+                .ok()
+                .map(|guard| guard.clone())
+                .filter(|text| !text.trim().is_empty())
+                .map(|text| (name.clone(), text))
+        })
+        .collect()
+}
+
+fn mcp_instruction_summaries_with_live(
+    root: &Path,
+    allowed: Option<&[String]>,
+    codemode: bool,
+    live_map: &BTreeMap<String, String>,
+) -> Vec<(String, String, bool)> {
     let path = root.join(".deep_agents").join("mcp_servers.json");
     let Ok(raw) = std::fs::read_to_string(path) else {
         return Vec::new();
@@ -110,7 +143,10 @@ pub fn mcp_instruction_summaries(
         {
             continue;
         }
-        let instructions = server.instructions.trim().to_string();
+        // Negotiated initialize instructions win over config text
+        // (upstream captures both, live first).
+        let live = live_map.get(name).cloned();
+        let instructions = live.unwrap_or_else(|| server.instructions.trim().to_string());
         if instructions.is_empty() {
             continue;
         }
@@ -152,6 +188,11 @@ struct McpServer {
     templates: RwLock<Vec<Value>>,
     /// Prompt definitions shaped `{server,name,description?,arguments:[{name,description?,required}]}`.
     prompts: RwLock<Vec<Value>>,
+    /// Negotiated server `instructions` (initialize result), preferred
+    /// over the config-file text when present.
+    server_instructions: RwLock<String>,
+    /// Negotiated server title (`serverInfo.title`, else name).
+    server_title: RwLock<String>,
     resources_changed: Arc<AtomicBool>,
     prompts_changed: Arc<AtomicBool>,
     session: Mutex<Option<RmcpSession>>,
@@ -188,6 +229,8 @@ impl McpServer {
             resources: RwLock::new(Vec::new()),
             templates: RwLock::new(Vec::new()),
             prompts: RwLock::new(Vec::new()),
+            server_instructions: RwLock::new(String::new()),
+            server_title: RwLock::new(String::new()),
             resources_changed: Arc::new(AtomicBool::new(false)),
             prompts_changed: Arc::new(AtomicBool::new(false)),
             session: Mutex::new(None),
@@ -253,9 +296,156 @@ struct ElicitBridge {
     interactive: bool,
 }
 
-/// rmcp client handler: advertises our identity + form elicitation, and
-/// records catalog invalidations. Stateless besides shared flags; all Stark
-/// policy lives above.
+/// One broker question per requested-schema property (upstream builds
+/// one form field per property): enum/boolean fields become options,
+/// free fields take custom text.
+fn elicitation_questions(schema: &Value, message: &str, bridge: &ElicitBridge) -> Vec<Value> {
+    let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let required: Vec<&str> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    properties
+        .iter()
+        .map(|(key, property)| {
+            let label = property
+                .get("title")
+                .or_else(|| property.get("description"))
+                .and_then(Value::as_str)
+                .filter(|text| !text.trim().is_empty())
+                .unwrap_or(key.as_str())
+                .to_string();
+            let mut question = json!({
+                "id": key,
+                "question": label,
+                "header": bridge.server,
+                "detail": format!("{message}\n{} for '{}'.", if required.contains(&key.as_str()) { "Required:" } else { "Optional:" }, bridge.tool),
+            });
+            if let Some(options) = elicitation_options(property) {
+                question["options"] = Value::Array(
+                    options
+                        .iter()
+                        .map(|value| Value::String(elicitation_display(value)))
+                        .collect(),
+                );
+            }
+            question
+        })
+        .collect()
+}
+
+/// Enum values from `enum`, `const`, or single-value anyOf/oneOf branches.
+fn elicitation_options(property: &Value) -> Option<Vec<Value>> {
+    if let Some(values) = property.get("enum").and_then(Value::as_array) {
+        return Some(values.clone());
+    }
+    if let Some(value) = property.get("const") {
+        return Some(vec![value.clone()]);
+    }
+    for combinator in ["anyOf", "oneOf"] {
+        if let Some(branches) = property.get(combinator).and_then(Value::as_array) {
+            let mut values = Vec::new();
+            for branch in branches {
+                if let Some(value) = branch.get("const") {
+                    values.push(value.clone());
+                } else if let Some(enum_values) = branch.get("enum").and_then(Value::as_array) {
+                    values.extend(enum_values.iter().cloned());
+                } else if branch.get("type").and_then(Value::as_str) == Some("boolean") {
+                    values.push(json!(true));
+                    values.push(json!(false));
+                }
+            }
+            if !values.is_empty() {
+                return Some(values);
+            }
+        }
+    }
+    if property.get("type").and_then(Value::as_str) == Some("boolean") {
+        return Some(vec![json!(true), json!(false)]);
+    }
+    None
+}
+
+fn elicitation_display(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Bool(flag) => flag.to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Converts broker answers back into typed elicitation content:
+/// selected option text maps to the matching enum value; custom text
+/// is parsed per the property type (integer/number/boolean/JSON).
+fn elicitation_values(answers: &[Value], schema: &Value) -> serde_json::Map<String, Value> {
+    let mut values = serde_json::Map::new();
+    let properties = schema.get("properties").and_then(Value::as_object);
+    for answer in answers {
+        let Some(key) = answer.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let property = properties.and_then(|props| props.get(key));
+        let selected = answer
+            .get("selected")
+            .and_then(Value::as_array)
+            .and_then(|items| items.first())
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let custom = answer
+            .get("custom")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string);
+        let value = if let Some(selected) = selected {
+            match property.and_then(elicitation_options) {
+                Some(options) => options
+                    .iter()
+                    .find(|option| elicitation_display(option) == selected)
+                    .cloned()
+                    .unwrap_or_else(|| Value::String(selected)),
+                None => Value::String(selected),
+            }
+        } else if let Some(custom) = custom {
+            elicitation_parse_typed(&custom, property)
+        } else {
+            continue;
+        };
+        values.insert(key.to_string(), value);
+    }
+    values
+}
+
+fn elicitation_parse_typed(text: &str, property: Option<&Value>) -> Value {
+    match property.and_then(|p| p.get("type")).and_then(Value::as_str) {
+        Some("integer") => text
+            .parse::<i64>()
+            .map(Value::from)
+            .unwrap_or_else(|_| Value::String(text.to_string())),
+        Some("number") => text
+            .parse::<f64>()
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+            .map(Value::Number)
+            .unwrap_or_else(|| Value::String(text.to_string())),
+        Some("boolean") => match text.to_ascii_lowercase().as_str() {
+            "true" | "yes" => Value::Bool(true),
+            "false" | "no" => Value::Bool(false),
+            _ => Value::String(text.to_string()),
+        },
+        Some("array" | "object") => {
+            serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_string()))
+        }
+        _ => Value::String(text.to_string()),
+    }
+}
+
+/// rmcp client handler: advertises our identity + form/url elicitation,
+/// and records catalog invalidations. Stateless besides shared flags;
+/// all Stark policy lives above.
 #[derive(Clone)]
 struct StarkMcpHandler {
     changed: Arc<AtomicBool>,
@@ -269,7 +459,8 @@ impl rmcp::ClientHandler for StarkMcpHandler {
         let mut capabilities = rmcp::model::ClientCapabilities::builder();
         capabilities.elicitation = Some(
             rmcp::model::ElicitationCapability::new()
-                .with_form(rmcp::model::FormElicitationCapability::new()),
+                .with_form(rmcp::model::FormElicitationCapability::new())
+                .with_url(rmcp::model::UrlElicitationCapability::new()),
         );
         rmcp::model::ClientConfig::new(
             capabilities.build(),
@@ -315,30 +506,60 @@ impl rmcp::ClientHandler for StarkMcpHandler {
                 rmcp::model::ElicitationAction::Decline,
             ));
         };
+        // Subagents run non-interactively: decline immediately instead
+        // of blocking on a question nobody answers (documented
+        // divergence from upstream's session forms).
+        if !bridge.interactive {
+            return Ok(rmcp::model::ElicitResult::new(
+                rmcp::model::ElicitationAction::Decline,
+            ));
+        }
         match request {
             FormElicitationParams {
                 message,
                 requested_schema,
                 ..
             } => {
-                if !bridge.interactive {
-                    // Subagents run non-interactively: decline immediately
-                    // instead of blocking on a question nobody answers.
-                    return Ok(rmcp::model::ElicitResult::new(
-                        rmcp::model::ElicitationAction::Decline,
-                    ));
-                }
                 let schema =
                     serde_json::to_value(&requested_schema).unwrap_or(serde_json::Value::Null);
+                let questions = elicitation_questions(&schema, &message, &bridge);
+                if questions.is_empty() {
+                    return Ok(rmcp::model::ElicitResult::new(
+                        rmcp::model::ElicitationAction::Accept,
+                    )
+                    .with_content(Value::Object(serde_json::Map::new())));
+                }
+                let answers = match bridge.broker.ask(&bridge.chat_id, questions, 180).await {
+                    Ok(answers) => answers,
+                    // Unanswered (timeout/cancel): cancel, like upstream's
+                    // unanswered form state.
+                    Err(_) => {
+                        return Ok(rmcp::model::ElicitResult::new(
+                            rmcp::model::ElicitationAction::Cancel,
+                        ));
+                    }
+                };
+                let values = elicitation_values(&answers, &schema);
+                Ok(
+                    rmcp::model::ElicitResult::new(rmcp::model::ElicitationAction::Accept)
+                        .with_content(Value::Object(values)),
+                )
+            }
+            UrlElicitationParams { message, url, .. } => {
+                // URL mode (upstream external form field): the user
+                // completes the flow at the URL, then confirms here.
+                // rmcp's client handler has no completion-notification
+                // channel, so confirmation settles the elicitation
+                // (documented divergence).
                 let question = json!({
-                    "id": "mcp-elicit",
+                    "id": "mcp-elicit-url",
                     "question": message,
-                    "header": "Input needed",
+                    "header": format!("{} is requesting input", bridge.server),
                     "detail": format!(
-                        "MCP server '{}' needs input for '{}'. Reply with a `values` object matching the schema.",
-                        bridge.server, bridge.tool
+                        "Open this URL from MCP server '{}' to continue, then choose Done:\n{}",
+                        bridge.server, url
                     ),
-                    "schema": schema,
+                    "options": ["Done", "Cancel"],
                 });
                 let answers = match bridge
                     .broker
@@ -346,30 +567,30 @@ impl rmcp::ClientHandler for StarkMcpHandler {
                     .await
                 {
                     Ok(answers) => answers,
-                    // Timeout or cancellation: decline so the tool call can
-                    // proceed without input instead of failing.
                     Err(_) => {
                         return Ok(rmcp::model::ElicitResult::new(
-                            rmcp::model::ElicitationAction::Decline,
+                            rmcp::model::ElicitationAction::Cancel,
                         ));
                     }
                 };
-                let values = answers.iter().find_map(|answer| {
-                    let values = answer.get("values")?;
-                    values.is_object().then(|| values.clone())
+                let done = answers.iter().any(|answer| {
+                    answer
+                        .get("selected")
+                        .and_then(Value::as_array)
+                        .is_some_and(|selected| {
+                            selected.iter().any(|value| {
+                                value
+                                    .as_str()
+                                    .is_some_and(|v| v.eq_ignore_ascii_case("done"))
+                            })
+                        })
                 });
-                match values {
-                    Some(values) => Ok(rmcp::model::ElicitResult::new(
-                        rmcp::model::ElicitationAction::Accept,
-                    )
-                    .with_content(values)),
-                    None => Ok(rmcp::model::ElicitResult::new(
-                        rmcp::model::ElicitationAction::Decline,
-                    )),
-                }
+                Ok(rmcp::model::ElicitResult::new(if done {
+                    rmcp::model::ElicitationAction::Accept
+                } else {
+                    rmcp::model::ElicitationAction::Cancel
+                }))
             }
-            // URL mode needs a browser handoff the agent loop does not have;
-            // decline so the server falls back instead of hanging.
             _ => Ok(rmcp::model::ElicitResult::new(
                 rmcp::model::ElicitationAction::Decline,
             )),
@@ -520,6 +741,26 @@ async fn connect_session(
 /// bump the revision only when the name set changed. Shared by initial
 /// connect and the OAuth authorize path.
 async fn install_session(server: &Arc<McpServer>, session: RmcpSession) -> Result<bool, String> {
+    if let Some(info) = session.service.peer_info() {
+        if let Some(instructions) = &info.instructions
+            && let Ok(mut guard) = server.server_instructions.write()
+        {
+            *guard = instructions.clone();
+        }
+        let title = info
+            .server_info
+            .as_ref()
+            .map(|implementation| {
+                implementation
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| implementation.name.clone())
+            })
+            .unwrap_or_else(|| server.name.clone());
+        if let Ok(mut guard) = server.server_title.write() {
+            *guard = title;
+        }
+    }
     let tools = list_all_tools(&session.service).await?;
     let (resources, templates, prompts) = list_catalogs(&server.name, &session.service).await;
     if let Ok(mut guard) = server.resources.write() {
@@ -1340,6 +1581,13 @@ impl McpManager {
             .map(|server| {
                 json!({
                     "name": server.name,
+                    "title": server
+                        .server_title
+                        .read()
+                        .ok()
+                        .map(|guard| guard.clone())
+                        .filter(|title| !title.is_empty())
+                        .unwrap_or_else(|| server.name.clone()),
                     "status": server.status(),
                     "transport": if server.config.url.is_empty() { "stdio" } else { "http" },
                     "error": server.error.read().map(|value| value.clone()).unwrap_or_default(),
@@ -1382,6 +1630,25 @@ impl McpManager {
             "resources": server.resources.read().map(|g| g.clone()).unwrap_or_default(),
             "templates": server.templates.read().map(|g| g.clone()).unwrap_or_default(),
         }))
+    }
+
+    /// Negotiated initialize instructions per server (live).
+    pub fn live_instructions(&self) -> BTreeMap<String, String> {
+        let Ok(servers) = self.servers.read() else {
+            return BTreeMap::new();
+        };
+        servers
+            .iter()
+            .filter_map(|(name, server)| {
+                server
+                    .server_instructions
+                    .read()
+                    .ok()
+                    .map(|guard| guard.clone())
+                    .filter(|text| !text.trim().is_empty())
+                    .map(|text| (name.clone(), text))
+            })
+            .collect()
     }
 
     /// All cached prompt definitions across connected servers.
@@ -2602,7 +2869,8 @@ rl.on('line', (line) => {
     result = {
       protocolVersion: '2025-06-18',
       capabilities: {},
-      serverInfo: { name: 'fake', version: '1' },
+      serverInfo: { name: 'fake', title: 'Fake MCP', version: '1' },
+      instructions: 'Live instructions from the server.',
     };
   } else if (method === 'tools/list') {
     result = {
@@ -2734,6 +3002,13 @@ rl.on('line', (line) => {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        // Negotiated title/instructions captured at install.
+        let snapshot = manager.status_snapshot();
+        assert_eq!(snapshot[0]["title"], "Fake MCP");
+        let live_map = manager.live_instructions();
+        let summaries = mcp_instruction_summaries_with_live(dir.path(), None, false, &live_map);
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].1, "Live instructions from the server.");
         assert_eq!(catalog["resources"][0]["server"], "fake");
         assert_eq!(catalog["resources"][0]["uri"], "docs://guide");
         assert_eq!(catalog["resources"][0]["mimeType"], "text/plain");
@@ -2802,7 +3077,8 @@ rl.on('line', (line) => {
     result = {
       protocolVersion: '2025-06-18',
       capabilities: {},
-      serverInfo: { name: 'fake', version: '1' },
+      serverInfo: { name: 'fake', title: 'Fake MCP', version: '1' },
+      instructions: 'Live instructions from the server.',
     };
   } else if (method === 'tools/list') {
     result = {
@@ -2894,7 +3170,8 @@ rl.on('line', (line) => {
     result = {
       protocolVersion: '2025-06-18',
       capabilities: {},
-      serverInfo: { name: 'fake', version: '1' },
+      serverInfo: { name: 'fake', title: 'Fake MCP', version: '1' },
+      instructions: 'Live instructions from the server.',
     };
   } else if (method === 'tools/list') {
     const tools = [{
@@ -2982,7 +3259,8 @@ rl.on('line', (line) => {
     result = {
       protocolVersion: '2025-06-18',
       capabilities: {},
-      serverInfo: { name: 'fake', version: '1' },
+      serverInfo: { name: 'fake', title: 'Fake MCP', version: '1' },
+      instructions: 'Live instructions from the server.',
     };
   } else if (method === 'tools/list') {
     result = {
@@ -3074,7 +3352,7 @@ rl.on('line', (line) => {
                     .and_then(Value::as_array)
                     .is_some_and(|questions| {
                         questions.iter().any(|question| {
-                            question.get("id").and_then(Value::as_str) == Some("mcp-elicit")
+                            question.get("id").and_then(Value::as_str) == Some("name")
                         })
                     });
                 if is_elicit {
@@ -3086,10 +3364,7 @@ rl.on('line', (line) => {
                 }
             }
             if let Some(batch_id) = target {
-                assert!(broker.answer(
-                    &batch_id,
-                    vec![json!({"id": "mcp-elicit", "values": {"name": "Ada"}})]
-                ));
+                assert!(broker.answer(&batch_id, vec![json!({"id": "name", "custom": "Ada"})]));
                 answered = true;
                 break;
             }

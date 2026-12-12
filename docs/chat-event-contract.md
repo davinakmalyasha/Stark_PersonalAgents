@@ -494,6 +494,19 @@ Configured `oauth.client_id/client_secret/scope/callback_port/
 redirect_uri` are honored; `auth_server_metadata_url` is not yet
 consumed by rmcp's discovery (documented divergence).
 
+## Spaces
+
+`/api/experimental/space/{write,sync,subscribe,unsubscribe,reset}`
+mirror upstream semantics: revisioned rows with tombstones
+(10k purge retention + floor), epoch cursors
+(`epoch.revision[.head]`), 500-row sync/subscribe batches,
+snapshot vs delta pages, `experimental.space.resync` when a
+catch-up does not fit or the cursor is unusable. Stream mapping
+divergence: upstream subscribes a global `/api/event` stream by
+id; Stark subscribes the per-chat SSE stream by chat id (also
+announced as `stream_id` on `server.connected`), with space
+events delivered on that chat's event feed.
+
 ## Plugin RPC
 
 `POST /api/rpc/{rpcID}/{method}` with body `{input}` dispatches to

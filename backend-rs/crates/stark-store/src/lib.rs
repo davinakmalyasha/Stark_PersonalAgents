@@ -20,6 +20,7 @@ pub mod rollout;
 mod schedules;
 mod session_search;
 pub mod shells;
+pub mod spaces;
 mod workspaces;
 pub use agents::{AgentRecord, AgentStore};
 pub use blob_store::{

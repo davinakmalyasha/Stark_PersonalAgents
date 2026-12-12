@@ -703,15 +703,10 @@ mod tests {
         std::fs::create_dir_all(wk.parent().unwrap()).unwrap();
         std::fs::write(&wk, seeded.to_string()).unwrap();
 
-        let attempt = begin_command_attempt(
-            &store,
-            dir.path(),
-            "https://example.invalid",
-            "login",
-            None,
-        )
-        .await
-        .unwrap();
+        let attempt =
+            begin_command_attempt(&store, dir.path(), "https://example.invalid", "login", None)
+                .await
+                .unwrap();
         let attempt_id = attempt["attemptID"].as_str().unwrap().to_string();
         let mut status = Value::Null;
         for _ in 0..100 {

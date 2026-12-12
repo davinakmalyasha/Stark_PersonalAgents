@@ -54,6 +54,7 @@ mod pairing;
 mod pty_daemon;
 mod schedule_runner;
 mod screen_routes;
+mod space_store;
 mod voice;
 use durable_agents::agent_loop;
 use group_runner::group_loop;
@@ -170,6 +171,8 @@ struct ServerState {
     ui_state_path: PathBuf,
     harness_root: PathBuf,
     voice: Option<Arc<voice::VoiceRuntime>>,
+    /// Revisioned KV spaces (upstream SpaceStore; streams keyed by chat id).
+    spaces: Arc<space_store::SpaceStore>,
 }
 
 #[derive(Clone)]
@@ -721,7 +724,9 @@ async fn main() -> anyhow::Result<()> {
             .join(".deep_agents")
             .join("command_ledger.json"),
     );
+    let spaces = space_store::SpaceStore::new(store.clone()).await;
     let state = ServerState {
+        spaces,
         store,
         provider,
         config: config.clone(),
@@ -951,6 +956,17 @@ async fn main() -> anyhow::Result<()> {
                 .delete(session_instruction_entry_remove_handler),
         )
         .route("/api/rpc/{rpc_id}/{method}", post(rpc_call_handler))
+        .route("/api/experimental/space/write", post(space_write_handler))
+        .route("/api/experimental/space/sync", post(space_sync_handler))
+        .route(
+            "/api/experimental/space/subscribe",
+            post(space_subscribe_handler),
+        )
+        .route(
+            "/api/experimental/space/unsubscribe",
+            post(space_unsubscribe_handler),
+        )
+        .route("/api/experimental/space/reset", post(space_reset_handler))
         .route(
             "/api/experimental/blob",
             get(blob_list_handler)
@@ -3145,6 +3161,9 @@ struct EventFeedQuery {
 fn connected_event(chat_id: &str, running: bool, seq: u64, run_id: Option<&str>) -> Value {
     let mut data = json!({
         "chat_id": chat_id,
+        // Spaces subscribe addresses streams by this id (upstream reads
+        // it from server.connected on the global event stream).
+        "stream_id": chat_id,
         "running": running,
         "seq": seq,
     });
@@ -3175,12 +3194,16 @@ async fn chat_events_handler(
     let seq = latest_seq(&state.harness_root, &chat_id);
     let connected = opencode_frame(connected_event(&chat_id, running, seq, run_id.as_deref()));
     let receiver = attached.map(|attachment| attachment.receiver).or(child);
-    let stream: SseStream = if let Some(receiver) = receiver {
-        let live = live_opencode_stream(receiver, parse_types(query.types.as_deref()));
-        Box::pin(stream::iter(vec![Ok(connected)]).chain(live))
-    } else {
-        Box::pin(stream::iter(vec![Ok(connected)]))
-    };
+    // Spaces stream (keyed by chat id): attach before streaming so a
+    // subscribe right after server.connected finds the stream.
+    let (space_rx, space_guard) = state.spaces.attach(&chat_id);
+    let live = live_opencode_stream(
+        receiver,
+        space_rx,
+        space_guard,
+        parse_types(query.types.as_deref()),
+    );
+    let stream: SseStream = Box::pin(stream::iter(vec![Ok(connected)]).chain(live));
     opencode_sse_response(stream)
 }
 
@@ -3194,41 +3217,76 @@ fn is_lifecycle_event(event: &str) -> bool {
 }
 
 fn live_opencode_stream(
-    receiver: broadcast::Receiver<ServerEvent>,
+    receiver: Option<broadcast::Receiver<ServerEvent>>,
+    space_rx: broadcast::Receiver<ServerEvent>,
+    _space_guard: space_store::SpaceStreamGuard,
     types: Option<Arc<HashSet<String>>>,
 ) -> SseStream {
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(SSE_SUBSCRIBER_CAPACITY);
     tokio::spawn(async move {
+        // The guard unregisters the space stream when this task ends
+        // (client disconnect closes `tx`; a closed run broadcast ends
+        // the merged stream as before).
+        let _guard = _space_guard;
         let mut receiver = receiver;
+        let mut space_rx = Some(space_rx);
         loop {
+            enum Src {
+                Run(Result<ServerEvent, broadcast::error::RecvError>),
+                Space(Result<ServerEvent, broadcast::error::RecvError>),
+            }
             let received = tokio::select! {
                 _ = tx.closed() => break,
-                received = receiver.recv() => received,
+                r = async {
+                    match receiver.as_mut() {
+                        Some(r) => r.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => Src::Run(r),
+                s = async {
+                    match space_rx.as_mut() {
+                        Some(r) => r.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => Src::Space(s),
             };
-            match received {
-                Ok(event) => {
-                    if let Some(types) = &types
-                        && !types.contains(&event.event)
-                        && !is_lifecycle_event(&event.event)
-                    {
-                        continue;
-                    }
-                    if tx
-                        .try_send(Ok(opencode_frame(opencode_event_value(event))))
-                        .is_err()
-                    {
-                        tracing::warn!(
-                            capacity = SSE_SUBSCRIBER_CAPACITY,
-                            "live SSE subscriber overflow; closing stream"
-                        );
-                        break;
-                    }
-                }
-                Err(broadcast::error::RecvError::Lagged(missed)) => {
+            let event = match received {
+                Src::Run(Ok(event)) | Src::Space(Ok(event)) => event,
+                Src::Run(Err(broadcast::error::RecvError::Lagged(missed)))
+                | Src::Space(Err(broadcast::error::RecvError::Lagged(missed))) => {
                     tracing::warn!(missed, "live SSE subscriber lagged; closing stream");
                     break;
                 }
-                Err(broadcast::error::RecvError::Closed) => break,
+                Src::Run(Err(broadcast::error::RecvError::Closed)) => {
+                    receiver = None;
+                    if space_rx.is_none() {
+                        break;
+                    }
+                    continue;
+                }
+                Src::Space(Err(broadcast::error::RecvError::Closed)) => {
+                    space_rx = None;
+                    if receiver.is_none() {
+                        break;
+                    }
+                    continue;
+                }
+            };
+            if let Some(types) = &types
+                && !types.contains(&event.event)
+                && !is_lifecycle_event(&event.event)
+            {
+                continue;
+            }
+            if tx
+                .try_send(Ok(opencode_frame(opencode_event_value(event))))
+                .is_err()
+            {
+                tracing::warn!(
+                    capacity = SSE_SUBSCRIBER_CAPACITY,
+                    "live SSE subscriber overflow; closing stream"
+                );
+                break;
             }
         }
     });
@@ -7081,6 +7139,190 @@ async fn blob_remove_handler(
 // compact/command/skill/synthetic/shell/background + instruction
 // entries. Delivery reuse: admit_chat_input (steer/queue inbox) and
 // enqueue_follow_up (typed kinds) from the follow-up machinery.
+
+// ---------------------------------------------------------------------------
+// Spaces (upstream experimental.space.*): revisioned KV sync. Stream
+// ids are chat ids (Stark's per-chat SSE); see space_store.rs.
+
+fn space_invalid(message: &str, field: &str) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({"_tag": "InvalidRequestError", "message": message, "field": field})),
+    )
+        .into_response()
+}
+
+fn valid_space_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+fn valid_space_key(key: &str) -> bool {
+    !key.is_empty() && key.chars().count() <= 1024
+}
+
+fn repeated_space(names: &[String]) -> bool {
+    let unique: std::collections::HashSet<&String> = names.iter().collect();
+    unique.len() != names.len()
+}
+
+async fn space_write_handler(
+    State(state): State<ServerState>,
+    Json(request): Json<Value>,
+) -> Response {
+    let Some(changes) = request.get("changes").and_then(Value::as_array) else {
+        return space_invalid("changes are required", "changes");
+    };
+    if changes.is_empty() || changes.len() > 1024 {
+        return space_invalid("changes must contain 1 to 1024 entries", "changes");
+    }
+    let mut total_bytes = 0usize;
+    let mut parsed: Vec<(String, String, Option<String>)> = Vec::new();
+    for change in changes {
+        let space = change.get("space").and_then(Value::as_str).unwrap_or("");
+        let key = change.get("key").and_then(Value::as_str).unwrap_or("");
+        if !valid_space_name(space) {
+            return space_invalid("invalid space name", "changes");
+        }
+        if !valid_space_key(key) {
+            return space_invalid("invalid space key", "changes");
+        }
+        let value = match change.get("value") {
+            Some(Value::Null) | None => None,
+            Some(Value::String(text)) => {
+                total_bytes += text.len();
+                Some(text.clone())
+            }
+            Some(_) => return space_invalid("change value must be a string or null", "changes"),
+        };
+        parsed.push((space.to_string(), key.to_string(), value));
+    }
+    if total_bytes > 1024 * 1024 {
+        return space_invalid("Values exceed 1 MiB of UTF-8 in total", "changes");
+    }
+    match state.spaces.write(&parsed).await {
+        Ok(spaces) => Json(json!({"spaces": spaces})).into_response(),
+        Err(error) => bad_request(error).into_response(),
+    }
+}
+
+async fn space_sync_handler(
+    State(state): State<ServerState>,
+    Json(request): Json<Value>,
+) -> Response {
+    let Some(spaces) = request.get("spaces").and_then(Value::as_array) else {
+        return space_invalid("spaces are required", "spaces");
+    };
+    if spaces.is_empty() || spaces.len() > 100 {
+        return space_invalid("spaces must contain 1 to 100 entries", "spaces");
+    }
+    let mut names: Vec<String> = Vec::new();
+    let mut parsed: Vec<(String, Option<String>)> = Vec::new();
+    for entry in spaces {
+        let space = entry.get("space").and_then(Value::as_str).unwrap_or("");
+        if !valid_space_name(space) {
+            return space_invalid("invalid space name", "spaces");
+        }
+        names.push(space.to_string());
+        parsed.push((
+            space.to_string(),
+            entry
+                .get("cursor")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        ));
+    }
+    if repeated_space(&names) {
+        return space_invalid("Each space may appear only once", "spaces");
+    }
+    let pages = state.spaces.sync(&parsed).await;
+    Json(json!({"pages": pages})).into_response()
+}
+
+async fn space_subscribe_handler(
+    State(state): State<ServerState>,
+    Json(request): Json<Value>,
+) -> Response {
+    let stream = request.get("stream").and_then(Value::as_str).unwrap_or("");
+    let Some(spaces) = request.get("spaces").and_then(Value::as_array) else {
+        return space_invalid("spaces are required", "spaces");
+    };
+    if spaces.is_empty() || spaces.len() > 100 {
+        return space_invalid("spaces must contain 1 to 100 entries", "spaces");
+    }
+    let mut names: Vec<String> = Vec::new();
+    let mut parsed: Vec<(String, String)> = Vec::new();
+    for entry in spaces {
+        let space = entry.get("space").and_then(Value::as_str).unwrap_or("");
+        let cursor = entry.get("cursor").and_then(Value::as_str).unwrap_or("");
+        if !valid_space_name(space) {
+            return space_invalid("invalid space name", "spaces");
+        }
+        names.push(space.to_string());
+        parsed.push((space.to_string(), cursor.to_string()));
+    }
+    if repeated_space(&names) {
+        return space_invalid("Each space may appear only once", "spaces");
+    }
+    if state.spaces.subscribe(stream, &parsed).await {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "_tag": "InvalidRequestError",
+                "message": "No open event stream has this ID",
+                "kind": "stream_not_found",
+                "field": "stream",
+            })),
+        )
+            .into_response()
+    }
+}
+
+async fn space_unsubscribe_handler(
+    State(state): State<ServerState>,
+    Json(request): Json<Value>,
+) -> Response {
+    let stream = request.get("stream").and_then(Value::as_str).unwrap_or("");
+    let Some(spaces) = request.get("spaces").and_then(Value::as_array) else {
+        return space_invalid("spaces are required", "spaces");
+    };
+    if spaces.is_empty() || spaces.len() > 100 {
+        return space_invalid("spaces must contain 1 to 100 entries", "spaces");
+    }
+    let names: Vec<String> = spaces
+        .iter()
+        .map(|entry| entry.as_str().unwrap_or_default().to_string())
+        .collect();
+    if repeated_space(&names) {
+        return space_invalid("Each space may appear only once", "spaces");
+    }
+    if state.spaces.unsubscribe(stream, &names) {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "_tag": "InvalidRequestError",
+                "message": "No open event stream has this ID",
+                "kind": "stream_not_found",
+                "field": "stream",
+            })),
+        )
+            .into_response()
+    }
+}
+
+async fn space_reset_handler(State(state): State<ServerState>) -> Response {
+    match state.spaces.reset_epoch().await {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => bad_request(error).into_response(),
+    }
+}
 
 /// Upstream `rpc.call` (`POST /api/rpc/:rpcID/:method`): dispatch to
 /// the currently registered plugin RPC. Never waits for plugin
@@ -13550,7 +13792,9 @@ mod tests {
         let config = Arc::new(ConfigStore::open(root));
         let mut provider_map = HashMap::new();
         provider_map.insert("opencode".to_string(), provider.clone());
+        let spaces = space_store::SpaceStore::new(store.clone()).await;
         ServerState {
+            spaces,
             store,
             provider,
             config,
@@ -14208,6 +14452,7 @@ mod tests {
             ui_state_path: dir.path().join("ui_state.json"),
             harness_root: dir.path().to_path_buf(),
             voice: None,
+            spaces: space_store::SpaceStore::new(store.clone()).await,
         };
         let _ = spawn_follow_up_run(
             state.clone(),

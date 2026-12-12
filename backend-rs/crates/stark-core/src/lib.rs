@@ -30,6 +30,7 @@ mod delegation;
 pub mod groups;
 pub mod history;
 mod instructions;
+pub mod integrations;
 mod notes;
 pub mod plugins;
 mod prompt;

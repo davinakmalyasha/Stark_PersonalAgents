@@ -1169,7 +1169,10 @@ mod tests {
 
         let ctx = context(dir.path());
         let block = catalog_block_for(dir.path(), dir.path()).await;
-        assert!(block.as_ref().is_none_or(|b| !b.contains("leaked")), "{block:?}");
+        assert!(
+            block.as_ref().is_none_or(|b| !b.contains("leaked")),
+            "{block:?}"
+        );
         let out = skill(&ctx, &serde_json::json!({"name": "leaked"})).await;
         assert!(out.is_error, "{}", out.content);
         let out = skill(&ctx, &serde_json::json!({"name": "linked-dir"})).await;
@@ -1194,7 +1197,10 @@ mod tests {
 
         let ctx = context(dir.path());
         let block = catalog_block_for(dir.path(), dir.path()).await;
-        assert!(block.as_ref().is_none_or(|b| !b.contains("review")), "{block:?}");
+        assert!(
+            block.as_ref().is_none_or(|b| !b.contains("review")),
+            "{block:?}"
+        );
         let out = skill(&ctx, &serde_json::json!({"name": "review"})).await;
         assert!(out.is_error, "{}", out.content);
     }
@@ -1232,7 +1238,10 @@ mod tests {
 
         let ctx = context(dir.path());
         let block = catalog_block_for(dir.path(), dir.path()).await;
-        assert!(block.as_ref().is_none_or(|b| !b.contains("review")), "{block:?}");
+        assert!(
+            block.as_ref().is_none_or(|b| !b.contains("review")),
+            "{block:?}"
+        );
         let out = skill(&ctx, &serde_json::json!({"name": "review"})).await;
         assert!(out.is_error, "{}", out.content);
     }
@@ -1259,7 +1268,10 @@ mod tests {
 
         let ctx = context(dir.path());
         let block = catalog_block_for(dir.path(), dir.path()).await;
-        assert!(block.as_ref().is_none_or(|b| !b.contains("leaked")), "{block:?}");
+        assert!(
+            block.as_ref().is_none_or(|b| !b.contains("leaked")),
+            "{block:?}"
+        );
         let out = skill(&ctx, &serde_json::json!({"name": "leaked"})).await;
         assert!(out.is_error, "{}", out.content);
         let out = skill(&ctx, &serde_json::json!({"name": "linked-dir"})).await;
@@ -1282,7 +1294,10 @@ mod tests {
         {
             let ctx = context(root_workspace.path());
             let block = catalog_block_for(root_workspace.path(), root_workspace.path()).await;
-            assert!(block.as_ref().is_none_or(|b| !b.contains("review")), "{block:?}");
+            assert!(
+                block.as_ref().is_none_or(|b| !b.contains("review")),
+                "{block:?}"
+            );
             let out = skill(&ctx, &serde_json::json!({"name": "review"})).await;
             assert!(out.is_error, "{}", out.content);
         }

@@ -83,6 +83,28 @@ pub enum StoreError {
     Invalid(String),
 }
 
+/// One stored integration credential (upstream `Credential.Entry`).
+#[derive(Clone, Debug)]
+pub struct CredentialRecord {
+    pub id: String,
+    pub integration_id: String,
+    pub label: String,
+    pub active: bool,
+    pub value: Value,
+}
+
+fn credential_record(row: &sqlx::sqlite::SqliteRow) -> Option<CredentialRecord> {
+    use sqlx::Row as _;
+    let text: String = row.try_get::<String, _>("value_json").ok()?;
+    Some(CredentialRecord {
+        id: row.try_get::<String, _>("id").ok()?,
+        integration_id: row.try_get::<String, _>("integration_id").ok()?,
+        label: row.try_get::<String, _>("label").unwrap_or_default(),
+        active: row.try_get::<i64, _>("active").unwrap_or(0) != 0,
+        value: serde_json::from_str(&text).ok()?,
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct StoredMessage {
     pub role: String,
@@ -2589,6 +2611,168 @@ impl ChatStore {
                 Some((key, value))
             })
             .collect())
+    }
+
+    // -----------------------------------------------------------------
+    // Integration credentials (upstream Credential service): one
+    // active credential per integration; values are the upstream
+    // tagged shapes (`key` / `oauth` / `external`) stored as JSON.
+
+    async fn credentials_ensure(&self) -> Result<(), StoreError> {
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS credentials (
+                id TEXT PRIMARY KEY,
+                integration_id TEXT NOT NULL,
+                label TEXT NOT NULL,
+                active INTEGER NOT NULL DEFAULT 0,
+                value_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS credentials_integration_idx ON credentials (integration_id)",
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Creates a credential. `activate` makes it the integration's
+    /// active credential (transactionally deactivating siblings);
+    /// a duplicate id is `Invalid("conflict: …")`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn credential_create(
+        &self,
+        id: &str,
+        integration_id: &str,
+        label: &str,
+        value: &Value,
+        activate: bool,
+    ) -> Result<(), StoreError> {
+        self.credentials_ensure().await?;
+        if id.is_empty() || integration_id.is_empty() {
+            return Err(StoreError::Invalid(
+                "credential id and integrationID are required".to_string(),
+            ));
+        }
+        let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM credentials WHERE id = ?")
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await?;
+        if exists > 0 {
+            return Err(StoreError::Invalid(format!(
+                "conflict: credential '{id}' already exists"
+            )));
+        }
+        let now = now_iso();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO credentials (id, integration_id, label, active, value_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(integration_id)
+        .bind(label)
+        .bind(if activate { 1 } else { 0 })
+        .bind(value.to_string())
+        .bind(&now)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+        if activate {
+            sqlx::query(
+                "UPDATE credentials SET active = 0, updated_at = ? WHERE integration_id = ? AND id != ?",
+            )
+            .bind(&now)
+            .bind(integration_id)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn credential_list(&self) -> Result<Vec<CredentialRecord>, StoreError> {
+        self.credentials_ensure().await?;
+        let rows = sqlx::query(
+            "SELECT id, integration_id, label, active, value_json FROM credentials ORDER BY integration_id ASC, created_at ASC, id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| credential_record(&row))
+            .collect())
+    }
+
+    pub async fn credential_get(&self, id: &str) -> Result<Option<CredentialRecord>, StoreError> {
+        self.credentials_ensure().await?;
+        let row = sqlx::query(
+            "SELECT id, integration_id, label, active, value_json FROM credentials WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.and_then(|row| credential_record(&row)))
+    }
+
+    pub async fn credential_active(
+        &self,
+        integration_id: &str,
+    ) -> Result<Option<CredentialRecord>, StoreError> {
+        self.credentials_ensure().await?;
+        let row = sqlx::query(
+            "SELECT id, integration_id, label, active, value_json FROM credentials WHERE integration_id = ? AND active = 1",
+        )
+        .bind(integration_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.and_then(|row| credential_record(&row)))
+    }
+
+    pub async fn credential_update_label(&self, id: &str, label: &str) -> Result<bool, StoreError> {
+        self.credentials_ensure().await?;
+        let result = sqlx::query("UPDATE credentials SET label = ?, updated_at = ? WHERE id = ?")
+            .bind(label)
+            .bind(now_iso())
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Marks one credential active for its integration.
+    pub async fn credential_activate(&self, id: &str) -> Result<bool, StoreError> {
+        self.credentials_ensure().await?;
+        let Some(record) = self.credential_get(id).await? else {
+            return Ok(false);
+        };
+        let now = now_iso();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("UPDATE credentials SET active = 0, updated_at = ? WHERE integration_id = ?")
+            .bind(&now)
+            .bind(&record.integration_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE credentials SET active = 1, updated_at = ? WHERE id = ?")
+            .bind(&now)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    pub async fn credential_remove(&self, id: &str) -> Result<bool, StoreError> {
+        self.credentials_ensure().await?;
+        let result = sqlx::query("DELETE FROM credentials WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
     }
 
     pub async fn set_chat_workspace_path(

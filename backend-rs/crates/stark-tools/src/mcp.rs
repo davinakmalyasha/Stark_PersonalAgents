@@ -2324,6 +2324,25 @@ impl McpManager {
             .collect()
     }
 
+    /// Remote servers that register as OAuth integrations (upstream
+    /// `register()`): `(name, url)` pairs, skipping `oauth: false`
+    /// and identity servers (Stark identities are not implemented;
+    /// upstream registers oidc identities via shared sign-in only).
+    pub fn integration_servers(&self) -> Vec<(String, String)> {
+        let Ok(servers) = self.servers.read() else {
+            return Vec::new();
+        };
+        servers
+            .values()
+            .filter(|server| {
+                !server.config.url.trim().is_empty()
+                    && !server.config.oauth_disabled
+                    && server.config.identity.is_none()
+            })
+            .map(|server| (server.name.clone(), server.config.url.clone()))
+            .collect()
+    }
+
     /// Full resource catalog across connected servers (upstream
     /// `mcp.resourceCatalog`): `{resources, templates}` with the
     /// upstream schema fields.

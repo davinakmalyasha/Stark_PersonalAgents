@@ -1218,6 +1218,35 @@ async fn main() -> anyhow::Result<()> {
         )
         .route("/api/mcp/servers", get(mcp_servers_handler))
         .route("/api/mcp/resource", get(mcp_resource_catalog_handler))
+        .route("/api/integration", get(integration_list_handler))
+        .route(
+            "/api/integration/{integration_id}",
+            get(integration_get_handler),
+        )
+        .route(
+            "/api/integration/{integration_id}/connect/key",
+            post(integration_connect_key_handler),
+        )
+        .route(
+            "/api/integration/{integration_id}/connect/external",
+            post(integration_connect_external_handler),
+        )
+        .route(
+            "/api/experimental/integration/wellknown",
+            post(integration_wellknown_add_handler),
+        )
+        .route(
+            "/api/credential",
+            get(credential_list_handler).post(credential_create_handler),
+        )
+        .route(
+            "/api/credential/{credential_id}",
+            axum::routing::patch(credential_update_handler).delete(credential_remove_handler),
+        )
+        .route(
+            "/api/credential/{credential_id}/activate",
+            post(credential_activate_handler),
+        )
         .route(
             "/api/mcp/servers/{server_name}",
             post(mcp_upsert_handler).delete(mcp_delete_handler),
@@ -8154,6 +8183,235 @@ async fn mcp_resource_catalog_handler() -> Json<Value> {
     Json(json!({"data": catalog}))
 }
 
+// ---------------------------------------------------------------------------
+// Integrations + credentials (upstream integration/credential groups;
+// Stark envelope is `{data}` instead of Location.response — documented
+// divergence in docs/chat-event-contract.md).
+
+async fn integration_list_handler(State(state): State<ServerState>) -> Json<Value> {
+    let data = stark_core::integrations::list_integrations(&state.store, &state.harness_root).await;
+    Json(json!({"data": data}))
+}
+
+async fn integration_get_handler(
+    State(state): State<ServerState>,
+    Path(integration_id): Path<String>,
+) -> Response {
+    match stark_core::integrations::get_integration(
+        &state.store,
+        &state.harness_root,
+        &integration_id,
+    )
+    .await
+    {
+        Some(info) => Json(json!({"data": info})).into_response(),
+        None => not_found(format!("integration not found: {integration_id}")).into_response(),
+    }
+}
+
+async fn integration_wellknown_add_handler(
+    State(state): State<ServerState>,
+    Json(request): Json<Value>,
+) -> Response {
+    let url = request.get("url").and_then(Value::as_str).unwrap_or("");
+    if url.trim().is_empty() {
+        return bad_request("url is required".to_string()).into_response();
+    }
+    match stark_core::integrations::wellknown_add(&state.harness_root, url).await {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => bad_request(error).into_response(),
+    }
+}
+
+async fn integration_connect_key_handler(
+    State(state): State<ServerState>,
+    Path(integration_id): Path<String>,
+    Json(request): Json<Value>,
+) -> Response {
+    let Some(info) = stark_core::integrations::get_integration(
+        &state.store,
+        &state.harness_root,
+        &integration_id,
+    )
+    .await
+    else {
+        return not_found(format!("integration not found: {integration_id}")).into_response();
+    };
+    let key = request.get("key").and_then(Value::as_str).unwrap_or("");
+    if key.is_empty() {
+        return bad_request("key is required".to_string()).into_response();
+    }
+    let label = request
+        .get("label")
+        .and_then(Value::as_str)
+        .filter(|label| !label.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            info.get("name")
+                .and_then(Value::as_str)
+                .unwrap_or(&integration_id)
+                .to_string()
+        });
+    let id = stark_core::integrations::new_credential_id();
+    match state
+        .store
+        .credential_create(
+            &id,
+            &integration_id,
+            &label,
+            &json!({"type": "key", "key": key}),
+            true,
+        )
+        .await
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => bad_request(error.to_string()).into_response(),
+    }
+}
+
+async fn integration_connect_external_handler(
+    State(state): State<ServerState>,
+    Path(integration_id): Path<String>,
+    Json(request): Json<Value>,
+) -> Response {
+    let Some(info) = stark_core::integrations::get_integration(
+        &state.store,
+        &state.harness_root,
+        &integration_id,
+    )
+    .await
+    else {
+        return not_found(format!("integration not found: {integration_id}")).into_response();
+    };
+    let method_id = request
+        .get("methodID")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if method_id.is_empty() {
+        return bad_request("methodID is required".to_string()).into_response();
+    }
+    let label = request
+        .get("label")
+        .and_then(Value::as_str)
+        .filter(|label| !label.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            info.get("name")
+                .and_then(Value::as_str)
+                .unwrap_or(&integration_id)
+                .to_string()
+        });
+    let id = stark_core::integrations::new_credential_id();
+    match state
+        .store
+        .credential_create(
+            &id,
+            &integration_id,
+            &label,
+            &json!({"type": "external", "methodID": method_id}),
+            true,
+        )
+        .await
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => bad_request(error.to_string()).into_response(),
+    }
+}
+
+async fn credential_list_handler(State(state): State<ServerState>) -> Json<Value> {
+    Json(json!({"data": stark_core::integrations::credential_list_json(&state.store).await}))
+}
+
+async fn credential_create_handler(
+    State(state): State<ServerState>,
+    Json(request): Json<Value>,
+) -> Response {
+    let integration_id = request
+        .get("integrationID")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let Some(value) = request.get("value").cloned() else {
+        return bad_request("value is required".to_string()).into_response();
+    };
+    if stark_core::integrations::get_integration(&state.store, &state.harness_root, integration_id)
+        .await
+        .is_none()
+    {
+        return not_found(format!("integration not found: {integration_id}")).into_response();
+    }
+    let id = request
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(stark_core::integrations::new_credential_id);
+    let label = request.get("label").and_then(Value::as_str).unwrap_or("");
+    let activate = request
+        .get("activate")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    match state
+        .store
+        .credential_create(&id, integration_id, label, &value, activate)
+        .await
+    {
+        Ok(()) => match state.store.credential_get(&id).await {
+            Ok(Some(record)) => {
+                Json(json!({"data": stark_core::integrations::credential_entry_json(&record)}))
+                    .into_response()
+            }
+            _ => bad_request("credential was not stored".to_string()).into_response(),
+        },
+        Err(error) => {
+            let message = error.to_string();
+            if message.contains("conflict:") {
+                (StatusCode::CONFLICT, Json(json!({"error": message}))).into_response()
+            } else {
+                bad_request(message).into_response()
+            }
+        }
+    }
+}
+
+async fn credential_update_handler(
+    State(state): State<ServerState>,
+    Path(credential_id): Path<String>,
+    Json(request): Json<Value>,
+) -> Response {
+    let label = request.get("label").and_then(Value::as_str).unwrap_or("");
+    match state
+        .store
+        .credential_update_label(&credential_id, label)
+        .await
+    {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => not_found(format!("credential not found: {credential_id}")).into_response(),
+        Err(error) => bad_request(error.to_string()).into_response(),
+    }
+}
+
+async fn credential_activate_handler(
+    State(state): State<ServerState>,
+    Path(credential_id): Path<String>,
+) -> Response {
+    match state.store.credential_activate(&credential_id).await {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => not_found(format!("credential not found: {credential_id}")).into_response(),
+        Err(error) => bad_request(error.to_string()).into_response(),
+    }
+}
+
+async fn credential_remove_handler(
+    State(state): State<ServerState>,
+    Path(credential_id): Path<String>,
+) -> Response {
+    match state.store.credential_remove(&credential_id).await {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => not_found(format!("credential not found: {credential_id}")).into_response(),
+        Err(error) => bad_request(error.to_string()).into_response(),
+    }
+}
+
 async fn mcp_servers_handler() -> Json<Value> {
     let servers = stark_tools::McpManager::global()
         .map(|manager| manager.status_snapshot())
@@ -9428,10 +9686,15 @@ async fn duplicate_agent_handler(
             .collect()
     });
     file.skills = Some(
-        source
-            .skills
-            .clone()
-            .unwrap_or_else(|| stark_tools::skill_names(&state.harness_root, &state.harness_root)),
+        source.skills.clone().unwrap_or_else(|| {
+            // Built-in skills are always available when the skill tool
+            // is present; baking them into a duplicate's configured
+            // list would hard-fail validation for agents without it.
+            stark_tools::skill_names(&state.harness_root, &state.harness_root)
+                .into_iter()
+                .filter(|name| name != "opencode" && name != "report")
+                .collect()
+        }),
     );
     file.mcp = Some(
         source
@@ -14463,6 +14726,127 @@ mod tests {
             .await
             .unwrap_or_default();
         assert_eq!(shells.len(), 1, "{shells:?}");
+    }
+
+    #[tokio::test]
+    async fn integration_credential_routes_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
+
+        // Seed a well-known source directly in the harness store file.
+        let seeded = json!({
+            "sources": ["https://example.invalid"],
+            "manifests": {"https://example.invalid": {"auth": {"command": ["login-cmd"], "env": "TOKEN"}}},
+            "configs": {}
+        });
+        let wk_path = state
+            .harness_root
+            .join(".deep_agents")
+            .join("wellknown.json");
+        tokio::fs::create_dir_all(wk_path.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&wk_path, seeded.to_string())
+            .await
+            .unwrap();
+
+        let listed = integration_list_handler(State(state.clone())).await;
+        let data = &listed["data"];
+        let info = data
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == "https://example.invalid")
+            .expect("wellknown integration listed");
+        assert_eq!(info["name"], "example.invalid");
+        assert_eq!(info["methods"][0]["type"], "command");
+        assert_eq!(info["connections"].as_array().unwrap().len(), 0);
+
+        // Unknown integration: connect/key 404s.
+        let missing = integration_connect_key_handler(
+            State(state.clone()),
+            Path("nope".to_string()),
+            Json(json!({"key": "sk-x"})),
+        )
+        .await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        // connect/key stores an active key credential.
+        let connected = integration_connect_key_handler(
+            State(state.clone()),
+            Path("https://example.invalid".to_string()),
+            Json(json!({"key": "sk-test", "label": "Main"})),
+        )
+        .await;
+        assert_eq!(connected.status(), StatusCode::NO_CONTENT);
+
+        let creds = credential_list_handler(State(state.clone())).await;
+        assert_eq!(creds["data"].as_array().unwrap().len(), 1);
+        let credential = &creds["data"][0];
+        assert_eq!(credential["label"], "Main");
+        assert_eq!(credential["active"], true);
+        assert_eq!(credential["value"]["key"], "sk-test");
+        let credential_id = credential["id"].as_str().unwrap().to_string();
+
+        // Duplicate-id create conflicts (409).
+        let dup = credential_create_handler(
+            State(state.clone()),
+            Json(json!({
+                "id": credential_id,
+                "integrationID": "https://example.invalid",
+                "value": {"type": "key", "key": "sk-other"},
+            })),
+        )
+        .await;
+        assert_eq!(dup.status(), StatusCode::CONFLICT);
+
+        // Second credential, activate flips, remove deletes.
+        let second = credential_create_handler(
+            State(state.clone()),
+            Json(json!({
+                "integrationID": "https://example.invalid",
+                "label": "Second",
+                "value": {"type": "key", "key": "sk-2"},
+                "activate": false,
+            })),
+        )
+        .await;
+        assert_eq!(second.status(), StatusCode::OK);
+        let second_id = state
+            .store
+            .credential_list()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|record| record.label == "Second")
+            .unwrap()
+            .id;
+        let activated =
+            credential_activate_handler(State(state.clone()), Path(second_id.clone())).await;
+        assert_eq!(activated.status(), StatusCode::NO_CONTENT);
+        let active = state
+            .store
+            .credential_active("https://example.invalid")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(active.id, second_id);
+        // Connections reflect credentials with method key.
+        let info = stark_core::integrations::get_integration(
+            &state.store,
+            &state.harness_root,
+            "https://example.invalid",
+        )
+        .await
+        .unwrap();
+        assert_eq!(info["connections"].as_array().unwrap().len(), 2);
+        assert_eq!(info["connections"][0]["method"], "key");
+
+        let removed =
+            credential_remove_handler(State(state.clone()), Path(second_id.clone())).await;
+        assert_eq!(removed.status(), StatusCode::NO_CONTENT);
+        let removed_again = credential_remove_handler(State(state.clone()), Path(second_id)).await;
+        assert_eq!(removed_again.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

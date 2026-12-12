@@ -464,6 +464,25 @@ the internal plugin list); the API reference section appends
 only under the `opencode_api` flag, listing Stark's implemented
 route groups.
 
+## Integrations and credentials
+
+`GET /api/integration` and `GET /api/integration/{id}` list
+registered integrations with credential connections attached;
+`POST /api/experimental/integration/wellknown` registers a
+well-known source (manifest fetched from
+`{origin}/.well-known/opencode`, 15s timeout). Credentials live in
+the store (`cred_…` ids, one active per integration):
+`GET|POST /api/credential`, `PATCH /api/credential/{id}` (label),
+`POST /api/credential/{id}/activate`, `DELETE` — create conflicts
+409. `connect/key` and `connect/external` store active credentials
+for a registered integration. Registered today: remote MCP servers
+(`mcp_<sha1(name\0url)[:16]>`, one OAuth method) and well-known
+sources (id = origin, `login` command method). Expired OAuth
+grants surface as `needs_auth` connection status. Stark envelope
+is `{data}` instead of upstream's `Location.response` (documented
+divergence); OAuth/command connection attempts land in the
+follow-up slice.
+
 ## Plugin RPC
 
 `POST /api/rpc/{rpcID}/{method}` with body `{input}` dispatches to

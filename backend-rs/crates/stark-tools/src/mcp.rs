@@ -4233,7 +4233,12 @@ rl.on('line', (line) => {
         assert_eq!(served.len(), 1, "skills not listed: {served:?}");
         assert_eq!(served[0]["name"], "guide");
         assert_eq!(served[0]["files"][0]["path"], "ref.md");
-        assert!(served[0]["version"].as_str().unwrap().starts_with("sha256:"));
+        assert!(
+            served[0]["version"]
+                .as_str()
+                .unwrap()
+                .starts_with("sha256:")
+        );
 
         // Catalog + summaries surface the virtual skill.
         let entries = crate::skills::catalog_entries(dir.path(), dir.path(), None).await;
@@ -4257,11 +4262,8 @@ rl.on('line', (line) => {
         assert!(outcome.content.contains("ref.md"), "{}", outcome.content);
 
         // Confirm-by-uri address resolves through skills/get.
-        let outcome = crate::skills::skill(
-            &ctx,
-            &json!({"name": "fake:skill://acme/guide/SKILL.md"}),
-        )
-        .await;
+        let outcome =
+            crate::skills::skill(&ctx, &json!({"name": "fake:skill://acme/guide/SKILL.md"})).await;
         assert!(!outcome.is_error, "{}", outcome.content);
         assert!(outcome.content.contains("# Guide"), "{}", outcome.content);
         let _ = manager.remove_server("fake").await;

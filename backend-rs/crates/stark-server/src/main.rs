@@ -741,6 +741,22 @@ async fn main() -> anyhow::Result<()> {
         harness_root,
         voice,
     };
+    // Plugin RPC host (upstream `rpc.call`): internal definitions
+    // register at startup; changed events publish onto the owning
+    // session's event bus as `rpc.<id>.<event>`.
+    let _goal_rpc = stark_core::plugins::register_goal_rpc(state.store.clone());
+    {
+        let sink_state = state.clone();
+        stark_core::plugins::set_rpc_event_sink(std::sync::Arc::new(move |event_type, payload| {
+            if let Some(session_id) = payload.get("sessionID").and_then(Value::as_str)
+                && !session_id.is_empty()
+            {
+                sink_state
+                    .runs
+                    .emit(session_id, ServerEvent::new(event_type, payload.clone()));
+            }
+        }));
+    }
     let rewritten_origins = state.groups.canonicalize_origin_workspaces().await;
     if rewritten_origins > 0 {
         tracing::info!("canonicalized {rewritten_origins} group origin workspace(s)");
@@ -933,6 +949,7 @@ async fn main() -> anyhow::Result<()> {
             axum::routing::put(session_instruction_entry_put_handler)
                 .delete(session_instruction_entry_remove_handler),
         )
+        .route("/api/rpc/{rpc_id}/{method}", post(rpc_call_handler))
         .route(
             "/api/experimental/blob",
             get(blob_list_handler)
@@ -7014,6 +7031,43 @@ async fn blob_remove_handler(
 // compact/command/skill/synthetic/shell/background + instruction
 // entries. Delivery reuse: admit_chat_input (steer/queue inbox) and
 // enqueue_follow_up (typed kinds) from the follow-up machinery.
+
+/// Upstream `rpc.call` (`POST /api/rpc/:rpcID/:method`): dispatch to
+/// the currently registered plugin RPC. Never waits for plugin
+/// activation (async-load law) — internal definitions register at
+/// startup, so an unknown id is `rpc.unavailable`.
+async fn rpc_call_handler(
+    Path((rpc_id, method)): Path<(String, String)>,
+    Json(request): Json<Value>,
+) -> Response {
+    let input = request.get("input").cloned();
+    match stark_core::plugins::rpc_call(&rpc_id, &method, input).await {
+        Ok(output) => Json(json!({"output": output})).into_response(),
+        Err(failure) => {
+            let internal = matches!(
+                failure.error_type.as_str(),
+                "rpc.internal" | "rpc.invalid_output"
+            );
+            let mut body = json!({
+                "_tag": if internal { "RpcInternalError" } else { "RpcError" },
+                "type": failure.error_type,
+                "message": failure.message,
+            });
+            if let Some(data) = failure.data {
+                body["data"] = data;
+            }
+            (
+                if internal {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                } else {
+                    StatusCode::BAD_REQUEST
+                },
+                Json(body),
+            )
+                .into_response()
+        }
+    }
+}
 
 async fn session_interrupt_handler(
     State(state): State<ServerState>,

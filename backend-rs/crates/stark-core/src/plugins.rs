@@ -28,7 +28,7 @@
 //!   autonomous hourly spawn lands with the schedules migration
 //!   (the maintenance chat's inbox delivery reuses the queue path).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -379,6 +379,15 @@ async fn goal_write(store: &ChatStore, session_id: &str, goal: Option<&GoalState
             let _ = store.plugin_kv_remove(GOAL_PLUGIN_ID, &key).await;
         }
     }
+    // Clients follow `changed` (upstream Goal.Definition event).
+    emit_rpc_event(
+        GOAL_PLUGIN_ID,
+        "changed",
+        json!({
+            "sessionID": session_id,
+            "goal": goal.and_then(|goal| serde_json::to_value(goal).ok()).unwrap_or(Value::Null),
+        }),
+    );
 }
 
 fn now_ms() -> i64 {
@@ -1003,6 +1012,184 @@ pub async fn admit_fork_notice(store: &ChatStore, fork_id: &str) {
 }
 
 // ---------------------------------------------------------------------------
+// Plugin RPC registry (upstream core/src/rpc.ts subset)
+//
+// Definitions register methods + events; `rpc.call` dispatches to the
+// currently registered handler (last registration wins). Failures map
+// to upstream error types: `rpc.unavailable` (no registration),
+// `rpc.method_not_found`, `rpc.internal` (handler defect). Declared
+// error schemas are not validated yet (Phase 11 external plugins);
+// handlers return typed failures that pass through verbatim.
+// Events publish as `rpc.<definition-id>.<event>` through the sink
+// the server installs at startup (per-session SSE buses).
+
+#[derive(Clone, Debug)]
+pub struct RpcFailure {
+    pub error_type: String,
+    pub message: String,
+    pub data: Option<Value>,
+}
+
+impl RpcFailure {
+    pub fn new(error_type: &str, message: impl Into<String>) -> Self {
+        Self {
+            error_type: error_type.to_string(),
+            message: message.into(),
+            data: None,
+        }
+    }
+    pub fn with_data(error_type: &str, message: impl Into<String>, data: Value) -> Self {
+        Self {
+            error_type: error_type.to_string(),
+            message: message.into(),
+            data: Some(data),
+        }
+    }
+}
+
+pub type RpcHandler = std::sync::Arc<
+    dyn Fn(
+            Value,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, RpcFailure>> + Send>>
+        + Send
+        + Sync,
+>;
+
+struct RegisteredRpc {
+    methods: BTreeMap<String, RpcHandler>,
+    events: BTreeSet<String>,
+}
+
+fn rpc_registry() -> &'static Mutex<BTreeMap<String, std::sync::Arc<RegisteredRpc>>> {
+    static REGISTRY: OnceLock<Mutex<BTreeMap<String, std::sync::Arc<RegisteredRpc>>>> =
+        OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// Handle for one registration; dropping via `dispose` unregisters
+/// (only when this registration is still current — last wins).
+pub struct RpcRegistration {
+    id: String,
+    current: std::sync::Arc<RegisteredRpc>,
+}
+
+impl RpcRegistration {
+    pub fn dispose(self) {
+        let mut registry = rpc_registry().lock().unwrap();
+        let is_current = registry
+            .get(&self.id)
+            .is_some_and(|existing| std::sync::Arc::ptr_eq(existing, &self.current));
+        if is_current {
+            registry.remove(&self.id);
+        }
+    }
+
+    /// Publishes one definition event through the server sink.
+    /// Undeclared events are dropped (upstream rejects them at
+    /// registration compile time; runtime drops with no sink effect).
+    pub fn emit(&self, event: &str, payload: Value) {
+        if self.current.events.contains(event) {
+            emit_rpc_event(&self.id, event, payload);
+        }
+    }
+}
+
+pub fn rpc_register(
+    id: &str,
+    methods: BTreeMap<String, RpcHandler>,
+    events: &[&str],
+) -> RpcRegistration {
+    let registered = std::sync::Arc::new(RegisteredRpc {
+        methods,
+        events: events.iter().map(|event| event.to_string()).collect(),
+    });
+    rpc_registry()
+        .lock()
+        .unwrap()
+        .insert(id.to_string(), registered.clone());
+    RpcRegistration {
+        id: id.to_string(),
+        current: registered,
+    }
+}
+
+pub fn rpc_registered_ids() -> Vec<String> {
+    rpc_registry().lock().unwrap().keys().cloned().collect()
+}
+
+pub async fn rpc_call(id: &str, method: &str, input: Option<Value>) -> Result<Value, RpcFailure> {
+    let handler = {
+        let registry = rpc_registry().lock().unwrap();
+        let Some(registered) = registry.get(id) else {
+            return Err(RpcFailure::new(
+                "rpc.unavailable",
+                format!("RPC definition '{id}' is not registered"),
+            ));
+        };
+        registered.methods.get(method).cloned()
+    };
+    let Some(handler) = handler else {
+        return Err(RpcFailure::new(
+            "rpc.method_not_found",
+            format!("RPC method '{method}' is not registered on '{id}'"),
+        ));
+    };
+    handler(input.unwrap_or(Value::Null)).await
+}
+
+pub type RpcEventSink = std::sync::Arc<dyn Fn(&str, Value) + Send + Sync>;
+
+fn rpc_event_sink() -> &'static Mutex<Option<RpcEventSink>> {
+    static SINK: OnceLock<Mutex<Option<RpcEventSink>>> = OnceLock::new();
+    SINK.get_or_init(|| Mutex::new(None))
+}
+
+/// Installs the server-side event sink (per-session SSE emission).
+/// Called once at startup; later calls replace the sink.
+pub fn set_rpc_event_sink(sink: RpcEventSink) {
+    *rpc_event_sink().lock().unwrap() = Some(sink);
+}
+
+pub fn emit_rpc_event(definition_id: &str, event: &str, payload: Value) {
+    let sink = rpc_event_sink().lock().unwrap().clone();
+    if let Some(sink) = sink {
+        sink(&format!("rpc.{definition_id}.{event}"), payload);
+    }
+}
+
+/// Registers the goal plugin RPC (`opencode.goal`): `get` returns the
+/// session's goal state or null. Storage is per-session plugin KV, so
+/// children and forks start without one.
+pub fn register_goal_rpc(store: ChatStore) -> RpcRegistration {
+    let mut methods: BTreeMap<String, RpcHandler> = BTreeMap::new();
+    methods.insert(
+        "get".to_string(),
+        std::sync::Arc::new(move |input: Value| {
+            let store = store.clone();
+            Box::pin(async move {
+                let session_id = input
+                    .get("sessionID")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                if session_id.trim().is_empty() {
+                    return Err(RpcFailure::new(
+                        "rpc.invalid_input",
+                        "sessionID is required",
+                    ));
+                }
+                Ok(match goal_read(&store, &session_id).await {
+                    Some(goal) => serde_json::to_value(goal).unwrap_or(Value::Null),
+                    None => Value::Null,
+                })
+            })
+        }),
+    );
+    rpc_register(GOAL_PLUGIN_ID, methods, &["changed"])
+}
+
+// ---------------------------------------------------------------------------
 // Warming plugin (opencode.warming) — decision logic + ping loops
 
 const WARMING_DEFAULT_PROMPT: &str =
@@ -1403,6 +1590,83 @@ mod tests {
             GoalCommandOutcome::Error(message) => assert_eq!(message, "No goal is set."),
             _ => panic!("expected clear error"),
         }
+    }
+
+    #[tokio::test]
+    async fn rpc_registry_dispatch_and_goal_get() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChatStore::open(dir.path()).await.unwrap();
+        store
+            .ensure_chat("chat-rpc", "ws", "ws", "mock/m1", "t")
+            .await
+            .unwrap();
+        let registration = register_goal_rpc(store.clone());
+
+        // Unknown definition / method error taxonomy.
+        let missing = rpc_call("opencode.nope", "get", None).await.unwrap_err();
+        assert_eq!(missing.error_type, "rpc.unavailable");
+        let no_method = rpc_call(GOAL_PLUGIN_ID, "nope", None).await.unwrap_err();
+        assert_eq!(no_method.error_type, "rpc.method_not_found");
+        let bad_input = rpc_call(GOAL_PLUGIN_ID, "get", Some(json!({})))
+            .await
+            .unwrap_err();
+        assert_eq!(bad_input.error_type, "rpc.invalid_input");
+
+        // No goal yet: null.
+        let out = rpc_call(
+            GOAL_PLUGIN_ID,
+            "get",
+            Some(json!({"sessionID": "chat-rpc"})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out, Value::Null);
+
+        // Set a goal: changed event fires through the sink; get reads it.
+        let events: std::sync::Arc<Mutex<Vec<(String, Value)>>> =
+            std::sync::Arc::new(Mutex::new(Vec::new()));
+        let captured = events.clone();
+        set_rpc_event_sink(std::sync::Arc::new(move |event_type, payload| {
+            captured
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .push((event_type.to_string(), payload));
+        }));
+        match goal_command(&store, "chat-rpc", "Ship it", "New chat").await {
+            GoalCommandOutcome::Synthetic { .. } => {}
+            _ => panic!("expected goal creation"),
+        }
+        let out = rpc_call(
+            GOAL_PLUGIN_ID,
+            "get",
+            Some(json!({"sessionID": "chat-rpc"})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["objective"], "Ship it");
+        assert_eq!(out["status"], "active");
+        let mine: Vec<(String, Value)> = {
+            let captured = events.lock().unwrap_or_else(|p| p.into_inner());
+            captured
+                .iter()
+                .filter(|(_, payload)| payload["sessionID"] == "chat-rpc")
+                .cloned()
+                .collect()
+        };
+        assert!(!mine.is_empty(), "goal changed event not captured");
+        assert_eq!(mine[0].0, "rpc.opencode.goal.changed");
+        assert_eq!(mine[0].1["goal"]["objective"], "Ship it");
+
+        // Dispose unregisters when this registration is current.
+        registration.dispose();
+        let gone = rpc_call(
+            GOAL_PLUGIN_ID,
+            "get",
+            Some(json!({"sessionID": "chat-rpc"})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(gone.error_type, "rpc.unavailable");
     }
 
     #[test]

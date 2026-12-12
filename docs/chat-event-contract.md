@@ -441,6 +441,17 @@ stay cache-stable across outages. Failed connects record backoff
 2s×4^n×6 before the first); a tool call past the backoff revives
 the server in the background and fails fast.
 
+## Plugin RPC
+
+`POST /api/rpc/{rpcID}/{method}` with body `{input}` dispatches to
+the currently registered definition (upstream `rpc.call`; success
+`{output}`, failures carry upstream `_tag`/`type`/`message` with
+400 for `rpc.*` client errors and 500 for `rpc.internal`). The
+registry is process-global with last-registration-wins and
+explicit dispose; internal definitions register at startup (no
+activation wait — the async-load law). Definition events publish
+as `rpc.<id>.<event>` on the owning session's event stream.
+
 ## Internal plugins
 
 Stark ports upstream internal plugins as compiled Rust built-ins
@@ -456,8 +467,9 @@ session command route: set/pause/resume/clear with the upstream
 texts, state in `plugin_kv` under `session:<id>`, context reminder
 splice after the first message, idle judge loop with stall/cap/
 overflow handling at the follow-up drain point, pause on user stop
-and on process restart; goal state rides single-session reads until
-the plugin RPC host lands), warming (decision port; per-session
+and on process restart; state also readable via the `opencode.goal`
+RPC `get` — every write publishes `rpc.opencode.goal.changed`
+`{sessionID, goal}` on the session's event stream), warming (decision port; per-session
 keep-alive loops restarted on each request), home-memory
 (flag-gated reference source + workspace dirs; hourly maintenance
 spawn lands with the schedules migration), fork-notice (queued

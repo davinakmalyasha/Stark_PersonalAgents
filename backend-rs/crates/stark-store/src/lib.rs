@@ -16,6 +16,7 @@ mod groups;
 mod inbox;
 mod instructions;
 mod jobs;
+mod machines;
 mod migrate;
 pub mod rollout;
 mod schedules;
@@ -36,6 +37,7 @@ pub use instructions::{
     INSTRUCTION_ENTRY_MAX_BYTES, InstructionEntryRow, InstructionStateRow, apply_hash_delta,
 };
 pub use jobs::{JobRecord, JobStore};
+pub use machines::MachineRecord;
 pub use schedules::{
     ScheduleRecord, ScheduleStore, parse_automation_time, parse_duration_ms,
     parse_time as parse_schedule_time, record_json as schedule_json, resolve_local_tz,

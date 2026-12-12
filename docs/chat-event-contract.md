@@ -583,6 +583,24 @@ with chat fallback), `generate_video` (registered only when a
 video-typed model exists; no Stark video provider kind yet, so
 routes resolve-then-fail typed and the tool is filtered out).
 
+## Machines
+
+Behind the `machines` flag (routes registered only when it is on
+at startup): `GET|POST /api/experimental/machine` (add returns an
+expiring join token; duplicate paired names conflict 409 unless
+`replace`), `DELETE /{name}`, `POST /{name}/update` (503 until a
+worker can be online), and file endpoints
+`POST /file/ticket` / `GET /file/read` / `GET /file/list`.
+Machine paths parse as `{machine}:/abs`, `{machine}:~/…`,
+`win:C:/…`, `wrk_<id>:/…`, or plain absolute/`~/` local paths.
+Tickets are single-path, 1-hour, validated in the read handler
+(the auth middleware exempts the ticket read path narrowly);
+reads serve ETag/Last-Modified and single-range requests.
+Divergences: no worker link yet — machines stay `unpaired`,
+machine-path reads return 503 (not online), join tokens are
+opaque (the Noise worker handshake lands with the link slice),
+and update is unimplemented (503).
+
 ## Plugin RPC
 
 `POST /api/rpc/{rpcID}/{method}` with body `{input}` dispatches to

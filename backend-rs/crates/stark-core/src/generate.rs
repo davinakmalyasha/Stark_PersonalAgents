@@ -1117,48 +1117,26 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         write_providers(dir.path());
         // Explicit image model.
-        let resolved = resolve_generate_model(
-            dir.path(),
-            None,
-            "image",
-            Some("main/img-1"),
-            None,
-        )
-        .unwrap();
+        let resolved =
+            resolve_generate_model(dir.path(), None, "image", Some("main/img-1"), None).unwrap();
         assert_eq!(resolved.canonical_id, "img-1");
         // Bare id search across providers.
         let resolved =
-            resolve_generate_model(dir.path(), None, "transcription", Some("tr-1"), None)
-                .unwrap();
+            resolve_generate_model(dir.path(), None, "transcription", Some("tr-1"), None).unwrap();
         assert_eq!(resolved.provider_id, "main");
         // Wrong kind is Unsupported, missing is ModelNotFound.
-        let wrong = resolve_generate_model(
-            dir.path(),
-            None,
-            "image",
-            Some("main/chat-1"),
-            None,
-        )
-        .unwrap_err();
-        assert!(matches!(wrong, GenerateError::Unsupported { .. }), "{wrong:?}");
-        let missing = resolve_generate_model(
-            dir.path(),
-            None,
-            "image",
-            Some("main/nope"),
-            None,
-        )
-        .unwrap_err();
+        let wrong = resolve_generate_model(dir.path(), None, "image", Some("main/chat-1"), None)
+            .unwrap_err();
+        assert!(
+            matches!(wrong, GenerateError::Unsupported { .. }),
+            "{wrong:?}"
+        );
+        let missing =
+            resolve_generate_model(dir.path(), None, "image", Some("main/nope"), None).unwrap_err();
         assert!(matches!(missing, GenerateError::ModelNotFound { .. }));
         // Session provider preference finds image model by kind.
-        let resolved = resolve_generate_model(
-            dir.path(),
-            None,
-            "image",
-            None,
-            Some("main/chat-1"),
-        )
-        .unwrap();
+        let resolved =
+            resolve_generate_model(dir.path(), None, "image", None, Some("main/chat-1")).unwrap();
         assert_eq!(resolved.canonical_id, "img-1");
         assert!(catalog_has_kind(dir.path(), "image"));
         assert!(!catalog_has_kind(dir.path(), "video"));
@@ -1177,4 +1155,3 @@ mod tests {
         assert_eq!(zeros, vec![0.5, 0.5]);
     }
 }
-

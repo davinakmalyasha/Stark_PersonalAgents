@@ -50,6 +50,7 @@ mod durable_agents;
 mod group_runner;
 mod harness_lock;
 mod inbox_loop;
+mod machines;
 mod pairing;
 mod pty_daemon;
 mod push_watcher;
@@ -1474,6 +1475,11 @@ async fn main() -> anyhow::Result<()> {
             "/api/cloud/receive",
             post(cloud_receive_handler).layer(DefaultBodyLimit::max(512 * 1024 * 1024)),
         )
+        .merge(if stark_config::flags::enabled("machines") {
+            machines::machine_router()
+        } else {
+            Router::new()
+        })
         // `origin_guard` is added last so it runs before auth/CORS. The CORS
         // layer stays permissive for the allowed origins; disallowed browser
         // origins never reach it.
@@ -14602,6 +14608,11 @@ async fn auth_middleware(
     if local || request.method() == axum::http::Method::OPTIONS {
         return next.run(request).await;
     }
+    // Machine file reads authorize by exact-path ticket in the query
+    // (validated by the handler); media elements cannot set headers.
+    if machines::is_ticket_file_read(path, request.uri().query()) {
+        return next.run(request).await;
+    }
     let token = request
         .headers()
         .get("x-api-token")
@@ -16418,6 +16429,122 @@ mod tests {
         // Remove device.
         let removed =
             push_device_remove_handler(State(state.clone()), Path(device_id.to_string())).await;
+        assert_eq!(removed.status(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn machine_routes_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("hello.txt"), "hello world").unwrap();
+        let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
+
+        // Invalid names rejected (local reserved, too short, uppercase).
+        for bad in ["local", "a", "GPU"] {
+            let rejected = machines::machine_add_handler(
+                State(state.clone()),
+                Json(json!({"name": bad, "reach": []})),
+            )
+            .await;
+            assert_eq!(rejected.status(), StatusCode::BAD_REQUEST, "{bad}");
+        }
+
+        let added = machines::machine_add_handler(
+            State(state.clone()),
+            Json(json!({
+                "name": "gpu",
+                "reach": [{"type": "url", "url": "https://relay.example:4000"}],
+            })),
+        )
+        .await;
+        assert_eq!(added.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(added.into_body(), 1024 * 1024).await.unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["data"]["name"], "gpu");
+        assert!(value["data"]["join"].as_str().unwrap().len() >= 32);
+        assert!(value["data"]["expires"].as_i64().unwrap() > 0);
+
+        let listed = machines::machine_list_handler(State(state.clone())).await;
+        let body = axum::body::to_bytes(listed.into_body(), 1024 * 1024).await.unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["data"][0]["status"]["type"], "unpaired");
+
+        // Local file read via ticket: create ticket, read full + range.
+        let local_path = work.join("hello.txt").to_string_lossy().replace('\\', "/");
+        let ticketed = machines::machine_file_ticket_handler(
+            State(state.clone()),
+            Query(std::collections::HashMap::new()),
+            Json(json!({"path": local_path})),
+        )
+        .await;
+        assert_eq!(ticketed.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(ticketed.into_body(), 1024 * 1024).await.unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let url = value["data"]["url"].as_str().unwrap().to_string();
+        assert!(url.contains("ticket="), "{url}");
+        let ticket = url
+            .split("ticket=")
+            .nth(1)
+            .expect("ticket in url")
+            .to_string();
+
+        let mut query = std::collections::HashMap::new();
+        query.insert("path".to_string(), local_path.clone());
+        query.insert("ticket".to_string(), ticket.clone());
+        let read = machines::machine_file_read_handler(
+            State(state.clone()),
+            axum::http::HeaderMap::new(),
+            Query(query.clone()),
+        )
+        .await;
+        assert_eq!(read.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(read.into_body(), 1024 * 1024).await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&body), "hello world");
+
+        // Range request.
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::RANGE,
+            axum::http::HeaderValue::from_static("bytes=6-"),
+        );
+        let ranged = machines::machine_file_read_handler(
+            State(state.clone()),
+            headers,
+            Query(query.clone()),
+        )
+        .await;
+        assert_eq!(ranged.status(), StatusCode::PARTIAL_CONTENT);
+        let body = axum::body::to_bytes(ranged.into_body(), 1024 * 1024).await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&body), "world");
+
+        // Wrong ticket rejected.
+        let mut bad_query = query.clone();
+        bad_query.insert("ticket".to_string(), "nope".to_string());
+        let rejected = machines::machine_file_read_handler(
+            State(state.clone()),
+            axum::http::HeaderMap::new(),
+            Query(bad_query),
+        )
+        .await;
+        assert_eq!(rejected.status(), StatusCode::UNAUTHORIZED);
+
+        // Directory listing (dirs first) and machine-path 503.
+        let mut list_query = std::collections::HashMap::new();
+        list_query.insert("path".to_string(), work.to_string_lossy().replace('\\', "/"));
+        let listed = machines::machine_file_list_handler(State(state.clone()), Query(list_query)).await;
+        assert_eq!(listed.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(listed.into_body(), 1024 * 1024).await.unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["data"][0]["type"], "file");
+
+        let mut gpu_query = std::collections::HashMap::new();
+        gpu_query.insert("path".to_string(), "gpu:/work/a.png".to_string());
+        let offline = machines::machine_file_list_handler(State(state.clone()), Query(gpu_query)).await;
+        assert_eq!(offline.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // Remove machine.
+        let removed = machines::machine_remove_handler(State(state.clone()), Path("gpu".to_string())).await;
         assert_eq!(removed.status(), StatusCode::NO_CONTENT);
     }
 

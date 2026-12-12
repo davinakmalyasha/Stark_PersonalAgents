@@ -419,6 +419,17 @@ failure. Protocol negotiation (`2026-07-28` probing) and pooled
 connections are stored config only — rmcp negotiates its default
 revision set (documented divergence).
 
+MCP skills (`mcp_skills` flag): with the flag on, the client
+declares the `io.modelcontextprotocol/skills` extension; listed
+skills parse into served entries (safe relative files, required
+`SKILL.md`, upstream version hash; `dynamic` sets rejected) and
+register as virtual `<server>:<name>` skills in the catalog,
+summaries, and skill tool. Loads verify size + sha256 against the
+listing before returning content, with allowlist/hash-pin checks
+keyed by full id or bare name. `<server>:<scheme://.../SKILL.md>`
+addresses confirm through `skills/get`. Same-named skills from one
+server disambiguate by trailing URI segments (upstream `ids()`).
+
 Retained catalogs: successful listings persist under
 `.deep_agents/mcp/retained/<sha256>.json` keyed like upstream
 `savedKey` (only tool-determining config fields; 30-day TTL,

@@ -228,6 +228,9 @@ pub fn skill_names(workspace: &Path, harness_root: &Path) -> Vec<String> {
             }
         }
     }
+    for (id, _) in mcp_virtual_skills() {
+        names.insert(id);
+    }
     names.into_iter().collect()
 }
 
@@ -237,6 +240,90 @@ pub async fn catalog_block_for(workspace: &Path, harness_root: &Path) -> Option<
 
 /// Discovered skills with the source root and content hash. Used by preview
 /// and audit; the prompt catalog only needs name/description.
+/// MCP virtual skill ids (upstream `opencode.mcp.skill` `ids()`):
+/// `<server>:<name>`, same-named skills of one server disambiguated
+/// by trailing URI path segments joined with `.`, then by uri hash.
+fn mcp_virtual_skills() -> Vec<(String, Value)> {
+    let Some(manager) = crate::McpManager::global() else {
+        return Vec::new();
+    };
+    let served = manager.mcp_skills();
+    if served.is_empty() {
+        return Vec::new();
+    }
+    let label = |server: &str| server.replace('/', "%2F").replace('\\', "%5C");
+    let segments = |uri: &str| -> Vec<String> {
+        let stripped = match uri.find("://") {
+            Some(index) => &uri[index + 3..],
+            None => uri,
+        };
+        let stripped = stripped.strip_suffix("/SKILL.md").unwrap_or(stripped);
+        stripped.split('/').map(str::to_string).collect()
+    };
+    let base_id = |entry: &Value| -> String {
+        let server = entry.get("server").and_then(Value::as_str).unwrap_or("");
+        let name = entry.get("name").and_then(Value::as_str).unwrap_or("");
+        format!("{}:{}", label(server), name)
+    };
+    let mut groups: std::collections::BTreeMap<String, Vec<Value>> =
+        std::collections::BTreeMap::new();
+    for entry in served {
+        groups.entry(base_id(&entry)).or_default().push(entry);
+    }
+    let mut out: Vec<(String, Value)> = Vec::new();
+    for (base, group) in groups {
+        if group.len() == 1 {
+            out.push((base, group.into_iter().next().unwrap()));
+            continue;
+        }
+        let server = group[0]
+            .get("server")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let uri_segments: Vec<Vec<String>> = group
+            .iter()
+            .map(|entry| segments(entry.get("uri").and_then(Value::as_str).unwrap_or("")))
+            .collect();
+        let longest = uri_segments.iter().map(Vec::len).max().unwrap_or(0);
+        let mut labels: Option<Vec<String>> = None;
+        for depth in 2..=longest {
+            let candidate: Vec<String> = uri_segments
+                .iter()
+                .map(|parts| {
+                    let start = parts.len().saturating_sub(depth);
+                    parts[start..].join(".")
+                })
+                .collect();
+            let unique: std::collections::HashSet<&String> = candidate.iter().collect();
+            if unique.len() == candidate.len() {
+                labels = Some(candidate);
+                break;
+            }
+        }
+        match labels {
+            Some(labels) => {
+                for (entry, suffix) in group.into_iter().zip(labels) {
+                    out.push((format!("{}:{}", label(&server), suffix), entry));
+                }
+            }
+            None => {
+                use sha2::Digest as _;
+                for entry in group {
+                    let uri = entry.get("uri").and_then(Value::as_str).unwrap_or("");
+                    let hash = format!("{:x}", sha2::Sha256::digest(uri.as_bytes()));
+                    let parts = segments(uri);
+                    out.push((
+                        format!("{}:{}.{}", label(&server), parts.join("."), &hash[..8]),
+                        entry,
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
 pub async fn catalog_entries(
     workspace: &Path,
     harness_root: &Path,
@@ -295,6 +382,39 @@ pub async fn catalog_entries(
                 sha256,
             });
         }
+    }
+    for (id, served) in mcp_virtual_skills() {
+        let allowed_ok = allowed.as_ref().is_none_or(|set| {
+            set.contains(&id.to_ascii_lowercase())
+                || set.contains(
+                    &served
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_ascii_lowercase(),
+                )
+        });
+        if !allowed_ok || !seen.insert(id.to_ascii_lowercase()) {
+            continue;
+        }
+        entries.push(SkillEntry {
+            description: served
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            source: format!(
+                "mcp:{}",
+                served.get("server").and_then(Value::as_str).unwrap_or("")
+            ),
+            sha256: served
+                .pointer("/manifest/digest")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim_start_matches("sha256:")
+                .to_string(),
+            name: id,
+        });
     }
     entries.sort_by(|left, right| left.name.cmp(&right.name));
     entries
@@ -407,14 +527,187 @@ pub fn skill_summaries(
             });
         }
     }
+    for (id, served) in mcp_virtual_skills() {
+        let allowed_ok = allowed.as_ref().is_none_or(|set| {
+            set.contains(&id.to_ascii_lowercase())
+                || set.contains(
+                    &served
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_ascii_lowercase(),
+                )
+        });
+        if !allowed_ok || !seen.insert(id.to_ascii_lowercase()) {
+            continue;
+        }
+        out.push(SkillSummary {
+            id: id.clone(),
+            name: id,
+            description: served
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        });
+    }
     out.sort_by(|left, right| left.id.cmp(&right.id));
     out
+}
+
+/// Loads an MCP virtual skill (`<server>:<name>` or the confirm-by-uri
+/// address `<server>:<scheme://.../SKILL.md>`) with digest-verified
+/// reads (upstream `opencode.mcp.skill` resolver + read paths).
+async fn mcp_virtual_skill(ctx: &ToolContext, name: &str) -> ToolOutcome {
+    if !stark_config::flags::enabled("mcp_skills") {
+        return ToolOutcome::err(format!("Error: unknown skill '{name}'"));
+    }
+    let Some(manager) = crate::McpManager::global() else {
+        return ToolOutcome::err(format!("Error: unknown skill '{name}'"));
+    };
+    // Address form: <server>:<uri ending /SKILL.md with a scheme>.
+    let colon = name.find(':').unwrap_or(0);
+    let rest = &name[colon + 1..];
+    let is_address = colon > 0
+        && rest.ends_with("/SKILL.md")
+        && rest.split_once(':').is_some_and(|(scheme, after)| {
+            !scheme.is_empty()
+                && scheme
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
+                && scheme
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic())
+                && !after.is_empty()
+        });
+    let (id, served) = if is_address {
+        let server_label = &name[..colon];
+        let server = server_label
+            .replace("%2F", "/")
+            .replace("%2f", "/")
+            .replace("%5C", "\\");
+        match manager.confirm_skill(&server, rest, ctx).await {
+            Ok(served) => {
+                let id = format!("{server_label}:{}", {
+                    let uri = served.get("uri").and_then(Value::as_str).unwrap_or(rest);
+                    let stripped = match uri.find("://") {
+                        Some(index) => &uri[index + 3..],
+                        None => uri,
+                    };
+                    stripped
+                        .strip_suffix("/SKILL.md")
+                        .unwrap_or(stripped)
+                        .replace('/', ".")
+                });
+                (id, served)
+            }
+            Err(error) => {
+                ctx.audit_event(
+                    "skill_denied",
+                    name,
+                    serde_json::json!({"reason": "mcp_unconfirmed", "error": error}),
+                );
+                return ToolOutcome::err(format!(
+                    "Error: MCP skill '{name}' was not confirmed by its server: {error}"
+                ));
+            }
+        }
+    } else {
+        match mcp_virtual_skills()
+            .into_iter()
+            .find(|(id, _)| id.eq_ignore_ascii_case(name))
+        {
+            Some((id, served)) => (id, served),
+            None => {
+                ctx.audit_event(
+                    "skill_denied",
+                    name,
+                    serde_json::json!({"reason": "unknown"}),
+                );
+                return ToolOutcome::err(format!("Error: unknown skill '{name}'"));
+            }
+        }
+    };
+    let bare_name = served
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if let Some(allowed) = &ctx.allowed_skills
+        && !allowed.contains(&id.to_ascii_lowercase())
+        && !allowed.contains(&bare_name)
+    {
+        ctx.audit_event(
+            "skill_denied",
+            name,
+            serde_json::json!({"reason": "allowlist"}),
+        );
+        return ToolOutcome::err(format!(
+            "Error: skill '{name}' is not enabled for this agent"
+        ));
+    }
+    let bytes = match manager.read_skill_file(&served, "SKILL.md", ctx).await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            ctx.audit_event(
+                "skill_denied",
+                name,
+                serde_json::json!({"reason": "mcp_read_failed", "error": error}),
+            );
+            return ToolOutcome::err(format!(
+                "Error: MCP skill '{name}' could not be loaded: {error}"
+            ));
+        }
+    };
+    let text = String::from_utf8_lossy(&bytes).to_string();
+    use sha2::{Digest, Sha256};
+    let sha256 = format!("{:x}", Sha256::digest(text.as_bytes()));
+    if let Some(hashes) = &ctx.allowed_skill_hashes {
+        let expected = hashes
+            .get(&id.to_ascii_lowercase())
+            .or_else(|| hashes.get(&bare_name));
+        if let Some(expected) = expected
+            && expected != &sha256
+        {
+            ctx.audit_event(
+                "skill_denied",
+                name,
+                serde_json::json!({"reason": "pin_mismatch", "expected": expected, "found": sha256}),
+            );
+            return ToolOutcome::err(format!(
+                "Error: skill '{name}' changed (expected sha256 {expected}, found {sha256}); update the agent's skill_hashes"
+            ));
+        }
+    }
+    let body = skill_body(&text).to_string();
+    let server_name = served.get("server").and_then(Value::as_str).unwrap_or("");
+    ctx.audit_event(
+        "skill_loaded",
+        name,
+        serde_json::json!({"sha256": sha256, "source": format!("mcp:{server_name}")}),
+    );
+    let uri = served.get("uri").and_then(Value::as_str).unwrap_or("");
+    let files: Vec<PathBuf> = served
+        .get("files")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|f| f.get("path").and_then(Value::as_str).map(PathBuf::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    ToolOutcome::ok(skill_model_output(&id, &body, Path::new(uri), &files))
 }
 
 pub async fn skill(ctx: &ToolContext, args: &Value) -> ToolOutcome {
     let Some(name) = args.get("name").and_then(Value::as_str).map(str::trim) else {
         return ToolOutcome::err("Error: skill requires name");
     };
+    if name.contains(':') {
+        return mcp_virtual_skill(ctx, name).await;
+    }
     if name.is_empty()
         || !name
             .chars()

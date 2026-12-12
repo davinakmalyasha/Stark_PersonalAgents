@@ -362,6 +362,9 @@ struct McpServer {
     templates: RwLock<Vec<Value>>,
     /// Prompt definitions shaped `{server,name,description?,arguments:[{name,description?,required}]}`.
     prompts: RwLock<Vec<Value>>,
+    /// Served MCP skills (parsed entries with verified file digests),
+    /// populated when the `mcp_skills` flag is on.
+    skills: RwLock<Vec<Value>>,
     /// Negotiated server `instructions` (initialize result), preferred
     /// over the config-file text when present.
     server_instructions: RwLock<String>,
@@ -414,6 +417,7 @@ impl McpServer {
             resources: RwLock::new(Vec::new()),
             templates: RwLock::new(Vec::new()),
             prompts: RwLock::new(Vec::new()),
+            skills: RwLock::new(Vec::new()),
             server_instructions: RwLock::new(String::new()),
             server_title: RwLock::new(String::new()),
             resources_changed: Arc::new(AtomicBool::new(false)),
@@ -652,6 +656,14 @@ impl rmcp::ClientHandler for StarkMcpHandler {
                 .with_form(rmcp::model::FormElicitationCapability::new())
                 .with_url(rmcp::model::UrlElicitationCapability::new()),
         );
+        if stark_config::flags::enabled("mcp_skills") {
+            let mut extensions = rmcp::model::ExtensionCapabilities::new();
+            extensions.insert(
+                rmcp::model::SKILLS_EXTENSION_ID.to_string(),
+                serde_json::Map::new(),
+            );
+            capabilities.extensions = Some(extensions);
+        }
         rmcp::model::ClientConfig::new(
             capabilities.build(),
             rmcp::model::Implementation::new(CLIENT_NAME, CLIENT_VERSION),
@@ -1136,6 +1148,12 @@ async fn install_session(
     if let Ok(mut guard) = server.prompts.write() {
         *guard = prompts;
     }
+    if stark_config::flags::enabled("mcp_skills") {
+        let served = list_served_skills(&server.name, &session.service).await;
+        if let Ok(mut guard) = server.skills.write() {
+            *guard = served;
+        }
+    }
     {
         let mut guard = server.session.lock().await;
         *guard = Some(session);
@@ -1334,6 +1352,106 @@ async fn list_catalogs(
         }
     }
     (resources, templates, prompts)
+}
+
+/// Parses one listed skill entry into a served entry (upstream
+/// `parseEntry`): files are the resources under the skill's folder
+/// with safe relative paths; `SKILL.md` must be listed; `dynamic`
+/// resource sets are rejected. Version is the upstream sha256 over
+/// server + uri + sorted file uri/digest pairs.
+fn parse_served_skill(server_name: &str, raw: &Value) -> Option<Value> {
+    let uri = raw.get("uri").and_then(Value::as_str)?;
+    let resources = raw.get("resources")?;
+    if resources.as_str() == Some("dynamic") {
+        return None;
+    }
+    let files = resources.as_array()?;
+    let root_end = uri.rfind('/')? + 1;
+    let root = &uri[..root_end];
+    let mut listed: Vec<Value> = Vec::new();
+    for resource in files {
+        let Some(resource_uri) = resource.get("uri").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(rel) = resource_uri.strip_prefix(root) else {
+            continue;
+        };
+        if rel.is_empty()
+            || rel.starts_with('/')
+            || rel
+                .split('/')
+                .any(|seg| seg.is_empty() || seg == ".." || seg == ".")
+        {
+            continue;
+        }
+        listed.push(json!({
+            "path": rel,
+            "uri": resource_uri,
+            "digest": resource.get("digest").and_then(Value::as_str).unwrap_or_default(),
+            "size": resource.get("size").and_then(Value::as_u64).unwrap_or(0),
+        }));
+    }
+    let manifest = listed.iter().find(|f| f["path"] == "SKILL.md")?.clone();
+    let name = raw
+        .get("frontmatter")
+        .and_then(|fm| fm.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let description = raw
+        .get("frontmatter")
+        .and_then(|fm| fm.get("description"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let mut hashed: Vec<String> = files
+        .iter()
+        .filter_map(|r| {
+            Some(format!(
+                "{} {}",
+                r.get("uri").and_then(Value::as_str)?,
+                r.get("digest").and_then(Value::as_str)?
+            ))
+        })
+        .collect();
+    hashed.sort();
+    let mut parts: Vec<String> = vec![server_name.to_string(), uri.to_string()];
+    parts.extend(hashed);
+    let joined = parts
+        .iter()
+        .map(|part| format!("{}:{}", part.len(), part))
+        .collect::<String>();
+    use sha2::Digest as _;
+    let version = format!("sha256:{:x}", sha2::Sha256::digest(joined.as_bytes()));
+    Some(json!({
+        "server": server_name,
+        "uri": uri,
+        "name": name,
+        "description": description,
+        "manifest": manifest,
+        "files": listed.iter().filter(|f| f["path"] != "SKILL.md").cloned().collect::<Vec<_>>(),
+        "version": version,
+    }))
+}
+
+/// Best-effort `skills/list` → parsed served entries (flag-gated by
+/// callers; servers without the extension yield an empty list).
+async fn list_served_skills(
+    server_name: &str,
+    service: &rmcp::service::RunningService<rmcp::service::RoleClient, StarkMcpHandler>,
+) -> Vec<Value> {
+    let Ok(skills) = service.list_all_skills().await else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for skill in &skills {
+        if let Ok(raw) = serde_json::to_value(skill)
+            && let Some(served) = parse_served_skill(server_name, &raw)
+        {
+            out.push(served);
+        }
+    }
+    out
 }
 
 /// `tools/call` with Stark's existing result shaping: text blocks joined as
@@ -2274,6 +2392,164 @@ impl McpManager {
             }
         }
         prompts
+    }
+
+    /// All served MCP skills across connected servers (`mcp_skills`
+    /// flag-gated by callers).
+    pub fn mcp_skills(&self) -> Vec<Value> {
+        if !stark_config::flags::enabled("mcp_skills") {
+            return Vec::new();
+        }
+        let servers = match self.servers.read() {
+            Ok(servers) => servers.values().cloned().collect::<Vec<_>>(),
+            Err(_) => return Vec::new(),
+        };
+        let mut out = Vec::new();
+        for server in &servers {
+            if server.status() != "connected" {
+                continue;
+            }
+            if let Ok(guard) = server.skills.read() {
+                out.extend(guard.iter().cloned());
+            }
+        }
+        out
+    }
+
+    /// Reads one served skill file through `resources/read`, verifying
+    /// size and sha256 digest against the listed entry (upstream
+    /// `readSkill` checks). Returns the decoded bytes.
+    pub async fn read_skill_file(
+        &self,
+        served: &Value,
+        file_path: &str,
+        ctx: &ToolContext,
+    ) -> Result<Vec<u8>, String> {
+        let server_name = served
+            .get("server")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let server = self.server_for(&server_name)?;
+        if server.status() != "connected" {
+            return Err(format!(
+                "MCP server '{server_name}' is not connected (status: {})",
+                server.status()
+            ));
+        }
+        if !scope_matches(&server.config.scopes, &ctx.scope) {
+            return Err(format!(
+                "MCP skill '{server_name}' is not exposed to scope '{}'",
+                ctx.scope
+            ));
+        }
+        let entry = if file_path == "SKILL.md" {
+            served.get("manifest").cloned()
+        } else {
+            served
+                .get("files")
+                .and_then(Value::as_array)
+                .and_then(|files| {
+                    files
+                        .iter()
+                        .find(|f| f.get("path").and_then(Value::as_str) == Some(file_path))
+                        .cloned()
+                })
+        }
+        .ok_or_else(|| format!("skill file '{file_path}' is not listed by '{server_name}'"))?;
+        let uri = entry
+            .get("uri")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let content = self.read_resource(&server_name, &uri, ctx).await?;
+        use base64::Engine as _;
+        let mut bytes: Vec<u8> = Vec::new();
+        for part in content
+            .get("contents")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(text) = part.get("text").and_then(Value::as_str) {
+                bytes.extend_from_slice(text.as_bytes());
+            } else if let Some(blob) = part.get("blob").and_then(Value::as_str) {
+                let compact: String = blob.chars().filter(|c| !c.is_whitespace()).collect();
+                bytes.extend(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(&compact)
+                        .map_err(|error| error.to_string())?,
+                );
+            }
+        }
+        // Verify against the listed digest/size (size first, like rmcp).
+        let expected_size = entry.get("size").and_then(Value::as_u64).unwrap_or(0);
+        if bytes.len() as u64 != expected_size {
+            return Err(format!(
+                "skill file {uri} is {} bytes, the manifest says {expected_size}",
+                bytes.len()
+            ));
+        }
+        let digest = entry
+            .get("digest")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        use sha2::Digest as _;
+        let actual = format!("sha256:{:x}", sha2::Sha256::digest(&bytes));
+        if actual != digest {
+            return Err(format!(
+                "skill file {uri} has digest {actual}, the manifest says {digest}"
+            ));
+        }
+        Ok(bytes)
+    }
+
+    /// Confirms a skill by its SKILL.md URI via `skills/get`
+    /// (upstream resolver for `<server>:<uri>` addresses) and caches
+    /// the served entry on the server.
+    pub async fn confirm_skill(
+        &self,
+        server_name: &str,
+        uri: &str,
+        ctx: &ToolContext,
+    ) -> Result<Value, String> {
+        let server = self.server_for(server_name)?;
+        if server.status() != "connected" {
+            return Err(format!(
+                "MCP server '{server_name}' is not connected (status: {})",
+                server.status()
+            ));
+        }
+        if !scope_matches(&server.config.scopes, &ctx.scope) {
+            return Err(format!(
+                "MCP skill '{server_name}' is not exposed to scope '{}'",
+                ctx.scope
+            ));
+        }
+        let timeout = Duration::from_secs_f64(server.config.tool_timeout_sec.max(1.0));
+        let guard = server.session.lock().await;
+        let session = guard
+            .as_ref()
+            .ok_or_else(|| format!("MCP server '{server_name}' has no session"))?;
+        set_bridge(&server, ctx, &format!("get_skill:{uri}")).await;
+        let params = rmcp::model::GetSkillRequestParams::new(uri.to_string());
+        let result = tokio::time::timeout(timeout, session.service.get_skill(params))
+            .await
+            .map_err(|_| format!("MCP get_skill {server_name}:{uri} timed out"))?
+            .map_err(|error| error.to_string());
+        server.clear_bridge().await;
+        let result = result?;
+        let raw = serde_json::to_value(&result.skill).map_err(|error| error.to_string())?;
+        let served = parse_served_skill(server_name, &raw)
+            .ok_or_else(|| format!("MCP server '{server_name}' did not confirm skill '{uri}'"))?;
+        if let Ok(mut skills) = server.skills.write()
+            && !skills
+                .iter()
+                .any(|s| s.get("uri").and_then(Value::as_str) == Some(uri))
+        {
+            skills.push(served.clone());
+        }
+        Ok(served)
     }
 
     fn server_for(&self, name: &str) -> Result<Arc<McpServer>, String> {
@@ -3694,6 +3970,19 @@ mod live_tests {
     fn fake_server_script() -> &'static str {
         r#"
 import readline from 'node:readline';
+import { createHash } from 'node:crypto';
+
+const SKILL_MD = '---\nname: guide\ndescription: Guide skill\n---\n# Guide\nDo the thing.\n';
+const REF_MD = '# Reference\nDetails.\n';
+const digest = (s) => 'sha256:' + createHash('sha256').update(s).digest('hex');
+const SKILL_ENTRY = {
+  uri: 'skill://acme/guide/SKILL.md',
+  frontmatter: { name: 'guide', description: 'Guide skill' },
+  resources: [
+    { uri: 'skill://acme/guide/SKILL.md', digest: digest(SKILL_MD), size: Buffer.byteLength(SKILL_MD) },
+    { uri: 'skill://acme/guide/ref.md', digest: digest(REF_MD), size: Buffer.byteLength(REF_MD) },
+  ],
+};
 
 const rl = readline.createInterface({ input: process.stdin });
 rl.on('line', (line) => {
@@ -3705,7 +3994,7 @@ rl.on('line', (line) => {
   if (method === 'initialize') {
     result = {
       protocolVersion: '2025-06-18',
-      capabilities: {},
+      capabilities: { extensions: { 'io.modelcontextprotocol/skills': {} } },
       serverInfo: { name: 'fake', title: 'Fake MCP', version: '1' },
       instructions: 'Live instructions from the server.',
     };
@@ -3733,9 +4022,19 @@ rl.on('line', (line) => {
     result = { resourceTemplates: [
       { uriTemplate: 'docs://{id}', name: 'Doc', description: 'One doc' },
     ] };
+  } else if (method === 'skills/list') {
+    result = { skills: [SKILL_ENTRY] };
+  } else if (method === 'skills/get') {
+    result = { skill: SKILL_ENTRY };
   } else if (method === 'resources/read') {
     const uri = (req.params || {}).uri ?? '';
-    result = { contents: [{ uri, text: 'body of ' + uri, mimeType: 'text/plain' }] };
+    if (uri === SKILL_ENTRY.uri) {
+      result = { contents: [{ uri, text: SKILL_MD, mimeType: 'text/markdown' }] };
+    } else if (uri === 'skill://acme/guide/ref.md') {
+      result = { contents: [{ uri, text: REF_MD, mimeType: 'text/markdown' }] };
+    } else {
+      result = { contents: [{ uri, text: 'body of ' + uri, mimeType: 'text/plain' }] };
+    }
   } else if (method === 'prompts/list') {
     result = { prompts: [
       { name: 'summarize', description: 'Summarize input', arguments: [
@@ -3899,9 +4198,91 @@ rl.on('line', (line) => {
         let _ = manager.remove_server("fake").await;
     }
 
+    #[tokio::test]
+    async fn stdio_server_mcp_skills_virtual_and_verified() {
+        // SAFETY: tests in this binary do not read the environment
+        // concurrently in a data-racing way; flag resolution is the
+        // only consumer and it re-reads per call.
+        unsafe { std::env::set_var("OPENCODE_FLAGS", "mcp_skills") };
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake_mcp.mjs");
+        std::fs::write(&script, fake_server_script()).unwrap();
+        let config = json!({"servers": {"fake": {
+            "command": "node",
+            "args": [script.to_string_lossy()],
+            "scopes": ["developer"],
+            "approval": "auto",
+            "startup_timeout_sec": 10,
+            "tool_timeout_sec": 10
+        }}});
+        let config_dir = dir.path().join(".deep_agents");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(config_dir.join("mcp_servers.json"), config.to_string()).unwrap();
+        // The virtual-skill catalog reads the global manager; this
+        // test owns it by initializing global with the same root.
+        let manager = McpManager::init(dir.path());
+        manager.clone().start_all().await;
+        let mut served = Vec::new();
+        for _ in 0..300 {
+            served = manager.mcp_skills();
+            if !served.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(served.len(), 1, "skills not listed: {served:?}");
+        assert_eq!(served[0]["name"], "guide");
+        assert_eq!(served[0]["files"][0]["path"], "ref.md");
+        assert!(served[0]["version"].as_str().unwrap().starts_with("sha256:"));
+
+        // Catalog + summaries surface the virtual skill.
+        let entries = crate::skills::catalog_entries(dir.path(), dir.path(), None).await;
+        let entry = entries
+            .iter()
+            .find(|e| e.name == "fake:guide")
+            .expect("virtual skill in catalog");
+        assert_eq!(entry.description, "Guide skill");
+        assert_eq!(entry.source, "mcp:fake");
+
+        let ctx = ToolContext::new(
+            dir.path(),
+            "mcp-test",
+            Arc::new(crate::QuestionBroker::new()),
+        )
+        .with_scope("developer");
+        // Load through the skill tool with digest verification.
+        let outcome = crate::skills::skill(&ctx, &json!({"name": "fake:guide"})).await;
+        assert!(!outcome.is_error, "{}", outcome.content);
+        assert!(outcome.content.contains("# Guide"), "{}", outcome.content);
+        assert!(outcome.content.contains("ref.md"), "{}", outcome.content);
+
+        // Confirm-by-uri address resolves through skills/get.
+        let outcome = crate::skills::skill(
+            &ctx,
+            &json!({"name": "fake:skill://acme/guide/SKILL.md"}),
+        )
+        .await;
+        assert!(!outcome.is_error, "{}", outcome.content);
+        assert!(outcome.content.contains("# Guide"), "{}", outcome.content);
+        let _ = manager.remove_server("fake").await;
+    }
+
     fn notifying_server_script() -> &'static str {
         r#"
 import readline from 'node:readline';
+import { createHash } from 'node:crypto';
+
+const SKILL_MD = '---\nname: guide\ndescription: Guide skill\n---\n# Guide\nDo the thing.\n';
+const REF_MD = '# Reference\nDetails.\n';
+const digest = (s) => 'sha256:' + createHash('sha256').update(s).digest('hex');
+const SKILL_ENTRY = {
+  uri: 'skill://acme/guide/SKILL.md',
+  frontmatter: { name: 'guide', description: 'Guide skill' },
+  resources: [
+    { uri: 'skill://acme/guide/SKILL.md', digest: digest(SKILL_MD), size: Buffer.byteLength(SKILL_MD) },
+    { uri: 'skill://acme/guide/ref.md', digest: digest(REF_MD), size: Buffer.byteLength(REF_MD) },
+  ],
+};
 
 const rl = readline.createInterface({ input: process.stdin });
 rl.on('line', (line) => {
@@ -3913,7 +4294,7 @@ rl.on('line', (line) => {
   if (method === 'initialize') {
     result = {
       protocolVersion: '2025-06-18',
-      capabilities: {},
+      capabilities: { extensions: { 'io.modelcontextprotocol/skills': {} } },
       serverInfo: { name: 'fake', title: 'Fake MCP', version: '1' },
       instructions: 'Live instructions from the server.',
     };

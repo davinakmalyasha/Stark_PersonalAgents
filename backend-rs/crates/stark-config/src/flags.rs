@@ -270,7 +270,11 @@ mod tests {
         let map = resolve(Some("all"), &BTreeMap::new(), "local");
         assert_eq!(state(&map, "env_secrets"), (false, Source::Default));
         assert_eq!(state(&map, "model_speeds"), (false, Source::Default));
-        let map = resolve(Some("env_secrets,model_speeds"), &BTreeMap::new(), "release");
+        let map = resolve(
+            Some("env_secrets,model_speeds"),
+            &BTreeMap::new(),
+            "release",
+        );
         assert_eq!(state(&map, "env_secrets"), (true, Source::Env));
         assert_eq!(state(&map, "model_speeds"), (true, Source::Env));
         // New default-on keys follow the channel.

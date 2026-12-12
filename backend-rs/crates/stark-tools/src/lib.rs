@@ -31,6 +31,7 @@ pub mod shell;
 pub mod shell_select;
 mod skills;
 mod todo;
+mod tool_repair;
 mod truncate;
 mod verify;
 
@@ -1480,6 +1481,53 @@ async fn repair_direct_program_call(name: &str, args: &Value, ctx: &ToolContext)
 }
 
 pub async fn dispatch(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcome {
+    // Tool-input repair (upstream `opencode.tool.input.repair`):
+    // alias foreign tool names when the target exists and the called
+    // name does not, repair the input against the tool schema, and
+    // prepend the upstream `<tool-repair>` note so the model learns
+    // the real name. `execute` itself is never repaired (its inner
+    // calls repair normally through this same dispatch).
+    let aliased = tool_repair::TOOL_ALIASES
+        .iter()
+        .find(|(alias, _)| *alias == name)
+        .map(|(_, target)| *target)
+        // Raw list check: `contract().tool("bash")` itself falls back
+        // to shell, which would hide the alias.
+        .filter(|target| {
+            contract().tools.iter().any(|tool| tool.name == *target)
+                && !contract().tools.iter().any(|tool| tool.name == name)
+        });
+    let effective = aliased.unwrap_or(name);
+    let mut repaired = args.clone();
+    if effective != "execute" {
+        if let Some(spec) = contract().tool(effective) {
+            repaired = tool_repair::repair_tool_input(&repaired, &spec.parameters);
+        }
+        if effective == "shell" {
+            repaired = tool_repair::rename_shell_cwd(&repaired);
+        }
+    }
+    let outcome = dispatch_inner(effective, &repaired, ctx).await;
+    if let Some(target) = aliased {
+        let note = if ctx.in_program {
+            format!(
+                "<tool-repair>\nThere is no \"{name}\" tool, so this ran inside execute as {}(input). Call it there next time.\n</tool-repair>\n\n",
+                code_mode_tool_expression(target)
+            )
+        } else {
+            format!(
+                "<tool-repair>\nThere is no \"{name}\" tool, so this ran as \"{target}\". Call \"{target}\" next time.\n</tool-repair>\n\n"
+            )
+        };
+        return ToolOutcome {
+            content: format!("{note}{}", outcome.content),
+            ..outcome
+        };
+    }
+    outcome
+}
+
+async fn dispatch_inner(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcome {
     // `bash` is the pre-shell name; old prompts/configs keep working.
     let name = if name == "bash" { "shell" } else { name };
     // `structured_output` is handled by the core run loop for direct calls

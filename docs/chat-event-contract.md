@@ -441,6 +441,18 @@ stay cache-stable across outages. Failed connects record backoff
 2s×4^n×6 before the first); a tool call past the backoff revives
 the server in the background and fails fast.
 
+Tool calls repair like upstream `opencode.tool.input.repair`:
+foreign names (`bash`/`Bash`) alias to `shell` only when the
+target exists and the called name does not, shell `cwd` renames to
+`workdir`, and inputs repair against the tool schema (stringified
+JSON, numeric/boolean strings, null/placeholder drops,
+closed-object extra drops, tuple/dictionary items, `$ref`/union
+narrowing, depth 6). Repaired alias calls prepend the upstream
+`<tool-repair>` note (direct and inside-execute variants).
+Divergence: core-branched tools (delegate, groups, schedule, …)
+bypass `dispatch` and skip repair; their handlers validate
+arguments themselves.
+
 ## Plugin RPC
 
 `POST /api/rpc/{rpcID}/{method}` with body `{input}` dispatches to

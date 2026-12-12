@@ -549,6 +549,23 @@ directory publishing confines to the workspace with a broker
 approval outside it instead of per-file permission assertions;
 `artifact.updated` events are not published.
 
+## Push notifications
+
+Upstream's relay scheme (not VAPID/Web Push): phones register at
+`PUT /api/experimental/push/device/{id}` (https callback, P-256
+public key; server answers its ECDH public key), and each
+notification is sealed AES-256-GCM under HKDF(ECDH, salt=device id,
+info=`OpenCode mobile notifications v2`) and POSTed as `{box}`
+(silent `{box, silent:true}` for clears) with the upstream
+2600-byte truncation ladder; 404/410 evicts the device. Bells
+(device > session > device default; `attention` level receives
+only attention notifications), pauses, and settings mirror
+upstream. The watcher is poll-based over run/broker state
+(documented divergence from upstream bus subscriptions): turn
+finished/failed (subagent-running suppression), permission/form
+batches, clears on answer/new prompt/view (>5s)/delete. Push
+`send` plugin hooks are not honored yet.
+
 ## Plugin RPC
 
 `POST /api/rpc/{rpcID}/{method}` with body `{input}` dispatches to

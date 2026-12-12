@@ -1299,7 +1299,9 @@ mod tests {
         assert_eq!(content["files"]["index.html"], "<h1>hi</h1>");
 
         // View serves entry by default and subpaths by name.
-        let (bytes, mime) = read_local_file(&store, dir.path(), &id, None).await.unwrap();
+        let (bytes, mime) = read_local_file(&store, dir.path(), &id, None)
+            .await
+            .unwrap();
         assert_eq!(String::from_utf8_lossy(&bytes), "<h1>hi</h1>");
         assert!(mime.starts_with("text/html"), "{mime}");
         let (bytes, mime) = read_local_file(&store, dir.path(), &id, Some("app.js"))
@@ -1307,9 +1309,11 @@ mod tests {
             .unwrap();
         assert!(mime.starts_with("application/javascript"), "{mime}");
         assert_eq!(String::from_utf8_lossy(&bytes), "console.log(1)");
-        assert!(read_local_file(&store, dir.path(), &id, Some("../escape"))
-            .await
-            .is_err());
+        assert!(
+            read_local_file(&store, dir.path(), &id, Some("../escape"))
+                .await
+                .is_err()
+        );
 
         // spa needs capability the local provider lacks.
         let spa = create_artifact(
@@ -1355,7 +1359,10 @@ mod tests {
         assert_eq!(bundled["entry"], "index.html");
         let bundled_id = bundled["id"].as_str().unwrap().to_string();
         let content = get_artifact(&store, dir.path(), &bundled_id).await.unwrap();
-        assert!(content["files"].get("dist/index.html").is_some(), "{content}");
+        assert!(
+            content["files"].get("dist/index.html").is_some(),
+            "{content}"
+        );
         assert!(content["files"].get("secret.txt").is_none(), "{content}");
 
         // Update replaces text files; omitted binary stays.
@@ -1390,12 +1397,8 @@ mod tests {
         std::fs::write(site.join("index.html"), "<p>dir</p>").unwrap();
         std::fs::write(site.join("sub/page.txt"), "page").unwrap();
         std::fs::write(site.join(".hidden"), "skip").unwrap();
-        let ctx = ToolContext::new(
-            dir.path(),
-            "art-test",
-            Arc::new(QuestionBroker::new()),
-        )
-        .with_scope("developer");
+        let ctx = ToolContext::new(dir.path(), "art-test", Arc::new(QuestionBroker::new()))
+            .with_scope("developer");
 
         let created = crate::dispatch(
             "artifact_create",
@@ -1414,4 +1417,3 @@ mod tests {
         assert!(content["files"].get(".hidden").is_none(), "{content}");
     }
 }
-

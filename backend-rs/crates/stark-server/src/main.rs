@@ -52,6 +52,7 @@ mod harness_lock;
 mod inbox_loop;
 mod pairing;
 mod pty_daemon;
+mod push_watcher;
 mod schedule_runner;
 mod screen_routes;
 mod space_store;
@@ -1356,6 +1357,26 @@ async fn main() -> anyhow::Result<()> {
             "/api/experimental/artifacts/{artifact_id}/view/{*path}",
             get(artifact_view_wildcard_route),
         )
+        .route("/api/experimental/push", get(push_get_handler))
+        .route(
+            "/api/experimental/push/device/{device_id}",
+            axum::routing::put(push_device_register_handler)
+                .patch(push_device_update_handler)
+                .delete(push_device_remove_handler),
+        )
+        .route(
+            "/api/experimental/push/device/{device_id}/session/{session_id}",
+            axum::routing::put(push_device_session_set_handler)
+                .delete(push_device_session_remove_handler),
+        )
+        .route(
+            "/api/experimental/push/session/{session_id}",
+            axum::routing::put(push_session_set_handler).delete(push_session_remove_handler),
+        )
+        .route(
+            "/api/experimental/push/settings",
+            axum::routing::put(push_settings_handler),
+        )
         .route(
             "/api/schedules/{schedule_id}",
             delete(delete_schedule_handler),
@@ -1518,6 +1539,10 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(&address).await?;
     background.push(tokio::spawn(schedule_loop(
         scheduler_state,
+        shutdown.clone(),
+    )));
+    background.push(tokio::spawn(push_watcher::push_watcher_loop(
+        state.clone(),
         shutdown.clone(),
     )));
     background.push(tokio::spawn(group_loop(
@@ -5983,6 +6008,7 @@ async fn session_remove_handler(
         let _ = state.store.delete_chat(id).await;
         let _ = state.store.remove_session_search(id).await;
         state.runs.forget(id);
+        push_watcher::push_on_deleted(&state, id).await;
     }
     StatusCode::NO_CONTENT.into_response()
 }
@@ -7517,6 +7543,7 @@ async fn session_view_handler(
         return not_found(format!("session not found: {session_id}")).into_response();
     }
     let idle = request.get("idle").and_then(Value::as_i64).unwrap_or(0);
+    push_watcher::push_on_viewed(&state, &session_id, idle).await;
     match state.store.set_chat_viewed(&session_id, idle).await {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => bad_request(error.to_string()).into_response(),
@@ -11641,6 +11668,133 @@ async fn artifact_view_inner(
     {
         Ok((bytes, mime)) => ([(axum::http::header::CONTENT_TYPE, mime)], bytes).into_response(),
         Err(error) => artifact_error_response(&error),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Push (upstream experimental push group).
+
+fn valid_device_id(id: &str) -> bool {
+    let parts: Vec<&str> = id.split('-').collect();
+    matches!(parts.len(), 5)
+        && [8, 4, 4, 4, 12]
+            .iter()
+            .zip(parts.iter())
+            .all(|(len, part)| {
+                part.len() == *len
+                    && part
+                        .chars()
+                        .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+            })
+}
+
+#[allow(clippy::result_large_err)]
+fn bell_from(value: &Value) -> Result<stark_core::push::Bell, Response> {
+    serde_json::from_value(value.clone())
+        .map_err(|error| bad_request(format!("invalid bell: {error}")).into_response())
+}
+
+fn push_error_response(error: &stark_core::push::PushError) -> Response {
+    match error {
+        stark_core::push::PushError::Invalid(reason) => bad_request(reason.clone()).into_response(),
+        stark_core::push::PushError::NotFound(id) => {
+            not_found(format!("No phone registered with ID {id}.")).into_response()
+        }
+    }
+}
+
+async fn push_get_handler(State(state): State<ServerState>) -> Response {
+    Json(json!({"data": stark_core::push::info(&state.store).await})).into_response()
+}
+
+async fn push_device_register_handler(
+    State(state): State<ServerState>,
+    Path(device_id): Path<String>,
+    Json(request): Json<Value>,
+) -> Response {
+    if !valid_device_id(&device_id) {
+        return bad_request(format!("invalid deviceID: {device_id}")).into_response();
+    }
+    match stark_core::push::register_device(&state.store, &device_id, &request).await {
+        Ok(registered) => Json(json!({"data": registered})).into_response(),
+        Err(error) => push_error_response(&error),
+    }
+}
+
+async fn push_device_remove_handler(
+    State(state): State<ServerState>,
+    Path(device_id): Path<String>,
+) -> Response {
+    stark_core::push::remove_device(&state.store, &device_id).await;
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn push_device_update_handler(
+    State(state): State<ServerState>,
+    Path(device_id): Path<String>,
+    Json(request): Json<Value>,
+) -> Response {
+    match stark_core::push::update_device(&state.store, &device_id, &request).await {
+        Ok(device) => Json(json!({"data": device})).into_response(),
+        Err(error) => push_error_response(&error),
+    }
+}
+
+async fn push_device_session_set_handler(
+    State(state): State<ServerState>,
+    Path((device_id, session_id)): Path<(String, String)>,
+    Json(request): Json<Value>,
+) -> Response {
+    let bell = match bell_from(&request) {
+        Ok(bell) => bell,
+        Err(response) => return response,
+    };
+    match stark_core::push::set_device_bell(&state.store, &device_id, &session_id, bell).await {
+        Ok(saved) => Json(json!({"data": saved})).into_response(),
+        Err(error) => push_error_response(&error),
+    }
+}
+
+async fn push_device_session_remove_handler(
+    State(state): State<ServerState>,
+    Path((device_id, session_id)): Path<(String, String)>,
+) -> Response {
+    match stark_core::push::remove_device_bell(&state.store, &device_id, &session_id).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => push_error_response(&error),
+    }
+}
+
+async fn push_session_set_handler(
+    State(state): State<ServerState>,
+    Path(session_id): Path<String>,
+    Json(request): Json<Value>,
+) -> Response {
+    let bell = match bell_from(&request) {
+        Ok(bell) => bell,
+        Err(response) => return response,
+    };
+    match stark_core::push::set_session_bell(&state.store, &session_id, bell).await {
+        Ok(saved) => Json(json!({"data": saved})).into_response(),
+        Err(error) => push_error_response(&error),
+    }
+}
+
+async fn push_session_remove_handler(
+    State(state): State<ServerState>,
+    Path(session_id): Path<String>,
+) -> Response {
+    stark_core::push::remove_session_bell(&state.store, &session_id).await;
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn push_settings_handler(
+    State(state): State<ServerState>,
+    Json(request): Json<Value>,
+) -> Response {
+    match stark_core::push::set_settings(&state.store, &request).await {
+        Ok(saved) => Json(json!({"data": saved})).into_response(),
+        Err(error) => push_error_response(&error),
     }
 }
 
@@ -15883,6 +16037,80 @@ mod tests {
         assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
         let gone = automation_get_handler(State(state.clone()), Path(id.clone())).await;
         assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn push_routes_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
+        // NIST P-256 base point as a fixed valid uncompressed key.
+        let phone_key =
+            "BGsX0fLhLEJH+Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT+NC4v4af5uO5+tKfA+eFivOM1drMV7Oy7ZAaDe/UfU=";
+        let device_id = "11111111-2222-3333-4444-555555555555";
+        let future = chrono::Utc::now().timestamp_millis() + 3_600_000;
+        let registered = push_device_register_handler(
+            State(state.clone()),
+            Path(device_id.to_string()),
+            Json(json!({
+                "callbackURL": "https://relay.example/push",
+                "expiresAt": future,
+                "publicKey": phone_key,
+                "platform": "android",
+                "name": "Phone",
+            })),
+        )
+        .await;
+        assert_eq!(registered.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(registered.into_body(), 1024 * 1024).await.unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let server_key = value["data"]["publicKey"].as_str().expect("server key");
+        assert_eq!(server_key.len(), 88);
+
+        // Bad callback URL rejected.
+        let bad = push_device_register_handler(
+            State(state.clone()),
+            Path("22222222-2222-3333-4444-555555555555".to_string()),
+            Json(json!({
+                "callbackURL": "http://relay.example/push",
+                "expiresAt": future,
+                "publicKey": phone_key,
+                "platform": "ios",
+                "name": "Phone",
+            })),
+        )
+        .await;
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+        // Info lists the device without callback URL or keys.
+        let info = push_get_handler(State(state.clone())).await;
+        let body = axum::body::to_bytes(info.into_body(), 1024 * 1024).await.unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains(device_id), "{text}");
+        assert!(!text.contains("callbackURL"), "{text}");
+        assert!(!text.contains(server_key), "{text}");
+
+        // Session bell + settings round-trip.
+        let bell = push_session_set_handler(
+            State(state.clone()),
+            Path("ses-1".to_string()),
+            Json(json!({"level": "attention"})),
+        )
+        .await;
+        assert_eq!(bell.status(), StatusCode::OK);
+        let settings = push_settings_handler(
+            State(state.clone()),
+            Json(json!({"paused": true})),
+        )
+        .await;
+        assert_eq!(settings.status(), StatusCode::OK);
+
+        // Remove device.
+        let removed = push_device_remove_handler(
+            State(state.clone()),
+            Path(device_id.to_string()),
+        )
+        .await;
+        assert_eq!(removed.status(), StatusCode::NO_CONTENT);
     }
 
     #[tokio::test]

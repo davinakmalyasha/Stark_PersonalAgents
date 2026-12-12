@@ -34,6 +34,7 @@ pub mod integrations;
 mod notes;
 pub mod plugins;
 mod prompt;
+pub mod push;
 mod rollout_trace;
 mod schedules;
 mod status_budget;

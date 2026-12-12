@@ -1210,6 +1210,14 @@ async fn main() -> anyhow::Result<()> {
             post(mcp_restart_handler),
         )
         .route(
+            "/api/mcp/servers/{server_name}/connect",
+            post(mcp_connect_handler),
+        )
+        .route(
+            "/api/mcp/servers/{server_name}/disconnect",
+            post(mcp_disconnect_handler),
+        )
+        .route(
             "/api/groups/{project_id}/update",
             post(group_update_handler),
         )
@@ -8109,6 +8117,32 @@ async fn mcp_restart_handler(Path(server_name): Path<String>) -> Response {
         );
     };
     match manager.restart_server(&server_name).await {
+        Ok(servers) => Json(json!({"servers": servers})).into_response(),
+        Err(error) => mcp_error(StatusCode::NOT_FOUND, &error),
+    }
+}
+
+async fn mcp_connect_handler(Path(server_name): Path<String>) -> Response {
+    let Some(manager) = stark_tools::McpManager::global() else {
+        return mcp_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "MCP manager is not initialized",
+        );
+    };
+    match manager.connect_server_runtime(&server_name).await {
+        Ok(servers) => Json(json!({"servers": servers})).into_response(),
+        Err(error) => mcp_error(StatusCode::NOT_FOUND, &error),
+    }
+}
+
+async fn mcp_disconnect_handler(Path(server_name): Path<String>) -> Response {
+    let Some(manager) = stark_tools::McpManager::global() else {
+        return mcp_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "MCP manager is not initialized",
+        );
+    };
+    match manager.disconnect_server_runtime(&server_name).await {
         Ok(servers) => Json(json!({"servers": servers})).into_response(),
         Err(error) => mcp_error(StatusCode::NOT_FOUND, &error),
     }

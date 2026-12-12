@@ -34,8 +34,34 @@ const MAX_TOOLS_PER_SERVER: usize = 500;
 /// must terminate, and the catalog stays bounded for provider specs.
 const MAX_LIST_PAGES: usize = 100;
 
+/// Upstream `OAuthConfig` (schema/src/mcp.ts). Stored on the server
+/// config; the reactive browser flow honors client_id/callback_port/
+/// redirect_uri when present (fixed-port support lands with the
+/// OAuth depth slice).
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct OAuthConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callback_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect_uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_server_metadata_url: Option<String>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct ServerConfig {
+    // NOTE: `Default` derives raw zeros (approval ""), the serde path
+    // applies the documented field defaults instead.
     #[serde(default)]
     pub command: String,
     #[serde(default)]
@@ -56,13 +82,13 @@ pub struct ServerConfig {
     pub scopes: Vec<String>,
     /// Expose this server's tools through Code Mode (default true). Set
     /// `false` to keep them as direct tool calls.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codemode: Option<bool>,
     #[serde(default)]
     pub enabled_tools: Vec<String>,
     #[serde(default)]
     pub disabled_tools: Vec<String>,
-    #[serde(default = "default_approval")]
+    #[serde(default)]
     pub approval: String,
     #[serde(default)]
     pub instructions: String,
@@ -70,6 +96,157 @@ pub struct ServerConfig {
     pub startup_timeout_sec: f64,
     #[serde(default = "default_tool_timeout")]
     pub tool_timeout_sec: f64,
+    /// Upstream `disabled`: do not connect at startup (runtime
+    /// `connect` overrides until restart).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub disabled: bool,
+    /// Upstream remote `oauth` object (`oauth: false` sets
+    /// `oauth_disabled`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth: Option<OAuthConfig>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub oauth_disabled: bool,
+    /// Upstream remote `identity` (shared-identity token name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
+    /// Upstream `protocol` negotiation preference (stored; rmcp
+    /// negotiates its default revision set either way — see the
+    /// module divergence note).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+    /// Upstream `pool` (connection sharing; single-manager Stark
+    /// shares by construction — stored for config fidelity).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<bool>,
+    /// Upstream `timeout.catalog` in seconds (discovery requests).
+    #[serde(default = "default_startup_timeout")]
+    pub catalog_timeout_sec: f64,
+}
+
+impl<'de> Deserialize<'de> for ServerConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        Ok(server_config_from_value(&value))
+    }
+}
+
+/// Accepts both the Stark flat shape and the upstream discriminated
+/// shapes (`{type:"local", command:[...], environment, timeout{ms}}` /
+/// `{type:"remote", url, headers, oauth}`) from `schema/src/mcp.ts`.
+/// Unknown keys are ignored, matching upstream schema tolerance for
+/// forward-compatible fields.
+fn server_config_from_value(value: &Value) -> ServerConfig {
+    let get = |key: &str| value.get(key);
+    let text = |key: &str| {
+        get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let texts = |key: &str| -> Vec<String> {
+        get(key)
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let record = |key: &str| -> BTreeMap<String, String> {
+        get(key)
+            .and_then(Value::as_object)
+            .map(|object| {
+                object
+                    .iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    // command: string (Stark) or string[] (upstream local).
+    let (command, mut args) = match get("command") {
+        Some(Value::Array(items)) => {
+            let items: Vec<String> = items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect();
+            let mut iter = items.into_iter();
+            (iter.next().unwrap_or_default(), iter.collect::<Vec<_>>())
+        }
+        Some(Value::String(text)) => (text.clone(), Vec::new()),
+        _ => (String::new(), Vec::new()),
+    };
+    if let Some(extra) = get("args").and_then(Value::as_array)
+        && args.is_empty()
+    {
+        args = extra
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+    }
+    let mut env = record("env");
+    env.extend(record("environment"));
+    let mut headers = record("http_headers");
+    headers.extend(record("headers"));
+    // Timeouts: upstream `timeout{startup,catalog,execution}` is ms.
+    let timeout_ms = |key: &str| {
+        get("timeout")
+            .and_then(|t| t.get(key))
+            .and_then(Value::as_f64)
+            .filter(|ms| *ms > 0.0)
+            .map(|ms| ms / 1000.0)
+    };
+    let (oauth, oauth_disabled) = match get("oauth") {
+        Some(Value::Bool(false)) => (None, true),
+        Some(raw) => (
+            serde_json::from_value::<OAuthConfig>(raw.clone()).ok(),
+            false,
+        ),
+        None => (None, false),
+    };
+    ServerConfig {
+        command,
+        args,
+        url: text("url"),
+        env,
+        env_vars: texts("env_vars"),
+        cwd: text("cwd"),
+        bearer_token_env_var: text("bearer_token_env_var"),
+        http_headers: headers,
+        scopes: texts("scopes"),
+        codemode: get("codemode").and_then(Value::as_bool),
+        enabled_tools: texts("enabled_tools"),
+        disabled_tools: texts("disabled_tools"),
+        approval: get("approval")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("auto")
+            .to_string(),
+        instructions: text("instructions"),
+        startup_timeout_sec: timeout_ms("startup")
+            .or_else(|| get("startup_timeout_sec").and_then(Value::as_f64))
+            .unwrap_or_else(default_startup_timeout),
+        tool_timeout_sec: timeout_ms("execution")
+            .or_else(|| get("tool_timeout_sec").and_then(Value::as_f64))
+            .unwrap_or_else(default_tool_timeout),
+        disabled: get("disabled").and_then(Value::as_bool).unwrap_or(false),
+        oauth,
+        oauth_disabled,
+        identity: get("identity").and_then(Value::as_str).map(str::to_string),
+        protocol: get("protocol").and_then(Value::as_str).map(str::to_string),
+        pool: get("pool").and_then(Value::as_bool),
+        catalog_timeout_sec: timeout_ms("catalog")
+            .or_else(|| get("catalog_timeout_sec").and_then(Value::as_f64))
+            .unwrap_or_else(default_startup_timeout),
+    }
 }
 
 /// Configured MCP server names, read from `.deep_agents/mcp_servers.json`.
@@ -160,9 +337,6 @@ fn mcp_instruction_summaries_with_live(
     out
 }
 
-fn default_approval() -> String {
-    "auto".to_string()
-}
 fn default_startup_timeout() -> f64 {
     10.0
 }
@@ -200,6 +374,9 @@ struct McpServer {
     /// "unknown tool" call failure). The background poller refreshes promptly
     /// instead of waiting for the periodic interval.
     list_changed: Arc<AtomicBool>,
+    /// Runtime `connect` override: when true, a disabled config
+    /// connects until restart (upstream connect semantics).
+    force_connect: Arc<AtomicBool>,
     /// Elicitation bridge for the in-flight call, if any. Set while holding
     /// the session lock so a server input request is always attributed to
     /// the call that triggered it.
@@ -235,6 +412,7 @@ impl McpServer {
             prompts_changed: Arc::new(AtomicBool::new(false)),
             session: Mutex::new(None),
             list_changed: Arc::new(AtomicBool::new(false)),
+            force_connect: Arc::new(AtomicBool::new(false)),
             elicit: Arc::new(Mutex::new(None)),
             auth_challenge: Mutex::new(None),
             revision: AtomicU64::new(0),
@@ -1279,10 +1457,29 @@ impl McpManager {
     }
 
     fn load_config(&self) -> McpConfig {
-        std::fs::read_to_string(self.config_path())
+        let mut config: McpConfig = std::fs::read_to_string(self.config_path())
             .ok()
             .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        // Upstream reads servers from layered config documents
+        // (`mcp` key, highest-priority document wins per server);
+        // Stark merges the global document layer over its file, both
+        // shapes accepted. Project-layer documents are not read
+        // (the manager is harness-global — documented divergence).
+        let entries = stark_config::document::load_documents(&self.root, None);
+        if let Some(mcp) = entries
+            .iter()
+            .rev()
+            .find_map(|entry| entry.value.get("mcp").cloned())
+            && let Some(servers) = mcp.as_object()
+        {
+            for (name, raw) in servers {
+                config
+                    .servers
+                    .insert(name.clone(), server_config_from_value(raw));
+            }
+        }
+        config
     }
 
     fn save_config(&self, config: &McpConfig) -> Result<(), String> {
@@ -1332,6 +1529,10 @@ impl McpManager {
     }
 
     async fn connect_server(&self, server: Arc<McpServer>) {
+        if server.config.disabled && !server.force_connect.load(Ordering::Acquire) {
+            server.set_status("disabled", "");
+            return;
+        }
         let startup = Duration::from_secs_f64(server.config.startup_timeout_sec.max(1.0));
         let result: Result<bool, ConnectError> = tokio::time::timeout(startup, async {
             let session = connect_session(
@@ -1356,6 +1557,14 @@ impl McpManager {
         .and_then(|inner| inner);
         match result {
             Ok(_) => {}
+            Err(ConnectError::AuthRequired { challenge: _ }) if server.config.oauth_disabled => {
+                // Upstream `oauth: false`: authorization disabled, the
+                // 401 surfaces as a plain connection failure.
+                server.set_status(
+                    "failed",
+                    "MCP server requires OAuth authorization (HTTP 401)",
+                );
+            }
             Err(ConnectError::AuthRequired { challenge }) => {
                 *server.auth_challenge.lock().await = challenge;
                 server.set_status(
@@ -2135,6 +2344,39 @@ impl McpManager {
         Ok(self.status_snapshot())
     }
 
+    /// Runtime connect (upstream `mcp.connect`): overrides a disabled
+    /// configuration until restart. No config file change.
+    pub async fn connect_server_runtime(&self, name: &str) -> Result<Vec<Value>, String> {
+        let server = self.server_for(name)?;
+        server.force_connect.store(true, Ordering::Release);
+        if server.status() != "connected" {
+            self.connect_server(server).await;
+        }
+        Ok(self.status_snapshot())
+    }
+
+    /// Runtime disconnect (upstream `mcp.disconnect`): stops the
+    /// session and removes its tools from the surface; status reads
+    /// `disabled` until reconnected. Config is untouched.
+    pub async fn disconnect_server_runtime(&self, name: &str) -> Result<Vec<Value>, String> {
+        let server = self.server_for(name)?;
+        if let Some(session) = server.session.lock().await.take() {
+            close_session(session).await;
+        }
+        for cache in [
+            &server.tools,
+            &server.resources,
+            &server.templates,
+            &server.prompts,
+        ] {
+            if let Ok(mut guard) = cache.write() {
+                guard.clear();
+            }
+        }
+        server.set_status("disabled", "");
+        Ok(self.status_snapshot())
+    }
+
     pub async fn restart_server(&self, name: &str) -> Result<Vec<Value>, String> {
         let config = self
             .load_config()
@@ -2817,6 +3059,71 @@ mod tests {
         );
         assert_eq!(spec["function"]["name"], "mcp__srv__search");
         assert_eq!(spec["function"]["parameters"]["required"][0], "q");
+    }
+
+    #[test]
+    fn upstream_config_shapes_parse() {
+        // Local: command array, environment, ms timeouts, disabled.
+        let local: ServerConfig = serde_json::from_value(json!({
+            "type": "local",
+            "command": ["node", "server.mjs", "--flag"],
+            "environment": {"A": "1"},
+            "cwd": "/work",
+            "disabled": true,
+            "codemode": false,
+            "timeout": {"startup": 5000, "catalog": 3000, "execution": 120000},
+            "protocol": "legacy",
+            "pool": true
+        }))
+        .unwrap();
+        assert_eq!(local.command, "node");
+        assert_eq!(local.args, vec!["server.mjs", "--flag"]);
+        assert_eq!(local.env["A"], "1");
+        assert_eq!(local.cwd, "/work");
+        assert!(local.disabled);
+        assert_eq!(local.codemode, Some(false));
+        assert_eq!(local.startup_timeout_sec, 5.0);
+        assert_eq!(local.catalog_timeout_sec, 3.0);
+        assert_eq!(local.tool_timeout_sec, 120.0);
+        assert_eq!(local.protocol.as_deref(), Some("legacy"));
+        assert_eq!(local.pool, Some(true));
+
+        // Remote: url, headers, oauth object / false, identity.
+        let remote: ServerConfig = serde_json::from_value(json!({
+            "type": "remote",
+            "url": "https://example.invalid/mcp",
+            "headers": {"X-A": "b"},
+            "oauth": {"client_id": "cid", "callback_port": 8976, "scope": "read"},
+            "identity": "shared-1"
+        }))
+        .unwrap();
+        assert_eq!(remote.url, "https://example.invalid/mcp");
+        assert_eq!(remote.http_headers["X-A"], "b");
+        assert_eq!(
+            remote.oauth.as_ref().unwrap().client_id.as_deref(),
+            Some("cid")
+        );
+        assert_eq!(remote.oauth.as_ref().unwrap().callback_port, Some(8976));
+        assert!(!remote.oauth_disabled);
+        assert_eq!(remote.identity.as_deref(), Some("shared-1"));
+
+        let no_oauth: ServerConfig = serde_json::from_value(
+            json!({"type": "remote", "url": "https://x.invalid", "oauth": false}),
+        )
+        .unwrap();
+        assert!(no_oauth.oauth_disabled);
+        assert!(no_oauth.oauth.is_none());
+
+        // Legacy Stark shape keeps working unchanged.
+        let legacy: ServerConfig = serde_json::from_value(json!({
+            "command": "node", "args": ["a.mjs"], "env_vars": ["HOME"], "startup_timeout_sec": 7
+        }))
+        .unwrap();
+        assert_eq!(legacy.command, "node");
+        assert_eq!(legacy.args, vec!["a.mjs"]);
+        assert_eq!(legacy.env_vars, vec!["HOME"]);
+        assert_eq!(legacy.startup_timeout_sec, 7.0);
+        assert!(!legacy.disabled);
     }
 
     #[test]

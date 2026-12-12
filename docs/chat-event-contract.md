@@ -394,6 +394,21 @@ divergence). Negotiated initialize `instructions` are captured at
 install and preferred over config-file instructions;
 `serverInfo.title` rides the status snapshot.
 
+Server config accepts the upstream discriminated shapes
+(`{type:"local",command:[...],environment,timeout{startup,catalog,
+execution}ms,disabled,protocol,pool}` /
+`{type:"remote",url,headers,oauth{...}|false,identity}`) alongside
+Stark's flat shape, normalized on save; the global config
+document's `mcp` key merges over `.deep_agents/mcp_servers.json`
+(project-layer documents are not read — the manager is
+harness-global). `disabled` servers skip startup;
+`POST /api/mcp/servers/{name}/connect` overrides until restart and
+`/disconnect` stops the session runtime-only (status `disabled`),
+mirroring upstream. `oauth:false` surfaces a 401 as a plain
+failure. Protocol negotiation (`2026-07-28` probing) and pooled
+connections are stored config only — rmcp negotiates its default
+revision set (documented divergence).
+
 ## Internal plugins
 
 Stark ports upstream internal plugins as compiled Rust built-ins

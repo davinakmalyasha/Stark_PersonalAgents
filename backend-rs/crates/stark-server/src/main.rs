@@ -11110,12 +11110,14 @@ fn default_schedule_recurrence() -> String {
 // Stark envelope is `{data}` instead of Location.response.
 
 async fn automation_store(state: &ServerState) -> Result<ScheduleStore, (StatusCode, Json<Value>)> {
-    ScheduleStore::open(&state.harness_root).await.map_err(|error| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": error.to_string()})),
-        )
-    })
+    ScheduleStore::open(&state.harness_root)
+        .await
+        .map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": error.to_string()})),
+            )
+        })
 }
 
 async fn automation_create_handler(
@@ -15575,7 +15577,9 @@ mod tests {
         )
         .await;
         assert_eq!(created.status(), StatusCode::OK, "{created:?}");
-        let body = axum::body::to_bytes(created.into_body(), 1024 * 1024).await.unwrap();
+        let body = axum::body::to_bytes(created.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
         let value: Value = serde_json::from_slice(&body).unwrap();
         let id = value["data"]["id"].as_str().unwrap().to_string();
         assert!(id.starts_with("aut_"), "{id}");
@@ -15600,14 +15604,18 @@ mod tests {
             Query(std::collections::HashMap::new()),
         )
         .await;
-        let body = axum::body::to_bytes(listed.into_body(), 1024 * 1024).await.unwrap();
+        let body = axum::body::to_bytes(listed.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
         let value: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(value["data"].as_array().unwrap().len(), 1);
 
         // Pause → paused; resume → active; run stamps retry_at.
         let paused = automation_pause_handler(State(state.clone()), Path(id.clone())).await;
         assert_eq!(paused.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(paused.into_body(), 1024 * 1024).await.unwrap();
+        let body = axum::body::to_bytes(paused.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
         let value: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(value["data"]["status"], "paused");
 
@@ -15624,7 +15632,9 @@ mod tests {
         )
         .await;
         assert_eq!(updated.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(updated.into_body(), 1024 * 1024).await.unwrap();
+        let body = axum::body::to_bytes(updated.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
         let value: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(value["data"]["trigger"]["every"], "30 minutes");
 

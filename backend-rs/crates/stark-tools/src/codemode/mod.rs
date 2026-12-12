@@ -106,7 +106,8 @@ pub fn tool_defs_for_context(ctx: &ToolContext) -> Vec<WorkerToolDef> {
             // a suspend mid-read aborts and replays it on resume. The
             // MCP resource tools are likewise registered idempotent.
             idempotent: name == "read"
-                || (name.starts_with("opencode.") && name.ends_with("_mcp_resource")),
+                || (name.starts_with("opencode.") && name.ends_with("_mcp_resource"))
+                || crate::mcp::tool_idempotent_global(name),
         });
     }
     // Deterministic runtime identity: the worker caches runtimes by this list.

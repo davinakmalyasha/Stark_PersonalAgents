@@ -394,6 +394,16 @@ divergence). Negotiated initialize `instructions` are captured at
 install and preferred over config-file instructions;
 `serverInfo.title` rides the status snapshot.
 
+Tool results shape like upstream `toContent`: text passes through,
+resource links contribute their URI, embedded text resources render
+`[Resource <uri>]`, textual blobs decode inline, and other blobs
+(media included) are base64-decoded, saved under
+`.deep_agents/mcp-media/<sha>.<ext>`, and referenced with upstream's
+`[Binary resource ...]` line (documented divergence: upstream sends
+inline file parts for media mimes; Stark text outcomes reference
+the saved file instead). Codemode idempotency now honors tool
+annotations (`readOnlyHint`/`idempotentHint`).
+
 Server config accepts the upstream discriminated shapes
 (`{type:"local",command:[...],environment,timeout{startup,catalog,
 execution}ms,disabled,protocol,pool}` /

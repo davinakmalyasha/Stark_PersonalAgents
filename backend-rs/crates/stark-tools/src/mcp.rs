@@ -1143,6 +1143,7 @@ async fn call_tool(
     tool: &str,
     args: Value,
     timeout: Duration,
+    media_dir: &Path,
 ) -> Result<String, String> {
     let arguments = args.as_object().cloned().unwrap_or_default();
     let params =
@@ -1152,24 +1153,153 @@ async fn call_tool(
         .map_err(|_| format!("MCP tool {tool} timed out"))?
         .map_err(|error| error.to_string())?;
     let value = serde_json::to_value(&result).map_err(|error| error.to_string())?;
-    let multiline = |value: &Value| {
-        let text = content_text(value);
-        if text.is_empty()
-            && let Some(structured) = value.get("structuredContent")
-        {
-            return structured.to_string();
-        }
-        text
-    };
+    shape_tool_result(&value, media_dir)
+}
+
+/// Upstream `toContent` shaping (tool/mcp.ts), adapted to Stark's
+/// text tool outcomes: text parts pass through; media-mime blobs are
+/// saved to `media_dir` and referenced (upstream sends an inline
+/// file part — Stark tool results have no file-part channel, so the
+/// saved path is the model-facing equivalent, readable via the read
+/// tool); textual blobs decode inline as `[Resource <label>
+/// (<mime>)]`; other binaries save with upstream's
+/// `[Binary resource ...]` line. Resource links contribute their
+/// URI; embedded text resources render `[Resource <uri>]`.
+/// Errors use only text parts, like upstream's failure message.
+fn shape_tool_result(value: &Value, media_dir: &Path) -> Result<String, String> {
+    let content = value
+        .get("content")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
     if value.get("isError").and_then(Value::as_bool) == Some(true) {
-        return Err(multiline(&value));
+        let text = content
+            .iter()
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Err(if text.is_empty() {
+            "MCP tool returned an error".to_string()
+        } else {
+            text
+        });
     }
-    let text = multiline(&value);
+    let mut lines: Vec<String> = Vec::new();
+    for part in &content {
+        match part.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                if let Some(text) = part.get("text").and_then(Value::as_str)
+                    && !text.is_empty()
+                {
+                    lines.push(text.to_string());
+                }
+            }
+            Some("resource_link") => {
+                if let Some(uri) = part.get("uri").and_then(Value::as_str) {
+                    lines.push(uri.to_string());
+                }
+            }
+            Some("resource") => {
+                if let Some(resource) = part.get("resource") {
+                    let uri = resource
+                        .get("uri")
+                        .and_then(Value::as_str)
+                        .unwrap_or("content");
+                    if let Some(text) = resource.get("text").and_then(Value::as_str) {
+                        lines.push(format!("[Resource {uri}]\n{text}"));
+                    } else if let Some(blob) = resource.get("blob").and_then(Value::as_str) {
+                        let mime = resource
+                            .get("mimeType")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        lines.push(shape_blob(blob, mime, uri, media_dir));
+                    }
+                }
+            }
+            Some("image") | Some("audio") => {
+                if let Some(data) = part.get("data").and_then(Value::as_str) {
+                    let mime = part
+                        .get("mimeType")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    lines.push(shape_blob(data, mime, "content", media_dir));
+                }
+            }
+            _ => {
+                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    lines.push(text.to_string());
+                }
+            }
+        }
+    }
+    let text = lines.join("\n");
+    if text.is_empty()
+        && let Some(structured) = value.get("structuredContent")
+    {
+        return Ok(structured.to_string());
+    }
     if text.is_empty() {
         Ok(value.to_string())
     } else {
         Ok(text)
     }
+}
+
+fn mime_is_textual(essence: &str) -> bool {
+    essence.is_empty()
+        || essence.starts_with("text/")
+        || essence == "application/json"
+        || essence.ends_with("+json")
+        || essence == "application/xml"
+        || essence.ends_with("+xml")
+        || essence == "application/javascript"
+        || essence == "application/x-javascript"
+}
+
+fn mime_extension(essence: &str) -> &'static str {
+    match essence {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "application/pdf" => "pdf",
+        "audio/mpeg" => "mp3",
+        "audio/wav" | "audio/x-wav" => "wav",
+        "audio/ogg" => "ogg",
+        "audio/mp4" => "m4a",
+        "video/mp4" => "mp4",
+        "video/webm" => "webm",
+        _ => "bin",
+    }
+}
+
+fn shape_blob(data: &str, mime: &str, label: &str, media_dir: &Path) -> String {
+    use base64::Engine as _;
+    let essence = mime_essence(mime);
+    let compact: String = data.chars().filter(|c| !c.is_whitespace()).collect();
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&compact) else {
+        return format!("[Resource {label} ({mime}) unreadable]");
+    };
+    if mime_is_textual(&essence) {
+        let text = String::from_utf8_lossy(&bytes);
+        return format!("[Resource {label} ({mime})]\n{text}");
+    }
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(&bytes);
+    let ext = mime_extension(&essence);
+    let hex: String = digest[..8].iter().map(|byte| format!("{byte:02x}")).collect();
+    let name = format!("{hex}.{ext}");
+    if let Err(error) = std::fs::create_dir_all(media_dir)
+        .and_then(|()| std::fs::write(media_dir.join(&name), &bytes))
+    {
+        return format!("MCP media save failed for {label}: {error}");
+    }
+    format!(
+        "[Binary resource {label} ({mime}, {} bytes) saved to {}]",
+        bytes.len(),
+        media_dir.join(&name).display()
+    )
 }
 
 async fn close_session(session: RmcpSession) {
@@ -1346,25 +1476,6 @@ fn needs_cmd_shim(command: &str) -> bool {
     path.extension().is_none() && !path.is_absolute()
 }
 
-fn content_text(result: &Value) -> String {
-    let mut parts = Vec::new();
-    if let Some(content) = result.get("content").and_then(Value::as_array) {
-        for item in content {
-            if let Some(text) = item.get("text").and_then(Value::as_str) {
-                parts.push(text.to_string());
-            } else if item.is_string() {
-                parts.push(item.as_str().unwrap_or("").to_string());
-            }
-        }
-    }
-    if parts.is_empty()
-        && let Some(structured) = result.get("structuredContent")
-    {
-        parts.push(structured.to_string());
-    }
-    parts.join("\n")
-}
-
 /// Upstream `Command.parseArguments`: whitespace split keeping quoted
 /// strings and `[Image N]` placeholders whole; surrounding quotes stripped.
 pub fn parse_command_arguments(input: &str) -> Vec<String> {
@@ -1413,6 +1524,11 @@ pub fn parse_command_arguments(input: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// Global-manager idempotency lookup for the codemode def builder.
+pub fn tool_idempotent_global(fq_name: &str) -> bool {
+    McpManager::global().is_some_and(|manager| manager.tool_idempotent(fq_name))
 }
 
 /// Upstream `promptMessageText`: text parts and embedded text
@@ -1690,6 +1806,37 @@ impl McpManager {
                 (!text.is_empty()).then(|| (server.name.clone(), text.to_string()))
             })
             .collect()
+    }
+
+    /// Codemode idempotency from tool annotations (upstream:
+    /// `readOnlyHint || idempotentHint` registers idempotent; MCP
+    /// defines idempotentHint only for writing tools, a read-only
+    /// tool is safe to repeat too).
+    pub fn tool_idempotent(&self, fq_name: &str) -> bool {
+        let Ok((server_name, tool_name)) = parse_fq(fq_name) else {
+            return false;
+        };
+        let Ok(servers) = self.servers.read() else {
+            return false;
+        };
+        let Some(server) = servers
+            .iter()
+            .find(|(name, _)| sanitize(name) == server_name)
+            .map(|(_, server)| server.clone())
+        else {
+            return false;
+        };
+        let Ok(tools) = server.tools.read() else {
+            return false;
+        };
+        let tool_name = resolve_cached_tool(&tools, &tool_name);
+        tools.iter().any(|tool| {
+            tool.get("name").and_then(Value::as_str) == Some(tool_name.as_str())
+                && tool.get("annotations").is_some_and(|annotations| {
+                    annotations.get("readOnlyHint").and_then(Value::as_bool) == Some(true)
+                        || annotations.get("idempotentHint").and_then(Value::as_bool) == Some(true)
+                })
+        })
     }
 
     /// Whether one `mcp__server__tool` name belongs to a Code Mode server.
@@ -2072,13 +2219,14 @@ impl McpManager {
             }
         }
         let timeout = Duration::from_secs_f64(server.config.tool_timeout_sec.max(1.0));
+        let media_dir = ctx.harness_root.join(".deep_agents").join("mcp-media");
         let (first, saw_change) = {
             let guard = server.session.lock().await;
             let session = guard
                 .as_ref()
                 .ok_or_else(|| format!("MCP server '{server_name}' has no session"))?;
             set_bridge(&server, ctx, &actual_tool).await;
-            let result = call_tool(session, &actual_tool, args.clone(), timeout).await;
+            let result = call_tool(session, &actual_tool, args.clone(), timeout, &media_dir).await;
             server.clear_bridge().await;
             let saw_change = server.take_changed();
             (result, saw_change)
@@ -2104,7 +2252,7 @@ impl McpManager {
                 format!("MCP server '{server_name}' has no session after authorization")
             })?;
             set_bridge(&server, ctx, &actual_tool).await;
-            let retry = call_tool(session, &actual_tool, args, timeout).await;
+            let retry = call_tool(session, &actual_tool, args, timeout, &media_dir).await;
             server.clear_bridge().await;
             return retry;
         }
@@ -2124,7 +2272,7 @@ impl McpManager {
                     format!("MCP server '{server_name}' has no session after refresh")
                 })?;
                 set_bridge(&server, ctx, &retry_tool).await;
-                let out = call_tool(session, &retry_tool, args, timeout).await;
+                let out = call_tool(session, &retry_tool, args, timeout, &media_dir).await;
                 server.clear_bridge().await;
                 out
             };
@@ -2147,7 +2295,7 @@ impl McpManager {
             .as_ref()
             .ok_or_else(|| format!("MCP server '{server_name}' has no session after restart"))?;
         set_bridge(&server, ctx, &actual_tool).await;
-        let out = call_tool(session, &actual_tool, args, timeout).await;
+        let out = call_tool(session, &actual_tool, args, timeout, &media_dir).await;
         server.clear_bridge().await;
         out
     }
@@ -3059,6 +3207,84 @@ mod tests {
         );
         assert_eq!(spec["function"]["name"], "mcp__srv__search");
         assert_eq!(spec["function"]["parameters"]["required"][0], "q");
+    }
+
+    #[test]
+    fn tool_result_shaping_preserves_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("media");
+        // Text + resource_link + embedded text resource.
+        let shaped = shape_tool_result(
+            &json!({"content": [
+                {"type": "text", "text": "hello"},
+                {"type": "resource_link", "uri": "docs://guide", "name": "Guide"},
+                {"type": "resource", "resource": {"uri": "docs://a", "text": "body", "mimeType": "text/plain"}},
+            ]}),
+            &media,
+        )
+        .unwrap();
+        assert_eq!(shaped, "hello\ndocs://guide\n[Resource docs://a]\nbody");
+
+        // Textual blob decodes inline; binary blob saves to a file.
+        let shaped = shape_tool_result(
+            &json!({"content": [
+                {"type": "resource", "resource": {"uri": "cfg://x", "blob": "eyJhIjoxfQ==", "mimeType": "application/json"}},
+                {"type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png"},
+            ]}),
+            &media,
+        )
+        .unwrap();
+        assert!(
+            shaped.contains("[Resource cfg://x (application/json)]"),
+            "{shaped}"
+        );
+        assert!(shaped.contains("{\"a\":1}"), "{shaped}");
+        assert!(
+            shaped.contains("[Binary resource content (image/png, 8 bytes) saved to"),
+            "{shaped}"
+        );
+        let saved: Vec<_> = std::fs::read_dir(&media).unwrap().collect();
+        assert_eq!(saved.len(), 1);
+        assert!(
+            saved[0]
+                .as_ref()
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|e| e == "png")
+        );
+
+        // Errors keep text parts only.
+        let err = shape_tool_result(
+            &json!({"isError": true, "content": [
+                {"type": "text", "text": "boom"},
+                {"type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png"},
+            ]}),
+            &media,
+        )
+        .unwrap_err();
+        assert_eq!(err, "boom");
+    }
+
+    #[test]
+    fn tool_idempotent_reads_annotations() {
+        let server = McpServer::new("srv".to_string(), ServerConfig::default());
+        *server.tools.write().unwrap() = vec![
+            json!({"name": "reader", "annotations": {"readOnlyHint": true}}),
+            json!({"name": "writer", "annotations": {"idempotentHint": true}}),
+            json!({"name": "mutator", "annotations": {"readOnlyHint": false}}),
+            json!({"name": "plain"}),
+        ];
+        let manager = McpManager {
+            root: std::path::PathBuf::new(),
+            servers: RwLock::new(BTreeMap::from([("srv".to_string(), Arc::new(server))])),
+        };
+        assert!(manager.tool_idempotent("mcp__srv__reader"));
+        assert!(manager.tool_idempotent("mcp__srv__writer"));
+        assert!(!manager.tool_idempotent("mcp__srv__mutator"));
+        assert!(!manager.tool_idempotent("mcp__srv__plain"));
+        assert!(!manager.tool_idempotent("mcp__srv__missing"));
+        assert!(!manager.tool_idempotent("not_mcp"));
     }
 
     #[test]

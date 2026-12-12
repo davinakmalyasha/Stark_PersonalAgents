@@ -419,6 +419,17 @@ failure. Protocol negotiation (`2026-07-28` probing) and pooled
 connections are stored config only — rmcp negotiates its default
 revision set (documented divergence).
 
+Retained catalogs: successful listings persist under
+`.deep_agents/mcp/retained/<sha256>.json` keyed like upstream
+`savedKey` (only tool-determining config fields; 30-day TTL,
+pruned at startup; identity servers save nothing). At startup the
+catalog seeds before connecting and is served while the server is
+starting/failed/auth-required — never while disabled — so prompts
+stay cache-stable across outages. Failed connects record backoff
+(upstream `nextRetry` 1s→10s after a success, cold-start
+2s×4^n×6 before the first); a tool call past the backoff revives
+the server in the background and fails fast.
+
 ## Internal plugins
 
 Stark ports upstream internal plugins as compiled Rust built-ins

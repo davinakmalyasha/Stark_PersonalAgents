@@ -377,6 +377,14 @@ struct McpServer {
     /// Runtime `connect` override: when true, a disabled config
     /// connects until restart (upstream connect semantics).
     force_connect: Arc<AtomicBool>,
+    /// A retained (saved) catalog was seeded at startup: tools are
+    /// served while starting/failed/auth-required, never disabled
+    /// (upstream lifecycle `retained`).
+    retained_seeded: AtomicBool,
+    /// Connection attempt currently in flight (revival guard).
+    connecting: AtomicBool,
+    failures: AtomicU64,
+    retry_at: Mutex<Option<Instant>>,
     /// Elicitation bridge for the in-flight call, if any. Set while holding
     /// the session lock so a server input request is always attributed to
     /// the call that triggered it.
@@ -413,6 +421,10 @@ impl McpServer {
             session: Mutex::new(None),
             list_changed: Arc::new(AtomicBool::new(false)),
             force_connect: Arc::new(AtomicBool::new(false)),
+            retained_seeded: AtomicBool::new(false),
+            connecting: AtomicBool::new(false),
+            failures: AtomicU64::new(0),
+            retry_at: Mutex::new(None),
             elicit: Arc::new(Mutex::new(None)),
             auth_challenge: Mutex::new(None),
             revision: AtomicU64::new(0),
@@ -915,10 +927,184 @@ async fn connect_session(
     Ok(RmcpSession { service })
 }
 
+/// Retained-catalog TTL (upstream `SAVED_TTL_MS`, 30 days).
+const RETAINED_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
+/// Upstream `resilience.savedKey`: sha256 over canonical JSON of only
+/// the fields that can change which tools/instructions a server
+/// returns (transport timeouts/protocol/oauth/disabled/pool nulled).
+fn retained_key(config: &ServerConfig) -> String {
+    use sha2::Digest as _;
+    let non_empty = |map: &BTreeMap<String, String>| -> Value {
+        if map.is_empty() {
+            Value::Null
+        } else {
+            serde_json::to_value(map).unwrap_or(Value::Null)
+        }
+    };
+    let mut fields: BTreeMap<String, Value> = BTreeMap::new();
+    fields.insert("workspaceID".to_string(), Value::Null);
+    if config.url.trim().is_empty() {
+        fields.insert("type".to_string(), json!("local"));
+        let mut command = vec![Value::String(config.command.clone())];
+        command.extend(config.args.iter().map(|arg| Value::String(arg.clone())));
+        fields.insert("command".to_string(), Value::Array(command));
+        fields.insert(
+            "cwd".to_string(),
+            if config.cwd.is_empty() {
+                Value::Null
+            } else {
+                json!(config.cwd)
+            },
+        );
+        fields.insert("environment".to_string(), non_empty(&config.env));
+        fields.insert("codemode".to_string(), Value::Null);
+    } else {
+        fields.insert("type".to_string(), json!("remote"));
+        fields.insert("url".to_string(), json!(config.url));
+        fields.insert("credential".to_string(), Value::Null);
+        fields.insert("headers".to_string(), non_empty(&config.http_headers));
+        fields.insert(
+            "codemode".to_string(),
+            Value::Bool(config.codemode.unwrap_or(true)),
+        );
+    }
+    for key in ["timeout", "protocol", "disabled", "pool", "oauth"] {
+        fields.insert(key.to_string(), Value::Null);
+    }
+    let canonical =
+        serde_json::to_string(&Value::Object(fields.into_iter().collect())).unwrap_or_default();
+    let digest = sha2::Sha256::digest(canonical.as_bytes());
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn retained_path(root: &Path, key: &str) -> std::path::PathBuf {
+    root.join(".deep_agents")
+        .join("mcp")
+        .join("retained")
+        .join(format!("{key}.json"))
+}
+
+/// Persists a successful catalog listing (upstream `encodeSaved` at
+/// `mcp/tools/<hash>`). Identity servers save nothing upstream, and
+/// neither do we.
+fn save_retained(root: &Path, config: &ServerConfig, tools: &[Value], instructions: Option<&str>) {
+    if config.identity.is_some() {
+        return;
+    }
+    let key = retained_key(config);
+    let path = retained_path(root, &key);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut saved = json!({
+        "updated": chrono::Utc::now().timestamp_millis(),
+        "tools": tools,
+    });
+    if let Some(instructions) = instructions.filter(|text| !text.trim().is_empty()) {
+        saved["instructions"] = json!(instructions);
+    }
+    if let Ok(text) = serde_json::to_string(&saved) {
+        let _ = std::fs::write(&path, text);
+    }
+}
+
+/// Loads a retained listing younger than the TTL.
+fn load_retained(root: &Path, config: &ServerConfig) -> Option<(Vec<Value>, Option<String>)> {
+    let path = retained_path(root, &retained_key(config));
+    let raw = std::fs::read_to_string(path).ok()?;
+    let saved: Value = serde_json::from_str(&raw).ok()?;
+    let updated = saved.get("updated").and_then(Value::as_i64)?;
+    if chrono::Utc::now().timestamp_millis() - updated > RETAINED_TTL_MS {
+        return None;
+    }
+    let tools = saved
+        .get("tools")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let instructions = saved
+        .get("instructions")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    Some((tools, instructions))
+}
+
+/// Drops retained files past the TTL (upstream `prune`).
+fn prune_retained(root: &Path) {
+    let dir = root.join(".deep_agents").join("mcp").join("retained");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let now = chrono::Utc::now().timestamp_millis();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let keep = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|saved| saved.get("updated").and_then(Value::as_i64))
+            .is_some_and(|updated| now - updated <= RETAINED_TTL_MS);
+        if !keep {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Seeds a server's caches from its retained listing, when present.
+fn seed_retained(root: &Path, server: &Arc<McpServer>) {
+    let Some((tools, instructions)) = load_retained(root, &server.config) else {
+        return;
+    };
+    if tools.is_empty() && instructions.is_none() {
+        return;
+    }
+    if let Ok(mut guard) = server.tools.write() {
+        *guard = tools;
+    }
+    if let Some(instructions) = &instructions
+        && let Ok(mut guard) = server.server_instructions.write()
+    {
+        *guard = instructions.clone();
+    }
+    server.retained_seeded.store(true, Ordering::Release);
+}
+
+/// Upstream `nextRetry` backoff: 1s doubling to a 10s cap. A
+/// never-connected server uses the cold-start schedule instead
+/// (2s ×4^n, six retries) — see `record_connect_failure`.
+fn record_connect_failure(server: &Arc<McpServer>, ever_connected: bool) {
+    let failures = server.failures.fetch_add(1, Ordering::AcqRel) + 1;
+    let delay_ms = if ever_connected {
+        (1_000u64 << (failures - 1).min(3)).min(10_000)
+    } else if failures > 6 {
+        // Cold-start retries exhausted: no automatic revival.
+        if let Ok(mut guard) = server.retry_at.try_lock() {
+            *guard = None;
+        }
+        return;
+    } else {
+        2_000u64 * 4u64.pow((failures - 1).min(5) as u32)
+    };
+    if let Ok(mut guard) = server.retry_at.try_lock() {
+        *guard = Some(Instant::now() + Duration::from_millis(delay_ms));
+    }
+}
+
+fn record_connect_success(server: &Arc<McpServer>) {
+    server.failures.store(0, Ordering::Release);
+    if let Ok(mut guard) = server.retry_at.try_lock() {
+        *guard = None;
+    }
+}
+
 /// Install a connected session: list tools (paginated), refresh the cache,
 /// bump the revision only when the name set changed. Shared by initial
 /// connect and the OAuth authorize path.
-async fn install_session(server: &Arc<McpServer>, session: RmcpSession) -> Result<bool, String> {
+async fn install_session(
+    server: &Arc<McpServer>,
+    session: RmcpSession,
+    root: &Path,
+) -> Result<bool, String> {
     if let Some(info) = session.service.peer_info() {
         if let Some(instructions) = &info.instructions
             && let Ok(mut guard) = server.server_instructions.write()
@@ -968,6 +1154,22 @@ async fn install_session(server: &Arc<McpServer>, session: RmcpSession) -> Resul
         }
         server.bump_revision();
     }
+    // Persist the retained listing for the next process / outage.
+    {
+        let snapshot = server
+            .tools
+            .read()
+            .map(|tools| tools.clone())
+            .unwrap_or_default();
+        let instructions = server
+            .server_instructions
+            .read()
+            .ok()
+            .map(|guard| guard.clone())
+            .filter(|text| !text.trim().is_empty());
+        save_retained(root, &server.config, &snapshot, instructions.as_deref());
+    }
+    server.retained_seeded.store(true, Ordering::Release);
     {
         let mut last = server.last_refresh.lock().await;
         *last = Instant::now();
@@ -1629,6 +1831,10 @@ impl McpManager {
             .read()
             .map(|servers| servers.values().cloned().collect::<Vec<_>>())
             .unwrap_or_default();
+        prune_retained(&self.root);
+        for server in &servers {
+            seed_retained(&self.root, server);
+        }
         for server in servers {
             let manager = self.clone();
             tokio::spawn(async move {
@@ -1647,11 +1853,43 @@ impl McpManager {
         });
     }
 
+    /// Schedules a background reconnect when the failure backoff has
+    /// elapsed and no attempt is in flight (upstream revive-on-call).
+    fn maybe_revive(self: &Arc<Self>, server: &Arc<McpServer>) {
+        // Receiver is Arc so the spawned reconnect owns the manager.
+        if server.status() == "disabled" || server.connecting.load(Ordering::Acquire) {
+            return;
+        }
+        let due = server
+            .retry_at
+            .try_lock()
+            .ok()
+            .and_then(|guard| *guard)
+            .is_none_or(|retry_at| Instant::now() >= retry_at);
+        if !due {
+            return;
+        }
+        let manager = self.clone();
+        let server = server.clone();
+        tokio::spawn(async move {
+            manager.connect_server(server).await;
+        });
+    }
+
     async fn connect_server(&self, server: Arc<McpServer>) {
         if server.config.disabled && !server.force_connect.load(Ordering::Acquire) {
             server.set_status("disabled", "");
             return;
         }
+        if server.connecting.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.connect_server_inner(&server).await;
+        server.connecting.store(false, Ordering::Release);
+    }
+
+    async fn connect_server_inner(&self, server: &Arc<McpServer>) {
+        let server = server.clone();
         let startup = Duration::from_secs_f64(server.config.startup_timeout_sec.max(1.0));
         let result: Result<bool, ConnectError> = tokio::time::timeout(startup, async {
             let session = connect_session(
@@ -1662,7 +1900,7 @@ impl McpManager {
                 server.elicit.clone(),
             )
             .await?;
-            install_session(&server, session)
+            install_session(&server, session, &self.root)
                 .await
                 .map_err(ConnectError::Failed)
         })
@@ -1675,8 +1913,9 @@ impl McpManager {
         })
         .and_then(|inner| inner);
         match result {
-            Ok(_) => {}
+            Ok(_) => record_connect_success(&server),
             Err(ConnectError::AuthRequired { challenge: _ }) if server.config.oauth_disabled => {
+                record_connect_failure(&server, server.retained_seeded.load(Ordering::Acquire));
                 // Upstream `oauth: false`: authorization disabled, the
                 // 401 surfaces as a plain connection failure.
                 server.set_status(
@@ -1685,13 +1924,17 @@ impl McpManager {
                 );
             }
             Err(ConnectError::AuthRequired { challenge }) => {
+                record_connect_failure(&server, server.retained_seeded.load(Ordering::Acquire));
                 *server.auth_challenge.lock().await = challenge;
                 server.set_status(
                     "auth_required",
                     "MCP server requires OAuth authorization; it completes on the next tool call.",
                 );
             }
-            Err(other) => server.set_status("failed", &other.message()),
+            Err(other) => {
+                record_connect_failure(&server, server.retained_seeded.load(Ordering::Acquire));
+                server.set_status("failed", &other.message())
+            }
         }
     }
 
@@ -1871,7 +2114,12 @@ impl McpManager {
         };
         let mut specs = Vec::new();
         for server in servers {
-            if server.status() != "connected" || !scope_matches(&server.config.scopes, scope) {
+            // Retained catalogs serve while starting/failed/auth-required
+            // (upstream lifecycle), never while disabled.
+            let status = server.status();
+            let servable = status == "connected"
+                || (status != "disabled" && server.retained_seeded.load(Ordering::Acquire));
+            if !servable || !scope_matches(&server.config.scopes, scope) {
                 continue;
             }
             if codemode_only && !server.config.codemode.unwrap_or(true) {
@@ -2148,7 +2396,7 @@ impl McpManager {
     }
 
     pub async fn call(
-        &self,
+        self: &Arc<Self>,
         fq_name: &str,
         args: Value,
         ctx: &ToolContext,
@@ -2164,6 +2412,11 @@ impl McpManager {
             self.authorize_interactive(&server, ctx).await?;
         }
         if server.status() != "connected" {
+            // Revive-on-call (upstream resilience): a failed server
+            // reconnects in the background once its backoff elapses;
+            // this call still fails fast with the retained-catalog
+            // error shape.
+            self.maybe_revive(&server);
             return Err(format!(
                 "MCP server '{server_name}' is not connected (status: {})",
                 server.status()
@@ -2323,7 +2576,7 @@ impl McpManager {
             .serve(transport)
             .await
             .map_err(|error| format!("MCP OAuth session failed for '{}': {error}", server.name))?;
-        install_session(server, RmcpSession { service })
+        install_session(server, RmcpSession { service }, &self.root)
             .await
             .map(|_| ())
     }
@@ -2559,6 +2812,7 @@ impl McpManager {
             .ok()
             .and_then(|servers| servers.get(name).cloned());
         if let Some(server) = server {
+            seed_retained(&self.root, &server);
             self.connect_server(server).await;
         }
     }
@@ -3210,6 +3464,53 @@ mod tests {
         );
         assert_eq!(spec["function"]["name"], "mcp__srv__search");
         assert_eq!(spec["function"]["parameters"]["required"][0], "q");
+    }
+
+    #[test]
+    fn retained_catalog_round_trips_and_keys_stably() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = ServerConfig {
+            command: "node".to_string(),
+            args: vec!["s.mjs".to_string()],
+            env: BTreeMap::from([("A".to_string(), "1".to_string())]),
+            ..ServerConfig::default()
+        };
+        let key = retained_key(&local);
+        // Timeout/protocol changes do not change the key (upstream).
+        let retimed = ServerConfig {
+            startup_timeout_sec: 99.0,
+            protocol: Some("legacy".to_string()),
+            ..local.clone()
+        };
+        assert_eq!(retained_key(&retimed), key);
+        // Command changes do.
+        let other = ServerConfig {
+            args: vec!["other.mjs".to_string()],
+            ..local.clone()
+        };
+        assert_ne!(retained_key(&other), key);
+
+        let tools = vec![json!({"name": "echo"})];
+        save_retained(dir.path(), &local, &tools, Some("be brief"));
+        let (loaded, instructions) = load_retained(dir.path(), &local).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(instructions.as_deref(), Some("be brief"));
+
+        // Seeded server serves retained specs while not connected,
+        // and never while disabled.
+        let server = Arc::new(McpServer::new("fake".to_string(), local.clone()));
+        seed_retained(dir.path(), &server);
+        assert!(server.retained_seeded.load(Ordering::Acquire));
+        let manager = McpManager {
+            root: dir.path().to_path_buf(),
+            servers: RwLock::new(BTreeMap::from([("fake".to_string(), server.clone())])),
+        };
+        server.set_status("starting", "");
+        assert_eq!(manager.tool_specs_for_scope("developer").len(), 1);
+        server.set_status("failed", "down");
+        assert_eq!(manager.tool_specs_for_scope("developer").len(), 1);
+        server.set_status("disabled", "");
+        assert_eq!(manager.tool_specs_for_scope("developer").len(), 0);
     }
 
     #[test]

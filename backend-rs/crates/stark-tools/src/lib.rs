@@ -14,7 +14,7 @@ mod images;
 mod inventory;
 pub mod job_registry;
 mod mcp;
-mod opencode_tools;
+pub mod opencode_tools;
 mod patch;
 mod paths;
 mod permissions;
@@ -304,6 +304,9 @@ pub struct ToolContext {
     /// synthetic message). The runner drains this before the next step,
     /// records each item to the rollout, and replays it as a user message.
     pub synthetic_sink: Arc<Mutex<Vec<SyntheticInstruction>>>,
+    /// Per-session environment overlay (upstream `session.environment`),
+    /// merged under per-spawn env in shell spawns.
+    pub session_env: Arc<std::collections::BTreeMap<String, String>>,
     /// Directory keys whose instruction files were already injected this
     /// session (upstream's in-flight claim set, seeded from history).
     pub injected_instruction_dirs: Arc<Mutex<HashSet<String>>>,
@@ -356,7 +359,13 @@ impl ToolContext {
             cancel: CancellationToken::new(),
             synthetic_sink: Arc::new(Mutex::new(Vec::new())),
             injected_instruction_dirs: Arc::new(Mutex::new(HashSet::new())),
+            session_env: Arc::new(std::collections::BTreeMap::new()),
         }
+    }
+
+    pub fn with_session_env(mut self, env: std::collections::BTreeMap<String, String>) -> Self {
+        self.session_env = Arc::new(env);
+        self
     }
 
     pub fn with_synthetic_sink(mut self, sink: Arc<Mutex<Vec<SyntheticInstruction>>>) -> Self {

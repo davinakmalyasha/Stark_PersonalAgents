@@ -344,6 +344,29 @@ Divergences: no `experimental.job.updated` bus events yet (list is
 pull-based); image/video rows have no producers until the generate
 surface lands.
 
+## Sessions (`/api/session/*`)
+
+Stark chats are sessions (workspace_id = project, parent_chat_id =
+parent session). Routes mirror upstream shapes: list (filters,
+LIKE search, anchor cursors), idempotent create, get, recursive
+delete, active, fork, message list/get over the canonical rollout
+(tools attached to their assistant message; token records attributed
+to the preceding assistant message), experimental wait, and
+export/import (rollout projection both ways). Tier-2: interrupt
+(stop-tree; `resume=true` cancels only the run), agent/model switch,
+move, view watermark, per-session environment overlay (merged under
+per-spawn shell env), compact (steers a `/compact` prompt), command
+templates from `.opencode/commands` dirs with `$ARGUMENTS`/`$1..$9`
+substitution, skill invocation as a synthetic follow-up delivery,
+synthetic inputs (idempotent per id+session), session shell creation
+with background-result delivery, background (accepted; delivery
+semantics unchanged — divergence), and instruction entries over the
+durable `instruction_entry` store (256 KiB cap, 413 on overflow).
+
+Not yet routed: `diff` and `revert` (stage/clear/commit) — Stark's
+own rewind route covers checkpoint restore today; the session diff
+and staged-revert semantics land with the checkpoint-diff slice.
+
 ## Invariants
 
 - One chat has at most one live run.

@@ -1235,6 +1235,12 @@ async fn run_agent_inner(
         ctx.questions.clone(),
     )
     .with_harness_root(ctx.store.harness_root().to_path_buf())
+    .with_session_env(
+        ctx.store
+            .session_environment(&ctx.chat_id)
+            .await
+            .unwrap_or_default(),
+    )
     // One worker per harness in production; tests get a disposable one so the
     // sidecar does not keep the test process alive.
     .with_worker_manager(if cfg!(test) {

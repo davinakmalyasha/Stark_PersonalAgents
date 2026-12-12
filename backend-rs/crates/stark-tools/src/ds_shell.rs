@@ -260,6 +260,11 @@ fn tool_env(ctx: &ToolContext) -> Vec<(String, String)> {
             }
         }
     }
+    // Session environment overlay sits under per-spawn env (applied by
+    // the daemon/local create paths after this base list).
+    for (key, value) in ctx.session_env.iter() {
+        env.push((key.clone(), value.clone()));
+    }
     env
 }
 

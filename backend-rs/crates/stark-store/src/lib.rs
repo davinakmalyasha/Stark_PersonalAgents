@@ -476,6 +476,8 @@ impl ChatStore {
         // Hash of the agent definition used for the last run. A later run with
         // the same key but a different hash reports `agent_changed`.
         migrate::ensure_column(&self.pool, "chats", "agent_hash", "TEXT").await?;
+        // Session view watermark (upstream `time.viewed`, epoch ms as text).
+        migrate::ensure_column(&self.pool, "chats", "viewed_at", "TEXT").await?;
         sqlx::query(
             r#"
             CREATE TABLE IF NOT EXISTS workspace_agent_bindings (
@@ -2121,7 +2123,7 @@ impl ChatStore {
     pub async fn get_chat(&self, chat_id: &str) -> Result<Option<Value>, StoreError> {
         validate_chat_id(chat_id)?;
         let row = sqlx::query(
-            "SELECT id, workspace_id, workspace_path, title, model, created_at, updated_at, pinned, token_usage_json, parent_chat_id, parent_workspace_id, agent_key, agent_hash FROM chats WHERE id = ?",
+            "SELECT id, workspace_id, workspace_path, title, model, created_at, updated_at, pinned, token_usage_json, parent_chat_id, parent_workspace_id, agent_key, agent_hash, viewed_at FROM chats WHERE id = ?",
         )
         .bind(chat_id)
         .fetch_optional(&self.pool)
@@ -2215,6 +2217,14 @@ impl ChatStore {
             .filter(|hash| !hash.trim().is_empty())
         {
             chat["agentHash"] = Value::String(agent_hash);
+        }
+        if let Some(viewed) = row
+            .try_get::<Option<String>, _>("viewed_at")
+            .ok()
+            .flatten()
+            .filter(|viewed| !viewed.trim().is_empty())
+        {
+            chat["viewedAt"] = Value::String(viewed);
         }
         if let Some(raw) = row
             .try_get::<Option<String>, _>("token_usage_json")
@@ -2396,6 +2406,98 @@ impl ChatStore {
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected() > 0)
+    }
+
+    /// Switches the model a chat's next runs use (upstream
+    /// `session.switchModel`).
+    pub async fn set_chat_model(&self, chat_id: &str, model: &str) -> Result<bool, StoreError> {
+        validate_chat_id(chat_id)?;
+        let result = sqlx::query("UPDATE chats SET model = ?, updated_at = ? WHERE id = ?")
+            .bind(model)
+            .bind(now_iso())
+            .bind(chat_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Marks the chat viewed at an epoch-ms watermark (upstream
+    /// `session.view`): stored only when newer than the current mark.
+    pub async fn set_chat_viewed(&self, chat_id: &str, viewed_ms: i64) -> Result<bool, StoreError> {
+        validate_chat_id(chat_id)?;
+        let viewed = chrono::DateTime::from_timestamp_millis(viewed_ms)
+            .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+            .unwrap_or_default();
+        let result = sqlx::query(
+            "UPDATE chats SET viewed_at = ? WHERE id = ? AND (viewed_at IS NULL OR viewed_at < ?)",
+        )
+        .bind(&viewed)
+        .bind(chat_id)
+        .bind(&viewed)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Per-session environment overlay (upstream `session.environment`):
+    /// variables merged into every shell spawn of the session.
+    pub async fn set_session_environment(
+        &self,
+        chat_id: &str,
+        vars: &std::collections::BTreeMap<String, String>,
+    ) -> Result<(), StoreError> {
+        validate_chat_id(chat_id)?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS session_environment (
+                session_id TEXT NOT NULL,
+                key TEXT NOT NULL,
+                value TEXT NOT NULL,
+                PRIMARY KEY (session_id, key)
+            )",
+        )
+        .execute(&self.pool)
+        .await?;
+        for (key, value) in vars {
+            sqlx::query(
+                "INSERT INTO session_environment (session_id, key, value) VALUES (?, ?, ?)
+                 ON CONFLICT(session_id, key) DO UPDATE SET value = excluded.value",
+            )
+            .bind(chat_id)
+            .bind(key)
+            .bind(value)
+            .execute(&self.pool)
+            .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn session_environment(
+        &self,
+        chat_id: &str,
+    ) -> Result<std::collections::BTreeMap<String, String>, StoreError> {
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS session_environment (
+                session_id TEXT NOT NULL,
+                key TEXT NOT NULL,
+                value TEXT NOT NULL,
+                PRIMARY KEY (session_id, key)
+            )",
+        )
+        .execute(&self.pool)
+        .await?;
+        let rows = sqlx::query("SELECT key, value FROM session_environment WHERE session_id = ?")
+            .bind(chat_id)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                (
+                    row.try_get::<String, _>("key").unwrap_or_default(),
+                    row.try_get::<String, _>("value").unwrap_or_default(),
+                )
+            })
+            .collect())
     }
 
     pub async fn set_chat_workspace_path(

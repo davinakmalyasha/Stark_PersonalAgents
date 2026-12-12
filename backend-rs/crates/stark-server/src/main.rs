@@ -883,6 +883,57 @@ async fn main() -> anyhow::Result<()> {
             post(session_import_handler),
         )
         .route(
+            "/api/session/{session_id}/interrupt",
+            post(session_interrupt_handler),
+        )
+        .route(
+            "/api/session/{session_id}/agent",
+            post(session_switch_agent_handler),
+        )
+        .route(
+            "/api/session/{session_id}/model",
+            post(session_switch_model_handler),
+        )
+        .route("/api/session/{session_id}/move", post(session_move_handler))
+        .route("/api/session/{session_id}/view", post(session_view_handler))
+        .route(
+            "/api/session/{session_id}/environment",
+            post(session_environment_handler),
+        )
+        .route(
+            "/api/session/{session_id}/compact",
+            post(session_compact_handler),
+        )
+        .route(
+            "/api/session/{session_id}/command",
+            post(session_command_handler),
+        )
+        .route(
+            "/api/session/{session_id}/skill",
+            post(session_skill_handler),
+        )
+        .route(
+            "/api/session/{session_id}/synthetic",
+            post(session_synthetic_handler),
+        )
+        .route(
+            "/api/session/{session_id}/shell",
+            post(session_shell_handler),
+        )
+        .route(
+            "/api/session/{session_id}/background",
+            post(session_background_handler),
+        )
+        .route(
+            "/api/experimental/session/{session_id}/instructions/entries",
+            get(session_instruction_entries_handler),
+        )
+        .route(
+            "/api/experimental/session/{session_id}/instructions/entries/{key}",
+            axum::routing::put(session_instruction_entry_put_handler)
+                .delete(session_instruction_entry_remove_handler),
+        )
+        .route(
             "/api/experimental/blob",
             get(blob_list_handler)
                 .post(blob_create_handler)
@@ -5273,6 +5324,9 @@ fn session_info(
     {
         info["parentID"] = json!(parent);
     }
+    if let Some(viewed) = field("viewedAt", "viewed_at") {
+        info["time"]["viewed"] = json!(session_ms(viewed));
+    }
     if let Some(title) = row
         .get("title")
         .and_then(Value::as_str)
@@ -6923,6 +6977,585 @@ async fn blob_remove_handler(
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => not_found(format!("blob not found: {blob_id}")).into_response(),
         Err(error) => blob_http_error(error),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Session Tier-2 surface: interrupt/switch/move/view/environment/
+// compact/command/skill/synthetic/shell/background + instruction
+// entries. Delivery reuse: admit_chat_input (steer/queue inbox) and
+// enqueue_follow_up (typed kinds) from the follow-up machinery.
+
+async fn session_interrupt_handler(
+    State(state): State<ServerState>,
+    Path(session_id): Path<String>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    if session_row(&state, &session_id).await.is_err() {
+        return not_found(format!("session not found: {session_id}")).into_response();
+    }
+    let was_running =
+        state.runs.is_running(&session_id) || stark_core::child_run_active(&session_id);
+    if query.get("resume").is_some_and(|value| value == "true") {
+        // Resume pending steer/control items: cancel only the run.
+        state.runs.cancel(&session_id);
+        stark_core::cancel_child_run(&session_id);
+    } else {
+        stop_tree(&state, &session_id).await;
+    }
+    Json(json!({"interrupted": was_running})).into_response()
+}
+
+async fn session_switch_agent_handler(
+    State(state): State<ServerState>,
+    Path(session_id): Path<String>,
+    Json(request): Json<Value>,
+) -> Response {
+    if session_row(&state, &session_id).await.is_err() {
+        return not_found(format!("session not found: {session_id}")).into_response();
+    }
+    let Some(agent) = request.get("agent").and_then(Value::as_str) else {
+        return bad_request("agent is required".to_string()).into_response();
+    };
+    match state.store.set_chat_agent(&session_id, agent).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => bad_request(error.to_string()).into_response(),
+    }
+}
+
+async fn session_switch_model_handler(
+    State(state): State<ServerState>,
+    Path(session_id): Path<String>,
+    Json(request): Json<Value>,
+) -> Response {
+    if session_row(&state, &session_id).await.is_err() {
+        return not_found(format!("session not found: {session_id}")).into_response();
+    }
+    let model = session_model_string(request.get("model"));
+    match state.store.set_chat_model(&session_id, &model).await {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => not_found(format!("session not found: {session_id}")).into_response(),
+        Err(error) => bad_request(error.to_string()).into_response(),
+    }
+}
+
+async fn session_move_handler(
+    State(state): State<ServerState>,
+    Path(session_id): Path<String>,
+    Json(request): Json<Value>,
+) -> Response {
+    let row = match session_row(&state, &session_id).await {
+        Ok(row) => row,
+        Err(response) => return response.into_response(),
+    };
+    let workspace_path = row
+        .get("workspacePath")
+        .or_else(|| row.get("workspace_path"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let workspace_id = row
+        .get("workspaceId")
+        .or_else(|| row.get("workspace_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("ws-harness")
+        .to_string();
+    let ctx = stark_tools::ToolContext::new(
+        if workspace_path.is_empty() {
+            state.harness_root.clone()
+        } else {
+            PathBuf::from(&workspace_path)
+        },
+        session_id.clone(),
+        state.questions.clone(),
+    )
+    .with_harness_root(state.harness_root.clone())
+    .with_workspace_id(workspace_id)
+    .with_scope(
+        row.get("mode")
+            .and_then(Value::as_str)
+            .unwrap_or("build")
+            .to_string(),
+    );
+    let mut args = request.clone();
+    if let Some(object) = args.as_object_mut() {
+        object.insert("sessionID".to_string(), json!(session_id));
+    }
+    let outcome = stark_tools::opencode_tools::session_move(&ctx, &args).await;
+    if outcome.is_error {
+        bad_request(outcome.content).into_response()
+    } else {
+        StatusCode::NO_CONTENT.into_response()
+    }
+}
+
+async fn session_view_handler(
+    State(state): State<ServerState>,
+    Path(session_id): Path<String>,
+    Json(request): Json<Value>,
+) -> Response {
+    if session_row(&state, &session_id).await.is_err() {
+        return not_found(format!("session not found: {session_id}")).into_response();
+    }
+    let idle = request.get("idle").and_then(Value::as_i64).unwrap_or(0);
+    match state.store.set_chat_viewed(&session_id, idle).await {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => bad_request(error.to_string()).into_response(),
+    }
+}
+
+async fn session_environment_handler(
+    State(state): State<ServerState>,
+    Path(session_id): Path<String>,
+    Json(request): Json<Value>,
+) -> Response {
+    if session_row(&state, &session_id).await.is_err() {
+        return not_found(format!("session not found: {session_id}")).into_response();
+    }
+    let mut vars = std::collections::BTreeMap::new();
+    if let Some(object) = request.get("variables").and_then(Value::as_object) {
+        for (key, value) in object {
+            if let Some(text) = value.as_str() {
+                vars.insert(key.clone(), text.to_string());
+            }
+        }
+    }
+    match state
+        .store
+        .set_session_environment(&session_id, &vars)
+        .await
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => bad_request(error.to_string()).into_response(),
+    }
+}
+
+fn session_delivery(request: &Value) -> Delivery {
+    match request.get("delivery").and_then(Value::as_str) {
+        Some("queue") => Delivery::Queue,
+        _ => Delivery::Steer,
+    }
+}
+
+async fn session_compact_handler(
+    State(state): State<ServerState>,
+    Path(session_id): Path<String>,
+    Json(request): Json<Value>,
+) -> Response {
+    if session_row(&state, &session_id).await.is_err() {
+        return not_found(format!("session not found: {session_id}")).into_response();
+    }
+    let delivery = session_delivery(&request);
+    let id = request
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    match admit_chat_input(&state, &session_id, id.clone(), delivery, "/compact").await {
+        Ok((admitted_id, _live)) => Json(json!({
+            "data": {"id": admitted_id, "sessionID": session_id, "type": "compaction"}
+        }))
+        .into_response(),
+        Err(error) => bad_request(error).into_response(),
+    }
+}
+
+async fn session_command_handler(
+    State(state): State<ServerState>,
+    Path(session_id): Path<String>,
+    Json(request): Json<Value>,
+) -> Response {
+    let row = match session_row(&state, &session_id).await {
+        Ok(row) => row,
+        Err(response) => return response.into_response(),
+    };
+    let name = request.get("name").and_then(Value::as_str).unwrap_or("");
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+        return bad_request("command name is required".to_string()).into_response();
+    }
+    let workspace = PathBuf::from(
+        row.get("workspacePath")
+            .or_else(|| row.get("workspace_path"))
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+    );
+    let mut template: Option<String> = None;
+    for root in [
+        workspace.join(".opencode").join("commands"),
+        workspace.join(".opencode").join("command"),
+        state.harness_root.join(".deep_agents").join("commands"),
+    ] {
+        let path = root.join(format!("{name}.md"));
+        if let Ok(text) = tokio::fs::read_to_string(&path).await {
+            template = Some(text);
+            break;
+        }
+    }
+    let Some(template) = template else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": format!("Command not found: {name}")})),
+        )
+            .into_response();
+    };
+    // Strip optional frontmatter (--- ... ---) like upstream templates.
+    let body = match template.strip_prefix("---\n") {
+        Some(rest) => match rest.find("\n---") {
+            Some(end) => rest[end + 4..].trim_start_matches('\n').to_string(),
+            None => template.clone(),
+        },
+        None => template.clone(),
+    };
+    let text = request.get("text").and_then(Value::as_str).unwrap_or("");
+    let mut rendered = body.replace("$ARGUMENTS", text);
+    for (index, word) in text.split_whitespace().enumerate().take(9) {
+        rendered = rendered.replace(&format!("${}", index + 1), word);
+    }
+    let delivery = session_delivery(&request);
+    match admit_chat_input(&state, &session_id, None, delivery, &rendered).await {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => bad_request(error).into_response(),
+    }
+}
+
+async fn session_skill_handler(
+    State(state): State<ServerState>,
+    Path(session_id): Path<String>,
+    Json(request): Json<Value>,
+) -> Response {
+    let row = match session_row(&state, &session_id).await {
+        Ok(row) => row,
+        Err(response) => return response.into_response(),
+    };
+    let skill_id = request.get("id").and_then(Value::as_str).unwrap_or("");
+    let workspace = PathBuf::from(
+        row.get("workspacePath")
+            .or_else(|| row.get("workspace_path"))
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+    );
+    let entries = stark_tools::catalog_entries(&workspace, &state.harness_root, None).await;
+    let Some(entry) = entries
+        .iter()
+        .find(|entry| entry.name.eq_ignore_ascii_case(skill_id))
+    else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": format!("Skill not found: {skill_id}")})),
+        )
+            .into_response();
+    };
+    // Locate the SKILL.md body under the same roots the catalog scans.
+    let mut roots = vec![
+        workspace.join(".agents").join("skills"),
+        state.harness_root.join(".agents").join("skills"),
+        state.harness_root.join(".deep_agents").join("skills"),
+    ];
+    roots.sort();
+    roots.dedup();
+    let mut content: Option<String> = None;
+    'outer: for root in &roots {
+        let Ok(mut dir) = tokio::fs::read_dir(root).await else {
+            continue;
+        };
+        while let Ok(Some(dir_entry)) = dir.next_entry().await {
+            let Ok(text) = tokio::fs::read_to_string(dir_entry.path().join("SKILL.md")).await
+            else {
+                continue;
+            };
+            let name_line = text
+                .lines()
+                .find_map(|line| line.trim().strip_prefix("name:"))
+                .map(|value| value.trim().to_string());
+            if name_line
+                .as_deref()
+                .is_some_and(|n| n.eq_ignore_ascii_case(&entry.name))
+            {
+                content = Some(text);
+                break 'outer;
+            }
+        }
+    }
+    let Some(content) = content else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": format!("Skill not found: {skill_id}")})),
+        )
+            .into_response();
+    };
+    let resume = request
+        .get("resume")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let delivery = if resume {
+        Delivery::Steer
+    } else {
+        Delivery::Queue
+    };
+    match admit_chat_input(&state, &session_id, None, delivery, &content).await {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => bad_request(error).into_response(),
+    }
+}
+
+async fn session_synthetic_handler(
+    State(state): State<ServerState>,
+    Path(session_id): Path<String>,
+    Json(request): Json<Value>,
+) -> Response {
+    let row = match session_row(&state, &session_id).await {
+        Ok(row) => row,
+        Err(response) => return response.into_response(),
+    };
+    let text = request.get("text").and_then(Value::as_str).unwrap_or("");
+    if text.trim().is_empty() {
+        return bad_request("text is required".to_string()).into_response();
+    }
+    let target = match canvas_target(&state, &row) {
+        Ok(target) => target,
+        Err(error) => return bad_request(error).into_response(),
+    };
+    let mut metadata = json!({});
+    if let Some(description) = request.get("description") {
+        metadata["description"] = description.clone();
+    }
+    if let Some(extra) = request.get("metadata") {
+        metadata["metadata"] = extra.clone();
+    }
+    let input = RunInput {
+        id: request
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(next_input_id),
+        text: text.to_string(),
+    };
+    let outcome = enqueue_follow_up(
+        &state,
+        &target,
+        input.clone(),
+        "synthetic",
+        session_delivery(&request),
+        metadata,
+    )
+    .await;
+    match outcome {
+        FollowUpOutcome::Rejected => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": format!("Synthetic input ID conflicts with an existing durable record: {}", input.id),
+                "resource": input.id,
+            })),
+        )
+            .into_response(),
+        _ => Json(json!({
+            "data": {
+                "id": input.id,
+                "sessionID": session_id,
+                "type": "synthetic",
+                "text": text,
+            }
+        }))
+        .into_response(),
+    }
+}
+
+async fn session_shell_handler(
+    State(state): State<ServerState>,
+    Path(session_id): Path<String>,
+    Json(request): Json<Value>,
+) -> Response {
+    let row = match session_row(&state, &session_id).await {
+        Ok(row) => row,
+        Err(response) => return response.into_response(),
+    };
+    let command = request.get("command").and_then(Value::as_str).unwrap_or("");
+    if command.trim().is_empty() {
+        return bad_request("command is required".to_string()).into_response();
+    }
+    let workspace = PathBuf::from(
+        row.get("workspacePath")
+            .or_else(|| row.get("workspace_path"))
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+    );
+    let env_pairs: Vec<(String, String)> = state
+        .store
+        .session_environment(&session_id)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    let record = match state
+        .shells
+        .create(stark_tools::shell::CreateShellInput {
+            command: command.to_string(),
+            cwd: workspace,
+            timeout_ms: 0,
+            shell_program: None,
+            compat: true,
+            env_extra: env_pairs,
+            metadata: json!({"sessionID": session_id}),
+            tool_call: None,
+            session_id: Some(session_id.clone()),
+            call_id: None,
+            retain: false,
+        })
+        .await
+    {
+        Ok(record) => record,
+        Err(error) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error": error.to_string(), "service": "shell"})),
+            )
+                .into_response();
+        }
+    };
+    // Deliver completion as a background-result notice (upstream shell
+    // messages land in the session history when the command settles).
+    let notify_state = state.clone();
+    let notify_id = record.id.clone();
+    let notify_command = record.command.clone();
+    tokio::spawn(async move {
+        let settled = notify_state.shells.wait(&notify_id).await;
+        let (state_word, text) = match &settled {
+            Ok(settled) => {
+                let result = notify_state.shells.result(settled, Some(0)).await;
+                let text = result
+                    .ok()
+                    .and_then(|result| result.capture)
+                    .map(|capture| capture.output)
+                    .unwrap_or_default();
+                let word = if settled.status == "killed" {
+                    "cancelled"
+                } else if settled.status == "exited" && settled.exit == Some(0) {
+                    "completed"
+                } else {
+                    "error"
+                };
+                (word, text)
+            }
+            Err(_) => ("error", String::new()),
+        };
+        let rendered = format!(
+            "<background-result kind=\"shell\" id=\"{notify_id}\" state=\"{state_word}\" command=\"{}\">\n{text}\n</background-result>",
+            notify_command.replace('"', "&quot;")
+        );
+        if let Ok(Some(chat)) = notify_state.store.get_chat(&session_id).await
+            && let Ok(target) = canvas_target(&notify_state, &chat)
+        {
+            let _ = enqueue_follow_up(
+                &notify_state,
+                &target,
+                RunInput {
+                    id: format!("shell-{notify_id}"),
+                    text: rendered,
+                },
+                "notice",
+                Delivery::Queue,
+                json!({"kind": "shell", "shell_id": notify_id}),
+            )
+            .await;
+        }
+    });
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn session_background_handler(
+    State(state): State<ServerState>,
+    Path(session_id): Path<String>,
+) -> Response {
+    if session_row(&state, &session_id).await.is_err() {
+        return not_found(format!("session not found: {session_id}")).into_response();
+    }
+    // Upstream backgrounds the session's foreground job. Stark's
+    // foreground exec settles through the caller's wait, so there is no
+    // detachable job to move: accept the request (204) — the running
+    // job keeps its delivery semantics (documented divergence).
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn session_instruction_entries_handler(
+    State(state): State<ServerState>,
+    Path(session_id): Path<String>,
+) -> Response {
+    if session_row(&state, &session_id).await.is_err() {
+        return not_found(format!("session not found: {session_id}")).into_response();
+    }
+    match state
+        .store
+        .list_instruction_entries(&session_id, false)
+        .await
+    {
+        Ok(rows) => Json(json!({
+            "data": rows
+                .into_iter()
+                .filter(|row| !row.removed)
+                .map(|row| json!({"key": row.key, "value": row.value}))
+                .collect::<Vec<_>>()
+        }))
+        .into_response(),
+        Err(error) => bad_request(error.to_string()).into_response(),
+    }
+}
+
+async fn session_instruction_entry_put_handler(
+    State(state): State<ServerState>,
+    Path((session_id, key)): Path<(String, String)>,
+    Json(request): Json<Value>,
+) -> Response {
+    if session_row(&state, &session_id).await.is_err() {
+        return not_found(format!("session not found: {session_id}")).into_response();
+    }
+    let valid_key = !key.is_empty()
+        && key
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && key
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'));
+    if !valid_key {
+        return bad_request(format!("invalid instruction entry key: {key}")).into_response();
+    }
+    let Some(value) = request.get("value") else {
+        return bad_request("value is required".to_string()).into_response();
+    };
+    let now = chrono::Utc::now().timestamp_millis();
+    match state
+        .store
+        .put_instruction_entry(&session_id, &key, value, now)
+        .await
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(stark_store::StoreError::Invalid(message)) => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({
+                "error": message,
+                "actualBytes": serde_json::to_string(value).map(|text| text.len()).unwrap_or(0),
+                "maxBytes": stark_store::INSTRUCTION_ENTRY_MAX_BYTES,
+            })),
+        )
+            .into_response(),
+        Err(error) => bad_request(error.to_string()).into_response(),
+    }
+}
+
+async fn session_instruction_entry_remove_handler(
+    State(state): State<ServerState>,
+    Path((session_id, key)): Path<(String, String)>,
+) -> Response {
+    if session_row(&state, &session_id).await.is_err() {
+        return not_found(format!("session not found: {session_id}")).into_response();
+    }
+    let now = chrono::Utc::now().timestamp_millis();
+    match state
+        .store
+        .remove_instruction_entry(&session_id, &key, now)
+        .await
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => bad_request(error.to_string()).into_response(),
     }
 }
 
@@ -13269,6 +13902,187 @@ mod tests {
         assert_eq!(removed.status(), StatusCode::NO_CONTENT);
         let gone = blob_get_handler(State(state.clone()), Path(hash)).await;
         assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn session_tier2_routes_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
+
+        let created = session_create_handler(
+            State(state.clone()),
+            Json(SessionCreateRequest {
+                id: Some("ses-tier2".to_string()),
+                parent_id: None,
+                title: Some("Tier2".to_string()),
+                agent: None,
+                model: None,
+                location: Some(json!({"directory": work.to_string_lossy()})),
+                metadata: None,
+                permissions: None,
+            }),
+        )
+        .await;
+        assert_eq!(created.status(), StatusCode::OK);
+
+        // Interrupt while idle: interrupted=false.
+        let interrupted = session_interrupt_handler(
+            State(state.clone()),
+            Path("ses-tier2".to_string()),
+            Query(std::collections::HashMap::new()),
+        )
+        .await;
+        assert_eq!(interrupted.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(interrupted.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["interrupted"], false);
+
+        // Agent + model switch.
+        let switched = session_switch_agent_handler(
+            State(state.clone()),
+            Path("ses-tier2".to_string()),
+            Json(json!({"agent": "developer"})),
+        )
+        .await;
+        assert_eq!(switched.status(), StatusCode::NO_CONTENT);
+        let modeled = session_switch_model_handler(
+            State(state.clone()),
+            Path("ses-tier2".to_string()),
+            Json(json!({"model": {"providerID": "mock", "id": "m1", "variant": "low"}})),
+        )
+        .await;
+        assert_eq!(modeled.status(), StatusCode::NO_CONTENT);
+        let row = state.store.get_chat("ses-tier2").await.unwrap().unwrap();
+        assert_eq!(row["agentKey"], "developer");
+        assert_eq!(row["model"], "mock/m1#low");
+
+        // View watermark + environment overlay.
+        let viewed = session_view_handler(
+            State(state.clone()),
+            Path("ses-tier2".to_string()),
+            Json(json!({"idle": 1_700_000_000_000i64})),
+        )
+        .await;
+        assert_eq!(viewed.status(), StatusCode::NO_CONTENT);
+        let envd = session_environment_handler(
+            State(state.clone()),
+            Path("ses-tier2".to_string()),
+            Json(json!({"variables": {"STARK_TEST_ENV": "yes"}})),
+        )
+        .await;
+        assert_eq!(envd.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            state
+                .store
+                .session_environment("ses-tier2")
+                .await
+                .unwrap()
+                .get("STARK_TEST_ENV")
+                .map(String::as_str),
+            Some("yes")
+        );
+
+        // Instruction entries: put/list/remove + size limit.
+        let put = session_instruction_entry_put_handler(
+            State(state.clone()),
+            Path(("ses-tier2".to_string(), "ctx".to_string())),
+            Json(json!({"value": {"a": 1}})),
+        )
+        .await;
+        assert_eq!(put.status(), StatusCode::NO_CONTENT);
+        let listed = session_instruction_entries_handler(
+            State(state.clone()),
+            Path("ses-tier2".to_string()),
+        )
+        .await;
+        assert_eq!(listed.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(listed.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["data"][0]["key"], "ctx");
+        assert_eq!(value["data"][0]["value"]["a"], 1);
+        let big = session_instruction_entry_put_handler(
+            State(state.clone()),
+            Path(("ses-tier2".to_string(), "big".to_string())),
+            Json(json!({"value": "x".repeat(300 * 1024)})),
+        )
+        .await;
+        assert_eq!(big.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let removed = session_instruction_entry_remove_handler(
+            State(state.clone()),
+            Path(("ses-tier2".to_string(), "ctx".to_string())),
+        )
+        .await;
+        assert_eq!(removed.status(), StatusCode::NO_CONTENT);
+
+        // Compact + synthetic admissions.
+        let compact = session_compact_handler(
+            State(state.clone()),
+            Path("ses-tier2".to_string()),
+            Json(json!({})),
+        )
+        .await;
+        assert_eq!(compact.status(), StatusCode::OK);
+        let synthetic = session_synthetic_handler(
+            State(state.clone()),
+            Path("ses-tier2".to_string()),
+            Json(json!({"id": "syn-1", "text": "note for the model"})),
+        )
+        .await;
+        assert_eq!(synthetic.status(), StatusCode::OK);
+        // Same synthetic ID in the same session is idempotent (first
+        // admission wins, upstream inbox semantics).
+        let synthetic_again = session_synthetic_handler(
+            State(state.clone()),
+            Path("ses-tier2".to_string()),
+            Json(json!({"id": "syn-1", "text": "duplicate"})),
+        )
+        .await;
+        assert_eq!(synthetic_again.status(), StatusCode::OK);
+
+        // Command template from the workspace .opencode/commands dir.
+        let commands_dir = work.join(".opencode").join("commands");
+        std::fs::create_dir_all(&commands_dir).unwrap();
+        std::fs::write(commands_dir.join("greet.md"), "Say hello to $ARGUMENTS").unwrap();
+        let commanded = session_command_handler(
+            State(state.clone()),
+            Path("ses-tier2".to_string()),
+            Json(json!({"name": "greet", "text": "world"})),
+        )
+        .await;
+        assert_eq!(commanded.status(), StatusCode::NO_CONTENT);
+        let unknown = session_command_handler(
+            State(state.clone()),
+            Path("ses-tier2".to_string()),
+            Json(json!({"name": "nope"})),
+        )
+        .await;
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+
+        // Background endpoint accepts without a running job.
+        let backgrounded =
+            session_background_handler(State(state.clone()), Path("ses-tier2".to_string())).await;
+        assert_eq!(backgrounded.status(), StatusCode::NO_CONTENT);
+
+        // Shell endpoint creates a record for the session.
+        let shelled = session_shell_handler(
+            State(state.clone()),
+            Path("ses-tier2".to_string()),
+            Json(json!({"command": "echo tier2-shell"})),
+        )
+        .await;
+        assert_eq!(shelled.status(), StatusCode::NO_CONTENT);
+        let shells = state
+            .shells
+            .list_by_session("ses-tier2", 10)
+            .await
+            .unwrap_or_default();
+        assert_eq!(shells.len(), 1, "{shells:?}");
     }
 
     #[tokio::test]

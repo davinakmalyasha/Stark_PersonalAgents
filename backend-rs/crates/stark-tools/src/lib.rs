@@ -92,7 +92,10 @@ pub fn sandbox_status(workspace: &Path) -> String {
 pub use ds_fs::instruction_dir_key;
 pub use mcp::configured_servers;
 pub use mcp::mcp_instruction_summaries;
-pub use mcp::{McpManager, ServerConfig as McpServerConfig, init as init_mcp, search_tools};
+pub use mcp::{
+    McpManager, ServerConfig as McpServerConfig, init as init_mcp, parse_command_arguments,
+    search_tools,
+};
 pub use processes::{ProcessManager, ProcessStatus};
 pub use questions::QuestionBroker;
 pub use retention::{RetentionPolicy, RetentionReport, free_bytes, sweep_harness};
@@ -1721,6 +1724,8 @@ pub async fn dispatch(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcom
         "opencode.session.move" => opencode_tools::session_move(ctx, args).await,
         "opencode.session.search" => opencode_tools::session_search(ctx, args).await,
         "opencode.session.read" => opencode_tools::session_read(ctx, args).await,
+        "opencode.list_mcp_resources" => mcp::list_mcp_resources(ctx, args).await,
+        "opencode.read_mcp_resource" => mcp::read_mcp_resource(ctx, args).await,
         "browser_act" => cancelable(ctx, "browser_act", browser::browser_act(ctx, args)).await,
         "dfd_bridge" => dfd::dfd_bridge(ctx, args).await,
         "create_client" => dfd::create_client(ctx, args).await,
@@ -1931,7 +1936,7 @@ mod tests {
 
         let general = tool_specs_for_scope("build", "general");
         let names = tool_names(&general);
-        assert_eq!(names.len(), 22);
+        assert_eq!(names.len(), 24);
         assert!(names.contains(&"shell"));
         assert!(names.contains(&"read"));
         assert!(names.contains(&"glob"));
@@ -1948,7 +1953,7 @@ mod tests {
 
         let dfd = tool_specs_for_scope("build", "dfd");
         let names = tool_names(&dfd);
-        assert_eq!(names.len(), 13);
+        assert_eq!(names.len(), 15);
         assert!(names.contains(&"workspace"));
         assert!(names.contains(&"dfd_bridge"));
         assert!(names.contains(&"create_client"));
@@ -1958,14 +1963,14 @@ mod tests {
 
         let house = tool_specs_for_scope("build", "house");
         let names = tool_names(&house);
-        assert_eq!(names.len(), 11);
+        assert_eq!(names.len(), 13);
         assert!(names.contains(&"personal_os"));
         assert!(names.contains(&"shell"));
         assert!(!names.contains(&"run_command"));
 
         let orchestrator = tool_specs_for_scope("build", "orchestrator");
         let names = tool_names(&orchestrator);
-        assert_eq!(names.len(), 20);
+        assert_eq!(names.len(), 22);
         assert!(names.contains(&"canvas_mode"));
         assert!(names.contains(&"schedule"));
         assert!(names.contains(&"create_group"));
@@ -1987,7 +1992,7 @@ mod tests {
         assert!(!names.contains(&"agent"));
         assert_eq!(
             tool_names(&tool_specs_for_scope("build", "agent")).len(),
-            45
+            47
         );
     }
 
@@ -2765,7 +2770,9 @@ mod code_mode_policy_tests {
                 "opencode.session.rename",
                 "opencode.session.move",
                 "opencode.session.search",
-                "opencode.session.read"
+                "opencode.session.read",
+                "opencode.list_mcp_resources",
+                "opencode.read_mcp_resource"
             ]
         );
         for spec in &catalog {

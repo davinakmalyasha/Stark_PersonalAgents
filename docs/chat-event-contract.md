@@ -367,6 +367,24 @@ Not yet routed: `diff` and `revert` (stage/clear/commit) — Stark's
 own rewind route covers checkpoint restore today; the session diff
 and staged-revert semantics land with the checkpoint-diff slice.
 
+## MCP resources and prompts
+
+Connected servers' `resources/list`, `resources/templates/list`,
+and `prompts/list` are cached at install and refreshed on
+list-changed notifications (upstream shapes:
+`{server,name,uri|uriTemplate,description?,mimeType?}`).
+`GET /api/mcp/resource` returns the raw catalog. Model tools
+`opencode.list_mcp_resources` (scope-filtered, `ui://` app views
+excluded) and `opencode.read_mcp_resource` (full contents; text
+parts render `[Resource <uri>]`, media blobs render a
+`[Resource <uri> (<mime>)]` line with the structured content in
+tool metadata — Stark tool outcomes have no file-part channel,
+documented divergence from upstream's file parts).
+`<server>:<prompt>` slash commands dispatch through the session
+command route with upstream required-argument validation and
+`prompts/get` text extraction (embedded text resources included,
+binary/media excluded).
+
 ## Internal plugins
 
 Stark ports upstream internal plugins as compiled Rust built-ins

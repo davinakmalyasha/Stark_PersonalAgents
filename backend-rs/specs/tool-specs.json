@@ -1,7 +1,7 @@
 {
   "contract_version": 10,
   "source": "DeepSeek Harness standard core (f3803c9) + Codex multi-agent v2 (79be2e2); Developer Pi-simplified v3 surface; workspace registry v4",
-  "tool_count": 47,
+  "tool_count": 49,
   "tools": [
     {
       "name": "shell",
@@ -1947,6 +1947,45 @@
         "sessionID"
       ],
       "doc": null
+    },
+    {
+      "name": "opencode.list_mcp_resources",
+      "description": "List documents, records, and other data exposed by MCP servers. Use this when the user refers to something that is not a local file, such as a URI with a custom scheme, then load a match with opencode.read_mcp_resource. Each entry names the server to read it from. Templates are resources addressed by a parameter such as a record ID; fill in the uriTemplate placeholders before reading.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "server": {
+            "type": "string",
+            "description": "MCP server name as configured. Omit to list every server."
+          }
+        }
+      },
+      "exposed": true,
+      "required": [],
+      "doc": null
+    },
+    {
+      "name": "opencode.read_mcp_resource",
+      "description": "Read one MCP resource by server and URI. Not for local files. Always return the full contents rather than slicing or filtering them; oversized output is truncated automatically and the full content is saved to a file you can read. Images and PDFs are shown to you directly.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "server": {
+            "type": "string",
+            "description": "The server field of the discovered resource."
+          },
+          "uri": {
+            "type": "string",
+            "description": "Exact resource URI from discovery, an expanded uriTemplate, or the user."
+          }
+        }
+      },
+      "exposed": true,
+      "required": [
+        "server",
+        "uri"
+      ],
+      "doc": null
     }
   ],
   "scope_map": {
@@ -1968,6 +2007,8 @@
       "close_agent",
       "execute",
       "opencode.models",
+      "opencode.list_mcp_resources",
+      "opencode.read_mcp_resource",
       "opencode.session.rename",
       "opencode.session.move",
       "opencode.session.search",
@@ -1992,6 +2033,8 @@
       "tool_search",
       "personal_os",
       "opencode.models",
+      "opencode.list_mcp_resources",
+      "opencode.read_mcp_resource",
       "opencode.session.rename",
       "opencode.session.move",
       "opencode.session.search",
@@ -2005,6 +2048,8 @@
       "agent",
       "personal_os",
       "opencode.models",
+      "opencode.list_mcp_resources",
+      "opencode.read_mcp_resource",
       "opencode.session.rename",
       "opencode.session.move",
       "opencode.session.search",
@@ -2020,6 +2065,8 @@
       "files_changed",
       "agent",
       "opencode.models",
+      "opencode.list_mcp_resources",
+      "opencode.read_mcp_resource",
       "opencode.session.rename",
       "opencode.session.move",
       "opencode.session.search",
@@ -2042,6 +2089,8 @@
       "ask_user_question",
       "shell",
       "opencode.models",
+      "opencode.list_mcp_resources",
+      "opencode.read_mcp_resource",
       "opencode.session.rename",
       "opencode.session.move",
       "opencode.session.search",
@@ -2055,6 +2104,8 @@
       "grep",
       "todowrite",
       "opencode.models",
+      "opencode.list_mcp_resources",
+      "opencode.read_mcp_resource",
       "opencode.session.rename",
       "opencode.session.move",
       "opencode.session.search",
@@ -2066,6 +2117,8 @@
       "grep",
       "shell",
       "opencode.models",
+      "opencode.list_mcp_resources",
+      "opencode.read_mcp_resource",
       "opencode.session.rename",
       "opencode.session.move",
       "opencode.session.search",
@@ -2082,6 +2135,8 @@
       "todowrite",
       "agent",
       "opencode.models",
+      "opencode.list_mcp_resources",
+      "opencode.read_mcp_resource",
       "opencode.session.rename",
       "opencode.session.move",
       "opencode.session.search",

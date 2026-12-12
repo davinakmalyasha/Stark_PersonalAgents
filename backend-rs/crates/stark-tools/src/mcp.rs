@@ -146,6 +146,14 @@ struct McpServer {
     status: RwLock<String>,
     error: RwLock<String>,
     tools: RwLock<Vec<Value>>,
+    /// Resource catalog entries shaped `{server,name,uri,description?,mimeType?}`.
+    resources: RwLock<Vec<Value>>,
+    /// Resource templates shaped `{server,name,uriTemplate,description?,mimeType?}`.
+    templates: RwLock<Vec<Value>>,
+    /// Prompt definitions shaped `{server,name,description?,arguments:[{name,description?,required}]}`.
+    prompts: RwLock<Vec<Value>>,
+    resources_changed: Arc<AtomicBool>,
+    prompts_changed: Arc<AtomicBool>,
     session: Mutex<Option<RmcpSession>>,
     /// Set by the rmcp `notifications/tools/list_changed` handler (or an
     /// "unknown tool" call failure). The background poller refreshes promptly
@@ -177,6 +185,11 @@ impl McpServer {
             status: RwLock::new("starting".to_string()),
             error: RwLock::new(String::new()),
             tools: RwLock::new(Vec::new()),
+            resources: RwLock::new(Vec::new()),
+            templates: RwLock::new(Vec::new()),
+            prompts: RwLock::new(Vec::new()),
+            resources_changed: Arc::new(AtomicBool::new(false)),
+            prompts_changed: Arc::new(AtomicBool::new(false)),
             session: Mutex::new(None),
             list_changed: Arc::new(AtomicBool::new(false)),
             elicit: Arc::new(Mutex::new(None)),
@@ -246,6 +259,8 @@ struct ElicitBridge {
 #[derive(Clone)]
 struct StarkMcpHandler {
     changed: Arc<AtomicBool>,
+    resources_changed: Arc<AtomicBool>,
+    prompts_changed: Arc<AtomicBool>,
     elicit: Arc<Mutex<Option<ElicitBridge>>>,
 }
 
@@ -267,6 +282,22 @@ impl rmcp::ClientHandler for StarkMcpHandler {
         _context: rmcp::service::NotificationContext<rmcp::service::RoleClient>,
     ) -> impl Future<Output = ()> + rmcp::service::MaybeSendFuture + '_ {
         self.changed.store(true, Ordering::Release);
+        std::future::ready(())
+    }
+
+    fn on_resource_list_changed(
+        &self,
+        _context: rmcp::service::NotificationContext<rmcp::service::RoleClient>,
+    ) -> impl Future<Output = ()> + rmcp::service::MaybeSendFuture + '_ {
+        self.resources_changed.store(true, Ordering::Release);
+        std::future::ready(())
+    }
+
+    fn on_prompt_list_changed(
+        &self,
+        _context: rmcp::service::NotificationContext<rmcp::service::RoleClient>,
+    ) -> impl Future<Output = ()> + rmcp::service::MaybeSendFuture + '_ {
+        self.prompts_changed.store(true, Ordering::Release);
         std::future::ready(())
     }
 
@@ -391,10 +422,17 @@ fn classify_connect_error(error: String) -> ConnectError {
 async fn connect_session(
     config: &ServerConfig,
     changed: Arc<AtomicBool>,
+    resources_changed: Arc<AtomicBool>,
+    prompts_changed: Arc<AtomicBool>,
     elicit: Arc<Mutex<Option<ElicitBridge>>>,
 ) -> Result<RmcpSession, ConnectError> {
     use rmcp::ServiceExt as _;
-    let handler = StarkMcpHandler { changed, elicit };
+    let handler = StarkMcpHandler {
+        changed,
+        resources_changed,
+        prompts_changed,
+        elicit,
+    };
     if !config.url.trim().is_empty() {
         let mut http_config =
             rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig::with_uri(
@@ -483,6 +521,16 @@ async fn connect_session(
 /// connect and the OAuth authorize path.
 async fn install_session(server: &Arc<McpServer>, session: RmcpSession) -> Result<bool, String> {
     let tools = list_all_tools(&session.service).await?;
+    let (resources, templates, prompts) = list_catalogs(&server.name, &session.service).await;
+    if let Ok(mut guard) = server.resources.write() {
+        *guard = resources;
+    }
+    if let Ok(mut guard) = server.templates.write() {
+        *guard = templates;
+    }
+    if let Ok(mut guard) = server.prompts.write() {
+        *guard = prompts;
+    }
     {
         let mut guard = server.session.lock().await;
         *guard = Some(session);
@@ -540,6 +588,131 @@ async fn list_all_tools(
         }
     }
     Ok(tools)
+}
+
+/// Shapes one raw rmcp resource/template/prompt entry into the upstream
+/// schema fields (`Mcp.Resource`/`ResourceTemplate`/`Prompt`).
+fn shape_catalog_entry(server_name: &str, raw: &Value, uri_key: &str) -> Value {
+    let mut entry = json!({
+        "server": server_name,
+        "name": raw.get("name").and_then(Value::as_str).unwrap_or_default(),
+        uri_key: raw.get(if uri_key == "uriTemplate" { "uriTemplate" } else { "uri" }).and_then(Value::as_str).unwrap_or_default(),
+    });
+    if let Some(description) = raw.get("description").and_then(Value::as_str) {
+        entry["description"] = json!(description);
+    }
+    if let Some(mime) = raw.get("mimeType").and_then(Value::as_str) {
+        entry["mimeType"] = json!(mime);
+    }
+    entry
+}
+
+/// Best-effort paginated `resources/list` + `resources/templates/list` +
+/// `prompts/list`: servers that do not offer a surface yield empty lists
+/// (upstream connection refresh treats each surface independently).
+async fn list_catalogs(
+    server_name: &str,
+    service: &rmcp::service::RunningService<rmcp::service::RoleClient, StarkMcpHandler>,
+) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
+    let mut resources = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..MAX_LIST_PAGES {
+        let mut params = rmcp::model::PaginatedRequestParams::default();
+        params.cursor = cursor;
+        match service.list_resources(Some(params)).await {
+            Ok(page) => {
+                for resource in &page.resources {
+                    if resources.len() >= MAX_TOOLS_PER_SERVER {
+                        break;
+                    }
+                    if let Ok(raw) = serde_json::to_value(resource) {
+                        resources.push(shape_catalog_entry(server_name, &raw, "uri"));
+                    }
+                }
+                cursor = page.next_cursor;
+                if cursor.is_none() || resources.len() >= MAX_TOOLS_PER_SERVER {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let mut templates = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..MAX_LIST_PAGES {
+        let mut params = rmcp::model::PaginatedRequestParams::default();
+        params.cursor = cursor;
+        match service.list_resource_templates(Some(params)).await {
+            Ok(page) => {
+                for template in &page.resource_templates {
+                    if templates.len() >= MAX_TOOLS_PER_SERVER {
+                        break;
+                    }
+                    if let Ok(raw) = serde_json::to_value(template) {
+                        templates.push(shape_catalog_entry(server_name, &raw, "uriTemplate"));
+                    }
+                }
+                cursor = page.next_cursor;
+                if cursor.is_none() || templates.len() >= MAX_TOOLS_PER_SERVER {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let mut prompts = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..MAX_LIST_PAGES {
+        let mut params = rmcp::model::PaginatedRequestParams::default();
+        params.cursor = cursor;
+        match service.list_prompts(Some(params)).await {
+            Ok(page) => {
+                for prompt in &page.prompts {
+                    if prompts.len() >= MAX_TOOLS_PER_SERVER {
+                        break;
+                    }
+                    if let Ok(raw) = serde_json::to_value(prompt) {
+                        let mut entry = json!({
+                            "server": server_name,
+                            "name": raw.get("name").and_then(Value::as_str).unwrap_or_default(),
+                        });
+                        if let Some(description) = raw.get("description").and_then(Value::as_str) {
+                            entry["description"] = json!(description);
+                        }
+                        let arguments = raw
+                            .get("arguments")
+                            .and_then(Value::as_array)
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .map(|item| {
+                                        let mut argument = json!({
+                                            "name": item.get("name").and_then(Value::as_str).unwrap_or_default(),
+                                            "required": item.get("required").and_then(Value::as_bool).unwrap_or(false),
+                                        });
+                                        if let Some(description) =
+                                            item.get("description").and_then(Value::as_str)
+                                        {
+                                            argument["description"] = json!(description);
+                                        }
+                                        argument
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default();
+                        entry["arguments"] = json!(arguments);
+                        prompts.push(entry);
+                    }
+                }
+                cursor = page.next_cursor;
+                if cursor.is_none() || prompts.len() >= MAX_TOOLS_PER_SERVER {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    (resources, templates, prompts)
 }
 
 /// `tools/call` with Stark's existing result shaping: text blocks joined as
@@ -773,6 +946,70 @@ fn content_text(result: &Value) -> String {
     parts.join("\n")
 }
 
+/// Upstream `Command.parseArguments`: whitespace split keeping quoted
+/// strings and `[Image N]` placeholders whole; surrounding quotes stripped.
+pub fn parse_command_arguments(input: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        let rest: String = chars[i..].iter().collect();
+        if rest.starts_with("[Image ")
+            && let Some(end) = rest.find(']')
+        {
+            out.push(rest[..=end].to_string());
+            i += end + 1;
+            continue;
+        }
+        let c = chars[i];
+        if c == '"' || c == '\'' {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j] != c {
+                j += 1;
+            }
+            if j < chars.len() {
+                out.push(chars[i + 1..j].iter().collect());
+                i = j + 1;
+            } else {
+                out.push(chars[i..].iter().collect());
+                i = chars.len();
+            }
+        } else {
+            let mut j = i;
+            while j < chars.len()
+                && !chars[j].is_whitespace()
+                && chars[j] != '"'
+                && chars[j] != '\''
+            {
+                j += 1;
+            }
+            out.push(chars[i..j].iter().collect());
+            i = j;
+        }
+    }
+    out
+}
+
+/// Upstream `promptMessageText`: text parts and embedded text
+/// resources contribute; binary resources and media have no text.
+fn prompt_message_text(content: &Value) -> String {
+    if let Some(text) = content.get("text").and_then(Value::as_str) {
+        return text.to_string();
+    }
+    if let Some(resource) = content.get("resource")
+        && let Some(text) = resource.get("text").and_then(Value::as_str)
+    {
+        return text.to_string();
+    }
+    String::new()
+}
+
 pub struct McpManager {
     root: std::path::PathBuf,
     servers: RwLock<BTreeMap<String, Arc<McpServer>>>,
@@ -859,6 +1096,8 @@ impl McpManager {
             let session = connect_session(
                 &server.config,
                 server.list_changed.clone(),
+                server.resources_changed.clone(),
+                server.prompts_changed.clone(),
                 server.elicit.clone(),
             )
             .await?;
@@ -902,12 +1141,29 @@ impl McpManager {
                 server.status()
             ));
         }
+        let refresh_catalogs = server.resources_changed.load(Ordering::Acquire)
+            || server.prompts_changed.load(Ordering::Acquire);
         let tools = {
             let guard = server.session.lock().await;
             let session = guard
                 .as_ref()
                 .ok_or_else(|| format!("MCP server '{name}' has no session"))?;
-            list_all_tools(&session.service).await?
+            let tools = list_all_tools(&session.service).await?;
+            if refresh_catalogs {
+                let (resources, templates, prompts) = list_catalogs(name, &session.service).await;
+                if let Ok(mut guard) = server.resources.write() {
+                    *guard = resources;
+                }
+                if let Ok(mut guard) = server.templates.write() {
+                    *guard = templates;
+                }
+                if let Ok(mut guard) = server.prompts.write() {
+                    *guard = prompts;
+                }
+                server.resources_changed.store(false, Ordering::Release);
+                server.prompts_changed.store(false, Ordering::Release);
+            }
+            tools
         };
         let changed = {
             let current = server
@@ -941,7 +1197,9 @@ impl McpManager {
             if server.status() != "connected" {
                 continue;
             }
-            let flagged = server.needs_refresh.load(Ordering::Acquire);
+            let flagged = server.needs_refresh.load(Ordering::Acquire)
+                || server.resources_changed.load(Ordering::Acquire)
+                || server.prompts_changed.load(Ordering::Acquire);
             let stale = server.last_refresh.lock().await.elapsed() >= Duration::from_secs(60);
             if (flagged || stale)
                 && let Err(error) = self.refresh_server(&server.name).await
@@ -1091,6 +1349,176 @@ impl McpManager {
                 })
             })
             .collect()
+    }
+
+    /// Full resource catalog across connected servers (upstream
+    /// `mcp.resourceCatalog`): `{resources, templates}` with the
+    /// upstream schema fields.
+    pub fn resource_catalog(&self) -> Value {
+        let servers = match self.servers.read() {
+            Ok(servers) => servers.values().cloned().collect::<Vec<_>>(),
+            Err(_) => return json!({"resources": [], "templates": []}),
+        };
+        let mut resources = Vec::new();
+        let mut templates = Vec::new();
+        for server in &servers {
+            if server.status() != "connected" {
+                continue;
+            }
+            if let Ok(guard) = server.resources.read() {
+                resources.extend(guard.iter().cloned());
+            }
+            if let Ok(guard) = server.templates.read() {
+                templates.extend(guard.iter().cloned());
+            }
+        }
+        json!({"resources": resources, "templates": templates})
+    }
+
+    /// One connected server's catalog (upstream `mcp.resources`).
+    pub fn resources_for_server(&self, name: &str) -> Option<Value> {
+        let server = self.servers.read().ok()?.get(name).cloned()?;
+        Some(json!({
+            "resources": server.resources.read().map(|g| g.clone()).unwrap_or_default(),
+            "templates": server.templates.read().map(|g| g.clone()).unwrap_or_default(),
+        }))
+    }
+
+    /// All cached prompt definitions across connected servers.
+    pub fn prompt_definitions(&self) -> Vec<Value> {
+        let servers = match self.servers.read() {
+            Ok(servers) => servers.values().cloned().collect::<Vec<_>>(),
+            Err(_) => return Vec::new(),
+        };
+        let mut prompts = Vec::new();
+        for server in &servers {
+            if server.status() != "connected" {
+                continue;
+            }
+            if let Ok(guard) = server.prompts.read() {
+                prompts.extend(guard.iter().cloned());
+            }
+        }
+        prompts
+    }
+
+    fn server_for(&self, name: &str) -> Result<Arc<McpServer>, String> {
+        self.servers
+            .read()
+            .ok()
+            .and_then(|servers| servers.get(name).cloned())
+            .ok_or_else(|| format!("unknown MCP server '{name}'"))
+    }
+
+    /// `resources/read` shaped as upstream `Mcp.ResourceContent`
+    /// (`_meta` stripped: it is for MCP App hosts, not the model).
+    pub async fn read_resource(
+        &self,
+        server_name: &str,
+        uri: &str,
+        ctx: &ToolContext,
+    ) -> Result<Value, String> {
+        let server = self.server_for(server_name)?;
+        if server.status() != "connected" {
+            return Err(format!(
+                "MCP server '{server_name}' is not connected or does not expose resources"
+            ));
+        }
+        if !scope_matches(&server.config.scopes, &ctx.scope) {
+            return Err(format!(
+                "MCP resource '{server_name}:{uri}' is not exposed to scope '{}'",
+                ctx.scope
+            ));
+        }
+        let timeout = Duration::from_secs_f64(server.config.tool_timeout_sec.max(1.0));
+        let guard = server.session.lock().await;
+        let session = guard
+            .as_ref()
+            .ok_or_else(|| format!("MCP server '{server_name}' has no session"))?;
+        set_bridge(&server, ctx, &format!("read_resource:{uri}")).await;
+        let params = rmcp::model::ReadResourceRequestParams::new(uri.to_string());
+        let result = tokio::time::timeout(timeout, session.service.read_resource(params))
+            .await
+            .map_err(|_| format!("MCP resource {server_name}:{uri} timed out"))?
+            .map_err(|error| error.to_string());
+        server.clear_bridge().await;
+        let result = result?;
+        let mut contents = Vec::new();
+        for part in &result.contents {
+            let raw = serde_json::to_value(part).map_err(|error| error.to_string())?;
+            let part_uri = raw
+                .get("uri")
+                .and_then(Value::as_str)
+                .unwrap_or(uri)
+                .to_string();
+            let mime = raw
+                .get("mimeType")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            if let Some(text) = raw.get("text").and_then(Value::as_str) {
+                let mut entry = json!({"type": "text", "uri": part_uri, "text": text});
+                if let Some(mime) = mime {
+                    entry["mimeType"] = json!(mime);
+                }
+                contents.push(entry);
+            } else if let Some(blob) = raw.get("blob").and_then(Value::as_str) {
+                let mut entry = json!({"type": "blob", "uri": part_uri, "blob": blob});
+                if let Some(mime) = mime {
+                    entry["mimeType"] = json!(mime);
+                }
+                contents.push(entry);
+            }
+        }
+        Ok(json!({"server": server_name, "uri": uri, "contents": contents}))
+    }
+
+    /// `prompts/get` rendered to prompt text (upstream command plugin):
+    /// text parts and embedded text resources joined with `\n`, trimmed.
+    pub async fn get_prompt_text(
+        &self,
+        server_name: &str,
+        prompt_name: &str,
+        arguments: &BTreeMap<String, String>,
+        ctx: &ToolContext,
+    ) -> Result<String, String> {
+        let server = self.server_for(server_name)?;
+        if server.status() != "connected" {
+            return Err(format!("MCP prompt not found: {server_name}:{prompt_name}"));
+        }
+        if !scope_matches(&server.config.scopes, &ctx.scope) {
+            return Err(format!(
+                "MCP prompt '{server_name}:{prompt_name}' is not exposed to scope '{}'",
+                ctx.scope
+            ));
+        }
+        let timeout = Duration::from_secs_f64(server.config.tool_timeout_sec.max(1.0));
+        let guard = server.session.lock().await;
+        let session = guard
+            .as_ref()
+            .ok_or_else(|| format!("MCP server '{server_name}' has no session"))?;
+        set_bridge(&server, ctx, &format!("prompt:{prompt_name}")).await;
+        let json_args: serde_json::Map<String, Value> = arguments
+            .iter()
+            .map(|(key, value)| (key.clone(), Value::String(value.clone())))
+            .collect();
+        let params = rmcp::model::GetPromptRequestParams::new(prompt_name.to_string())
+            .with_arguments(json_args);
+        let result = tokio::time::timeout(timeout, session.service.get_prompt(params))
+            .await
+            .map_err(|_| format!("MCP prompt {server_name}:{prompt_name} timed out"))?
+            .map_err(|error| format!("MCP prompt {server_name}:{prompt_name} failed: {error}"));
+        server.clear_bridge().await;
+        let result = result?;
+        let raw = serde_json::to_value(&result).map_err(|error| error.to_string())?;
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(messages) = raw.get("messages").and_then(Value::as_array) {
+            for message in messages {
+                if let Some(content) = message.get("content") {
+                    parts.push(prompt_message_text(content));
+                }
+            }
+        }
+        Ok(parts.join("\n").trim().to_string())
     }
 
     pub async fn call(
@@ -1260,6 +1688,8 @@ impl McpManager {
         use rmcp::ServiceExt as _;
         let handler = StarkMcpHandler {
             changed: server.list_changed.clone(),
+            resources_changed: server.resources_changed.clone(),
+            prompts_changed: server.prompts_changed.clone(),
             elicit: server.elicit.clone(),
         };
         let service = handler
@@ -1564,6 +1994,123 @@ pub(crate) fn rank_tools(specs: &[Value], query: &str, limit: usize) -> Vec<Valu
 
 /// `tool_search`: find MCP tools by keyword, return their schemas, and enable
 /// them for the next provider request.
+/// Media mime essences upstream surfaces as file parts to the model.
+const MCP_MEDIA_MIMES: &[&str] = &[
+    "image/png",
+    "image/jpeg",
+    "image/gif",
+    "image/webp",
+    "application/pdf",
+];
+
+fn mime_essence(mime: &str) -> String {
+    mime.split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+}
+
+/// `opencode.list_mcp_resources` (upstream `list_mcp_resources`):
+/// catalog across servers visible to this scope; `ui://` app views are
+/// client UI, not model content, and are filtered out.
+pub async fn list_mcp_resources(ctx: &ToolContext, args: &Value) -> ToolOutcome {
+    let Some(manager) = McpManager::global() else {
+        let empty = json!({"resources": [], "templates": []});
+        return ToolOutcome::ok(empty.to_string()).with_metadata(empty);
+    };
+    let only = args.get("server").and_then(Value::as_str);
+    let catalog = match only {
+        Some(name) => manager
+            .resources_for_server(name)
+            .unwrap_or(json!({"resources": [], "templates": []})),
+        None => manager.resource_catalog(),
+    };
+    let visible = |entry: &Value| {
+        let server_name = entry.get("server").and_then(Value::as_str).unwrap_or("");
+        let uri = entry
+            .get("uri")
+            .or_else(|| entry.get("uriTemplate"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if uri.starts_with("ui://") {
+            return false;
+        }
+        manager
+            .servers
+            .read()
+            .ok()
+            .and_then(|servers| servers.get(server_name).cloned())
+            .is_some_and(|server| scope_matches(&server.config.scopes, &ctx.scope))
+    };
+    let filter = |key: &str| -> Vec<Value> {
+        catalog
+            .get(key)
+            .and_then(Value::as_array)
+            .map(|items| items.iter().filter(|e| visible(e)).cloned().collect())
+            .unwrap_or_default()
+    };
+    let output = json!({
+        "resources": filter("resources"),
+        "templates": filter("templates"),
+    });
+    ToolOutcome::ok(output.to_string()).with_metadata(output)
+}
+
+/// `opencode.read_mcp_resource` (upstream `read_mcp_resource`): full
+/// contents; text parts render `[Resource <uri>]`, media blobs render
+/// a `[Resource <uri> (<mime>)]` line (upstream sends a file part;
+/// Stark tool outcomes are text + metadata — documented divergence).
+/// The structured `ResourceContent` rides metadata.
+pub async fn read_mcp_resource(ctx: &ToolContext, args: &Value) -> ToolOutcome {
+    let server_name = args.get("server").and_then(Value::as_str).unwrap_or("");
+    let uri = args.get("uri").and_then(Value::as_str).unwrap_or("");
+    if server_name.is_empty() || uri.is_empty() {
+        return ToolOutcome::err("Error: read_mcp_resource requires `server` and `uri`");
+    }
+    if uri.starts_with("skill://") {
+        return ToolOutcome::err(format!(
+            "Error: {uri} is a file of a skill, not an MCP resource. Read it with the read tool at that exact path."
+        ));
+    }
+    let Some(manager) = McpManager::global() else {
+        return ToolOutcome::err(format!(
+            "Error: MCP server \"{server_name}\" is not connected or does not expose resources"
+        ));
+    };
+    match manager.read_resource(server_name, uri, ctx).await {
+        Ok(content) => {
+            let mut lines: Vec<String> = Vec::new();
+            if let Some(parts) = content.get("contents").and_then(Value::as_array) {
+                for part in parts {
+                    let part_uri = part.get("uri").and_then(Value::as_str).unwrap_or(uri);
+                    if let Some(text) = part.get("text").and_then(Value::as_str) {
+                        lines.push(format!("[Resource {part_uri}]\n{text}"));
+                    } else if part.get("type").and_then(Value::as_str) == Some("blob") {
+                        let mime = part
+                            .get("mimeType")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        let essence = mime_essence(mime);
+                        if MCP_MEDIA_MIMES.contains(&essence.as_str()) {
+                            lines.push(format!("[Resource {part_uri} ({essence})]"));
+                        }
+                    }
+                }
+            }
+            let text = if lines.is_empty() {
+                content.to_string()
+            } else {
+                lines.join("\n")
+            };
+            ToolOutcome::ok(text).with_metadata(content)
+        }
+        Err(error) => ToolOutcome::err(format!(
+            "Error: Unable to read MCP resource {server_name}:{uri}: {error}"
+        )),
+    }
+}
+
 pub async fn search_tools(ctx: &ToolContext, args: &Value) -> ToolOutcome {
     let query = args
         .get("query")
@@ -2072,6 +2619,31 @@ rl.on('line', (line) => {
   } else if (method === 'tools/call') {
     const value = (req.params || {}).arguments?.text ?? '';
     result = { content: [{ type: 'text', text: 'echo:' + value }] };
+  } else if (method === 'resources/list') {
+    result = { resources: [
+      { uri: 'docs://guide', name: 'Guide', description: 'A guide', mimeType: 'text/plain' },
+      { uri: 'ui://view', name: 'View', mimeType: 'text/html' },
+    ] };
+  } else if (method === 'resources/templates/list') {
+    result = { resourceTemplates: [
+      { uriTemplate: 'docs://{id}', name: 'Doc', description: 'One doc' },
+    ] };
+  } else if (method === 'resources/read') {
+    const uri = (req.params || {}).uri ?? '';
+    result = { contents: [{ uri, text: 'body of ' + uri, mimeType: 'text/plain' }] };
+  } else if (method === 'prompts/list') {
+    result = { prompts: [
+      { name: 'summarize', description: 'Summarize input', arguments: [
+        { name: 'text', required: true },
+        { name: 'style', required: false },
+      ] },
+    ] };
+  } else if (method === 'prompts/get') {
+    const args = (req.params || {}).arguments || {};
+    result = { messages: [
+      { role: 'user', content: { type: 'text', text: 'Summarize: ' + (args.text ?? '') } },
+      { role: 'user', content: { type: 'resource', resource: { uri: 'docs://x', text: 'embedded' } } },
+    ] };
   } else if (method === 'notifications/initialized') {
     return;
   }
@@ -2127,6 +2699,91 @@ rl.on('line', (line) => {
             .await
             .unwrap();
         assert_eq!(result, "echo:hi");
+        let _ = manager.remove_server("fake").await;
+    }
+
+    #[tokio::test]
+    async fn stdio_server_resources_prompts_and_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake_mcp.mjs");
+        std::fs::write(&script, fake_server_script()).unwrap();
+        let config = json!({"servers": {"fake": {
+            "command": "node",
+            "args": [script.to_string_lossy()],
+            "scopes": ["developer"],
+            "approval": "auto",
+            "startup_timeout_sec": 10,
+            "tool_timeout_sec": 10
+        }}});
+        let config_dir = dir.path().join(".deep_agents");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(config_dir.join("mcp_servers.json"), config.to_string()).unwrap();
+        let manager = Arc::new(McpManager {
+            root: dir.path().to_path_buf(),
+            servers: RwLock::new(BTreeMap::new()),
+        });
+        manager.clone().start_all().await;
+        let mut catalog = Value::Null;
+        for _ in 0..300 {
+            catalog = manager.resource_catalog();
+            if catalog["resources"]
+                .as_array()
+                .is_some_and(|r| !r.is_empty())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(catalog["resources"][0]["server"], "fake");
+        assert_eq!(catalog["resources"][0]["uri"], "docs://guide");
+        assert_eq!(catalog["resources"][0]["mimeType"], "text/plain");
+        assert_eq!(catalog["templates"][0]["uriTemplate"], "docs://{id}");
+
+        let ctx = ToolContext::new(
+            dir.path(),
+            "mcp-test",
+            Arc::new(crate::QuestionBroker::new()),
+        )
+        .with_scope("developer");
+
+        let read = manager
+            .read_resource("fake", "docs://guide", &ctx)
+            .await
+            .unwrap();
+        assert_eq!(read["contents"][0]["type"], "text");
+        assert_eq!(read["contents"][0]["text"], "body of docs://guide");
+
+        // Wrong scope: server is developer-only.
+        let other = ToolContext::new(
+            dir.path(),
+            "mcp-test",
+            Arc::new(crate::QuestionBroker::new()),
+        )
+        .with_scope("house");
+        assert!(
+            manager
+                .read_resource("fake", "docs://guide", &other)
+                .await
+                .is_err()
+        );
+
+        let prompts = manager.prompt_definitions();
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(prompts[0]["name"], "summarize");
+        assert_eq!(prompts[0]["arguments"][0]["required"], true);
+        let mut args = std::collections::BTreeMap::new();
+        args.insert("text".to_string(), "hello".to_string());
+        let text = manager
+            .get_prompt_text("fake", "summarize", &args, &ctx)
+            .await
+            .unwrap();
+        assert_eq!(text, "Summarize: hello\nembedded");
+
+        // Argument parser (upstream Command.parseArguments).
+        assert_eq!(
+            parse_command_arguments("a \"b c\" 'd' [Image 2] e"),
+            vec!["a", "b c", "d", "[Image 2]", "e"]
+        );
         let _ = manager.remove_server("fake").await;
     }
 

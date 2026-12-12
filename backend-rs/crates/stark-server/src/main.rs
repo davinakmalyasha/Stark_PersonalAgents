@@ -1200,6 +1200,7 @@ async fn main() -> anyhow::Result<()> {
             post(agent_discard_handler),
         )
         .route("/api/mcp/servers", get(mcp_servers_handler))
+        .route("/api/mcp/resource", get(mcp_resource_catalog_handler))
         .route(
             "/api/mcp/servers/{server_name}",
             post(mcp_upsert_handler).delete(mcp_delete_handler),
@@ -7288,6 +7289,125 @@ async fn session_command_handler(
             .and_then(Value::as_str)
             .unwrap_or_default(),
     );
+    // MCP prompt commands (`<server>:<prompt>`, sanitized — upstream
+    // command plugin): required-arg validation, then prompts/get
+    // rendered to a prompt delivery.
+    if let Some(manager) = stark_tools::McpManager::global()
+        && name.contains(':')
+    {
+        let sanitize = |value: &str| -> String {
+            value
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect()
+        };
+        let definitions = manager.prompt_definitions();
+        let found = definitions.iter().find(|entry| {
+            let server = entry.get("server").and_then(Value::as_str).unwrap_or("");
+            let prompt = entry.get("name").and_then(Value::as_str).unwrap_or("");
+            format!("{}:{}", sanitize(server), sanitize(prompt)) == name
+        });
+        if let Some(entry) = found {
+            let server_name = entry
+                .get("server")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let prompt_name = entry
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let declared: Vec<(String, bool)> = entry
+                .get("arguments")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .map(|item| {
+                            (
+                                item.get("name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string(),
+                                item.get("required")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let text = request.get("text").and_then(Value::as_str).unwrap_or("");
+            let args = stark_tools::parse_command_arguments(text);
+            let missing: Vec<&str> = declared
+                .iter()
+                .enumerate()
+                .filter(|(index, (_, required))| *required && args.get(*index).is_none())
+                .map(|(_, (arg_name, _))| arg_name.as_str())
+                .collect();
+            if !missing.is_empty() {
+                let usage: Vec<String> = declared
+                    .iter()
+                    .map(|(arg_name, required)| {
+                        if *required {
+                            format!("<{arg_name}>")
+                        } else {
+                            format!("[{arg_name}]")
+                        }
+                    })
+                    .collect();
+                return bad_request(format!(
+                    "/{name} needs {}. Usage: /{name} {}",
+                    missing.join(", "),
+                    usage.join(" ")
+                ))
+                .into_response();
+            }
+            let mut arguments = std::collections::BTreeMap::new();
+            for (index, (arg_name, _)) in declared.iter().enumerate() {
+                if let Some(value) = args.get(index) {
+                    arguments.insert(arg_name.clone(), value.clone());
+                }
+            }
+            let scope = row
+                .get("agentKey")
+                .or_else(|| row.get("agent_key"))
+                .and_then(Value::as_str)
+                .unwrap_or("agent")
+                .to_string();
+            let ctx = stark_tools::ToolContext::new(
+                if workspace.as_os_str().is_empty() {
+                    state.harness_root.clone()
+                } else {
+                    workspace.clone()
+                },
+                session_id.clone(),
+                state.questions.clone(),
+            )
+            .with_harness_root(state.harness_root.clone())
+            .with_scope(scope);
+            return match manager
+                .get_prompt_text(&server_name, &prompt_name, &arguments, &ctx)
+                .await
+            {
+                Ok(rendered) => {
+                    let delivery = session_delivery(&request);
+                    match admit_chat_input(&state, &session_id, None, delivery, &rendered).await {
+                        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+                        Err(error) => bad_request(error).into_response(),
+                    }
+                }
+                Err(error) => bad_request(error).into_response(),
+            };
+        }
+    }
     let mut template: Option<String> = None;
     for root in [
         workspace.join(".opencode").join("commands"),
@@ -7932,6 +8052,16 @@ async fn agent_discard_handler(
 
 async fn pending_handler(State(state): State<ServerState>) -> Json<Value> {
     Json(json!({"batches": state.questions.pending_batches()}))
+}
+
+/// Upstream `mcp.resource.catalog` (`GET /api/mcp/resource`): the
+/// catalog across connected servers, raw (the model tool filters
+/// `ui://` app views; the HTTP catalog does not).
+async fn mcp_resource_catalog_handler() -> Json<Value> {
+    let catalog = stark_tools::McpManager::global()
+        .map(|manager| manager.resource_catalog())
+        .unwrap_or_else(|| json!({"resources": [], "templates": []}));
+    Json(json!({"data": catalog}))
 }
 
 async fn mcp_servers_handler() -> Json<Value> {

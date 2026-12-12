@@ -103,8 +103,10 @@ pub fn tool_defs_for_context(ctx: &ToolContext) -> Vec<WorkerToolDef> {
             input_schema,
             freeform: is_freeform(name),
             // Upstream registers `read` idempotent in its full variant;
-            // a suspend mid-read aborts and replays it on resume.
-            idempotent: name == "read",
+            // a suspend mid-read aborts and replays it on resume. The
+            // MCP resource tools are likewise registered idempotent.
+            idempotent: name == "read"
+                || (name.starts_with("opencode.") && name.ends_with("_mcp_resource")),
         });
     }
     // Deterministic runtime identity: the worker caches runtimes by this list.

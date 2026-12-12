@@ -745,6 +745,7 @@ async fn main() -> anyhow::Result<()> {
     // register at startup; changed events publish onto the owning
     // session's event bus as `rpc.<id>.<event>`.
     let _goal_rpc = stark_core::plugins::register_goal_rpc(state.store.clone());
+    mcp_manager.attach_store(state.store.clone());
     {
         let sink_state = state.clone();
         stark_core::plugins::set_rpc_event_sink(std::sync::Arc::new(move |event_type, payload| {
@@ -1230,6 +1231,26 @@ async fn main() -> anyhow::Result<()> {
         .route(
             "/api/integration/{integration_id}/connect/external",
             post(integration_connect_external_handler),
+        )
+        .route(
+            "/api/integration/{integration_id}/connect/oauth",
+            post(integration_oauth_connect_handler),
+        )
+        .route(
+            "/api/integration/{integration_id}/connect/oauth/{attempt_id}",
+            get(integration_oauth_status_handler).delete(integration_oauth_cancel_handler),
+        )
+        .route(
+            "/api/integration/{integration_id}/connect/oauth/{attempt_id}/complete",
+            post(integration_oauth_complete_handler),
+        )
+        .route(
+            "/api/integration/{integration_id}/connect/command",
+            post(integration_command_connect_handler),
+        )
+        .route(
+            "/api/integration/{integration_id}/connect/command/{attempt_id}",
+            get(integration_command_status_handler).delete(integration_command_cancel_handler),
         )
         .route(
             "/api/experimental/integration/wellknown",
@@ -8318,6 +8339,114 @@ async fn integration_connect_external_handler(
     }
 }
 
+async fn integration_oauth_connect_handler(
+    Path(integration_id): Path<String>,
+    Json(request): Json<Value>,
+) -> Response {
+    let Some(manager) = stark_tools::McpManager::global() else {
+        return bad_request("MCP manager is not initialized".to_string()).into_response();
+    };
+    let label = request
+        .get("label")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    match manager.begin_oauth_attempt(&integration_id, label).await {
+        Ok(attempt) => Json(json!({"data": attempt})).into_response(),
+        Err(error) => {
+            if error.starts_with("integration not found") {
+                not_found(error).into_response()
+            } else {
+                bad_request(error).into_response()
+            }
+        }
+    }
+}
+
+async fn integration_oauth_status_handler(
+    Path((integration_id, attempt_id)): Path<(String, String)>,
+) -> Response {
+    let Some(manager) = stark_tools::McpManager::global() else {
+        return not_found(format!("attempt not found: {attempt_id}")).into_response();
+    };
+    match manager.oauth_attempt_status(&integration_id, &attempt_id) {
+        Some(status) => Json(json!({"data": status})).into_response(),
+        None => not_found(format!("attempt not found: {attempt_id}")).into_response(),
+    }
+}
+
+async fn integration_oauth_complete_handler(
+    Path((integration_id, attempt_id)): Path<(String, String)>,
+    Json(request): Json<Value>,
+) -> Response {
+    let Some(manager) = stark_tools::McpManager::global() else {
+        return not_found(format!("attempt not found: {attempt_id}")).into_response();
+    };
+    if let Some(code) = request.get("code").and_then(Value::as_str) {
+        match manager.complete_oauth_attempt(&integration_id, &attempt_id, code) {
+            Ok(()) => {}
+            Err(error) => {
+                if error.starts_with("attempt not found") {
+                    return not_found(error).into_response();
+                }
+                return bad_request(error).into_response();
+            }
+        }
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn integration_oauth_cancel_handler(
+    Path((integration_id, attempt_id)): Path<(String, String)>,
+) -> Response {
+    if let Some(manager) = stark_tools::McpManager::global() {
+        manager.cancel_oauth_attempt(&integration_id, &attempt_id);
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn integration_command_connect_handler(
+    State(state): State<ServerState>,
+    Path(integration_id): Path<String>,
+    Json(request): Json<Value>,
+) -> Response {
+    let method_id = request
+        .get("methodID")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let label = request
+        .get("label")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    match stark_core::integrations::begin_command_attempt(
+        &state.store,
+        &state.harness_root,
+        &integration_id,
+        method_id,
+        label,
+    )
+    .await
+    {
+        Ok(attempt) => Json(json!({"data": attempt})).into_response(),
+        Err(error) => bad_request(error).into_response(),
+    }
+}
+
+async fn integration_command_status_handler(
+    Path((integration_id, attempt_id)): Path<(String, String)>,
+) -> Response {
+    match stark_core::integrations::command_attempt_status(&integration_id, &attempt_id) {
+        Some(status) => Json(json!({"data": status})).into_response(),
+        None => not_found(format!("attempt not found: {attempt_id}")).into_response(),
+    }
+}
+
+async fn integration_command_cancel_handler(
+    Path((integration_id, attempt_id)): Path<(String, String)>,
+) -> Response {
+    stark_core::integrations::cancel_command_attempt(&integration_id, &attempt_id);
+    StatusCode::NO_CONTENT.into_response()
+}
+
 async fn credential_list_handler(State(state): State<ServerState>) -> Json<Value> {
     Json(json!({"data": stark_core::integrations::credential_list_json(&state.store).await}))
 }
@@ -9685,17 +9814,15 @@ async fn duplicate_agent_handler(
             .cloned()
             .collect()
     });
-    file.skills = Some(
-        source.skills.clone().unwrap_or_else(|| {
-            // Built-in skills are always available when the skill tool
-            // is present; baking them into a duplicate's configured
-            // list would hard-fail validation for agents without it.
-            stark_tools::skill_names(&state.harness_root, &state.harness_root)
-                .into_iter()
-                .filter(|name| name != "opencode" && name != "report")
-                .collect()
-        }),
-    );
+    file.skills = Some(source.skills.clone().unwrap_or_else(|| {
+        // Built-in skills are always available when the skill tool
+        // is present; baking them into a duplicate's configured
+        // list would hard-fail validation for agents without it.
+        stark_tools::skill_names(&state.harness_root, &state.harness_root)
+            .into_iter()
+            .filter(|name| name != "opencode" && name != "report")
+            .collect()
+    }));
     file.mcp = Some(
         source
             .mcp

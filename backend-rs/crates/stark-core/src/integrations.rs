@@ -90,11 +90,9 @@ fn connections_json(records: &[CredentialRecord]) -> Vec<Value> {
 // MCP integration registration
 
 /// Upstream suffix: `"mcp_" + sha1(name + "\0" + url)[:16]`.
+/// Lives in stark-tools (the MCP manager owns registration).
 pub fn mcp_integration_id(name: &str, url: &str) -> String {
-    use sha1::Digest as _;
-    let digest = sha1::Sha1::digest(format!("{name}\u{0}{url}").as_bytes());
-    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-    format!("mcp_{}", &hex[..16])
+    stark_tools::mcp_integration_id(name, url)
 }
 
 // ---------------------------------------------------------------------------
@@ -386,6 +384,283 @@ pub async fn get_integration(store: &ChatStore, harness_root: &Path, id: &str) -
         .find(|info| info.get("id").and_then(Value::as_str) == Some(id))
 }
 
+// ---------------------------------------------------------------------------
+// Command connection attempts (upstream Integration.command.*)
+
+#[derive(Clone, Debug)]
+enum CommandAttemptState {
+    Pending,
+    Complete,
+    Failed(String),
+    Expired,
+}
+
+struct CommandAttempt {
+    integration_id: String,
+    #[allow(dead_code)]
+    label: String,
+    state: CommandAttemptState,
+    message: String,
+    created_ms: i64,
+    expires_ms: i64,
+    abort: Option<tokio::task::AbortHandle>,
+}
+
+fn command_attempts()
+-> &'static std::sync::Mutex<BTreeMap<String, std::sync::Arc<std::sync::Mutex<CommandAttempt>>>> {
+    static ATTEMPTS: std::sync::OnceLock<
+        std::sync::Mutex<BTreeMap<String, std::sync::Arc<std::sync::Mutex<CommandAttempt>>>>,
+    > = std::sync::OnceLock::new();
+    ATTEMPTS.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
+}
+
+fn new_attempt_id() -> String {
+    let now = chrono::Utc::now().timestamp_millis();
+    let rand: u64 = uuid::Uuid::new_v4().as_u128() as u64;
+    format!("con_{now:x}{rand:06x}")
+}
+
+/// Begins a command authentication attempt for a `command` method:
+/// spawns the argv (stdin ignored), accumulates stderr as the pending
+/// message, and on success stores stdout (trimmed) as a key credential.
+pub async fn begin_command_attempt(
+    store: &ChatStore,
+    harness_root: &Path,
+    integration_id: &str,
+    method_id: &str,
+    label: Option<String>,
+) -> Result<Value, String> {
+    let info = get_integration(store, harness_root, integration_id)
+        .await
+        .ok_or_else(|| format!("integration not found: {integration_id}"))?;
+    let method = info
+        .get("methods")
+        .and_then(Value::as_array)
+        .and_then(|methods| {
+            methods.iter().find(|method| {
+                method.get("type").and_then(Value::as_str) == Some("command")
+                    && method.get("id").and_then(Value::as_str) == Some(method_id)
+            })
+        })
+        .cloned()
+        .ok_or_else(|| format!("command method not found: {integration_id}/{method_id}"))?;
+    let command: Vec<String> = method
+        .get("command")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let Some(program) = command.first().cloned() else {
+        return Err(format!(
+            "Command method not found: {integration_id}/{method_id}"
+        ));
+    };
+    let attempt_id = new_attempt_id();
+    let now = chrono::Utc::now().timestamp_millis();
+    let expires = now + 10 * 60 * 1000;
+    let label = label.unwrap_or_else(|| {
+        info.get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(integration_id)
+            .to_string()
+    });
+    let entry = std::sync::Arc::new(std::sync::Mutex::new(CommandAttempt {
+        integration_id: integration_id.to_string(),
+        label: label.clone(),
+        state: CommandAttemptState::Pending,
+        message: String::new(),
+        created_ms: now,
+        expires_ms: expires,
+        abort: None, // replaced with the real handle after spawn
+    }));
+    command_attempts()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .insert(attempt_id.clone(), entry.clone());
+
+    let store_task = store.clone();
+    let entry_task = entry.clone();
+    let integration_task = integration_id.to_string();
+    let handle = tokio::spawn(async move {
+        let mut cmd = tokio::process::Command::new(&program);
+        cmd.args(&command[1..])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let settle = |state: CommandAttemptState| {
+            if let Ok(mut guard) = entry_task.lock()
+                && matches!(guard.state, CommandAttemptState::Pending)
+            {
+                guard.state = state;
+            }
+        };
+        let child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                settle(CommandAttemptState::Failed(format!(
+                    "failed to run authentication command: {error}"
+                )));
+                return;
+            }
+        };
+        let mut child = child;
+        let mut stdout_pipe = child.stdout.take();
+        let mut stderr_pipe = child.stderr.take();
+        let stderr_task = {
+            let entry = entry_task.clone();
+            tokio::spawn(async move {
+                use tokio::io::AsyncReadExt as _;
+                let mut buf = vec![0u8; 4096];
+                loop {
+                    match stderr_pipe.as_mut().unwrap().read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                            if let Ok(mut guard) = entry.lock()
+                                && matches!(guard.state, CommandAttemptState::Pending)
+                            {
+                                guard.message.push_str(&text);
+                            }
+                        }
+                    }
+                }
+            })
+        };
+        let status = child.wait().await;
+        let _ = stderr_task.await;
+        let message = entry_task
+            .lock()
+            .map(|guard| guard.message.clone())
+            .unwrap_or_default();
+        match status {
+            Ok(exit) if exit.success() => {
+                use tokio::io::AsyncReadExt as _;
+                let mut out = Vec::new();
+                if let Some(mut pipe) = stdout_pipe.take() {
+                    let _ = pipe.read_to_end(&mut out).await;
+                }
+                let key = String::from_utf8_lossy(&out).trim().to_string();
+                if key.is_empty() {
+                    settle(CommandAttemptState::Failed(
+                        "Authentication command returned no credential".to_string(),
+                    ));
+                    return;
+                }
+                let id = new_credential_id();
+                match store_task
+                    .credential_create(
+                        &id,
+                        &integration_task,
+                        &attempt_label(&entry_task),
+                        &json!({"type": "key", "key": key}),
+                        true,
+                    )
+                    .await
+                {
+                    Ok(()) => settle(CommandAttemptState::Complete),
+                    Err(error) => settle(CommandAttemptState::Failed(error.to_string())),
+                }
+            }
+            Ok(exit) => {
+                let text = message.trim();
+                settle(CommandAttemptState::Failed(if text.is_empty() {
+                    format!(
+                        "Authentication command exited {}",
+                        exit.code().unwrap_or(-1)
+                    )
+                } else {
+                    text.to_string()
+                }));
+            }
+            Err(error) => settle(CommandAttemptState::Failed(error.to_string())),
+        }
+    });
+    if let Ok(mut guard) = entry.lock() {
+        guard.abort = Some(handle.abort_handle());
+    }
+    Ok(json!({
+        "attemptID": attempt_id,
+        "time": {"created": now, "expires": expires},
+    }))
+}
+
+fn attempt_label(entry: &std::sync::Arc<std::sync::Mutex<CommandAttempt>>) -> String {
+    entry
+        .lock()
+        .map(|guard| guard.label.clone())
+        .unwrap_or_default()
+}
+
+fn command_attempt_entry(
+    integration_id: &str,
+    attempt_id: &str,
+) -> Option<std::sync::Arc<std::sync::Mutex<CommandAttempt>>> {
+    let attempts = command_attempts()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    attempts
+        .get(attempt_id)
+        .filter(|entry| {
+            entry
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .integration_id
+                == integration_id
+        })
+        .cloned()
+}
+
+pub fn command_attempt_status(integration_id: &str, attempt_id: &str) -> Option<Value> {
+    let entry = command_attempt_entry(integration_id, attempt_id)?;
+    let mut guard = entry.lock().unwrap_or_else(|poison| poison.into_inner());
+    let now = chrono::Utc::now().timestamp_millis();
+    if matches!(guard.state, CommandAttemptState::Pending) && now > guard.expires_ms {
+        guard.state = CommandAttemptState::Expired;
+        if let Some(abort) = &guard.abort {
+            abort.abort();
+        }
+    }
+    let time = json!({"created": guard.created_ms, "expires": guard.expires_ms});
+    Some(match &guard.state {
+        CommandAttemptState::Pending => {
+            let mut out = json!({"status": "pending", "time": time});
+            if !guard.message.is_empty() {
+                out["message"] = json!(guard.message);
+            }
+            out
+        }
+        CommandAttemptState::Complete => json!({"status": "complete", "time": time}),
+        CommandAttemptState::Failed(message) => {
+            json!({"status": "failed", "message": message, "time": time})
+        }
+        CommandAttemptState::Expired => json!({"status": "expired", "time": time}),
+    })
+}
+
+pub fn cancel_command_attempt(integration_id: &str, attempt_id: &str) -> bool {
+    let Some(entry) = command_attempt_entry(integration_id, attempt_id) else {
+        return false;
+    };
+    if let Some(abort) = &entry
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .abort
+    {
+        abort.abort();
+    }
+    command_attempts()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .remove(attempt_id);
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -411,6 +686,49 @@ mod tests {
             "https://x/secret/y?z="
         );
         assert_eq!(substitute_env("no vars", &vars), "no vars");
+    }
+
+    #[tokio::test]
+    async fn command_attempt_stores_stdout_as_key_credential() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChatStore::open(dir.path()).await.unwrap();
+        let seeded = json!({
+            "sources": ["https://example.invalid"],
+            "manifests": {"https://example.invalid": {"auth": {
+                "command": ["node", "-e", "process.stdout.write('tok-123\\n')"], "env": "TOKEN"
+            }}},
+            "configs": {}
+        });
+        let wk = dir.path().join(".deep_agents/wellknown.json");
+        std::fs::create_dir_all(wk.parent().unwrap()).unwrap();
+        std::fs::write(&wk, seeded.to_string()).unwrap();
+
+        let attempt = begin_command_attempt(
+            &store,
+            dir.path(),
+            "https://example.invalid",
+            "login",
+            None,
+        )
+        .await
+        .unwrap();
+        let attempt_id = attempt["attemptID"].as_str().unwrap().to_string();
+        let mut status = Value::Null;
+        for _ in 0..100 {
+            status = command_attempt_status("https://example.invalid", &attempt_id).unwrap();
+            if status["status"] != "pending" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(status["status"], "complete", "{status}");
+        let active = store
+            .credential_active("https://example.invalid")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(active.value["type"], "key");
+        assert_eq!(active.value["key"], "tok-123");
     }
 
     #[tokio::test]

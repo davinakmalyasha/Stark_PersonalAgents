@@ -480,8 +480,19 @@ for a registered integration. Registered today: remote MCP servers
 sources (id = origin, `login` command method). Expired OAuth
 grants surface as `needs_auth` connection status. Stark envelope
 is `{data}` instead of upstream's `Location.response` (documented
-divergence); OAuth/command connection attempts land in the
-follow-up slice.
+divergence).
+
+Connection attempts: `POST /api/integration/{id}/connect/oauth`
+begins an MCP OAuth attempt (10-minute lifetime; browser callback
+or paste-code via `.../oauth/{attemptID}/complete`, status poll,
+DELETE cancels) — success persists the grant as the integration's
+active OAuth credential and the legacy MCP token file, and silent
+restore prefers the store credential. `.../connect/command`
+spawns the method argv (stdin ignored, stderr surfaces as the
+pending message); stdout trimmed becomes a key credential.
+Configured `oauth.client_id/client_secret/scope/callback_port/
+redirect_uri` are honored; `auth_server_metadata_url` is not yet
+consumed by rmcp's discovery (documented divergence).
 
 ## Plugin RPC
 

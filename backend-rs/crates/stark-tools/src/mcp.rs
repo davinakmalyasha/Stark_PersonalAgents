@@ -1706,6 +1706,30 @@ struct OAuthCallback {
     iss: Option<String>,
 }
 
+/// Paste-code completion input: a full redirect URL (query parsed for
+/// code/state/iss) or a bare code (state = the attempt's expected one).
+fn parse_pasted_code(raw: &str, expected_state: &str) -> (String, String, Option<String>) {
+    let text = raw.trim();
+    if let Some((_, query)) = text.split_once('?')
+        && text.contains("code=")
+    {
+        let mut code = String::new();
+        let mut state = expected_state.to_string();
+        let mut iss = None;
+        for pair in query.split('&') {
+            if let Some(value) = pair.strip_prefix("code=") {
+                code = url_decode(value);
+            } else if let Some(value) = pair.strip_prefix("state=") {
+                state = url_decode(value);
+            } else if let Some(value) = pair.strip_prefix("iss=") {
+                iss = Some(url_decode(value));
+            }
+        }
+        return (code, state, iss);
+    }
+    (text.to_string(), expected_state.to_string(), None)
+}
+
 /// Parse `GET /callback?code=..&state=..[&iss=..] HTTP/1.1` request lines.
 fn parse_oauth_callback(request_line: &str) -> Option<OAuthCallback> {
     let path = request_line.split_whitespace().nth(1)?;
@@ -1732,6 +1756,17 @@ fn parse_oauth_callback(request_line: &str) -> Option<OAuthCallback> {
 /// Bind a loopback listener for the OAuth redirect. The port is chosen by
 /// the OS so no fixed callback port is needed; the redirect URI handed to
 /// the provider embeds it.
+async fn oauth_callback_listener_to(port: u16) -> Result<(u16, tokio::net::TcpListener), String> {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .map_err(|error| format!("MCP OAuth callback listener failed: {error}"))?;
+    let bound = listener
+        .local_addr()
+        .map_err(|error| format!("MCP OAuth callback listener failed: {error}"))?
+        .port();
+    Ok((bound, listener))
+}
+
 async fn oauth_callback_listener() -> Result<(u16, tokio::net::TcpListener), String> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -1868,9 +1903,41 @@ fn prompt_message_text(content: &Value) -> String {
     String::new()
 }
 
+/// Upstream MCP integration id suffix:
+/// `"mcp_" + sha1(name + "\0" + url)[:16]` (core/src/mcp/index.ts).
+pub fn mcp_integration_id(name: &str, url: &str) -> String {
+    use sha1::Digest as _;
+    let digest = sha1::Sha1::digest(format!("{name}\u{0}{url}").as_bytes());
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("mcp_{}", &hex[..16])
+}
+
+#[derive(Clone, Debug)]
+pub enum OAuthAttemptState {
+    Pending,
+    Complete,
+    Failed(String),
+    Expired,
+}
+
+pub struct OAuthAttempt {
+    pub integration_id: String,
+    pub expected_state: String,
+    pub state: OAuthAttemptState,
+    pub created_ms: i64,
+    pub expires_ms: i64,
+    pub paste: Arc<std::sync::Mutex<Option<String>>>,
+    pub notify: Arc<tokio::sync::Notify>,
+    pub cancel: Arc<tokio::sync::Notify>,
+}
+
 pub struct McpManager {
     root: std::path::PathBuf,
     servers: RwLock<BTreeMap<String, Arc<McpServer>>>,
+    /// Credential store attached by the server at startup: OAuth
+    /// successes land here as integration credentials.
+    store: RwLock<Option<stark_store::ChatStore>>,
+    oauth_attempts: std::sync::Mutex<BTreeMap<String, Arc<std::sync::Mutex<OAuthAttempt>>>>,
 }
 
 static MANAGER: OnceLock<Arc<McpManager>> = OnceLock::new();
@@ -1882,6 +1949,9 @@ impl McpManager {
                 Arc::new(Self {
                     root: root.into(),
                     servers: RwLock::new(BTreeMap::new()),
+
+                    store: RwLock::new(None),
+                    oauth_attempts: std::sync::Mutex::new(BTreeMap::new()),
                 })
             })
             .clone()
@@ -2876,23 +2946,204 @@ impl McpManager {
             .map(|_| ())
     }
 
-    /// Silent restore: trade stored refresh credentials for a live session.
-    /// Fails (→ browser flow) when nothing is stored, the file is corrupt,
-    /// or the provider rejected the refresh token.
-    async fn authorize_with_stored(&self, server: &Arc<McpServer>) -> Result<(), String> {
-        let raw = tokio::fs::read_to_string(oauth_token_path(&self.root, &server.name))
+    /// Attaches the credential store (server startup): OAuth successes
+    /// persist integration credentials alongside the legacy token file.
+    pub fn attach_store(&self, store: stark_store::ChatStore) {
+        if let Ok(mut guard) = self.store.write() {
+            *guard = Some(store);
+        }
+    }
+
+    fn attached_store(&self) -> Option<stark_store::ChatStore> {
+        self.store.read().ok().and_then(|guard| guard.clone())
+    }
+
+    /// Active OAuth credential for this server from the store, as
+    /// `(client_id, token response)` for silent restore.
+    async fn stored_oauth_from_store(
+        &self,
+        server: &Arc<McpServer>,
+    ) -> Option<(String, rmcp::transport::auth::OAuthTokenResponse)> {
+        let store = self.attached_store()?;
+        let integration_id = mcp_integration_id(&server.name, &server.config.url);
+        let record = store
+            .credential_active(&integration_id)
             .await
-            .map_err(|error| format!("no stored MCP OAuth credentials: {error}"))?;
-        let stored: StoredOAuthCredentials =
-            serde_json::from_str(&raw).map_err(|error| format!("bad stored MCP OAuth: {error}"))?;
+            .ok()
+            .flatten()?;
+        if record.value.get("type").and_then(Value::as_str) != Some("oauth") {
+            return None;
+        }
+        let access = record.value.get("access").and_then(Value::as_str)?;
+        let refresh = record
+            .value
+            .get("refresh")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let expires_ms = record
+            .value
+            .get("expires")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let remaining_secs = ((expires_ms - chrono::Utc::now().timestamp_millis()) / 1000).max(0);
+        let client_id = record
+            .value
+            .pointer("/metadata/clientId")
+            .and_then(Value::as_str)
+            .unwrap_or("stark-rs")
+            .to_string();
         let token_response: rmcp::transport::auth::OAuthTokenResponse =
-            serde_json::from_value(stored.token_response)
-                .map_err(|error| format!("bad stored MCP OAuth token: {error}"))?;
+            serde_json::from_value(json!({
+                "access_token": access,
+                "refresh_token": refresh,
+                "expires_in": remaining_secs,
+                "token_type": "Bearer",
+            }))
+            .ok()?;
+        Some((client_id, token_response))
+    }
+
+    /// Persists OAuth tokens after a successful flow: legacy token
+    /// file (silent restore across formats) plus an active store
+    /// credential for the server's MCP integration.
+    async fn persist_oauth_credentials(
+        &self,
+        server: &Arc<McpServer>,
+        client_id: &str,
+        token: &rmcp::transport::auth::OAuthTokenResponse,
+    ) {
+        let stored = StoredOAuthCredentials {
+            client_id: client_id.to_string(),
+            token_response: serde_json::to_value(token).unwrap_or(Value::Null),
+        };
+        let path = oauth_token_path(&self.root, &server.name);
+        if let Some(parent) = path.parent() {
+            let _ = tokio::fs::create_dir_all(parent).await;
+        }
+        if let Ok(raw) = serde_json::to_string_pretty(&stored) {
+            let _ = tokio::fs::write(&path, raw).await;
+        }
+        if let Some(store) = self.attached_store() {
+            let integration_id = mcp_integration_id(&server.name, &server.config.url);
+            let token_json = serde_json::to_value(token).unwrap_or(Value::Null);
+            let expires_ms = token_json
+                .get("expires_in")
+                .and_then(Value::as_i64)
+                .map(|secs| chrono::Utc::now().timestamp_millis() + secs * 1000)
+                .unwrap_or(0);
+            let value = json!({
+                "type": "oauth",
+                "methodID": integration_id,
+                "refresh": token_json.get("refresh_token").and_then(Value::as_str).unwrap_or_default(),
+                "access": token_json.get("access_token").and_then(Value::as_str).unwrap_or_default(),
+                "expires": expires_ms,
+                "metadata": {"server": server.name, "clientId": client_id},
+            });
+            let id = match store.credential_active(&integration_id).await {
+                Ok(Some(record)) => record.id,
+                _ => {
+                    let now = chrono::Utc::now().timestamp_millis();
+                    let rand: u64 = uuid::Uuid::new_v4().as_u128() as u64;
+                    format!("cred_{now:x}{rand:06x}")
+                }
+            };
+            let _ = store
+                .credential_create(&id, &integration_id, &server.name, &value, true)
+                .await;
+        }
+    }
+
+    /// Builds the redirect listener honoring configured
+    /// `oauth.callback_port` / `oauth.redirect_uri` when present.
+    async fn oauth_listener_for(
+        &self,
+        server: &Arc<McpServer>,
+    ) -> Result<(String, tokio::net::TcpListener), String> {
+        let config = server.config.oauth.clone();
+        if let Some(uri) = config
+            .as_ref()
+            .and_then(|c| c.redirect_uri.clone())
+            .filter(|u| !u.is_empty())
+        {
+            let port = uri
+                .split("://")
+                .nth(1)
+                .and_then(|rest| rest.split('/').next())
+                .and_then(|host| host.rsplit(':').next())
+                .and_then(|port| port.parse::<u16>().ok())
+                .unwrap_or(0);
+            let (_, listener) = oauth_callback_listener_to(port).await?;
+            return Ok((uri, listener));
+        }
+        if let Some(port) = config.and_then(|c| c.callback_port) {
+            let (_, listener) = oauth_callback_listener_to(port).await?;
+            return Ok((format!("http://127.0.0.1:{port}/callback"), listener));
+        }
+        let (port, listener) = oauth_callback_listener().await?;
+        Ok((format!("http://127.0.0.1:{port}/callback"), listener))
+    }
+
+    /// Starts an authorization round (discovery + PKCE + URL),
+    /// honoring configured client_id/secret/scopes.
+    async fn begin_oauth(
+        &self,
+        server: &Arc<McpServer>,
+    ) -> Result<
+        (
+            rmcp::transport::auth::OAuthState,
+            tokio::net::TcpListener,
+            String,
+        ),
+        String,
+    > {
+        let challenge = server.auth_challenge.lock().await.clone();
+        let (redirect_uri, listener) = self.oauth_listener_for(server).await?;
+        let mut oauth = rmcp::transport::auth::OAuthState::new(&server.config.url, None)
+            .await
+            .map_err(|error| {
+                format!("MCP OAuth discovery failed for '{}': {error}", server.name)
+            })?;
+        let mut request = rmcp::transport::auth::AuthorizationRequest::new(redirect_uri)
+            .with_client_name("stark-rs");
+        if let Some(challenge) = challenge.as_deref() {
+            request = request.with_challenge(challenge);
+        }
+        if let Some(config) = &server.config.oauth {
+            if let Some(client_id) = &config.client_id {
+                request = request.with_preregistered_client(client_id.clone());
+                if let Some(secret) = &config.client_secret {
+                    request = request.with_client_secret(secret.clone());
+                }
+            }
+            if let Some(scope) = &config.scope {
+                let scopes: Vec<&str> = scope.split_whitespace().collect();
+                if !scopes.is_empty() {
+                    request = request.with_scopes(scopes);
+                }
+            }
+        }
+        oauth
+            .start_authorization(request)
+            .await
+            .map_err(|error| format!("MCP OAuth start failed for '{}': {error}", server.name))?;
+        let url = oauth
+            .get_authorization_url()
+            .await
+            .map_err(|error| format!("MCP OAuth URL failed for '{}': {error}", server.name))?;
+        Ok((oauth, listener, url))
+    }
+
+    async fn install_with_credentials(
+        &self,
+        server: &Arc<McpServer>,
+        client_id: &str,
+        token_response: rmcp::transport::auth::OAuthTokenResponse,
+    ) -> Result<(), String> {
         let mut oauth = rmcp::transport::auth::OAuthState::new(&server.config.url, None)
             .await
             .map_err(|error| format!("MCP OAuth discovery failed: {error}"))?;
         oauth
-            .set_credentials(&stored.client_id, token_response)
+            .set_credentials(client_id, token_response)
             .await
             .map_err(|error| format!("stored MCP OAuth rejected: {error}"))?;
         let manager = oauth
@@ -2909,6 +3160,27 @@ impl McpManager {
         self.install_authorized(server, transport).await
     }
 
+    /// Silent restore: trade stored refresh credentials for a live session.
+    /// Fails (→ browser flow) when nothing is stored, the file is corrupt,
+    /// or the provider rejected the refresh token.
+    async fn authorize_with_stored(&self, server: &Arc<McpServer>) -> Result<(), String> {
+        if let Some((client_id, token_response)) = self.stored_oauth_from_store(server).await {
+            return self
+                .install_with_credentials(server, &client_id, token_response)
+                .await;
+        }
+        let raw = tokio::fs::read_to_string(oauth_token_path(&self.root, &server.name))
+            .await
+            .map_err(|error| format!("no stored MCP OAuth credentials: {error}"))?;
+        let stored: StoredOAuthCredentials =
+            serde_json::from_str(&raw).map_err(|error| format!("bad stored MCP OAuth: {error}"))?;
+        let token_response: rmcp::transport::auth::OAuthTokenResponse =
+            serde_json::from_value(stored.token_response)
+                .map_err(|error| format!("bad stored MCP OAuth token: {error}"))?;
+        self.install_with_credentials(server, &stored.client_id, token_response)
+            .await
+    }
+
     /// Full OAuth login for an `auth_required` server: silent restore first,
     /// otherwise a browser flow (localhost callback, question-broker approval)
     /// whose tokens are persisted for the next restart.
@@ -2920,29 +3192,7 @@ impl McpManager {
         if self.authorize_with_stored(server).await.is_ok() {
             return Ok(());
         }
-        let challenge = server.auth_challenge.lock().await.clone();
-        let (port, listener) = oauth_callback_listener().await?;
-        let redirect_uri = format!("http://127.0.0.1:{port}/callback");
-        let mut oauth = rmcp::transport::auth::OAuthState::new(&server.config.url, None)
-            .await
-            .map_err(|error| {
-                format!("MCP OAuth discovery failed for '{}': {error}", server.name)
-            })?;
-        {
-            let mut request =
-                rmcp::transport::auth::AuthorizationRequest::new(redirect_uri.clone())
-                    .with_client_name("stark-rs");
-            if let Some(challenge) = challenge.as_deref() {
-                request = request.with_challenge(challenge);
-            }
-            oauth.start_authorization(request).await.map_err(|error| {
-                format!("MCP OAuth start failed for '{}': {error}", server.name)
-            })?;
-        }
-        let url = oauth
-            .get_authorization_url()
-            .await
-            .map_err(|error| format!("MCP OAuth URL failed for '{}': {error}", server.name))?;
+        let (mut oauth, listener, url) = self.begin_oauth(server).await?;
         let question = json!({
             "id": "mcp-oauth",
             "question": format!("Authorize MCP server '{}'?\n\nOpen this URL in your browser to approve access:\n\n{}", server.name, url),
@@ -2977,17 +3227,8 @@ impl McpManager {
         // Persist refresh credentials so the next restart reconnects silently.
         match oauth.get_credentials().await {
             Ok((client_id, Some(token_response))) => {
-                let stored = StoredOAuthCredentials {
-                    client_id,
-                    token_response: serde_json::to_value(&token_response).unwrap_or(Value::Null),
-                };
-                let path = oauth_token_path(&self.root, &server.name);
-                if let Some(parent) = path.parent() {
-                    let _ = tokio::fs::create_dir_all(parent).await;
-                }
-                if let Ok(raw) = serde_json::to_string_pretty(&stored) {
-                    let _ = tokio::fs::write(&path, raw).await;
-                }
+                self.persist_oauth_credentials(server, &client_id, &token_response)
+                    .await;
             }
             Ok((_, None)) => {}
             Err(error) => {
@@ -3009,6 +3250,255 @@ impl McpManager {
             ),
         );
         self.install_authorized(server, transport).await
+    }
+
+    /// Begins an integration OAuth attempt for an MCP server
+    /// (upstream `integration.oauth.connect`): returns the Attempt
+    /// shape; the browser callback (or a pasted redirect/code via
+    /// `complete_oauth_attempt`) settles it in the background.
+    pub async fn begin_oauth_attempt(
+        self: &Arc<Self>,
+        integration_id: &str,
+        label: Option<String>,
+    ) -> Result<Value, String> {
+        let server = {
+            let servers = self
+                .servers
+                .read()
+                .map_err(|_| "MCP server registry lock poisoned".to_string())?;
+            servers
+                .values()
+                .find(|server| {
+                    !server.config.url.trim().is_empty()
+                        && mcp_integration_id(&server.name, &server.config.url) == integration_id
+                })
+                .cloned()
+                .ok_or_else(|| format!("integration not found: {integration_id}"))?
+        };
+        if server.config.oauth_disabled {
+            return Err(format!(
+                "OAuth is disabled for MCP server '{}'",
+                server.name
+            ));
+        }
+        let (oauth, listener, url) = self.begin_oauth(&server).await?;
+        let expected_state = url
+            .split('?')
+            .nth(1)
+            .unwrap_or_default()
+            .split('&')
+            .find_map(|pair| pair.strip_prefix("state=").map(url_decode))
+            .unwrap_or_default();
+        let now = chrono::Utc::now().timestamp_millis();
+        let expires = now + 10 * 60 * 1000;
+        let attempt_id = {
+            let rand: u64 = uuid::Uuid::new_v4().as_u128() as u64;
+            format!("con_{now:x}{rand:06x}")
+        };
+        let _ = &label;
+        let entry = Arc::new(std::sync::Mutex::new(OAuthAttempt {
+            integration_id: integration_id.to_string(),
+            expected_state: expected_state.clone(),
+            state: OAuthAttemptState::Pending,
+            created_ms: now,
+            expires_ms: expires,
+            paste: Arc::new(std::sync::Mutex::new(None)),
+            notify: Arc::new(tokio::sync::Notify::new()),
+            cancel: Arc::new(tokio::sync::Notify::new()),
+        }));
+        self.oauth_attempts
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(attempt_id.clone(), entry.clone());
+        let manager = self.clone();
+        let attempt_id_task = attempt_id.clone();
+        tokio::spawn(async move {
+            manager
+                .run_oauth_attempt(attempt_id_task, server, oauth, listener)
+                .await;
+        });
+        Ok(json!({
+            "attemptID": attempt_id,
+            "url": url,
+            "instructions": "Open the URL to authorize access. The browser callback completes automatically; or paste the redirect URL or code to finish here.",
+            "mode": "auto",
+            "paste": true,
+            "time": {"created": now, "expires": expires},
+        }))
+    }
+
+    async fn run_oauth_attempt(
+        self: &Arc<Self>,
+        attempt_id: String,
+        server: Arc<McpServer>,
+        mut oauth: rmcp::transport::auth::OAuthState,
+        listener: tokio::net::TcpListener,
+    ) {
+        let entry = {
+            let attempts = self
+                .oauth_attempts
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            attempts.get(&attempt_id).cloned()
+        };
+        let Some(entry) = entry else { return };
+        let (cancel, notify, paste, expected_state) = {
+            let guard = entry.lock().unwrap_or_else(|poison| poison.into_inner());
+            (
+                guard.cancel.clone(),
+                guard.notify.clone(),
+                guard.paste.clone(),
+                guard.expected_state.clone(),
+            )
+        };
+        let settle = |state: OAuthAttemptState| {
+            if let Ok(mut guard) = entry.lock()
+                && matches!(guard.state, OAuthAttemptState::Pending)
+            {
+                guard.state = state;
+            }
+        };
+        let result: Result<(), String> = async {
+            let callback_fut = wait_for_oauth_callback(listener, Duration::from_secs(10 * 60));
+            tokio::pin!(callback_fut);
+            let (code, state, iss) = loop {
+                if let Some(raw) = paste
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .take()
+                {
+                    break parse_pasted_code(&raw, &expected_state);
+                }
+                tokio::select! {
+                    biased;
+                    _ = cancel.notified() => {
+                        return Err("cancelled".to_string());
+                    }
+                    _ = notify.notified() => {}
+                    cb = &mut callback_fut => {
+                        let cb = cb?;
+                        break (cb.code, cb.state, cb.iss);
+                    }
+                }
+            };
+            oauth
+                .handle_callback_with_issuer(&code, &state, iss.as_deref())
+                .await
+                .map_err(|error| format!("MCP OAuth callback failed: {error}"))?;
+            match oauth.get_credentials().await {
+                Ok((client_id, Some(token_response))) => {
+                    self.persist_oauth_credentials(&server, &client_id, &token_response)
+                        .await;
+                }
+                Ok((_, None)) => {}
+                Err(error) => {
+                    tracing::debug!("[mcp] OAuth credential snapshot failed: {error}");
+                }
+            }
+            let manager = oauth.into_authorization_manager().ok_or_else(|| {
+                "MCP OAuth did not yield an authorization manager".to_string()
+            })?;
+            let auth_client =
+                rmcp::transport::auth::AuthClient::new(reqwest013::Client::default(), manager);
+            let transport = rmcp::transport::StreamableHttpClientTransport::with_client(
+                auth_client,
+                rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig::with_uri(
+                    server.config.url.clone(),
+                ),
+            );
+            self.install_authorized(&server, transport).await
+        }
+        .await;
+        match result {
+            Ok(()) => settle(OAuthAttemptState::Complete),
+            Err(error) if error == "cancelled" => {
+                settle(OAuthAttemptState::Failed("cancelled".to_string()))
+            }
+            Err(error) => settle(OAuthAttemptState::Failed(error)),
+        }
+    }
+
+    fn attempt_entry(
+        &self,
+        integration_id: &str,
+        attempt_id: &str,
+    ) -> Option<Arc<std::sync::Mutex<OAuthAttempt>>> {
+        let attempts = self
+            .oauth_attempts
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        attempts
+            .get(attempt_id)
+            .filter(|entry| {
+                entry
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .integration_id
+                    == integration_id
+            })
+            .cloned()
+    }
+
+    /// Current attempt status (upstream `integration.oauth.status`),
+    /// expiring pending attempts lazily and purging settled ones
+    /// after the 60s terminal retention.
+    pub fn oauth_attempt_status(&self, integration_id: &str, attempt_id: &str) -> Option<Value> {
+        let entry = self.attempt_entry(integration_id, attempt_id)?;
+        let mut guard = entry.lock().unwrap_or_else(|poison| poison.into_inner());
+        let now = chrono::Utc::now().timestamp_millis();
+        if matches!(guard.state, OAuthAttemptState::Pending) && now > guard.expires_ms {
+            guard.state = OAuthAttemptState::Expired;
+            guard.cancel.notify_waiters();
+        }
+        let time = json!({"created": guard.created_ms, "expires": guard.expires_ms});
+        Some(match &guard.state {
+            OAuthAttemptState::Pending => json!({"status": "pending", "time": time}),
+            OAuthAttemptState::Complete => json!({"status": "complete", "time": time}),
+            OAuthAttemptState::Failed(message) => {
+                json!({"status": "failed", "message": message, "time": time})
+            }
+            OAuthAttemptState::Expired => json!({"status": "expired", "time": time}),
+        })
+    }
+
+    /// Paste-code completion (upstream `integration.oauth.complete`):
+    /// accepts a full redirect URL or a bare code.
+    pub fn complete_oauth_attempt(
+        &self,
+        integration_id: &str,
+        attempt_id: &str,
+        code: &str,
+    ) -> Result<(), String> {
+        let entry = self
+            .attempt_entry(integration_id, attempt_id)
+            .ok_or_else(|| format!("attempt not found: {attempt_id}"))?;
+        let guard = entry.lock().unwrap_or_else(|poison| poison.into_inner());
+        if !matches!(guard.state, OAuthAttemptState::Pending) {
+            return Err(format!("attempt {attempt_id} is no longer pending"));
+        }
+        *guard
+            .paste
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(code.to_string());
+        guard.notify.notify_waiters();
+        Ok(())
+    }
+
+    /// Cancels a pending attempt and drops its registry entry.
+    pub fn cancel_oauth_attempt(&self, integration_id: &str, attempt_id: &str) -> bool {
+        let Some(entry) = self.attempt_entry(integration_id, attempt_id) else {
+            return false;
+        };
+        entry
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .cancel
+            .notify_waiters();
+        self.oauth_attempts
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(attempt_id);
+        true
     }
 
     pub async fn upsert_server(
@@ -3558,6 +4048,9 @@ mod tests {
         let manager = McpManager {
             root: std::path::PathBuf::new(),
             servers: RwLock::new(BTreeMap::new()),
+
+            store: RwLock::new(None),
+            oauth_attempts: std::sync::Mutex::new(BTreeMap::new()),
         };
         let code = ServerConfig {
             scopes: vec!["developer".to_string()],
@@ -3799,6 +4292,9 @@ mod tests {
         let manager = McpManager {
             root: dir.path().to_path_buf(),
             servers: RwLock::new(BTreeMap::from([("fake".to_string(), server.clone())])),
+
+            store: RwLock::new(None),
+            oauth_attempts: std::sync::Mutex::new(BTreeMap::new()),
         };
         server.set_status("starting", "");
         assert_eq!(manager.tool_specs_for_scope("developer").len(), 1);
@@ -3806,6 +4302,21 @@ mod tests {
         assert_eq!(manager.tool_specs_for_scope("developer").len(), 1);
         server.set_status("disabled", "");
         assert_eq!(manager.tool_specs_for_scope("developer").len(), 0);
+    }
+
+    #[test]
+    fn paste_code_parsing() {
+        let (code, state, iss) = parse_pasted_code(
+            "http://127.0.0.1:8976/callback?code=abc%201&state=xyz&iss=https%3A%2F%2Fidp",
+            "expected",
+        );
+        assert_eq!(code, "abc 1");
+        assert_eq!(state, "xyz");
+        assert_eq!(iss.as_deref(), Some("https://idp"));
+        assert_eq!(
+            parse_pasted_code("bare-code", "expected"),
+            ("bare-code".to_string(), "expected".to_string(), None)
+        );
     }
 
     #[test]
@@ -3877,6 +4388,9 @@ mod tests {
         let manager = McpManager {
             root: std::path::PathBuf::new(),
             servers: RwLock::new(BTreeMap::from([("srv".to_string(), Arc::new(server))])),
+
+            store: RwLock::new(None),
+            oauth_attempts: std::sync::Mutex::new(BTreeMap::new()),
         };
         assert!(manager.tool_idempotent("mcp__srv__reader"));
         assert!(manager.tool_idempotent("mcp__srv__writer"));
@@ -4096,6 +4610,9 @@ rl.on('line', (line) => {
         let manager = Arc::new(McpManager {
             root: dir.path().to_path_buf(),
             servers: RwLock::new(BTreeMap::new()),
+
+            store: RwLock::new(None),
+            oauth_attempts: std::sync::Mutex::new(BTreeMap::new()),
         });
         manager.clone().start_all().await;
         // start_all spawns the handshake in the background. CI Windows runners
@@ -4144,6 +4661,9 @@ rl.on('line', (line) => {
         let manager = Arc::new(McpManager {
             root: dir.path().to_path_buf(),
             servers: RwLock::new(BTreeMap::new()),
+
+            store: RwLock::new(None),
+            oauth_attempts: std::sync::Mutex::new(BTreeMap::new()),
         });
         manager.clone().start_all().await;
         let mut catalog = Value::Null;
@@ -4366,6 +4886,9 @@ rl.on('line', (line) => {
         let manager = Arc::new(McpManager {
             root: dir.path().to_path_buf(),
             servers: RwLock::new(BTreeMap::new()),
+
+            store: RwLock::new(None),
+            oauth_attempts: std::sync::Mutex::new(BTreeMap::new()),
         });
         manager.clone().start_all().await;
         for _ in 0..300 {
@@ -4461,6 +4984,9 @@ rl.on('line', (line) => {
         let manager = Arc::new(McpManager {
             root: dir.path().to_path_buf(),
             servers: RwLock::new(BTreeMap::new()),
+
+            store: RwLock::new(None),
+            oauth_attempts: std::sync::Mutex::new(BTreeMap::new()),
         });
         manager.clone().start_all().await;
         for _ in 0..300 {
@@ -4560,6 +5086,9 @@ rl.on('line', (line) => {
         let manager = Arc::new(McpManager {
             root: dir.path().to_path_buf(),
             servers: RwLock::new(BTreeMap::new()),
+
+            store: RwLock::new(None),
+            oauth_attempts: std::sync::Mutex::new(BTreeMap::new()),
         });
         manager.clone().start_all().await;
         for _ in 0..300 {

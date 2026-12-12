@@ -848,6 +848,11 @@ fn loaded_for_compaction(
     compaction::Loaded {
         entries: entries.to_vec(),
         initial: initial.to_vec(),
+        text_verbosity: {
+            let parts = crate::plugins::parse_model_ref(&ctx.model);
+            let info = crate::plugins::resolve_model_info(ctx.store.harness_root(), &parts);
+            crate::plugins::verbosity_for(&info).map(str::to_string)
+        },
         system_base: system_base.to_string(),
         tool_specs: tool_specs.to_vec(),
         model: compaction_model_for(ctx),

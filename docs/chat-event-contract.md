@@ -642,8 +642,8 @@ Documented divergences: no external JS plugin loading yet (Phase
 offered; goal wait-limit timers unarmed; warming pings are
 single-message (no session context) and the cache-miss stop is
 skipped (Stark usage has cache reads but no cache-write count);
-compaction requests do not yet run the verbosity/goal-context hooks
-(main step requests do).
+compaction requests run the verbosity rule but not the
+goal-context reminder splice.
 
 ## Invariants
 

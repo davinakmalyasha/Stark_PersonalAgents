@@ -291,6 +291,9 @@ impl CompactionModel {
 pub struct Loaded {
     pub entries: Vec<Entry>,
     pub initial: Vec<Rendered>,
+    /// Verbosity plugin decision for compaction requests (upstream
+    /// compaction hook applies the same verbosity rule).
+    pub text_verbosity: Option<String>,
     /// Agent/default system part (tool guidance already substituted).
     pub system_base: String,
     pub tool_specs: Vec<Value>,
@@ -927,6 +930,7 @@ async fn stream_summary(
     max_tokens: Option<u64>,
     session_id: &str,
     affinity: &str,
+    text_verbosity: Option<&str>,
     spend: &mut Tokens,
     sink: &Option<Arc<Mutex<Vec<Tokens>>>>,
 ) -> Result<String, SendError> {
@@ -935,7 +939,7 @@ async fn stream_summary(
         affinity,
         reasoning_effort: None,
         max_tokens,
-        text_verbosity: None,
+        text_verbosity,
     };
     let mut stream = match provider
         .stream_chat_for_session(messages, tools, 0.0, session)
@@ -1282,6 +1286,7 @@ async fn send_prompted(
         fitted.map(|value| value.max(1.0) as u64),
         session_id,
         affinity,
+        loaded.text_verbosity.as_deref(),
         spend,
         sink,
     )
@@ -1309,6 +1314,7 @@ async fn send_prompted(
         fitted.map(|value| value.max(1.0) as u64),
         session_id,
         affinity,
+        loaded.text_verbosity.as_deref(),
         spend,
         sink,
     )
@@ -1966,6 +1972,7 @@ mod tests {
     fn loaded_with(entries: Vec<Entry>, context: usize) -> Loaded {
         Loaded {
             entries,
+            text_verbosity: None,
             initial: Vec::new(),
             system_base: "sys".to_string(),
             tool_specs: Vec::new(),

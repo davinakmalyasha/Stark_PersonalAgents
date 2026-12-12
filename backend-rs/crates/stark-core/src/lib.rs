@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -31,6 +31,7 @@ pub mod groups;
 pub mod history;
 mod instructions;
 mod notes;
+pub mod plugins;
 mod prompt;
 mod rollout_trace;
 mod schedules;
@@ -624,18 +625,54 @@ async fn prepare_instructions(
             return Err(RunError::Message(error));
         }
     };
+    let agent_system = ctx
+        .config
+        .as_ref()
+        .and_then(|config| config.system_prompt.as_deref())
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string);
+    let base = crate::prompt::system_base(
+        agent_system.as_deref(),
+        tool_names,
+        mode,
+        ctx.depth,
+        ctx.file_access.as_str(),
+        &ctx.workspace,
+    );
     Ok(PreparedContext {
         sources,
         initial,
-        system_base: crate::prompt::system_base(
-            None,
+        system_base: apply_prompt_plugins(
+            base,
+            &ctx.model,
+            ctx.store.harness_root(),
             tool_names,
-            mode,
-            ctx.depth,
-            ctx.file_access.as_str(),
-            &ctx.workspace,
+            agent_system.is_some(),
         ),
     })
+}
+
+/// Optimize + identity prompt plugins (upstream `context` hook order):
+/// optimize templates replace/append system part 0 unless the agent
+/// defines its own system text; identity splices part 1. In Stark's
+/// single-string assembly both fold into the base part, which flattens
+/// byte-identically to upstream parts joined at the provider boundary.
+fn apply_prompt_plugins(
+    base: String,
+    model: &str,
+    harness_root: &Path,
+    tool_names: &[String],
+    agent_has_system: bool,
+) -> String {
+    let parts = plugins::parse_model_ref(model);
+    let info = plugins::resolve_model_info(harness_root, &parts);
+    let base = if agent_has_system {
+        base
+    } else {
+        plugins::apply_optimize(&base, &parts.id, tool_names)
+    };
+    format!("{base}\n\n{}", plugins::identity_part(&info, &parts))
 }
 
 /// Composes the exact system prompt a new session would receive (agent
@@ -723,8 +760,26 @@ pub async fn preview_system_prompt(
     )
     .unwrap_or_default();
     let initial = crate::context::preview_initial(&sources);
-    let system_base =
-        crate::prompt::system_base(None, &tool_names, mode, 0, &agent.access, workspace);
+    let agent_system = agent
+        .system_prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string);
+    let system_base = apply_prompt_plugins(
+        crate::prompt::system_base(
+            agent_system.as_deref(),
+            &tool_names,
+            mode,
+            0,
+            &agent.access,
+            workspace,
+        ),
+        &agent.model,
+        harness_root,
+        &tool_names,
+        agent_system.is_some(),
+    );
     let mut parts = vec![system_base];
     let joined = crate::context::join_initial(&initial);
     if !joined.is_empty() {
@@ -1105,6 +1160,16 @@ async fn run_agent_inner(
         internal_prompt.then_some(prompt.as_str()),
     );
     let affinity = ctx.affinity().await;
+    // Verbosity plugin: one resolution per run (the hook is
+    // deterministic per model/agent), applied to every request.
+    let text_verbosity: Option<String> = {
+        let parts = plugins::parse_model_ref(&ctx.model);
+        let info = plugins::resolve_model_info(ctx.store.harness_root(), &parts);
+        plugins::verbosity_for(&info).map(str::to_string)
+    };
+    // Goal plugin startup sweep: pause goals an earlier process left
+    // active (idempotent; only writes on boot mismatch).
+    plugins::goal_boot_sweep(&ctx.store).await;
     // Manual `/compact` settles through this run's opening prompt, like
     // upstream's manual compaction inbox item.
     let manual_compact = !internal_prompt && prompt.trim() == "/compact";
@@ -1474,6 +1539,17 @@ async fn run_agent_inner(
             last_continuous_screen = Some(Instant::now());
         }
 
+        // Context hooks: goal reminder splice + warming loop restart.
+        plugins::goal_context_reminder(&ctx.store, &ctx.chat_id, &mut messages).await;
+        {
+            let last_user = messages
+                .iter()
+                .rev()
+                .find(|m| m.role == "user")
+                .and_then(|m| m.content.clone());
+            plugins::warming_on_request(&ctx, last_user.as_deref()).await;
+        }
+
         let mut stream: EventStream = {
             let max_attempts = stark_providers::stream_max_retries();
             let mut attempt = 0u64;
@@ -1490,6 +1566,7 @@ async fn run_agent_inner(
                             affinity: &affinity,
                             reasoning_effort: ctx.thinking(),
                             max_tokens: None,
+                            text_verbosity: text_verbosity.as_deref(),
                         },
                     )
                     .await
@@ -2045,7 +2122,55 @@ async fn run_agent_inner(
                     }
                 }
             }
-            let next_follow_up = ctx.follow_up.lock().unwrap().pop_front();
+            let mut next_follow_up = ctx.follow_up.lock().unwrap().pop_front();
+            if next_follow_up.is_none() && ctx.depth == 0 {
+                // `experimental.idle` hook (goal judge): runs when the
+                // session would go idle with nothing pending. admitted
+                // synthetic input continues this same execution.
+                match plugins::goal_idle_hook(&ctx, &entries, &messages, &affinity).await {
+                    plugins::IdleOutcome::Continue { input_id, text } => {
+                        next_follow_up = Some(RunInput { id: input_id, text });
+                    }
+                    plugins::IdleOutcome::Compact => {
+                        // Judge overflow: compact once, then re-enter
+                        // the loop; the idle hook reruns after the
+                        // next step on the smaller history (upstream
+                        // reruns it before going idle — documented
+                        // divergence in plugins.rs).
+                        let estimate = compaction::estimate_prompt(&loaded_for_compaction(
+                            &ctx,
+                            &entries,
+                            &initial,
+                            &system_base,
+                            &tool_specs,
+                        ));
+                        run_compaction_trigger(
+                            &ctx,
+                            compaction::Trigger::Overflow {
+                                estimate: Some(estimate),
+                            },
+                            &mut entries,
+                            &mut initial,
+                            &instruction_sources,
+                            &system_base,
+                            &tool_specs,
+                            &affinity,
+                            &mut rollout,
+                            timing,
+                            codemode_available,
+                        )
+                        .await;
+                        let rebuilt_system = join_system_parts(&system_base, &initial);
+                        messages = rebuild_messages(
+                            &rebuilt_system,
+                            &entries,
+                            internal_prompt.then_some(prompt.as_str()),
+                        );
+                        continue 'turn_loop;
+                    }
+                    plugins::IdleOutcome::None => {}
+                }
+            }
             if let Some(input) = next_follow_up {
                 if !final_text.is_empty() {
                     messages.push(ChatMessage::assistant(&final_text));
@@ -3445,6 +3570,9 @@ async fn finish_aborted(
     partial_reasoning: &str,
     turn_id: Option<&str>,
 ) {
+    // Goal plugin: a user-stopped execution pauses the active goal
+    // (upstream `session.execution.interrupted` with reason "user").
+    plugins::pause_goal_on_stop(&ctx.store, &ctx.chat_id, "Stopped by the user").await;
     let message = "Run aborted.";
     if let Some(writer) = writer {
         if !partial_reasoning.trim().is_empty() {
@@ -6130,6 +6258,7 @@ return await tools.read({ file_path: "a.txt" })"#;
                     affinity: "chat",
                     reasoning_effort: None,
                     max_tokens: None,
+                    text_verbosity: None,
                 },
             )
             .await
@@ -6174,6 +6303,7 @@ return await tools.read({ file_path: "a.txt" })"#;
                     affinity: "chat",
                     reasoning_effort: None,
                     max_tokens: None,
+                    text_verbosity: None,
                 },
             )
             .await

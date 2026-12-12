@@ -10,8 +10,9 @@
 //! changes on agent switch, so everything above stays cached).
 //!
 //! DIVERGES FROM vendor/opencode (packages/core/src/session/context.ts):
-//! references and machines have no Stark counterpart and read `Removed`
-//! through empty sources that preserve upstream keys and removal narration.
+//! machines have no Stark counterpart and read `Removed` through an
+//! empty source preserving the upstream key; references exist only as
+//! the home-memory `files` workspace description (flag-gated).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -90,7 +91,11 @@ pub fn assemble(
         codemode_source(input.codemode),
         codemode_agents_source(input.codemode_agents_guide),
         mcp_instructions_source(input.mcp),
-        empty_source("core/reference-guidance"),
+        if crate::plugins::home_memory_enabled() {
+            crate::instructions::home_memory_source(input.harness_root)
+        } else {
+            empty_source("core/reference-guidance")
+        },
         empty_source("core/machines/v2"),
         skill_guidance_source(input.skills),
         discovery_source(input.harness_root, input.workspace, true),

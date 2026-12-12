@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 pub mod document;
 pub mod flags;
@@ -161,10 +162,29 @@ pub struct ModelSpec {
     /// Accepted alternative spellings (old persisted slugs, UI labels).
     #[serde(default)]
     pub aliases: Vec<String>,
+    /// Upstream model `package` (the AI SDK package id, e.g.
+    /// `@opencode/ai/providers/openai`). Drives the verbosity plugin's
+    /// direct/gateway detection; `None` when unknown.
+    #[serde(default)]
+    pub package: Option<String>,
+    /// Upstream model `settings` JSON (e.g. `{textVerbosity, cache}`).
+    #[serde(default)]
+    pub settings: Option<Value>,
+    /// Upstream model variants with optional settings.
+    #[serde(default)]
+    pub variants: Vec<ModelVariantSpec>,
+}
+
+/// One named model variant (upstream `Model.13on` variants).
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct ModelVariantSpec {
+    pub id: String,
+    #[serde(default)]
+    pub settings: Option<Value>,
 }
 
 impl ModelSpec {
-    fn matches(&self, requested: &str) -> bool {
+    pub fn matches(&self, requested: &str) -> bool {
         self.id.eq_ignore_ascii_case(requested)
             || self.label.eq_ignore_ascii_case(requested)
             || self
@@ -260,6 +280,9 @@ impl ProvidersFile {
                                 "deepseek-flash".to_string(),
                                 "deepseek:v4.1-flash".to_string(),
                             ],
+                            package: None,
+                            settings: None,
+                            variants: Vec::new(),
                         },
                     ),
                     (
@@ -274,6 +297,9 @@ impl ProvidersFile {
                                 "xiaomi/mimo-v2.6-flash".to_string(),
                                 "mimo-v2.6-flash".to_string(),
                             ],
+                            package: None,
+                            settings: None,
+                            variants: Vec::new(),
                         },
                     ),
                     (
@@ -288,6 +314,9 @@ impl ProvidersFile {
                                 "xiaomi/mimo-v2.6-pro".to_string(),
                                 "mimo-v2.6-pro".to_string(),
                             ],
+                            package: None,
+                            settings: None,
+                            variants: Vec::new(),
                         },
                     ),
                     (
@@ -299,6 +328,9 @@ impl ProvidersFile {
                             reasoning: true,
                             freeform: Vec::new(),
                             aliases: vec!["meta/muse-spark-1.3-contributor".to_string()],
+                            package: None,
+                            settings: None,
+                            variants: Vec::new(),
                         },
                     ),
                 ]),
@@ -327,6 +359,9 @@ impl ProvidersFile {
                             "deepseek/deepseek-v4.1-flash".to_string(),
                             "deepseek-v4.1-flash".to_string(),
                         ],
+                        package: None,
+                        settings: None,
+                        variants: Vec::new(),
                     },
                 )]),
                 default_model: "flash".to_string(),
@@ -348,6 +383,9 @@ impl ProvidersFile {
                         reasoning: false,
                         freeform: Vec::new(),
                         aliases: vec![],
+                        package: None,
+                        settings: None,
+                        variants: Vec::new(),
                     },
                 )]),
                 default_model: "chat".to_string(),
@@ -369,6 +407,9 @@ impl ProvidersFile {
                         reasoning: true,
                         freeform: Vec::new(),
                         aliases: vec!["deepseek-v4.1-flash".to_string()],
+                        package: None,
+                        settings: None,
+                        variants: Vec::new(),
                     },
                 )]),
                 default_model: "flash".to_string(),

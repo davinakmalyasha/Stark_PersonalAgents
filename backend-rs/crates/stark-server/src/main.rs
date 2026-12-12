@@ -5290,6 +5290,23 @@ fn session_rollout_usage(harness_root: &std::path::Path, chat_id: &str) -> (Valu
     (tokens, cost)
 }
 
+/// `session_info` plus the goal plugin's state (upstream clients read
+/// it via the `opencode.goal` RPC `get`; Stark surfaces it on the\n/// single-session reads until the RPC host lands in Phase 11).
+async fn session_info_with_goal(
+    state: &ServerState,
+    row: &Value,
+    role: Option<&str>,
+    provider: &str,
+) -> Value {
+    let mut info = session_info(&state.harness_root, row, role, provider);
+    if let Some(id) = row.get("id").and_then(Value::as_str)
+        && let Some(goal) = stark_core::plugins::goal_read(&state.store, id).await
+    {
+        info["goal"] = serde_json::to_value(goal).unwrap_or(Value::Null);
+    }
+    info
+}
+
 fn session_info(
     harness_root: &std::path::Path,
     row: &Value,
@@ -5725,7 +5742,7 @@ async fn session_create_handler(
                 .and_then(Value::as_str)
                 .map(str::to_string);
             Json(json!({
-                "data": session_info(&state.harness_root, &row, role.as_deref(), &active_provider)
+                "data": session_info_with_goal(&state, &row, role.as_deref(), &active_provider).await
             }))
             .into_response()
         }
@@ -5745,7 +5762,7 @@ async fn session_get_handler(
                 .and_then(Value::as_str)
                 .map(str::to_string);
             Json(json!({
-                "data": session_info(&state.harness_root, &row, role.as_deref(), &active_provider)
+                "data": session_info_with_goal(&state, &row, role.as_deref(), &active_provider).await
             }))
             .into_response()
         }
@@ -5854,6 +5871,9 @@ async fn session_fork_handler(
                 && let Ok(Some(row)) = state.store.get_chat(id).await
             {
                 info_row = row;
+            }
+            if let Some(id) = info_row.get("id").and_then(Value::as_str) {
+                stark_core::plugins::admit_fork_notice(&state.store, id).await;
             }
             Json(json!({
                 "data": session_info(&state.harness_root, &info_row, None, &active_provider)
@@ -6596,7 +6616,7 @@ async fn session_import_handler(
                 .and_then(Value::as_str)
                 .map(str::to_string);
             Json(json!({
-                "data": session_info(&state.harness_root, &row, role.as_deref(), &active_provider)
+                "data": session_info_with_goal(&state, &row, role.as_deref(), &active_provider).await
             }))
             .into_response()
         }
@@ -7171,6 +7191,96 @@ async fn session_command_handler(
     let name = request.get("name").and_then(Value::as_str).unwrap_or("");
     if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
         return bad_request("command name is required".to_string()).into_response();
+    }
+    if name == "goal" {
+        // Goal plugin command (opencode.goal): registered commands run
+        // before template lookup, like upstream command.transform.
+        let text = request.get("text").and_then(Value::as_str).unwrap_or("");
+        let title = row
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let attached = ["files", "agents", "skills"].iter().any(|key| {
+            request
+                .get(*key)
+                .and_then(Value::as_array)
+                .is_some_and(|items| !items.is_empty())
+        });
+        return match stark_core::plugins::goal_command(&state.store, &session_id, text, &title)
+            .await
+        {
+            stark_core::plugins::GoalCommandOutcome::Error(message) => {
+                bad_request(message).into_response()
+            }
+            stark_core::plugins::GoalCommandOutcome::Done => StatusCode::NO_CONTENT.into_response(),
+            stark_core::plugins::GoalCommandOutcome::Synthetic {
+                text,
+                description: _,
+                metadata: _,
+                title,
+            } if attached => {
+                // Attachments present: kickoff goes through as the
+                // user's prompt, not a synthetic (upstream branch).
+                if let Some(title) = &title {
+                    let _ = state.store.update_chat_title(&session_id, title).await;
+                }
+                let delivery = if request.get("delivery").and_then(Value::as_str) == Some("queue") {
+                    Delivery::Queue
+                } else {
+                    Delivery::Steer
+                };
+                match admit_chat_input(&state, &session_id, None, delivery, &text).await {
+                    Ok(_) => StatusCode::NO_CONTENT.into_response(),
+                    Err(error) => bad_request(error).into_response(),
+                }
+            }
+            stark_core::plugins::GoalCommandOutcome::Synthetic {
+                text,
+                description,
+                metadata,
+                title,
+            } => {
+                if let Some(title) = &title {
+                    let _ = state.store.update_chat_title(&session_id, title).await;
+                }
+                let target = match canvas_target(&state, &row) {
+                    Ok(target) => target,
+                    Err(error) => return bad_request(error).into_response(),
+                };
+                let mut meta = metadata;
+                if let Some(description) = &description {
+                    meta["description"] = json!(description);
+                }
+                let input = RunInput {
+                    id: next_input_id(),
+                    text: text.clone(),
+                };
+                let delivery = if request.get("delivery").and_then(Value::as_str) == Some("queue") {
+                    Delivery::Queue
+                } else {
+                    Delivery::Steer
+                };
+                match enqueue_follow_up(&state, &target, input, "synthetic", delivery, meta).await {
+                    FollowUpOutcome::Rejected => {
+                        bad_request("Goal kickoff conflicts with an existing record".to_string())
+                            .into_response()
+                    }
+                    _ => StatusCode::NO_CONTENT.into_response(),
+                }
+            }
+            stark_core::plugins::GoalCommandOutcome::Prompt { text, .. } => {
+                let delivery = if request.get("delivery").and_then(Value::as_str) == Some("queue") {
+                    Delivery::Queue
+                } else {
+                    Delivery::Steer
+                };
+                match admit_chat_input(&state, &session_id, None, delivery, &text).await {
+                    Ok(_) => StatusCode::NO_CONTENT.into_response(),
+                    Err(error) => bad_request(error).into_response(),
+                }
+            }
+        };
     }
     let workspace = PathBuf::from(
         row.get("workspacePath")
@@ -11671,6 +11781,13 @@ async fn fork_chat_handler(
         )
         .await
         .map_err(|error| bad_request(error.to_string()))?;
+    if let Some(id) = chat
+        .get("id")
+        .or_else(|| chat.get("chat_id"))
+        .and_then(Value::as_str)
+    {
+        stark_core::plugins::admit_fork_notice(&state.store, id).await;
+    }
     Ok(Json(chat))
 }
 

@@ -956,6 +956,10 @@ pub struct ProviderSession<'a> {
     /// Per-request output cap (compaction `fitOutput`). `None` keeps the
     /// configured/provider default.
     pub max_tokens: Option<u64>,
+    /// Upstream generation option `textVerbosity`, set by the verbosity
+    /// plugin. Sent as top-level `verbosity` on the chat-completions
+    /// protocol Stark speaks.
+    pub text_verbosity: Option<&'a str>,
 }
 
 fn models_url(base_url: &str) -> String {
@@ -2050,6 +2054,9 @@ impl Provider {
                 body["reasoning_effort"] = json!(effort);
             }
         }
+        if let Some(verbosity) = session.and_then(|session| session.text_verbosity) {
+            body["verbosity"] = json!(verbosity);
+        }
         if !outgoing_tools.is_empty() {
             // OpenCode omits `tool_choice` unless the caller selected one
             // (its step-limit "none" is the only such case). The provider
@@ -2606,6 +2613,7 @@ mod tests {
                 affinity: "chat-parent",
                 reasoning_effort: None,
                 max_tokens: None,
+                text_verbosity: None,
             }),
         );
         assert!(headers.contains(&("x-opencode-session", "chat-parent".to_string())));
@@ -2625,6 +2633,7 @@ mod tests {
                     affinity: "chat",
                     reasoning_effort: None,
                     max_tokens: None,
+                    text_verbosity: None,
                 })
             )
             .is_empty()

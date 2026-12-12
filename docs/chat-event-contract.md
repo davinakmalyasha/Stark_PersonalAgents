@@ -367,6 +367,36 @@ Not yet routed: `diff` and `revert` (stage/clear/commit) — Stark's
 own rewind route covers checkpoint restore today; the session diff
 and staged-revert semantics land with the checkpoint-diff slice.
 
+## Internal plugins
+
+Stark ports upstream internal plugins as compiled Rust built-ins
+(`stark-core/src/plugins.rs`), in upstream `internal.ts` order:
+optimize (OpenAI/GPT-6.2/Astra override templates, Anthropic/Meta
+append templates, Arcee/Trinity override — verbatim .txt assets,
+skipped when the agent defines its own system text, which now
+actually replaces the base prompt), verbosity (`text_verbosity=low`
+for supported OpenAI/Azure/gateway models → chat-completions
+`verbosity` field; model/variant settings win), identity
+(`# Your Model` part after the base), goal (`/goal` command via the
+session command route: set/pause/resume/clear with the upstream
+texts, state in `plugin_kv` under `session:<id>`, context reminder
+splice after the first message, idle judge loop with stall/cap/
+overflow handling at the follow-up drain point, pause on user stop
+and on process restart; goal state rides single-session reads until
+the plugin RPC host lands), warming (decision port; per-session
+keep-alive loops restarted on each request), home-memory
+(flag-gated reference source + workspace dirs; hourly maintenance
+spawn lands with the schedules migration), fork-notice (queued
+synthetic on session fork).
+
+Documented divergences: no external JS plugin loading yet (Phase
+11); goal judge sees no background-shell list so `wait` is never
+offered; goal wait-limit timers unarmed; warming pings are
+single-message (no session context) and the cache-miss stop is
+skipped (Stark usage has cache reads but no cache-write count);
+compaction requests do not yet run the verbosity/goal-context hooks
+(main step requests do).
+
 ## Invariants
 
 - One chat has at most one live run.

@@ -2500,6 +2500,97 @@ impl ChatStore {
             .collect())
     }
 
+    /// Per-plugin storage (upstream plugin host `storage` domain,
+    /// namespaced `plugin:<hex(id)>:` over the shared KV store).
+    pub async fn plugin_kv_ensure(&self) -> Result<(), StoreError> {
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS plugin_kv (
+                plugin_id TEXT NOT NULL,
+                key TEXT NOT NULL,
+                value_json TEXT NOT NULL,
+                PRIMARY KEY (plugin_id, key)
+            )",
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn plugin_kv_get(
+        &self,
+        plugin_id: &str,
+        key: &str,
+    ) -> Result<Option<Value>, StoreError> {
+        self.plugin_kv_ensure().await?;
+        let row = sqlx::query("SELECT value_json FROM plugin_kv WHERE plugin_id = ? AND key = ?")
+            .bind(plugin_id)
+            .bind(key)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(match row {
+            Some(row) => row
+                .try_get::<String, _>("value_json")
+                .ok()
+                .and_then(|text| serde_json::from_str(&text).ok()),
+            None => None,
+        })
+    }
+
+    pub async fn plugin_kv_set(
+        &self,
+        plugin_id: &str,
+        key: &str,
+        value: &Value,
+    ) -> Result<(), StoreError> {
+        self.plugin_kv_ensure().await?;
+        sqlx::query(
+            "INSERT INTO plugin_kv (plugin_id, key, value_json) VALUES (?, ?, ?)
+             ON CONFLICT(plugin_id, key) DO UPDATE SET value_json = excluded.value_json",
+        )
+        .bind(plugin_id)
+        .bind(key)
+        .bind(value.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn plugin_kv_remove(&self, plugin_id: &str, key: &str) -> Result<(), StoreError> {
+        self.plugin_kv_ensure().await?;
+        sqlx::query("DELETE FROM plugin_kv WHERE plugin_id = ? AND key = ?")
+            .bind(plugin_id)
+            .bind(key)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// All entries of one plugin whose key starts with `prefix`
+    /// (upstream `storage.scan`), ordered by key.
+    pub async fn plugin_kv_scan(
+        &self,
+        plugin_id: &str,
+        prefix: &str,
+    ) -> Result<Vec<(String, Value)>, StoreError> {
+        self.plugin_kv_ensure().await?;
+        let rows = sqlx::query(
+            "SELECT key, value_json FROM plugin_kv WHERE plugin_id = ? AND key LIKE ? ORDER BY key ASC",
+        )
+        .bind(plugin_id)
+        .bind(format!("{prefix}%"))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| {
+                let key = row.try_get::<String, _>("key").ok()?;
+                let text = row.try_get::<String, _>("value_json").ok()?;
+                let value = serde_json::from_str(&text).ok()?;
+                Some((key, value))
+            })
+            .collect())
+    }
+
     pub async fn set_chat_workspace_path(
         &self,
         chat_id: &str,

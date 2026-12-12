@@ -1,0 +1,1441 @@
+//! Internal plugin ports — upstream `packages/core/src/plugin/*`
+//! (`optimize`, `verbosity`, `identity`, `goal`, `warming`,
+//! `home-memory`) executed as Rust built-ins behind this host module.
+//!
+//! The host mirrors the upstream shapes that the run loop can honor:
+//! `context`/`compaction`/`generate` hooks mutate the system part 0
+//! (optimize), splice part 1 (identity), set request options
+//! (verbosity), or splice a reminder message (goal);
+//! `experimental.idle` runs when the loop would go idle (goal judge).
+//! Plugin registration order follows upstream `internal.ts` `pre`:
+//! goal state (storage only), optimize ×4, verbosity, identity.
+//!
+//! DIVERGES FROM vendor/opencode (packages/core/src/plugin/):
+//! - External JS plugin loading (module/supervisor/host Effect context)
+//!   does not exist yet; internal plugins are compiled registrations.
+//!   The async-load law applies trivially: built-ins are registered
+//!   before the first run, so session entry points never wait.
+//! - Goal judge `background` shells list is empty: the core run loop
+//!   has no access to the server's ShellManager, so a `wait` verdict
+//!   is never offered (upstream maps it to "no usable verdict").
+//! - Goal 30-minute wait-limit timers are not armed: with no
+//!   background list, an active goal always judges immediately at
+//!   idle instead of waiting on background work.
+//! - Warming pings are single-message generations (no session
+//!   context) and the cache-miss stop is skipped: Stark's usage
+//!   carries cache reads (`cached_tokens`) but no cache-write count.
+//! - Home-memory maintenance computes and admits its prompt; the
+//!   autonomous hourly spawn lands with the schedules migration
+//!   (the maintenance chat's inbox delivery reuses the queue path).
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use stark_providers::{ChatMessage, ProviderSession};
+use stark_store::ChatStore;
+
+use crate::RunContext;
+use crate::history::{Entry, EntryKind};
+
+// ---------------------------------------------------------------------------
+// Model resolution (upstream OptimizePlugin.resolveModel + Model.Info)
+
+/// `provider/model#variant` parsed from a Stark model string.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelRefParts {
+    pub provider_id: String,
+    pub id: String,
+    pub variant: Option<String>,
+}
+
+pub fn parse_model_ref(model: &str) -> ModelRefParts {
+    let (main, variant) = match model.split_once('#') {
+        Some((main, variant)) if !variant.is_empty() => (main, Some(variant.to_string())),
+        _ => (model, None),
+    };
+    match main.split_once('/') {
+        Some((provider, id)) => ModelRefParts {
+            provider_id: provider.to_string(),
+            id: id.to_string(),
+            variant,
+        },
+        None => ModelRefParts {
+            provider_id: String::new(),
+            id: main.to_string(),
+            variant,
+        },
+    }
+}
+
+/// The subset of upstream `Model.Info` the prompt plugins read.
+#[derive(Clone, Debug, Default)]
+pub struct ModelInfoLite {
+    pub name: String,
+    pub model_id: String,
+    pub package: Option<String>,
+    pub settings_text_verbosity: Option<String>,
+    pub variant_text_verbosity: Option<String>,
+    pub cache_ttl: Option<String>,
+    pub cache_warming: Option<Value>,
+}
+
+fn settings_text_verbosity(settings: Option<&Value>) -> Option<String> {
+    settings
+        .and_then(|value| value.get("textVerbosity"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+pub fn resolve_model_info(harness_root: &Path, parts: &ModelRefParts) -> ModelInfoLite {
+    let file = stark_config::ConfigStore::open(harness_root).providers();
+    if let Some(spec) = file.providers.get(&parts.provider_id) {
+        for model in spec.models.values() {
+            if model.matches(&parts.id) || model.id == parts.id {
+                let settings = model.settings.as_ref();
+                let variant_tv = parts.variant.as_ref().and_then(|variant| {
+                    model
+                        .variants
+                        .iter()
+                        .find(|item| item.id == *variant)
+                        .and_then(|item| settings_text_verbosity(item.settings.as_ref()))
+                });
+                let cache = settings.and_then(|value| value.get("cache"));
+                return ModelInfoLite {
+                    name: if model.label.is_empty() {
+                        model.id.clone()
+                    } else {
+                        model.label.clone()
+                    },
+                    model_id: model.id.clone(),
+                    package: model.package.clone(),
+                    settings_text_verbosity: settings_text_verbosity(settings),
+                    variant_text_verbosity: variant_tv,
+                    cache_ttl: cache
+                        .and_then(|value| value.get("ttl"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    cache_warming: cache.and_then(|value| value.get("warming")).cloned(),
+                };
+            }
+        }
+    }
+    // Upstream fallback: Model.Info.default(providerID, id) — name = id,
+    // no package/settings.
+    ModelInfoLite {
+        name: parts.id.clone(),
+        model_id: parts.id.clone(),
+        ..ModelInfoLite::default()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Optimize plugin (opencode.prompt.openai/anthropic/arcee/meta)
+
+const PROMPT_GPT: &str = include_str!("plugins/gpt.txt");
+const PROMPT_GPT_6_2: &str = include_str!("plugins/gpt-6.2.txt");
+const PROMPT_GPT_ASTRA: &str = include_str!("plugins/gpt-astra.txt");
+const PROMPT_ANTHROPIC: &str = include_str!("plugins/anthropic.txt");
+const PROMPT_META: &str = include_str!("plugins/meta.txt");
+const PROMPT_TRINITY: &str = include_str!("plugins/trinity.txt");
+
+const GPT_6_2_PREFIXES: &[&str] = &[
+    "gpt-6.2",
+    "gpt-6-2",
+    "gpt-62",
+    "gpt-latest",
+    "gpt-sol-latest",
+    "gpt-astra-latest",
+    "gpt-terra-latest",
+];
+
+fn optimize_rules(model_id: &str) -> Vec<(&'static str, bool /*append*/)> {
+    let id = model_id.to_lowercase();
+    let mut rules = Vec::new();
+    // opencode.prompt.openai (override)
+    if GPT_6_2_PREFIXES.iter().any(|prefix| id.contains(prefix)) {
+        rules.push((PROMPT_GPT_6_2, false));
+    } else if id.contains("gpt") {
+        rules.push((
+            if id.contains("astra") {
+                PROMPT_GPT_ASTRA
+            } else {
+                PROMPT_GPT
+            },
+            false,
+        ));
+    }
+    // opencode.prompt.anthropic (append)
+    if id.contains("claude") {
+        rules.push((PROMPT_ANTHROPIC, true));
+    }
+    // opencode.prompt.arcee (override)
+    if id.contains("trinity") {
+        rules.push((PROMPT_TRINITY, false));
+    }
+    // opencode.prompt.meta (append)
+    if id.contains("muse") {
+        rules.push((PROMPT_META, true));
+    }
+    rules
+}
+
+/// Pure mirror of the four optimize hooks (`OptimizePlugin.apply`):
+/// folds each matching template over `base` in registration order.
+/// Skipped entirely when the agent defines its own system text
+/// (upstream checks `agent.system`).
+pub fn apply_optimize(base: &str, model_id: &str, tool_names: &[String]) -> String {
+    let mut text = base.to_string();
+    for (template, append) in optimize_rules(model_id) {
+        let rendered = crate::prompt::render_system_prompt(template, tool_names);
+        text = if append {
+            format!("{text}\n\n{rendered}")
+        } else {
+            rendered
+        };
+    }
+    text
+}
+
+// ---------------------------------------------------------------------------
+// Identity plugin (opencode.prompt.identity)
+
+pub fn identity_part(info: &ModelInfoLite, parts: &ModelRefParts) -> String {
+    [
+        "# Your Model".to_string(),
+        format!("- Name: {}", info.name),
+        format!("- Provider ID: {}", parts.provider_id),
+        format!("- Model ID: {}", parts.id),
+    ]
+    .join("\n")
+}
+
+// ---------------------------------------------------------------------------
+// Verbosity plugin (opencode.prompt.verbosity)
+
+const VERBOSITY_DIRECT: &[&str] = &[
+    "@opencode/ai/providers/openai",
+    "@opencode/ai/providers/openai/responses",
+    "@opencode/ai/providers/azure",
+    "@opencode/ai/providers/azure/responses",
+];
+const VERBOSITY_GATEWAYS: &[&str] = &[
+    "@opencode/ai/providers/cloudflare-ai-gateway",
+    "@opencode/ai/providers/vercel-ai-gateway",
+    "@ai-sdk/gateway",
+];
+
+fn openai_model_id(info: &ModelInfoLite) -> Option<String> {
+    let id = info.model_id.to_lowercase();
+    let package = info.package.as_deref().unwrap_or("");
+    if VERBOSITY_DIRECT.contains(&package) {
+        return Some(id);
+    }
+    if package == "@opencode/ai/providers/amazon-bedrock/mantle/responses"
+        && let Some(rest) = id.strip_prefix("openai.")
+    {
+        return Some(rest.to_string());
+    }
+    if VERBOSITY_GATEWAYS.contains(&package)
+        && let Some(rest) = id.strip_prefix("openai/")
+    {
+        return Some(rest.to_string());
+    }
+    None
+}
+
+fn supports_verbosity(id: &str) -> bool {
+    if id.contains("gpt-6") {
+        return true;
+    }
+    if id.contains("-chat") || id.contains("-image") {
+        return false;
+    }
+    gpt5_minor_supported(id) || gpt5_supported(id)
+}
+
+/// `(?:^|[/.])gpt-5\.[1-6](?:[.:-]|$)`
+fn gpt5_minor_supported(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    let mut i = 0;
+    while i + 7 <= bytes.len() {
+        let at_boundary = i == 0 || matches!(bytes[i - 1], b'/' | b'.');
+        if at_boundary && &id[i..i + 5] == "gpt-5" && bytes[i + 5] == b'.' {
+            let digit = bytes[i + 6];
+            if (b'1'..=b'6').contains(&digit) {
+                let after = i + 7;
+                if after >= bytes.len() || matches!(bytes[after], b'.' | b':' | b'-') {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// `(?:^|[/.])gpt-5(?:-(?:mini|nano)(?:[.:-]|$)|$)`
+fn gpt5_supported(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    let mut i = 0;
+    while i + 5 <= bytes.len() {
+        let at_boundary = i == 0 || matches!(bytes[i - 1], b'/' | b'.');
+        if at_boundary && &id[i..i + 5] == "gpt-5" {
+            let rest = &id[i + 5..];
+            if rest.is_empty() {
+                return true;
+            }
+            for suffix in ["-mini", "-nano"] {
+                if let Some(after) = rest.strip_prefix(suffix)
+                    && (after.is_empty() || matches!(after.as_bytes()[0], b'.' | b':' | b'-'))
+                {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// The verbosity option the plugin sets for this request, if any.
+pub fn verbosity_for(info: &ModelInfoLite) -> Option<&'static str> {
+    if info.settings_text_verbosity.is_some() {
+        return None;
+    }
+    if info.variant_text_verbosity.is_some() {
+        return None;
+    }
+    let id = openai_model_id(info)?;
+    if supports_verbosity(&id) {
+        Some("low")
+    } else {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Goal plugin (opencode.goal)
+
+pub const GOAL_PLUGIN_ID: &str = "opencode.goal";
+const GOAL_PREFIX: &str = "session:";
+pub const GOAL_MAX_OBJECTIVE: usize = 4_000;
+pub const GOAL_MAX_ROUNDS: i64 = 50;
+pub const GOAL_MAX_STALLS: i64 = 3;
+const GOAL_USAGE: &str = "Usage: /goal <objective> | pause | resume | clear";
+
+const GOAL_KICKOFF: &str = include_str!("plugins/kickoff.txt");
+const GOAL_CONTINUATION: &str = include_str!("plugins/continuation.txt");
+const GOAL_JUDGE: &str = include_str!("plugins/judge.txt");
+const GOAL_REMINDER: &str = include_str!("plugins/reminder.txt");
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GoalState {
+    pub id: String,
+    pub objective: String,
+    pub status: String, // active | paused | complete
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub rounds: i64,
+    #[serde(rename = "maxRounds")]
+    pub max_rounds: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stalls: Option<i64>,
+    pub boot: String,
+    #[serde(rename = "updatedAt")]
+    pub updated_at: i64,
+}
+
+fn goal_boot() -> &'static str {
+    static BOOT: OnceLock<String> = OnceLock::new();
+    BOOT.get_or_init(|| uuid::Uuid::new_v4().to_string())
+}
+
+pub async fn goal_read(store: &ChatStore, session_id: &str) -> Option<GoalState> {
+    let value = store
+        .plugin_kv_get(GOAL_PLUGIN_ID, &format!("{GOAL_PREFIX}{session_id}"))
+        .await
+        .ok()
+        .flatten()?;
+    serde_json::from_value(value).ok()
+}
+
+async fn goal_write(store: &ChatStore, session_id: &str, goal: Option<&GoalState>) {
+    let key = format!("{GOAL_PREFIX}{session_id}");
+    match goal {
+        Some(goal) => {
+            let _ = store
+                .plugin_kv_set(
+                    GOAL_PLUGIN_ID,
+                    &key,
+                    &serde_json::to_value(goal).unwrap_or(Value::Null),
+                )
+                .await;
+        }
+        None => {
+            let _ = store.plugin_kv_remove(GOAL_PLUGIN_ID, &key).await;
+        }
+    }
+}
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+/// CAS-by-reread (upstream `replace`): the loop's writes only apply to
+/// the goal they were decided on.
+async fn goal_replace(
+    store: &ChatStore,
+    session_id: &str,
+    expected: &GoalState,
+    next: &GoalState,
+) -> bool {
+    let Some(current) = goal_read(store, session_id).await else {
+        return false;
+    };
+    if current.id != expected.id
+        || current.updated_at != expected.updated_at
+        || current.status != expected.status
+    {
+        return false;
+    }
+    goal_write(store, session_id, Some(next)).await;
+    true
+}
+
+async fn goal_settle(
+    store: &ChatStore,
+    session_id: &str,
+    goal: &GoalState,
+    status: &str,
+    reason: &str,
+) {
+    let next = GoalState {
+        status: status.to_string(),
+        reason: Some(reason.to_string()),
+        updated_at: now_ms(),
+        ..goal.clone()
+    };
+    goal_replace(store, session_id, goal, &next).await;
+}
+
+pub async fn pause_goal_on_stop(store: &ChatStore, session_id: &str, reason: &str) {
+    if let Some(goal) = goal_read(store, session_id).await
+        && goal.status == "active"
+    {
+        goal_settle(store, session_id, &goal, "paused", reason).await;
+    }
+}
+
+/// Startup scan (upstream activation sweep): pause goals an earlier
+/// process left active; drop goals of deleted sessions.
+pub async fn goal_boot_sweep(store: &ChatStore) {
+    let Ok(entries) = store.plugin_kv_scan(GOAL_PLUGIN_ID, GOAL_PREFIX).await else {
+        return;
+    };
+    for (key, value) in entries {
+        let Some(session_id) = key.strip_prefix(GOAL_PREFIX) else {
+            continue;
+        };
+        let alive = store.get_chat(session_id).await.ok().flatten().is_some();
+        if !alive {
+            let _ = store.plugin_kv_remove(GOAL_PLUGIN_ID, &key).await;
+            continue;
+        }
+        let Ok(goal) = serde_json::from_value::<GoalState>(value) else {
+            continue;
+        };
+        if goal.status == "active" && goal.boot != goal_boot() {
+            goal_settle(
+                store,
+                session_id,
+                &goal,
+                "paused",
+                "The server restarted while the goal was active",
+            )
+            .await;
+        }
+    }
+}
+
+fn goal_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn goal_render(template: &str, values: &[(&str, String)]) -> String {
+    let mut out = template.to_string();
+    for (key, value) in values {
+        out = out.replace(&format!("${{{key}}}"), value);
+    }
+    out
+}
+
+pub fn goal_objective_block(objective: &str) -> String {
+    format!(
+        "<untrusted_objective>\n{}\n</untrusted_objective>",
+        goal_escape(objective)
+    )
+}
+
+fn goal_truncate(text: &str, length: usize) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() > length {
+        let cut: String = line.chars().take(length.saturating_sub(1)).collect();
+        format!("{cut}…")
+    } else {
+        line
+    }
+}
+
+fn goal_unquote(text: &str) -> String {
+    let mut chars = text.chars();
+    let (Some(first), Some(last)) = (chars.next(), chars.last()) else {
+        return text.to_string();
+    };
+    let pairs = [('\"', '\"'), ('\'', '\''), ('“', '”'), ('‘', '’')];
+    if pairs.contains(&(first, last)) && text.chars().count() >= 2 {
+        let inner: String = text
+            .chars()
+            .skip(1)
+            .take(text.chars().count() - 2)
+            .collect();
+        return inner.trim().to_string();
+    }
+    text.to_string()
+}
+
+fn goal_describe(goal: &GoalState) -> String {
+    let status = match goal.status.as_str() {
+        "active" => "Goal active",
+        "paused" => "Goal paused",
+        _ => "Goal achieved",
+    };
+    match &goal.reason {
+        Some(reason) if !reason.is_empty() => format!("{status}: {}\n{reason}", goal.objective),
+        _ => format!("{status}: {}", goal.objective),
+    }
+}
+
+/// Outcome of a `/goal` command execution for the server to deliver.
+pub enum GoalCommandOutcome {
+    /// Nothing to deliver (pause/clear succeeded).
+    Done,
+    /// Deliver as a synthetic follow-up (kind `synthetic`).
+    Synthetic {
+        text: String,
+        description: Option<String>,
+        metadata: Value,
+        title: Option<String>,
+    },
+    /// Deliver as a user prompt (attachments were attached upstream).
+    Prompt {
+        text: String,
+        metadata: Value,
+    },
+    Error(String),
+}
+
+pub async fn goal_command(
+    store: &ChatStore,
+    session_id: &str,
+    raw_text: &str,
+    current_title: &str,
+) -> GoalCommandOutcome {
+    let text = goal_unquote(raw_text.trim());
+    let control = text.to_lowercase();
+    let goal = goal_read(store, session_id).await;
+    if text.is_empty() {
+        return GoalCommandOutcome::Error(match &goal {
+            Some(goal) => format!("{}\n{GOAL_USAGE}", goal_describe(goal)),
+            None => GOAL_USAGE.to_string(),
+        });
+    }
+    if control == "pause" {
+        let Some(goal) = goal else {
+            return GoalCommandOutcome::Error("No active goal to pause.".to_string());
+        };
+        if goal.status != "active" {
+            return GoalCommandOutcome::Error("No active goal to pause.".to_string());
+        }
+        let next = GoalState {
+            status: "paused".to_string(),
+            reason: Some("Paused by the user".to_string()),
+            updated_at: now_ms(),
+            ..goal
+        };
+        goal_write(store, session_id, Some(&next)).await;
+        return GoalCommandOutcome::Done;
+    }
+    if control == "resume" {
+        let Some(goal) = goal else {
+            return GoalCommandOutcome::Error("No paused goal to resume.".to_string());
+        };
+        if goal.status != "paused" {
+            return GoalCommandOutcome::Error("No paused goal to resume.".to_string());
+        }
+        let resumed = GoalState {
+            id: goal.id.clone(),
+            objective: goal.objective.clone(),
+            status: "active".to_string(),
+            reason: None,
+            // The resume continuation is the first round of the new budget.
+            rounds: 1,
+            max_rounds: goal.max_rounds,
+            stalls: None,
+            boot: goal_boot().to_string(),
+            updated_at: now_ms(),
+        };
+        goal_write(store, session_id, Some(&resumed)).await;
+        let text = goal_render(
+            GOAL_CONTINUATION,
+            &[
+                ("objective", goal_escape(&resumed.objective)),
+                ("feedback", "The user resumed the goal.".to_string()),
+            ],
+        );
+        return GoalCommandOutcome::Synthetic {
+            text,
+            description: None,
+            metadata: json!({"source": "goal", "goalID": resumed.id}),
+            title: None,
+        };
+    }
+    if control == "clear" {
+        if goal.is_none() {
+            return GoalCommandOutcome::Error("No goal is set.".to_string());
+        }
+        goal_write(store, session_id, None).await;
+        return GoalCommandOutcome::Done;
+    }
+    if text.chars().count() > GOAL_MAX_OBJECTIVE {
+        return GoalCommandOutcome::Error(format!(
+            "A goal objective is limited to {GOAL_MAX_OBJECTIVE} characters (got {}).",
+            text.chars().count()
+        ));
+    }
+    let created = GoalState {
+        id: uuid::Uuid::new_v4().to_string(),
+        objective: text.clone(),
+        status: "active".to_string(),
+        reason: None,
+        rounds: 0,
+        max_rounds: GOAL_MAX_ROUNDS,
+        stalls: None,
+        boot: goal_boot().to_string(),
+        updated_at: now_ms(),
+    };
+    goal_write(store, session_id, Some(&created)).await;
+    let title = if current_title.is_empty()
+        || current_title == "New chat"
+        || current_title == "New session"
+    {
+        Some(goal_truncate(&text, 60))
+    } else {
+        None
+    };
+    let kickoff = goal_render(GOAL_KICKOFF, &[("objective", goal_escape(&text))]);
+    GoalCommandOutcome::Synthetic {
+        description: Some(format!("Goal: {}", goal_truncate(&text, 120))),
+        text: kickoff,
+        metadata: json!({"source": "goal", "goalID": created.id}),
+        title,
+    }
+}
+
+/// Context-hook reminder splice: insert the `<system-update>` reminder
+/// right after the first message when an active goal's objective block
+/// is not visible in any user message.
+pub async fn goal_context_reminder(
+    store: &ChatStore,
+    session_id: &str,
+    messages: &mut Vec<ChatMessage>,
+) {
+    let Some(goal) = goal_read(store, session_id).await else {
+        return;
+    };
+    if goal.status != "active" {
+        return;
+    }
+    let block = goal_objective_block(&goal.objective);
+    let present = messages.iter().any(|message| {
+        message.role == "user"
+            && message
+                .content
+                .as_deref()
+                .is_some_and(|content| content.contains(&block))
+    });
+    if present {
+        return;
+    }
+    let reminder = goal_render(
+        GOAL_REMINDER,
+        &[("objective", goal_escape(&goal.objective))],
+    );
+    // Index 0 is the system message in Stark; upstream splices at
+    // min(1, len) of the history-only list → min(2, len) here.
+    let at = 2.min(messages.len());
+    messages.insert(at, ChatMessage::user(reminder));
+}
+
+#[derive(Clone, Debug)]
+struct GoalVerdict {
+    verdict: String,
+    reason: String,
+    next_step: Option<String>,
+}
+
+fn parse_goal_verdict(text: &str) -> Option<GoalVerdict> {
+    let start = text.find('{')?;
+    let end = text.rfind('}')?;
+    if end < start {
+        return None;
+    }
+    let value: Value = serde_json::from_str(&text[start..=end]).ok()?;
+    let verdict = value.get("verdict")?.as_str()?.to_string();
+    if !matches!(
+        verdict.as_str(),
+        "done" | "continue" | "blocked" | "paused" | "wait"
+    ) {
+        return None;
+    }
+    Some(GoalVerdict {
+        verdict,
+        reason: value
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        next_step: value
+            .get("next_step")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    })
+}
+
+fn goal_same_reason(previous: Option<&str>, next: &str) -> bool {
+    let Some(previous) = previous else {
+        return false;
+    };
+    let normalize = |text: &str| {
+        text.trim()
+            .to_lowercase()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    normalize(previous) == normalize(next)
+}
+
+fn goal_used_tools(entries: &[Entry], goal: &GoalState) -> bool {
+    let block = goal_objective_block(&goal.objective);
+    let start = entries.iter().rposition(|entry| match &entry.kind {
+        EntryKind::User { text, .. } => text.contains(&block),
+        EntryKind::Synthetic { text, .. } => text.contains(&block),
+        _ => false,
+    });
+    match start {
+        None => true,
+        Some(index) => entries[index + 1..].iter().any(
+            |entry| matches!(&entry.kind, EntryKind::Assistant { calls, .. } if !calls.is_empty()),
+        ),
+    }
+}
+
+fn compacted_goals() -> &'static Mutex<HashMap<String, String>> {
+    static COMPACTED: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    COMPACTED.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// What the idle hook decided.
+pub enum IdleOutcome {
+    None,
+    Continue { input_id: String, text: String },
+    Compact,
+}
+
+/// `experimental.idle` hook (goal judge loop). Called by the run loop
+/// when it would go idle; `Compact` asks the loop to compact and
+/// re-enter (the judge then runs again on the smaller history).
+pub async fn goal_idle_hook(
+    ctx: &RunContext,
+    entries: &[Entry],
+    messages: &[ChatMessage],
+    affinity: &str,
+) -> IdleOutcome {
+    match goal_idle_inner(ctx, entries, messages, affinity).await {
+        Ok(outcome) => outcome,
+        Err(()) => {
+            pause_goal_on_stop(&ctx.store, &ctx.chat_id, "The goal stopped after an error").await;
+            IdleOutcome::None
+        }
+    }
+}
+
+async fn goal_judge(
+    ctx: &RunContext,
+    messages: &[ChatMessage],
+    affinity: &str,
+    goal: &GoalState,
+) -> Result<Option<GoalVerdict>, String> {
+    let prompt = goal_render(
+        GOAL_JUDGE,
+        &[
+            ("objective", goal_escape(&goal.objective)),
+            (
+                "background",
+                "No background shells are running.".to_string(),
+            ),
+            ("wait", String::new()),
+        ],
+    );
+    let mut judge_messages = messages.to_vec();
+    judge_messages.push(ChatMessage::user(prompt));
+    let parts = parse_model_ref(&ctx.model);
+    let info = resolve_model_info(ctx.store.harness_root(), &parts);
+    let session = ProviderSession {
+        session_id: &ctx.chat_id,
+        affinity,
+        reasoning_effort: ctx.thinking(),
+        max_tokens: None,
+        text_verbosity: verbosity_for(&info),
+    };
+    let attempt = ctx
+        .provider
+        .complete_text_for_session(&judge_messages, 0.0, session)
+        .await;
+    match attempt {
+        Ok(done) => Ok(parse_goal_verdict(&done.text).filter(|v| v.verdict != "wait")),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+async fn goal_idle_inner(
+    ctx: &RunContext,
+    entries: &[Entry],
+    messages: &[ChatMessage],
+    affinity: &str,
+) -> Result<IdleOutcome, ()> {
+    let store = &ctx.store;
+    let Some(goal) = goal_read(store, &ctx.chat_id).await else {
+        return Ok(IdleOutcome::None);
+    };
+    if goal.status != "active" {
+        return Ok(IdleOutcome::None);
+    }
+    if goal.boot != goal_boot() {
+        goal_settle(
+            store,
+            &ctx.chat_id,
+            &goal,
+            "paused",
+            "The server restarted while the goal was active",
+        )
+        .await;
+        return Ok(IdleOutcome::None);
+    }
+    if goal.rounds >= goal.max_rounds {
+        goal_settle(
+            store,
+            &ctx.chat_id,
+            &goal,
+            "paused",
+            &format!("Reached the limit of {} rounds", goal.max_rounds),
+        )
+        .await;
+        return Ok(IdleOutcome::None);
+    }
+    // Judge (one retry on an unusable verdict, like upstream).
+    let verdict = match goal_judge(ctx, messages, affinity, &goal).await {
+        Ok(Some(verdict)) => Some(verdict),
+        Ok(None) => match goal_judge(ctx, messages, affinity, &goal).await {
+            Ok(verdict) => verdict,
+            Err(error) => return judge_error_outcome(ctx, entries, &goal, error).await,
+        },
+        Err(error) => return judge_error_outcome(ctx, entries, &goal, error).await,
+    };
+    compacted_goals().lock().unwrap().remove(&ctx.chat_id);
+    let Some(verdict) = verdict else {
+        goal_settle(
+            store,
+            &ctx.chat_id,
+            &goal,
+            "paused",
+            "The goal reviewer gave no usable verdict",
+        )
+        .await;
+        return Ok(IdleOutcome::None);
+    };
+    // `/goal pause`, `clear` or a new goal may have landed while judging.
+    let Some(latest) = goal_read(store, &ctx.chat_id).await else {
+        return Ok(IdleOutcome::None);
+    };
+    if latest.id != goal.id || latest.status != "active" {
+        return Ok(IdleOutcome::None);
+    }
+    match verdict.verdict.as_str() {
+        "done" => {
+            goal_settle(store, &ctx.chat_id, &latest, "complete", &verdict.reason).await;
+            Ok(IdleOutcome::None)
+        }
+        "continue" => {
+            let stalled = goal_same_reason(latest.reason.as_deref(), &verdict.reason)
+                || !goal_used_tools(entries, &latest);
+            let stalls = if stalled {
+                latest.stalls.unwrap_or(0) + 1
+            } else {
+                0
+            };
+            if stalls >= GOAL_MAX_STALLS {
+                goal_settle(
+                    store,
+                    &ctx.chat_id,
+                    &latest,
+                    "paused",
+                    &format!("Not making progress: {}", verdict.reason),
+                )
+                .await;
+                return Ok(IdleOutcome::None);
+            }
+            let next = GoalState {
+                rounds: latest.rounds + 1,
+                stalls: Some(stalls),
+                reason: Some(verdict.reason.clone()),
+                updated_at: now_ms(),
+                ..latest.clone()
+            };
+            if !goal_replace(store, &ctx.chat_id, &latest, &next).await {
+                return Ok(IdleOutcome::None);
+            }
+            let mut feedback = vec![verdict.reason.clone()];
+            if let Some(step) = &verdict.next_step {
+                feedback.push(format!("Next step: {step}"));
+            }
+            let text = goal_render(
+                GOAL_CONTINUATION,
+                &[
+                    ("objective", goal_escape(&next.objective)),
+                    ("feedback", feedback.join("\n")),
+                ],
+            );
+            let input_id = format!("goal-{}-{}", next.id, next.rounds);
+            let admitted = store
+                .admit_input(
+                    &ctx.chat_id,
+                    &input_id,
+                    "synthetic",
+                    "steer",
+                    &text,
+                    &json!({"source": "goal", "goalID": next.id}),
+                    None,
+                )
+                .await;
+            match admitted {
+                Ok(true) => Ok(IdleOutcome::Continue { input_id, text }),
+                _ => Ok(IdleOutcome::None),
+            }
+        }
+        _ => {
+            goal_settle(store, &ctx.chat_id, &latest, "paused", &verdict.reason).await;
+            Ok(IdleOutcome::None)
+        }
+    }
+}
+
+async fn judge_error_outcome(
+    ctx: &RunContext,
+    _entries: &[Entry],
+    goal: &GoalState,
+    error: String,
+) -> Result<IdleOutcome, ()> {
+    if crate::is_context_overflow(&error) {
+        let key = format!("{}:{}", goal.id, goal.rounds);
+        let second_overflow = {
+            let mut map = compacted_goals().lock().unwrap();
+            if map.get(&ctx.chat_id) == Some(&key) {
+                map.remove(&ctx.chat_id);
+                true
+            } else {
+                map.insert(ctx.chat_id.clone(), key);
+                false
+            }
+        };
+        if second_overflow {
+            goal_settle(
+                &ctx.store,
+                &ctx.chat_id,
+                goal,
+                "paused",
+                "The goal reviewer's request is too large for the model",
+            )
+            .await;
+            return Ok(IdleOutcome::None);
+        }
+        return Ok(IdleOutcome::Compact);
+    }
+    Err(())
+}
+
+/// Fork-notice synthetic text (upstream `opencode.fork-notice`,
+/// verbatim).
+pub const FORK_NOTICE: &str = "<fork-notice>\nThis conversation is a fork of another conversation, copied up to the previous message. The original conversation keeps going on its own and may be active right now, as may other forks of it.\n- Work started before the fork belongs to the original: background subagents, background shells, schedules, and follow-ups promised there. Their results and notifications go to the original, never here, and you can't continue those subagents. Don't wait for them, redo them, or report their results as yours; if it matters, check what already happened (files, git, PRs, CI).\n- Files, repositories, branches and external services are shared with the original. Before changing something the original was working on (its uncommitted changes, branches, worktrees, PRs, deploys, messages), check its current state, and put work that diverges from it on a new branch or worktree.\n- Otherwise work normally: new tasks need no extra checks, branches or questions.\n- If it's unclear whether this fork or the original should do something, ask.\n</fork-notice>";
+
+/// Admits the fork notice as a queued synthetic (upstream
+/// `session.synthetic({id: msg_fork_notice_<id>, resume: false})`):
+/// delivery waits for the fork's next run via the inbox loop.
+/// Idempotent per fork (same input id).
+pub async fn admit_fork_notice(store: &ChatStore, fork_id: &str) {
+    let _ = store
+        .admit_input(
+            fork_id,
+            &format!("msg_fork_notice_{fork_id}"),
+            "synthetic",
+            "queue",
+            FORK_NOTICE,
+            &json!({"description": "Fork notice"}),
+            None,
+        )
+        .await;
+}
+
+// ---------------------------------------------------------------------------
+// Warming plugin (opencode.warming) — decision logic + ping loops
+
+const WARMING_DEFAULT_PROMPT: &str =
+    "This is a keep-alive request. Do not perform any work or use tools. Reply with exactly: OK";
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum WarmingDecision {
+    Off,
+    CacheOutlivesWindow,
+    InvalidInterval,
+    Warm {
+        prompt: String,
+        interval_ms: i64,
+        duration_ms: i64,
+    },
+}
+
+fn parse_duration_ms(text: &str) -> Option<i64> {
+    let trimmed = text.trim();
+    let (number, unit) = trimmed.split_at(trimmed.find(|c: char| !c.is_ascii_digit() && c != '.')?);
+    let value: f64 = number.parse().ok()?;
+    let millis = match unit {
+        "ms" => 1.0,
+        "s" => 1_000.0,
+        "m" => 60_000.0,
+        "h" => 3_600_000.0,
+        "d" => 86_400_000.0,
+        _ => return None,
+    };
+    Some((value * millis) as i64)
+}
+
+/// Pure port of upstream `decide()`: top-level `warming` setting
+/// (bool or {prompt, interval, duration}) with per-model
+/// `cache.warming` overriding timing and prompt coming only from
+/// the top level.
+pub fn warming_decide(global: Option<&Value>, info: &ModelInfoLite) -> WarmingDecision {
+    let local = info.cache_warming.as_ref().and_then(|value| {
+        if value.as_bool() == Some(true) || value.is_object() {
+            Some(value.clone())
+        } else {
+            None
+        }
+    });
+    let enabled = local.is_some()
+        || global.is_some_and(|value| value.as_bool() == Some(true) || value.is_object());
+    if !enabled {
+        return WarmingDecision::Off;
+    }
+    let pick_str = |keys: &[&str], fallback: &str| -> String {
+        for source in [local.as_ref(), global] {
+            for key in keys {
+                if let Some(text) = source.and_then(|v| v.get(*key)).and_then(Value::as_str) {
+                    return text.to_string();
+                }
+            }
+        }
+        fallback.to_string()
+    };
+    // Prompt is only set at the top level.
+    let prompt = global
+        .and_then(|value| value.get("prompt"))
+        .and_then(Value::as_str)
+        .unwrap_or(WARMING_DEFAULT_PROMPT)
+        .to_string();
+    let duration_ms = local
+        .as_ref()
+        .and_then(|v| v.get("duration"))
+        .and_then(Value::as_str)
+        .and_then(parse_duration_ms)
+        .or_else(|| {
+            global
+                .and_then(|v| v.get("duration"))
+                .and_then(Value::as_str)
+                .and_then(parse_duration_ms)
+        })
+        .filter(|ms| *ms > 0)
+        .unwrap_or(30 * 60_000);
+    let ttl_ms = info.cache_ttl.as_deref().and_then(parse_duration_ms);
+    let interval_raw = pick_str(&["interval"], "auto");
+    let auto = interval_raw == "auto";
+    let interval_ms = if auto {
+        ttl_ms.map(|ttl| ttl * 9 / 10).unwrap_or(4 * 60_000)
+    } else {
+        parse_duration_ms(&interval_raw).unwrap_or(0)
+    };
+    if auto && interval_ms >= duration_ms {
+        return WarmingDecision::CacheOutlivesWindow;
+    }
+    if interval_ms > 0 && interval_ms < duration_ms {
+        return WarmingDecision::Warm {
+            prompt,
+            interval_ms,
+            duration_ms,
+        };
+    }
+    WarmingDecision::InvalidInterval
+}
+
+fn warming_loops() -> &'static Mutex<HashMap<String, tokio::task::AbortHandle>> {
+    static LOOPS: OnceLock<Mutex<HashMap<String, tokio::task::AbortHandle>>> = OnceLock::new();
+    LOOPS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn warming_global(harness_root: &Path, workspace: &Path) -> Option<Value> {
+    let entries = stark_config::document::load_documents(harness_root, Some(workspace));
+    entries
+        .iter()
+        .rev()
+        .find_map(|entry| entry.value.get("warming").cloned())
+}
+
+/// Context-hook side of warming: (re)start the session's keep-alive
+/// loop. Never fails the request it hooks.
+pub async fn warming_on_request(ctx: &RunContext, last_user_text: Option<&str>) {
+    if ctx.depth > 0 {
+        return; // upstream skips subagent (parented) sessions
+    }
+    let parts = parse_model_ref(&ctx.model);
+    let info = resolve_model_info(ctx.store.harness_root(), &parts);
+    let global = warming_global(ctx.store.harness_root(), &ctx.workspace);
+    let WarmingDecision::Warm {
+        prompt,
+        interval_ms,
+        duration_ms,
+    } = warming_decide(global.as_ref(), &info)
+    else {
+        if let Some(handle) = warming_loops().lock().unwrap().remove(&ctx.chat_id) {
+            handle.abort();
+        }
+        return;
+    };
+    // Our own ping runs these hooks upstream; ignore a request that is
+    // itself the keep-alive prompt.
+    if last_user_text == Some(prompt.as_str()) {
+        return;
+    }
+    if let Some(handle) = warming_loops().lock().unwrap().remove(&ctx.chat_id) {
+        handle.abort();
+    }
+    let provider = ctx.provider.clone();
+    let session_id = ctx.chat_id.clone();
+    let affinity = ctx.affinity().await;
+    let thinking = ctx.thinking().map(str::to_string);
+    let verbosity = verbosity_for(&info).map(str::to_string);
+    let handle = tokio::spawn(async move {
+        let start = std::time::Instant::now();
+        let expires = start + Duration::from_millis(duration_ms.max(0) as u64);
+        let mut sent_at = start;
+        loop {
+            let due = sent_at + Duration::from_millis(interval_ms.max(0) as u64);
+            let now = std::time::Instant::now();
+            if due >= expires {
+                return;
+            }
+            if due > now {
+                tokio::time::sleep(due - now).await;
+            }
+            if std::time::Instant::now() >= expires {
+                return;
+            }
+            sent_at = std::time::Instant::now();
+            let session = ProviderSession {
+                session_id: &session_id,
+                affinity: &affinity,
+                reasoning_effort: thinking.as_deref(),
+                max_tokens: None,
+                text_verbosity: verbosity.as_deref(),
+            };
+            let messages = vec![ChatMessage::user(prompt.clone())];
+            if provider
+                .complete_text_for_session(&messages, 0.0, session)
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+    });
+    warming_loops()
+        .lock()
+        .unwrap()
+        .insert(ctx.chat_id.clone(), handle.abort_handle());
+}
+
+// ---------------------------------------------------------------------------
+// Home-memory plugin (opencode.home-memory)
+
+pub fn home_memory_enabled() -> bool {
+    stark_config::flags::enabled("home_memory")
+}
+
+pub fn home_memory_dir(harness_root: &Path) -> PathBuf {
+    harness_root.join("files")
+}
+
+pub fn home_memory_skills_dir(harness_root: &Path) -> PathBuf {
+    harness_root.join("skills")
+}
+
+pub fn ensure_home_memory_dirs(harness_root: &Path) {
+    let directory = home_memory_dir(harness_root);
+    for target in [
+        directory.join("memory").join("projects"),
+        directory.join("memory"),
+        directory.join("docs"),
+        directory.join("scripts"),
+        home_memory_skills_dir(harness_root),
+    ] {
+        let _ = std::fs::create_dir_all(&target);
+    }
+}
+
+pub fn home_memory_description(harness_root: &Path) -> String {
+    let directory = home_memory_dir(harness_root);
+    let skills = home_memory_skills_dir(harness_root);
+    let d = directory.to_string_lossy();
+    let s = skills.to_string_lossy();
+    [
+        "Your personal workspace for helping this user across all projects and sessions. It persists between conversations and nothing in it is loaded automatically, so look here before asking the user something they may have told you before, and before redoing work.".to_string(),
+        format!("- {d}/memory: what you know about the user and want to remember: preferences, people, accounts, decisions, corrections they gave you. Notes that only apply to one project go in a folder per project, {d}/memory/projects/<name>, named after the project. Rules every contributor should follow belong in the project's own AGENTS.md instead."),
+        format!("- {d}/docs: documents you write or manage for the user."),
+        format!("- {d}/scripts: reusable scripts you build for recurring tasks."),
+        format!("- {s}: skills you write for the user's recurring workflows, one per {s}/<name>/SKILL.md in the standard SKILL.md format. They load automatically as available skills across sessions."),
+        "Read, write, reorganize and delete anything in it whenever it helps. Keep files small and well named so grep finds them. Don't use it for throwaway scratch work.".to_string(),
+    ]
+    .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn optimize_rules_match_upstream_matrix() {
+        let rules = |id: &str| optimize_rules(id).len();
+        assert_eq!(rules("gpt-6.2-sol"), 1);
+        assert_eq!(rules("openai/gpt-latest"), 1);
+        assert_eq!(rules("gpt-5-codex"), 1);
+        assert_eq!(rules("claude-sonnet-4-5"), 1);
+        assert_eq!(rules("trinity-large"), 1);
+        assert_eq!(rules("muse-spark-1.3"), 1);
+        assert_eq!(rules("deepseek-v4-flash"), 0);
+        // Muse is also not gpt/claude: append rules stack on override bases.
+        let appended = apply_optimize("BASE", "claude-sonnet-4-5", &[]);
+        assert!(
+            appended.starts_with("BASE\n\n# Code comments"),
+            "{appended}"
+        );
+        let overridden = apply_optimize("BASE", "gpt-5-codex", &["shell".to_string()]);
+        assert!(
+            overridden.starts_with("You are an AI agent running in OpenCode"),
+            "{overridden}"
+        );
+        assert!(!overridden.starts_with("BASE"));
+    }
+
+    #[test]
+    fn verbosity_matrix_matches_upstream() {
+        let info = |package: &str, model_id: &str| ModelInfoLite {
+            package: Some(package.to_string()),
+            model_id: model_id.to_string(),
+            ..ModelInfoLite::default()
+        };
+        assert_eq!(
+            verbosity_for(&info("@opencode/ai/providers/openai", "gpt-5")),
+            Some("low")
+        );
+        assert_eq!(
+            verbosity_for(&info("@opencode/ai/providers/openai", "gpt-5.3-mini")),
+            Some("low")
+        );
+        assert_eq!(
+            verbosity_for(&info("@opencode/ai/providers/openai", "gpt-6-sol")),
+            Some("low")
+        );
+        assert_eq!(
+            verbosity_for(&info("@opencode/ai/providers/openai", "gpt-4o")),
+            None
+        );
+        assert_eq!(
+            verbosity_for(&info("@opencode/ai/providers/openai", "gpt-5-chat-latest")),
+            None
+        );
+        assert_eq!(
+            verbosity_for(&info("@ai-sdk/gateway", "openai/gpt-5-mini")),
+            Some("low")
+        );
+        assert_eq!(
+            verbosity_for(&info("@ai-sdk/gateway", "openai/gpt-5.7")),
+            None
+        );
+        // Model-level setting wins over the plugin default.
+        let mut set = info("@opencode/ai/providers/openai", "gpt-5");
+        set.settings_text_verbosity = Some("high".to_string());
+        assert_eq!(verbosity_for(&set), None);
+        // Unknown package: no detection.
+        assert_eq!(verbosity_for(&info("openai-compatible", "gpt-5")), None);
+    }
+
+    #[test]
+    fn goal_verdict_parse_tolerates_prose_and_fences() {
+        let v = parse_goal_verdict(
+            "Here:\n```json\n{\"verdict\":\"continue\",\"reason\":\"x\",\"next_step\":\"y\"}\n```",
+        )
+        .unwrap();
+        assert_eq!(v.verdict, "continue");
+        assert_eq!(v.next_step.as_deref(), Some("y"));
+        assert!(parse_goal_verdict("no json").is_none());
+        assert!(parse_goal_verdict("{\"verdict\":\"bogus\"}").is_none());
+    }
+
+    #[test]
+    fn goal_unquote_pairs() {
+        assert_eq!(goal_unquote("\"Ship it\""), "Ship it");
+        assert_eq!(goal_unquote("Ship it"), "Ship it");
+        assert_eq!(goal_unquote("“Ship it”"), "Ship it");
+        assert_eq!(goal_unquote("\"mismatched'"), "\"mismatched'");
+    }
+
+    #[tokio::test]
+    async fn goal_command_state_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChatStore::open(dir.path()).await.unwrap();
+        store
+            .ensure_chat("chat-g", "ws", "ws", "mock/m1", "New chat")
+            .await
+            .unwrap();
+
+        // Empty text with no goal → usage error.
+        match goal_command(&store, "chat-g", "", "New chat").await {
+            GoalCommandOutcome::Error(message) => assert!(message.starts_with("Usage:")),
+            _ => panic!("expected usage error"),
+        }
+        // Set a goal: synthetic kickoff with escaped objective + title hint.
+        match goal_command(&store, "chat-g", "\"Ship <it>\"", "New chat").await {
+            GoalCommandOutcome::Synthetic {
+                text,
+                description,
+                title,
+                metadata,
+            } => {
+                assert!(text.contains("Ship &lt;it&gt;"), "{text}");
+                assert_eq!(description.as_deref(), Some("Goal: Ship <it>"));
+                assert_eq!(title.as_deref(), Some("Ship <it>"));
+                assert_eq!(metadata["source"], "goal");
+            }
+            _ => panic!("expected synthetic kickoff"),
+        }
+        let goal = goal_read(&store, "chat-g").await.unwrap();
+        assert_eq!(goal.status, "active");
+        assert_eq!(goal.rounds, 0);
+
+        // Pause → Done; second pause errors.
+        assert!(matches!(
+            goal_command(&store, "chat-g", "pause", "t").await,
+            GoalCommandOutcome::Done
+        ));
+        match goal_command(&store, "chat-g", "pause", "t").await {
+            GoalCommandOutcome::Error(message) => {
+                assert_eq!(message, "No active goal to pause.")
+            }
+            _ => panic!("expected pause error"),
+        }
+        // Resume → active again, synthetic continuation, round budget reset.
+        match goal_command(&store, "chat-g", "resume", "t").await {
+            GoalCommandOutcome::Synthetic { text, .. } => {
+                assert!(text.contains("The user resumed the goal."), "{text}");
+                assert!(text.contains("Continue working toward the active goal."));
+            }
+            _ => panic!("expected resume synthetic"),
+        }
+        let goal = goal_read(&store, "chat-g").await.unwrap();
+        assert_eq!(goal.status, "active");
+        assert_eq!(goal.rounds, 1);
+
+        // Boot sweep: a goal from "an earlier process" pauses.
+        let stale = GoalState {
+            boot: "older-process".to_string(),
+            ..goal.clone()
+        };
+        goal_write(&store, "chat-g", Some(&stale)).await;
+        goal_boot_sweep(&store).await;
+        let goal = goal_read(&store, "chat-g").await.unwrap();
+        assert_eq!(goal.status, "paused");
+        assert_eq!(
+            goal.reason.as_deref(),
+            Some("The server restarted while the goal was active")
+        );
+
+        // Clear removes; clearing again errors.
+        assert!(matches!(
+            goal_command(&store, "chat-g", "clear", "t").await,
+            GoalCommandOutcome::Done
+        ));
+        assert!(goal_read(&store, "chat-g").await.is_none());
+        match goal_command(&store, "chat-g", "clear", "t").await {
+            GoalCommandOutcome::Error(message) => assert_eq!(message, "No goal is set."),
+            _ => panic!("expected clear error"),
+        }
+    }
+
+    #[test]
+    fn warming_decide_table() {
+        let off = warming_decide(None, &ModelInfoLite::default());
+        assert_eq!(off, WarmingDecision::Off);
+        let info = ModelInfoLite {
+            cache_ttl: Some("1h".to_string()),
+            ..ModelInfoLite::default()
+        };
+        let on = json!(true);
+        // 1h TTL at 90% = 54m ≥ 30m window → cache outlives.
+        assert_eq!(
+            warming_decide(Some(&on), &info),
+            WarmingDecision::CacheOutlivesWindow
+        );
+        let info5 = ModelInfoLite {
+            cache_ttl: Some("5m".to_string()),
+            ..ModelInfoLite::default()
+        };
+        match warming_decide(Some(&on), &info5) {
+            WarmingDecision::Warm { interval_ms, .. } => assert_eq!(interval_ms, 270_000),
+            other => panic!("expected Warm, got {other:?}"),
+        }
+        let explicit = json!({"interval": "2m", "duration": "30m"});
+        match warming_decide(Some(&explicit), &ModelInfoLite::default()) {
+            WarmingDecision::Warm { interval_ms, .. } => assert_eq!(interval_ms, 120_000),
+            other => panic!("expected Warm, got {other:?}"),
+        }
+        let invalid = json!({"interval": "45m", "duration": "30m"});
+        assert_eq!(
+            warming_decide(Some(&invalid), &ModelInfoLite::default()),
+            WarmingDecision::InvalidInterval
+        );
+    }
+}

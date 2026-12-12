@@ -935,6 +935,7 @@ async fn stream_summary(
         affinity,
         reasoning_effort: None,
         max_tokens,
+        text_verbosity: None,
     };
     let mut stream = match provider
         .stream_chat_for_session(messages, tools, 0.0, session)

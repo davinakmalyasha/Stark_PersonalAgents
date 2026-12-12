@@ -1677,6 +1677,21 @@ pub fn codemode_agents_source(guide: Option<String>) -> Vec<Source> {
     }
 }
 
+/// Home-memory reference guidance (upstream `opencode.home-memory`
+/// registers the `files` reference): the personal-workspace
+/// description, present only while the flag is enabled.
+pub fn home_memory_source(harness_root: &Path) -> Vec<Source> {
+    crate::plugins::ensure_home_memory_dirs(harness_root);
+    let description = crate::plugins::home_memory_description(harness_root);
+    vec![Source::value(
+        "core/reference-guidance",
+        Value::String(description),
+        |v| v.as_str().map(str::to_string),
+        |_, v| v.as_str().map(str::to_string),
+        |_| None,
+    )]
+}
+
 /// An empty source list slot (machines/references until those concepts
 /// exist): reads Removed so an epoch that once held values narrates removal.
 pub fn empty_source(key: &str) -> Vec<Source> {

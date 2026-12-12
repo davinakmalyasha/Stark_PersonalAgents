@@ -1313,6 +1313,28 @@ async fn main() -> anyhow::Result<()> {
             get(schedules_handler).post(create_schedule_handler),
         )
         .route(
+            "/api/experimental/automation",
+            get(automation_list_handler).post(automation_create_handler),
+        )
+        .route(
+            "/api/experimental/automation/{automation_id}",
+            get(automation_get_handler)
+                .patch(automation_update_handler)
+                .delete(automation_delete_handler),
+        )
+        .route(
+            "/api/experimental/automation/{automation_id}/pause",
+            post(automation_pause_handler),
+        )
+        .route(
+            "/api/experimental/automation/{automation_id}/resume",
+            post(automation_resume_handler),
+        )
+        .route(
+            "/api/experimental/automation/{automation_id}/run",
+            post(automation_run_handler),
+        )
+        .route(
             "/api/schedules/{schedule_id}",
             delete(delete_schedule_handler),
         )
@@ -7671,6 +7693,22 @@ async fn session_command_handler(
             Err(error) => bad_request(error).into_response(),
         };
     }
+    // /automation command (upstream automation tool plugin): the
+    // prompt template with $ARGUMENTS replaced by the trimmed input.
+    if name == "automation" {
+        let template = include_str!("command_templates/automation.txt");
+        let text = request
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let rendered = template.replace("$ARGUMENTS", text);
+        let delivery = session_delivery(&request);
+        return match admit_chat_input(&state, &session_id, None, delivery, &rendered).await {
+            Ok(_) => StatusCode::NO_CONTENT.into_response(),
+            Err(error) => bad_request(error).into_response(),
+        };
+    }
     // MCP prompt commands (`<server>:<prompt>`, sanitized — upstream
     // command plugin): required-arg validation, then prompts/get
     // rendered to a prompt delivery.
@@ -11067,6 +11105,303 @@ fn default_schedule_recurrence() -> String {
     "none".to_string()
 }
 
+// ---------------------------------------------------------------------------
+// Automation parity routes (upstream experimental automation group).
+// Stark envelope is `{data}` instead of Location.response.
+
+async fn automation_store(state: &ServerState) -> Result<ScheduleStore, (StatusCode, Json<Value>)> {
+    ScheduleStore::open(&state.harness_root).await.map_err(|error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": error.to_string()})),
+        )
+    })
+}
+
+async fn automation_create_handler(
+    State(state): State<ServerState>,
+    Json(request): Json<Value>,
+) -> Response {
+    let name = request
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if name.is_empty() {
+        return bad_request("name is required".to_string()).into_response();
+    }
+    let Some(trigger) = request.get("trigger").cloned() else {
+        return bad_request("trigger is required".to_string()).into_response();
+    };
+    if trigger.get("type").and_then(Value::as_str) == Some("event") {
+        return bad_request("event triggers require a tool call in a local session".to_string())
+            .into_response();
+    }
+    if let Err(error) = stark_store::validate_trigger(&trigger) {
+        return bad_request(error).into_response();
+    }
+    let Some(action) = request.get("action").or_else(|| request.get("do")).cloned() else {
+        return bad_request("action is required".to_string()).into_response();
+    };
+    let session_id = request
+        .get("sessionID")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let directory = request
+        .get("directory")
+        .and_then(Value::as_str)
+        .filter(|d| !d.is_empty())
+        .map(str::to_string);
+    let (workspace_path, scope, model) = if !session_id.is_empty() {
+        let chat = state.store.get_chat(&session_id).await.ok().flatten();
+        let path = chat
+            .as_ref()
+            .and_then(|c| {
+                c.get("workspacePath")
+                    .or_else(|| c.get("workspace_path"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_default();
+        let scope = chat
+            .as_ref()
+            .and_then(|c| {
+                c.get("agentKey")
+                    .or_else(|| c.get("agent_key"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "orchestrator".to_string());
+        let model = chat
+            .as_ref()
+            .and_then(|c| c.get("model").and_then(Value::as_str).map(str::to_string))
+            .unwrap_or_default();
+        (path, scope, model)
+    } else {
+        (
+            directory
+                .clone()
+                .unwrap_or_else(|| state.harness_root.to_string_lossy().to_string()),
+            "orchestrator".to_string(),
+            String::new(),
+        )
+    };
+    let workspace_path = if !workspace_path.is_empty() {
+        workspace_path
+    } else {
+        directory.unwrap_or_else(|| state.harness_root.to_string_lossy().to_string())
+    };
+    let workspace_id = stark_store::canonical_workspace_id(&workspace_path);
+    let tz = trigger
+        .get("tz")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(stark_store::resolve_local_tz);
+    let now = chrono::Utc::now();
+    let expires_at = match request.get("expires").and_then(Value::as_str) {
+        Some(raw) => match stark_store::parse_automation_time(raw, &tz, now) {
+            Some(parsed) => Some(parsed.to_rfc3339()),
+            None => return bad_request(format!("invalid `expires` time: {raw}")).into_response(),
+        },
+        None => None,
+    };
+    if let Some(timeout) = request.get("timeout").and_then(Value::as_str)
+        && stark_store::parse_duration_ms(timeout).is_none_or(|ms| ms <= 0)
+    {
+        return bad_request(format!("invalid `timeout` duration: {timeout}")).into_response();
+    }
+    let prompt = action
+        .get("prompt")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let record = ScheduleRecord {
+        chat_id: session_id,
+        workspace_id,
+        workspace_path,
+        scope,
+        model,
+        name: name.to_string(),
+        prompt,
+        tz,
+        expires_at,
+        timeout: request
+            .get("timeout")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        state_json: request.get("state").map(|state| state.to_string()),
+        ..Default::default()
+    };
+    let store = match automation_store(&state).await {
+        Ok(store) => store,
+        Err(error) => return error.into_response(),
+    };
+    match store.create_automation(record, &trigger, &action).await {
+        Ok(created) => Json(json!({"data": schedule_json(&created)})).into_response(),
+        Err(error) => bad_request(error.to_string()).into_response(),
+    }
+}
+
+async fn automation_list_handler(
+    State(state): State<ServerState>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let store = match automation_store(&state).await {
+        Ok(store) => store,
+        Err(error) => return error.into_response(),
+    };
+    let directory = query
+        .get("directory")
+        .map(|d| stark_store::canonical_workspace_id(d));
+    let records = store
+        .list_workspace(directory.as_deref().unwrap_or(""))
+        .await;
+    match records {
+        Ok(records) => Json(json!({
+            "data": records.iter().map(schedule_json).collect::<Vec<_>>()
+        }))
+        .into_response(),
+        Err(error) => bad_request(error.to_string()).into_response(),
+    }
+}
+
+async fn automation_get_handler(
+    State(state): State<ServerState>,
+    Path(id): Path<String>,
+) -> Response {
+    let store = match automation_store(&state).await {
+        Ok(store) => store,
+        Err(error) => return error.into_response(),
+    };
+    match store.get(&id).await {
+        Ok(Some(record)) => Json(json!({"data": schedule_json(&record)})).into_response(),
+        Ok(None) => not_found(format!("automation not found: {id}")).into_response(),
+        Err(error) => bad_request(error.to_string()).into_response(),
+    }
+}
+
+async fn automation_update_handler(
+    State(state): State<ServerState>,
+    Path(id): Path<String>,
+    Json(request): Json<Value>,
+) -> Response {
+    if request
+        .get("trigger")
+        .and_then(|t| t.get("type"))
+        .and_then(Value::as_str)
+        == Some("event")
+    {
+        return bad_request("event triggers require a tool call in a local session".to_string())
+            .into_response();
+    }
+    let store = match automation_store(&state).await {
+        Ok(store) => store,
+        Err(error) => return error.into_response(),
+    };
+    let existing = match store.get(&id).await {
+        Ok(Some(record)) => record,
+        Ok(None) => return not_found(format!("automation not found: {id}")).into_response(),
+        Err(error) => return bad_request(error.to_string()).into_response(),
+    };
+    let tz = existing.tz_name();
+    let now = chrono::Utc::now();
+    let expires: Option<Option<String>> = match request.get("expires") {
+        Some(Value::Bool(false)) => Some(None),
+        Some(Value::String(raw)) => match stark_store::parse_automation_time(raw, &tz, now) {
+            Some(parsed) => Some(Some(parsed.to_rfc3339())),
+            None => return bad_request(format!("invalid `expires` time: {raw}")).into_response(),
+        },
+        _ => None,
+    };
+    let timeout: Option<Option<String>> = match request.get("timeout") {
+        Some(Value::Bool(false)) => Some(None),
+        Some(Value::String(raw)) => Some(Some(raw.clone())),
+        _ => None,
+    };
+    let state_json: Option<Option<String>> =
+        request.get("state").map(|state| Some(state.to_string()));
+    match store
+        .update(
+            &id,
+            request.get("name").and_then(Value::as_str),
+            request.get("trigger"),
+            request.get("action").or_else(|| request.get("do")),
+            expires,
+            timeout,
+            state_json,
+            request
+                .as_object()
+                .is_some_and(|o| o.contains_key("expires")),
+        )
+        .await
+    {
+        Ok(Some(record)) => Json(json!({"data": schedule_json(&record)})).into_response(),
+        Ok(None) => not_found(format!("automation not found: {id}")).into_response(),
+        Err(error) => bad_request(error.to_string()).into_response(),
+    }
+}
+
+async fn automation_delete_handler(
+    State(state): State<ServerState>,
+    Path(id): Path<String>,
+) -> Response {
+    let store = match automation_store(&state).await {
+        Ok(store) => store,
+        Err(error) => return error.into_response(),
+    };
+    match store.remove(&id).await {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => not_found(format!("automation not found: {id}")).into_response(),
+        Err(error) => bad_request(error.to_string()).into_response(),
+    }
+}
+
+async fn automation_pause_handler(
+    State(state): State<ServerState>,
+    Path(id): Path<String>,
+) -> Response {
+    let store = match automation_store(&state).await {
+        Ok(store) => store,
+        Err(error) => return error.into_response(),
+    };
+    match store.pause(&id).await {
+        Ok(Some(record)) => Json(json!({"data": schedule_json(&record)})).into_response(),
+        Ok(None) => not_found(format!("automation not found: {id}")).into_response(),
+        Err(error) => bad_request(error.to_string()).into_response(),
+    }
+}
+
+async fn automation_resume_handler(
+    State(state): State<ServerState>,
+    Path(id): Path<String>,
+) -> Response {
+    let store = match automation_store(&state).await {
+        Ok(store) => store,
+        Err(error) => return error.into_response(),
+    };
+    match store.resume(&id).await {
+        Ok(Some(record)) => Json(json!({"data": schedule_json(&record)})).into_response(),
+        Ok(None) => not_found(format!("automation not found: {id}")).into_response(),
+        Err(error) => bad_request(error.to_string()).into_response(),
+    }
+}
+
+async fn automation_run_handler(
+    State(state): State<ServerState>,
+    Path(id): Path<String>,
+) -> Response {
+    let store = match automation_store(&state).await {
+        Ok(store) => store,
+        Err(error) => return error.into_response(),
+    };
+    match store.run_now(&id).await {
+        Ok(Some(record)) => Json(json!({"data": schedule_json(&record)})).into_response(),
+        Ok(None) => not_found(format!("automation not found: {id}")).into_response(),
+        Err(error) => bad_request(error.to_string()).into_response(),
+    }
+}
+
 async fn schedules_handler(
     State(state): State<ServerState>,
     Query(query): Query<ScheduleQuery>,
@@ -11191,6 +11526,7 @@ async fn create_schedule_handler(
         next_run_at: at.to_rfc3339(),
         recurrence,
         status: "scheduled".to_string(),
+        ..Default::default()
     };
     let store = ScheduleStore::open(&state.harness_root)
         .await
@@ -15219,6 +15555,84 @@ mod tests {
         assert_eq!(removed.status(), StatusCode::NO_CONTENT);
         let removed_again = credential_remove_handler(State(state.clone()), Path(second_id)).await;
         assert_eq!(removed_again.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn automation_routes_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
+
+        // Create via the parity route (every 1 hour prompt).
+        let created = automation_create_handler(
+            State(state.clone()),
+            Json(json!({
+                "name": "hourly check",
+                "trigger": {"type": "every", "every": "1 hour", "tz": "UTC"},
+                "action": {"type": "prompt", "prompt": "check the thing"},
+            })),
+        )
+        .await;
+        assert_eq!(created.status(), StatusCode::OK, "{created:?}");
+        let body = axum::body::to_bytes(created.into_body(), 1024 * 1024).await.unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let id = value["data"]["id"].as_str().unwrap().to_string();
+        assert!(id.starts_with("aut_"), "{id}");
+        assert_eq!(value["data"]["status"], "active");
+        assert_eq!(value["data"]["trigger"]["type"], "every");
+
+        // Event triggers are refused over HTTP.
+        let refused = automation_create_handler(
+            State(state.clone()),
+            Json(json!({
+                "name": "evt",
+                "trigger": {"type": "event", "server": "s", "event": "e"},
+                "action": {"type": "prompt", "prompt": "x"},
+            })),
+        )
+        .await;
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+
+        // List + get.
+        let listed = automation_list_handler(
+            State(state.clone()),
+            Query(std::collections::HashMap::new()),
+        )
+        .await;
+        let body = axum::body::to_bytes(listed.into_body(), 1024 * 1024).await.unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["data"].as_array().unwrap().len(), 1);
+
+        // Pause → paused; resume → active; run stamps retry_at.
+        let paused = automation_pause_handler(State(state.clone()), Path(id.clone())).await;
+        assert_eq!(paused.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(paused.into_body(), 1024 * 1024).await.unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["data"]["status"], "paused");
+
+        let resumed = automation_resume_handler(State(state.clone()), Path(id.clone())).await;
+        assert_eq!(resumed.status(), StatusCode::OK);
+        let ran = automation_run_handler(State(state.clone()), Path(id.clone())).await;
+        assert_eq!(ran.status(), StatusCode::OK);
+
+        // Update trigger to 30 minutes.
+        let updated = automation_update_handler(
+            State(state.clone()),
+            Path(id.clone()),
+            Json(json!({"trigger": {"type": "every", "every": "30 minutes", "tz": "UTC"}})),
+        )
+        .await;
+        assert_eq!(updated.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(updated.into_body(), 1024 * 1024).await.unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["data"]["trigger"]["every"], "30 minutes");
+
+        // Delete removes for good.
+        let deleted = automation_delete_handler(State(state.clone()), Path(id.clone())).await;
+        assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+        let gone = automation_get_handler(State(state.clone()), Path(id.clone())).await;
+        assert_eq!(gone.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

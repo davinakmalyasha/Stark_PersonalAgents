@@ -507,6 +507,28 @@ id; Stark subscribes the per-chat SSE stream by chat id (also
 announced as `stream_id` on `server.connected`), with space
 events delivered on that chat's event feed.
 
+## Automations
+
+`/api/experimental/automation` mirrors upstream: create (prompt /
+code / shell actions; `at`/`every`/`cron` triggers with IANA tz;
+event triggers refused over HTTP), list/get,`PATCH` update
+(`expires`/`timeout: false` clears), pause/resume/run-now, delete.
+The `schedule` tool keeps Stark's name with extended actions
+(create legacy `at`+`recurrence` or upstream `trigger`+`do`,
+get/update/pause/resume/run/delete) and `/automation` slash
+command dispatches the upstream template. Runner semantics:
+phase-kept `every` (missed slots skipped), cron fall-back dedup,
+expiry settles `expired`, ≥60s late marks `late`, identical
+pending prompt coalesces to `skipped`, failed prompt retries in
+5m, shell runs capture output with timeout stop, code runs
+receive `{state, now, runs, args}` input and may persist state /
+stop (`done`) / hand off one `send` (steer creator or spawn a
+subagent child `ses_aut_<id>_<run>`); settlement is
+run-count-guarded so mid-run updates win. Divergences: no
+creation-time AST tool authorization for code actions (runtime
+catalog ACL enforces scope), no leader election (single process),
+event triggers deferred.
+
 ## Plugin RPC
 
 `POST /api/rpc/{rpcID}/{method}` with body `{input}` dispatches to

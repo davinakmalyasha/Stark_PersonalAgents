@@ -1,8 +1,161 @@
-use serde_json::Value;
-use stark_store::{ScheduleRecord, ScheduleStore, parse_schedule_time};
+//! The `schedule` tool — Stark's automation surface. Legacy actions
+//! (`create` with `at`/`recurrence`, `list`, `cancel`) keep working;
+//! `create` also accepts the upstream automation shape
+//! (`trigger` + `do` action), and `get|update|pause|resume|run|delete`
+//! mirror the upstream automation tools scoped to this session's
+//! workspace.
+//!
+//! DIVERGES FROM vendor/opencode (packages/core/src/tool/plugin/
+//! automation.ts): upstream registers an `automation` namespace of
+//! separate tools (create/update/list/pause/resume/delete); Stark
+//! keeps its single `schedule` tool with an `action` discriminator
+//! and the inner automation action under `do` (the outer `action`
+//! key is the verb).
+
+use serde_json::{Value, json};
+use stark_store::{
+    ScheduleRecord, ScheduleStore, parse_automation_time, parse_duration_ms, parse_schedule_time,
+    validate_trigger,
+};
 use stark_tools::ToolOutcome;
 
 use crate::RunContext;
+
+#[allow(clippy::result_large_err)]
+async fn store_open(ctx: &RunContext) -> Result<ScheduleStore, ToolOutcome> {
+    ScheduleStore::open(ctx.store.harness_root())
+        .await
+        .map_err(|error| ToolOutcome::err(format!("Error: {error}")))
+}
+
+fn record_view(record: &ScheduleRecord) -> String {
+    let info = stark_store::schedule_json(record);
+    format!(
+        "- {} · {} · {} · {} · next={}",
+        record.id,
+        record.name,
+        info["status"].as_str().unwrap_or("active"),
+        record.trigger()["type"].as_str().unwrap_or("at"),
+        if record.next_run_at.is_empty() {
+            "—".to_string()
+        } else {
+            record.next_run_at.clone()
+        }
+    )
+}
+
+fn validate_action(action: &Value, session_id: &str) -> Result<Value, String> {
+    let Some(object) = action.as_object() else {
+        return Err("action must be an object".to_string());
+    };
+    let kind = object.get("type").and_then(Value::as_str).unwrap_or("");
+    match kind {
+        "prompt" => {
+            let prompt = object.get("prompt").and_then(Value::as_str).unwrap_or("");
+            if prompt.trim().is_empty() {
+                return Err("prompt action requires non-empty `prompt`".to_string());
+            }
+            let mut out = object.clone();
+            if !out.contains_key("to") {
+                out.insert("to".to_string(), json!({"session": session_id}));
+            }
+            Ok(Value::Object(out))
+        }
+        "code" => {
+            let code = object.get("code").and_then(Value::as_str).unwrap_or("");
+            if code.trim().is_empty() {
+                return Err("code action requires non-empty `code`".to_string());
+            }
+            Ok(action.clone())
+        }
+        "shell" => {
+            let command = object.get("command").and_then(Value::as_str).unwrap_or("");
+            if command.trim().is_empty() {
+                return Err("shell action requires non-empty `command`".to_string());
+            }
+            Ok(action.clone())
+        }
+        other => Err(format!("unknown action type: {other}")),
+    }
+}
+
+async fn create_automation(ctx: &RunContext, store: &ScheduleStore, args: &Value) -> ToolOutcome {
+    let name = args
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if name.is_empty() {
+        return ToolOutcome::err("Error: name is required to create an automation.");
+    }
+    let Some(trigger) = args.get("trigger").cloned() else {
+        return ToolOutcome::err("Error: trigger is required to create an automation.");
+    };
+    if let Err(error) = validate_trigger(&trigger) {
+        return ToolOutcome::err(format!("Error: {error}"));
+    }
+    let Some(raw_action) = args.get("do").cloned() else {
+        return ToolOutcome::err("Error: `do` action is required to create an automation.");
+    };
+    let action = match validate_action(&raw_action, &ctx.chat_id) {
+        Ok(action) => action,
+        Err(error) => return ToolOutcome::err(format!("Error: {error}")),
+    };
+    let tz = trigger
+        .get("tz")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(stark_store::resolve_local_tz);
+    let now = chrono::Utc::now();
+    let expires_at = match args.get("expires").and_then(Value::as_str) {
+        Some(raw) => match parse_automation_time(raw, &tz, now) {
+            Some(parsed) => Some(parsed.to_rfc3339()),
+            None => return ToolOutcome::err(format!("Error: invalid `expires` time: {raw}")),
+        },
+        None => None,
+    };
+    if let Some(timeout) = args.get("timeout").and_then(Value::as_str)
+        && parse_duration_ms(timeout).is_none_or(|ms| ms <= 0)
+    {
+        return ToolOutcome::err(format!("Error: invalid `timeout` duration: {timeout}"));
+    }
+    let state_json = args.get("state").map(|state| state.to_string());
+    let prompt = action
+        .get("prompt")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let record = ScheduleRecord {
+        chat_id: ctx.chat_id.clone(),
+        workspace_id: ctx.workspace_id.clone(),
+        workspace_path: ctx.workspace.to_string_lossy().to_string(),
+        scope: ctx.scope.clone(),
+        role: ctx.role.clone(),
+        model: ctx.model.clone(),
+        temperature: ctx.temperature,
+        name,
+        prompt,
+        tz,
+        expires_at,
+        timeout: args
+            .get("timeout")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        state_json,
+        ..Default::default()
+    };
+    match store.create_automation(record, &trigger, &action).await {
+        Ok(record) => ToolOutcome::ok(format!(
+            "[OK] Created automation '{}' ({}) next={} id={}",
+            record.name,
+            record.trigger()["type"].as_str().unwrap_or(""),
+            record.next_run_at,
+            record.id
+        )),
+        Err(error) => ToolOutcome::err(format!("Error: {error}")),
+    }
+}
 
 pub(crate) async fn schedule(ctx: &RunContext, args: &Value) -> ToolOutcome {
     let action = args
@@ -11,12 +164,15 @@ pub(crate) async fn schedule(ctx: &RunContext, args: &Value) -> ToolOutcome {
         .unwrap_or("create")
         .trim()
         .to_lowercase();
-    let store = match ScheduleStore::open(ctx.store.harness_root()).await {
+    let store = match store_open(ctx).await {
         Ok(store) => store,
-        Err(error) => return ToolOutcome::err(format!("Error: {error}")),
+        Err(outcome) => return outcome,
     };
     match action.as_str() {
         "create" => {
+            if args.get("trigger").is_some() {
+                return create_automation(ctx, &store, args).await;
+            }
             let name = args
                 .get("name")
                 .and_then(Value::as_str)
@@ -38,7 +194,6 @@ pub(crate) async fn schedule(ctx: &RunContext, args: &Value) -> ToolOutcome {
                 .trim()
                 .to_lowercase();
             let record = ScheduleRecord {
-                id: String::new(),
                 chat_id: ctx.chat_id.clone(),
                 workspace_id: ctx.workspace_id.clone(),
                 workspace_path: ctx.workspace.to_string_lossy().to_string(),
@@ -51,6 +206,7 @@ pub(crate) async fn schedule(ctx: &RunContext, args: &Value) -> ToolOutcome {
                 next_run_at: at.to_rfc3339(),
                 recurrence,
                 status: "scheduled".to_string(),
+                ..Default::default()
             };
             match store.create(record).await {
                 Ok(record) => ToolOutcome::ok(format!(
@@ -60,24 +216,20 @@ pub(crate) async fn schedule(ctx: &RunContext, args: &Value) -> ToolOutcome {
                 Err(error) => ToolOutcome::err(format!("Error: {error}")),
             }
         }
-        "list" => match store.list(&ctx.chat_id).await {
-            Ok(records) if records.is_empty() => ToolOutcome::ok("No schedules."),
+        "list" => match store.list_workspace(&ctx.workspace_id).await {
+            Ok(records) if records.is_empty() => ToolOutcome::ok("No automations."),
             Ok(records) => {
-                let lines = records
-                    .iter()
-                    .map(|record| {
-                        format!(
-                            "- {} · {} · {} · {}",
-                            record.id, record.name, record.next_run_at, record.recurrence
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                ToolOutcome::ok(format!("[SCHEDULES]\n{}", lines.join("\n")))
+                let lines = records.iter().map(record_view).collect::<Vec<_>>();
+                ToolOutcome::ok(format!("[AUTOMATIONS]\n{}", lines.join("\n")))
             }
             Err(error) => ToolOutcome::err(format!("Error: {error}")),
         },
         "cancel" => {
-            let Some(schedule_id) = args.get("schedule_id").and_then(Value::as_str) else {
+            let Some(schedule_id) = args
+                .get("schedule_id")
+                .or_else(|| args.get("id"))
+                .and_then(Value::as_str)
+            else {
                 return ToolOutcome::err("Error: schedule_id is required to cancel.");
             };
             match store.cancel(schedule_id).await {
@@ -86,8 +238,139 @@ pub(crate) async fn schedule(ctx: &RunContext, args: &Value) -> ToolOutcome {
                 Err(error) => ToolOutcome::err(format!("Error: {error}")),
             }
         }
+        "get" => {
+            let Some(id) = args.get("id").and_then(Value::as_str) else {
+                return ToolOutcome::err("Error: id is required.");
+            };
+            match store.get(id).await {
+                Ok(Some(record)) => ToolOutcome::ok(
+                    serde_json::to_string_pretty(&stark_store::schedule_json(&record))
+                        .unwrap_or_default(),
+                ),
+                Ok(None) => ToolOutcome::err(format!("Error: unknown automation '{id}'.")),
+                Err(error) => ToolOutcome::err(format!("Error: {error}")),
+            }
+        }
+        "pause" => {
+            let Some(id) = args.get("id").and_then(Value::as_str) else {
+                return ToolOutcome::err("Error: id is required.");
+            };
+            match store.pause(id).await {
+                Ok(Some(record)) => {
+                    ToolOutcome::ok(format!("[OK] Paused {} ({}).", record.id, record.name))
+                }
+                Ok(None) => ToolOutcome::err(format!("Error: unknown automation '{id}'.")),
+                Err(error) => ToolOutcome::err(format!("Error: {error}")),
+            }
+        }
+        "resume" => {
+            let Some(id) = args.get("id").and_then(Value::as_str) else {
+                return ToolOutcome::err("Error: id is required.");
+            };
+            match store.resume(id).await {
+                Ok(Some(record)) => ToolOutcome::ok(format!(
+                    "[OK] Resumed {} ({}), next={}.",
+                    record.id, record.name, record.next_run_at
+                )),
+                Ok(None) => ToolOutcome::err(format!("Error: unknown automation '{id}'.")),
+                Err(error) => ToolOutcome::err(format!("Error: {error}")),
+            }
+        }
+        "run" => {
+            let Some(id) = args.get("id").and_then(Value::as_str) else {
+                return ToolOutcome::err("Error: id is required.");
+            };
+            match store.run_now(id).await {
+                Ok(Some(_)) => ToolOutcome::ok(format!(
+                    "[OK] {id} will run now; the schedule itself does not advance."
+                )),
+                Ok(None) => ToolOutcome::err(format!("Error: unknown automation '{id}'.")),
+                Err(error) => ToolOutcome::err(format!("Error: {error}")),
+            }
+        }
+        "update" => {
+            let Some(id) = args.get("id").and_then(Value::as_str) else {
+                return ToolOutcome::err("Error: id is required.");
+            };
+            let name = args.get("name").and_then(Value::as_str);
+            let trigger = args.get("trigger");
+            if let Some(trigger) = trigger
+                && let Err(error) = validate_trigger(trigger)
+            {
+                return ToolOutcome::err(format!("Error: {error}"));
+            }
+            let action = match args.get("do") {
+                Some(raw) => match validate_action(raw, &ctx.chat_id) {
+                    Ok(action) => Some(action),
+                    Err(error) => return ToolOutcome::err(format!("Error: {error}")),
+                },
+                None => None,
+            };
+            let now = chrono::Utc::now();
+            let existing = match store.get(id).await {
+                Ok(Some(record)) => record,
+                Ok(None) => return ToolOutcome::err(format!("Error: unknown automation '{id}'.")),
+                Err(error) => return ToolOutcome::err(format!("Error: {error}")),
+            };
+            let tz = existing.tz_name();
+            let expires: Option<Option<String>> = match args.get("expires") {
+                Some(Value::Bool(false)) => Some(None),
+                Some(Value::String(raw)) => match parse_automation_time(raw, &tz, now) {
+                    Some(parsed) => Some(Some(parsed.to_rfc3339())),
+                    None => {
+                        return ToolOutcome::err(format!("Error: invalid `expires` time: {raw}"));
+                    }
+                },
+                _ => None,
+            };
+            let timeout: Option<Option<String>> = match args.get("timeout") {
+                Some(Value::Bool(false)) => Some(None),
+                Some(Value::String(raw)) => {
+                    if parse_duration_ms(raw).is_none_or(|ms| ms <= 0) {
+                        return ToolOutcome::err(format!(
+                            "Error: invalid `timeout` duration: {raw}"
+                        ));
+                    }
+                    Some(Some(raw.clone()))
+                }
+                _ => None,
+            };
+            let state_json: Option<Option<String>> =
+                args.get("state").map(|state| Some(state.to_string()));
+            let has_expiry_field = args.as_object().is_some_and(|o| o.contains_key("expires"));
+            match store
+                .update(
+                    id,
+                    name,
+                    trigger,
+                    action.as_ref(),
+                    expires.clone(),
+                    timeout.clone(),
+                    state_json.clone(),
+                    has_expiry_field,
+                )
+                .await
+            {
+                Ok(Some(record)) => ToolOutcome::ok(format!(
+                    "[OK] Updated {} ({}), next={}.",
+                    record.id, record.name, record.next_run_at
+                )),
+                Ok(None) => ToolOutcome::err(format!("Error: unknown automation '{id}'.")),
+                Err(error) => ToolOutcome::err(format!("Error: {error}")),
+            }
+        }
+        "delete" => {
+            let Some(id) = args.get("id").and_then(Value::as_str) else {
+                return ToolOutcome::err("Error: id is required.");
+            };
+            match store.remove(id).await {
+                Ok(true) => ToolOutcome::ok(format!("Deleted automation {id}.")),
+                Ok(false) => ToolOutcome::err(format!("Error: unknown automation '{id}'.")),
+                Err(error) => ToolOutcome::err(format!("Error: {error}")),
+            }
+        }
         other => ToolOutcome::err(format!(
-            "Error: unknown action '{other}' (create|list|cancel)."
+            "Error: unknown action '{other}' (create|list|cancel|get|update|pause|resume|run|delete)."
         )),
     }
 }

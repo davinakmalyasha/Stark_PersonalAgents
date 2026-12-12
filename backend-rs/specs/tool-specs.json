@@ -1486,7 +1486,7 @@
     },
     {
       "name": "schedule",
-      "description": "Create a time-triggered wake for THIS orchestrator chat. When due, it appends a scheduled message and wakes the orchestrator even if the user has not spoken. Use for one-off alarms ('check the agents at 3pm') and recurring checks. This is the only way to create a schedule; there is no manual task UI.",
+      "description": "Schedule recurring or one-off jobs (cron jobs, timers, reminders) for this chat. Legacy create uses at+prompt+recurrence; the automation form uses trigger ({type:at|every|cron, tz?}) and do ({type:prompt, prompt, to?} | {type:code, code, args?} | {type:shell, command}). Actions: create|list|cancel|get|update|pause|resume|run|delete. When due it wakes the target session even if the user has not spoken.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -1495,7 +1495,13 @@
             "enum": [
               "create",
               "list",
-              "cancel"
+              "cancel",
+              "get",
+              "update",
+              "pause",
+              "resume",
+              "run",
+              "delete"
             ],
             "default": "create"
           },
@@ -1518,13 +1524,37 @@
           "schedule_id": {
             "type": "string",
             "description": "For cancel."
+          },
+          "id": {
+            "type": "string",
+            "description": "Automation id (get/update/pause/resume/run/delete)."
+          },
+          "trigger": {
+            "type": "object",
+            "description": "{type:\"at\",at,tz?} | {type:\"every\",every,tz?} | {type:\"cron\",cron,tz?} | {type:\"event\",server,event,args?}"
+          },
+          "do": {
+            "type": "object",
+            "description": "{type:\"prompt\",prompt,to?} | {type:\"code\",code,args?} | {type:\"shell\",command}"
+          },
+          "expires": {
+            "type": "string",
+            "description": "When it stops for good: instant, wall-clock in tz, \"in 8 hours\", or false (update only) to remove."
+          },
+          "timeout": {
+            "type": "string",
+            "description": "Max run duration for code/shell, like \"10 minutes\", or false (update only) to remove."
+          },
+          "state": {
+            "type": "string",
+            "description": "Initial/replacement JSON state for code actions (JSON text), or null (update) to reset."
           }
         },
         "required": []
       },
       "exposed": true,
       "required": [],
-      "doc": "schedule(action?, name?, at?, prompt?, recurrence?, schedule_id?) — Create/list/cancel a time-triggered wake for this orchestrator chat. When due it appends a scheduled message and wakes the orchestrator. recurrence: none|daily|weekly|monthly|interval-<minutes>. No manual task UI."
+      "doc": "schedule(action?, name?, at?, prompt?, recurrence?, trigger?, do?, expires?, timeout?, state?, id?, schedule_id?) — Create/list/cancel/get/update/pause/resume/run/delete automations for this chat."
     },
     {
       "name": "give_note",

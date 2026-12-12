@@ -1288,7 +1288,10 @@ fn shape_blob(data: &str, mime: &str, label: &str, media_dir: &Path) -> String {
     use sha2::Digest as _;
     let digest = sha2::Sha256::digest(&bytes);
     let ext = mime_extension(&essence);
-    let hex: String = digest[..8].iter().map(|byte| format!("{byte:02x}")).collect();
+    let hex: String = digest[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     let name = format!("{hex}.{ext}");
     if let Err(error) = std::fs::create_dir_all(media_dir)
         .and_then(|()| std::fs::write(media_dir.join(&name), &bytes))

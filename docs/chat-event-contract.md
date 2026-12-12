@@ -631,9 +631,11 @@ and on process restart; state also readable via the `opencode.goal`
 RPC `get` — every write publishes `rpc.opencode.goal.changed`
 `{sessionID, goal}` on the session's event stream), warming (decision port; per-session
 keep-alive loops restarted on each request), home-memory
-(flag-gated reference source + workspace dirs; hourly maintenance
-spawn lands with the schedules migration), fork-notice (queued
-synthetic on session fork).
+(flag-gated reference source + workspace dirs; hourly tick runs
+daily maintenance: root conversations since the watermark are
+transcribed (upstream cut/limit rules) into an admitted
+maintenance-session prompt, watermark advancing only on
+acceptance), fork-notice (queued synthetic on session fork).
 
 Documented divergences: no external JS plugin loading yet (Phase
 11); goal judge sees no background-shell list so `wait` is never

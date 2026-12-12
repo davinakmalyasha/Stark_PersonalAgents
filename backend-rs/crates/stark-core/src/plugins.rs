@@ -24,9 +24,9 @@
 //! - Warming pings are single-message generations (no session
 //!   context) and the cache-miss stop is skipped: Stark's usage
 //!   carries cache reads (`cached_tokens`) but no cache-write count.
-//! - Home-memory maintenance computes and admits its prompt; the
-//!   autonomous hourly spawn lands with the schedules migration
-//!   (the maintenance chat's inbox delivery reuses the queue path).
+//! - Home-memory maintenance chats are identified by title + state
+//!   ids (Stark chats have no metadata/archive column); prompts are
+//!   admitted to the inbox queue and run via the inbox loop.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -1403,6 +1403,277 @@ pub fn ensure_home_memory_dirs(harness_root: &Path) {
     }
 }
 
+const HOME_MEMORY_PLUGIN_ID: &str = "opencode.home-memory";
+const HOME_MEMORY_STATE_KEY: &str = "state/global";
+const HOME_MEMORY_DAY_MS: i64 = 24 * 60 * 60 * 1000;
+const HOME_MEMORY_MESSAGE_LIMIT: usize = 4_000;
+const HOME_MEMORY_MESSAGE_HEAD: usize = 1_500;
+const HOME_MEMORY_MESSAGE_TAIL: usize = 2_500;
+const HOME_MEMORY_SESSION_LIMIT: usize = 40_000;
+const HOME_MEMORY_TOTAL_LIMIT: usize = 200_000;
+
+pub fn home_memory_cut(text: &str) -> String {
+    if text.chars().count() <= HOME_MEMORY_MESSAGE_LIMIT {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(HOME_MEMORY_MESSAGE_HEAD).collect();
+    let tail: String = text
+        .chars()
+        .rev()
+        .take(HOME_MEMORY_MESSAGE_TAIL)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    format!("{head}\n[cut]\n{tail}")
+}
+
+fn home_memory_transcript(title: &str, directory: &str, messages: &[(String, String)]) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for (role, content) in messages {
+        match role.as_str() {
+            "user" => lines.push(format!("user: {}", home_memory_cut(content))),
+            "assistant" => {
+                let text = content.trim();
+                if !text.is_empty() {
+                    lines.push(format!("assistant: {}", home_memory_cut(text)));
+                }
+            }
+            _ => {}
+        }
+    }
+    if !lines.iter().any(|line| line.starts_with("user: ")) {
+        return String::new();
+    }
+    let body = lines.join("\n");
+    let body = if body.chars().count() > HOME_MEMORY_SESSION_LIMIT {
+        body.chars()
+            .rev()
+            .take(HOME_MEMORY_SESSION_LIMIT)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect()
+    } else {
+        body
+    };
+    format!(
+        "<conversation title=\"{}\" directory=\"{}\">\n{body}\n</conversation>",
+        title.replace('"', "'"),
+        directory.replace('"', "'")
+    )
+}
+
+fn home_memory_maintenance_prompt(harness_root: &Path, transcripts: &str) -> String {
+    let directory = home_memory_dir(harness_root);
+    let skills = home_memory_skills_dir(harness_root);
+    format!(
+        "Daily maintenance of your personal workspace. Nobody is watching; don't ask questions.\n\nYour personal workspace is {}, with memory/ (including memory/projects/<name>/ for notes that only apply to one project), docs/ and scripts/ folders, plus the skills you wrote for the user in {}, one per <name>/SKILL.md, which load automatically. Below are the conversations the user had since the last run (user and assistant text only, long messages cut).\n\n1. Pick up anything worth remembering that isn't saved yet: preferences, facts about the user and the people and things in their life, decisions, corrections, recurring tasks. Put details that only apply to one project in memory/projects/<name>/, a folder named after the project; each conversation's directory tells you which project it came from. Skip one-off details and anything already saved.\n2. Update what changed and delete what's stale or wrong.\n3. Reorganize: merge duplicates, split files that grew too big, rename unclear files, keep the layout easy to grep.\n4. Keep skills accurate and working: fix steps, paths and commands that changed, and turn recurring workflows into skills.\n\nWork only inside {} and {}. Finish with a short summary of what you added, changed and removed.\n\n<conversations>\n{transcripts}\n</conversations>",
+        directory.display(),
+        skills.display(),
+        directory.display(),
+        skills.display(),
+    )
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct HomeMemoryState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending: Option<String>,
+    last: i64,
+}
+
+/// One daily-maintenance tick (upstream `runMaintenance`): first run
+/// only marks the watermark; later runs collect root conversations
+/// since the watermark into a maintenance session prompt, advancing
+/// the watermark only after the prompt is admitted. Returns whether
+/// a maintenance prompt was admitted. The caller (server) ticks
+/// hourly; the daily gate lives in the state.
+pub async fn run_home_memory_maintenance(
+    store: &ChatStore,
+    harness_root: &Path,
+) -> Result<bool, String> {
+    if !home_memory_enabled() {
+        return Ok(false);
+    }
+    ensure_home_memory_dirs(harness_root);
+    let now = now_ms();
+    let state: Option<HomeMemoryState> = store
+        .plugin_kv_get(HOME_MEMORY_PLUGIN_ID, HOME_MEMORY_STATE_KEY)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|value| serde_json::from_value(value).ok());
+    let Some(state) = state else {
+        let _ = store
+            .plugin_kv_set(
+                HOME_MEMORY_PLUGIN_ID,
+                HOME_MEMORY_STATE_KEY,
+                &json!({"last": now}),
+            )
+            .await;
+        return Ok(false);
+    };
+    if now - state.last < HOME_MEMORY_DAY_MS {
+        return Ok(false);
+    }
+    // Collect recent root conversations (upstream: root sessions
+    // updated since watermark, maintenance sessions excluded).
+    let chats = store.all_chats().await;
+    let mut recent: Vec<Value> = chats
+        .into_iter()
+        .filter(|chat| {
+            let id = chat.get("id").and_then(Value::as_str).unwrap_or("");
+            let parent = chat
+                .get("parentChatId")
+                .or_else(|| chat.get("parent_chat_id"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let title = chat.get("title").and_then(Value::as_str).unwrap_or("");
+            let updated_ms = chat
+                .get("updatedAt")
+                .or_else(|| chat.get("updated_at"))
+                .and_then(Value::as_str)
+                .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
+                .map(|t| t.timestamp_millis())
+                .unwrap_or(0);
+            parent.is_empty()
+                && Some(id) != state.session.as_deref()
+                && Some(id) != state.pending.as_deref()
+                && title != "Memory maintenance"
+                && updated_ms > state.last
+        })
+        .collect();
+    recent.sort_by(|a, b| {
+        let key = |c: &Value| {
+            c.get("updatedAt")
+                .or_else(|| c.get("updated_at"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        };
+        key(b).cmp(&key(a))
+    });
+    recent.truncate(100);
+    let mut transcripts = String::new();
+    let mut fallback_model = String::new();
+    for chat in &recent {
+        let Some(chat_id) = chat.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if fallback_model.is_empty() {
+            fallback_model = chat
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+        }
+        let messages = store
+            .history(chat_id, 1000)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| (m.role, m.content))
+            .collect::<Vec<_>>();
+        let title = chat
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or(chat_id);
+        let directory = chat
+            .get("workspacePath")
+            .or_else(|| chat.get("workspace_path"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let section = home_memory_transcript(title, directory, &messages);
+        if section.is_empty() {
+            continue;
+        }
+        if transcripts.chars().count() + section.chars().count() > HOME_MEMORY_TOTAL_LIMIT {
+            continue;
+        }
+        transcripts.push_str(&section);
+        transcripts.push_str("\n\n");
+    }
+    let transcripts = transcripts.trim().to_string();
+    if transcripts.is_empty() {
+        let _ = store
+            .plugin_kv_set(
+                HOME_MEMORY_PLUGIN_ID,
+                HOME_MEMORY_STATE_KEY,
+                &json!({"session": state.session, "pending": state.pending, "last": now}),
+            )
+            .await;
+        return Ok(false);
+    }
+    // Prepare (or reuse) the maintenance session: upstream creates
+    // then archives it; Stark has no archive flag, so maintenance
+    // chats are identified by title + state ids (documented).
+    let maintenance_id = match &state.pending {
+        Some(pending) if store.get_chat(pending).await.ok().flatten().is_some() => {
+            pending.clone()
+        }
+        _ => {
+            let id = format!(
+                "chat-{}",
+                &uuid::Uuid::new_v4().simple().to_string()[..12]
+            );
+            let model = if fallback_model.is_empty() {
+                "Automatic Fallback".to_string()
+            } else {
+                fallback_model.clone()
+            };
+            store
+                .ensure_chat(
+                    &id,
+                    &harness_root.to_string_lossy(),
+                    &harness_root.to_string_lossy(),
+                    &model,
+                    "Memory maintenance",
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            id
+        }
+    };
+    if state.pending.as_deref() != Some(maintenance_id.as_str()) {
+        let _ = store
+            .plugin_kv_set(
+                HOME_MEMORY_PLUGIN_ID,
+                HOME_MEMORY_STATE_KEY,
+                &json!({"session": state.session, "pending": maintenance_id, "last": state.last}),
+            )
+            .await;
+    }
+    let prompt = home_memory_maintenance_prompt(harness_root, &transcripts);
+    let input_id = format!(
+        "home-memory-{}",
+        chrono::Utc::now().timestamp_millis()
+    );
+    store
+        .admit_input(
+            &maintenance_id,
+            &input_id,
+            "synthetic",
+            "queue",
+            &prompt,
+            &json!({"source": "home-memory"}),
+            None,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    // Commit watermark + clear pending only after prompt acceptance.
+    let _ = store
+        .plugin_kv_set(
+            HOME_MEMORY_PLUGIN_ID,
+            HOME_MEMORY_STATE_KEY,
+            &json!({"session": maintenance_id, "last": now}),
+        )
+        .await;
+    Ok(true)
+}
+
 pub fn home_memory_description(harness_root: &Path) -> String {
     let directory = home_memory_dir(harness_root);
     let skills = home_memory_skills_dir(harness_root);
@@ -1667,6 +1938,58 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(gone.error_type, "rpc.unavailable");
+    }
+
+    #[tokio::test]
+    async fn home_memory_maintenance_collects_and_prompts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChatStore::open(dir.path()).await.unwrap();
+        store
+            .ensure_chat("chat-hm", "ws", "ws", "mock/m1", "Prefs chat")
+            .await
+            .unwrap();
+        store
+            .append_message("chat-hm", "user", "I prefer dark mode and my dog is named Biscuit", false)
+            .await
+            .unwrap();
+        store
+            .append_message("chat-hm", "assistant", "Noted, switching to dark mode.", false)
+            .await
+            .unwrap();
+        // Seed state two days ago.
+        let two_days_ago = now_ms() - 2 * HOME_MEMORY_DAY_MS;
+        store
+            .plugin_kv_set(
+                HOME_MEMORY_PLUGIN_ID,
+                HOME_MEMORY_STATE_KEY,
+                &json!({"last": two_days_ago}),
+            )
+            .await
+            .unwrap();
+        // SAFETY: same-process test flag flip; flag resolution re-reads env.
+        unsafe { std::env::set_var("OPENCODE_FLAGS", "home_memory") };
+        let prompted = run_home_memory_maintenance(&store, dir.path()).await.unwrap();
+        assert!(prompted);
+        // Not again the same day.
+        assert!(!run_home_memory_maintenance(&store, dir.path())
+            .await
+            .unwrap());
+        let state: Value = store
+            .plugin_kv_get(HOME_MEMORY_PLUGIN_ID, HOME_MEMORY_STATE_KEY)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(state["session"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(state["last"].as_i64().unwrap() > two_days_ago);
+        let maintenance_id = state["session"].as_str().unwrap();
+        let inputs = store.list_inputs(maintenance_id).await.unwrap();
+        assert_eq!(inputs.len(), 1);
+        assert!(inputs[0].body.contains("Daily maintenance of your personal workspace."));
+        assert!(inputs[0].body.contains("Prefs chat"), "{}", inputs[0].body);
+        assert!(inputs[0].body.contains("Biscuit"), "{}", inputs[0].body);
+        assert!(inputs[0].body.contains("dark mode"), "{}", inputs[0].body);
+        // Workspace dirs exist.
+        assert!(home_memory_dir(dir.path()).join("memory").is_dir());
     }
 
     #[test]

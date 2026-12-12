@@ -1576,6 +1576,31 @@ async fn main() -> anyhow::Result<()> {
         state.clone(),
         shutdown.clone(),
     )));
+    if stark_config::flags::enabled("home_memory") {
+        let hm_state = state.clone();
+        let hm_shutdown = shutdown.clone();
+        background.push(tokio::spawn(async move {
+            loop {
+                match stark_core::plugins::run_home_memory_maintenance(
+                    &hm_state.store,
+                    &hm_state.harness_root,
+                )
+                .await
+                {
+                    Ok(true) => tracing::info!("home-memory maintenance prompted"),
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!("home-memory maintenance failed: {error}")
+                    }
+                }
+                if !sleep_or_shutdown(std::time::Duration::from_secs(3600), &hm_shutdown)
+                    .await
+                {
+                    break;
+                }
+            }
+        }));
+    }
     background.push(tokio::spawn(group_loop(
         group_runner_state,
         shutdown.clone(),

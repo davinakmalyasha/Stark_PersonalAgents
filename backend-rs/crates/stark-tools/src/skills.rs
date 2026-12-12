@@ -32,6 +32,99 @@ fn skill_body(text: &str) -> &str {
     text
 }
 
+/// Built-in skills (upstream `opencode.skill` plugin): the `opencode`
+/// index skill and the `report` issue skill. Stark adaptations are
+/// documented in `builtin_skills/`: the index is repo-local (upstream
+/// points at opencode.ai docs), and `report` targets this repo with a
+/// runtime diagnostics snapshot appended at registration time.
+const BUILTIN_OPENCODE_CONTENT: &str = include_str!("builtin_skills/opencode.md");
+const BUILTIN_REPORT_CONTENT: &str = include_str!("builtin_skills/report.md");
+const BUILTIN_API_CONTENT: &str = include_str!("builtin_skills/opencode/api.md");
+
+pub const BUILTIN_OPENCODE_DESCRIPTION: &str = "Use this skill for any question about Stark itself, including how it works, using or configuring it, troubleshooting it, developing plugins or integrations, using the server or API, and contributing to the codebase. Also use it for Stark agents, commands, skills, tools, permissions, MCP servers, providers, models, themes, keybinds, formatters, and the Rune desktop app.";
+pub const BUILTIN_REPORT_DESCRIPTION: &str = "Use when the user wants to report a Stark issue or bug. Collect standard diagnostics, add user-specific reproduction context, and publish the issue with GitHub CLI.";
+
+struct BuiltinSkill {
+    id: &'static str,
+    name: &'static str,
+    description: &'static str,
+    content: String,
+    files: Vec<PathBuf>,
+}
+
+fn report_diagnostics_snapshot() -> String {
+    let emulated = cfg!(target_os = "windows")
+        && std::env::consts::ARCH == "x86_64"
+        && std::env::var("PROCESSOR_IDENTIFIER")
+            .is_ok_and(|value| value.to_ascii_lowercase().starts_with("arm"));
+    let os = format!(
+        "{} {} ({} {})",
+        std::env::consts::OS,
+        std::env::var("OS").unwrap_or_default(),
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    let terminal = std::env::var("TERM_PROGRAM")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var("TERM").ok().filter(|v| !v.is_empty()))
+        .unwrap_or_else(|| "unknown".to_string());
+    let shell = std::env::var("SHELL")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var("COMSPEC").ok().filter(|v| !v.is_empty()))
+        .unwrap_or_else(|| "unknown".to_string());
+    [
+        BUILTIN_REPORT_CONTENT.trim_end().to_string(),
+        String::new(),
+        "## Runtime Diagnostics Snapshot".to_string(),
+        String::new(),
+        "These values were captured when the built-in report skill was registered. Verify them before publishing.".to_string(),
+        String::new(),
+        format!("- Stark version: {}", env!("CARGO_PKG_VERSION")),
+        format!("- install/channel: {}", stark_config::flags::channel()),
+        format!(
+            "- OS: {}{}",
+            os,
+            if emulated { ", emulated on ARM64" } else { "" }
+        ),
+        format!("- Terminal: {terminal}"),
+        format!("- Shell: {shell}"),
+        "- Active plugins: internal (goal, optimize, verbosity, identity, warming, home-memory, fork-notice, tool-input-repair)".to_string(),
+        "- Log directory: unavailable".to_string(),
+    ]
+    .join("\n")
+}
+
+fn builtin_skills() -> Vec<BuiltinSkill> {
+    // The API section describes `opencode://` fetch, which only the
+    // local environment has (upstream gates on the same flag).
+    let api_enabled = stark_config::flags::enabled("opencode_api");
+    let mut opencode_content = BUILTIN_OPENCODE_CONTENT.trim_end().to_string();
+    let mut files: Vec<PathBuf> = Vec::new();
+    if api_enabled {
+        opencode_content.push_str("\n\n");
+        opencode_content.push_str(BUILTIN_API_CONTENT.trim_end());
+        files = vec![PathBuf::from("api.md"), PathBuf::from("api.ts")];
+    }
+    vec![
+        BuiltinSkill {
+            id: "opencode",
+            name: "OpenCode",
+            description: BUILTIN_OPENCODE_DESCRIPTION,
+            content: opencode_content,
+            files,
+        },
+        BuiltinSkill {
+            id: "report",
+            name: "Report",
+            description: BUILTIN_REPORT_DESCRIPTION,
+            content: report_diagnostics_snapshot(),
+            files: Vec::new(),
+        },
+    ]
+}
+
 /// Upstream `Skill.toModelOutput`: the `<skill_content>` wrapper the skill
 /// tool returns. Files are the skill directory's files (excluding
 /// SKILL.md), sorted, sampled to ten.
@@ -231,6 +324,9 @@ pub fn skill_names(workspace: &Path, harness_root: &Path) -> Vec<String> {
     for (id, _) in mcp_virtual_skills() {
         names.insert(id);
     }
+    for builtin in builtin_skills() {
+        names.insert(builtin.id.to_string());
+    }
     names.into_iter().collect()
 }
 
@@ -416,6 +512,21 @@ pub async fn catalog_entries(
             name: id,
         });
     }
+    for builtin in builtin_skills() {
+        let allowed_ok = allowed.as_ref().is_none_or(|set| {
+            set.contains(builtin.id) || set.contains(&builtin.name.to_ascii_lowercase())
+        });
+        if !allowed_ok || !seen.insert(builtin.id.to_string()) {
+            continue;
+        }
+        use sha2::{Digest, Sha256};
+        entries.push(SkillEntry {
+            name: builtin.id.to_string(),
+            description: builtin.description.to_string(),
+            source: "builtin".to_string(),
+            sha256: format!("{:x}", Sha256::digest(builtin.content.as_bytes())),
+        });
+    }
     entries.sort_by(|left, right| left.name.cmp(&right.name));
     entries
 }
@@ -550,6 +661,18 @@ pub fn skill_summaries(
                 .unwrap_or_default()
                 .to_string(),
         });
+    }
+    for builtin in builtin_skills() {
+        let allowed_ok = allowed.as_ref().is_none_or(|set| {
+            set.contains(builtin.id) || set.contains(&builtin.name.to_ascii_lowercase())
+        });
+        if allowed_ok && seen.insert(builtin.id.to_string()) {
+            out.push(SkillSummary {
+                id: builtin.id.to_string(),
+                name: builtin.name.to_string(),
+                description: builtin.description.to_string(),
+            });
+        }
     }
     out.sort_by(|left, right| left.id.cmp(&right.id));
     out
@@ -787,6 +910,56 @@ pub async fn skill(ctx: &ToolContext, args: &Value) -> ToolOutcome {
         let files = skill_files(&skill_dir);
         return ToolOutcome::ok(skill_model_output(&display_name, body, &skill_dir, &files));
     }
+    // Built-in skills resolve after disk roots (a same-named disk
+    // skill shadows the builtin; upstream editor order agrees).
+    if let Some(builtin) = builtin_skills()
+        .into_iter()
+        .find(|b| b.id.eq_ignore_ascii_case(name) || b.name.eq_ignore_ascii_case(name))
+    {
+        if let Some(allowed) = &ctx.allowed_skills
+            && !allowed.contains(builtin.id)
+            && !allowed.contains(&builtin.name.to_ascii_lowercase())
+        {
+            ctx.audit_event(
+                "skill_denied",
+                name,
+                serde_json::json!({"reason": "allowlist"}),
+            );
+            return ToolOutcome::err(format!(
+                "Error: skill '{name}' is not enabled for this agent"
+            ));
+        }
+        use sha2::{Digest, Sha256};
+        let sha256 = format!("{:x}", Sha256::digest(builtin.content.as_bytes()));
+        if let Some(hashes) = &ctx.allowed_skill_hashes
+            && let Some(expected) = hashes
+                .get(builtin.id)
+                .or_else(|| hashes.get(&builtin.name.to_ascii_lowercase()))
+            && expected != &sha256
+        {
+            ctx.audit_event(
+                "skill_denied",
+                name,
+                serde_json::json!({"reason": "pin_mismatch", "expected": expected, "found": sha256}),
+            );
+            return ToolOutcome::err(format!(
+                "Error: skill '{name}' changed (expected sha256 {expected}, found {sha256}); update the agent's skill_hashes"
+            ));
+        }
+        ctx.audit_event(
+            "skill_loaded",
+            name,
+            serde_json::json!({"sha256": sha256, "source": "builtin"}),
+        );
+        let body = skill_body(&builtin.content).to_string();
+        let directory = PathBuf::from(format!("skill://{}/SKILL.md", builtin.id));
+        return ToolOutcome::ok(skill_model_output(
+            builtin.name,
+            &body,
+            &directory,
+            &builtin.files,
+        ));
+    }
     ctx.audit_event(
         "skill_denied",
         name,
@@ -804,6 +977,58 @@ mod tests {
 
     fn context(dir: &std::path::Path) -> ToolContext {
         ToolContext::new(dir, "v2-skill", Arc::new(QuestionBroker::new()))
+    }
+
+    #[tokio::test]
+    async fn builtin_skills_catalog_and_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        // Summaries carry both builtins with upstream ids.
+        let summaries = skill_summaries(dir.path(), dir.path(), None);
+        let opencode = summaries
+            .iter()
+            .find(|s| s.id == "opencode")
+            .expect("opencode builtin");
+        assert_eq!(opencode.name, "OpenCode");
+        assert!(opencode.description.contains("Stark itself"));
+        assert!(summaries.iter().any(|s| s.id == "report"));
+
+        // Catalog entries source builtin.
+        let entries = catalog_entries(dir.path(), dir.path(), None).await;
+        let agent_entry = entries
+            .iter()
+            .find(|e| e.name == "opencode")
+            .expect("catalog opencode");
+        assert_eq!(agent_entry.source, "builtin");
+
+        // Loads render the skill wrapper with the Stark-local index.
+        let outcome = skill(&ctx, &serde_json::json!({"name": "opencode"})).await;
+        assert!(!outcome.is_error, "{}", outcome.content);
+        assert!(outcome.content.contains("# Stark"), "{}", outcome.content);
+        assert!(
+            outcome.content.contains("check-rune.ps1"),
+            "{}",
+            outcome.content
+        );
+        assert!(
+            !outcome.content.contains("opencode.ai/docs"),
+            "{}",
+            outcome.content
+        );
+
+        // Report carries the diagnostics snapshot.
+        let outcome = skill(&ctx, &serde_json::json!({"name": "report"})).await;
+        assert!(!outcome.is_error, "{}", outcome.content);
+        assert!(
+            outcome.content.contains("Runtime Diagnostics Snapshot"),
+            "{}",
+            outcome.content
+        );
+        assert!(
+            outcome.content.contains("Stark_PersonalAgents"),
+            "{}",
+            outcome.content
+        );
     }
 
     #[tokio::test]
@@ -881,8 +1106,12 @@ mod tests {
         assert!(!out.is_error, "{}", out.content);
 
         let entries = catalog_entries(dir.path(), dir.path(), None).await;
-        assert_eq!(entries[0].sha256, hash);
-        assert!(entries[0].source.ends_with(".agents/skills"));
+        let review = entries
+            .iter()
+            .find(|e| e.name == "review")
+            .expect("review entry");
+        assert_eq!(review.sha256, hash);
+        assert!(review.source.ends_with(".agents/skills"));
 
         std::fs::write(
             &path,
@@ -939,7 +1168,8 @@ mod tests {
         symlink(outside.path(), dir.path().join(".agents/skills/linked-dir")).unwrap();
 
         let ctx = context(dir.path());
-        assert!(catalog_block_for(dir.path(), dir.path()).await.is_none());
+        let block = catalog_block_for(dir.path(), dir.path()).await;
+        assert!(block.as_ref().is_none_or(|b| !b.contains("leaked")), "{block:?}");
         let out = skill(&ctx, &serde_json::json!({"name": "leaked"})).await;
         assert!(out.is_error, "{}", out.content);
         let out = skill(&ctx, &serde_json::json!({"name": "linked-dir"})).await;
@@ -963,7 +1193,8 @@ mod tests {
         symlink(outside.path(), dir.path().join(".agents/skills")).unwrap();
 
         let ctx = context(dir.path());
-        assert!(catalog_block_for(dir.path(), dir.path()).await.is_none());
+        let block = catalog_block_for(dir.path(), dir.path()).await;
+        assert!(block.as_ref().is_none_or(|b| !b.contains("review")), "{block:?}");
         let out = skill(&ctx, &serde_json::json!({"name": "review"})).await;
         assert!(out.is_error, "{}", out.content);
     }
@@ -1000,7 +1231,8 @@ mod tests {
         }
 
         let ctx = context(dir.path());
-        assert!(catalog_block_for(dir.path(), dir.path()).await.is_none());
+        let block = catalog_block_for(dir.path(), dir.path()).await;
+        assert!(block.as_ref().is_none_or(|b| !b.contains("review")), "{block:?}");
         let out = skill(&ctx, &serde_json::json!({"name": "review"})).await;
         assert!(out.is_error, "{}", out.content);
     }
@@ -1026,7 +1258,8 @@ mod tests {
         let _ = symlink_dir(outside.path(), dir.path().join(".agents/skills/linked-dir"));
 
         let ctx = context(dir.path());
-        assert!(catalog_block_for(dir.path(), dir.path()).await.is_none());
+        let block = catalog_block_for(dir.path(), dir.path()).await;
+        assert!(block.as_ref().is_none_or(|b| !b.contains("leaked")), "{block:?}");
         let out = skill(&ctx, &serde_json::json!({"name": "leaked"})).await;
         assert!(out.is_error, "{}", out.content);
         let out = skill(&ctx, &serde_json::json!({"name": "linked-dir"})).await;
@@ -1048,11 +1281,8 @@ mod tests {
         .is_ok()
         {
             let ctx = context(root_workspace.path());
-            assert!(
-                catalog_block_for(root_workspace.path(), root_workspace.path())
-                    .await
-                    .is_none()
-            );
+            let block = catalog_block_for(root_workspace.path(), root_workspace.path()).await;
+            assert!(block.as_ref().is_none_or(|b| !b.contains("review")), "{block:?}");
             let out = skill(&ctx, &serde_json::json!({"name": "review"})).await;
             assert!(out.is_error, "{}", out.content);
         }

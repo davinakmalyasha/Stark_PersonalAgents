@@ -629,7 +629,9 @@ mod tests {
         .await;
         assert!(!outcome.is_error, "{}", outcome.content);
         assert!(
-            outcome.content.starts_with("<tool-repair>\nThere is no \"bash\" tool"),
+            outcome
+                .content
+                .starts_with("<tool-repair>\nThere is no \"bash\" tool"),
             "{}",
             outcome.content
         );

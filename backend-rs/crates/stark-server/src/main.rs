@@ -7360,7 +7360,11 @@ async fn session_command_handler(
         } else {
             include_str!("command_templates/review.txt")
         };
-        let text = request.get("text").and_then(Value::as_str).unwrap_or("").trim();
+        let text = request
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
         let rendered = template.replace("${path}", &workspace.to_string_lossy());
         let rendered = if rendered.contains("$ARGUMENTS") {
             rendered.replace("$ARGUMENTS", text)

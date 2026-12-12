@@ -453,6 +453,17 @@ Divergence: core-branched tools (delegate, groups, schedule, …)
 bypass `dispatch` and skip repair; their handlers validate
 arguments themselves.
 
+Built-in skills (`opencode`, `report`) register after disk roots
+(so a same-named disk skill shadows them) with upstream ids and
+descriptions. Documented divergences: the `opencode` index is
+Stark-original and repo-local (upstream points at opencode.ai
+docs for the upstream product); `report` is upstream's workflow
+adapted to this repo (slug, diagnostics snapshot built at
+registration with Stark version/channel/OS/terminal/shell and
+the internal plugin list); the API reference section appends
+only under the `opencode_api` flag, listing Stark's implemented
+route groups.
+
 ## Plugin RPC
 
 `POST /api/rpc/{rpcID}/{method}` with body `{input}` dispatches to

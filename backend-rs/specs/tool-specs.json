@@ -1,7 +1,7 @@
 {
   "contract_version": 10,
   "source": "DeepSeek Harness standard core (f3803c9) + Codex multi-agent v2 (79be2e2); Developer Pi-simplified v3 surface; workspace registry v4",
-  "tool_count": 49,
+  "tool_count": 53,
   "tools": [
     {
       "name": "shell",
@@ -2016,6 +2016,116 @@
         "uri"
       ],
       "doc": null
+    },
+    {
+      "name": "artifact_create",
+      "description": "Publish a new artifact to the default artifact provider or a named override.\nDefault provider (local [static; local]): Artifacts are served as HTML by this Stark server under a path of its own, so link assets relatively (./app.js, Vite's base: './'). Only people who can reach this server can open them.\nWithout artifact.json, every file is served as is. With it, only the assets folder is public: {\"assets\": \"dist\", \"spa\": true, \"server\": \"server.js\", \"bindings\": [{\"name\": \"DB\", \"kind\": \"sqlite\" | \"kv\" | \"blob\", \"migrations\": [\"migrations\"]}], \"crons\": [{\"schedule\": \"0 * * * *\", \"path\": \"/tasks/hourly\"}]}. Every key is optional, but name assets, server, or both, and keep them, migrations and artifact.json apart. A provider refuses what its capabilities lack.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "files": {
+            "type": "object",
+            "description": "Map of file path to text content. Mutually exclusive with directory.",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "directory": {
+            "type": "string",
+            "description": "Folder to publish as the whole artifact (mutually exclusive with files)."
+          },
+          "entry": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "visibility": {
+            "type": "string",
+            "enum": [
+              "local",
+              "private",
+              "public"
+            ]
+          }
+        }
+      },
+      "exposed": true,
+      "required": [
+        "title"
+      ],
+      "doc": null
+    },
+    {
+      "name": "artifact_read",
+      "description": "Read an artifact's metadata and file contents so you can inspect or update it. Binary files and text past 64 KiB a file or 256 KiB in all are listed in omitted with their byte size instead.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        }
+      },
+      "exposed": true,
+      "required": [
+        "id"
+      ],
+      "doc": null
+    },
+    {
+      "name": "artifact_update",
+      "description": "Replace an existing artifact's files at the same ID and URL. Files a read listed in omitted are kept unless you send that path, and can be overwritten but not deleted; text files you were shown and leave out are removed. A directory is the whole artifact, so a file it no longer has is removed.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "files": {
+            "type": "object",
+            "description": "Map of file path to text content. Mutually exclusive with directory.",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "directory": {
+            "type": "string",
+            "description": "Folder to publish as the whole artifact (mutually exclusive with files)."
+          },
+          "entry": {
+            "type": "string"
+          }
+        }
+      },
+      "exposed": true,
+      "required": [
+        "id"
+      ],
+      "doc": null
+    },
+    {
+      "name": "artifact_delete",
+      "description": "Delete an artifact and remove its stored copy.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        }
+      },
+      "exposed": true,
+      "required": [
+        "id"
+      ],
+      "doc": null
     }
   ],
   "scope_map": {
@@ -2039,6 +2149,10 @@
       "opencode.models",
       "opencode.list_mcp_resources",
       "opencode.read_mcp_resource",
+      "artifact_create",
+      "artifact_read",
+      "artifact_update",
+      "artifact_delete",
       "opencode.session.rename",
       "opencode.session.move",
       "opencode.session.search",
@@ -2065,6 +2179,10 @@
       "opencode.models",
       "opencode.list_mcp_resources",
       "opencode.read_mcp_resource",
+      "artifact_create",
+      "artifact_read",
+      "artifact_update",
+      "artifact_delete",
       "opencode.session.rename",
       "opencode.session.move",
       "opencode.session.search",
@@ -2080,6 +2198,10 @@
       "opencode.models",
       "opencode.list_mcp_resources",
       "opencode.read_mcp_resource",
+      "artifact_create",
+      "artifact_read",
+      "artifact_update",
+      "artifact_delete",
       "opencode.session.rename",
       "opencode.session.move",
       "opencode.session.search",
@@ -2097,6 +2219,10 @@
       "opencode.models",
       "opencode.list_mcp_resources",
       "opencode.read_mcp_resource",
+      "artifact_create",
+      "artifact_read",
+      "artifact_update",
+      "artifact_delete",
       "opencode.session.rename",
       "opencode.session.move",
       "opencode.session.search",
@@ -2121,6 +2247,10 @@
       "opencode.models",
       "opencode.list_mcp_resources",
       "opencode.read_mcp_resource",
+      "artifact_create",
+      "artifact_read",
+      "artifact_update",
+      "artifact_delete",
       "opencode.session.rename",
       "opencode.session.move",
       "opencode.session.search",
@@ -2136,6 +2266,10 @@
       "opencode.models",
       "opencode.list_mcp_resources",
       "opencode.read_mcp_resource",
+      "artifact_create",
+      "artifact_read",
+      "artifact_update",
+      "artifact_delete",
       "opencode.session.rename",
       "opencode.session.move",
       "opencode.session.search",
@@ -2149,6 +2283,10 @@
       "opencode.models",
       "opencode.list_mcp_resources",
       "opencode.read_mcp_resource",
+      "artifact_create",
+      "artifact_read",
+      "artifact_update",
+      "artifact_delete",
       "opencode.session.rename",
       "opencode.session.move",
       "opencode.session.search",
@@ -2167,6 +2305,10 @@
       "opencode.models",
       "opencode.list_mcp_resources",
       "opencode.read_mcp_resource",
+      "artifact_create",
+      "artifact_read",
+      "artifact_update",
+      "artifact_delete",
       "opencode.session.rename",
       "opencode.session.move",
       "opencode.session.search",

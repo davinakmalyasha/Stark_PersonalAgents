@@ -529,6 +529,26 @@ creation-time AST tool authorization for code actions (runtime
 catalog ACL enforces scope), no leader election (single process),
 event triggers deferred.
 
+## Artifacts
+
+`/api/experimental/artifacts` (providers/list/create/get/update/
+delete/view) serves the local provider: snapshots under
+`.deep_agents/artifacts/<id>/`, metadata in the store, manifest
+(`artifact.json`) asset/server/binding/cron splitting with
+upstream validations, entry resolution (index.html → index.md →
+sole file → explicit), inline content caps (64 KiB/file, 256 KiB
+total, omitted sizes listed), and the same-ID/same-URL update
+semantics (omitted files carry over unless replaced; directory
+tool updates are complete). Tools `artifact_create/read/update/
+delete` (53 contract tools) register only while the `artifacts`
+flag is on; create's description renders the live provider
+prompt. Divergences: only the local provider exists (Console
+artifacts deferred with the Console stack, so spa/server-code
+bundles are refused with upstream's capability message);
+directory publishing confines to the workspace with a broker
+approval outside it instead of per-file permission assertions;
+`artifact.updated` events are not published.
+
 ## Plugin RPC
 
 `POST /api/rpc/{rpcID}/{method}` with body `{input}` dispatches to

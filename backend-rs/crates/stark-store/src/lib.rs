@@ -9,6 +9,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 mod agents;
+mod artifacts;
 mod blob_store;
 mod canvas;
 mod groups;
@@ -23,6 +24,7 @@ pub mod shells;
 pub mod spaces;
 mod workspaces;
 pub use agents::{AgentRecord, AgentStore};
+pub use artifacts::ArtifactRecord;
 pub use blob_store::{
     BlobData, BlobInfo, LIST_DEFAULT_LIMIT, LIST_MAX_LIMIT, MAX_BLOB_BYTES, blob_hash,
     detect_media_type,

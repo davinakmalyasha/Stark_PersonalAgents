@@ -1,4 +1,5 @@
 mod approvals;
+pub mod artifacts;
 mod browser;
 mod changes;
 mod checkpoint;
@@ -846,6 +847,10 @@ fn visible_specs_for_run(
                 && ((tool.name != "opencode.session.search"
                     && tool.name != "opencode.session.read")
                     || stark_config::flags::enabled("sqlite_fts"))
+                // Upstream registers artifact tools only while the
+                // artifacts flag is on.
+                && (!tool.name.starts_with("artifact_")
+                    || stark_config::flags::enabled("artifacts"))
                 && allowed.is_none_or(|names| names.contains(&tool.name))
                 && agent_allowed
                     .as_ref()
@@ -1774,6 +1779,10 @@ async fn dispatch_inner(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutc
         "opencode.session.read" => opencode_tools::session_read(ctx, args).await,
         "opencode.list_mcp_resources" => mcp::list_mcp_resources(ctx, args).await,
         "opencode.read_mcp_resource" => mcp::read_mcp_resource(ctx, args).await,
+        "artifact_create" => artifacts::artifact_create(ctx, args).await,
+        "artifact_read" => artifacts::artifact_read(ctx, args).await,
+        "artifact_update" => artifacts::artifact_update(ctx, args).await,
+        "artifact_delete" => artifacts::artifact_delete(ctx, args).await,
         "browser_act" => cancelable(ctx, "browser_act", browser::browser_act(ctx, args)).await,
         "dfd_bridge" => dfd::dfd_bridge(ctx, args).await,
         "create_client" => dfd::create_client(ctx, args).await,
@@ -1984,7 +1993,7 @@ mod tests {
 
         let general = tool_specs_for_scope("build", "general");
         let names = tool_names(&general);
-        assert_eq!(names.len(), 24);
+        assert_eq!(names.len(), 28);
         assert!(names.contains(&"shell"));
         assert!(names.contains(&"read"));
         assert!(names.contains(&"glob"));
@@ -2001,7 +2010,7 @@ mod tests {
 
         let dfd = tool_specs_for_scope("build", "dfd");
         let names = tool_names(&dfd);
-        assert_eq!(names.len(), 15);
+        assert_eq!(names.len(), 19);
         assert!(names.contains(&"workspace"));
         assert!(names.contains(&"dfd_bridge"));
         assert!(names.contains(&"create_client"));
@@ -2011,14 +2020,14 @@ mod tests {
 
         let house = tool_specs_for_scope("build", "house");
         let names = tool_names(&house);
-        assert_eq!(names.len(), 13);
+        assert_eq!(names.len(), 17);
         assert!(names.contains(&"personal_os"));
         assert!(names.contains(&"shell"));
         assert!(!names.contains(&"run_command"));
 
         let orchestrator = tool_specs_for_scope("build", "orchestrator");
         let names = tool_names(&orchestrator);
-        assert_eq!(names.len(), 22);
+        assert_eq!(names.len(), 26);
         assert!(names.contains(&"canvas_mode"));
         assert!(names.contains(&"schedule"));
         assert!(names.contains(&"create_group"));
@@ -2040,7 +2049,7 @@ mod tests {
         assert!(!names.contains(&"agent"));
         assert_eq!(
             tool_names(&tool_specs_for_scope("build", "agent")).len(),
-            47
+            51
         );
     }
 
@@ -2820,7 +2829,11 @@ mod code_mode_policy_tests {
                 "opencode.session.search",
                 "opencode.session.read",
                 "opencode.list_mcp_resources",
-                "opencode.read_mcp_resource"
+                "opencode.read_mcp_resource",
+                "artifact_create",
+                "artifact_read",
+                "artifact_update",
+                "artifact_delete"
             ]
         );
         for spec in &catalog {

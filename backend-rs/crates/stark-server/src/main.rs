@@ -1335,6 +1335,28 @@ async fn main() -> anyhow::Result<()> {
             post(automation_run_handler),
         )
         .route(
+            "/api/experimental/artifacts/providers",
+            get(artifact_providers_handler),
+        )
+        .route(
+            "/api/experimental/artifacts",
+            get(artifact_list_route).post(artifact_create_route),
+        )
+        .route(
+            "/api/experimental/artifacts/{artifact_id}",
+            get(artifact_get_route)
+                .patch(artifact_update_route)
+                .delete(artifact_delete_route),
+        )
+        .route(
+            "/api/experimental/artifacts/{artifact_id}/view",
+            get(artifact_view_route),
+        )
+        .route(
+            "/api/experimental/artifacts/{artifact_id}/view/{*path}",
+            get(artifact_view_wildcard_route),
+        )
+        .route(
             "/api/schedules/{schedule_id}",
             delete(delete_schedule_handler),
         )
@@ -11401,6 +11423,224 @@ async fn automation_run_handler(
         Ok(Some(record)) => Json(json!({"data": schedule_json(&record)})).into_response(),
         Ok(None) => not_found(format!("automation not found: {id}")).into_response(),
         Err(error) => bad_request(error.to_string()).into_response(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Artifacts (upstream experimental artifacts group, local provider).
+
+fn artifact_error_response(error: &stark_tools::artifacts::ArtifactError) -> Response {
+    let (status, _tag) = error.http();
+    let code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut body = json!({"error": error.message()});
+    if let stark_tools::artifacts::ArtifactError::Invalid { field, .. } = error {
+        body["field"] = json!(field);
+    }
+    (code, Json(body)).into_response()
+}
+
+async fn artifact_providers_handler() -> Response {
+    if !stark_tools::artifacts::enabled() {
+        return artifact_error_response(&stark_tools::artifacts::ArtifactError::Disabled);
+    }
+    Json(json!({"data": stark_tools::artifacts::providers()})).into_response()
+}
+
+async fn artifact_list_route(
+    State(state): State<ServerState>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    match stark_tools::artifacts::list_artifacts(
+        &state.store,
+        query.get("sessionID").map(|s| s.as_str()),
+        query.get("provider").map(|s| s.as_str()),
+    )
+    .await
+    {
+        Ok(items) => Json(json!({"data": items})).into_response(),
+        Err(error) => artifact_error_response(&error),
+    }
+}
+
+#[allow(clippy::result_large_err)]
+fn artifact_files_from(
+    value: &Value,
+) -> Result<std::collections::BTreeMap<String, Vec<u8>>, Response> {
+    let Some(object) = value.as_object() else {
+        return Err(bad_request("files must be an object".to_string()).into_response());
+    };
+    let mut out: std::collections::BTreeMap<String, Vec<u8>> = Default::default();
+    for (path, content) in object {
+        let Some(text) = content.as_str() else {
+            return Err(
+                bad_request(format!("file '{path}' content must be a string")).into_response(),
+            );
+        };
+        out.insert(path.clone(), text.as_bytes().to_vec());
+    }
+    Ok(out)
+}
+
+async fn artifact_create_route(
+    State(state): State<ServerState>,
+    Json(request): Json<Value>,
+) -> Response {
+    if let Some(session_id) = request.get("sessionID").and_then(Value::as_str)
+        && state
+            .store
+            .get_chat(session_id)
+            .await
+            .ok()
+            .flatten()
+            .is_none()
+    {
+        return not_found(format!("session not found: {session_id}")).into_response();
+    }
+    let Some(files_value) = request.get("files") else {
+        return bad_request("files are required".to_string()).into_response();
+    };
+    let files = match artifact_files_from(files_value) {
+        Ok(files) => files,
+        Err(response) => return response,
+    };
+    let input = stark_tools::artifacts::CreateInput {
+        title: request
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        files,
+        entry: request
+            .get("entry")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        provider: request
+            .get("provider")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        visibility: request
+            .get("visibility")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        session_id: request
+            .get("sessionID")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        directory: state.harness_root.to_string_lossy().to_string(),
+    };
+    match stark_tools::artifacts::create_artifact(&state.store, &state.harness_root, input).await {
+        Ok(info) => Json(json!({"data": info})).into_response(),
+        Err(error) => artifact_error_response(&error),
+    }
+}
+
+async fn artifact_get_route(
+    State(state): State<ServerState>,
+    Path(artifact_id): Path<String>,
+) -> Response {
+    match stark_tools::artifacts::get_artifact(&state.store, &state.harness_root, &artifact_id)
+        .await
+    {
+        Ok(content) => Json(json!({"data": content})).into_response(),
+        Err(error) => artifact_error_response(&error),
+    }
+}
+
+async fn artifact_update_route(
+    State(state): State<ServerState>,
+    Path(artifact_id): Path<String>,
+    Json(request): Json<Value>,
+) -> Response {
+    if let Some(session_id) = request.get("sessionID").and_then(Value::as_str)
+        && state
+            .store
+            .get_chat(session_id)
+            .await
+            .ok()
+            .flatten()
+            .is_none()
+    {
+        return not_found(format!("session not found: {session_id}")).into_response();
+    }
+    let Some(files_value) = request.get("files") else {
+        return bad_request("files are required".to_string()).into_response();
+    };
+    let files = match artifact_files_from(files_value) {
+        Ok(files) => files,
+        Err(response) => return response,
+    };
+    let input = stark_tools::artifacts::UpdateInput {
+        title: request
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        files,
+        entry: request
+            .get("entry")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        session_id: request
+            .get("sessionID")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        // REST updates preserve omitted files like upstream's
+        // non-complete update (only directory tool updates are complete).
+        complete: false,
+    };
+    match stark_tools::artifacts::update_artifact(
+        &state.store,
+        &state.harness_root,
+        &artifact_id,
+        input,
+    )
+    .await
+    {
+        Ok(info) => Json(json!({"data": info})).into_response(),
+        Err(error) => artifact_error_response(&error),
+    }
+}
+
+async fn artifact_delete_route(
+    State(state): State<ServerState>,
+    Path(artifact_id): Path<String>,
+) -> Response {
+    match stark_tools::artifacts::remove_artifact(&state.store, &state.harness_root, &artifact_id)
+        .await
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => artifact_error_response(&error),
+    }
+}
+
+async fn artifact_view_route(
+    State(state): State<ServerState>,
+    Path(artifact_id): Path<String>,
+) -> Response {
+    artifact_view_inner(&state, artifact_id, None).await
+}
+
+async fn artifact_view_wildcard_route(
+    State(state): State<ServerState>,
+    Path((artifact_id, path)): Path<(String, String)>,
+) -> Response {
+    artifact_view_inner(&state, artifact_id, Some(path)).await
+}
+
+async fn artifact_view_inner(
+    state: &ServerState,
+    artifact_id: String,
+    subpath: Option<String>,
+) -> Response {
+    match stark_tools::artifacts::read_local_file(
+        &state.store,
+        &state.harness_root,
+        &artifact_id,
+        subpath.as_deref(),
+    )
+    .await
+    {
+        Ok((bytes, mime)) => ([(axum::http::header::CONTENT_TYPE, mime)], bytes).into_response(),
+        Err(error) => artifact_error_response(&error),
     }
 }
 

@@ -904,6 +904,105 @@ fn resolve_worker_path(raw: &str, home: &str, is_windows: bool) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::machine_link::MachineConnection;
+
+    fn fake_connection(
+        machine: &str,
+        hello: Value,
+    ) -> (
+        Arc<MachineConnection>,
+        tokio::sync::mpsc::UnboundedReceiver<Value>,
+    ) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let abort = tokio::spawn(async {}).abort_handle();
+        let connection = Arc::new(MachineConnection {
+            machine: machine.to_string(),
+            hello,
+            key_b64: "dGVzdA".to_string(),
+            outbox: tx,
+            abort,
+        });
+        (connection, rx)
+    }
+
+    #[tokio::test]
+    async fn start_output_stdin_exit_lifecycle() {
+        let machine = "gpu-lifecycle";
+        let hello = json!({
+            "type": "hello", "protocol": 3, "os": "linux", "arch": "x64",
+            "home": "/home/test", "instance": "inst-1", "processes": [],
+        });
+        let (connection, mut worker_rx) = fake_connection(machine, hello.clone());
+        crate::machine_link::register_connection(connection);
+        on_hello(machine, &hello);
+
+        let start_task = tokio::spawn(async move {
+            start_process(
+                machine,
+                vec!["echo".to_string(), "hi".to_string()],
+                "/home/test",
+                &BTreeMap::new(),
+                true,
+                None,
+            )
+            .await
+        });
+        // Worker sees `start`.
+        let start_msg = tokio::time::timeout(Duration::from_secs(5), worker_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(start_msg["type"], "start");
+        assert_eq!(start_msg["argv"], json!(["echo", "hi"]));
+        let process_id = start_msg["id"].as_str().unwrap().to_string();
+
+        handle_worker_message(
+            machine,
+            &json!({"type": "started", "id": process_id, "pid": 4242}),
+        );
+        let started = start_task.await.unwrap().unwrap();
+        assert_eq!(started.pid, 4242);
+        assert_eq!(started.id, process_id);
+
+        // Output chunk, then a gap chunk (dropped), then stdin write.
+        handle_worker_message(
+            machine,
+            &json!({"type": "output", "id": process_id, "offset": 0, "stream": "stdout", "data": b64_encode(b"hello\n")}),
+        );
+        handle_worker_message(
+            machine,
+            &json!({"type": "output", "id": process_id, "offset": 100, "stream": "stdout", "data": b64_encode(b"gap")}),
+        );
+        assert_eq!(process_output(machine, &process_id, "stdout"), b"hello\n");
+
+        let pid_for_write = process_id.clone();
+        let write_task =
+            tokio::spawn(async move { write_stdin(machine, &pid_for_write, Some(b"input")).await });
+        let stdin_msg = tokio::time::timeout(Duration::from_secs(5), worker_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stdin_msg["type"], "stdin");
+        let req = stdin_msg["req"].as_i64().unwrap();
+        handle_worker_message(
+            machine,
+            &json!({"type": "stdin", "id": process_id, "req": req, "ok": true}),
+        );
+        write_task.await.unwrap().unwrap();
+
+        // Exit within delivered bytes: release sent, state recorded then removed.
+        handle_worker_message(
+            machine,
+            &json!({"type": "exit", "id": process_id, "bytes": 6, "code": 0}),
+        );
+        let release = tokio::time::timeout(Duration::from_secs(5), worker_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(release["type"], "release");
+
+        crate::machine_link::unregister_connection(machine, "dGVzdA");
+    }
 
     #[test]
     fn output_trim_and_delivered_gap() {

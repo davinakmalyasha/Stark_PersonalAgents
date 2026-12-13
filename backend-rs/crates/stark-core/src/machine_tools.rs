@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use serde_json::{Value, json};
 
 use stark_store::ChatStore;
-use stark_tools::ToolOutcome;
+use stark_tools::{ToolContext, ToolOutcome};
 
 use crate::RunContext;
 
@@ -339,6 +339,34 @@ async fn endpoint_move(from: &Endpoint, to: &Endpoint) -> Result<(), String> {
         (Endpoint::Local(a), Endpoint::Local(b)) => {
             tokio::fs::rename(a, b).await.map_err(|e| e.to_string())
         }
+        (
+            Endpoint::Machine {
+                name,
+                inner: from_inner,
+            },
+            Endpoint::Machine {
+                name: target_name,
+                inner: to_inner,
+            },
+        ) if name == target_name => {
+            let reply = crate::machine_driver::call_worker(
+                name,
+                json!({"type": "fs", "call": "move", "from": from_inner, "to": to_inner}),
+                std::time::Duration::from_secs(60),
+            )
+            .await
+            .map_err(|error| error.message)?;
+            if reply.get("ok").and_then(Value::as_bool) == Some(true) {
+                Ok(())
+            } else {
+                Err(reply
+                    .get("error")
+                    .and_then(|error| error.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("move failed")
+                    .to_string())
+            }
+        }
         _ => Err("cross-machine move must stream through the server".to_string()),
     }
 }
@@ -448,7 +476,7 @@ async fn relay_copy(
 fn sibling_temp(target: &Endpoint) -> Endpoint {
     match target {
         Endpoint::Local(path) => {
-            let name = format!(".opencode-copy-{}.tmp", uuid::Uuid::new_v4().simple());
+            let name = format!(".opencode-copy-{}.tmp", uuid::Uuid::new_v4());
             Endpoint::Local(path.with_file_name(name))
         }
         Endpoint::Machine { name, inner } => {
@@ -458,12 +486,18 @@ fn sibling_temp(target: &Endpoint) -> Endpoint {
                 .unwrap_or_default();
             Endpoint::Machine {
                 name: name.clone(),
-                inner: format!(
-                    "{parent}/.opencode-copy-{}.tmp",
-                    uuid::Uuid::new_v4().simple()
-                ),
+                inner: format!("{parent}/.opencode-copy-{}.tmp", uuid::Uuid::new_v4()),
             }
         }
+    }
+}
+
+fn join_inner(base: &str, rel: &str) -> String {
+    let base = base.trim_end_matches('/');
+    if rel.starts_with('/') || base.is_empty() {
+        rel.to_string()
+    } else {
+        format!("{base}/{rel}")
     }
 }
 
@@ -574,7 +608,11 @@ pub async fn machine_tool(ctx: &RunContext, name: &str, args: &Value) -> ToolOut
 pub async fn cd_tool(ctx: &RunContext, args: &Value) -> ToolOutcome {
     let path_value = args.get("path").cloned().unwrap_or(Value::Null);
     if path_value.is_null() {
-        let _ = ctx.store.session_cwd_set(&ctx.chat_id, None).await;
+        if let Err(error) = ctx.store.session_cwd_set(&ctx.chat_id, None).await {
+            return ToolOutcome::err(format!(
+                "Unable to change working directory to default: {error}"
+            ));
+        }
         return ToolOutcome::ok(
             "Reset working directory to the session default from the next step.",
         )
@@ -591,14 +629,31 @@ pub async fn cd_tool(ctx: &RunContext, args: &Value) -> ToolOutcome {
     let parsed = match crate::machine_path::parse_machine_path(trimmed) {
         Ok(parsed) => parsed,
         Err(_) => {
-            // Relative plain path against the current cwd.
+            // Relative plain path resolves in the current cwd's
+            // environment (upstream `access.resolve`).
             let base = current
                 .as_ref()
                 .and_then(|cwd| cwd.get("absolute"))
                 .and_then(Value::as_str)
-                .map(PathBuf::from)
-                .unwrap_or_else(|| ctx.workspace.clone());
-            crate::machine_path::MachinePath::Local(base.join(trimmed))
+                .unwrap_or_default()
+                .to_string();
+            if base.is_empty() {
+                crate::machine_path::MachinePath::Local(ctx.workspace.join(trimmed))
+            } else {
+                match crate::machine_path::parse_machine_path(&base) {
+                    Ok(crate::machine_path::MachinePath::Machine { name, inner }) => {
+                        crate::machine_path::MachinePath::Machine {
+                            name,
+                            inner: join_inner(&inner, trimmed),
+                        }
+                    }
+                    Ok(crate::machine_path::MachinePath::Local(dir)) => {
+                        crate::machine_path::MachinePath::Local(dir.join(trimmed))
+                    }
+                    Ok(other) => other,
+                    Err(_) => crate::machine_path::MachinePath::Local(ctx.workspace.join(trimmed)),
+                }
+            }
         }
     };
     match &parsed {
@@ -634,34 +689,44 @@ pub async fn cd_tool(ctx: &RunContext, args: &Value) -> ToolOutcome {
                 std::time::Duration::from_secs(30),
             )
             .await;
-            let is_dir = stat
-                .ok()
-                .and_then(|reply| {
-                    (reply.get("ok").and_then(Value::as_bool) == Some(true))
-                        .then(|| {
-                            reply
-                                .get("result")
-                                .and_then(|r| r.get("type"))
-                                .and_then(Value::as_str)
-                                .map(str::to_string)
-                        })
-                        .flatten()
-                })
-                .is_some_and(|kind| kind == "directory");
-            if !is_dir {
-                // Distinguish missing vs not-a-directory like upstream.
-                return ToolOutcome::err(format!(
-                    "Working directory is not a directory: {trimmed}"
-                ));
+            let kind = stat.ok().and_then(|reply| {
+                (reply.get("ok").and_then(Value::as_bool) == Some(true))
+                    .then(|| {
+                        reply
+                            .get("result")
+                            .and_then(|r| r.get("type"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
+                    .flatten()
+            });
+            match kind.as_deref() {
+                Some("directory") => {}
+                Some(_) => {
+                    return ToolOutcome::err(format!(
+                        "Working directory is not a directory: {trimmed}"
+                    ));
+                }
+                None => {
+                    return ToolOutcome::err(format!(
+                        "Working directory does not exist: {trimmed}"
+                    ));
+                }
             }
-            let formatted = format!("{name}:{}", inner.trim_start_matches('/'));
-            let _ = ctx
+            // Upstream describe: `${environment.id}:${absolute}`.
+            let formatted = format!("{name}:{inner}");
+            if let Err(error) = ctx
                 .store
                 .session_cwd_set(
                     &ctx.chat_id,
                     Some(&json!({"absolute": formatted, "environment": name})),
                 )
-                .await;
+                .await
+            {
+                return ToolOutcome::err(format!(
+                    "Unable to change working directory to {trimmed}: {error}"
+                ));
+            }
             ToolOutcome::ok(format!(
                 "Working directory set to {formatted} from the next step. Other tool calls in this step still use the previous working directory."
             ))
@@ -670,6 +735,222 @@ pub async fn cd_tool(ctx: &RunContext, args: &Value) -> ToolOutcome {
         crate::machine_path::MachinePath::Workspace { id, rel } => ToolOutcome::err(format!(
             "Working directory does not exist: {trimmed} (workspace sandbox '{id}' has no live environment: {rel})"
         )),
+    }
+}
+
+/// Machine-classified workdir for the shell tool: explicit
+/// `workdir` machine paths, or the session cwd when it names a
+/// machine. Returns (machine, inner cwd).
+pub fn machine_workdir(ctx: &ToolContext, args: &Value) -> Option<(String, String)> {
+    let classify = |raw: &str| match crate::machine_path::parse_machine_path(raw) {
+        Ok(crate::machine_path::MachinePath::Machine { name, inner }) => Some((name, inner)),
+        _ => None,
+    };
+    if let Some(workdir) = args.get("workdir").and_then(Value::as_str) {
+        return classify(workdir);
+    }
+    let cwd = ctx.current_dir();
+    classify(&cwd.to_string_lossy())
+}
+
+/// Tool env for machine commands (session env overlay included;
+/// secrets are injected by the worker-side executor, never sent).
+fn machine_tool_env(ctx: &ToolContext) -> std::collections::BTreeMap<String, String> {
+    let mut env = std::collections::BTreeMap::new();
+    env.insert(
+        "STARK_WORKSPACE".to_string(),
+        ctx.workspace.to_string_lossy().to_string(),
+    );
+    env.insert("STARK_SESSION_ID".to_string(), ctx.chat_id.clone());
+    env
+}
+
+/// Runs a command on a paired machine through the driver
+/// (upstream environment spawner over `startProcess`): foreground
+/// races completion/cancel/timeout like the local shell path;
+/// background/timeout detach with a `<background-result>` notice.
+pub async fn machine_shell(ctx: &RunContext, tools: &ToolContext, args: &Value) -> ToolOutcome {
+    let command = args.get("command").and_then(Value::as_str).unwrap_or("");
+    let Some((machine, inner_cwd)) = machine_workdir(tools, args) else {
+        return ToolOutcome::err("not a machine workdir");
+    };
+    let background_arg = args
+        .get("background")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || args
+            .get("run_in_background")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    let requested_timeout = args
+        .get("timeout")
+        .and_then(Value::as_i64)
+        .or_else(|| args.get("timeoutMs").and_then(Value::as_i64));
+    let stops = background_arg || tools.in_program;
+    let timeout: i64 = if stops {
+        requested_timeout.unwrap_or(0).max(0)
+    } else {
+        match requested_timeout {
+            Some(value) if value > 0 => value,
+            _ => 120_000,
+        }
+    };
+    let timeout_backgrounds = !stops;
+    let hello_shell = crate::machine_link::live_connection(&machine)
+        .and_then(|connection| {
+            connection
+                .hello
+                .get("shell")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "sh".to_string());
+    let argv = vec![hello_shell, "-c".to_string(), command.to_string()];
+    let env = machine_tool_env(tools);
+    let started =
+        match crate::machine_driver::start_process(&machine, argv, &inner_cwd, &env, false, None)
+            .await
+        {
+            Ok(started) => started,
+            Err(error) => {
+                return ToolOutcome::err_class(
+                    stark_tools::ToolErrorClass::Exec,
+                    format!("Unable to execute command: {command}: {}", error.message),
+                );
+            }
+        };
+    let process_id = started.id.clone();
+    let command_owned = command.to_string();
+    let spawn_notify = |machine: String,
+                        process_id: String,
+                        hook: Option<stark_tools::BackgroundHook>| {
+        let command = command_owned.clone();
+        tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30 * 60);
+            loop {
+                if crate::machine_driver::process_state(&machine, &process_id).is_some() {
+                    break;
+                }
+                if tokio::time::Instant::now() > deadline {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            if let Some(hook) = hook {
+                let output = crate::machine_driver::process_output(&machine, &process_id, "all");
+                let text = String::from_utf8_lossy(&output).to_string();
+                hook(format!(
+                    "<background-result kind=\"shell\" id=\"{process_id}\" state=\"completed\" command=\"{command}\">\n{text}\n</background-result>"
+                ));
+            }
+            crate::machine_driver::release_process(&machine, &process_id);
+        })
+    };
+    if background_arg {
+        spawn_notify(
+            machine.clone(),
+            process_id.clone(),
+            tools.background_hook.clone(),
+        );
+        let text = format!("Command moved to the background (shell ID: {process_id}).");
+        return ToolOutcome::ok(format!(
+            "{text}\n\n{}",
+            "You will be notified automatically when the command finishes. The notification will include the command's output. Unless the user explicitly asks otherwise, DO NOT poll for completion, even if you need the final result to continue. Repeatedly sleeping and reading or searching the output file is polling, not useful work. You may read the current output if it lets you do useful work now, but do not repeatedly check it while waiting for the command to finish. Keep working on anything that does not depend on the result. If you have nothing else to do, end your response; you will be resumed automatically when the command finishes."
+        ))
+        .with_metadata(json!({
+            "status": "running",
+            "truncated": false,
+            "shellID": process_id,
+            "exitCode": Value::Null,
+            "output": text,
+            "background": true,
+        }));
+    }
+    enum Settled {
+        Done,
+        TimedOut,
+        Cancelled,
+    }
+    let outcome = tokio::select! {
+        biased;
+        _ = ctx.cancel.cancelled() => Settled::Cancelled,
+        done = async {
+            if timeout_backgrounds && timeout > 0 {
+                tokio::select! {
+                    biased;
+                    _ = crate::machine_driver::wait_exit(&machine, &process_id) => Settled::Done,
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(timeout as u64)) => Settled::TimedOut,
+                }
+            } else {
+                crate::machine_driver::wait_exit(&machine, &process_id).await;
+                Settled::Done
+            }
+        } => done,
+    };
+    match outcome {
+        Settled::Cancelled => {
+            let _ = crate::machine_driver::kill_process(
+                &machine,
+                &process_id,
+                "SIGKILL",
+                Some(std::time::Duration::from_secs(3)),
+            )
+            .await;
+            let output = crate::machine_driver::process_output(&machine, &process_id, "all");
+            let text = String::from_utf8_lossy(&output).to_string();
+            crate::machine_driver::release_process(&machine, &process_id);
+            ToolOutcome::err_class(
+                stark_tools::ToolErrorClass::Cancelled,
+                format!("{text}\n\n[INTERRUPTED]"),
+            )
+            .with_metadata(json!({"interrupted": true, "shellID": process_id}))
+        }
+        Settled::TimedOut => {
+            spawn_notify(
+                machine.clone(),
+                process_id.clone(),
+                tools.background_hook.clone(),
+            );
+            let mut text = format!("Command moved to the background (shell ID: {process_id}).");
+            text.push_str(&format!(
+                "\n\nThe command did not finish within its timeout of {} seconds and was moved to the background. Do not start another copy while it is running.",
+                timeout / 1_000
+            ));
+            ToolOutcome::ok(format!(
+                "{text}\n\n{}",
+                "You will be notified automatically when the command finishes. The notification will include the command's output. Unless the user explicitly asks otherwise, DO NOT poll for completion, even if you need the final result to continue. Repeatedly sleeping and reading or searching the output file is polling, not useful work. You may read the current output if it lets you do useful work now, but do not repeatedly check it while waiting for the command to finish. Keep working on anything that does not depend on the result. If you have nothing else to do, end your response; you will be resumed automatically when the command finishes."
+            ))
+            .with_metadata(json!({
+                "status": "running",
+                "truncated": false,
+                "shellID": process_id,
+                "exitCode": Value::Null,
+                "output": text,
+            }))
+        }
+        Settled::Done => {
+            let exit =
+                crate::machine_driver::process_state(&machine, &process_id).unwrap_or(Value::Null);
+            let output = crate::machine_driver::process_output(&machine, &process_id, "all");
+            let text = String::from_utf8_lossy(&output).to_string();
+            let code = exit.get("code").and_then(Value::as_i64);
+            let signal = exit.get("signal").and_then(Value::as_str);
+            crate::machine_driver::release_process(&machine, &process_id);
+            let mut outcome = if code == Some(0) || (code.is_none() && signal.is_none()) {
+                ToolOutcome::ok(text.clone())
+            } else {
+                ToolOutcome::err(text.clone())
+            };
+            outcome = outcome.with_metadata(json!({
+                "status": if code == Some(0) { "completed" } else { "failed" },
+                "truncated": false,
+                "shellID": process_id,
+                "exitCode": code.map(Value::from).unwrap_or(Value::Null),
+                "signal": signal.map(Value::from).unwrap_or(Value::Null),
+                "output": text,
+            }));
+            outcome
+        }
     }
 }
 

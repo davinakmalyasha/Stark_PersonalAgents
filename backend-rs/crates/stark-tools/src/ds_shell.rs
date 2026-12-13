@@ -126,8 +126,14 @@ async fn approve_command(ctx: &ToolContext, command: &str, reason: &str) -> bool
     }
 }
 
-/// Permission/sandbox preparation (upstream `prepare` + `Permission.assert`
-/// equivalent). Returns an error outcome when the command must not run.
+/// Permission/policy preparation shared with the core machine-shell
+/// branch (stark-core executes machine commands; the policy gate
+/// stays here next to the local spawn path).
+#[allow(clippy::result_large_err)]
+pub async fn prepare_shell(ctx: &ToolContext, command: &str) -> Result<PathBuf, ToolOutcome> {
+    prepare(ctx, command).await
+}
+
 #[allow(clippy::result_large_err)]
 async fn prepare(ctx: &ToolContext, command: &str) -> Result<PathBuf, ToolOutcome> {
     let policy = stark_policy::evaluate_command(command);

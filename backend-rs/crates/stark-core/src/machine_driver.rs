@@ -122,6 +122,10 @@ struct MachineDriver {
     processes: HashMap<String, ProcessState>,
     pending: HashMap<i64, tokio::sync::oneshot::Sender<Value>>,
     next_req: i64,
+    /// When the current link was lost (None while online). Unstarted
+    /// processes fail `Unknown` only after START_GRACE from this
+    /// instant (upstream `live.lost` + grace race).
+    link_lost_at: Option<std::time::Instant>,
 }
 
 fn drivers() -> &'static Mutex<HashMap<String, Arc<Mutex<MachineDriver>>>> {
@@ -140,6 +144,7 @@ fn driver_for(machine: &str) -> Arc<Mutex<MachineDriver>> {
                 processes: HashMap::new(),
                 pending: HashMap::new(),
                 next_req: 1,
+                link_lost_at: None,
             }))
         })
         .clone()
@@ -148,7 +153,9 @@ fn driver_for(machine: &str) -> Arc<Mutex<MachineDriver>> {
 /// On (re)connect hello: a new worker instance means every tracked
 /// process is gone (`Restarted`); same instance reattaches running
 /// processes from their delivered offsets (upstream `serve` resume).
-pub fn on_hello(machine: &str, hello: &Value) {
+/// Returns the `attach` messages the caller must send on the NEW
+/// connection (upstream sends on `current` in the same step).
+pub fn on_hello(machine: &str, hello: &Value) -> Vec<Value> {
     let instance = hello
         .get("instance")
         .and_then(Value::as_str)
@@ -161,19 +168,38 @@ pub fn on_hello(machine: &str, hello: &Value) {
         .as_deref()
         .is_some_and(|current| current != instance);
     guard.instance = Some(instance.clone());
+    guard.link_lost_at = None;
     if restarted {
+        // Pending RPCs fail (upstream `lose`-equivalent on restart).
+        let pending: Vec<_> = guard.pending.drain().collect();
+        drop(pending);
         let ids: Vec<String> = guard.processes.keys().cloned().collect();
         for id in ids {
+            let unstarted = guard
+                .processes
+                .get(&id)
+                .is_some_and(|process| process.started.is_none());
             fail_process_locked(
                 &mut guard,
                 &id,
-                MachineProcessError {
-                    message: format!("{machine}'s worker restarted, the process was lost"),
-                    lost: Some(ProcessLostReason::Restarted),
+                if unstarted {
+                    // Upstream: unstarted + restarted => Unknown (the
+                    // start may or may not have happened on the new worker).
+                    MachineProcessError {
+                        message: format!(
+                            "Lost connection to {machine}. The command may or may not have started."
+                        ),
+                        lost: Some(ProcessLostReason::Disconnected),
+                    }
+                } else {
+                    MachineProcessError {
+                        message: format!("{machine}'s worker restarted, the process was lost"),
+                        lost: Some(ProcessLostReason::Restarted),
+                    }
                 },
             );
         }
-        return;
+        return Vec::new();
     }
     // Same instance: reattach from delivered offsets.
     let listed: HashMap<String, i64> = hello
@@ -191,15 +217,13 @@ pub fn on_hello(machine: &str, hello: &Value) {
                 .collect()
         })
         .unwrap_or_default();
+    let mut attaches = Vec::new();
     let tracked: Vec<String> = guard.processes.keys().cloned().collect();
     for id in tracked {
-        if guard
+        let unstarted = guard
             .processes
             .get(&id)
-            .is_some_and(|p| p.started.is_none())
-        {
-            continue;
-        }
+            .is_some_and(|p| p.started.is_none());
         match listed.get(&id) {
             Some(pid) => {
                 let delivered = guard.processes.get(&id).map(|p| p.delivered).unwrap_or(0);
@@ -208,25 +232,42 @@ pub fn on_hello(machine: &str, hello: &Value) {
                 {
                     settle_started(process, Ok(*pid));
                 }
-                drop(guard);
-                let _ = send_to_worker(
-                    machine,
-                    json!({"type": "attach", "id": id, "from": delivered}),
-                );
-                guard = driver.lock().unwrap_or_else(|p| p.into_inner());
+                attaches.push(json!({"type": "attach", "id": id, "from": delivered}));
             }
             None => {
-                fail_process_locked(
-                    &mut guard,
-                    &id,
-                    MachineProcessError {
-                        message: format!("{machine} lost the process"),
-                        lost: Some(ProcessLostReason::Missing),
-                    },
-                );
+                if unstarted {
+                    // Upstream: unstarted + missing on same instance =>
+                    // NotSent-equivalent (never reached the worker).
+                    fail_process_locked(
+                        &mut guard,
+                        &id,
+                        MachineProcessError {
+                            message: format!("{machine} is offline, command not sent"),
+                            lost: Some(ProcessLostReason::Disconnected),
+                        },
+                    );
+                } else {
+                    fail_process_locked(
+                        &mut guard,
+                        &id,
+                        MachineProcessError {
+                            message: format!("{machine}'s worker no longer has the process"),
+                            lost: Some(ProcessLostReason::Missing),
+                        },
+                    );
+                }
             }
         }
     }
+    // Upstream cleanup: hello-listed processes nobody tracks are
+    // killed + released (they belong to forgotten starts).
+    for id in listed.keys() {
+        if !guard.processes.contains_key(id) {
+            attaches.push(json!({"type": "kill", "id": id, "signal": "SIGKILL"}));
+            attaches.push(json!({"type": "release", "id": id}));
+        }
+    }
+    attaches
 }
 
 fn settle_started(process: &mut ProcessState, result: Result<i64, MachineProcessError>) {
@@ -479,11 +520,30 @@ pub fn handle_worker_message(machine: &str, message: &Value) {
             let _ = send_to_worker(machine, json!({"type": "release", "id": id}));
             let mut guard = driver.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(process) = guard.processes.get_mut(&id) {
+                // Retained until `release_process`: consumers poll
+                // exit + output after this point.
                 process.exited = Some(message.clone());
             }
-            guard.processes.remove(&id);
         }
         _ => {}
+    }
+}
+
+/// Waits until the process exits (upstream `Deferred.await(exited)`).
+pub async fn wait_exit(machine: &str, process_id: &str) {
+    loop {
+        {
+            let driver = driver_for(machine);
+            let guard = driver.lock().unwrap_or_else(|p| p.into_inner());
+            let done = guard
+                .processes
+                .get(process_id)
+                .is_none_or(|process| process.exited.is_some());
+            if done {
+                return;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -528,9 +588,8 @@ pub async fn start_process(
 ) -> Result<StartedProcess, MachineProcessError> {
     let connection =
         crate::machine_link::live_connection(machine).ok_or_else(|| MachineProcessError {
-            message: format!(
-                "Lost connection to {machine}. The command may or may not have started."
-            ),
+            // Upstream NotSent text (driver.ts `notSent`).
+            message: format!("{machine} is offline, command not sent"),
             lost: Some(ProcessLostReason::Disconnected),
         })?;
     if let Some(_file) = output_file
@@ -581,14 +640,45 @@ pub async fn start_process(
         guard.processes.remove(&process_id);
         return Err(error);
     }
-    match tokio::time::timeout(START_GRACE + Duration::from_secs(30), started_rx).await {
-        Ok(Ok(Ok(pid))) => Ok(StartedProcess {
-            id: process_id,
+    // Upstream: race `started` against (link lost + START_GRACE).
+    let driver = driver_for(machine);
+    let loss_wait = {
+        let driver = driver.clone();
+        let machine = machine.to_string();
+        async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let lost_at = {
+                    let guard = driver.lock().unwrap_or_else(|p| p.into_inner());
+                    guard.link_lost_at
+                };
+                if let Some(lost_at) = lost_at {
+                    let remaining = START_GRACE.saturating_sub(lost_at.elapsed());
+                    tokio::time::sleep(remaining).await;
+                    let _ = &machine;
+                    return;
+                }
+                if crate::machine_link::live_connection(&machine).is_none() {
+                    // Link dropped without on_disconnect bookkeeping
+                    // (superseded): treat as lost now.
+                    let mut guard = driver.lock().unwrap_or_else(|p| p.into_inner());
+                    guard
+                        .link_lost_at
+                        .get_or_insert_with(std::time::Instant::now);
+                }
+            }
+        }
+    };
+    match tokio::select! {
+        result = started_rx => Some(result),
+        _ = loss_wait => None,
+    } {
+        Some(Ok(Ok(pid))) => Ok(StartedProcess {
+            id: process_id.clone(),
             pid,
         }),
-        Ok(Ok(Err(error))) => Err(error),
+        Some(Ok(Err(error))) => Err(error),
         _ => {
-            let driver = driver_for(machine);
             let mut guard = driver.lock().unwrap_or_else(|p| p.into_inner());
             guard.processes.remove(&process_id);
             Err(MachineProcessError {
@@ -603,15 +693,16 @@ pub async fn start_process(
 
 /// Writes one stdin chunk (upstream `write`, ≤64KiB chunks enforced
 /// by the caller splitting). `None` closes stdin and is acked like
-/// any write, never replayed.
+/// any write, never replayed. The pending req is registered on the
+/// process so a second concurrent write refuses (upstream guard).
 pub async fn write_stdin(
     machine: &str,
     process_id: &str,
     data: Option<&[u8]>,
 ) -> Result<(), MachineProcessError> {
-    {
-        let driver = driver_for(machine);
-        let guard = driver.lock().unwrap_or_else(|p| p.into_inner());
+    let driver = driver_for(machine);
+    let req = {
+        let mut guard = driver.lock().unwrap_or_else(|p| p.into_inner());
         if guard
             .processes
             .get(process_id)
@@ -622,14 +713,58 @@ pub async fn write_stdin(
                 lost: None,
             });
         }
-    }
+        let req = guard.next_req;
+        guard.next_req += 1;
+        if let Some(process) = guard.processes.get_mut(process_id) {
+            process.stdin_pending_req = Some(req);
+        }
+        req
+    };
+    let clear_pending = |driver: &Arc<Mutex<MachineDriver>>, process_id: &str| {
+        let mut guard = driver.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(process) = guard.processes.get_mut(process_id) {
+            process.stdin_pending_req = None;
+        }
+    };
     let payload = data.map(|bytes| json!(b64_encode(bytes)));
-    let message = json!({
+    let mut message = json!({
         "type": "stdin",
         "id": process_id,
         "data": payload.unwrap_or(Value::Null),
     });
-    let reply = call_worker(machine, message, Duration::from_secs(30)).await?;
+    message["req"] = json!(req);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    {
+        let mut guard = driver.lock().unwrap_or_else(|p| p.into_inner());
+        guard.pending.insert(req, tx);
+    }
+    if let Err(error) = send_to_worker(machine, message) {
+        driver
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pending
+            .remove(&req);
+        clear_pending(&driver, process_id);
+        return Err(error);
+    }
+    let result = match tokio::time::timeout(Duration::from_secs(30), rx).await {
+        Ok(Ok(reply)) => Ok(reply),
+        _ => {
+            driver
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .pending
+                .remove(&req);
+            Err(MachineProcessError {
+                message: format!(
+                    "Lost connection to {machine}. The stdin operation's outcome is unknown."
+                ),
+                lost: Some(ProcessLostReason::Disconnected),
+            })
+        }
+    };
+    clear_pending(&driver, process_id);
+    let reply = result?;
     match reply.get("ok").and_then(Value::as_bool) {
         Some(true) => Ok(()),
         _ => Err(MachineProcessError {
@@ -665,11 +800,14 @@ pub async fn kill_process(
 ) -> Result<(), MachineProcessError> {
     if !matches!(signal, "SIGTERM" | "SIGKILL" | "SIGINT") {
         return Err(MachineProcessError {
-            message: format!("{signal} is not a supported signal"),
+            message: format!("{signal} is not supported on {machine}"),
             lost: None,
         });
     }
-    let deadline = force_kill_after.unwrap_or(RELEASE_FORCE_KILL_AFTER);
+    // Upstream `stop`: with no forceKillAfter it never escalates;
+    // the 3s RELEASE_FORCE_KILL_AFTER applies on the release path
+    // (callers pass it explicitly), not as a default here.
+    let deadline = force_kill_after.unwrap_or(Duration::MAX);
     let started = tokio::time::Instant::now();
     loop {
         if process_state(machine, process_id).is_some()
@@ -858,22 +996,19 @@ pub fn release_process(machine: &str, process_id: &str) {
         .remove(process_id);
 }
 
-/// Drops all tracked state for a machine on link end (upstream
-/// `gone` per process with Disconnected).
+/// Link end: pending RPCs fail immediately with `Unknown`
+/// (upstream `lose` fails pending; started processes are NOT
+/// settled — upstream keeps them for reattach; unstarted starts
+/// fail once the link has been lost for START_GRACE via
+/// `start_process`'s race).
 pub fn on_disconnect(machine: &str) {
     let driver = driver_for(machine);
     let mut guard = driver.lock().unwrap_or_else(|p| p.into_inner());
-    let ids: Vec<String> = guard.processes.keys().cloned().collect();
-    for id in ids {
-        fail_process_locked(
-            &mut guard,
-            &id,
-            MachineProcessError {
-                message: format!("Lost connection to {machine}."),
-                lost: Some(ProcessLostReason::Disconnected),
-            },
-        );
-    }
+    guard.link_lost_at = Some(std::time::Instant::now());
+    let pending: Vec<_> = guard.pending.drain().collect();
+    drop(pending);
+    // Started (pid-known) processes keep their state for a reconnect
+    // reattach (on_hello); nothing else is failed here.
     guard.pending.clear();
 }
 
@@ -897,25 +1032,38 @@ pub async fn execute_fs_call(hello: &Value, call: &Value) -> Value {
     let failed = |message: String| fail(json!({"kind": "failed", "message": message}));
     let target = resolve(path_text);
     match kind {
-        "stat" => match tokio::fs::metadata(&target).await {
+        "stat" => match tokio::fs::symlink_metadata(&target).await {
             Ok(metadata) => ok(file_info_json(&metadata, is_windows)),
-            Err(_) => not_found(),
+            Err(error) if is_not_found(&error) => not_found(),
+            Err(error) => failed(error.to_string()),
         },
         "list" => {
+            match tokio::fs::symlink_metadata(&target).await {
+                Ok(metadata) if !metadata.is_dir() => {
+                    return fail(json!({
+                        "kind": "wrong_kind",
+                        "message": format!("not a directory: {path_text}"),
+                        "actual": file_type_of(&metadata),
+                    }));
+                }
+                Ok(_) => {}
+                Err(error) if is_not_found(&error) => return not_found(),
+                Err(error) => return failed(error.to_string()),
+            }
             let mut dir = match tokio::fs::read_dir(&target).await {
                 Ok(dir) => dir,
-                Err(_) => return not_found(),
+                Err(error) if is_not_found(&error) => return not_found(),
+                Err(error) => return failed(error.to_string()),
             };
             let mut entries = Vec::new();
             while let Ok(Some(entry)) = dir.next_entry().await {
-                let is_dir = entry
-                    .metadata()
-                    .await
-                    .map(|metadata| metadata.is_dir())
-                    .unwrap_or(false);
+                let kind = match entry.metadata().await {
+                    Ok(metadata) => file_type_of(&metadata),
+                    Err(_) => "other",
+                };
                 entries.push(json!({
                     "name": entry.file_name().to_string_lossy(),
-                    "type": if is_dir { "directory" } else { "file" },
+                    "type": kind,
                 }));
             }
             ok(Value::Array(entries))
@@ -929,7 +1077,7 @@ pub async fn execute_fs_call(hello: &Value, call: &Value) -> Value {
                 return fail(json!({
                     "kind": "wrong_kind",
                     "message": format!("not a file: {path_text}"),
-                    "actual": "directory",
+                    "actual": file_type_of(&metadata),
                 }));
             }
             let range = call.get("range");
@@ -994,30 +1142,76 @@ pub async fn execute_fs_call(hello: &Value, call: &Value) -> Value {
                 Err(error) => failed(error.to_string()),
             }
         }
-        "remove" => match tokio::fs::remove_file(&target).await {
-            Ok(()) => ok(Value::Null),
-            Err(_) => match tokio::fs::remove_dir(&target).await {
+        // Upstream `remove` is recursive+force: missing is success.
+        "remove" => {
+            let result = async {
+                let metadata = tokio::fs::symlink_metadata(&target).await;
+                match metadata {
+                    Err(error) if is_not_found(&error) => Ok(()),
+                    Err(error) => Err(error),
+                    Ok(metadata) if metadata.is_dir() => tokio::fs::remove_dir_all(&target).await,
+                    Ok(_) => tokio::fs::remove_file(&target).await,
+                }
+            }
+            .await;
+            match result {
                 Ok(()) => ok(Value::Null),
-                Err(_) => not_found(),
-            },
-        },
-        "mkdir" => match tokio::fs::create_dir(&target).await {
+                Err(error) if is_not_found(&error) => ok(Value::Null),
+                Err(error) => failed(error.to_string()),
+            }
+        }
+        "mkdir" => match tokio::fs::create_dir_all(&target).await {
             Ok(()) => ok(Value::Null),
             Err(error) => failed(error.to_string()),
         },
         "move" => {
+            // Wire shape is {from, to} (wire.ts FileCall move).
+            let from_raw = call
+                .get("from")
+                .and_then(Value::as_str)
+                .unwrap_or(path_text);
+            let source = resolve(from_raw);
             let to_raw = call.get("to").and_then(Value::as_str).unwrap_or("");
-            let dest = resolve(to_raw);
+            let mut dest = resolve(to_raw);
+            // Upstream: a directory destination keeps the basename.
+            if tokio::fs::metadata(&dest)
+                .await
+                .map(|metadata| metadata.is_dir())
+                .unwrap_or(false)
+                && let Some(base) = source.file_name()
+            {
+                dest = dest.join(base);
+            }
             if let Some(parent) = dest.parent() {
                 let _ = tokio::fs::create_dir_all(parent).await;
             }
-            match tokio::fs::rename(&target, &dest).await {
+            match tokio::fs::rename(&source, &dest).await {
                 Ok(()) => ok(Value::Null),
+                Err(error) if is_not_found(&error) => not_found(),
                 Err(error) => failed(error.to_string()),
             }
         }
         other => failed(format!("unknown fs call: {other}")),
     }
+}
+
+/// Upstream `FileType` from metadata (lstat semantics; symlinks are
+/// their own kind, everything else non-file/dir is `other`).
+fn file_type_of(metadata: &std::fs::Metadata) -> &'static str {
+    let ft = metadata.file_type();
+    if ft.is_symlink() {
+        "symlink"
+    } else if ft.is_dir() {
+        "directory"
+    } else if ft.is_file() {
+        "file"
+    } else {
+        "other"
+    }
+}
+
+fn is_not_found(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::NotFound
 }
 
 fn file_info_json(metadata: &std::fs::Metadata, _windows: bool) -> Value {
@@ -1028,7 +1222,7 @@ fn file_info_json(metadata: &std::fs::Metadata, _windows: bool) -> Value {
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
     json!({
-        "type": if metadata.is_dir() { "directory" } else { "file" },
+        "type": file_type_of(metadata),
         "size": metadata.len(),
         "mtimeMs": mtime_ms,
     })

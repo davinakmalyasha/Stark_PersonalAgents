@@ -688,16 +688,29 @@ re-attach on exit, `release` on exit, kill with 3s force
 escalation, stdin writes ≤64KiB chunks with pending guard,
 15s start grace then Unknown). Instance change on reconnect
 fails tracked processes `Restarted`; same instance re-attaches
-from delivered offsets. Tools: `machine_list` (Info list),
+from delivered offsets (attach messages are sent by the link
+handler after registration). Tools: `machine_list` (Info list),
 `machine_copy`/`machine_move` (streamed through this server via
-sibling temp + atomic move; source removed on move; broker
-approval for external endpoints), `cd` (session cwd override in
-plugin_kv `opencode.session`, applied from the next step;
-instruction selection and relative tool paths honor it).
+sibling temp + atomic move, including same-machine temp moves;
+source removed on move; broker approval for external endpoints),
+`cd` (session cwd override in plugin_kv `opencode.session`,
+applied from the next step — the run loop re-reads it each step;
+instruction selection and relative tool paths honor it; machine
+targets validated by fs stat with upstream texts, store errors
+surface as `Unable to change working directory to …`).
 `machine_forward`/`unforward` refuse typed until peer links.
-Divergences: no link failover/draining, no direct
+Shell routing: when the shell tool's workdir (explicit or the
+session cwd) names a live machine, the command runs there via
+the driver (`<shell> -c <command>` argv, hello shell defaulting
+to `sh`; policy preparation stays in the tools layer; env =
+session overlay without secrets — the worker injects its own);
+foreground races completion/cancel/timeout exactly like local
+shell, background/timeout detach with `<background-result>`
+notification. Divergences: no link failover/draining, no direct
 worker-to-worker transfers (all relayed), approvals ride the
-broker question instead of permission rules.
+broker question instead of permission rules, `cd` external
+authorization is not enforced (documented), machine shell env
+does not forward caller `env_extra` beyond the session overlay.
 
 Client-hosted MCP attach: `POST /api/experimental/client-mcp/token`
 (header `x-opencode-ticket: 1` + origin check) mints a single-use

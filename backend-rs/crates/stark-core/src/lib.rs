@@ -1474,6 +1474,19 @@ async fn run_agent_inner(
             finish_aborted(&ctx, &mut state, rollout.as_mut(), "", "", Some(&turn_id)).await;
             return Ok(());
         }
+        // Session cwd takes effect from the next step (upstream
+        // `SessionCwd.current` per step; `cd` sets it mid-step).
+        {
+            let cwd_override = ctx.store.session_cwd_get(&ctx.chat_id).await.ok().flatten();
+            let next_cwd = cwd_override
+                .as_ref()
+                .and_then(|cwd| cwd.get("absolute"))
+                .and_then(Value::as_str)
+                .filter(|absolute| std::path::Path::new(absolute).is_absolute())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| ctx.workspace.clone());
+            tools.set_current_dir(next_cwd);
+        }
         // No wall-clock or token budgets: the run continues until the
         // task is done or the user cancels. The one upstream budget is
         // the agent's step allowance (`Agent.steps`, enforced below).
@@ -2759,6 +2772,24 @@ async fn run_agent_inner(
                     ToolOutcome::err(reason)
                 } else {
                     run_subagent_tool(&ctx, &args).await
+                }
+            } else if (call.function.name == "shell" || call.function.name == "bash")
+                && stark_config::flags::enabled("machines")
+                && !args_result.is_err()
+                && crate::machine_tools::machine_workdir(&tools, &args).is_some()
+                && ends_turn_tool != Some(call.function.name.as_str())
+                && !last_step
+            {
+                // Machine shell: policy preparation stays with the
+                // tools layer; execution runs on the paired machine.
+                let command_text = args
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                match stark_tools::ds_shell::prepare_shell(&tools, &command_text).await {
+                    Ok(_) => crate::machine_tools::machine_shell(&ctx, &tools, &args).await,
+                    Err(outcome) => outcome,
                 }
             } else if call.function.name == "structured_output" {
                 agent_tools::structured_output(&ctx, &args).await

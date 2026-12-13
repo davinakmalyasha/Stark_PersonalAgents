@@ -8,7 +8,7 @@ mod dfd;
 mod docs;
 mod ds_fs;
 mod ds_session;
-mod ds_shell;
+pub mod ds_shell;
 mod ds_web;
 mod head_tail;
 mod images;

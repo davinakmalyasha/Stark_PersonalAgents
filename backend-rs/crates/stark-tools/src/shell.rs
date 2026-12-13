@@ -284,7 +284,7 @@ impl ShellManager {
         let Some(session_id) = session_id else {
             return Vec::new();
         };
-        let Ok(store) = stark_store::ChatStore::open(&self.harness_root).await else {
+        let Ok(store) = stark_store::env_secrets::cached_store(&self.harness_root).await else {
             return Vec::new();
         };
         let project_id = store

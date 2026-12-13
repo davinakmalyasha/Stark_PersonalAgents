@@ -6,8 +6,8 @@
 //! Instruction sources combine in upstream order, most-shared first so the
 //! baseline stays a reusable prompt-cache prefix:
 //! codemode → codemode agents → MCP → references → machines →
-//! skills → discovery → built-ins → cwd → API entries → agent (last: it
-//! changes on agent switch, so everything above stays cached).
+//! skills → discovery → built-ins → cwd → secrets → API entries →
+//! agent (last: it changes on agent switch, so everything above stays cached).
 //!
 //! DIVERGES FROM vendor/opencode (packages/core/src/session/context.ts):
 //! machines have no Stark counterpart and read `Removed` through an
@@ -23,8 +23,8 @@ use stark_store::ChatStore;
 use crate::instructions::{
     Admission, Observed, Rendered, Source, Values, agent_source, builtins_source,
     codemode_agents_source, codemode_source, cwd_instructions_source, diff, discovery_source,
-    empty_source, entry_source, join, mcp_instructions_source, read_all, render_initial,
-    render_update, skill_guidance_source,
+    empty_source, entry_source, env_secrets_source, join, mcp_instructions_source, read_all,
+    render_initial, render_update, skill_guidance_source,
 };
 
 /// Everything instruction selection needs for one run.
@@ -44,6 +44,11 @@ pub struct SelectInput<'a> {
     pub agent_id: String,
     pub agent_name: String,
     pub agent_instructions: Option<String>,
+    /// Effective `(name, scope)` env secrets for the `core/secrets`
+    /// source. `select()` recomputes this from the store for the
+    /// session's project (flag-gated); direct `assemble` callers pass
+    /// their own snapshot (empty = Removed).
+    pub secrets: Vec<(String, String)>,
 }
 
 pub struct Selection {
@@ -55,8 +60,28 @@ pub struct Selection {
 pub async fn select(
     store: &ChatStore,
     session_id: &str,
-    input: SelectInput<'_>,
+    mut input: SelectInput<'_>,
 ) -> Result<Selection, String> {
+    // Env-secret names for the session's project (upstream
+    // `envSecretInstructions.load()`), flag-gated; recomputed here so
+    // run-loop callers don't plumb them.
+    if stark_config::flags::enabled("env_secrets") {
+        let project_id = store
+            .get_chat(session_id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|chat| {
+                chat.get("workspaceId")
+                    .or_else(|| chat.get("workspace_id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "ws-harness".to_string());
+        input.secrets = stark_store::env_secrets::effective_secret_names(store, &project_id)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
     let state = store
         .instruction_state(session_id)
         .await
@@ -101,6 +126,7 @@ pub fn assemble(
         discovery_source(input.harness_root, input.workspace, true),
         builtins_source(input.harness_root, input.workspace, input.cwd),
         cwd_instructions_source(input.workspace, input.cwd, has_stored_cwd, true),
+        env_secrets_source(input.secrets),
         entry_lists,
         agent_source(
             &input.agent_id,
@@ -421,6 +447,7 @@ mod tests {
                 agent_id: "developer".to_string(),
                 agent_name: "Developer".to_string(),
                 agent_instructions: Some("Write code.".to_string()),
+                secrets: Vec::new(),
             },
         )
         .await
@@ -438,6 +465,7 @@ mod tests {
         assert!(keys.contains(&"core/date"));
         assert!(keys.contains(&"core/environment"));
         assert!(keys.contains(&"core/cwd-instructions"));
+        assert!(keys.contains(&"core/secrets"));
         assert!(keys.contains(&"core/mcp-guidance"));
         // Empty skill guidance reads Removed (upstream source(removed)).
         let skill = selection

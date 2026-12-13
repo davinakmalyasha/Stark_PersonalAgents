@@ -964,7 +964,7 @@
                     "General",
                     "House"
                   ],
-                  "description": "Target workspace agent. Developer builds/fixes software; General handles research, docs, images, personal notes/admin; House controls smart-home devices. Case-insensitive."
+                  "description": "Target workspace agent. Developer builds/fixes software; General handles research, docs, images, personal notes/admin; House reads household and personal records. Case-insensitive."
                 },
                 "task": {
                   "type": "string",

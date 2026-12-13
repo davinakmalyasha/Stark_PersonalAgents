@@ -469,6 +469,22 @@ Divergence: core-branched tools (delegate, groups, schedule, …)
 bypass `dispatch` and skip repair; their handlers validate
 arguments themselves.
 
+Environment secrets (flag `env_secrets`, opt-in-only):
+`GET/PUT/DELETE /api/experimental/secret` manage write-only
+global/project secrets (summary JSON never carries values; 403
+with upstream's message while the flag is off; reserved names,
+name/value validation and project-over-global resolution match
+upstream). While the flag is on: secrets inject into shell
+command environments, tool outputs are scrubbed (active +
+retired values, plain/base64/base64url/JSON-escaped/URI-encoded
+variants, `[REDACTED:<NAME>]`), the `core/secrets` instruction
+source lists effective names without values, and the
+`request_secret` tool asks via the broker form and re-reads the
+store (it never receives the value). Divergences: no persisted
+permission rule behind `request_secret` (the form answer is the
+consent point), no `env_secret.updated` event publish, and no
+unknown-project validation on project-scoped set.
+
 Built-in skills (`opencode`, `report`) register after disk roots
 (so a same-named disk skill shadows them) with upstream ids and
 descriptions. Documented divergences: the `opencode` index is

@@ -1694,6 +1694,63 @@ pub fn home_memory_source(harness_root: &Path) -> Vec<Source> {
     )]
 }
 
+fn env_secret_values(value: &Value) -> Vec<(String, String)> {
+    value
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    Some((
+                        item.get("name")?.as_str()?.to_string(),
+                        item.get("scope")?.as_str()?.to_string(),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Upstream `formatSecrets` (env-secret/instructions.ts), verbatim.
+fn format_env_secrets(entries: &[(String, String)]) -> String {
+    let mut lines = vec![
+        "<env-secrets>".to_string(),
+        "The following environment secrets are configured and injected automatically into shell command process.env (values are hidden and best-effort scrubbed from tool output):".to_string(),
+    ];
+    for (name, scope) in entries {
+        lines.push(format!("  - {name} ({scope})"));
+    }
+    lines.push("</env-secrets>".to_string());
+    lines.join("\n")
+}
+
+/// Env-secrets instruction source (upstream `core/secrets`): lists the
+/// effective secret names/scopes for the project; empty reads Removed.
+pub fn env_secrets_source(entries: Vec<(String, String)>) -> Vec<Source> {
+    let values: Vec<Value> = entries
+        .iter()
+        .map(|(name, scope)| serde_json::json!({"name": name, "scope": scope}))
+        .collect();
+    vec![Source::new(
+        "core/secrets",
+        move || {
+            if values.is_empty() {
+                Observed::Removed
+            } else {
+                Observed::Value(Value::Array(values.clone()))
+            }
+        },
+        |value| Some(format_env_secrets(&env_secret_values(value))),
+        |_, current| {
+            Some(format!(
+                "The available environment secrets have been updated:\n{}",
+                format_env_secrets(&env_secret_values(current))
+            ))
+        },
+        |_| Some("No environment secrets are currently configured.".to_string()),
+    )]
+}
+
 /// An empty source list slot (machines/references until those concepts
 /// exist): reads Removed so an epoch that once held values narrates removal.
 pub fn empty_source(key: &str) -> Vec<Source> {

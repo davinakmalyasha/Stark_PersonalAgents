@@ -227,6 +227,7 @@ async fn prepare(
             agent_id: scope.to_string(),
             agent_name,
             agent_instructions,
+            secrets: Vec::new(),
         },
         entry_rows,
         has_stored,

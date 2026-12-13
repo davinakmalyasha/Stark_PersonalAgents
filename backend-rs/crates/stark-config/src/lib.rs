@@ -680,6 +680,9 @@ pub struct AgentFile {
     /// Upstream `Agent.steps` (PositiveInt): maximum steps per turn;
     /// absent = unlimited. The run loop refuses tools on the last step.
     pub steps: Option<u32>,
+    /// Deprecated V1 alias (`maxSteps`, upstream normalize:
+    /// `steps ?? maxSteps`). Read only when `steps` is absent.
+    pub max_steps: Option<u32>,
     pub ui: Option<AgentUiFile>,
     /// Custom-agent routing. Built-ins keep compiled routing.
     pub routing: Option<AgentRoutingFile>,
@@ -1364,7 +1367,7 @@ impl ConfigStore {
             delegatable: delegation.delegatable.unwrap_or(false),
             can_delegate: delegation.can_delegate.unwrap_or(false),
             can_spawn: delegation.can_spawn.unwrap_or(false),
-            steps: agent.steps.filter(|steps| *steps > 0),
+            steps: agent.steps.or(agent.max_steps).filter(|steps| *steps > 0),
             ui_visible: ui.visible.unwrap_or(true),
             ui_order: ui.order.unwrap_or(0),
             routing_workspace_kinds: routing

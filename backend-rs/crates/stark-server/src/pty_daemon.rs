@@ -71,9 +71,9 @@
 //!   Both spawn paths use `stark_sandbox::process_tree` containment
 //!   (Windows Job Object / Unix process group), matching the rest of Stark.
 
-// Wired into `main` by the integrating slice (`pty-daemon` subcommand
-// dispatch); until then most of this module is intentionally unreachable
-// from the binary root. Remove once dispatch lands.
+// Wired into `main` via the `pty-daemon` subcommand dispatch
+// (`daemon_main` below). Some ops are exercised only through the
+// detached process, hence the module-level allow.
 #![allow(dead_code)]
 
 use std::collections::HashMap;

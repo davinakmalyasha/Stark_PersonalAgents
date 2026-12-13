@@ -146,9 +146,9 @@ async fn is_descendant_of(
 /// Upstream `SubagentDepth.reached` limit: `experimental.subagent_depth`
 /// from the highest-priority config document, default 1. `current.depth`
 /// is the parent-chain length, equivalent to upstream's ancestor walk.
-fn subagent_depth_limit(ctx: &RunContext) -> i64 {
+pub(crate) fn subagent_depth_limit(ctx: &RunContext) -> i64 {
     let entries =
-        stark_config::document::load_documents(&ctx.store.harness_root(), Some(&ctx.workspace));
+        stark_config::document::load_documents(ctx.store.harness_root(), Some(&ctx.workspace));
     stark_config::document::experimental_i64(&entries, "subagent_depth")
         .filter(|depth| *depth >= 0)
         .unwrap_or(1)

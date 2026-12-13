@@ -1,6 +1,14 @@
 //! Tool input repair — a port of upstream
 //! `vendor/opencode/packages/core/src/plugin/tool-input-repair.ts`
-//! (`opencode.tool.input.repair`). Repairs apply only when the input
+//! (`opencode.tool.input.repair`).
+//!
+//! DIVERGES FROM vendor/opencode
+//! (packages/core/src/plugin/tool-input-repair.ts): core-branched
+//! tools handled in the Stark run loop (`call_subagent`, `delegate`,
+//! group tools, `schedule`, `structured_output`, `agent`, …) bypass
+//! input repair — only tools-layer dispatch repairs (see
+//! `stark-core/src/lib.rs` dispatch cascade).
+//! Repairs apply only when the input
 //! schema unambiguously supports them: stringified objects/arrays,
 //! numeric/boolean strings, nullable fields, optional null and
 //! empty-object placeholder drops, closed-object extra-key drops

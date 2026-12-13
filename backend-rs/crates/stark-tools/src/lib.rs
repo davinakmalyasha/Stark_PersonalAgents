@@ -1496,6 +1496,32 @@ async fn repair_direct_program_call(name: &str, args: &Value, ctx: &ToolContext)
     ToolOutcome { content, ..outcome }
 }
 
+/// Upstream env-secret `execute.after` hook: scrub secret values
+/// (active + retired, all encoded variants) from tool content and
+/// metadata. No-op unless the `env_secrets` flag is on.
+async fn scrub_env_secrets(mut outcome: ToolOutcome, ctx: &ToolContext) -> ToolOutcome {
+    if !stark_config::flags::enabled("env_secrets") {
+        return outcome;
+    }
+    let Ok(store) = stark_store::env_secrets::cached_store(&ctx.harness_root).await else {
+        return outcome;
+    };
+    let Ok(redactor) = store
+        .env_secret_redactor(&ctx.harness_root, &ctx.workspace_id)
+        .await
+    else {
+        return outcome;
+    };
+    if !redactor.active() {
+        return outcome;
+    }
+    outcome.content = redactor.text(&outcome.content);
+    if let Some(metadata) = &outcome.metadata {
+        outcome.metadata = Some(redactor.value(metadata));
+    }
+    outcome
+}
+
 pub async fn dispatch(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcome {
     // Tool-input repair (upstream `opencode.tool.input.repair`):
     // alias foreign tool names when the target exists and the called
@@ -1535,12 +1561,16 @@ pub async fn dispatch(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcom
                 "<tool-repair>\nThere is no \"{name}\" tool, so this ran as \"{target}\". Call \"{target}\" next time.\n</tool-repair>\n\n"
             )
         };
-        return ToolOutcome {
-            content: format!("{note}{}", outcome.content),
-            ..outcome
-        };
+        return scrub_env_secrets(
+            ToolOutcome {
+                content: format!("{note}{}", outcome.content),
+                ..outcome
+            },
+            ctx,
+        )
+        .await;
     }
-    outcome
+    scrub_env_secrets(outcome, ctx).await
 }
 
 async fn dispatch_inner(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcome {

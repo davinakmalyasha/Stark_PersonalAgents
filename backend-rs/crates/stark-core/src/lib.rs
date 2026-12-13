@@ -27,6 +27,7 @@ pub mod compaction;
 pub mod context;
 pub mod context_usage;
 mod delegation;
+pub mod env_secrets;
 pub mod generate;
 pub mod groups;
 pub mod history;
@@ -594,6 +595,7 @@ async fn prepare_instructions(
         agent_id: ctx.scope.clone(),
         agent_name: display,
         agent_instructions,
+        secrets: Vec::new(),
     };
     let selection = crate::context::select(&ctx.store, &ctx.chat_id, input)
         .await
@@ -710,7 +712,6 @@ pub async fn preview_system_prompt(
     harness_root: &std::path::Path,
     mode: &str,
 ) -> String {
-    let _ = workspace_id;
     let (codemode_mode, codemode_available) = codemode_mode(&agent.key, agent.tools.as_deref(), 0);
     let full = codemode_mode.full;
     let mut tool_specs = filter_generate_specs(
@@ -728,6 +729,7 @@ pub async fn preview_system_prompt(
     if !stark_config::flags::enabled("todo") {
         tool_specs.retain(|spec| spec["function"]["name"] != "todowrite");
     }
+    crate::env_secrets::push_request_secret_spec(&mut tool_specs);
     let tool_names = spec_names(&tool_specs);
     let persona = agent
         .persona
@@ -758,6 +760,16 @@ pub async fn preview_system_prompt(
     } else {
         None
     };
+    let preview_secrets = if stark_config::flags::enabled("env_secrets") {
+        match stark_store::env_secrets::cached_store(harness_root).await {
+            Ok(store) => stark_store::env_secrets::effective_secret_names(&store, workspace_id)
+                .await
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
     let sources = crate::context::assemble(
         crate::context::SelectInput {
             harness_root,
@@ -766,6 +778,7 @@ pub async fn preview_system_prompt(
             skills,
             mcp,
             codemode,
+            secrets: preview_secrets,
             codemode_agents_guide: if codemode_mode.agents {
                 Some(
                     if agent.can_spawn {
@@ -1112,6 +1125,7 @@ async fn run_agent_inner(
     if !stark_config::flags::enabled("todo") {
         initial_tool_specs.retain(|spec| spec["function"]["name"] != "todowrite");
     }
+    crate::env_secrets::push_request_secret_spec(&mut initial_tool_specs);
     let initial_tool_names = spec_names(&initial_tool_specs);
     // InstructionState.prepare runs before input promotion: any rendered
     // update lands ahead of the user turn as a chronological system entry.
@@ -1522,6 +1536,7 @@ async fn run_agent_inner(
         if !stark_config::flags::enabled("todo") {
             tool_specs.retain(|spec| spec["function"]["name"] != "todowrite");
         }
+        crate::env_secrets::push_request_secret_spec(&mut tool_specs);
         // Group powers are runtime-scoped: only a group item/chat/supervisor
         // run gets them, and they stay direct even when Code Mode is enabled.
         if ctx.group.is_some() {
@@ -2695,7 +2710,7 @@ async fn run_agent_inner(
             }
 
             let started = Instant::now();
-            let outcome = if let Err(error) = args_result {
+            let mut outcome = if let Err(error) = args_result {
                 ToolOutcome::err_class(
                     stark_tools::ToolErrorClass::Args,
                     format!(
@@ -2814,15 +2829,16 @@ async fn run_agent_inner(
             } else if call.function.name == "canvas_mode" {
                 canvas::handle(&ctx, &args).await
             } else if call.function.name == "agent" {
-                if ctx
-                    .config
-                    .as_ref()
-                    .is_some_and(|config| !config.can_spawn && !config.can_delegate)
-                {
+                // Sync `agent` spawns children, so it needs the same
+                // `can_spawn` gate as durable `spawn_agent`
+                // (delegate-only agents use the `delegate` tool).
+                if ctx.config.as_ref().is_some_and(|config| !config.can_spawn) {
                     ToolOutcome::err("this agent is not allowed to manage child agents")
                 } else {
                     agents_tools::handle(&ctx, &args).await
                 }
+            } else if call.function.name == "request_secret" {
+                crate::env_secrets::request_secret(&ctx, &args).await
             } else if call.function.name == "ask_user_question" {
                 // Plan-review approval (replaces exit_plan_mode): when the
                 // tool result carries [PLAN APPROVED], flip plan -> build.
@@ -2832,6 +2848,22 @@ async fn run_agent_inner(
             } else {
                 stark_tools::dispatch(&call.function.name, &args, &tools).await
             };
+            // Env-secret scrub for core-branched tools (upstream
+            // `execute.after` hook covers every tool; tools-layer
+            // dispatch scrubs itself).
+            if stark_config::flags::enabled("env_secrets")
+                && let Ok(store) =
+                    stark_store::env_secrets::cached_store(ctx.store.harness_root()).await
+                && let Ok(redactor) = store
+                    .env_secret_redactor(ctx.store.harness_root(), &ctx.workspace_id)
+                    .await
+                && redactor.active()
+            {
+                outcome.content = redactor.text(&outcome.content);
+                if let Some(metadata) = &outcome.metadata {
+                    outcome.metadata = Some(redactor.value(metadata));
+                }
+            }
             // Cancel-safe tools return as soon as the token fires. End the
             // turn through the abort path instead of persisting a partial
             // result as a tool failure.
@@ -3898,8 +3930,16 @@ async fn run_subagent_tool(ctx: &RunContext, args: &Value) -> ToolOutcome {
             if current.kind != "workspace" {
                 return ToolOutcome::err("Error: only a workspace agent can spawn subagents");
             }
-            if current.depth >= 2 {
-                return ToolOutcome::err("Error: subagent nesting limit reached");
+            // Sync delegation depth follows the same
+            // `experimental.subagent_depth` limit as durable spawns
+            // (upstream `SubagentDepth.reached`); the sync child runs
+            // one level below the workspace agent, so the run depth
+            // budget is 1 (this agent) + limit.
+            if (current.depth as i64) > agent_tools::subagent_depth_limit(ctx) {
+                return ToolOutcome::err(format!(
+                    "Error: subagent nesting limit reached (limit {}). Increase \"experimental.subagent_depth\" to allow nested agents.",
+                    agent_tools::subagent_depth_limit(ctx)
+                ));
             }
             let name = args
                 .get("name")
@@ -4056,7 +4096,7 @@ async fn run_subagent_tool(ctx: &RunContext, args: &Value) -> ToolOutcome {
             // path: without it the child silently ran on the default
             // system prompt and the builder preview disagreed with
             // delegated execution.
-            let registry = crate::agent_registry::AgentRegistry::open(&ctx.store.harness_root());
+            let registry = crate::agent_registry::AgentRegistry::open(ctx.store.harness_root());
             let child_config = registry
                 .get(name)
                 .or_else(|| registry.get(spec.key))

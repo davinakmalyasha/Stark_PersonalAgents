@@ -172,8 +172,10 @@ fn new_secret_id() -> String {
 // ---------------------------------------------------------------------------
 // Retired values + redactor cache (upstream `rememberRetired`/`redactors`).
 
-fn retired_map() -> &'static Mutex<BTreeMap<String, Vec<(String, String)>>> {
-    static RETIRED: OnceLock<Mutex<BTreeMap<String, Vec<(String, String)>>>> = OnceLock::new();
+type RetiredMap = BTreeMap<String, Vec<(String, String)>>;
+
+fn retired_map() -> &'static Mutex<RetiredMap> {
+    static RETIRED: OnceLock<Mutex<RetiredMap>> = OnceLock::new();
     RETIRED.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
@@ -194,9 +196,10 @@ fn retired_for(key: &str) -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
-fn redactor_cache() -> &'static Mutex<HashMap<(std::path::PathBuf, String), Arc<Redactor>>> {
-    static CACHE: OnceLock<Mutex<HashMap<(std::path::PathBuf, String), Arc<Redactor>>>> =
-        OnceLock::new();
+type RedactorCache = HashMap<(std::path::PathBuf, String), Arc<Redactor>>;
+
+fn redactor_cache() -> &'static Mutex<RedactorCache> {
+    static CACHE: OnceLock<Mutex<RedactorCache>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -209,6 +212,30 @@ pub fn invalidate_redactors(scope: &str, project_id: Option<&str>) {
     } else if let Some(project) = project_id {
         cache.retain(|(_, cached), _| cached != project);
     }
+}
+
+/// Process-cached `ChatStore` per harness root for hot paths (shell
+/// injection, tool-output scrubbing): opening a fresh pool per tool
+/// call would dominate Code Mode scripts. The cache holds a pool, so
+/// reads still see other connections' committed writes; the redactor
+/// cache above is invalidated explicitly on set/remove.
+pub async fn cached_store(harness_root: &Path) -> Result<ChatStore, StoreError> {
+    static STORES: OnceLock<Mutex<HashMap<std::path::PathBuf, ChatStore>>> = OnceLock::new();
+    let stores = STORES.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(store) = stores
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(harness_root)
+        .cloned()
+    {
+        return Ok(store);
+    }
+    let store = ChatStore::open(harness_root).await?;
+    stores
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(harness_root.to_path_buf(), store.clone());
+    Ok(store)
 }
 
 fn secret_record(row: &sqlx::sqlite::SqliteRow) -> EnvSecretRecord {
@@ -375,12 +402,12 @@ impl ChatStore {
         project_id: &str,
     ) -> Result<BTreeMap<String, String>, StoreError> {
         self.env_secrets_ensure().await?;
-        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        let rows = sqlx::query(
             "SELECT name, scope, value FROM env_secrets \
                  WHERE (scope = 'global' AND project_id IS NULL) \
                  OR (scope = 'project' AND project_id = ?) \
-                 ORDER BY name ASC, scope ASC, time_created ASC"
-        )))
+                 ORDER BY name ASC, scope ASC, time_created ASC",
+        )
         .bind(project_id)
         .fetch_all(&self.pool)
         .await?;
@@ -568,7 +595,7 @@ fn base64_encode(bytes: &[u8], url_safe: bool) -> String {
         }
     }
     if !url_safe {
-        while out.len() % 4 != 0 {
+        while !out.len().is_multiple_of(4) {
             out.push('=');
         }
     }
@@ -775,7 +802,7 @@ mod tests {
         let b64 = base64_encode(b"super-secret-value", false);
         assert_eq!(
             redactor.text(&format!("encoded {b64}")),
-            format!("encoded [REDACTED:KEY]")
+            "encoded [REDACTED:KEY]"
         );
         // JSON value walk.
         let scrubbed = redactor.value(&serde_json::json!({"k": "super-secret-value"}));

@@ -64,6 +64,8 @@ Invoke-Step "rune tests (launcher)" @("test", "-p", "stark-launcher") $desktop
 
 Invoke-Step "rune tests (kit/theme)" @("test", "-p", "stark-theme", "-p", "stark-kit") $desktop
 
+Invoke-Step "rune tests (app, no features)" @("test", "-p", "stark-rune-app") $desktop
+
 if (-not $SkipWasm) {
     Invoke-Step "rune wasm check" @(
         "check", "-p", "stark-rune-web", "--target", "wasm32-unknown-unknown"

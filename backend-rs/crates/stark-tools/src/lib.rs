@@ -373,6 +373,13 @@ impl ToolContext {
         }
     }
 
+    /// Session working directory (upstream `SessionCwd.current`):
+    /// relative tool paths resolve from here.
+    pub fn with_cwd(self, cwd: impl Into<PathBuf>) -> Self {
+        *self.cwd.lock().unwrap_or_else(|p| p.into_inner()) = cwd.into();
+        self
+    }
+
     pub fn with_session_env(mut self, env: std::collections::BTreeMap<String, String>) -> Self {
         self.session_env = Arc::new(env);
         self

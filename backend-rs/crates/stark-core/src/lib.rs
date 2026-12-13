@@ -37,6 +37,8 @@ pub mod integrations;
 pub mod machine_driver;
 pub mod machine_link;
 pub mod machine_noise;
+pub mod machine_path;
+pub mod machine_tools;
 mod notes;
 pub mod plugins;
 mod prompt;
@@ -588,10 +590,16 @@ async fn prepare_instructions(
     } else {
         None
     };
+    let session_cwd_overide = ctx.store.session_cwd_get(&ctx.chat_id).await.ok().flatten();
+    let session_cwd_path = session_cwd_overide
+        .as_ref()
+        .and_then(|cwd| cwd.get("absolute"))
+        .and_then(Value::as_str)
+        .map(std::path::PathBuf::from);
     let input = crate::context::SelectInput {
         harness_root: ctx.store.harness_root(),
         workspace: &ctx.workspace,
-        cwd: None,
+        cwd: session_cwd_path.as_deref(),
         skills,
         mcp,
         codemode,
@@ -734,6 +742,7 @@ pub async fn preview_system_prompt(
         tool_specs.retain(|spec| spec["function"]["name"] != "todowrite");
     }
     crate::env_secrets::push_request_secret_spec(&mut tool_specs);
+    crate::machine_tools::push_machine_tool_specs(&mut tool_specs);
     let tool_names = spec_names(&tool_specs);
     let persona = agent
         .persona
@@ -1130,6 +1139,7 @@ async fn run_agent_inner(
         initial_tool_specs.retain(|spec| spec["function"]["name"] != "todowrite");
     }
     crate::env_secrets::push_request_secret_spec(&mut initial_tool_specs);
+    crate::machine_tools::push_machine_tool_specs(&mut initial_tool_specs);
     let initial_tool_names = spec_names(&initial_tool_specs);
     // InstructionState.prepare runs before input promotion: any rendered
     // update lands ahead of the user turn as a chronological system entry.
@@ -1353,6 +1363,20 @@ async fn run_agent_inner(
         ctx.questions.clone(),
     )
     .with_harness_root(ctx.store.harness_root().to_path_buf())
+    .with_cwd(
+        ctx.store
+            .session_cwd_get(&ctx.chat_id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|cwd| {
+                cwd.get("absolute")
+                    .and_then(Value::as_str)
+                    .filter(|absolute| std::path::Path::new(absolute).is_absolute())
+                    .map(std::path::PathBuf::from)
+            })
+            .unwrap_or_else(|| ctx.workspace.clone()),
+    )
     .with_model(ctx.model.clone())
     .with_session_env(
         ctx.store
@@ -1541,6 +1565,7 @@ async fn run_agent_inner(
             tool_specs.retain(|spec| spec["function"]["name"] != "todowrite");
         }
         crate::env_secrets::push_request_secret_spec(&mut tool_specs);
+        crate::machine_tools::push_machine_tool_specs(&mut tool_specs);
         // Group powers are runtime-scoped: only a group item/chat/supervisor
         // run gets them, and they stay direct even when Code Mode is enabled.
         if ctx.group.is_some() {
@@ -2841,6 +2866,17 @@ async fn run_agent_inner(
                 } else {
                     agents_tools::handle(&ctx, &args).await
                 }
+            } else if matches!(
+                call.function.name.as_str(),
+                "machine_list"
+                    | "machine_copy"
+                    | "machine_move"
+                    | "machine_forward"
+                    | "machine_unforward"
+            ) {
+                crate::machine_tools::machine_tool(&ctx, &call.function.name, &args).await
+            } else if call.function.name == "cd" {
+                crate::machine_tools::cd_tool(&ctx, &args).await
             } else if call.function.name == "request_secret" {
                 crate::env_secrets::request_secret(&ctx, &args).await
             } else if call.function.name == "ask_user_question" {

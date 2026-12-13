@@ -2585,6 +2585,31 @@ impl ChatStore {
         Ok(())
     }
 
+    /// Session working directory override (upstream `SessionCwd`):
+    /// `{absolute, environment}` JSON, `None` = session default.
+    /// Stored in the session plugin namespace keyed by session id.
+    pub async fn session_cwd_get(&self, session_id: &str) -> Result<Option<Value>, StoreError> {
+        self.plugin_kv_get("opencode.session", &format!("cwd:{session_id}"))
+            .await
+    }
+
+    pub async fn session_cwd_set(
+        &self,
+        session_id: &str,
+        cwd: Option<&Value>,
+    ) -> Result<(), StoreError> {
+        match cwd {
+            Some(value) => {
+                self.plugin_kv_set("opencode.session", &format!("cwd:{session_id}"), value)
+                    .await
+            }
+            None => {
+                self.plugin_kv_remove("opencode.session", &format!("cwd:{session_id}"))
+                    .await
+            }
+        }
+    }
+
     pub async fn plugin_kv_remove(&self, plugin_id: &str, key: &str) -> Result<(), StoreError> {
         self.plugin_kv_ensure().await?;
         sqlx::query("DELETE FROM plugin_kv WHERE plugin_id = ? AND key = ?")

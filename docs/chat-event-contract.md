@@ -678,11 +678,26 @@ os/arch/version), incompatible (last refusal), offline (paired),
 unpaired. Home identity: raw 32-byte seed at
 `.deep_agents/machine/home-key` (0o700/0o600, never replaced).
 Divergences: protocol 4 (mux-v1 channels) is refused with the
-protocol-mismatch hint until mux lands; no machine process tools
-(`start`/`attach`/`kill`), peer links, or worker update
-application yet — update and shell routing over machines are the
-driver slice. Inbound `fs` calls from a worker are answered by
-the home-side filesystem mirror the worker's hello home names.
+protocol-mismatch hint until mux lands; peer links and worker
+update application are not implemented yet.
+
+Machine driver + tools (same flag): a process driver tracks
+per-machine processes (`started` pid settling, `failed`
+start/attach/kill recovery rules, output offsets with gap
+re-attach on exit, `release` on exit, kill with 3s force
+escalation, stdin writes ≤64KiB chunks with pending guard,
+15s start grace then Unknown). Instance change on reconnect
+fails tracked processes `Restarted`; same instance re-attaches
+from delivered offsets. Tools: `machine_list` (Info list),
+`machine_copy`/`machine_move` (streamed through this server via
+sibling temp + atomic move; source removed on move; broker
+approval for external endpoints), `cd` (session cwd override in
+plugin_kv `opencode.session`, applied from the next step;
+instruction selection and relative tool paths honor it).
+`machine_forward`/`unforward` refuse typed until peer links.
+Divergences: no link failover/draining, no direct
+worker-to-worker transfers (all relayed), approvals ride the
+broker question instead of permission rules.
 
 Client-hosted MCP attach: `POST /api/experimental/client-mcp/token`
 (header `x-opencode-ticket: 1` + origin check) mints a single-use

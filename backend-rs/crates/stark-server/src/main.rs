@@ -59,6 +59,7 @@ mod schedule_runner;
 mod screen_routes;
 mod space_store;
 mod voice;
+mod watches;
 use durable_agents::agent_loop;
 use group_runner::group_loop;
 use inbox_loop::inbox_loop;
@@ -753,6 +754,53 @@ async fn main() -> anyhow::Result<()> {
     // register at startup; changed events publish onto the owning
     // session's event bus as `rpc.<id>.<event>`.
     let _goal_rpc = stark_core::plugins::register_goal_rpc(state.store.clone());
+    // Server-hosted console_watch tools (specs registered only
+    // while the flag is on; dispatch refuses otherwise).
+    if stark_config::flags::enabled("console_watches") {
+        let hook_state = state.clone();
+        stark_core::set_shell_completed_hook(std::sync::Arc::new(
+            move |chat_id: String, command: String, output: String, exit_code: i64| {
+                let state = hook_state.clone();
+                tokio::spawn(async move {
+                    watches::after_shell_completed(&state, &chat_id, &command, &output, exit_code)
+                        .await;
+                });
+            },
+        ));
+        let watch_state = state.clone();
+        let specs: Vec<(String, Value)> = watches::watch_tool_specs()
+            .into_iter()
+            .map(|spec| {
+                let name = spec["function"]["name"].as_str().unwrap_or("").to_string();
+                (name, spec)
+            })
+            .collect();
+        stark_core::register_server_tools(
+            specs,
+            std::sync::Arc::new(move |name: String, args: Value| {
+                let state = watch_state.clone();
+                Box::pin(async move {
+                    // The run-loop RunContext is not reachable from
+                    // the server handler; watch tools only need the
+                    // chat id, which rides in args envelope set by
+                    // core dispatch under `_chat_id`… core does not
+                    // inject it, so the handler resolves via the
+                    // thread-local set at dispatch time below.
+                    let chat_id = args
+                        .get("_chat_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let mut clean = args.clone();
+                    if let Some(object) = clean.as_object_mut() {
+                        object.remove("_chat_id");
+                    }
+                    let ctx = watch_run_context(&state, &chat_id).await;
+                    watches::watch_tool(&state, &ctx, &name, &clean).await
+                })
+            }),
+        );
+    }
     mcp_manager.attach_store(state.store.clone());
     {
         let sink_state = state.clone();
@@ -1717,6 +1765,18 @@ async fn main() -> anyhow::Result<()> {
                 {
                     break;
                 }
+            }
+        }));
+    }
+    // Console event watches connection (upstream hub `run`):
+    // WebSocket first, long-poll fallback, only while the
+    // console_watches flag is on and a credential is active.
+    {
+        let watch_state = state.clone();
+        let watch_shutdown = shutdown.clone();
+        background.push(tokio::spawn(async move {
+            if stark_config::flags::enabled("console_watches") {
+                watches::watches_loop(watch_state, watch_shutdown).await;
             }
         }));
     }
@@ -9260,6 +9320,61 @@ async fn env_secret_remove_handler(
     }
 }
 
+/// Minimal RunContext for server-hosted watch tools (they only
+/// need chat identity + store).
+async fn watch_run_context(state: &ServerState, chat_id: &str) -> stark_core::RunContext {
+    let row = state.store.get_chat(chat_id).await.ok().flatten();
+    let workspace = row
+        .as_ref()
+        .and_then(|row| {
+            row.get("workspacePath")
+                .or_else(|| row.get("workspace_path"))
+        })
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| state.harness_root.clone());
+    let (tx, _) = tokio::sync::broadcast::channel(4);
+    stark_core::RunContext {
+        group: None,
+        chat_id: chat_id.to_string(),
+        workspace_id: row
+            .as_ref()
+            .and_then(|row| row.get("workspaceId").or_else(|| row.get("workspace_id")))
+            .and_then(Value::as_str)
+            .unwrap_or("ws-harness")
+            .to_string(),
+        workspace,
+        role: None,
+        scope: row
+            .as_ref()
+            .and_then(|row| row.get("agentKey").or_else(|| row.get("agent_key")))
+            .and_then(Value::as_str)
+            .unwrap_or("agent")
+            .to_string(),
+        depth: 0,
+        file_access: stark_core::FileAccess::Write,
+        model: row
+            .as_ref()
+            .and_then(|row| row.get("model"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        temperature: 0.0,
+        images: Vec::new(),
+        provider: state.provider.clone(),
+        store: state.store.clone(),
+        questions: state.questions.clone(),
+        tx,
+        latest: Arc::new(Mutex::new(None)),
+        steering: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+        follow_up: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+        checkpoint: None,
+        cancel: tokio_util::sync::CancellationToken::new(),
+        config: None,
+        on_job_done: None,
+    }
+}
+
 /// Broker approval for MCP App calls/reads (upstream permission
 /// assert): Approve/Deny question attributed to the session.
 async fn mcp_app_approve(
@@ -11424,6 +11539,8 @@ async fn delete_chat_handler(
     let ok = state.store.delete_chat(&chat_id).await.unwrap_or(false);
     if ok {
         let _ = state.store.remove_session_search(&chat_id).await;
+        // Upstream session.deleted: forget watches for the session.
+        watches::forget_session(&state, &chat_id).await;
     }
     state.runs.forget(&chat_id);
     Json(json!({"status": if ok { "ok" } else { "not found" }}))
@@ -14473,6 +14590,10 @@ async fn admit_chat_input(
         )
         .await
         .map_err(|error| error.to_string())?;
+    if inserted {
+        // Upstream prompt hook: a user prompt resets the wake streak.
+        watches::note_user_prompt(state, chat_id).await;
+    }
     let live = if inserted {
         let input = RunInput {
             id: id.clone(),

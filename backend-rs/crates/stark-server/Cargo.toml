@@ -43,6 +43,8 @@ tracing-log = "0.2"
 url = "2"
 uuid.workspace = true
 portable-pty = "0.9"
+regex.workspace = true
+tokio-tungstenite = "0.26"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [target.'cfg(unix)'.dependencies]

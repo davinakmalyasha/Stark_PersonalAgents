@@ -60,6 +60,92 @@ pub use agents::{
 
 pub type JobDoneHook = Arc<dyn Fn(String) + Send + Sync>;
 
+/// Server-hosted tool dispatch (upstream plugin `ctx.tool` for
+/// server-owned tools like console watches): the server installs a
+/// handler at startup; core routes matching tool names here instead
+/// of the tools-layer dispatch. Specs are pushed into run-loop
+/// catalogs while registered.
+pub type ServerToolHandler = Arc<
+    dyn Fn(
+            String,
+            Value,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = stark_tools::ToolOutcome> + Send>>
+        + Send
+        + Sync,
+>;
+
+type ServerToolRegistry = Option<(Vec<(String, Value)>, ServerToolHandler)>;
+
+static SERVER_TOOLS: std::sync::OnceLock<std::sync::Mutex<ServerToolRegistry>> =
+    std::sync::OnceLock::new();
+
+/// Registers server-hosted tools (name → spec) with their dispatch
+/// handler. Called once at server startup.
+pub fn register_server_tools(specs: Vec<(String, Value)>, handler: ServerToolHandler) {
+    let cell = SERVER_TOOLS.get_or_init(|| std::sync::Mutex::new(None));
+    *cell.lock().unwrap_or_else(|p| p.into_inner()) = Some((specs, handler));
+}
+
+/// Pushes registered server-tool specs that aren't already present.
+pub fn push_server_tool_specs(specs: &mut Vec<Value>) {
+    let Some(registered) = SERVER_TOOLS.get() else {
+        return;
+    };
+    let guard = registered.lock().unwrap_or_else(|p| p.into_inner());
+    let Some((entries, _handler)) = guard.as_ref() else {
+        return;
+    };
+    for (_name, spec) in entries {
+        let name = spec["function"]["name"].as_str().unwrap_or("");
+        if !name.is_empty()
+            && !specs
+                .iter()
+                .any(|existing| existing["function"]["name"] == name)
+        {
+            specs.push(spec.clone());
+        }
+    }
+}
+
+/// Shell-completed hook (upstream `execute.after` for shell):
+/// installed by the server to auto-watch what a finished shell
+/// command started (Console watches).
+pub type ShellCompletedHook = Arc<dyn Fn(String, String, String, i64) + Send + Sync>;
+
+static SHELL_COMPLETED_HOOK: std::sync::OnceLock<std::sync::Mutex<Option<ShellCompletedHook>>> =
+    std::sync::OnceLock::new();
+
+pub fn set_shell_completed_hook(hook: ShellCompletedHook) {
+    let cell = SHELL_COMPLETED_HOOK.get_or_init(|| std::sync::Mutex::new(None));
+    *cell.lock().unwrap_or_else(|p| p.into_inner()) = Some(hook);
+}
+
+pub fn shell_completed_hook() -> Option<ShellCompletedHook> {
+    SHELL_COMPLETED_HOOK
+        .get()
+        .and_then(|cell| cell.lock().ok().and_then(|guard| guard.clone()))
+}
+
+/// Routes a tool call to the server handler when registered.
+/// Returns None when the name isn't a server tool.
+pub async fn dispatch_server_tool(name: &str, args: Value) -> Option<stark_tools::ToolOutcome> {
+    let handler = {
+        let registered = SERVER_TOOLS.get()?;
+        let guard = registered.lock().unwrap_or_else(|p| p.into_inner());
+        let (entries, handler) = guard.as_ref()?;
+        if entries
+            .iter()
+            .any(|(registered_name, _)| registered_name == name)
+        {
+            handler.clone()
+        } else {
+            return None;
+        }
+    };
+    Some(handler(name.to_string(), args).await)
+}
+
 const HISTORY_LIMIT: usize = 200;
 /// Upstream `MAX_STEPS_PROMPT` (session/runner/llm.ts), appended as an
 /// assistant message on the agent's last allowed step.
@@ -744,6 +830,7 @@ pub async fn preview_system_prompt(
     }
     crate::env_secrets::push_request_secret_spec(&mut tool_specs);
     crate::machine_tools::push_machine_tool_specs(&mut tool_specs);
+    crate::push_server_tool_specs(&mut tool_specs);
     let tool_names = spec_names(&tool_specs);
     let persona = agent
         .persona
@@ -1145,6 +1232,7 @@ async fn run_agent_inner(
     }
     crate::env_secrets::push_request_secret_spec(&mut initial_tool_specs);
     crate::machine_tools::push_machine_tool_specs(&mut initial_tool_specs);
+    crate::push_server_tool_specs(&mut initial_tool_specs);
     let initial_tool_names = spec_names(&initial_tool_specs);
     // InstructionState.prepare runs before input promotion: any rendered
     // update lands ahead of the user turn as a chronological system entry.
@@ -1582,6 +1670,7 @@ async fn run_agent_inner(
         }
         crate::env_secrets::push_request_secret_spec(&mut tool_specs);
         crate::machine_tools::push_machine_tool_specs(&mut tool_specs);
+        crate::push_server_tool_specs(&mut tool_specs);
         // Group powers are runtime-scoped: only a group item/chat/supervisor
         // run gets them, and they stay direct even when Code Mode is enabled.
         if ctx.group.is_some() {
@@ -2919,9 +3008,40 @@ async fn run_agent_inner(
                 let outcome = stark_tools::dispatch(&call.function.name, &args, &tools).await;
                 maybe_flip_plan_mode(&ctx, &mode, &outcome).await;
                 outcome
+            } else if call.function.name.starts_with("console_watch_") {
+                // Server-hosted tools receive the chat id envelope so
+                // the server handler can build its run context.
+                let mut envelope = args.clone();
+                if let Some(object) = envelope.as_object_mut() {
+                    object.insert("_chat_id".to_string(), json!(ctx.chat_id));
+                }
+                match crate::dispatch_server_tool(&call.function.name, envelope).await {
+                    Some(outcome) => outcome,
+                    None => stark_tools::dispatch(&call.function.name, &args, &tools).await,
+                }
             } else {
                 stark_tools::dispatch(&call.function.name, &args, &tools).await
             };
+            // Console shell auto-watch (upstream execute.after hook):
+            // completed shell commands that started something worth
+            // watching register it off the tool call's path.
+            if stark_config::flags::enabled("console_watches")
+                && matches!(call.function.name.as_str(), "shell" | "bash")
+                && !outcome.is_error
+                && let Some(command) = args.get("command").and_then(Value::as_str)
+            {
+                let command = command.to_string();
+                let output = outcome.content.clone();
+                let hook = crate::shell_completed_hook();
+                if let Some(hook) = hook {
+                    hook(
+                        ctx.chat_id.clone(),
+                        command,
+                        output,
+                        outcome.exit_code.map(i64::from).unwrap_or(0),
+                    );
+                }
+            }
             // Env-secret scrub for core-branched tools (upstream
             // `execute.after` hook covers every tool; tools-layer
             // dispatch scrubs itself).

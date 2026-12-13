@@ -550,9 +550,32 @@ sources (`OpenCode Console instruction <id>` paths) and
 slug match, SKILL.md frontmatter validity — upstream texts) and
 materialize under `.deep_agents/skills/console/<slug>/` for the
 ordinary catalog; failures keep the last shown copies.
-Remaining Console application: event watches, Console artifacts,
-and web search (documented divergence in
-`stark-core/src/console.rs` — no provider plugin host).
+Event watches (flag `console_watches` + watches header on the
+remote config): one hub connection — WebSocket
+`/api/event-watches/stream` first (lease close 4401 reconnects
+immediately; oversized 1009 logs and backs off), long-poll
+`/api/event-watches/events?wait=25&cursor=` fallback with 10-minute
+WS retry, exponential backoff 1s→60s. Inbound batches settle:
+status changes wait 15s quiet / 30s max; anything written (or an
+`event`) goes at once with what was held. Delivery wakes sessions
+through deterministic-id synthetics (`msg_watch_<sha256(ids)[..26]>`,
+conflict-on-replay acks without re-waking) with upstream wake
+texts/descriptions verbatim, fence-aware bodies, and the
+5-in-10-minutes / 20-since-prompt limits (own words reset;
+CI kinds count to prompt limit only; unattended skip the prompt
+limit only). Acked in ≤1000-id chunks. Tools shipped in the
+`console_watch` namespace: `watch` (target or server+event,
+unattended mark), `unwatch`, `watches`, `events` (descriptions
+collapsed, 300-char cut). Shell auto-watch on completed shell
+commands: `gh pr create` URLs, `git push` github branches, and
+artifact-share slugs (root session) register watches off the tool
+path; 403 refusals notify once per reason. User prompts clear
+the streak; chat deletion forgets (72h marks) and cancels
+server-side. Divergences: single-process hub (no multi-Location
+refcount), WS acks also sent via HTTP `/ack`.
+Remaining Console application: Console artifacts and web search
+(documented divergence in `stark-core/src/console.rs` — no
+provider plugin host).
 
 Connection attempts: `POST /api/integration/{id}/connect/oauth`
 begins an MCP OAuth attempt (10-minute lifetime; browser callback

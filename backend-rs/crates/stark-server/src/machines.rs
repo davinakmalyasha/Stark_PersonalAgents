@@ -247,16 +247,85 @@ pub(crate) async fn machine_remove_handler(
 pub(crate) async fn machine_update_handler(
     State(state): State<ServerState>,
     Path(name): Path<String>,
-    Json(_request): Json<Value>,
+    Json(request): Json<Value>,
 ) -> Response {
-    match state.store.machine_get(&name).await {
-        Ok(Some(_)) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"error": format!("machine '{name}' is not online")})),
+    let record = match state.store.machine_get(&name).await {
+        Ok(Some(record)) => record,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({
+                    "_tag": "MachineNotFoundError",
+                    "machine": name,
+                    "message": format!("No machine named \"{name}\"."),
+                })),
+            )
+                .into_response();
+        }
+        Err(error) => return bad_request(error.to_string()).into_response(),
+    };
+    let version = request.get("version").and_then(Value::as_str);
+    let mode = request.get("mode").and_then(Value::as_str);
+    let _ = &record;
+    match stark_core::machine_driver::update_machine(&name, version, mode).await {
+        Ok(result) => Json(json!({"data": result})).into_response(),
+        Err(stark_core::machine_driver::UpdateError::InvalidVersion { version }) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!("Invalid worker version: {version}"),
+                "kind": "invalid_version",
+                "field": "version",
+            })),
         )
             .into_response(),
-        Ok(None) => not_found(format!("machine not found: {name}")).into_response(),
-        Err(error) => bad_request(error.to_string()).into_response(),
+        Err(stark_core::machine_driver::UpdateError::Failed { reason, detail }) => {
+            let message = match &detail {
+                Some(detail) => {
+                    format!("{name}'s worker refused the update ({reason}): {detail}")
+                }
+                None => format!("{name}'s worker refused the update ({reason})"),
+            };
+            (
+                StatusCode::CONFLICT,
+                Json(json!({"_tag": "ConflictError", "message": message, "resource": name})),
+            )
+                .into_response()
+        }
+        Err(stark_core::machine_driver::UpdateError::Timeout) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "_tag": "ServiceUnavailableError",
+                "message": format!("{name}'s worker did not answer the update within 30 seconds."),
+                "service": name,
+            })),
+        )
+            .into_response(),
+        Err(stark_core::machine_driver::UpdateError::Offline { refused }) => {
+            let message = match &refused {
+                Some(reason) => format!("{name} is offline: {reason}"),
+                None => format!(
+                    "{name} is offline; its worker updates once it reconnects and is asked again."
+                ),
+            };
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "_tag": "ServiceUnavailableError",
+                    "message": message,
+                    "service": name,
+                })),
+            )
+                .into_response()
+        }
+        Err(stark_core::machine_driver::UpdateError::Unknown) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "_tag": "ServiceUnavailableError",
+                "message": format!("Lost connection to {name}; the update may or may not have started."),
+                "service": name,
+            })),
+        )
+            .into_response(),
     }
 }
 

@@ -692,6 +692,161 @@ pub async fn kill_process(
     }
 }
 
+/// Upstream `Machine.Version` pattern: major.minor.patch, ASCII
+/// digits, no leading zeros.
+pub fn valid_version(version: &str) -> bool {
+    let parts: Vec<&str> = version.split('.').collect();
+    parts.len() == 3
+        && parts.iter().all(|part| {
+            !part.is_empty()
+                && part.bytes().all(|b| b.is_ascii_digit())
+                && (part.len() == 1 || !part.starts_with('0'))
+                && part.parse::<u64>().is_ok_and(|n| n <= i64::MAX as u64)
+        })
+}
+
+fn parse_version(version: &str) -> Option<(i64, i64, i64)> {
+    let parts: Vec<&str> = version.split('.').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    Some((
+        parts[0].parse().ok()?,
+        parts[1].parse().ok()?,
+        parts[2].parse().ok()?,
+    ))
+}
+
+/// Upstream `atLeast` (driver.ts).
+pub fn version_at_least(version: &str, minimum: &str) -> bool {
+    let (Some(left), Some(right)) = (parse_version(version), parse_version(minimum)) else {
+        return false;
+    };
+    left.0 != right.0 && left.0 > right.0
+        || left.0 == right.0 && left.1 != right.1 && left.1 > right.1
+        || left.0 == right.0 && left.1 == right.1 && left.2 >= right.2
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum UpdateError {
+    /// Invalid version string → 400 invalid_version.
+    InvalidVersion { version: String },
+    /// Worker refused → 409 Conflict.
+    Failed {
+        reason: String,
+        detail: Option<String>,
+    },
+    /// No answer within 30s → 503.
+    Timeout,
+    /// Offline → 503 with upstream wording.
+    Offline { refused: Option<Value> },
+    /// Connection lost mid-update → 503.
+    Unknown,
+}
+
+impl std::fmt::Display for UpdateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            UpdateError::InvalidVersion { version } => {
+                write!(f, "Invalid worker version: {version}")
+            }
+            UpdateError::Failed { reason, detail } => match detail {
+                Some(detail) => write!(f, "worker update refused ({reason}): {detail}"),
+                None => write!(f, "worker update refused ({reason})"),
+            },
+            UpdateError::Timeout => {
+                write!(f, "the worker did not answer the update within 30 seconds")
+            }
+            UpdateError::Offline { refused } => match refused {
+                Some(reason) => write!(f, "offline refusal: {reason}"),
+                None => write!(f, "offline"),
+            },
+            UpdateError::Unknown => write!(f, "update outcome unknown"),
+        }
+    }
+}
+
+/// Asks a machine's worker to update (upstream driver `update`):
+/// validates the version, short-circuits when already at/above the
+/// recommended version, sends `update` and returns the first answer.
+pub async fn update_machine(
+    machine: &str,
+    version: Option<&str>,
+    mode: Option<&str>,
+) -> Result<Value, UpdateError> {
+    let target = version.unwrap_or(crate::machine_link::WORKER_VERSION);
+    if !valid_version(target) {
+        return Err(UpdateError::InvalidVersion {
+            version: target.to_string(),
+        });
+    }
+    let Some(connection) = crate::machine_link::live_connection(machine) else {
+        return Err(UpdateError::Offline { refused: None });
+    };
+    let Some(hello_version) = connection
+        .hello
+        .get("version")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    else {
+        return Err(UpdateError::Failed {
+            reason: "unsupported".to_string(),
+            detail: Some(
+                "worker predates remote updates; update opencode-worker on that machine manually once"
+                    .to_string(),
+            ),
+        });
+    };
+    if version.is_none() && version_at_least(&hello_version, crate::machine_link::WORKER_VERSION) {
+        return Ok(json!({
+            "machine": machine,
+            "version": hello_version,
+            "state": "up-to-date",
+        }));
+    }
+    let mode = mode.unwrap_or("drain");
+    let message = json!({
+        "type": "update",
+        "version": target,
+        "mode": mode,
+    });
+    let answer = match call_worker(machine, message, Duration::from_secs(30)).await {
+        Ok(answer) => answer,
+        Err(error) => {
+            return Err(if error.lost.is_some() {
+                UpdateError::Unknown
+            } else {
+                UpdateError::Timeout
+            });
+        }
+    };
+    if answer.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err(UpdateError::Failed {
+            reason: answer
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("refused")
+                .to_string(),
+            detail: answer
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        });
+    }
+    let mut result = json!({
+        "machine": machine,
+        "version": target,
+        "state": answer.get("state").and_then(Value::as_str).unwrap_or("downloading"),
+    });
+    if let Some(value) = answer.get("runningProcesses") {
+        result["runningProcesses"] = value.clone();
+    }
+    if let Some(value) = answer.get("activeForwards") {
+        result["activeForwards"] = value.clone();
+    }
+    Ok(result)
+}
+
 /// Releases a finished process (upstream sends `release` on exit;
 /// safe to repeat).
 pub fn release_process(machine: &str, process_id: &str) {

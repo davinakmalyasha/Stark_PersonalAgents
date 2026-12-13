@@ -986,6 +986,29 @@ pub async fn update_machine(
 }
 
 /// Releases a finished process (upstream sends `release` on exit;
+/// safe to repeat). A still-running process is killed first with
+/// the release force-kill window (upstream scope-close stop):
+/// SIGTERM, escalating to SIGKILL after RELEASE_FORCE_KILL_AFTER.
+pub async fn release_process_force(machine: &str, process_id: &str) {
+    let running = driver_for(machine)
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .processes
+        .get(process_id)
+        .is_some_and(|process| process.exited.is_none());
+    if running {
+        let _ = kill_process(
+            machine,
+            process_id,
+            "SIGTERM",
+            Some(RELEASE_FORCE_KILL_AFTER),
+        )
+        .await;
+    }
+    release_process(machine, process_id);
+}
+
+/// Releases a finished process (upstream sends `release` on exit;
 /// safe to repeat).
 pub fn release_process(machine: &str, process_id: &str) {
     let _ = send_to_worker(machine, json!({"type": "release", "id": process_id}));

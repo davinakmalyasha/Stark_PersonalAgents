@@ -667,13 +667,18 @@ pub async fn cd_tool(ctx: &RunContext, args: &Value) -> ToolOutcome {
                 ));
             }
             let absolute = path.to_string_lossy().replace('\\', "/");
-            let _ = ctx
+            if let Err(error) = ctx
                 .store
                 .session_cwd_set(
                     &ctx.chat_id,
-                    Some(&json!({"absolute": absolute, "environment": "local"})),
+                    Some(&json!({"absolute": absolute.clone(), "environment": "local"})),
                 )
-                .await;
+                .await
+            {
+                return ToolOutcome::err(format!(
+                    "Unable to change working directory to {trimmed}: {error}"
+                ));
+            }
             ToolOutcome::ok(format!(
                 "Working directory set to {absolute} from the next step. Other tool calls in this step still use the previous working directory."
             ))
@@ -843,7 +848,7 @@ pub async fn machine_shell(ctx: &RunContext, tools: &ToolContext, args: &Value) 
                     "<background-result kind=\"shell\" id=\"{process_id}\" state=\"completed\" command=\"{command}\">\n{text}\n</background-result>"
                 ));
             }
-            crate::machine_driver::release_process(&machine, &process_id);
+            crate::machine_driver::release_process_force(&machine, &process_id).await;
         })
     };
     if background_arg {
@@ -898,7 +903,7 @@ pub async fn machine_shell(ctx: &RunContext, tools: &ToolContext, args: &Value) 
             .await;
             let output = crate::machine_driver::process_output(&machine, &process_id, "all");
             let text = String::from_utf8_lossy(&output).to_string();
-            crate::machine_driver::release_process(&machine, &process_id);
+            crate::machine_driver::release_process_force(&machine, &process_id).await;
             ToolOutcome::err_class(
                 stark_tools::ToolErrorClass::Cancelled,
                 format!("{text}\n\n[INTERRUPTED]"),
@@ -935,7 +940,7 @@ pub async fn machine_shell(ctx: &RunContext, tools: &ToolContext, args: &Value) 
             let text = String::from_utf8_lossy(&output).to_string();
             let code = exit.get("code").and_then(Value::as_i64);
             let signal = exit.get("signal").and_then(Value::as_str);
-            crate::machine_driver::release_process(&machine, &process_id);
+            crate::machine_driver::release_process_force(&machine, &process_id).await;
             let mut outcome = if code == Some(0) || (code.is_none() && signal.is_none()) {
                 ToolOutcome::ok(text.clone())
             } else {

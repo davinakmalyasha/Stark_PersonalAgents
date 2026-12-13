@@ -1106,7 +1106,11 @@ async fn serve_machine_link(
         }
     };
     let _ = state.store.machine_set_incompatible(&machine, None).await;
-    stark_core::machine_driver::on_hello(&machine, &hello);
+    // Resume bookkeeping now; attach/kill/release messages are sent
+    // through the outbox AFTER registration below (the connection
+    // must be live for `send_to_worker` to reach it). Protocol-4
+    // hellos are refused before any resume sends.
+    let resume_messages = stark_core::machine_driver::on_hello(&machine, &hello);
     let protocol = hello.get("protocol").and_then(Value::as_i64).unwrap_or(3);
     if protocol >= 4 {
         // Protocol 4 (mux-v1) is not served yet — same refusal hint.
@@ -1162,7 +1166,10 @@ async fn serve_machine_link(
         outbox: outbox_tx,
         abort,
     });
-    link::register_connection(connection);
+    link::register_connection(connection.clone());
+    for message in resume_messages {
+        let _ = connection.outbox.send(message);
+    }
     // Inbound loop: fs replies are handed to home-initiated waiters;
     // everything else (process output/exit, peer answers) is surfaced
     // by the driver slice. Any decode failure ends the link

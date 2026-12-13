@@ -32,14 +32,19 @@ pub struct MachineRecord {
 }
 
 /// The pending invite's `replace` flag rides in the reach sidecar
+/// array as a trailing `{"__invite_replace": bool}` element
 /// (upstream stores it on the KV invitation alongside the hash).
 fn invite_replace_flag(reach_json: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(reach_json)
         .ok()
         .and_then(|value| {
-            value
-                .get("__invite_replace")
-                .and_then(serde_json::Value::as_bool)
+            value.as_array().map(|items| {
+                items.iter().any(|item| {
+                    item.get("__invite_replace")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false)
+                })
+            })
         })
         .unwrap_or(false)
 }
@@ -121,6 +126,7 @@ impl ChatStore {
              ON CONFLICT(name) DO UPDATE SET reach_json = excluded.reach_json,
                join_token_hash = excluded.join_token_hash,
                join_expires_ms = excluded.join_expires_ms,
+               paired_key = excluded.paired_key,
                paired_keys_json = excluded.paired_keys_json,
                incompatible_json = excluded.incompatible_json,
                updated_at = excluded.updated_at",

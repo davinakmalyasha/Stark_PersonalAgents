@@ -1377,7 +1377,6 @@ async fn run_agent_inner(
             .and_then(|cwd| {
                 cwd.get("absolute")
                     .and_then(Value::as_str)
-                    .filter(|absolute| std::path::Path::new(absolute).is_absolute())
                     .map(std::path::PathBuf::from)
             })
             .unwrap_or_else(|| ctx.workspace.clone()),
@@ -1487,7 +1486,6 @@ async fn run_agent_inner(
                 .as_ref()
                 .and_then(|cwd| cwd.get("absolute"))
                 .and_then(Value::as_str)
-                .filter(|absolute| std::path::Path::new(absolute).is_absolute())
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(|| ctx.workspace.clone());
             tools.set_current_dir(next_cwd);

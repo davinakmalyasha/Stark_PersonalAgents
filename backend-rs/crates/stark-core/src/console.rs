@@ -1147,7 +1147,22 @@ pub struct ConsoleSnapshot {
     pub watches: bool,
     pub lists: bool,
     pub artifacts: bool,
+    /// Console instruction files ({id, content}) from the lists fetch.
+    pub instructions: Vec<Value>,
+    /// Downloaded Console skills (slug, parsed name/description,
+    /// SKILL.md content, bundle files) materialized to disk.
+    pub skills: Vec<ConsoleSkill>,
     pub fetched_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConsoleSkill {
+    pub slug: String,
+    pub version: String,
+    pub name: String,
+    pub description: String,
+    pub main: String,
+    pub files: Vec<(String, String)>,
 }
 
 const SNAPSHOT_MAX_AGE_MS: i64 = 5 * 60 * 1000;
@@ -1195,11 +1210,18 @@ pub async fn console_snapshot(
         return Ok((Some(snapshot), Some(key)));
     }
     let remote = fetch_remote_config(&value).await?;
+    let (instructions, skills) = if remote.lists {
+        sync_console_lists(&value).await
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let snapshot = ConsoleSnapshot {
         document: remote.document.as_ref().map(sanitize_remote_config),
         watches: remote.watches,
         lists: remote.lists,
         artifacts: remote.artifacts,
+        instructions,
+        skills,
         fetched_ms: now,
     };
     *cache.lock().unwrap() = Some((key.clone(), snapshot.clone()));
@@ -1233,6 +1255,323 @@ pub fn publish_console_snapshot(
             entries.retain(|entry| entry.source != "integration:opencode");
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Instructions/skills sync (upstream fetchList + downloadSkill +
+// syncInstructionsAndSkills)
+
+/// Upstream `isSafeSegment` (skill/discovery.ts).
+pub fn is_safe_segment(value: &str) -> bool {
+    !value.is_empty()
+        && value != "."
+        && value != ".."
+        && !value.contains('/')
+        && !value.contains('\\')
+        && !value.contains('\0')
+}
+
+/// Upstream `isSafeRelativePath` (skill/discovery.ts).
+pub fn is_safe_relative_path(value: &str) -> bool {
+    if value.is_empty()
+        || value.contains('\\')
+        || value.contains('\0')
+        || value.contains('?')
+        || value.contains('#')
+    {
+        return false;
+    }
+    if reqwest::Url::parse(value).is_ok() {
+        return false;
+    }
+    let posix_absolute = value.starts_with('/');
+    let win_absolute = (value.len() >= 3
+        && value.as_bytes()[1] == b':'
+        && value.as_bytes()[0].is_ascii_alphabetic()
+        && matches!(value.as_bytes()[2], b'\\' | b'/'))
+        || value.starts_with("\\\\");
+    if posix_absolute || win_absolute {
+        return false;
+    }
+    value.split('/').all(|segment| {
+        let decoded = percent_decode(segment);
+        is_safe_segment(&decoded)
+    })
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(value) = u8::from_str_radix(hex, 16) {
+                out.push(value);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Upstream `fetchList`: 404 or non-SSO 403 → empty list (None);
+/// other errors fail (caller keeps last). 5s timeout.
+async fn fetch_console_list(
+    client: &reqwest::Client,
+    value: &Value,
+    path: &str,
+) -> Result<Option<Value>, String> {
+    let server = console_server(value);
+    let mut request = client
+        .get(format!("{server}{path}"))
+        .header("accept", "application/json");
+    for (name, header_value) in console_headers(value) {
+        request = request.header(name, header_value);
+    }
+    let work = async {
+        let response = request.send().await.map_err(|error| error.to_string())?;
+        let status = response.status();
+        let body = response.json::<Value>().await.unwrap_or(Value::Null);
+        if status.as_u16() == 404 {
+            return Ok(None);
+        }
+        if status.as_u16() == 403 {
+            let sso = body.get("_tag").and_then(Value::as_str) == Some("SsoRequired")
+                && body.get("orgId").and_then(Value::as_str).is_some()
+                && body.get("connectionId").and_then(Value::as_str).is_some();
+            if !sso {
+                return Ok(None);
+            }
+        }
+        if !status.is_success() {
+            return Err(format!("GET {path} failed with {status}"));
+        }
+        Ok(Some(body))
+    };
+    match tokio::time::timeout(Duration::from_secs(5), work).await {
+        Ok(result) => result,
+        Err(_) => Err(format!("GET {path} timed out")),
+    }
+}
+
+/// Downloads one Console skill bundle (upstream `downloadSkill`):
+/// slug safety, slug match, file-path safety, SKILL.md presence and
+/// frontmatter validity (name/description via the shared parser
+/// semantics). 30s timeout.
+async fn download_console_skill(
+    client: &reqwest::Client,
+    server: &str,
+    slug: &str,
+    version: &str,
+    headers: &[(String, String)],
+) -> Result<ConsoleSkill, String> {
+    if !is_safe_segment(slug) {
+        return Err(format!("unsafe skill slug: {slug}"));
+    }
+    let mut request = client
+        .get(format!("{server}/api/v2/skills/{}", percent_encode(slug)))
+        .header("accept", "application/json");
+    for (name, header_value) in headers {
+        request = request.header(name, header_value);
+    }
+    let work = async {
+        let response = request.send().await.map_err(|error| error.to_string())?;
+        if !response.status().is_success() {
+            return Err(format!("skill download failed with {}", response.status()));
+        }
+        response.json::<Value>().await.map_err(|e| e.to_string())
+    };
+    let bundle = match tokio::time::timeout(Duration::from_secs(30), work).await {
+        Ok(result) => result?,
+        Err(_) => return Err("skill download timed out".to_string()),
+    };
+    let received_slug = bundle.get("slug").and_then(Value::as_str).unwrap_or("");
+    if received_slug != slug {
+        return Err(format!("expected skill {slug}, received {received_slug}"));
+    }
+    let files = bundle
+        .get("files")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    for file in &files {
+        let path = file.get("path").and_then(Value::as_str).unwrap_or("");
+        if !is_safe_relative_path(path) {
+            return Err(format!("unsafe skill file path: {path}"));
+        }
+    }
+    let main = files
+        .iter()
+        .find(|file| file.get("path").and_then(Value::as_str) == Some("SKILL.md"))
+        .and_then(|file| file.get("content").and_then(Value::as_str))
+        .ok_or_else(|| format!("skill {slug} has no SKILL.md"))?
+        .to_string();
+    let fields = parse_skill_frontmatter(&main);
+    let (Some(name), Some(description)) = (
+        fields.get("name").filter(|v| !v.trim().is_empty()),
+        fields.get("description").filter(|v| !v.trim().is_empty()),
+    ) else {
+        return Err(format!("skill {slug} has an invalid SKILL.md"));
+    };
+    let rest: Vec<(String, String)> = files
+        .iter()
+        .filter(|file| file.get("path").and_then(Value::as_str) != Some("SKILL.md"))
+        .map(|file| {
+            (
+                file.get("path")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                file.get("content")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            )
+        })
+        .collect();
+    Ok(ConsoleSkill {
+        slug: slug.to_string(),
+        version: version.to_string(),
+        name: name.clone(),
+        description: description.clone(),
+        main,
+        files: rest,
+    })
+}
+
+/// Minimal SKILL.md frontmatter parse (name/description), matching
+/// the catalog parser's tolerance (see stark-tools skills).
+fn parse_skill_frontmatter(content: &str) -> std::collections::BTreeMap<String, String> {
+    let mut fields = std::collections::BTreeMap::new();
+    let mut in_frontmatter = false;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed == "---" {
+            if !in_frontmatter {
+                in_frontmatter = true;
+                continue;
+            }
+            break;
+        }
+        if !in_frontmatter {
+            continue;
+        }
+        if let Some((key, value)) = trimmed.split_once(':') {
+            let key = key.trim();
+            if matches!(key, "name" | "description") {
+                fields.insert(
+                    key.to_string(),
+                    value
+                        .trim()
+                        .trim_matches('"')
+                        .trim_matches('\'')
+                        .to_string(),
+                );
+            }
+        }
+    }
+    fields
+}
+
+/// Upstream `load` lists half: instructions list + skills list,
+/// each keeping its last copy on failure (empty when none).
+async fn sync_console_lists(value: &Value) -> (Vec<Value>, Vec<ConsoleSkill>) {
+    let Ok(client) = http() else {
+        return (Vec::new(), Vec::new());
+    };
+    let instructions = fetch_console_list(&client, value, "/api/v2/instructions")
+        .await
+        .ok()
+        .flatten()
+        .and_then(|body| body.get("instructions").and_then(Value::as_array).cloned())
+        .unwrap_or_default();
+    let listed = fetch_console_list(&client, value, "/api/v2/skills")
+        .await
+        .ok()
+        .flatten()
+        .and_then(|body| body.get("skills").and_then(Value::as_array).cloned())
+        .unwrap_or_default();
+    let server = normalize_server(&console_server(value)).unwrap_or_else(|_| console_server(value));
+    let headers = console_headers(value);
+    let mut skills = Vec::new();
+    for item in &listed {
+        let slug = item.get("slug").and_then(Value::as_str).unwrap_or("");
+        let version = item.get("version").and_then(Value::as_str).unwrap_or("");
+        if slug.is_empty() {
+            continue;
+        }
+        match download_console_skill(&client, &server, slug, version, &headers).await {
+            Ok(skill) => skills.push(skill),
+            Err(error) => {
+                tracing::warn!("failed to load Console skill {slug}: {error}");
+            }
+        }
+    }
+    (instructions, skills)
+}
+
+/// Materializes downloaded Console skills under
+/// `<root>/.deep_agents/skills/console/<slug>/` so the ordinary
+/// disk catalog picks them up with the same validity rules.
+/// Content-identical files are left untouched (mtime stability).
+pub fn materialize_console_skills(harness_root: &std::path::Path, skills: &[ConsoleSkill]) {
+    let base = harness_root
+        .join(".deep_agents")
+        .join("skills")
+        .join("console");
+    for skill in skills {
+        if !is_safe_segment(&skill.slug) {
+            continue;
+        }
+        let dir = base.join(&skill.slug);
+        let writes = std::iter::once(("SKILL.md".to_string(), skill.main.clone()))
+            .chain(skill.files.iter().cloned());
+        for (relative, content) in writes {
+            if !is_safe_relative_path(&relative) {
+                continue;
+            }
+            let path = dir.join(&relative);
+            if std::fs::read_to_string(&path).is_ok_and(|existing| existing == content) {
+                continue;
+            }
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&path, &content);
+        }
+    }
+}
+
+/// The applied snapshot's instruction files as discovery values
+/// (`{id, content}`), for the instructions consumer.
+pub fn snapshot_instruction_files(snapshot: &ConsoleSnapshot) -> Vec<Value> {
+    snapshot.instructions.clone()
+}
+
+fn current_instructions() -> &'static std::sync::Mutex<Vec<(String, String)>> {
+    static CURRENT: std::sync::OnceLock<std::sync::Mutex<Vec<(String, String)>>> =
+        std::sync::OnceLock::new();
+    CURRENT.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// Replaces the process-global Console instruction files (called by
+/// the poll loop on every snapshot; empty hides them again).
+pub fn set_current_instructions(files: Vec<(String, String)>) {
+    *current_instructions()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = files;
+}
+
+/// Current Console instruction files `(id, content)` for discovery.
+pub fn current_instruction_files() -> Vec<(String, String)> {
+    current_instructions()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
 }
 
 #[cfg(test)]
@@ -1288,6 +1627,49 @@ mod tests {
         assert_eq!(m["percent"], 42.5);
         assert_eq!(m["limited"], true);
         assert!(m["resetsAt"].as_i64().unwrap() > 0);
+    }
+
+    #[test]
+    fn skill_path_safety_matches_upstream() {
+        assert!(is_safe_segment("my-skill"));
+        assert!(!is_safe_segment(""));
+        assert!(!is_safe_segment("."));
+        assert!(!is_safe_segment(".."));
+        assert!(!is_safe_segment("a/b"));
+        assert!(!is_safe_segment("a\\b"));
+        assert!(is_safe_relative_path("SKILL.md"));
+        assert!(is_safe_relative_path("scripts/run.sh"));
+        assert!(!is_safe_relative_path("../escape"));
+        assert!(!is_safe_relative_path("/abs/path"));
+        assert!(!is_safe_relative_path("a/../b"));
+        assert!(!is_safe_relative_path("a\\b"));
+        assert!(!is_safe_relative_path("https://evil.example/x"));
+        assert!(!is_safe_relative_path("C:/windows/path"));
+        assert!(!is_safe_relative_path("%2e%2e/escape"));
+    }
+
+    #[test]
+    fn materialize_console_skills_writes_safe_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let skill = ConsoleSkill {
+            slug: "demo".to_string(),
+            version: "1".to_string(),
+            name: "Demo".to_string(),
+            description: "demo skill".to_string(),
+            main: "---\nname: Demo\ndescription: demo skill\n---\nbody".to_string(),
+            files: vec![
+                ("scripts/run.sh".to_string(), "echo hi".to_string()),
+                ("../evil".to_string(), "nope".to_string()),
+            ],
+        };
+        materialize_console_skills(dir.path(), &[skill]);
+        let base = dir.path().join(".deep_agents/skills/console/demo");
+        assert!(base.join("SKILL.md").exists());
+        assert_eq!(
+            std::fs::read_to_string(base.join("scripts/run.sh")).unwrap(),
+            "echo hi"
+        );
+        assert!(!dir.path().join(".deep_agents/skills/evil").exists());
     }
 
     #[test]

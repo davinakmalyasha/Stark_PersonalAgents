@@ -1035,6 +1035,14 @@ pub fn discovery_source(harness_root: &Path, workspace: &Path, claude: bool) -> 
                 configured_instruction_files(&docs, &workspace, &root);
             unavailable |= configured_unavailable;
             files.append(&mut configured);
+            // Console instruction files (upstream discovery editor
+            // adds them after configured sources).
+            for item in crate::console::current_instruction_files() {
+                files.push(DiscoveryFile {
+                    path: format!("OpenCode Console instruction {}", item.0),
+                    content: item.1,
+                });
+            }
             // Upstream editors key files by path: a later add for the
             // same path replaces the value in place.
             let mut deduped: Vec<DiscoveryFile> = Vec::new();

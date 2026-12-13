@@ -542,10 +542,17 @@ servers, policies filtered to known actions/effects, websearch
 selection kept — all other keys dropped) and publishes it as a
 process-global integration layer right after the global documents,
 so user/project documents override its settings while its MCP
-servers register (remote only). Remaining Console application:
-instructions/skills sync, event watches, Console artifacts, and
-web search (documented divergence in `stark-core/src/console.rs` —
-no provider plugin host).
+servers register (remote only). Instructions/skills sync rides
+the same poll: when the lists header is present,
+`/api/v2/instructions` files join discovery after configured
+sources (`OpenCode Console instruction <id>` paths) and
+`/api/v2/skills` bundles download (slug/file-path safety,
+slug match, SKILL.md frontmatter validity — upstream texts) and
+materialize under `.deep_agents/skills/console/<slug>/` for the
+ordinary catalog; failures keep the last shown copies.
+Remaining Console application: event watches, Console artifacts,
+and web search (documented divergence in
+`stark-core/src/console.rs` — no provider plugin host).
 
 Connection attempts: `POST /api/integration/{id}/connect/oauth`
 begins an MCP OAuth attempt (10-minute lifetime; browser callback

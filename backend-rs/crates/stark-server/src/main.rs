@@ -1669,6 +1669,24 @@ async fn main() -> anyhow::Result<()> {
                     .await
                 {
                     Ok((Some(snapshot), Some(_key))) => {
+                        // Console skills materialize to disk so the
+                        // ordinary catalog discovers them.
+                        stark_core::console::materialize_console_skills(
+                            &console_state.harness_root,
+                            &snapshot.skills,
+                        );
+                        stark_core::console::set_current_instructions(
+                            snapshot
+                                .instructions
+                                .iter()
+                                .filter_map(|item| {
+                                    Some((
+                                        item.get("id")?.as_str()?.to_string(),
+                                        item.get("content")?.as_str()?.to_string(),
+                                    ))
+                                })
+                                .collect(),
+                        );
                         if snapshot.document.is_some()
                             || snapshot.watches
                             || snapshot.lists

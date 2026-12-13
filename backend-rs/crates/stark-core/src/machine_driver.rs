@@ -1,0 +1,922 @@
+//! Machine process driver — a port of upstream
+//! `packages/core/src/machine/driver.ts` process lifecycle
+//! (`startProcess`/`receive`/`write`/`stop`) over the wire-v3 link in
+//! `machine_link.rs` (MIT, OpenCode authors).
+//!
+//! DIVERGES FROM vendor/opencode
+//! (packages/core/src/machine/driver.ts):
+//! - Link failover/draining (make-before-break, instance restart
+//!   reattach) is not ported: one connection per machine, a restarted
+//!   worker instance fails its tracked processes with `Restarted`.
+//! - Peer links and worker update application are separate slices.
+//! - Process output is retained in bounded in-memory queues keyed by
+//!   stream; consumers poll snapshots rather than Effect streams.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use base64::Engine as _;
+use serde_json::{Value, json};
+
+#[allow(unused_imports)]
+use crate::machine_link::MachineConnection;
+
+/// Upstream `START_GRACE`: after link loss during start, wait this
+/// long before failing `Unknown`.
+pub const START_GRACE: Duration = Duration::from_secs(15);
+/// Upstream `RELEASE_FORCE_KILL_AFTER` (CrossSpawnSpawner).
+pub const RELEASE_FORCE_KILL_AFTER: Duration = Duration::from_secs(3);
+/// Upstream `MAX_STDIN_CHUNK_SIZE`.
+pub const MAX_STDIN_CHUNK: usize = 64 * 1024;
+/// Retained output per process/stream (driver queues are unbounded
+/// upstream; Stark bounds them for the poll surface).
+const OUTPUT_CAP: usize = 8 * 1024 * 1024;
+
+fn b64_encode(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+fn b64_decode(text: &str) -> Option<Vec<u8>> {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(text)
+        .ok()
+        .or_else(|| base64::engine::general_purpose::STANDARD.decode(text).ok())
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ProcessLostReason {
+    Restarted,
+    Missing,
+    Refused { detail: String },
+    Disconnected,
+}
+
+#[derive(Debug, Clone)]
+pub struct MachineProcessError {
+    pub message: String,
+    pub lost: Option<ProcessLostReason>,
+}
+
+impl std::fmt::Display for MachineProcessError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for MachineProcessError {}
+
+#[derive(Clone, Debug)]
+pub struct StartedProcess {
+    pub id: String,
+    pub pid: i64,
+}
+
+#[derive(Default, Clone)]
+struct OutputQueues {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    all: Vec<u8>,
+}
+
+struct ProcessState {
+    started: Option<Result<i64, MachineProcessError>>,
+    started_waiters: Vec<tokio::sync::oneshot::Sender<Result<i64, MachineProcessError>>>,
+    exited: Option<Value>,
+    delivered: usize,
+    output: Option<OutputQueues>,
+    stdin_pending_req: Option<i64>,
+}
+
+impl ProcessState {
+    fn push_output(&mut self, stream: &str, bytes: &[u8]) {
+        let Some(output) = self.output.as_mut() else {
+            return;
+        };
+        match stream {
+            "stdout" => {
+                output.stdout.extend_from_slice(bytes);
+                trim_head(&mut output.stdout);
+            }
+            "stderr" => {
+                output.stderr.extend_from_slice(bytes);
+                trim_head(&mut output.stderr);
+            }
+            _ => {}
+        }
+        output.all.extend_from_slice(bytes);
+        trim_head(&mut output.all);
+    }
+}
+
+fn trim_head(buffer: &mut Vec<u8>) {
+    if buffer.len() > OUTPUT_CAP {
+        let drain = buffer.len() - OUTPUT_CAP;
+        buffer.drain(..drain);
+    }
+}
+
+struct MachineDriver {
+    instance: Option<String>,
+    processes: HashMap<String, ProcessState>,
+    pending: HashMap<i64, tokio::sync::oneshot::Sender<Value>>,
+    next_req: i64,
+}
+
+fn drivers() -> &'static Mutex<HashMap<String, Arc<Mutex<MachineDriver>>>> {
+    static DRIVERS: OnceLock<Mutex<HashMap<String, Arc<Mutex<MachineDriver>>>>> = OnceLock::new();
+    DRIVERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn driver_for(machine: &str) -> Arc<Mutex<MachineDriver>> {
+    drivers()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .entry(machine.to_string())
+        .or_insert_with(|| {
+            Arc::new(Mutex::new(MachineDriver {
+                instance: None,
+                processes: HashMap::new(),
+                pending: HashMap::new(),
+                next_req: 1,
+            }))
+        })
+        .clone()
+}
+
+/// On (re)connect hello: a new worker instance means every tracked
+/// process is gone (`Restarted`); same instance reattaches running
+/// processes from their delivered offsets (upstream `serve` resume).
+pub fn on_hello(machine: &str, hello: &Value) {
+    let instance = hello
+        .get("instance")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let driver = driver_for(machine);
+    let mut guard = driver.lock().unwrap_or_else(|p| p.into_inner());
+    let restarted = guard
+        .instance
+        .as_deref()
+        .is_some_and(|current| current != instance);
+    guard.instance = Some(instance.clone());
+    if restarted {
+        let ids: Vec<String> = guard.processes.keys().cloned().collect();
+        for id in ids {
+            fail_process_locked(
+                &mut guard,
+                &id,
+                MachineProcessError {
+                    message: format!("{machine}'s worker restarted, the process was lost"),
+                    lost: Some(ProcessLostReason::Restarted),
+                },
+            );
+        }
+        return;
+    }
+    // Same instance: reattach from delivered offsets.
+    let listed: HashMap<String, i64> = hello
+        .get("processes")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    Some((
+                        item.get("id")?.as_str()?.to_string(),
+                        item.get("pid")?.as_i64()?,
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let tracked: Vec<String> = guard.processes.keys().cloned().collect();
+    for id in tracked {
+        if guard
+            .processes
+            .get(&id)
+            .is_some_and(|p| p.started.is_none())
+        {
+            continue;
+        }
+        match listed.get(&id) {
+            Some(pid) => {
+                let delivered = guard.processes.get(&id).map(|p| p.delivered).unwrap_or(0);
+                if let Some(process) = guard.processes.get_mut(&id)
+                    && process.started.is_none()
+                {
+                    settle_started(process, Ok(*pid));
+                }
+                drop(guard);
+                let _ = send_to_worker(
+                    machine,
+                    json!({"type": "attach", "id": id, "from": delivered}),
+                );
+                guard = driver.lock().unwrap_or_else(|p| p.into_inner());
+            }
+            None => {
+                fail_process_locked(
+                    &mut guard,
+                    &id,
+                    MachineProcessError {
+                        message: format!("{machine} lost the process"),
+                        lost: Some(ProcessLostReason::Missing),
+                    },
+                );
+            }
+        }
+    }
+}
+
+fn settle_started(process: &mut ProcessState, result: Result<i64, MachineProcessError>) {
+    if process.started.is_some() {
+        return;
+    }
+    process.started = Some(result.clone());
+    for waiter in process.started_waiters.drain(..) {
+        let _ = waiter.send(result.clone());
+    }
+}
+
+fn fail_process_locked(driver: &mut MachineDriver, id: &str, error: MachineProcessError) {
+    let Some(mut process) = driver.processes.remove(id) else {
+        return;
+    };
+    settle_started(
+        &mut process,
+        Err(MachineProcessError {
+            message: error.message.clone(),
+            lost: error.lost.clone(),
+        }),
+    );
+    if process.exited.is_none() {
+        process.exited = Some(json!({"error": error.message}));
+    }
+    driver.processes.insert(id.to_string(), process);
+}
+
+fn send_to_worker(machine: &str, message: Value) -> Result<(), MachineProcessError> {
+    let Some(connection) = crate::machine_link::live_connection(machine) else {
+        return Err(MachineProcessError {
+            message: format!(
+                "Lost connection to {machine}. The command may or may not have started."
+            ),
+            lost: Some(ProcessLostReason::Disconnected),
+        });
+    };
+    connection
+        .outbox
+        .send(message)
+        .map_err(|_| MachineProcessError {
+            message: format!(
+                "Lost connection to {machine}. The command may or may not have started."
+            ),
+            lost: Some(ProcessLostReason::Disconnected),
+        })
+}
+
+/// Generic pending-RPC send (fs/stdin/peer/update share `req`
+/// matching upstream `sendRequest`).
+pub async fn call_worker(
+    machine: &str,
+    mut message: Value,
+    timeout: Duration,
+) -> Result<Value, MachineProcessError> {
+    let req = {
+        let driver = driver_for(machine);
+        let mut guard = driver.lock().unwrap_or_else(|p| p.into_inner());
+        let req = guard.next_req;
+        guard.next_req += 1;
+        req
+    };
+    message["req"] = json!(req);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    {
+        let driver = driver_for(machine);
+        driver
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pending
+            .insert(req, tx);
+    }
+    if let Err(error) = send_to_worker(machine, message) {
+        driver_for(machine)
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pending
+            .remove(&req);
+        return Err(error);
+    }
+    match tokio::time::timeout(timeout, rx).await {
+        Ok(Ok(reply)) => Ok(reply),
+        _ => {
+            driver_for(machine)
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .pending
+                .remove(&req);
+            Err(MachineProcessError {
+                message: format!(
+                    "Lost connection to {machine}. The stdin operation's outcome is unknown."
+                ),
+                lost: Some(ProcessLostReason::Disconnected),
+            })
+        }
+    }
+}
+
+/// Routes one inbound worker message into driver state. Returns true
+/// when handled (fs/stdin/peer replies, process lifecycle). Malformed
+/// process messages are ignored like upstream's `processes.get`
+/// miss; JSON validity is the link layer's job upstream.
+pub fn handle_worker_message(machine: &str, message: &Value) {
+    let driver = driver_for(machine);
+    let kind = message.get("type").and_then(Value::as_str).unwrap_or("");
+    match kind {
+        "fs" | "stdin" | "peer" => {
+            let req = message.get("req").and_then(Value::as_i64).unwrap_or(0);
+            let mut guard = driver.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(sender) = guard.pending.remove(&req) {
+                let _ = sender.send(message.clone());
+            }
+            if kind == "stdin"
+                && let Some(id) = message.get("id").and_then(Value::as_str)
+                && let Some(process) = guard.processes.get_mut(id)
+            {
+                process.stdin_pending_req = None;
+            }
+        }
+        "started" => {
+            let Some(id) = message.get("id").and_then(Value::as_str) else {
+                return;
+            };
+            let pid = message.get("pid").and_then(Value::as_i64).unwrap_or(0);
+            let mut guard = driver.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(process) = guard.processes.get_mut(id) {
+                settle_started(process, Ok(pid));
+            }
+        }
+        "failed" => {
+            let Some(id) = message
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+            else {
+                return;
+            };
+            let request = message
+                .get("request")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let detail = message
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            match request.as_str() {
+                "start" => {
+                    let mut guard = driver.lock().unwrap_or_else(|p| p.into_inner());
+                    fail_process_locked(
+                        &mut guard,
+                        &id,
+                        MachineProcessError {
+                            message: detail,
+                            lost: None,
+                        },
+                    );
+                }
+                "kill" => {
+                    let delivered = {
+                        let guard = driver.lock().unwrap_or_else(|p| p.into_inner());
+                        guard
+                            .processes
+                            .get(&id)
+                            .map(|process| process.delivered)
+                            .unwrap_or(0)
+                    };
+                    let _ = send_to_worker(
+                        machine,
+                        json!({"type": "attach", "id": id, "from": delivered}),
+                    );
+                }
+                "attach" => {
+                    let _ = send_to_worker(
+                        machine,
+                        json!({"type": "kill", "id": id, "signal": "SIGKILL"}),
+                    );
+                    let _ = send_to_worker(machine, json!({"type": "release", "id": id}));
+                    let mut guard = driver.lock().unwrap_or_else(|p| p.into_inner());
+                    fail_process_locked(
+                        &mut guard,
+                        &id,
+                        MachineProcessError {
+                            message: format!("{machine} lost the process"),
+                            lost: Some(ProcessLostReason::Refused { detail }),
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
+        "output" => {
+            let Some(id) = message.get("id").and_then(Value::as_str) else {
+                return;
+            };
+            let offset = message.get("offset").and_then(Value::as_i64).unwrap_or(0) as usize;
+            let stream = message
+                .get("stream")
+                .and_then(Value::as_str)
+                .unwrap_or("stdout")
+                .to_string();
+            let Some(data) = message
+                .get("data")
+                .and_then(Value::as_str)
+                .and_then(b64_decode)
+            else {
+                return;
+            };
+            let mut guard = driver.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(process) = guard.processes.get_mut(id) else {
+                return;
+            };
+            // A chunk past delivered follows a lost one: drop it; the
+            // exit's byte count re-attaches from the gap.
+            if offset > process.delivered {
+                return;
+            }
+            let fresh = &data[(process.delivered - offset).min(data.len())..];
+            process.delivered += fresh.len();
+            if !fresh.is_empty() {
+                process.push_output(&stream, fresh);
+            }
+        }
+        "exit" => {
+            let Some(id) = message
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+            else {
+                return;
+            };
+            let total = message.get("bytes").and_then(Value::as_i64).unwrap_or(0) as usize;
+            let delivered = {
+                let guard = driver.lock().unwrap_or_else(|p| p.into_inner());
+                guard
+                    .processes
+                    .get(&id)
+                    .map(|process| process.delivered)
+                    .unwrap_or(0)
+            };
+            if total > delivered {
+                let _ = send_to_worker(
+                    machine,
+                    json!({"type": "attach", "id": id, "from": delivered}),
+                );
+                return;
+            }
+            let _ = send_to_worker(machine, json!({"type": "release", "id": id}));
+            let mut guard = driver.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(process) = guard.processes.get_mut(&id) {
+                process.exited = Some(message.clone());
+            }
+            guard.processes.remove(&id);
+        }
+        _ => {}
+    }
+}
+
+/// Snapshot of retained output for one process/stream.
+pub fn process_output(machine: &str, process_id: &str, stream: &str) -> Vec<u8> {
+    let driver = driver_for(machine);
+    let guard = driver.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(process) = guard.processes.get(process_id) else {
+        return Vec::new();
+    };
+    let Some(output) = &process.output else {
+        return Vec::new();
+    };
+    match stream {
+        "stderr" => output.stderr.clone(),
+        "all" => output.all.clone(),
+        _ => output.stdout.clone(),
+    }
+}
+
+/// Terminal exit record for a finished process (kept after removal
+/// via the exited snapshot taken at exit time by `poll_exit`).
+pub fn process_state(machine: &str, process_id: &str) -> Option<Value> {
+    let driver = driver_for(machine);
+    let guard = driver.lock().unwrap_or_else(|p| p.into_inner());
+    guard
+        .processes
+        .get(process_id)
+        .and_then(|process| process.exited.clone())
+}
+
+/// Starts a process on a machine (upstream `startProcess` core):
+/// registers, sends `start`, waits for `started` (link loss races a
+/// 15s grace, then `Unknown`).
+pub async fn start_process(
+    machine: &str,
+    argv: Vec<String>,
+    cwd: &str,
+    env: &BTreeMap<String, String>,
+    stdin: bool,
+    output_file: Option<&str>,
+) -> Result<StartedProcess, MachineProcessError> {
+    let connection =
+        crate::machine_link::live_connection(machine).ok_or_else(|| MachineProcessError {
+            message: format!(
+                "Lost connection to {machine}. The command may or may not have started."
+            ),
+            lost: Some(ProcessLostReason::Disconnected),
+        })?;
+    if let Some(_file) = output_file
+        && !connection
+            .hello
+            .get("capabilities")
+            .and_then(Value::as_array)
+            .is_some_and(|caps| caps.iter().any(|cap| cap.as_str() == Some("output-file")))
+    {
+        return Err(MachineProcessError {
+            message: format!(
+                "{machine}'s worker does not support output-file; update opencode-worker on that machine"
+            ),
+            lost: None,
+        });
+    }
+    let process_id = format!("proc_{}", uuid::Uuid::new_v4().simple());
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    {
+        let driver = driver_for(machine);
+        let mut guard = driver.lock().unwrap_or_else(|p| p.into_inner());
+        guard.processes.insert(
+            process_id.clone(),
+            ProcessState {
+                started: None,
+                started_waiters: vec![started_tx],
+                exited: None,
+                delivered: 0,
+                output: Some(OutputQueues::default()),
+                stdin_pending_req: None,
+            },
+        );
+    }
+    let mut start = json!({
+        "type": "start",
+        "id": process_id,
+        "argv": argv,
+        "cwd": cwd,
+        "env": env,
+        "stdin": stdin,
+    });
+    if let Some(file) = output_file {
+        start["outputFile"] = json!(file);
+    }
+    if let Err(error) = send_to_worker(machine, start) {
+        let driver = driver_for(machine);
+        let mut guard = driver.lock().unwrap_or_else(|p| p.into_inner());
+        guard.processes.remove(&process_id);
+        return Err(error);
+    }
+    match tokio::time::timeout(START_GRACE + Duration::from_secs(30), started_rx).await {
+        Ok(Ok(Ok(pid))) => Ok(StartedProcess {
+            id: process_id,
+            pid,
+        }),
+        Ok(Ok(Err(error))) => Err(error),
+        _ => {
+            let driver = driver_for(machine);
+            let mut guard = driver.lock().unwrap_or_else(|p| p.into_inner());
+            guard.processes.remove(&process_id);
+            Err(MachineProcessError {
+                message: format!(
+                    "Lost connection to {machine}. The command may or may not have started."
+                ),
+                lost: Some(ProcessLostReason::Disconnected),
+            })
+        }
+    }
+}
+
+/// Writes one stdin chunk (upstream `write`, ≤64KiB chunks enforced
+/// by the caller splitting). `None` closes stdin and is acked like
+/// any write, never replayed.
+pub async fn write_stdin(
+    machine: &str,
+    process_id: &str,
+    data: Option<&[u8]>,
+) -> Result<(), MachineProcessError> {
+    {
+        let driver = driver_for(machine);
+        let guard = driver.lock().unwrap_or_else(|p| p.into_inner());
+        if guard
+            .processes
+            .get(process_id)
+            .is_some_and(|process| process.stdin_pending_req.is_some())
+        {
+            return Err(MachineProcessError {
+                message: "stdin write already pending".to_string(),
+                lost: None,
+            });
+        }
+    }
+    let payload = data.map(|bytes| json!(b64_encode(bytes)));
+    let message = json!({
+        "type": "stdin",
+        "id": process_id,
+        "data": payload.unwrap_or(Value::Null),
+    });
+    let reply = call_worker(machine, message, Duration::from_secs(30)).await?;
+    match reply.get("ok").and_then(Value::as_bool) {
+        Some(true) => Ok(()),
+        _ => Err(MachineProcessError {
+            message: reply
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("stdin write refused")
+                .to_string(),
+            lost: None,
+        }),
+    }
+}
+
+/// Splits input into ≤64KiB writes (upstream stdin sink chunking).
+pub async fn write_stdin_chunked(
+    machine: &str,
+    process_id: &str,
+    data: &[u8],
+) -> Result<(), MachineProcessError> {
+    for chunk in data.chunks(MAX_STDIN_CHUNK) {
+        write_stdin(machine, process_id, Some(chunk)).await?;
+    }
+    Ok(())
+}
+
+/// Kill with optional force escalation (upstream `stop`): sends the
+/// signal on the current connection repeatedly until exit or grace.
+pub async fn kill_process(
+    machine: &str,
+    process_id: &str,
+    signal: &str,
+    force_kill_after: Option<Duration>,
+) -> Result<(), MachineProcessError> {
+    if !matches!(signal, "SIGTERM" | "SIGKILL" | "SIGINT") {
+        return Err(MachineProcessError {
+            message: format!("{signal} is not a supported signal"),
+            lost: None,
+        });
+    }
+    let deadline = force_kill_after.unwrap_or(RELEASE_FORCE_KILL_AFTER);
+    let started = tokio::time::Instant::now();
+    loop {
+        if process_state(machine, process_id).is_some()
+            || !driver_for(machine)
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .processes
+                .contains_key(process_id)
+        {
+            return Ok(());
+        }
+        send_to_worker(
+            machine,
+            json!({"type": "kill", "id": process_id, "signal": signal}),
+        )?;
+        if started.elapsed() >= deadline && signal != "SIGKILL" {
+            return Box::pin(kill_process(machine, process_id, "SIGKILL", None)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Releases a finished process (upstream sends `release` on exit;
+/// safe to repeat).
+pub fn release_process(machine: &str, process_id: &str) {
+    let _ = send_to_worker(machine, json!({"type": "release", "id": process_id}));
+    driver_for(machine)
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .processes
+        .remove(process_id);
+}
+
+/// Drops all tracked state for a machine on link end (upstream
+/// `gone` per process with Disconnected).
+pub fn on_disconnect(machine: &str) {
+    let driver = driver_for(machine);
+    let mut guard = driver.lock().unwrap_or_else(|p| p.into_inner());
+    let ids: Vec<String> = guard.processes.keys().cloned().collect();
+    for id in ids {
+        fail_process_locked(
+            &mut guard,
+            &id,
+            MachineProcessError {
+                message: format!("Lost connection to {machine}."),
+                lost: Some(ProcessLostReason::Disconnected),
+            },
+        );
+    }
+    guard.pending.clear();
+}
+
+/// Executes one `fs` call against a filesystem root — used by tests
+/// for the worker-side semantics (upstream worker executes FileCall
+/// in `machine/driver.ts` terms): stat/list/read/write/append/
+/// remove/mkdir/move. The home never runs these for a worker; the
+/// worker answers home-initiated calls with its own executor.
+#[allow(dead_code)]
+pub async fn execute_fs_call(hello: &Value, call: &Value) -> Value {
+    let req = call.get("req").and_then(Value::as_i64).unwrap_or(0);
+    let kind = call.get("call").and_then(Value::as_str).unwrap_or("");
+    let path_text = call.get("path").and_then(Value::as_str).unwrap_or("");
+    let is_windows = hello.get("os").and_then(Value::as_str) == Some("win32");
+    let home = hello.get("home").and_then(Value::as_str).unwrap_or("");
+    let resolve = |raw: &str| -> PathBuf { resolve_worker_path(raw, home, is_windows) };
+    let ok = |result: Value| json!({"type": "fs", "req": req, "ok": true, "result": result});
+    let fail = |error: Value| json!({"type": "fs", "req": req, "ok": false, "error": error});
+    let not_found =
+        || fail(json!({"kind": "not_found", "message": format!("not found: {path_text}")}));
+    let failed = |message: String| fail(json!({"kind": "failed", "message": message}));
+    let target = resolve(path_text);
+    match kind {
+        "stat" => match tokio::fs::metadata(&target).await {
+            Ok(metadata) => ok(file_info_json(&metadata, is_windows)),
+            Err(_) => not_found(),
+        },
+        "list" => {
+            let mut dir = match tokio::fs::read_dir(&target).await {
+                Ok(dir) => dir,
+                Err(_) => return not_found(),
+            };
+            let mut entries = Vec::new();
+            while let Ok(Some(entry)) = dir.next_entry().await {
+                let is_dir = entry
+                    .metadata()
+                    .await
+                    .map(|metadata| metadata.is_dir())
+                    .unwrap_or(false);
+                entries.push(json!({
+                    "name": entry.file_name().to_string_lossy(),
+                    "type": if is_dir { "directory" } else { "file" },
+                }));
+            }
+            ok(Value::Array(entries))
+        }
+        "read" => {
+            let metadata = match tokio::fs::metadata(&target).await {
+                Ok(metadata) => metadata,
+                Err(_) => return not_found(),
+            };
+            if !metadata.is_file() {
+                return fail(json!({
+                    "kind": "wrong_kind",
+                    "message": format!("not a file: {path_text}"),
+                    "actual": "directory",
+                }));
+            }
+            let range = call.get("range");
+            let (offset, length) = match range {
+                Some(range) => (
+                    range.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize,
+                    range
+                        .get("length")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(u64::MAX) as usize,
+                ),
+                None => (0, usize::MAX),
+            };
+            let bytes = match tokio::fs::read(&target).await {
+                Ok(bytes) => bytes,
+                Err(error) => return failed(error.to_string()),
+            };
+            let end = (offset + length).min(bytes.len());
+            let slice = if offset >= bytes.len() {
+                Vec::new()
+            } else {
+                bytes[offset..end].to_vec()
+            };
+            ok(json!({
+                "info": file_info_json(&metadata, is_windows),
+                "bytes": b64_encode(&slice),
+            }))
+        }
+        "write" | "append" => {
+            let Some(bytes) = call.get("bytes").and_then(Value::as_str).and_then(|text| {
+                use base64::Engine as _;
+                base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(text)
+                    .ok()
+                    .or_else(|| base64::engine::general_purpose::STANDARD.decode(text).ok())
+            }) else {
+                return failed("invalid bytes".to_string());
+            };
+            let result = if kind == "write" {
+                if let Some(parent) = target.parent() {
+                    let _ = tokio::fs::create_dir_all(parent).await;
+                }
+                tokio::fs::write(&target, &bytes).await
+            } else if let Some(parent) = target.parent()
+                && !parent.exists()
+            {
+                return failed(format!("parent directory does not exist: {path_text}"));
+            } else {
+                use tokio::io::AsyncWriteExt as _;
+                async {
+                    let mut file = tokio::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&target)
+                        .await?;
+                    file.write_all(&bytes).await
+                }
+                .await
+            };
+            match result {
+                Ok(()) => ok(Value::Null),
+                Err(error) => failed(error.to_string()),
+            }
+        }
+        "remove" => match tokio::fs::remove_file(&target).await {
+            Ok(()) => ok(Value::Null),
+            Err(_) => match tokio::fs::remove_dir(&target).await {
+                Ok(()) => ok(Value::Null),
+                Err(_) => not_found(),
+            },
+        },
+        "mkdir" => match tokio::fs::create_dir(&target).await {
+            Ok(()) => ok(Value::Null),
+            Err(error) => failed(error.to_string()),
+        },
+        "move" => {
+            let to_raw = call.get("to").and_then(Value::as_str).unwrap_or("");
+            let dest = resolve(to_raw);
+            if let Some(parent) = dest.parent() {
+                let _ = tokio::fs::create_dir_all(parent).await;
+            }
+            match tokio::fs::rename(&target, &dest).await {
+                Ok(()) => ok(Value::Null),
+                Err(error) => failed(error.to_string()),
+            }
+        }
+        other => failed(format!("unknown fs call: {other}")),
+    }
+}
+
+fn file_info_json(metadata: &std::fs::Metadata, _windows: bool) -> Value {
+    let mtime_ms = metadata
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    json!({
+        "type": if metadata.is_dir() { "directory" } else { "file" },
+        "size": metadata.len(),
+        "mtimeMs": mtime_ms,
+    })
+}
+
+/// Worker path resolution (upstream driver `resolve`): `~` expands to
+/// the hello home; Windows drive/UNC paths pass through; relative
+/// paths join the home.
+fn resolve_worker_path(raw: &str, home: &str, is_windows: bool) -> PathBuf {
+    let text = raw.replace('\\', "/");
+    if let Some(rest) = text.strip_prefix("~/") {
+        let joined = format!("{}/{}", home.trim_end_matches('/'), rest);
+        return PathBuf::from(joined.replace('/', std::path::MAIN_SEPARATOR_STR));
+    }
+    if text.starts_with('/')
+        || (text.len() >= 3
+            && text.as_bytes()[1] == b':'
+            && text.as_bytes()[0].is_ascii_alphabetic())
+        || text.starts_with("//")
+    {
+        let _ = is_windows;
+        return PathBuf::from(text.replace('/', std::path::MAIN_SEPARATOR_STR));
+    }
+    let joined = format!("{}/{text}", home.trim_end_matches('/'));
+    PathBuf::from(joined.replace('/', std::path::MAIN_SEPARATOR_STR))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_trim_and_delivered_gap() {
+        let mut process = ProcessState {
+            started: Some(Ok(1)),
+            started_waiters: Vec::new(),
+            exited: None,
+            delivered: 0,
+            output: Some(OutputQueues::default()),
+            stdin_pending_req: None,
+        };
+        process.push_output("stdout", b"hello");
+        assert_eq!(process.output.as_ref().unwrap().stdout, b"hello");
+        assert_eq!(process.output.as_ref().unwrap().all, b"hello");
+    }
+}

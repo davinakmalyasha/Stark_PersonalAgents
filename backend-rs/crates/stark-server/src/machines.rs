@@ -659,61 +659,16 @@ fn mime_for(path: &std::path::Path, bytes: &[u8]) -> String {
     }
 }
 
-/// Sends one fs call to a live worker and awaits its reply by `req`.
-/// The connection's inbound loop answers fs calls addressed TO the
-/// home; worker-originated calls are answered there. Home-originated
-/// calls ride the same outbox; replies arrive as `fs` messages on the
-/// inbound loop and are matched by the pending map below.
-type FsPending = HashMap<(String, i64), tokio::sync::oneshot::Sender<Value>>;
-
-fn fs_pending() -> &'static Mutex<FsPending> {
-    static PENDING: OnceLock<Mutex<FsPending>> = OnceLock::new();
-    PENDING.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn next_fs_req() -> i64 {
-    static COUNTER: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
-    COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-}
-
-/// Delivers an inbound `fs` reply to its waiter (called from the
-/// link's inbound loop). Returns false when nobody waits (stale).
-pub fn deliver_fs_reply(machine: &str, reply: &Value) -> bool {
-    let req = reply.get("req").and_then(Value::as_i64).unwrap_or(0);
-    let Some(sender) = fs_pending()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .remove(&(machine.to_string(), req))
-    else {
-        return false;
-    };
-    let _ = sender.send(reply.clone());
-    true
-}
-
+/// Sends one fs call to a live worker and awaits its reply by `req`
+/// via the machine driver's pending map (replies land on the link's
+/// inbound loop and are routed by `handle_worker_message`).
 async fn call_worker_fs(
     connection: &Arc<stark_core::machine_link::MachineConnection>,
     call: Value,
 ) -> Option<Value> {
-    let req = next_fs_req();
-    let mut call = call;
-    call["req"] = json!(req);
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    fs_pending()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .insert((connection.machine.clone(), req), tx);
-    if connection.outbox.send(call).is_err() {
-        fs_pending()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&(connection.machine.clone(), req));
-        return None;
-    }
-    tokio::time::timeout(Duration::from_secs(30), rx)
+    stark_core::machine_driver::call_worker(&connection.machine, call, Duration::from_secs(30))
         .await
         .ok()
-        .and_then(|result| result.ok())
 }
 
 fn remote_fs_error(reply: &Value, raw_path: &str) -> Option<Response> {
@@ -1010,183 +965,11 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Executes one `fs` call against a filesystem root — used by tests
-/// for the worker-side semantics (upstream worker executes FileCall
-/// in `machine/driver.ts` terms): stat/list/read/write/append/
-/// remove/mkdir/move. The home never runs these for a worker; the
-/// worker answers home-initiated calls with its own executor.
-#[allow(dead_code)]
+/// Test hook: worker-side fs executor (now lives in the driver
+/// module as the reference worker implementation).
+#[cfg(test)]
 pub(crate) async fn machine_fs_call(hello: &Value, call: &Value) -> Value {
-    let req = call.get("req").and_then(Value::as_i64).unwrap_or(0);
-    let kind = call.get("call").and_then(Value::as_str).unwrap_or("");
-    let path_text = call.get("path").and_then(Value::as_str).unwrap_or("");
-    let is_windows = hello.get("os").and_then(Value::as_str) == Some("win32");
-    let home = hello.get("home").and_then(Value::as_str).unwrap_or("");
-    let resolve = |raw: &str| -> PathBuf { resolve_worker_path(raw, home, is_windows) };
-    let ok = |result: Value| json!({"type": "fs", "req": req, "ok": true, "result": result});
-    let fail = |error: Value| json!({"type": "fs", "req": req, "ok": false, "error": error});
-    let not_found =
-        || fail(json!({"kind": "not_found", "message": format!("not found: {path_text}")}));
-    let failed = |message: String| fail(json!({"kind": "failed", "message": message}));
-    let target = resolve(path_text);
-    match kind {
-        "stat" => match tokio::fs::metadata(&target).await {
-            Ok(metadata) => ok(file_info_json(&metadata, is_windows)),
-            Err(_) => not_found(),
-        },
-        "list" => {
-            let mut dir = match tokio::fs::read_dir(&target).await {
-                Ok(dir) => dir,
-                Err(_) => return not_found(),
-            };
-            let mut entries = Vec::new();
-            while let Ok(Some(entry)) = dir.next_entry().await {
-                let is_dir = entry
-                    .metadata()
-                    .await
-                    .map(|metadata| metadata.is_dir())
-                    .unwrap_or(false);
-                entries.push(json!({
-                    "name": entry.file_name().to_string_lossy(),
-                    "type": if is_dir { "directory" } else { "file" },
-                }));
-            }
-            ok(Value::Array(entries))
-        }
-        "read" => {
-            let metadata = match tokio::fs::metadata(&target).await {
-                Ok(metadata) => metadata,
-                Err(_) => return not_found(),
-            };
-            if !metadata.is_file() {
-                return fail(json!({
-                    "kind": "wrong_kind",
-                    "message": format!("not a file: {path_text}"),
-                    "actual": "directory",
-                }));
-            }
-            let range = call.get("range");
-            let (offset, length) = match range {
-                Some(range) => (
-                    range.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize,
-                    range
-                        .get("length")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(u64::MAX) as usize,
-                ),
-                None => (0, usize::MAX),
-            };
-            let bytes = match tokio::fs::read(&target).await {
-                Ok(bytes) => bytes,
-                Err(error) => return failed(error.to_string()),
-            };
-            let end = (offset + length).min(bytes.len());
-            let slice = if offset >= bytes.len() {
-                Vec::new()
-            } else {
-                bytes[offset..end].to_vec()
-            };
-            ok(json!({
-                "info": file_info_json(&metadata, is_windows),
-                "bytes": b64url_encode(&slice),
-            }))
-        }
-        "write" | "append" => {
-            let Some(bytes) = call.get("bytes").and_then(Value::as_str).and_then(|text| {
-                use base64::Engine as _;
-                base64::engine::general_purpose::URL_SAFE_NO_PAD
-                    .decode(text)
-                    .ok()
-                    .or_else(|| base64::engine::general_purpose::STANDARD.decode(text).ok())
-            }) else {
-                return failed("invalid bytes".to_string());
-            };
-            let result = if kind == "write" {
-                if let Some(parent) = target.parent() {
-                    let _ = tokio::fs::create_dir_all(parent).await;
-                }
-                tokio::fs::write(&target, &bytes).await
-            } else if let Some(parent) = target.parent()
-                && !parent.exists()
-            {
-                return failed(format!("parent directory does not exist: {path_text}"));
-            } else {
-                use tokio::io::AsyncWriteExt as _;
-                async {
-                    let mut file = tokio::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(&target)
-                        .await?;
-                    file.write_all(&bytes).await
-                }
-                .await
-            };
-            match result {
-                Ok(()) => ok(Value::Null),
-                Err(error) => failed(error.to_string()),
-            }
-        }
-        "remove" => match tokio::fs::remove_file(&target).await {
-            Ok(()) => ok(Value::Null),
-            Err(_) => match tokio::fs::remove_dir(&target).await {
-                Ok(()) => ok(Value::Null),
-                Err(_) => not_found(),
-            },
-        },
-        "mkdir" => match tokio::fs::create_dir(&target).await {
-            Ok(()) => ok(Value::Null),
-            Err(error) => failed(error.to_string()),
-        },
-        "move" => {
-            let to_raw = call.get("to").and_then(Value::as_str).unwrap_or("");
-            let dest = resolve(to_raw);
-            if let Some(parent) = dest.parent() {
-                let _ = tokio::fs::create_dir_all(parent).await;
-            }
-            match tokio::fs::rename(&target, &dest).await {
-                Ok(()) => ok(Value::Null),
-                Err(error) => failed(error.to_string()),
-            }
-        }
-        other => failed(format!("unknown fs call: {other}")),
-    }
-}
-
-fn file_info_json(metadata: &std::fs::Metadata, _windows: bool) -> Value {
-    let mtime_ms = metadata
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
-    json!({
-        "type": if metadata.is_dir() { "directory" } else { "file" },
-        "size": metadata.len(),
-        "mtimeMs": mtime_ms,
-    })
-}
-
-/// Worker path resolution (upstream driver `resolve`): `~` expands to
-/// the hello home; Windows drive/UNC paths pass through; relative
-/// paths join the home.
-fn resolve_worker_path(raw: &str, home: &str, is_windows: bool) -> PathBuf {
-    let text = raw.replace('\\', "/");
-    if let Some(rest) = text.strip_prefix("~/") {
-        let joined = format!("{}/{}", home.trim_end_matches('/'), rest);
-        return PathBuf::from(joined.replace('/', std::path::MAIN_SEPARATOR_STR));
-    }
-    if text.starts_with('/')
-        || (text.len() >= 3
-            && text.as_bytes()[1] == b':'
-            && text.as_bytes()[0].is_ascii_alphabetic())
-        || text.starts_with("//")
-    {
-        let _ = is_windows;
-        return PathBuf::from(text.replace('/', std::path::MAIN_SEPARATOR_STR));
-    }
-    let joined = format!("{}/{text}", home.trim_end_matches('/'));
-    PathBuf::from(joined.replace('/', std::path::MAIN_SEPARATOR_STR))
+    stark_core::machine_driver::execute_fs_call(hello, call).await
 }
 
 pub(crate) async fn machine_link_handler(
@@ -1332,6 +1115,7 @@ async fn serve_machine_link(
         }
     };
     let _ = state.store.machine_set_incompatible(&machine, None).await;
+    stark_core::machine_driver::on_hello(&machine, &hello);
     let protocol = hello.get("protocol").and_then(Value::as_i64).unwrap_or(3);
     if protocol >= 4 {
         // Protocol 4 (mux-v1) is not served yet — same refusal hint.
@@ -1408,16 +1192,17 @@ async fn serve_machine_link(
             break;
         };
         if value.get("type").and_then(Value::as_str) == Some("fs") && value.get("call").is_none() {
-            // Reply to a home-initiated fs call (worker is the fs
-            // executor; it never asks the home to run calls).
-            let _ = deliver_fs_reply(&machine, &value);
+            // Reply to a home-initiated fs call (driver pending map).
+            stark_core::machine_driver::handle_worker_message(&machine, &value);
             continue;
         }
         if value.get("type").and_then(Value::as_str) == Some("hello") {
             // A second hello ends the link (upstream workerCodec).
             break;
         }
+        stark_core::machine_driver::handle_worker_message(&machine, &value);
     }
+    stark_core::machine_driver::on_disconnect(&machine);
     link::unregister_connection(&machine, &key_b64);
 }
 

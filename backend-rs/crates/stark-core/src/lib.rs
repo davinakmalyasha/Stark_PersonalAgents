@@ -34,6 +34,7 @@ pub mod groups;
 pub mod history;
 mod instructions;
 pub mod integrations;
+pub mod machine_driver;
 pub mod machine_link;
 pub mod machine_noise;
 mod notes;

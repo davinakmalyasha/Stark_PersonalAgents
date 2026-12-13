@@ -17290,7 +17290,7 @@ mod tests {
         let reply = machines::machine_fs_call(&hello, &call).await;
         assert_eq!(reply["ok"], true);
         use base64::Engine as _;
-        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        let bytes = base64::engine::general_purpose::STANDARD
             .decode(reply["result"]["bytes"].as_str().unwrap())
             .unwrap();
         assert_eq!(bytes, b"from worker");

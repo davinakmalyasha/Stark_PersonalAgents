@@ -115,6 +115,13 @@ async fn effective_scope(
 
 /// The `request_secret` tool (upstream `EnvSecretTool` execute).
 pub async fn request_secret(ctx: &RunContext, args: &Value) -> ToolOutcome {
+    // Upstream registers the tool only under the flag; a direct call
+    // with the flag off refuses (the spec push is flag-gated too).
+    if !stark_config::flags::enabled("env_secrets") {
+        return ToolOutcome::err(
+            "request_secret is not available: enable experimental.env_secrets",
+        );
+    }
     let name = args
         .get("name")
         .and_then(Value::as_str)
@@ -223,6 +230,8 @@ mod tests {
 
     #[tokio::test]
     async fn request_secret_reports_already_set_and_invalid_names() {
+        // SAFETY: same-process test flag flip; resolution re-reads env.
+        unsafe { std::env::set_var("OPENCODE_FLAGS", "env_secrets") };
         let dir = tempfile::tempdir().unwrap();
         let store = stark_store::ChatStore::open(dir.path()).await.unwrap();
         store

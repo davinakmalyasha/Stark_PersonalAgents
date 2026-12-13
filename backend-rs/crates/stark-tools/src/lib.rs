@@ -1504,12 +1504,18 @@ async fn scrub_env_secrets(mut outcome: ToolOutcome, ctx: &ToolContext) -> ToolO
         return outcome;
     }
     let Ok(store) = stark_store::env_secrets::cached_store(&ctx.harness_root).await else {
+        // Fail closed: with the flag on, an unscubbable outcome must
+        // not reach the model (upstream defect propagation).
+        outcome.content = "[REDACTED:secret store unavailable]".to_string();
+        outcome.metadata = None;
         return outcome;
     };
     let Ok(redactor) = store
         .env_secret_redactor(&ctx.harness_root, &ctx.workspace_id)
         .await
     else {
+        outcome.content = "[REDACTED:secret store unavailable]".to_string();
+        outcome.metadata = None;
         return outcome;
     };
     if !redactor.active() {

@@ -645,19 +645,44 @@ routes resolve-then-fail typed and the tool is filtered out).
 
 Behind the `machines` flag (routes registered only when it is on
 at startup): `GET|POST /api/experimental/machine` (add returns an
-expiring join token; duplicate paired names conflict 409 unless
-`replace`), `DELETE /{name}`, `POST /{name}/update` (503 until a
-worker can be online), and file endpoints
-`POST /file/ticket` / `GET /file/read` / `GET /file/list`.
+upstream-shaped join string `ocjoin_<base64url JSON{v,home,secret,
+expires,reach}>`; duplicate paired names conflict 409 unless
+`replace`), `DELETE /{name}`, `POST /{name}/update` (503 offline),
+and file endpoints `POST /file/ticket` / `GET /file/read` /
+`GET /file/list`.
 Machine paths parse as `{machine}:/abs`, `{machine}:~/…`,
 `win:C:/…`, `wrk_<id>:/…`, or plain absolute/`~/` local paths.
 Tickets are single-path, 1-hour, validated in the read handler
 (the auth middleware exempts the ticket read path narrowly);
-reads serve ETag/Last-Modified and single-range requests.
-Divergences: no worker link yet — machines stay `unpaired`,
-machine-path reads return 503 (not online), join tokens are
-opaque (the Noise worker handshake lands with the link slice),
-and update is unimplemented (503).
+reads serve ETag/Last-Modified and single-range requests,
+including over a live worker link (fs stat/read/list RPCs).
+
+Worker link (`GET /api/experimental/machine/link`, binary-only
+WebSocket, 65,535-byte frames; takes no server password — auth
+middleware exempts the upgrade): Noise_XX_25519_AESGCM_SHA256
+handshake with prologue `opencode-link-v1`; the home proves its
+Ed25519 key by signing `HOME || home-static || h1`, the worker
+proves its key with `MACHINE || worker-static || h2` plus the
+flag byte and 32-byte join secret (zeros for reconnects). A paired
+key reconnects; an unknown key pairs only with a valid unexpired
+join secret (legacy slice-A opaque tokens also accepted). The
+home's first transport message is the welcome name (upstream slug
+rules). Rekeying every 2^20 messages both directions; framed
+messages split at 65,518-byte pieces (0x01 more / 0x00 final,
+160 MiB cap). The worker's first framed message must be a valid
+hello (`protocol`, `os`, `arch`, `home`, `instance`, `processes`);
+protocol outside 3–4 gets the best-effort `hello-refused`
+protocol-mismatch hint (with recommended worker version), other
+shapes close silently. Status renders online (hello
+os/arch/version), incompatible (last refusal), offline (paired),
+unpaired. Home identity: raw 32-byte seed at
+`.deep_agents/machine/home-key` (0o700/0o600, never replaced).
+Divergences: protocol 4 (mux-v1 channels) is refused with the
+protocol-mismatch hint until mux lands; no machine process tools
+(`start`/`attach`/`kill`), peer links, or worker update
+application yet — update and shell routing over machines are the
+driver slice. Inbound `fs` calls from a worker are answered by
+the home-side filesystem mirror the worker's hello home names.
 
 Client-hosted MCP attach: `POST /api/experimental/client-mcp/token`
 (header `x-opencode-ticket: 1` + origin check) mints a single-use

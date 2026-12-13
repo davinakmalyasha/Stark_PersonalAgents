@@ -385,6 +385,13 @@ pub async fn list_integrations(store: &ChatStore, harness_root: &Path) -> Vec<Va
     let mut out = mcp_integration_infos();
     out.extend(wellknown_integration_infos(harness_root));
     out.push(crate::console::opencode_integration_info());
+    // Upstream `sortedEntries`: integrations list sorted by name.
+    out.sort_by(|a, b| {
+        a.get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .cmp(b.get("name").and_then(Value::as_str).unwrap_or_default())
+    });
     for info in &mut out {
         let id = info.get("id").and_then(Value::as_str).unwrap_or_default();
         if let Some(records) = by_integration.get(id) {

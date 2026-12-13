@@ -55,8 +55,14 @@ pub fn console_server(value: &Value) -> String {
         .and_then(Value::as_str)
         .filter(|server| !server.trim().is_empty())
         .unwrap_or(DEFAULT_SERVER);
-    if let Some(rest) = raw.strip_prefix("https://console.opencode.ai") {
-        format!("{DEFAULT_SERVER}{rest}")
+    // Upstream regex requires a `/` or end right after the host.
+    let is_retired_host =
+        raw == "https://console.opencode.ai" || raw.starts_with("https://console.opencode.ai/");
+    if is_retired_host {
+        format!(
+            "{DEFAULT_SERVER}{}",
+            &raw["https://console.opencode.ai".len()..]
+        )
     } else {
         raw.to_string()
     }
@@ -410,7 +416,11 @@ pub async fn begin_device_attempt(
     let client = http()?;
     let begin = begin_device(&client, &server).await?;
     let now = chrono::Utc::now().timestamp_millis();
-    let expires = now + begin.expires_secs.max(60) * 1000;
+    // Upstream attempt lifetime is a fixed 10 minutes
+    // (`Integration` attempt expiry), independent of the device code's
+    // own expires_in.
+    let expires = now + 10 * 60 * 1000;
+    let _ = begin.expires_secs;
     let attempt_id = new_attempt_id();
     let entry = Arc::new(std::sync::Mutex::new(DeviceAttempt {
         state: DeviceAttemptState::Pending,
@@ -632,8 +642,12 @@ pub struct RemoteConfig {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum RemoteConfigError {
-    /// SSO required; carries the organization name for the message.
-    SsoRequired { organization: Option<String> },
+    /// SSO required (upstream `SsoRequiredError`): organization for
+    /// the message plus the sign-in URL for connection status.
+    SsoRequired {
+        organization: Option<String>,
+        url: String,
+    },
     /// Session revoked/expired; only a new device login recovers.
     SignedOut,
     /// Anything else (transient).
@@ -643,9 +657,9 @@ pub enum RemoteConfigError {
 impl std::fmt::Display for RemoteConfigError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            RemoteConfigError::SsoRequired { organization } => write!(
+            RemoteConfigError::SsoRequired { organization, .. } => write!(
                 f,
-                "Sign in with SSO again to use {}",
+                "Sign in with SSO again to use {}.",
                 organization
                     .as_deref()
                     .unwrap_or("your OpenCode Console organization")
@@ -752,12 +766,14 @@ pub async fn fetch_remote_config(value: &Value) -> Result<RemoteConfig, RemoteCo
         }
         if status.as_u16() == 403
             && body.get("_tag").and_then(Value::as_str) == Some("SsoRequired")
+            && body.get("orgId").and_then(Value::as_str).is_some()
             && let Some(connection_id) = body.get("connectionId").and_then(Value::as_str)
         {
             let server = console_server(value);
-            let _ = sso_url(&server, connection_id)?;
+            let url = sso_url(&server, connection_id)?;
             return Err(RemoteConfigError::SsoRequired {
                 organization: organization_name(value),
+                url,
             });
         }
         if !status.is_success() {
@@ -919,35 +935,31 @@ pub async fn usage_limits(store: &ChatStore) -> Result<Option<Value>, String> {
     let server = console_server(&value);
     let client = http()?;
     let work = async {
-        let budgets = read_budgets(&client, &value).await?;
-        let go = read_go(&client, &value, &workspace_id).await?;
-        Ok::<Value, String>(json!({
-            "workspace": {
-                "id": workspace_id,
-                "usageURL": format!("{server}/{workspace_id}/activity/overview"),
-            },
-            "budgets": budgets,
-        }))
-        .map(|mut info| {
-            if let Some(go) = go {
-                // Rebuild in Info field order (workspace, go, budgets).
-                let mut ordered = serde_json::Map::new();
-                ordered.insert("workspace".to_string(), info["workspace"].clone());
-                ordered.insert("go".to_string(), go);
-                ordered.insert("budgets".to_string(), info["budgets"].clone());
-                json!(Value::Object(ordered))
-            } else {
-                if let Some(name) = value
-                    .get("metadata")
-                    .and_then(|metadata| metadata.get("orgName"))
-                    .and_then(Value::as_str)
-                    .filter(|name| !name.is_empty())
-                {
-                    info["workspace"]["name"] = json!(name.to_string());
-                }
-                info
-            }
-        })
+        // Upstream fetches budgets + Go concurrently (concurrency: 2).
+        let (budgets, go) = tokio::try_join!(
+            read_budgets(&client, &value),
+            read_go(&client, &value, &workspace_id)
+        )?;
+        let mut workspace = serde_json::Map::new();
+        workspace.insert("id".to_string(), json!(workspace_id));
+        if let Some(name) = value
+            .get("metadata")
+            .and_then(|metadata| metadata.get("orgName"))
+            .and_then(Value::as_str)
+        {
+            workspace.insert("name".to_string(), json!(name.to_string()));
+        }
+        workspace.insert(
+            "usageURL".to_string(),
+            json!(format!("{server}/{workspace_id}/activity/overview")),
+        );
+        let mut info = serde_json::Map::new();
+        info.insert("workspace".to_string(), Value::Object(workspace));
+        if let Some(go) = go {
+            info.insert("go".to_string(), go);
+        }
+        info.insert("budgets".to_string(), json!(budgets));
+        Ok::<Value, String>(Value::Object(info))
     };
     match tokio::time::timeout(Duration::from_secs(15), work).await {
         Ok(result) => result.map(Some),
@@ -955,19 +967,20 @@ pub async fn usage_limits(store: &ChatStore) -> Result<Option<Value>, String> {
     }
 }
 
-/// Active Console credential value, refreshing when expired (upstream
-/// `integration.connection.resolve`).
+/// Active Console credential value, refreshing when expiring
+/// (upstream `integration.connection.resolve`: 5-minute margin;
+/// `expires === 0` means never-expiring and is never refreshed).
 pub async fn effective_console_credential(
     store: &ChatStore,
     record: &CredentialRecord,
 ) -> Result<Value, String> {
     let now = chrono::Utc::now().timestamp_millis();
-    let expired = record
+    let expiring = record
         .value
         .get("expires")
         .and_then(Value::as_i64)
-        .is_some_and(|expires| expires <= now);
-    if expired && record.value.get("type").and_then(Value::as_str) == Some("oauth") {
+        .is_some_and(|expires| expires != 0 && expires - now <= 5 * 60 * 1000);
+    if expiring && record.value.get("type").and_then(Value::as_str) == Some("oauth") {
         refresh_console_credential(store, record).await
     } else {
         Ok(record.value.clone())

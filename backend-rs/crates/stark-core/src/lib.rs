@@ -34,6 +34,8 @@ pub mod groups;
 pub mod history;
 mod instructions;
 pub mod integrations;
+pub mod machine_link;
+pub mod machine_noise;
 mod notes;
 pub mod plugins;
 mod prompt;
@@ -2852,17 +2854,28 @@ async fn run_agent_inner(
             // Env-secret scrub for core-branched tools (upstream
             // `execute.after` hook covers every tool; tools-layer
             // dispatch scrubs itself).
-            if stark_config::flags::enabled("env_secrets")
-                && let Ok(store) =
-                    stark_store::env_secrets::cached_store(ctx.store.harness_root()).await
-                && let Ok(redactor) = store
-                    .env_secret_redactor(ctx.store.harness_root(), &ctx.workspace_id)
-                    .await
-                && redactor.active()
-            {
-                outcome.content = redactor.text(&outcome.content);
-                if let Some(metadata) = &outcome.metadata {
-                    outcome.metadata = Some(redactor.value(metadata));
+            if stark_config::flags::enabled("env_secrets") {
+                match stark_store::env_secrets::cached_store(ctx.store.harness_root()).await {
+                    Ok(store) => match store
+                        .env_secret_redactor(ctx.store.harness_root(), &ctx.workspace_id)
+                        .await
+                    {
+                        Ok(redactor) if redactor.active() => {
+                            outcome.content = redactor.text(&outcome.content);
+                            if let Some(metadata) = &outcome.metadata {
+                                outcome.metadata = Some(redactor.value(metadata));
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(_) => {
+                            outcome.content = "[REDACTED:secret store unavailable]".to_string();
+                            outcome.metadata = None;
+                        }
+                    },
+                    Err(_) => {
+                        outcome.content = "[REDACTED:secret store unavailable]".to_string();
+                        outcome.metadata = None;
+                    }
                 }
             }
             // Cancel-safe tools return as soon as the token fires. End the

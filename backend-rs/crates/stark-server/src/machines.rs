@@ -1,28 +1,30 @@
-//! Machines (slice A: registry + file tickets; the worker link WS
-//! lands in slice B) — ports of upstream
-//! `packages/protocol/src/groups/machine.ts` list/add/remove/update
-//! and file ticket/read/list endpoints.
+//! Machines (slice A registry/tickets + slice B worker link) — ports
+//! of upstream `packages/protocol/src/groups/machine.ts`
+//! list/add/remove/update, file ticket/read/list endpoints, and the
+//! Noise-XX worker link (`packages/core/src/machine/{link,frames,
+//! identity,join}.ts`, protocol 3).
 //!
 //! DIVERGES FROM vendor/opencode (packages/protocol/src/groups/
 //! machine.ts, packages/core/src/machine/):
-//! - No worker link yet: machines stay `unpaired`; file reads for
-//!   machine paths return 503 (not online) until slice B. Local and
-//!   workspace paths serve from this server's filesystem.
-//! - Join strings are opaque expiring tokens (upstream encodes the
-//!   Noise static key + reach set); the worker handshake validates
-//!   them in slice B.
-//! - Update targets a worker that cannot be reached: 503.
+//! - Protocol 4 (mux-v1) links are refused with the upstream
+//!   hello-refused hint until mux lands (see machine_link.rs).
+//! - Update still reports 503 for offline machines; online update
+//!   application (ToWorker `update`) lands with the worker-driver
+//!   slice. Machine process tools (`cd`, `gpu:` shell routing) are
+//!   the next slice; file read/list over the link are live.
+//! - Local and workspace paths serve from this server's filesystem.
 
 use super::*;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use sha2::Digest as _;
 
 const FILE_READ_PATH: &str = "/api/experimental/machine/file/read";
+pub const MACHINE_LINK_PATH: &str = "/api/experimental/machine/link";
 const TICKET_TTL_MS: i64 = 60 * 60 * 1000;
 const JOIN_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
@@ -45,6 +47,7 @@ pub fn machine_router() -> Router<ServerState> {
             post(machine_file_ticket_handler),
         )
         .route(FILE_READ_PATH, get(machine_file_read_handler))
+        .route(MACHINE_LINK_PATH, get(machine_link_handler))
         .route(
             "/api/experimental/machine/file/list",
             get(machine_file_list_handler),
@@ -71,11 +74,12 @@ fn valid_machine_name(name: &str) -> bool {
 }
 
 fn machine_info(record: &stark_store::MachineRecord) -> Value {
-    let status = if record.paired_key.is_some() {
-        json!({"type": "offline"})
-    } else {
-        json!({"type": "unpaired"})
-    };
+    let incompatible = record
+        .incompatible_json
+        .as_deref()
+        .and_then(|text| serde_json::from_str(text).ok());
+    let paired = !record.paired_keys().is_empty() || record.paired_key.is_some();
+    let status = stark_core::machine_link::machine_status(&record.name, paired, incompatible);
     json!({"id": record.name, "status": status})
 }
 
@@ -140,8 +144,9 @@ pub(crate) async fn machine_add_handler(
         .get("replace")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    if let Ok(Some(existing)) = state.store.machine_get(name).await
-        && existing.paired_key.is_some()
+    let existing = state.store.machine_get(name).await.ok().flatten();
+    if let Some(existing) = &existing
+        && (!existing.paired_keys().is_empty() || existing.paired_key.is_some())
         && !replace
     {
         return (
@@ -150,24 +155,55 @@ pub(crate) async fn machine_add_handler(
         )
             .into_response();
     }
-    let token = new_token();
+    // Upstream invite: join string over {v, home key, secret, expires,
+    // reach}; the store keeps only sha256(join_string) for compare.
+    let Ok(home) = stark_core::machine_link::home_identity(&state.harness_root) else {
+        return bad_request("home identity unavailable".to_string()).into_response();
+    };
+    let mut secret = [0u8; 32];
+    secret[..16].copy_from_slice(&uuid::Uuid::new_v4().into_bytes());
+    secret[16..].copy_from_slice(&uuid::Uuid::new_v4().into_bytes());
     let now = now_ms();
+    let expires = now + JOIN_TTL_MS;
+    let reach_values: Vec<Value> = urls
+        .iter()
+        .map(|url| json!({"type": "url", "url": url}))
+        .collect();
+    let join = stark_core::machine_link::encode_join(&stark_core::machine_link::JoinValue {
+        home: home.public_key(),
+        secret,
+        expires,
+        reach: reach_values.clone(),
+    });
+    let preserved_keys = existing
+        .as_ref()
+        .map(|record| record.paired_keys_json.clone())
+        .unwrap_or_else(|| "[]".to_string());
+    let preserved_key = existing
+        .as_ref()
+        .and_then(|record| record.paired_key.clone());
     let record = stark_store::MachineRecord {
         name: name.to_string(),
         reach_json: serde_json::to_string(&urls).unwrap_or_else(|_| "[]".to_string()),
-        join_token_hash: hash_token(&token),
-        join_expires_ms: now + JOIN_TTL_MS,
-        paired_key: None,
-        created_at: now,
+        join_token_hash: hash_token(&join),
+        join_expires_ms: expires,
+        paired_key: if replace { None } else { preserved_key },
+        paired_keys_json: if replace {
+            "[]".to_string()
+        } else {
+            preserved_keys
+        },
+        incompatible_json: existing.as_ref().and_then(|r| r.incompatible_json.clone()),
+        created_at: existing.map(|record| record.created_at).unwrap_or(now),
         updated_at: now,
     };
     match state.store.machine_put(&record).await {
         Ok(()) => Json(json!({
             "data": {
                 "name": name,
-                "join": token,
-                "expires": record.join_expires_ms,
-                "reach": urls.iter().map(|url| json!({"type": "url", "url": url})).collect::<Vec<_>>(),
+                "join": join,
+                "expires": expires,
+                "reach": reach_values,
             }
         }))
         .into_response(),
@@ -283,6 +319,9 @@ async fn resolve_local(state: &ServerState, path: &MachinePath) -> Result<PathBu
             }
         }
         MachinePath::Machine { name, .. } => match state.store.machine_get(name).await {
+            // Online machines are served by the file read/list handlers
+            // over the link before resolve_local is reached; here it
+            // means paired-but-offline.
             Ok(Some(_)) => Err((503, format!("machine '{name}' is not online"))),
             Ok(None) => Err((404, format!("machine not found: {name}"))),
             Err(error) => Err((400, error.to_string())),
@@ -416,6 +455,12 @@ pub(crate) async fn machine_file_read_handler(
         Ok(parsed) => parsed,
         Err(message) => return file_error(400, message),
     };
+    // Online machine: read over the worker link (fs stat + read RPCs).
+    if let MachinePath::Machine { name, inner } = &parsed
+        && let Some(connection) = stark_core::machine_link::live_connection(name)
+    {
+        return machine_remote_read(&connection, &raw_path, inner, &headers).await;
+    }
     let target = match resolve_local(&state, &parsed).await {
         Ok(path) => path,
         Err((status, message)) => return file_error(status, message),
@@ -583,6 +628,240 @@ fn mime_for(path: &std::path::Path, bytes: &[u8]) -> String {
     }
 }
 
+/// Sends one fs call to a live worker and awaits its reply by `req`.
+/// The connection's inbound loop answers fs calls addressed TO the
+/// home; worker-originated calls are answered there. Home-originated
+/// calls ride the same outbox; replies arrive as `fs` messages on the
+/// inbound loop and are matched by the pending map below.
+type FsPending = HashMap<(String, i64), tokio::sync::oneshot::Sender<Value>>;
+
+fn fs_pending() -> &'static Mutex<FsPending> {
+    static PENDING: OnceLock<Mutex<FsPending>> = OnceLock::new();
+    PENDING.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn next_fs_req() -> i64 {
+    static COUNTER: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
+    COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Delivers an inbound `fs` reply to its waiter (called from the
+/// link's inbound loop). Returns false when nobody waits (stale).
+pub fn deliver_fs_reply(machine: &str, reply: &Value) -> bool {
+    let req = reply.get("req").and_then(Value::as_i64).unwrap_or(0);
+    let Some(sender) = fs_pending()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(&(machine.to_string(), req))
+    else {
+        return false;
+    };
+    let _ = sender.send(reply.clone());
+    true
+}
+
+async fn call_worker_fs(
+    connection: &Arc<stark_core::machine_link::MachineConnection>,
+    call: Value,
+) -> Option<Value> {
+    let req = next_fs_req();
+    let mut call = call;
+    call["req"] = json!(req);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    fs_pending()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert((connection.machine.clone(), req), tx);
+    if connection.outbox.send(call).is_err() {
+        fs_pending()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&(connection.machine.clone(), req));
+        return None;
+    }
+    tokio::time::timeout(Duration::from_secs(30), rx)
+        .await
+        .ok()
+        .and_then(|result| result.ok())
+}
+
+fn remote_fs_error(reply: &Value, raw_path: &str) -> Option<Response> {
+    if reply.get("ok").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    let error = reply.get("error").cloned().unwrap_or(Value::Null);
+    let kind = error
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("failed");
+    let message = error
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("machine file operation failed: {raw_path}"));
+    Some(match kind {
+        "not_found" => file_error(404, message),
+        "wrong_kind" => file_error(400, message),
+        _ => file_error(400, message),
+    })
+}
+
+async fn machine_remote_read(
+    connection: &Arc<stark_core::machine_link::MachineConnection>,
+    raw_path: &str,
+    inner: &str,
+    headers: &axum::http::HeaderMap,
+) -> Response {
+    let Some(stat) = call_worker_fs(
+        connection,
+        json!({"type": "fs", "call": "stat", "path": inner}),
+    )
+    .await
+    else {
+        return file_error(
+            503,
+            format!("machine '{}' is not online", connection.machine),
+        );
+    };
+    if let Some(response) = remote_fs_error(&stat, raw_path) {
+        return response;
+    }
+    let info = stat.get("result").cloned().unwrap_or(Value::Null);
+    if info.get("type").and_then(Value::as_str) != Some("file") {
+        return file_error(400, format!("not a file: {raw_path}"));
+    }
+    let size = info.get("size").and_then(Value::as_u64).unwrap_or(0);
+    let mtime_ms = info.get("mtimeMs").and_then(Value::as_i64).unwrap_or(0);
+    let etag = format!("\"{:x}-{:x}\"", size, mtime_ms);
+    if headers
+        .get(axum::http::header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|value| value == etag)
+    {
+        return (StatusCode::NOT_MODIFIED, [(axum::http::header::ETAG, etag)]).into_response();
+    }
+    let range = headers
+        .get(axum::http::header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(|value| parse_range(value, size))
+        .unwrap_or(RangeOutcome::Full);
+    let (start, end_inclusive, status) = match range {
+        RangeOutcome::Full => (0, size.saturating_sub(1), StatusCode::OK),
+        RangeOutcome::Range(start, end) => (start, end, StatusCode::PARTIAL_CONTENT),
+        RangeOutcome::Unsatisfiable => {
+            return (
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                [(axum::http::header::CONTENT_RANGE, format!("bytes */{size}"))],
+            )
+                .into_response();
+        }
+    };
+    let length = if size == 0 {
+        0
+    } else {
+        (end_inclusive + 1 - start) as usize
+    };
+    let read_call = if status == StatusCode::PARTIAL_CONTENT {
+        json!({
+            "type": "fs", "call": "read", "path": inner,
+            "range": {"offset": start, "length": length},
+        })
+    } else {
+        json!({"type": "fs", "call": "read", "path": inner})
+    };
+    let Some(read) = call_worker_fs(connection, read_call).await else {
+        return file_error(
+            503,
+            format!("machine '{}' is not online", connection.machine),
+        );
+    };
+    if let Some(response) = remote_fs_error(&read, raw_path) {
+        return response;
+    }
+    use base64::Engine as _;
+    let bytes = read
+        .get("result")
+        .and_then(|result| result.get("bytes"))
+        .and_then(Value::as_str)
+        .and_then(|text| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(text)
+                .ok()
+                .or_else(|| base64::engine::general_purpose::STANDARD.decode(text).ok())
+        })
+        .unwrap_or_default();
+    let mut response_headers = vec![
+        (axum::http::header::ETAG, etag),
+        (axum::http::header::LAST_MODIFIED, http_date(mtime_ms)),
+        (axum::http::header::ACCEPT_RANGES, "bytes".to_string()),
+    ];
+    if status == StatusCode::PARTIAL_CONTENT {
+        response_headers.push((
+            axum::http::header::CONTENT_RANGE,
+            format!("bytes {start}-{end_inclusive}/{size}"),
+        ));
+    }
+    let mime = mime_for(std::path::Path::new(inner), &bytes);
+    response_headers.push((axum::http::header::CONTENT_TYPE, mime));
+    let mut response = bytes.into_response();
+    *response.status_mut() = status;
+    for (name, value) in response_headers {
+        response.headers_mut().insert(
+            name,
+            value
+                .parse()
+                .unwrap_or_else(|_| axum::http::HeaderValue::from_static("")),
+        );
+    }
+    response
+}
+
+async fn machine_remote_list(
+    connection: &Arc<stark_core::machine_link::MachineConnection>,
+    raw_path: &str,
+    inner: &str,
+) -> Response {
+    let Some(reply) = call_worker_fs(
+        connection,
+        json!({"type": "fs", "call": "list", "path": inner}),
+    )
+    .await
+    else {
+        return file_error(
+            503,
+            format!("machine '{}' is not online", connection.machine),
+        );
+    };
+    if let Some(response) = remote_fs_error(&reply, raw_path) {
+        return response;
+    }
+    let entries = reply
+        .get("result")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut rows: Vec<(bool, String, String)> = entries
+        .iter()
+        .filter_map(|entry| {
+            let name = entry.get("name")?.as_str()?.to_string();
+            let is_dir = entry.get("type").and_then(Value::as_str) == Some("directory");
+            let display = format!("{}/{}", raw_path.trim_end_matches('/'), name);
+            Some((is_dir, name, display))
+        })
+        .collect();
+    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let data: Vec<Value> = rows
+        .into_iter()
+        .map(|(is_dir, _name, display)| {
+            json!({
+                "path": display,
+                "type": if is_dir { "directory" } else { "file" },
+            })
+        })
+        .collect();
+    Json(json!({"data": data})).into_response()
+}
+
 pub(crate) async fn machine_file_list_handler(
     State(state): State<ServerState>,
     Query(query): Query<std::collections::HashMap<String, String>>,
@@ -592,6 +871,12 @@ pub(crate) async fn machine_file_list_handler(
         Ok(parsed) => parsed,
         Err(message) => return file_error(400, message),
     };
+    // Online machine: list over the worker link.
+    if let MachinePath::Machine { name, inner } = &parsed
+        && let Some(connection) = stark_core::machine_link::live_connection(name)
+    {
+        return machine_remote_list(&connection, &raw_path, inner).await;
+    }
     let target = match resolve_local(&state, &parsed).await {
         Ok(path) => path,
         Err((status, message)) => return file_error(status, message),
@@ -632,6 +917,30 @@ pub(crate) async fn machine_file_list_handler(
     Json(json!({"data": data})).into_response()
 }
 
+/// Whether a request is the machine link WebSocket upgrade
+/// (upstream `isMachineLinkUpgrade`): exact path, GET, websocket
+/// upgrade headers. The auth middleware exempts it — the Noise
+/// handshake is the only way in.
+pub fn is_link_upgrade(
+    path: &str,
+    headers: &axum::http::HeaderMap,
+    method: &axum::http::Method,
+) -> bool {
+    path == MACHINE_LINK_PATH
+        && *method == axum::http::Method::GET
+        && headers
+            .get("upgrade")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+        && headers
+            .get("connection")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| {
+                v.split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
+            })
+}
+
 /// Whether a request is the ticket-authorized machine file read
 /// (used by the auth middleware exemption).
 pub fn is_ticket_file_read(path: &str, query: Option<&str>) -> bool {
@@ -647,4 +956,440 @@ pub fn is_ticket_file_read(path: &str, query: Option<&str>) -> bool {
 #[allow(dead_code)]
 fn _duration_hint() {
     let _ = Duration::from_secs(1);
+}
+
+// ---------------------------------------------------------------------------
+// Worker link (slice B): Noise XX handshake over binary WebSocket,
+// hello classification, live connection registry, machine file RPC.
+
+fn b64url_encode(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Executes one `fs` call against a filesystem root — used by tests
+/// for the worker-side semantics (upstream worker executes FileCall
+/// in `machine/driver.ts` terms): stat/list/read/write/append/
+/// remove/mkdir/move. The home never runs these for a worker; the
+/// worker answers home-initiated calls with its own executor.
+#[allow(dead_code)]
+async fn machine_fs_call(hello: &Value, call: &Value) -> Value {
+    let req = call.get("req").and_then(Value::as_i64).unwrap_or(0);
+    let kind = call.get("call").and_then(Value::as_str).unwrap_or("");
+    let path_text = call.get("path").and_then(Value::as_str).unwrap_or("");
+    let is_windows = hello.get("os").and_then(Value::as_str) == Some("win32");
+    let home = hello.get("home").and_then(Value::as_str).unwrap_or("");
+    let resolve = |raw: &str| -> PathBuf { resolve_worker_path(raw, home, is_windows) };
+    let ok = |result: Value| json!({"type": "fs", "req": req, "ok": true, "result": result});
+    let fail = |error: Value| json!({"type": "fs", "req": req, "ok": false, "error": error});
+    let not_found =
+        || fail(json!({"kind": "not_found", "message": format!("not found: {path_text}")}));
+    let failed = |message: String| fail(json!({"kind": "failed", "message": message}));
+    let target = resolve(path_text);
+    match kind {
+        "stat" => match tokio::fs::metadata(&target).await {
+            Ok(metadata) => ok(file_info_json(&metadata, is_windows)),
+            Err(_) => not_found(),
+        },
+        "list" => {
+            let mut dir = match tokio::fs::read_dir(&target).await {
+                Ok(dir) => dir,
+                Err(_) => return not_found(),
+            };
+            let mut entries = Vec::new();
+            while let Ok(Some(entry)) = dir.next_entry().await {
+                let is_dir = entry
+                    .metadata()
+                    .await
+                    .map(|metadata| metadata.is_dir())
+                    .unwrap_or(false);
+                entries.push(json!({
+                    "name": entry.file_name().to_string_lossy(),
+                    "type": if is_dir { "directory" } else { "file" },
+                }));
+            }
+            ok(Value::Array(entries))
+        }
+        "read" => {
+            let metadata = match tokio::fs::metadata(&target).await {
+                Ok(metadata) => metadata,
+                Err(_) => return not_found(),
+            };
+            if !metadata.is_file() {
+                return fail(json!({
+                    "kind": "wrong_kind",
+                    "message": format!("not a file: {path_text}"),
+                    "actual": "directory",
+                }));
+            }
+            let range = call.get("range");
+            let (offset, length) = match range {
+                Some(range) => (
+                    range.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize,
+                    range
+                        .get("length")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(u64::MAX) as usize,
+                ),
+                None => (0, usize::MAX),
+            };
+            let bytes = match tokio::fs::read(&target).await {
+                Ok(bytes) => bytes,
+                Err(error) => return failed(error.to_string()),
+            };
+            let end = (offset + length).min(bytes.len());
+            let slice = if offset >= bytes.len() {
+                Vec::new()
+            } else {
+                bytes[offset..end].to_vec()
+            };
+            ok(json!({
+                "info": file_info_json(&metadata, is_windows),
+                "bytes": b64url_encode(&slice),
+            }))
+        }
+        "write" | "append" => {
+            let Some(bytes) = call.get("bytes").and_then(Value::as_str).and_then(|text| {
+                use base64::Engine as _;
+                base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(text)
+                    .ok()
+                    .or_else(|| base64::engine::general_purpose::STANDARD.decode(text).ok())
+            }) else {
+                return failed("invalid bytes".to_string());
+            };
+            let result = if kind == "write" {
+                if let Some(parent) = target.parent() {
+                    let _ = tokio::fs::create_dir_all(parent).await;
+                }
+                tokio::fs::write(&target, &bytes).await
+            } else if let Some(parent) = target.parent()
+                && !parent.exists()
+            {
+                return failed(format!("parent directory does not exist: {path_text}"));
+            } else {
+                use tokio::io::AsyncWriteExt as _;
+                async {
+                    let mut file = tokio::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&target)
+                        .await?;
+                    file.write_all(&bytes).await
+                }
+                .await
+            };
+            match result {
+                Ok(()) => ok(Value::Null),
+                Err(error) => failed(error.to_string()),
+            }
+        }
+        "remove" => match tokio::fs::remove_file(&target).await {
+            Ok(()) => ok(Value::Null),
+            Err(_) => match tokio::fs::remove_dir(&target).await {
+                Ok(()) => ok(Value::Null),
+                Err(_) => not_found(),
+            },
+        },
+        "mkdir" => match tokio::fs::create_dir(&target).await {
+            Ok(()) => ok(Value::Null),
+            Err(error) => failed(error.to_string()),
+        },
+        "move" => {
+            let to_raw = call.get("to").and_then(Value::as_str).unwrap_or("");
+            let dest = resolve(to_raw);
+            if let Some(parent) = dest.parent() {
+                let _ = tokio::fs::create_dir_all(parent).await;
+            }
+            match tokio::fs::rename(&target, &dest).await {
+                Ok(()) => ok(Value::Null),
+                Err(error) => failed(error.to_string()),
+            }
+        }
+        other => failed(format!("unknown fs call: {other}")),
+    }
+}
+
+fn file_info_json(metadata: &std::fs::Metadata, _windows: bool) -> Value {
+    let mtime_ms = metadata
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    json!({
+        "type": if metadata.is_dir() { "directory" } else { "file" },
+        "size": metadata.len(),
+        "mtimeMs": mtime_ms,
+    })
+}
+
+/// Worker path resolution (upstream driver `resolve`): `~` expands to
+/// the hello home; Windows drive/UNC paths pass through; relative
+/// paths join the home.
+fn resolve_worker_path(raw: &str, home: &str, is_windows: bool) -> PathBuf {
+    let text = raw.replace('\\', "/");
+    if let Some(rest) = text.strip_prefix("~/") {
+        let joined = format!("{}/{}", home.trim_end_matches('/'), rest);
+        return PathBuf::from(joined.replace('/', std::path::MAIN_SEPARATOR_STR));
+    }
+    if text.starts_with('/')
+        || (text.len() >= 3
+            && text.as_bytes()[1] == b':'
+            && text.as_bytes()[0].is_ascii_alphabetic())
+        || text.starts_with("//")
+    {
+        let _ = is_windows;
+        return PathBuf::from(text.replace('/', std::path::MAIN_SEPARATOR_STR));
+    }
+    let joined = format!("{}/{text}", home.trim_end_matches('/'));
+    PathBuf::from(joined.replace('/', std::path::MAIN_SEPARATOR_STR))
+}
+
+pub(crate) async fn machine_link_handler(
+    State(state): State<ServerState>,
+    headers: axum::http::HeaderMap,
+    ws: axum::extract::ws::WebSocketUpgrade,
+) -> Response {
+    if !is_link_upgrade(MACHINE_LINK_PATH, &headers, &axum::http::Method::GET) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    ws.on_upgrade(move |socket| async move {
+        use axum::extract::ws::Message;
+        use futures_util::{SinkExt, StreamExt};
+        let (mut sender, mut receiver) = socket.split();
+        let (in_tx, in_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+        let reader = tokio::spawn(async move {
+            while let Some(Ok(message)) = receiver.next().await {
+                match message {
+                    Message::Binary(bytes) => {
+                        if in_tx.send(bytes.to_vec()).await.is_err() {
+                            break;
+                        }
+                    }
+                    Message::Text(_) | Message::Ping(_) | Message::Pong(_) => {
+                        // Binary only (upstream link contract).
+                        break;
+                    }
+                    Message::Close(_) => break,
+                }
+            }
+        });
+        let writer = tokio::spawn(async move {
+            while let Some(frame) = out_rx.recv().await {
+                if sender.send(Message::Binary(frame.into())).await.is_err() {
+                    break;
+                }
+            }
+        });
+        serve_machine_link(state, in_rx, out_tx).await;
+        reader.abort();
+        writer.abort();
+    })
+    .into_response()
+}
+
+async fn serve_machine_link(
+    state: ServerState,
+    mut rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+) {
+    use stark_core::machine_link as link;
+    let Ok(home) = link::home_identity(&state.harness_root) else {
+        return;
+    };
+    // Fresh Noise static per connection (upstream `Fixed` default);
+    // long-term identity is the Ed25519 home key used for signing.
+    let static_pair = stark_core::machine_noise::generate_key_pair();
+    let store = state.store.clone();
+    let authenticate = move |key: [u8; 32], has_secret: bool, secret: [u8; 32]| {
+        let store = store.clone();
+        async move {
+            let key_b64 = b64url_encode(&key);
+            join_machine_for_auth(&store, &key_b64, has_secret, &secret).await
+        }
+    };
+    let Ok((machine, key_b64, mut ciphers)) =
+        link::accept_handshake(static_pair, &home, &mut rx, &tx, &authenticate).await
+    else {
+        return;
+    };
+    // First framed message must be the worker hello (10s deadline
+    // inside accept covers handshake+hello upstream).
+    let rx = Arc::new(tokio::sync::Mutex::new(rx));
+    let recv_frame = {
+        let rx = rx.clone();
+        move || {
+            let rx = rx.clone();
+            async move { rx.lock().await.recv().await }
+        }
+    };
+    let first = match tokio::time::timeout(
+        Duration::from_secs(10),
+        link::read_message(&mut ciphers, recv_frame.clone()),
+    )
+    .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        _ => return,
+    };
+    let hello = match link::parse_hello(&first) {
+        link::HelloVerdict::Accepted(hello) => hello,
+        link::HelloVerdict::RejectedProtocolMismatch { worker } => {
+            // Upstream best-effort hello-refused hint, then close.
+            let mut hint = json!({
+                "type": "hello-refused",
+                "reason": "protocol-mismatch",
+                "minProtocol": link::PROTOCOL_MIN,
+                "maxProtocol": link::PROTOCOL_MAX,
+            });
+            if worker < link::PROTOCOL_MIN {
+                hint["recommendedVersion"] = json!(link::WORKER_VERSION);
+            }
+            if let Ok(frames) = link::frame_message(hint.to_string().as_bytes(), &mut ciphers) {
+                for frame in frames {
+                    let _ = tx.send(frame).await;
+                }
+            }
+            let _ = state
+                .store
+                .machine_set_incompatible(
+                    &machine,
+                    Some(&json!({
+                        "type": "protocol-mismatch",
+                        "worker": worker,
+                        "server": link::PROTOCOL_MAX,
+                    })),
+                )
+                .await;
+            return;
+        }
+        link::HelloVerdict::RejectedUnreadable => {
+            let _ = state
+                .store
+                .machine_set_incompatible(&machine, Some(&json!({"type": "protocol-error"})))
+                .await;
+            return;
+        }
+    };
+    let _ = state.store.machine_set_incompatible(&machine, None).await;
+    let protocol = hello.get("protocol").and_then(Value::as_i64).unwrap_or(3);
+    if protocol >= 4 {
+        // Protocol 4 (mux-v1) is not served yet — same refusal hint.
+        let hint = json!({
+            "type": "hello-refused",
+            "reason": "protocol-mismatch",
+            "minProtocol": link::PROTOCOL_MIN,
+            "maxProtocol": link::PROTOCOL_MAX,
+        });
+        if let Ok(frames) = link::frame_message(hint.to_string().as_bytes(), &mut ciphers) {
+            for frame in frames {
+                let _ = tx.send(frame).await;
+            }
+        }
+        return;
+    }
+    let (outbox_tx, mut outbox_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let abort = tokio::spawn(async move {
+        // Outbound driver messages are queued by future slices; the
+        // pump keeps the channel drained so senders never block.
+        while let Some(_message) = outbox_rx.recv().await {}
+    })
+    .abort_handle();
+    let connection = Arc::new(link::MachineConnection {
+        machine: machine.clone(),
+        hello: hello.clone(),
+        key_b64: key_b64.clone(),
+        outbox: outbox_tx,
+        abort,
+    });
+    link::register_connection(connection);
+    // Inbound loop: fs calls answered inline; process output events
+    // are recorded against the connection hello (driver surfacing
+    // lands with the machine-tools slice). Any decode failure ends
+    // the link (upstream frames semantics).
+    loop {
+        let message = match link::read_message(&mut ciphers, recv_frame.clone()).await {
+            Ok(bytes) => bytes,
+            Err(_) => break,
+        };
+        let Ok(text) = std::str::from_utf8(&message) else {
+            break;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(text) else {
+            break;
+        };
+        if value.get("type").and_then(Value::as_str) == Some("fs") {
+            // A reply to a home-initiated call (has `ok`/`result`): hand
+            // it to the waiter. A worker never asks the home to run fs
+            // calls — unmatched fs messages are ignored (the worker is
+            // the fs executor).
+            if value.get("call").is_none() {
+                let _ = deliver_fs_reply(&machine, &value);
+            }
+            continue;
+        }
+    }
+    link::unregister_connection(&machine, &key_b64);
+}
+
+async fn join_machine_for_auth(
+    store: &stark_store::ChatStore,
+    key_b64: &str,
+    has_secret: bool,
+    secret: &[u8; 32],
+) -> Result<String, stark_core::machine_link::Refused> {
+    let records = store
+        .machine_list()
+        .await
+        .map_err(|_| stark_core::machine_link::Refused)?;
+    for record in &records {
+        if record.is_paired_with(key_b64) {
+            return Ok(record.name.clone());
+        }
+    }
+    if !has_secret {
+        return Err(stark_core::machine_link::Refused);
+    }
+    let now = now_ms();
+    for record in &records {
+        if record.join_expires_ms <= now || record.join_token_hash.is_empty() {
+            continue;
+        }
+        let token_hex: String = secret.iter().map(|b| format!("{b:02x}")).collect();
+        if constant_time_eq(
+            hash_token(&token_hex).as_bytes(),
+            record.join_token_hash.as_bytes(),
+        ) {
+            store
+                .machine_pair_key(&record.name, key_b64)
+                .await
+                .map_err(|_| stark_core::machine_link::Refused)?;
+            return Ok(record.name.clone());
+        }
+        let presented = format!("ocjoin_{}", b64url_encode(secret));
+        if constant_time_eq(
+            hash_token(&presented).as_bytes(),
+            record.join_token_hash.as_bytes(),
+        ) {
+            store
+                .machine_pair_key(&record.name, key_b64)
+                .await
+                .map_err(|_| stark_core::machine_link::Refused)?;
+            return Ok(record.name.clone());
+        }
+    }
+    Err(stark_core::machine_link::Refused)
 }

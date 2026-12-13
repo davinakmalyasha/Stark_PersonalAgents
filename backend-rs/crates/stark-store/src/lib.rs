@@ -3412,6 +3412,11 @@ fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
+/// Current time in epoch milliseconds (machine registry timestamps).
+pub(crate) fn now_iso_ms() -> i64 {
+    Utc::now().timestamp_millis()
+}
+
 fn title_from(prompt: &str) -> String {
     let title: String = prompt
         .split_whitespace()

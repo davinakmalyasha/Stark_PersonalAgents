@@ -15126,6 +15126,13 @@ async fn auth_middleware(
     if machines::is_ticket_file_read(path, request.uri().query()) {
         return next.run(request).await;
     }
+    // The machine link takes no server password (upstream): its Noise
+    // handshake is the only way in, and anything else closes silently.
+    if stark_config::flags::enabled("machines")
+        && machines::is_link_upgrade(path, request.headers(), request.method())
+    {
+        return next.run(request).await;
+    }
     // Client MCP sockets authorize by single-use ticket in the query
     // (validated by the handler before upgrade).
     if path == "/api/experimental/client-mcp"

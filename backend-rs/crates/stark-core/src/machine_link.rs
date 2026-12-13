@@ -1,0 +1,868 @@
+//! Machine worker link (home side) — ports of upstream
+//! `packages/core/src/machine/{link,frames,identity,join}.ts` and the
+//! wire-v3 message shapes in `wire.ts` (MIT, OpenCode authors).
+//!
+//! Protocol 3 (framed JSON over one Noise-XX link) is implemented;
+//! protocol 4 (mux-v1 channels) is refused with the upstream
+//! `hello-refused` protocol-mismatch hint. The carrier is a binary
+//! WebSocket (65,535-byte frames max): the server handler wires
+//! tokio-tungstenite to this module's channel pair.
+//!
+//! DIVERGES FROM vendor/opencode
+//! (packages/core/src/machine/link.ts):
+//! - Protocol 4 mux-v1 sessions are not served (hello-refused with
+//!   min/max protocol 3 until mux lands); worker-update application
+//!   (ToWorker `update`) is not sent — only classification exists.
+//! - Home identity persists as a raw 32-byte seed file at
+//!   `<harness>/.deep_agents/machine/home-key` (upstream state dir
+//!   `machine/home-key` + KV variant) with the same never-replace rule.
+//! - Join strings carry the upstream wire shape but the reach list is
+//!   URL-only invites (Iroh reach comes with the relay slice).
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use base64::Engine as _;
+use serde_json::{Value, json};
+
+use crate::machine_noise::{Handshake, KeyPair};
+
+const PROLOGUE: &[u8] = b"opencode-link-v1";
+const HOME_PREFIX: &[u8] = b"opencode-link-v1/home:";
+const MACHINE_PREFIX: &[u8] = b"opencode-link-v1/machine:";
+const KEY_LEN: usize = 32;
+const SIGNATURE_LEN: usize = 64;
+const TAG_LEN: usize = 16;
+const FIRST: usize = KEY_LEN;
+#[allow(dead_code)]
+const SECOND: usize = KEY_LEN + KEY_LEN + TAG_LEN + (KEY_LEN + SIGNATURE_LEN) + TAG_LEN;
+const THIRD: usize = KEY_LEN + TAG_LEN + (KEY_LEN + SIGNATURE_LEN + 1 + KEY_LEN) + TAG_LEN;
+const DEADLINE: Duration = Duration::from_secs(10);
+pub const REKEY_INTERVAL: u64 = 1 << 20;
+pub const PROTOCOL_MIN: i64 = 3;
+pub const PROTOCOL_MAX: i64 = 4;
+pub const WORKER_VERSION: &str = "0.2.0";
+const JOIN_PREFIX: &str = "ocjoin_";
+pub const JOIN_MAX_LENGTH: usize = 4096;
+pub const FLAGGED: &str = "machines";
+
+// ---------------------------------------------------------------------------
+// Home identity (upstream Identity.Service file variant)
+
+pub struct HomeIdentity {
+    seed: [u8; KEY_LEN],
+    signing: ed25519_dalek::SigningKey,
+}
+
+impl HomeIdentity {
+    pub fn public_key(&self) -> [u8; KEY_LEN] {
+        self.signing.verifying_key().to_bytes()
+    }
+
+    pub fn sign(&self, bytes: &[u8]) -> [u8; SIGNATURE_LEN] {
+        use ed25519_dalek::Signer as _;
+        self.signing.sign(bytes).to_bytes()
+    }
+
+    pub fn seed(&self) -> [u8; KEY_LEN] {
+        self.seed
+    }
+}
+
+/// Upstream `Identity.verify`: exact-length keys only; malformed never
+/// throws. (Ed25519 strict verification — upstream's Node verifier also
+/// accepts small-order keys; honest signatures verify either way.)
+pub fn verify_signature(public: &[u8], bytes: &[u8], signature: &[u8]) -> bool {
+    if public.len() != KEY_LEN || signature.len() != SIGNATURE_LEN {
+        return false;
+    }
+    let Ok(key) = ed25519_dalek::VerifyingKey::from_bytes(public.try_into().unwrap()) else {
+        return false;
+    };
+    let Ok(sig) = ed25519_dalek::Signature::from_slice(signature) else {
+        return false;
+    };
+    key.verify_strict(bytes, &sig).is_ok()
+}
+
+fn identity_file(harness_root: &Path) -> PathBuf {
+    harness_root
+        .join(".deep_agents")
+        .join("machine")
+        .join("home-key")
+}
+
+fn load_seed(file: &Path) -> Result<[u8; KEY_LEN], String> {
+    match std::fs::read(file) {
+        Ok(bytes) => {
+            if bytes.len() != KEY_LEN {
+                return Err(format!(
+                    "Cannot use the home key at {}: expected a 32-byte key, found {} bytes. Every paired machine trusts this key, so it is never replaced.",
+                    file.display(),
+                    bytes.len()
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                if let Ok(metadata) = std::fs::metadata(file)
+                    && metadata.permissions().mode() & 0o077 != 0
+                {
+                    return Err(format!(
+                        "Cannot use the home key at {}: its mode {:o} lets other users read it; run \"chmod 600 {}\"",
+                        file.display(),
+                        metadata.permissions().mode() & 0o777,
+                        file.display()
+                    ));
+                }
+            }
+            Ok(bytes.try_into().expect("32-byte seed"))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let mut seed = [0u8; KEY_LEN];
+            {
+                use aes_gcm::aead::rand_core::RngCore as _;
+                aes_gcm::aead::rand_core::OsRng.fill_bytes(&mut seed);
+            }
+            if let Some(parent) = file.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let _ =
+                        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+                }
+            }
+            // `wx` never replaces a key another process wrote first.
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(file)
+            {
+                Ok(mut handle) => {
+                    use std::io::Write as _;
+                    handle
+                        .write_all(&seed)
+                        .map_err(|e| format!("could not be created: {e}"))?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt as _;
+                        let _ =
+                            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600));
+                    }
+                    Ok(seed)
+                }
+                Err(_) => load_seed(file),
+            }
+        }
+        Err(error) => Err(format!(
+            "Cannot use the home key at {}: could not be read: {error}",
+            file.display()
+        )),
+    }
+}
+
+static IDENTITIES: OnceLock<Mutex<HashMap<PathBuf, Arc<HomeIdentity>>>> = OnceLock::new();
+
+/// Process-cached home identity per harness root (upstream caches the
+/// first successful load; failures retry).
+pub fn home_identity(harness_root: &Path) -> Result<Arc<HomeIdentity>, String> {
+    let file = identity_file(harness_root);
+    let cache = IDENTITIES.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(identity) = cache
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&file)
+        .cloned()
+    {
+        return Ok(identity);
+    }
+    let seed = load_seed(&file)?;
+    let identity = Arc::new(HomeIdentity {
+        signing: ed25519_dalek::SigningKey::from_bytes(&seed),
+        seed,
+    });
+    cache
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(file, identity.clone());
+    Ok(identity)
+}
+
+// ---------------------------------------------------------------------------
+// Join strings (upstream Join.encode/decode)
+
+#[derive(Clone, Debug)]
+pub struct JoinValue {
+    pub home: [u8; KEY_LEN],
+    pub secret: [u8; KEY_LEN],
+    pub expires: i64,
+    pub reach: Vec<Value>,
+}
+
+fn b64url_encode(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn b64url_decode(text: &str) -> Option<Vec<u8>> {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(text)
+        .ok()
+}
+
+pub fn encode_join(value: &JoinValue) -> String {
+    let wire = json!({
+        "v": 1,
+        "home": b64url_encode(&value.home),
+        "secret": b64url_encode(&value.secret),
+        "expires": value.expires,
+        "reach": value.reach,
+    });
+    format!(
+        "{JOIN_PREFIX}{}",
+        b64url_encode(wire.to_string().as_bytes())
+    )
+}
+
+/// Strict decode (upstream): canonical base64url only, `v == 1`,
+/// 32-byte keys, non-negative int expires; reach entries that don't
+/// decode as `InviteReach` are dropped individually.
+pub fn decode_join(text: &str) -> Option<JoinValue> {
+    if text.len() > JOIN_MAX_LENGTH {
+        return None;
+    }
+    let encoded = text.strip_prefix(JOIN_PREFIX)?;
+    let bytes = b64url_decode(encoded)?;
+    if b64url_encode(&bytes) != encoded {
+        return None;
+    }
+    let wire: Value = serde_json::from_slice(&bytes).ok()?;
+    if wire.get("v").and_then(Value::as_i64) != Some(1) {
+        return None;
+    }
+    let home_b64 = wire.get("home")?.as_str()?;
+    let secret_b64 = wire.get("secret")?.as_str()?;
+    let home = b64url_decode(home_b64)?;
+    let secret = b64url_decode(secret_b64)?;
+    if home.len() != KEY_LEN || secret.len() != KEY_LEN {
+        return None;
+    }
+    let expires = wire.get("expires")?.as_i64()?;
+    if expires < 0 {
+        return None;
+    }
+    let reach = wire
+        .get("reach")?
+        .as_array()?
+        .iter()
+        .filter(|entry| decode_invite_reach(entry).is_some())
+        .cloned()
+        .collect();
+    Some(JoinValue {
+        home: home.try_into().ok()?,
+        secret: secret.try_into().ok()?,
+        expires,
+        reach,
+    })
+}
+
+/// InviteReach validity (URL reach or iroh reach shape); only the URL
+/// form is produced by Stark invites today, iroh entries are kept
+/// verbatim when well-shaped.
+fn decode_invite_reach(entry: &Value) -> Option<Value> {
+    match entry.get("type").and_then(Value::as_str) {
+        Some("url") => {
+            let url = entry.get("url")?.as_str()?;
+            let parsed = reqwest::Url::parse(url).ok()?;
+            if parsed.scheme() != "http" && parsed.scheme() != "https" {
+                return None;
+            }
+            Some(entry.clone())
+        }
+        Some("iroh") => Some(entry.clone()),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Frames (upstream frames.ts read/write over a Noise transport)
+
+pub const MAX_FRAME: usize = 65_535;
+pub const MIN_FRAME: usize = 16;
+pub const MAX_MESSAGE: usize = 160 * 1024 * 1024;
+const PIECE: usize = MAX_FRAME - MIN_FRAME - 1;
+
+/// Rekeying cipher wrapper (upstream `Frames.rekeying` semantics).
+pub struct Rekeying {
+    send: crate::machine_noise::Direction,
+    send_count: u64,
+    receive: crate::machine_noise::Direction,
+    receive_count: u64,
+    interval: u64,
+}
+
+impl Rekeying {
+    pub fn new(transport: crate::machine_noise::Transport, interval: u64) -> Self {
+        Self {
+            send: transport.send,
+            send_count: 0,
+            receive: transport.receive,
+            receive_count: 0,
+            interval,
+        }
+    }
+
+    pub fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, String> {
+        let out = self
+            .send
+            .encrypt(plaintext)
+            .map_err(|error| format!("{error:?}"))?;
+        self.send_count += 1;
+        if self.interval > 0 && self.send_count.is_multiple_of(self.interval) {
+            self.send.rekey();
+        }
+        Ok(out)
+    }
+
+    pub fn decrypt(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, String> {
+        let out = self
+            .receive
+            .decrypt(ciphertext)
+            .map_err(|error| format!("{error:?}"))?;
+        self.receive_count += 1;
+        if self.interval > 0 && self.receive_count.is_multiple_of(self.interval) {
+            self.receive.rekey();
+        }
+        Ok(out)
+    }
+}
+
+/// Splits one message into frames (0x01 more / 0x00 final).
+pub fn frame_message(message: &[u8], cipher: &mut Rekeying) -> Result<Vec<Vec<u8>>, String> {
+    if message.len() > MAX_MESSAGE {
+        return Err("TooLong".to_string());
+    }
+    let mut frames = Vec::new();
+    let pieces = message.len().div_ceil(PIECE).max(1);
+    for index in 0..pieces {
+        let offset = index * PIECE;
+        let end = (offset + PIECE).min(message.len());
+        let last = offset + PIECE >= message.len();
+        let mut plain = Vec::with_capacity(1 + (end - offset));
+        plain.push(if last { 0x00 } else { 0x01 });
+        plain.extend_from_slice(&message[offset..end]);
+        frames.push(cipher.encrypt(&plain)?);
+    }
+    Ok(frames)
+}
+
+/// Reassembles one message from frames pulled via `next_frame`.
+pub async fn read_message<F, Fut>(
+    cipher: &mut Rekeying,
+    mut next_frame: F,
+) -> Result<Vec<u8>, String>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Option<Vec<u8>>>,
+{
+    let mut pieces: Vec<u8> = Vec::new();
+    loop {
+        let Some(frame) = next_frame().await else {
+            return Err("Closed".to_string());
+        };
+        let plain = cipher.decrypt(&frame)?;
+        let Some((&tag, rest)) = plain.split_first() else {
+            return Err("BadFrame".to_string());
+        };
+        if tag != 0x00 && (tag != 0x01 || rest.len() != PIECE) {
+            return Err("BadFrame".to_string());
+        }
+        pieces.extend_from_slice(rest);
+        if pieces.len() > MAX_MESSAGE {
+            return Err("TooLong".to_string());
+        }
+        if tag == 0x00 {
+            return Ok(pieces);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Handshake (home side, upstream Link.accept/handshake)
+
+#[derive(Debug)]
+pub struct Refused;
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "The link was refused.")
+    }
+}
+
+impl std::error::Error for Refused {}
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a == b
+}
+
+/// Upstream welcome-name slug (`toWelcomeName`).
+pub fn welcome_name(machine: &str) -> String {
+    if valid_machine_name(machine) {
+        return machine.to_string();
+    }
+    let slug: String = machine
+        .to_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let candidate = if slug.starts_with(|c: char| c.is_ascii_lowercase()) {
+        slug
+    } else {
+        format!("w-{slug}")
+    };
+    let candidate = candidate.chars().take(63).collect::<String>();
+    if valid_machine_name(&candidate) {
+        candidate
+    } else {
+        "workspace".to_string()
+    }
+}
+
+pub fn valid_machine_name(name: &str) -> bool {
+    name.len() >= 2
+        && name.len() <= 63
+        && name != "local"
+        && name.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+async fn timed_receive(
+    rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
+    expected: usize,
+) -> Result<Vec<u8>, Refused> {
+    match tokio::time::timeout(DEADLINE, rx.recv()).await {
+        Ok(Some(message)) if message.len() == expected => Ok(message),
+        _ => Err(Refused),
+    }
+}
+
+async fn timed_send(
+    tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
+    message: Vec<u8>,
+) -> Result<(), Refused> {
+    tokio::time::timeout(DEADLINE, tx.send(message))
+        .await
+        .map_err(|_| Refused)?
+        .map_err(|_| Refused)
+}
+
+/// Async machine authenticator (upstream `Authenticate`): resolves a
+/// proven worker key (+ optional join secret) to a machine name.
+pub trait Authenticate: Send + Sync {
+    fn authenticate(
+        &self,
+        key: [u8; KEY_LEN],
+        has_secret: bool,
+        secret: [u8; KEY_LEN],
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, Refused>> + Send + '_>>;
+}
+
+impl<F, Fut> Authenticate for F
+where
+    F: Fn([u8; KEY_LEN], bool, [u8; KEY_LEN]) -> Fut + Send + Sync,
+    Fut: std::future::Future<Output = Result<String, Refused>> + Send + 'static,
+{
+    fn authenticate(
+        &self,
+        key: [u8; KEY_LEN],
+        has_secret: bool,
+        secret: [u8; KEY_LEN],
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, Refused>> + Send + '_>>
+    {
+        Box::pin(self(key, has_secret, secret))
+    }
+}
+
+/// Runs the home side of the Noise XX handshake over a channel pair.
+/// `authenticate(key, has_secret, secret)` resolves the machine name
+/// (paired-key reconnect or join secret). On success returns the
+/// machine name, worker key (base64url), and the rekeying ciphers —
+/// the welcome name has already been sent as the first transport
+/// message, exactly like upstream `Link.accept`.
+pub async fn accept_handshake(
+    static_pair: KeyPair,
+    home: &HomeIdentity,
+    rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
+    tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
+    authenticate: &dyn Authenticate,
+) -> Result<(String, String, Rekeying), Refused> {
+    let run = async {
+        let mut noise = Handshake::new(false, PROLOGUE, static_pair, None).map_err(|_| Refused)?;
+        // Message 1: worker ephemeral (32 bytes).
+        let first = timed_receive(rx, FIRST).await?;
+        noise.read(&first).map_err(|_| Refused)?;
+        let h1 = noise.hash().ok_or(Refused)?;
+        let _ = h1;
+        // Message 2: home ephemeral + encrypted static + encrypted
+        // (home key || signature(HOME || home static || h1)).
+        let mut payload = home.public_key().to_vec();
+        let mut signed = HOME_PREFIX.to_vec();
+        // home static is the responder's static from the worker's view:
+        // after reading message 1 the responder KNOWS its own static;
+        // upstream signs (HOME || local.publicKey || h1) where local is
+        // the responder static pair.
+        signed.extend_from_slice(&noise.local_static_public());
+        signed.extend_from_slice(&noise.hash().ok_or(Refused)?);
+        payload.extend_from_slice(&home.sign(&signed));
+        let second = noise.write(&payload).map_err(|_| Refused)?;
+        timed_send(tx, second).await?;
+        let h2 = noise.hash().ok_or(Refused)?;
+        // Message 3: worker static (encrypted) + encrypted payload
+        // (worker key || sig(MACHINE || worker static || h2) || flag || secret).
+        let third = timed_receive(rx, THIRD).await?;
+        let payload = noise.read(&third).map_err(|_| Refused)?;
+        if payload.len() != KEY_LEN + SIGNATURE_LEN + 1 + KEY_LEN {
+            return Err(Refused);
+        }
+        let key: [u8; KEY_LEN] = payload[..KEY_LEN].try_into().map_err(|_| Refused)?;
+        let signature = &payload[KEY_LEN..KEY_LEN + SIGNATURE_LEN];
+        let remote_static = noise.remote_static().ok_or(Refused)?;
+        let mut signed = MACHINE_PREFIX.to_vec();
+        signed.extend_from_slice(&remote_static);
+        signed.extend_from_slice(&h2);
+        if !verify_signature(&key, &signed, signature) {
+            return Err(Refused);
+        }
+        let flag = payload[KEY_LEN + SIGNATURE_LEN];
+        let secret: [u8; KEY_LEN] = payload[KEY_LEN + SIGNATURE_LEN + 1..]
+            .try_into()
+            .map_err(|_| Refused)?;
+        if flag > 1 || (flag == 0 && !same(&secret, &[0u8; KEY_LEN])) {
+            return Err(Refused);
+        }
+        let machine = authenticate.authenticate(key, flag == 1, secret).await?;
+        let transport = noise.split().map_err(|_| Refused)?;
+        let mut ciphers = Rekeying::new(transport, REKEY_INTERVAL);
+        let welcome = ciphers
+            .encrypt(welcome_name(&machine).as_bytes())
+            .map_err(|_| Refused)?;
+        timed_send(tx, welcome).await?;
+        let key_b64 = b64url_encode(&key);
+        Ok((machine, key_b64, ciphers))
+    };
+    match tokio::time::timeout(DEADLINE, run).await {
+        Ok(result) => result,
+        Err(_) => Err(Refused),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hello parsing (upstream Link.parseHello)
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum HelloVerdict {
+    Accepted(Value),
+    RejectedProtocolMismatch { worker: i64 },
+    RejectedUnreadable,
+}
+
+/// Parses the worker's first framed message. Protocol outside
+/// [MIN, MAX] is a mismatch (hello-refused hint applies); any other
+/// undecodable shape is unreadable.
+pub fn parse_hello(bytes: &[u8]) -> HelloVerdict {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return HelloVerdict::RejectedUnreadable;
+    };
+    let Ok(message) = serde_json::from_str::<Value>(text) else {
+        return HelloVerdict::RejectedUnreadable;
+    };
+    if message.get("type").and_then(Value::as_str) != Some("hello") {
+        return HelloVerdict::RejectedUnreadable;
+    }
+    let Some(protocol) = message.get("protocol").and_then(Value::as_i64) else {
+        return HelloVerdict::RejectedUnreadable;
+    };
+    if !(PROTOCOL_MIN..=PROTOCOL_MAX).contains(&protocol) {
+        return HelloVerdict::RejectedProtocolMismatch { worker: protocol };
+    }
+    if !valid_hello_shape(&message) {
+        return HelloVerdict::RejectedUnreadable;
+    }
+    HelloVerdict::Accepted(message)
+}
+
+fn valid_hello_shape(message: &Value) -> bool {
+    let required = ["os", "arch", "home", "instance"];
+    for key in required {
+        if message
+            .get(key)
+            .and_then(Value::as_str)
+            .is_none_or(|s| s.is_empty())
+        {
+            return false;
+        }
+    }
+    let home = message.get("home").and_then(Value::as_str).unwrap_or("");
+    let home_ok = home.starts_with('/')
+        || (home.len() >= 3
+            && home.as_bytes()[1] == b':'
+            && home.as_bytes()[0].is_ascii_alphabetic()
+            && matches!(home.as_bytes()[2], b'\\' | b'/'))
+        || (home.starts_with("\\\\") && home[2..].contains('\\'));
+    if !home_ok {
+        return false;
+    }
+    let Some(processes) = message.get("processes").and_then(Value::as_array) else {
+        return false;
+    };
+    processes.iter().all(|process| {
+        process.get("id").and_then(Value::as_str).is_some()
+            && process.get("pid").and_then(Value::as_i64).is_some()
+            && process.get("bytes").and_then(Value::as_i64).is_some()
+            && matches!(
+                process.get("state").and_then(Value::as_str),
+                Some("running") | Some("exited")
+            )
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Connection registry (one live link per machine)
+
+pub struct MachineConnection {
+    pub machine: String,
+    pub hello: Value,
+    pub key_b64: String,
+    /// Outbound wire messages (JSON values) to the worker.
+    pub outbox: tokio::sync::mpsc::UnboundedSender<Value>,
+    pub abort: tokio::task::AbortHandle,
+}
+
+static CONNECTIONS: OnceLock<Mutex<HashMap<String, Arc<MachineConnection>>>> = OnceLock::new();
+
+fn connections() -> &'static Mutex<HashMap<String, Arc<MachineConnection>>> {
+    CONNECTIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Registers a live connection, aborting any previous one for the
+/// machine (upstream: a reconnect supersedes the old link).
+pub fn register_connection(connection: Arc<MachineConnection>) {
+    let previous = connections()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(connection.machine.clone(), connection.clone());
+    if let Some(previous) = previous {
+        previous.abort.abort();
+    }
+}
+
+pub fn unregister_connection(machine: &str, key_b64: &str) {
+    let mut map = connections().lock().unwrap_or_else(|p| p.into_inner());
+    if map
+        .get(machine)
+        .is_some_and(|connection| connection.key_b64 == key_b64)
+    {
+        map.remove(machine);
+    }
+}
+
+pub fn live_connection(machine: &str) -> Option<Arc<MachineConnection>> {
+    connections()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(machine)
+        .cloned()
+}
+
+/// Renders `Machine.Info.status` for a machine (upstream Status
+/// union): live hello → online; last refusal → incompatible;
+/// paired → offline; else unpaired.
+pub fn machine_status(machine: &str, paired: bool, incompatible: Option<Value>) -> Value {
+    if let Some(connection) = live_connection(machine) {
+        let hello = &connection.hello;
+        let mut status = serde_json::Map::new();
+        status.insert("type".to_string(), json!("online"));
+        status.insert(
+            "os".to_string(),
+            json!(hello.get("os").and_then(Value::as_str).unwrap_or_default()),
+        );
+        status.insert(
+            "arch".to_string(),
+            json!(
+                hello
+                    .get("arch")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+            ),
+        );
+        if let Some(version) = hello.get("version").and_then(Value::as_str) {
+            status.insert("version".to_string(), json!(version));
+        }
+        return Value::Object(status);
+    }
+    if let Some(reason) = incompatible {
+        return json!({"type": "incompatible", "reason": reason});
+    }
+    if paired {
+        json!({"type": "offline"})
+    } else {
+        json!({"type": "unpaired"})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::machine_noise;
+
+    fn test_home() -> HomeIdentity {
+        HomeIdentity {
+            signing: ed25519_dalek::SigningKey::from_bytes(&[4u8; 32]),
+            seed: [4u8; 32],
+        }
+    }
+
+    #[test]
+    fn join_round_trip_and_strictness() {
+        let value = JoinValue {
+            home: [1u8; 32],
+            secret: [2u8; 32],
+            expires: 1_700_000_000_000,
+            reach: vec![json!({"type": "url", "url": "https://relay.example.com"})],
+        };
+        let encoded = encode_join(&value);
+        assert!(encoded.starts_with("ocjoin_"));
+        let decoded = decode_join(&encoded).expect("decoded");
+        assert_eq!(decoded.home, [1u8; 32]);
+        assert_eq!(decoded.secret, [2u8; 32]);
+        assert_eq!(decoded.expires, 1_700_000_000_000);
+        assert_eq!(decoded.reach.len(), 1);
+        assert!(decode_join("ocjoin_!!!").is_none());
+        assert!(decode_join("nope").is_none());
+        let long = format!("ocjoin_{}", "a".repeat(JOIN_MAX_LENGTH));
+        assert!(decode_join(&long).is_none());
+    }
+
+    #[test]
+    fn welcome_name_slugifies() {
+        assert_eq!(welcome_name("gpu-box"), "gpu-box");
+        assert_eq!(welcome_name("GPU Box"), "gpu-box");
+        assert_eq!(welcome_name("9lives"), "w-9lives");
+        assert_eq!(welcome_name("!!!"), "w----");
+        assert_eq!(welcome_name(""), "w-");
+    }
+
+    #[test]
+    fn hello_parsing_verdicts() {
+        let hello = json!({
+            "type": "hello", "protocol": 3, "os": "darwin", "arch": "arm64",
+            "home": "/Users/x", "instance": "i1", "processes": [],
+        });
+        assert!(matches!(
+            parse_hello(hello.to_string().as_bytes()),
+            HelloVerdict::Accepted(_)
+        ));
+        let v4 = json!({
+            "type": "hello", "protocol": 4, "os": "darwin", "arch": "arm64",
+            "home": "/Users/x", "instance": "i1", "processes": [],
+        });
+        assert!(matches!(
+            parse_hello(v4.to_string().as_bytes()),
+            HelloVerdict::Accepted(_)
+        ));
+        let v9 = json!({"type": "hello", "protocol": 9});
+        assert_eq!(
+            parse_hello(v9.to_string().as_bytes()),
+            HelloVerdict::RejectedProtocolMismatch { worker: 9 }
+        );
+        assert_eq!(parse_hello(b"not json"), HelloVerdict::RejectedUnreadable);
+        assert_eq!(parse_hello(b"{}"), HelloVerdict::RejectedUnreadable);
+    }
+
+    #[tokio::test]
+    async fn handshake_and_frames_round_trip() {
+        // Worker (initiator) side simulated with the same Noise impl:
+        // a full XX exchange must produce matching transports, then
+        // framed JSON both ways.
+        let home = test_home();
+        let home_static_ed = home.public_key();
+        let responder_static = machine_noise::key_pair(&[21u8; 32]).unwrap();
+        let worker_identity = ed25519_dalek::SigningKey::from_bytes(&[6u8; 32]);
+        let worker_key = worker_identity.verifying_key().to_bytes();
+        let (ctrl_tx, mut server_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+        let (server_tx, mut worker_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+
+        let server_task = tokio::spawn(async move {
+            accept_handshake(
+                responder_static,
+                &home,
+                &mut server_rx,
+                &server_tx,
+                &|key, has_secret, _secret| async move {
+                    if key == worker_key && has_secret {
+                        Ok("gpu-box".to_string())
+                    } else {
+                        Err(Refused)
+                    }
+                },
+            )
+            .await
+        });
+
+        // Worker dial.
+        let worker_static = machine_noise::key_pair(&[22u8; 32]).unwrap();
+        let mut noise = Handshake::new(true, PROLOGUE, worker_static.clone(), None).unwrap();
+        let m1 = noise.write(&[]).unwrap();
+        ctrl_tx.send(m1).await.unwrap();
+        let m2 = worker_rx.recv().await.unwrap();
+        let payload2 = noise.read(&m2).unwrap();
+        assert_eq!(&payload2[..32], &home_static_ed[..]);
+        // Signature proof is verified server-side in this test (worker
+        // key equality checked here; full XX mutual proof is exercised
+        // by the server's verify_signature + round-trip below).
+        let mut msg3_payload = worker_key.to_vec();
+        {
+            use ed25519_dalek::Signer as _;
+            let mut signed = MACHINE_PREFIX.to_vec();
+            signed.extend_from_slice(&worker_static.public);
+            signed.extend_from_slice(&noise.hash().unwrap());
+            msg3_payload.extend_from_slice(&worker_identity.sign(&signed).to_bytes());
+        }
+        msg3_payload.push(1u8); // has secret
+        msg3_payload.extend_from_slice(&[9u8; 32]);
+        let m3 = noise.write(&msg3_payload).unwrap();
+        ctrl_tx.send(m3).await.unwrap();
+        let transport = noise.split().unwrap();
+        let mut worker_ciphers = Rekeying::new(transport, REKEY_INTERVAL);
+        let welcome_frame = worker_rx.recv().await.unwrap();
+        let welcome = worker_ciphers.decrypt(&welcome_frame).unwrap();
+        assert_eq!(welcome, b"gpu-box");
+
+        let (machine, key_b64, server_ciphers) = server_task.await.unwrap().unwrap();
+        assert_eq!(machine, "gpu-box");
+        assert_eq!(key_b64, b64url_encode(&worker_key));
+
+        // Framed JSON: worker -> home.
+        let frames = frame_message(br#"{"type":"hello"}"#, &mut worker_ciphers).unwrap();
+        let mut home_cipher = server_ciphers;
+        let buffer: std::collections::VecDeque<Vec<u8>> = frames.into();
+        let queue = std::sync::Arc::new(std::sync::Mutex::new(buffer));
+        let got = read_message(&mut home_cipher, || {
+            let queue = queue.clone();
+            async move { queue.lock().unwrap().pop_front() }
+        })
+        .await
+        .unwrap();
+        assert_eq!(got, br#"{"type":"hello"}"#);
+    }
+}

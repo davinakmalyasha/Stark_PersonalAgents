@@ -95,7 +95,7 @@ pub use ds_fs::instruction_dir_key;
 pub use mcp::configured_servers;
 pub use mcp::mcp_instruction_summaries;
 pub use mcp::{
-    McpManager, OAuthAttemptState, ServerConfig as McpServerConfig, WsClientTransport,
+    McpManager, OAuthAttemptState, ServerConfig as McpServerConfig, WsClientTransport, app_view,
     init as init_mcp, mcp_integration_id, parse_command_arguments, search_tools,
 };
 pub use processes::{ProcessManager, ProcessStatus};

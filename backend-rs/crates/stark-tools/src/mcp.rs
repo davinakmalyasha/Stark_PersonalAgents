@@ -659,12 +659,22 @@ impl rmcp::ClientHandler for StarkMcpHandler {
                 .with_form(rmcp::model::FormElicitationCapability::new())
                 .with_url(rmcp::model::UrlElicitationCapability::new()),
         );
-        if stark_config::flags::enabled("mcp_skills") {
+        if stark_config::flags::enabled("mcp_skills") || stark_config::flags::enabled("mcp_apps") {
             let mut extensions = rmcp::model::ExtensionCapabilities::new();
-            extensions.insert(
-                rmcp::model::SKILLS_EXTENSION_ID.to_string(),
-                serde_json::Map::new(),
-            );
+            if stark_config::flags::enabled("mcp_skills") {
+                extensions.insert(
+                    rmcp::model::SKILLS_EXTENSION_ID.to_string(),
+                    serde_json::Map::new(),
+                );
+            }
+            if stark_config::flags::enabled("mcp_apps") {
+                let mut ui_caps = serde_json::Map::new();
+                ui_caps.insert(
+                    "mimeTypes".to_string(),
+                    json!(["text/html;profile=mcp-app"]),
+                );
+                extensions.insert("io.modelcontextprotocol/ui".to_string(), ui_caps);
+            }
             capabilities.extensions = Some(extensions);
         }
         rmcp::model::ClientConfig::new(
@@ -1542,13 +1552,12 @@ async fn list_served_skills(
 /// before, `structuredContent` fallback, `isError` gate. The JSON shape is
 /// identical to the hand-rolled client's, so truncation and dispatch output
 /// do not change.
-async fn call_tool(
+async fn call_tool_raw(
     session: &RmcpSession,
     tool: &str,
     args: Value,
     timeout: Duration,
-    media_dir: &Path,
-) -> Result<String, String> {
+) -> Result<Value, String> {
     let arguments = args.as_object().cloned().unwrap_or_default();
     let params =
         rmcp::model::CallToolRequestParams::new(tool.to_string()).with_arguments(arguments);
@@ -1556,7 +1565,17 @@ async fn call_tool(
         .await
         .map_err(|_| format!("MCP tool {tool} timed out"))?
         .map_err(|error| error.to_string())?;
-    let value = serde_json::to_value(&result).map_err(|error| error.to_string())?;
+    serde_json::to_value(&result).map_err(|error| error.to_string())
+}
+
+async fn call_tool(
+    session: &RmcpSession,
+    tool: &str,
+    args: Value,
+    timeout: Duration,
+    media_dir: &Path,
+) -> Result<String, String> {
+    let value = call_tool_raw(session, tool, args, timeout).await?;
     shape_tool_result(&value, media_dir)
 }
 
@@ -2426,6 +2445,13 @@ impl McpManager {
                 {
                     continue;
                 }
+                // MCP Apps: tools the server shows only to its app
+                // are never offered to the model.
+                if stark_config::flags::enabled("mcp_apps")
+                    && !app_view(&tool).1.iter().any(|v| v == "model")
+                {
+                    continue;
+                }
                 specs.push(tool_spec(&server.name, name, &tool));
             }
         }
@@ -2728,6 +2754,60 @@ impl McpManager {
             skills.push(served.clone());
         }
         Ok(served)
+    }
+
+    /// Raw tool definition for an MCP App call lookup (upstream
+    /// `appCall` resolves the tool in the server registry).
+    pub fn app_callable_tool(&self, server_name: &str, tool_name: &str) -> Option<Value> {
+        let server = self.server_for(server_name).ok()?;
+        let tools = server.tools.read().ok()?;
+        let actual = resolve_cached_tool(&tools, tool_name);
+        tools
+            .iter()
+            .find(|tool| tool.get("name").and_then(Value::as_str) == Some(actual.as_str()))
+            .cloned()
+    }
+
+    /// Calls a tool for an MCP App's view (upstream `appCall`):
+    /// returns the raw result value shaped as `AppCallResult`
+    /// fields by the caller. The caller owns permission approval.
+    pub async fn call_for_app(
+        &self,
+        server_name: &str,
+        tool_name: &str,
+        args: Value,
+        ctx: &ToolContext,
+    ) -> Result<Value, String> {
+        let server = self.server_for(server_name)?;
+        if server.status() != "connected" {
+            return Err(format!(
+                "MCP server '{server_name}' is not connected (status: {})",
+                server.status()
+            ));
+        }
+        if !scope_matches(&server.config.scopes, &ctx.scope) {
+            return Err(format!(
+                "MCP tool '{server_name}/{tool_name}' is not exposed to scope '{}'",
+                ctx.scope
+            ));
+        }
+        let actual = {
+            let tools = server
+                .tools
+                .read()
+                .map(|guard| guard.clone())
+                .unwrap_or_default();
+            resolve_cached_tool(&tools, tool_name)
+        };
+        let timeout = Duration::from_secs_f64(server.config.tool_timeout_sec.max(1.0));
+        let guard = server.session.lock().await;
+        let session = guard
+            .as_ref()
+            .ok_or_else(|| format!("MCP server '{server_name}' has no session"))?;
+        set_bridge(&server, ctx, &actual).await;
+        let result = call_tool_raw(session, &actual, args, timeout).await;
+        server.clear_bridge().await;
+        result
     }
 
     fn server_for(&self, name: &str) -> Result<Arc<McpServer>, String> {
@@ -3646,14 +3726,13 @@ impl McpManager {
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(1)).await;
-                let closed = watch_server.transport_closed.load(Ordering::Acquire)
-                    || {
-                        let guard = watch_server.session.lock().await;
-                        match guard.as_ref() {
-                            Some(session) => session.service.is_closed(),
-                            None => true,
-                        }
-                    };
+                let closed = watch_server.transport_closed.load(Ordering::Acquire) || {
+                    let guard = watch_server.session.lock().await;
+                    match guard.as_ref() {
+                        Some(session) => session.service.is_closed(),
+                        None => true,
+                    }
+                };
                 if closed {
                     manager.detach_client_mcp(&watch_name, &watch_server).await;
                     return;
@@ -4142,6 +4221,37 @@ fn truncate_output(value: &str, cap: usize) -> String {
     out
 }
 
+/// MCP Apps view for a raw tool definition (upstream `appView` in
+/// tool/mcp.ts): the `ui://` resource URI from `_meta.ui` (or the
+/// deprecated `_meta["ui/resourceUri"]`) and the visibility list
+/// (default model+app).
+pub fn app_view(tool: &Value) -> (Option<String>, Vec<String>) {
+    let meta = tool.get("_meta");
+    let ui = meta.and_then(|m| m.get("ui")).and_then(Value::as_object);
+    let uri = ui
+        .and_then(|ui| ui.get("resourceUri"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            meta.and_then(|m| m.get("ui/resourceUri"))
+                .and_then(Value::as_str)
+        })
+        .filter(|uri| uri.starts_with("ui://"))
+        .map(str::to_string);
+    let visibility = ui
+        .and_then(|ui| ui.get("visibility"))
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .filter(|items| !items.is_empty())
+        .unwrap_or_else(|| vec!["model".to_string(), "app".to_string()]);
+    (uri, visibility)
+}
+
 fn tool_spec(server: &str, tool: &str, definition: &Value) -> Value {
     let description = definition
         .get("description")
@@ -4156,14 +4266,23 @@ fn tool_spec(server: &str, tool: &str, definition: &Value) -> Value {
         .cloned()
         .unwrap_or_else(|| json!({}));
     let required = schema.get("required").cloned().unwrap_or_else(|| json!([]));
-    json!({
+    let mut spec = json!({
         "type": "function",
         "function": {
             "name": fq_name(server, tool),
             "description": truncate(description, 400),
             "parameters": {"type": "object", "properties": properties, "required": required},
         }
-    })
+    });
+    // MCP Apps: carry the tool's `_meta` beside `function` (the
+    // provider request builder forwards only `function`), so the
+    // desktop can find the app view resource URI.
+    if stark_config::flags::enabled("mcp_apps")
+        && let Some(meta) = definition.get("_meta")
+    {
+        spec["_meta"] = meta.clone();
+    }
+    spec
 }
 
 fn fq_name(server: &str, tool: &str) -> String {
@@ -4436,6 +4555,31 @@ mod tests {
         assert!(scope_matches(&["developer".to_string()], "Dev"));
         assert!(scope_matches(&["Dev".to_string()], "developer"));
         assert!(!scope_matches(&["ui".to_string()], "developer"));
+    }
+
+    #[test]
+    fn app_view_parsing_and_meta_carry() {
+        // SAFETY: same-process test flag flip; resolution re-reads env.
+        unsafe { std::env::set_var("OPENCODE_FLAGS", "mcp_apps") };
+        let definition = json!({
+            "name": "viewer",
+            "description": "View",
+            "inputSchema": {"type": "object", "properties": {}},
+            "_meta": {"ui": {"resourceUri": "ui://view", "visibility": ["app"]}},
+        });
+        let (uri, visibility) = app_view(&definition);
+        assert_eq!(uri.as_deref(), Some("ui://view"));
+        assert_eq!(visibility, vec!["app"]);
+        let spec = tool_spec("srv", "viewer", &definition);
+        assert_eq!(spec["_meta"]["ui"]["resourceUri"], "ui://view");
+        // Deprecated spelling + defaults.
+        let legacy = json!({"_meta": {"ui/resourceUri": "ui://old"}});
+        assert_eq!(app_view(&legacy).0.as_deref(), Some("ui://old"));
+        assert_eq!(app_view(&json!({})).1, vec!["model", "app"]);
+        assert_eq!(
+            app_view(&json!({"_meta": {"ui": {"resourceUri": "https://x"}}})).0,
+            None
+        );
     }
 
     #[test]
@@ -5002,7 +5146,8 @@ rl.on('line', (line) => {
         assert!(
             specs
                 .iter()
-                .any(|s| s.pointer("/function/name").and_then(Value::as_str) == Some("mcp__attached__echo")),
+                .any(|s| s.pointer("/function/name").and_then(Value::as_str)
+                    == Some("mcp__attached__echo")),
             "attached tools visible: {specs:?}"
         );
         let result = manager
@@ -5017,11 +5162,9 @@ rl.on('line', (line) => {
         // through server_task abort, then poll for removal.
         server_task.abort();
         for _ in 0..50 {
-            if manager
-                .tool_specs_for_scope("developer")
-                .iter()
-                .all(|s| s.pointer("/function/name").and_then(Value::as_str) != Some("mcp__attached__echo"))
-            {
+            if manager.tool_specs_for_scope("developer").iter().all(|s| {
+                s.pointer("/function/name").and_then(Value::as_str) != Some("mcp__attached__echo")
+            }) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -5030,7 +5173,8 @@ rl.on('line', (line) => {
             manager
                 .tool_specs_for_scope("developer")
                 .iter()
-                .all(|s| s.pointer("/function/name").and_then(Value::as_str) != Some("mcp__attached__echo")),
+                .all(|s| s.pointer("/function/name").and_then(Value::as_str)
+                    != Some("mcp__attached__echo")),
             "attached tools removed after disconnect"
         );
     }

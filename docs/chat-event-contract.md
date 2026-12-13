@@ -611,6 +611,16 @@ the socket is open, stacking over same-name attaches/configured
 servers and restoring the previous entry on disconnect. The auth
 middleware exempts only the ticket-carrying upgrade path.
 
+MCP Apps (flag `mcp_apps`): with the flag on, the client declares
+the `io.modelcontextprotocol/ui` extension, tool specs carry
+their `_meta` beside `function`, and tools whose app visibility
+excludes `model` are hidden from the model surface.
+`POST /api/experimental/mcp/{server}/app/resource` reads app
+resources (`ui://` without approval; others broker-approved)
+and `.../app/call` calls app-visible tools after broker
+approval, returning the `AppCallResult` shape. Both 403 when
+the flag is off.
+
 ## Plugin RPC
 
 `POST /api/rpc/{rpcID}/{method}` with body `{input}` dispatches to

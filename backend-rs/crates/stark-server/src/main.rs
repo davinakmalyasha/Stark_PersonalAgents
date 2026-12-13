@@ -1239,6 +1239,14 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/mcp/servers", get(mcp_servers_handler))
         .route("/api/mcp/resource", get(mcp_resource_catalog_handler))
         .route(
+            "/api/experimental/mcp/{server}/app/resource",
+            post(mcp_app_resource_handler),
+        )
+        .route(
+            "/api/experimental/mcp/{server}/app/call",
+            post(mcp_app_call_handler),
+        )
+        .route(
             "/api/experimental/client-mcp/token",
             post(client_mcp::client_mcp_token_handler),
         )
@@ -8930,6 +8938,226 @@ async fn credential_remove_handler(
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => not_found(format!("credential not found: {credential_id}")).into_response(),
         Err(error) => bad_request(error.to_string()).into_response(),
+    }
+}
+
+/// Broker approval for MCP App calls/reads (upstream permission
+/// assert): Approve/Deny question attributed to the session.
+async fn mcp_app_approve(
+    state: &ServerState,
+    ctx: &stark_tools::ToolContext,
+    prompt: String,
+) -> bool {
+    if stark_sandbox::SandboxProfile::from_env(&ctx.workspace).approval
+        == stark_sandbox::ApprovalPolicy::Never
+    {
+        return false;
+    }
+    if ctx.depth > 0 {
+        return false;
+    }
+    let question = json!({
+        "id": "mcp-app-approval",
+        "question": prompt,
+        "options": ["Approve", "Deny"],
+    });
+    match state.questions.ask(&ctx.chat_id, vec![question], 180).await {
+        Ok(answers) => answers.iter().any(|answer| {
+            answer
+                .get("selected")
+                .and_then(Value::as_array)
+                .is_some_and(|selected| {
+                    selected.iter().any(|item| {
+                        item.as_str()
+                            .is_some_and(|v| v.eq_ignore_ascii_case("Approve"))
+                    })
+                })
+        }),
+        Err(_) => false,
+    }
+}
+
+#[allow(clippy::result_large_err)]
+async fn mcp_app_context(
+    state: &ServerState,
+    session_id: &str,
+) -> Result<stark_tools::ToolContext, Response> {
+    let chat = match state.store.get_chat(session_id).await.ok().flatten() {
+        Some(chat) => chat,
+        None => {
+            return Err(not_found(format!("session not found: {session_id}")).into_response());
+        }
+    };
+    let workspace = PathBuf::from(
+        chat.get("workspacePath")
+            .or_else(|| chat.get("workspace_path"))
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+    );
+    let scope = chat
+        .get("agentKey")
+        .or_else(|| chat.get("agent_key"))
+        .and_then(Value::as_str)
+        .unwrap_or("agent")
+        .to_string();
+    let model = chat
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    Ok(stark_tools::ToolContext::new(
+        if workspace.as_os_str().is_empty() {
+            state.harness_root.clone()
+        } else {
+            workspace
+        },
+        session_id.to_string(),
+        state.questions.clone(),
+    )
+    .with_harness_root(state.harness_root.clone())
+    .with_scope(scope)
+    .with_model(model))
+}
+
+fn mcp_apps_disabled() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({"error": "mcp_apps is not enabled"})),
+    )
+        .into_response()
+}
+
+async fn mcp_app_resource_handler(
+    State(state): State<ServerState>,
+    Path(server): Path<String>,
+    Json(request): Json<Value>,
+) -> Response {
+    if !stark_config::flags::enabled("mcp_apps") {
+        return mcp_apps_disabled();
+    }
+    let session_id = request
+        .get("sessionID")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if session_id.is_empty() {
+        return bad_request("sessionID is required".to_string()).into_response();
+    }
+    let uri = request.get("uri").and_then(Value::as_str).unwrap_or("");
+    if uri.is_empty() {
+        return bad_request("uri is required".to_string()).into_response();
+    }
+    let ctx = match mcp_app_context(&state, session_id).await {
+        Ok(ctx) => ctx,
+        Err(response) => return response,
+    };
+    let Some(manager) = stark_tools::McpManager::global() else {
+        return not_found(format!("MCP server not found: {server}")).into_response();
+    };
+    if !uri.starts_with("ui://")
+        && !mcp_app_approve(
+            &state,
+            &ctx,
+            format!("Allow the MCP App to read resource {server}:{uri}?"),
+        )
+        .await
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": "the user declined the request"})),
+        )
+            .into_response();
+    }
+    match manager.read_resource(&server, uri, &ctx).await {
+        Ok(content) => Json(json!({"data": content})).into_response(),
+        Err(error) => {
+            if error.starts_with("unknown MCP server") {
+                not_found(error).into_response()
+            } else {
+                bad_request(error).into_response()
+            }
+        }
+    }
+}
+
+async fn mcp_app_call_handler(
+    State(state): State<ServerState>,
+    Path(server): Path<String>,
+    Json(request): Json<Value>,
+) -> Response {
+    if !stark_config::flags::enabled("mcp_apps") {
+        return mcp_apps_disabled();
+    }
+    let session_id = request
+        .get("sessionID")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if session_id.is_empty() {
+        return bad_request("sessionID is required".to_string()).into_response();
+    }
+    let tool_name = request.get("name").and_then(Value::as_str).unwrap_or("");
+    if tool_name.is_empty() {
+        return bad_request("name is required".to_string()).into_response();
+    }
+    let ctx = match mcp_app_context(&state, session_id).await {
+        Ok(ctx) => ctx,
+        Err(response) => return response,
+    };
+    let Some(manager) = stark_tools::McpManager::global() else {
+        return not_found(format!("MCP server not found: {server}")).into_response();
+    };
+    let Some(raw_tool) = manager.app_callable_tool(&server, tool_name) else {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": format!("tool '{tool_name}' is not callable by an MCP App")})),
+        )
+            .into_response();
+    };
+    let (_, visibility) = stark_tools::app_view(&raw_tool);
+    if !visibility.iter().any(|v| v == "app") {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": format!("tool '{tool_name}' is not callable by an MCP App")})),
+        )
+            .into_response();
+    }
+    let arguments = request
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    if !mcp_app_approve(
+        &state,
+        &ctx,
+        format!(
+            "Allow the MCP App to call {server}/{tool_name} with {}?",
+            arguments.to_string().chars().take(400).collect::<String>()
+        ),
+    )
+    .await
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": "the user declined the request"})),
+        )
+            .into_response();
+    }
+    match manager
+        .call_for_app(&server, tool_name, arguments, &ctx)
+        .await
+    {
+        Ok(result) => {
+            let mut out = json!({
+                "isError": result.get("isError").and_then(Value::as_bool).unwrap_or(false),
+                "content": result.get("content").cloned().unwrap_or_else(|| json!([])),
+            });
+            if let Some(structured) = result.get("structuredContent") {
+                out["structuredContent"] = structured.clone();
+            }
+            if let Some(meta) = result.get("_meta") {
+                out["_meta"] = meta.clone();
+            }
+            Json(json!({"data": out})).into_response()
+        }
+        Err(error) => bad_request(error).into_response(),
     }
 }
 

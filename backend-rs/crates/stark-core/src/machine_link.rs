@@ -42,7 +42,12 @@ const THIRD: usize = KEY_LEN + TAG_LEN + (KEY_LEN + SIGNATURE_LEN + 1 + KEY_LEN)
 const DEADLINE: Duration = Duration::from_secs(10);
 pub const REKEY_INTERVAL: u64 = 1 << 20;
 pub const PROTOCOL_MIN: i64 = 3;
-pub const PROTOCOL_MAX: i64 = 4;
+/// The highest protocol this home actually serves today (3 until
+/// mux-v1 lands; advertised in hello-refused as maxProtocol).
+pub const PROTOCOL_MAX: i64 = 3;
+/// Upstream wire range a worker may speak (3..=4); 4 gets the
+/// protocol-mismatch hint until mux lands.
+pub const PROTOCOL_KNOWN_MAX: i64 = 4;
 pub const WORKER_VERSION: &str = "0.2.0";
 const JOIN_PREFIX: &str = "ocjoin_";
 pub const JOIN_MAX_LENGTH: usize = 4096;
@@ -517,10 +522,8 @@ pub async fn accept_handshake(
         // (home key || signature(HOME || home static || h1)).
         let mut payload = home.public_key().to_vec();
         let mut signed = HOME_PREFIX.to_vec();
-        // home static is the responder's static from the worker's view:
-        // after reading message 1 the responder KNOWS its own static;
-        // upstream signs (HOME || local.publicKey || h1) where local is
-        // the responder static pair.
+        // Upstream: sign(HOME || local.publicKey || h1) where `local`
+        // is the Noise static pair (not the Ed25519 identity key).
         signed.extend_from_slice(&noise.local_static_public());
         signed.extend_from_slice(&noise.hash().ok_or(Refused)?);
         payload.extend_from_slice(&home.sign(&signed));
@@ -592,7 +595,7 @@ pub fn parse_hello(bytes: &[u8]) -> HelloVerdict {
     let Some(protocol) = message.get("protocol").and_then(Value::as_i64) else {
         return HelloVerdict::RejectedUnreadable;
     };
-    if !(PROTOCOL_MIN..=PROTOCOL_MAX).contains(&protocol) {
+    if !(PROTOCOL_MIN..=PROTOCOL_KNOWN_MAX).contains(&protocol) {
         return HelloVerdict::RejectedProtocolMismatch { worker: protocol };
     }
     if !valid_hello_shape(&message) {
@@ -602,13 +605,11 @@ pub fn parse_hello(bytes: &[u8]) -> HelloVerdict {
 }
 
 fn valid_hello_shape(message: &Value) -> bool {
+    // Upstream Hello is a Schema decode: strings may be empty; only
+    // types and the home pattern are enforced.
     let required = ["os", "arch", "home", "instance"];
     for key in required {
-        if message
-            .get(key)
-            .and_then(Value::as_str)
-            .is_none_or(|s| s.is_empty())
-        {
+        if message.get(key).and_then(Value::as_str).is_none() {
             return false;
         }
     }
@@ -618,21 +619,56 @@ fn valid_hello_shape(message: &Value) -> bool {
             && home.as_bytes()[1] == b':'
             && home.as_bytes()[0].is_ascii_alphabetic()
             && matches!(home.as_bytes()[2], b'\\' | b'/'))
-        || (home.starts_with("\\\\") && home[2..].contains('\\'));
+        || (home.starts_with("\\\\") && home[2..].contains(['\\', '/']))
+        || (home.starts_with("//") && home[2..].contains('/'));
     if !home_ok {
+        return false;
+    }
+    if let Some(shell) = message.get("shell")
+        && !shell.is_string()
+    {
+        return false;
+    }
+    if let Some(links) = message.get("links")
+        && !links
+            .as_array()
+            .is_some_and(|items| items.iter().all(|item| item.is_string()))
+    {
+        return false;
+    }
+    if let Some(capabilities) = message.get("capabilities")
+        && !capabilities
+            .as_array()
+            .is_some_and(|items| items.iter().all(|item| item.is_string()))
+    {
         return false;
     }
     let Some(processes) = message.get("processes").and_then(Value::as_array) else {
         return false;
     };
     processes.iter().all(|process| {
-        process.get("id").and_then(Value::as_str).is_some()
-            && process.get("pid").and_then(Value::as_i64).is_some()
-            && process.get("bytes").and_then(Value::as_i64).is_some()
-            && matches!(
-                process.get("state").and_then(Value::as_str),
-                Some("running") | Some("exited")
-            )
+        let non_negative = |key: &str| {
+            process
+                .get(key)
+                .and_then(Value::as_i64)
+                .is_some_and(|value| value >= 0)
+        };
+        if process.get("id").and_then(Value::as_str).is_none()
+            || !non_negative("pid")
+            || !non_negative("bytes")
+        {
+            return false;
+        }
+        match process.get("state").and_then(Value::as_str) {
+            Some("running") => true,
+            Some("exited") => {
+                let code = process.get("code");
+                let signal = process.get("signal");
+                (code.is_some_and(Value::is_i64) && signal.is_none())
+                    || (code.is_some_and(Value::is_null) && signal.is_some_and(Value::is_string))
+            }
+            _ => false,
+        }
     })
 }
 

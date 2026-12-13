@@ -26,7 +26,8 @@ use sha2::Digest as _;
 const FILE_READ_PATH: &str = "/api/experimental/machine/file/read";
 pub const MACHINE_LINK_PATH: &str = "/api/experimental/machine/link";
 const TICKET_TTL_MS: i64 = 60 * 60 * 1000;
-const JOIN_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+/// Upstream `INVITE_TTL`: a printed join string stays good 5 minutes.
+const JOIN_TTL_MS: i64 = 5 * 60 * 1000;
 
 pub fn machine_router() -> Router<ServerState> {
     Router::new()
@@ -93,9 +94,17 @@ pub(crate) async fn machine_list_handler(State(state): State<ServerState>) -> Re
     }
 }
 
+#[allow(dead_code)]
 fn hash_token(token: &str) -> String {
     let digest = sha2::Sha256::digest(token.as_bytes());
     digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Upstream invite digest: sha256(secret bytes) base64url
+/// (`Machines.digest`). Stored as the pending-invite hash.
+fn invite_digest(secret: &[u8]) -> String {
+    let digest = sha2::Sha256::digest(secret);
+    b64url_encode(&digest)
 }
 
 fn new_token() -> String {
@@ -156,7 +165,7 @@ pub(crate) async fn machine_add_handler(
             .into_response();
     }
     // Upstream invite: join string over {v, home key, secret, expires,
-    // reach}; the store keeps only sha256(join_string) for compare.
+    // reach}; the store keeps only digest(secret) for compare.
     let Ok(home) = stark_core::machine_link::home_identity(&state.harness_root) else {
         return bad_request("home identity unavailable".to_string()).into_response();
     };
@@ -175,6 +184,14 @@ pub(crate) async fn machine_add_handler(
         expires,
         reach: reach_values.clone(),
     });
+    // Upstream refuses over-long join strings (4096 cap).
+    if join.len() > stark_core::machine_link::JOIN_MAX_LENGTH {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"error": "join string too long"})),
+        )
+            .into_response();
+    }
     let preserved_keys = existing
         .as_ref()
         .map(|record| record.paired_keys_json.clone())
@@ -182,10 +199,14 @@ pub(crate) async fn machine_add_handler(
     let preserved_key = existing
         .as_ref()
         .and_then(|record| record.paired_key.clone());
+    // Reach sidecar carries the pending invite's replace flag
+    // (upstream KV invitation); stripped again before responding.
+    let mut reach_sidecar = reach_values.clone();
+    reach_sidecar.push(json!({"__invite_replace": replace}));
     let record = stark_store::MachineRecord {
         name: name.to_string(),
-        reach_json: serde_json::to_string(&urls).unwrap_or_else(|_| "[]".to_string()),
-        join_token_hash: hash_token(&join),
+        reach_json: serde_json::to_string(&reach_sidecar).unwrap_or_else(|_| "[]".to_string()),
+        join_token_hash: invite_digest(&secret),
         join_expires_ms: expires,
         paired_key: if replace { None } else { preserved_key },
         paired_keys_json: if replace {
@@ -194,6 +215,8 @@ pub(crate) async fn machine_add_handler(
             preserved_keys
         },
         incompatible_json: existing.as_ref().and_then(|r| r.incompatible_json.clone()),
+        invite_replace: replace,
+        has_key: false,
         created_at: existing.map(|record| record.created_at).unwrap_or(now),
         updated_at: now,
     };
@@ -216,7 +239,15 @@ pub(crate) async fn machine_remove_handler(
     Path(name): Path<String>,
 ) -> Response {
     match state.store.machine_delete(&name).await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(true) => {
+            // Upstream removal disconnects the worker's link (its key
+            // no longer identifies anything).
+            if let Some(connection) = stark_core::machine_link::live_connection(&name) {
+                connection.abort.abort();
+                stark_core::machine_link::unregister_connection(&name, &connection.key_b64);
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
         Ok(false) => not_found(format!("machine not found: {name}")).into_response(),
         Err(error) => bad_request(error.to_string()).into_response(),
     }
@@ -967,6 +998,7 @@ fn b64url_encode(bytes: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
+#[allow(dead_code)]
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -984,7 +1016,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// remove/mkdir/move. The home never runs these for a worker; the
 /// worker answers home-initiated calls with its own executor.
 #[allow(dead_code)]
-async fn machine_fs_call(hello: &Value, call: &Value) -> Value {
+pub(crate) async fn machine_fs_call(hello: &Value, call: &Value) -> Value {
     let req = call.get("req").and_then(Value::as_i64).unwrap_or(0);
     let kind = call.get("call").and_then(Value::as_str).unwrap_or("");
     let path_text = call.get("path").and_then(Value::as_str).unwrap_or("");
@@ -1165,6 +1197,12 @@ pub(crate) async fn machine_link_handler(
     if !is_link_upgrade(MACHINE_LINK_PATH, &headers, &axum::http::Method::GET) {
         return StatusCode::BAD_REQUEST.into_response();
     }
+    // Upstream link contract: binary messages only, each at most
+    // 65,535 bytes (Noise's largest message).
+    let ws = ws
+        .max_message_size(65_535)
+        .max_frame_size(65_535)
+        .max_write_buffer_size(65_535 * 4);
     ws.on_upgrade(move |socket| async move {
         use axum::extract::ws::Message;
         use futures_util::{SinkExt, StreamExt};
@@ -1199,6 +1237,15 @@ pub(crate) async fn machine_link_handler(
         writer.abort();
     })
     .into_response()
+}
+
+#[cfg(test)]
+pub(crate) async fn serve_machine_link_for_test(
+    state: ServerState,
+    rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+) {
+    serve_machine_link(state, rx, tx).await
 }
 
 async fn serve_machine_link(
@@ -1301,11 +1348,36 @@ async fn serve_machine_link(
         }
         return;
     }
+    // Outbound pump: one writer encrypts order-preserved driver
+    // messages through the shared ciphers (upstream Frames.open lane
+    // discipline). The inbound loop below owns receive ciphers via
+    // the same Mutex guard only during encrypts.
+    let ciphers = Arc::new(tokio::sync::Mutex::new(ciphers));
     let (outbox_tx, mut outbox_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let writer_ciphers = ciphers.clone();
+    let writer_tx = tx.clone();
     let abort = tokio::spawn(async move {
-        // Outbound driver messages are queued by future slices; the
-        // pump keeps the channel drained so senders never block.
-        while let Some(_message) = outbox_rx.recv().await {}
+        while let Some(message) = outbox_rx.recv().await {
+            let frames = {
+                let mut guard = writer_ciphers.lock().await;
+                link::frame_message(message.to_string().as_bytes(), &mut guard)
+            };
+            match frames {
+                Ok(frames) => {
+                    let mut failed = false;
+                    for frame in frames {
+                        if writer_tx.send(frame).await.is_err() {
+                            failed = true;
+                            break;
+                        }
+                    }
+                    if failed {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
     })
     .abort_handle();
     let connection = Arc::new(link::MachineConnection {
@@ -1316,12 +1388,16 @@ async fn serve_machine_link(
         abort,
     });
     link::register_connection(connection);
-    // Inbound loop: fs calls answered inline; process output events
-    // are recorded against the connection hello (driver surfacing
-    // lands with the machine-tools slice). Any decode failure ends
-    // the link (upstream frames semantics).
+    // Inbound loop: fs replies are handed to home-initiated waiters;
+    // everything else (process output/exit, peer answers) is surfaced
+    // by the driver slice. Any decode failure ends the link
+    // (upstream frames semantics).
     loop {
-        let message = match link::read_message(&mut ciphers, recv_frame.clone()).await {
+        let message = {
+            let mut guard = ciphers.lock().await;
+            link::read_message(&mut guard, recv_frame.clone()).await
+        };
+        let message = match message {
             Ok(bytes) => bytes,
             Err(_) => break,
         };
@@ -1331,15 +1407,15 @@ async fn serve_machine_link(
         let Ok(value) = serde_json::from_str::<Value>(text) else {
             break;
         };
-        if value.get("type").and_then(Value::as_str) == Some("fs") {
-            // A reply to a home-initiated call (has `ok`/`result`): hand
-            // it to the waiter. A worker never asks the home to run fs
-            // calls — unmatched fs messages are ignored (the worker is
-            // the fs executor).
-            if value.get("call").is_none() {
-                let _ = deliver_fs_reply(&machine, &value);
-            }
+        if value.get("type").and_then(Value::as_str) == Some("fs") && value.get("call").is_none() {
+            // Reply to a home-initiated fs call (worker is the fs
+            // executor; it never asks the home to run calls).
+            let _ = deliver_fs_reply(&machine, &value);
             continue;
+        }
+        if value.get("type").and_then(Value::as_str) == Some("hello") {
+            // A second hello ends the link (upstream workerCodec).
+            break;
         }
     }
     link::unregister_connection(&machine, &key_b64);
@@ -1363,33 +1439,40 @@ async fn join_machine_for_auth(
     if !has_secret {
         return Err(stark_core::machine_link::Refused);
     }
-    let now = now_ms();
+    // Upstream `join`: find the invitation by digest(secret), spend it
+    // on the try, then expiry / replace / key-conflict checks, then
+    // overwrite the machine's single key.
+    let presented = invite_digest(secret);
     for record in &records {
-        if record.join_expires_ms <= now || record.join_token_hash.is_empty() {
+        if record.join_token_hash.is_empty() {
             continue;
         }
-        let token_hex: String = secret.iter().map(|b| format!("{b:02x}")).collect();
-        if constant_time_eq(
-            hash_token(&token_hex).as_bytes(),
-            record.join_token_hash.as_bytes(),
-        ) {
-            store
-                .machine_pair_key(&record.name, key_b64)
-                .await
-                .map_err(|_| stark_core::machine_link::Refused)?;
-            return Ok(record.name.clone());
+        let Some(spent) = store
+            .machine_spend_invite(&record.name, &presented)
+            .await
+            .map_err(|_| stark_core::machine_link::Refused)?
+        else {
+            continue;
+        };
+        // Invite spent (regardless of the checks below, like upstream).
+        let now = now_ms();
+        if now >= spent.join_expires_ms {
+            return Err(stark_core::machine_link::Refused);
         }
-        let presented = format!("ocjoin_{}", b64url_encode(secret));
-        if constant_time_eq(
-            hash_token(&presented).as_bytes(),
-            record.join_token_hash.as_bytes(),
-        ) {
-            store
-                .machine_pair_key(&record.name, key_b64)
-                .await
-                .map_err(|_| stark_core::machine_link::Refused)?;
-            return Ok(record.name.clone());
+        if spent.has_key && !spent.invite_replace {
+            return Err(stark_core::machine_link::Refused);
         }
+        if records
+            .iter()
+            .any(|other| other.name != spent.name && other.is_paired_with(key_b64))
+        {
+            return Err(stark_core::machine_link::Refused);
+        }
+        store
+            .machine_pair_key(&spent.name, key_b64)
+            .await
+            .map_err(|_| stark_core::machine_link::Refused)?;
+        return Ok(spent.name.clone());
     }
     Err(stark_core::machine_link::Refused)
 }

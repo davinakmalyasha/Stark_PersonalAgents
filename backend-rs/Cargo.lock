@@ -4799,6 +4799,7 @@ dependencies = [
  "chrono",
  "dashmap",
  "dotenvy",
+ "ed25519-dalek",
  "embed-resource",
  "futures-util",
  "hound",
@@ -4829,6 +4830,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+ "x25519-dalek",
  "zip",
 ]
 

@@ -22,12 +22,32 @@ pub struct MachineRecord {
     /// Last hello-refusal reason JSON (upstream `incompatible`
     /// status), cleared on the next accepted hello.
     pub incompatible_json: Option<String>,
+    /// Transient (not a column): whether the invite being spent was
+    /// issued with `replace: true`. Set by `machine_spend_invite`.
+    pub invite_replace: bool,
+    /// Transient: whether the machine had a paired key at spend time.
+    pub has_key: bool,
     pub created_at: i64,
     pub updated_at: i64,
 }
 
+/// The pending invite's `replace` flag rides in the reach sidecar
+/// (upstream stores it on the KV invitation alongside the hash).
+fn invite_replace_flag(reach_json: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(reach_json)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("__invite_replace")
+                .and_then(serde_json::Value::as_bool)
+        })
+        .unwrap_or(false)
+}
+
 fn row_to_record(row: sqlx::sqlite::SqliteRow) -> MachineRecord {
     MachineRecord {
+        invite_replace: false,
+        has_key: false,
         name: row.get("name"),
         reach_json: row.try_get("reach_json").unwrap_or_default(),
         join_token_hash: row.try_get("join_token_hash").unwrap_or_default(),
@@ -137,25 +157,55 @@ impl ChatStore {
     }
 
     /// Pairs a worker key with a machine (upstream `Machines.join`
-    /// success): appends to the key list, clears incompatibility and
-    /// the join token (a paired machine needs no invite anymore).
+    /// success): the machine's ONE current key becomes `key_b64`
+    /// (upstream overwrites the row's key; a replaced key's worker is
+    /// disconnected by the caller). Clears incompatibility.
     pub async fn machine_pair_key(&self, name: &str, key_b64: &str) -> Result<bool, StoreError> {
         self.machines_ensure().await?;
         let Some(mut record) = self.machine_get(name).await? else {
             return Ok(false);
         };
-        let mut keys = record.paired_keys();
-        if !keys.iter().any(|key| key == key_b64) {
-            keys.push(key_b64.to_string());
-        }
-        record.paired_keys_json = serde_json::to_string(&keys).unwrap_or_else(|_| "[]".into());
+        record.paired_keys_json =
+            serde_json::to_string(&vec![key_b64.to_string()]).unwrap_or_else(|_| "[]".into());
         record.paired_key = Some(key_b64.to_string());
         record.incompatible_json = None;
-        record.join_token_hash = String::new();
-        record.join_expires_ms = 0;
         record.updated_at = crate::now_iso_ms();
         self.machine_put(&record).await?;
         Ok(true)
+    }
+
+    /// Spends a pending invite (upstream: spent on the try, before
+    /// expiry/replace checks). Returns the spent record when the hash
+    /// matched an unexpired invite.
+    pub async fn machine_spend_invite(
+        &self,
+        name: &str,
+        presented_hash: &str,
+    ) -> Result<Option<MachineRecord>, StoreError> {
+        self.machines_ensure().await?;
+        let Some(mut record) = self.machine_get(name).await? else {
+            return Ok(None);
+        };
+        if record.join_token_hash.is_empty()
+            || record.join_token_hash != presented_hash
+            || record.join_expires_ms <= crate::now_iso_ms()
+        {
+            return Ok(None);
+        }
+        // Transient join-check inputs for the caller (upstream reads
+        // the invitation's `replace` + the machine's current key).
+        // The RETURNED record keeps the spent invite's expiry for the
+        // caller's check; storage is zeroed via a clone.
+        let spent_expires = record.join_expires_ms;
+        record.has_key = !record.paired_keys().is_empty() || record.paired_key.is_some();
+        record.invite_replace = invite_replace_flag(&record.reach_json);
+        let mut stored = record.clone();
+        stored.join_token_hash = String::new();
+        stored.join_expires_ms = 0;
+        stored.updated_at = crate::now_iso_ms();
+        self.machine_put(&stored).await?;
+        record.join_expires_ms = spent_expires;
+        Ok(Some(record))
     }
 
     /// Records (or clears) the last hello refusal for status

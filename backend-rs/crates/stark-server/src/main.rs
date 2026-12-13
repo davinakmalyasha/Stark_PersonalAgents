@@ -17156,6 +17156,155 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn machine_link_handshake_hello_and_fs_round_trip() {
+        use stark_core::machine_link as link;
+        use stark_core::machine_noise::{Handshake, KeyPair};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
+        // Invite a machine: join string carries secret + home key.
+        let added = machines::machine_add_handler(
+            State(state.clone()),
+            Json(json!({
+                "name": "gpu",
+                "reach": [{"type": "url", "url": "https://relay.example:4000"}],
+            })),
+        )
+        .await;
+        assert_eq!(added.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(added.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let join_text = value["data"]["join"].as_str().unwrap().to_string();
+        let join = link::decode_join(&join_text).expect("join string decodes");
+        let home_identity = link::home_identity(dir.path()).unwrap();
+        assert_eq!(join.home, home_identity.public_key());
+
+        // Channel pair standing in for the WebSocket carrier.
+        let (ctrl_tx, server_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+        let (server_tx, mut worker_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+        let serve_state = state.clone();
+        let server_task = tokio::spawn(async move {
+            machines::serve_machine_link_for_test(serve_state, server_rx, server_tx).await
+        });
+
+        // Worker identity + dial (initiator).
+        let worker_seed = [8u8; 32];
+        let worker_signing = ed25519_dalek::SigningKey::from_bytes(&worker_seed);
+        let worker_key = worker_signing.verifying_key().to_bytes();
+        let mut noise = Handshake::new(
+            true,
+            b"opencode-link-v1",
+            KeyPair {
+                public: {
+                    let secret = x25519_dalek::StaticSecret::from([9u8; 32]);
+                    x25519_dalek::PublicKey::from(&secret).to_bytes()
+                },
+                private: [9u8; 32],
+            },
+            None,
+        )
+        .unwrap();
+        let m1 = noise.write(&[]).unwrap();
+        ctrl_tx.send(m1).await.unwrap();
+        let h1 = noise.hash().unwrap();
+        let m2 = worker_rx.recv().await.unwrap();
+        let payload2 = noise.read(&m2).unwrap();
+        assert_eq!(&payload2[..32], &home_identity.public_key()[..]);
+        {
+            let mut signed = b"opencode-link-v1/home:".to_vec();
+            signed.extend_from_slice(&noise.remote_static().unwrap());
+            signed.extend_from_slice(&h1);
+            let home_key =
+                ed25519_dalek::VerifyingKey::from_bytes(&home_identity.public_key()).unwrap();
+            assert!(
+                home_key
+                    .verify_strict(&signed, &payload2[32..96].try_into().unwrap())
+                    .is_ok()
+            );
+        }
+        let mut payload3 = worker_key.to_vec();
+        {
+            use ed25519_dalek::Signer as _;
+            let mut signed = b"opencode-link-v1/machine:".to_vec();
+            // Worker static = the Noise static of this dial (we sent
+            // our ephemeral in m1; static is proven in m3 encrypted).
+            let worker_static = KeyPair {
+                public: {
+                    let secret = x25519_dalek::StaticSecret::from([9u8; 32]);
+                    x25519_dalek::PublicKey::from(&secret).to_bytes()
+                },
+                private: [9u8; 32],
+            };
+            signed.extend_from_slice(&worker_static.public);
+            signed.extend_from_slice(&noise.hash().unwrap());
+            payload3.extend_from_slice(&worker_signing.sign(&signed).to_bytes());
+        }
+        payload3.push(1u8);
+        payload3.extend_from_slice(&join.secret);
+        let m3 = noise.write(&payload3).unwrap();
+        ctrl_tx.send(m3).await.unwrap();
+        let mut worker_ciphers = link::Rekeying::new(noise.split().unwrap(), link::REKEY_INTERVAL);
+        let welcome_frame =
+            tokio::time::timeout(std::time::Duration::from_secs(5), worker_rx.recv())
+                .await
+                .ok()
+                .flatten()
+                .expect("welcome frame (handshake refused?)");
+        let welcome = worker_ciphers.decrypt(&welcome_frame).unwrap();
+        assert_eq!(welcome, b"gpu");
+
+        // Hello (protocol 3) over frames.
+        let home_dir = dir.path().join("worker-home");
+        std::fs::create_dir_all(&home_dir).unwrap();
+        std::fs::write(home_dir.join("note.txt"), "from worker").unwrap();
+        let hello = json!({
+            "type": "hello", "protocol": 3, "os": "win32", "arch": "x64",
+            "home": home_dir.to_string_lossy().replace('\\', "/"),
+            "instance": "inst-1", "processes": [], "version": "0.2.0",
+        });
+        for frame in link::frame_message(hello.to_string().as_bytes(), &mut worker_ciphers).unwrap()
+        {
+            ctrl_tx.send(frame).await.unwrap();
+        }
+        // Wait until the link registers.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while link::live_connection("gpu").is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "link never registered"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let record = state.store.machine_get("gpu").await.unwrap().unwrap();
+        assert!(record.is_paired_with(&base64_url(&worker_key)));
+
+        // Home calls fs stat over the link; worker executes locally
+        // (test-side executor via the same machine_fs_call helper).
+        let connection = link::live_connection("gpu").unwrap();
+        let call = json!({
+            "type": "fs", "req": 7, "call": "read",
+            "path": format!("{}/note.txt", home_dir.to_string_lossy().replace('\\', "/")),
+        });
+        let reply = machines::machine_fs_call(&hello, &call).await;
+        assert_eq!(reply["ok"], true);
+        use base64::Engine as _;
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(reply["result"]["bytes"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(bytes, b"from worker");
+        let _ = connection;
+
+        server_task.abort();
+    }
+
+    fn base64_url(bytes: &[u8]) -> String {
+        use base64::Engine as _;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    }
+
+    #[tokio::test]
     async fn state_hydration_includes_a_persisted_plan() {
         // Stateless todowrite: hydration reads the latest recorded call
         // from the chat rollout.

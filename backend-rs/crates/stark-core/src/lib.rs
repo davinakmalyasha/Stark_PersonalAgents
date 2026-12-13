@@ -47,6 +47,7 @@ mod rollout_trace;
 mod schedules;
 mod status_budget;
 mod turn_timing;
+pub mod websearch_tool;
 mod workspaces;
 pub mod worktree;
 pub use agent_registry::{
@@ -831,6 +832,7 @@ pub async fn preview_system_prompt(
     crate::env_secrets::push_request_secret_spec(&mut tool_specs);
     crate::machine_tools::push_machine_tool_specs(&mut tool_specs);
     crate::push_server_tool_specs(&mut tool_specs);
+    crate::websearch_tool::push_websearch_spec(&mut tool_specs);
     let tool_names = spec_names(&tool_specs);
     let persona = agent
         .persona
@@ -1233,6 +1235,7 @@ async fn run_agent_inner(
     crate::env_secrets::push_request_secret_spec(&mut initial_tool_specs);
     crate::machine_tools::push_machine_tool_specs(&mut initial_tool_specs);
     crate::push_server_tool_specs(&mut initial_tool_specs);
+    crate::websearch_tool::push_websearch_spec(&mut initial_tool_specs);
     let initial_tool_names = spec_names(&initial_tool_specs);
     // InstructionState.prepare runs before input promotion: any rendered
     // update lands ahead of the user turn as a chronological system entry.
@@ -1671,6 +1674,7 @@ async fn run_agent_inner(
         crate::env_secrets::push_request_secret_spec(&mut tool_specs);
         crate::machine_tools::push_machine_tool_specs(&mut tool_specs);
         crate::push_server_tool_specs(&mut tool_specs);
+        crate::websearch_tool::push_websearch_spec(&mut tool_specs);
         // Group powers are runtime-scoped: only a group item/chat/supervisor
         // run gets them, and they stay direct even when Code Mode is enabled.
         if ctx.group.is_some() {
@@ -3000,6 +3004,8 @@ async fn run_agent_inner(
                 crate::machine_tools::machine_tool(&ctx, &call.function.name, &args).await
             } else if call.function.name == "cd" {
                 crate::machine_tools::cd_tool(&ctx, &args).await
+            } else if call.function.name == "websearch" {
+                crate::websearch_tool::websearch_tool(&ctx, &args).await
             } else if call.function.name == "request_secret" {
                 crate::env_secrets::request_secret(&ctx, &args).await
             } else if call.function.name == "ask_user_question" {

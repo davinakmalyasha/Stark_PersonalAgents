@@ -26,6 +26,7 @@ mod schedules;
 mod session_search;
 pub mod shells;
 pub mod spaces;
+pub mod websearch;
 mod workspaces;
 pub use agents::{AgentRecord, AgentStore};
 pub use artifacts::ArtifactRecord;

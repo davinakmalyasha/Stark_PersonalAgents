@@ -584,9 +584,25 @@ problem message or status). Destination =
 `console:<orgID>` / `console:key-<sha256(key)[..12]>` /
 `console:account-<id>` (+ host for non-default servers). Slug
 mapping persists in plugin KV (`opencode.artifacts`); updates
-republish the same slug with `replace`. Remaining Console
-application: web search (documented divergence in
-`stark-core/src/console.rs` — no provider plugin host).
+republish the same slug with `replace`.
+
+Web search: the `websearch` tool (upstream plugin/websearch.ts)
+plus `GET /api/websearch/provider` and `POST /api/websearch`.
+Registry in stark-store: selection (`websearch:provider` KV:
+id/random/false), session affinity, cooldowns with upstream
+failover (429 Retry-After, 402/432 + tool errors +15min; auth
+stays visible). The Console hosted provider posts
+`{query, providerID}` to `{server}/api/websearch` with bearer +
+`x-org-id`, checks the returned providerID, 25s timeout with
+upstream texts. Tool flow: permission via the broker consent
+form only when no provider is selected (allow/choose/disable
+texts verbatim; disable persists `false`; subagents
+auto-decline), results formatted upstream-style with Published
+lines; errors map 429/401 verbatim, other statuses generic.
+The Console stack is now complete (sign-in, refresh, remote
+config application, lists sync, watches, artifacts, search);
+remaining divergence is only the absent generic plugin host
+(Phase 11).
 
 Connection attempts: `POST /api/integration/{id}/connect/oauth`
 begins an MCP OAuth attempt (10-minute lifetime; browser callback

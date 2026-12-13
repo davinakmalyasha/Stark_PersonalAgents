@@ -754,6 +754,9 @@ async fn main() -> anyhow::Result<()> {
     // register at startup; changed events publish onto the owning
     // session's event bus as `rpc.<id>.<event>`.
     let _goal_rpc = stark_core::plugins::register_goal_rpc(state.store.clone());
+    // Console hosted web search provider (registered when the
+    // remote config selects it; harmless to always register).
+    stark_store::websearch::register_console_provider(state.store.clone());
     // Server-hosted console_watch tools (specs registered only
     // while the flag is on; dispatch refuses otherwise).
     if stark_config::flags::enabled("console_watches") {
@@ -1358,6 +1361,8 @@ async fn main() -> anyhow::Result<()> {
                 .delete(env_secret_remove_handler),
         )
         .route("/api/experimental/usage/limits", get(usage_limits_handler))
+        .route("/api/websearch/provider", get(websearch_providers_handler))
+        .route("/api/websearch", post(websearch_query_handler))
         .route(
             "/api/mcp/servers/{server_name}",
             post(mcp_upsert_handler).delete(mcp_delete_handler),
@@ -9068,6 +9073,54 @@ async fn integration_oauth_cancel_handler(
         manager.cancel_oauth_attempt(&integration_id, &attempt_id);
     }
     StatusCode::NO_CONTENT.into_response()
+}
+
+async fn websearch_providers_handler(State(state): State<ServerState>) -> Response {
+    let _ = &state;
+    Json(json!({"data": stark_store::websearch::providers()})).into_response()
+}
+
+async fn websearch_query_handler(
+    State(state): State<ServerState>,
+    Json(request): Json<Value>,
+) -> Response {
+    let query = request.get("query").and_then(Value::as_str).unwrap_or("");
+    if query.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"_tag": "InvalidRequestError", "message": "query is required"})),
+        )
+            .into_response();
+    }
+    let provider = request.get("providerID").and_then(Value::as_str);
+    match stark_store::websearch::query(&state.store, query, provider, None).await {
+        Ok((provider_id, results)) => Json(json!({
+            "data": {
+                "providerID": provider_id,
+                "results": results.iter().map(|hit| hit.json()).collect::<Vec<_>>(),
+            }
+        }))
+        .into_response(),
+        Err(error) => {
+            let unavailable = error.status == Some(503)
+                || error.message.contains("not connected")
+                || error.message.contains("timed out");
+            let message = error.message.clone();
+            if unavailable || error.provider_id.is_none() {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({"_tag": "ServiceUnavailableError", "message": message})),
+                )
+                    .into_response()
+            } else {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"_tag": "InvalidRequestError", "message": message})),
+                )
+                    .into_response()
+            }
+        }
+    }
 }
 
 async fn usage_limits_handler(State(state): State<ServerState>) -> Response {

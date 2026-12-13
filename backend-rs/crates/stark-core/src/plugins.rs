@@ -1577,10 +1577,7 @@ pub async fn run_home_memory_maintenance(
             .into_iter()
             .map(|m| (m.role, m.content))
             .collect::<Vec<_>>();
-        let title = chat
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or(chat_id);
+        let title = chat.get("title").and_then(Value::as_str).unwrap_or(chat_id);
         let directory = chat
             .get("workspacePath")
             .or_else(|| chat.get("workspace_path"))
@@ -1611,14 +1608,9 @@ pub async fn run_home_memory_maintenance(
     // then archives it; Stark has no archive flag, so maintenance
     // chats are identified by title + state ids (documented).
     let maintenance_id = match &state.pending {
-        Some(pending) if store.get_chat(pending).await.ok().flatten().is_some() => {
-            pending.clone()
-        }
+        Some(pending) if store.get_chat(pending).await.ok().flatten().is_some() => pending.clone(),
         _ => {
-            let id = format!(
-                "chat-{}",
-                &uuid::Uuid::new_v4().simple().to_string()[..12]
-            );
+            let id = format!("chat-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
             let model = if fallback_model.is_empty() {
                 "Automatic Fallback".to_string()
             } else {
@@ -1647,10 +1639,7 @@ pub async fn run_home_memory_maintenance(
             .await;
     }
     let prompt = home_memory_maintenance_prompt(harness_root, &transcripts);
-    let input_id = format!(
-        "home-memory-{}",
-        chrono::Utc::now().timestamp_millis()
-    );
+    let input_id = format!("home-memory-{}", chrono::Utc::now().timestamp_millis());
     store
         .admit_input(
             &maintenance_id,
@@ -1949,11 +1938,21 @@ mod tests {
             .await
             .unwrap();
         store
-            .append_message("chat-hm", "user", "I prefer dark mode and my dog is named Biscuit", false)
+            .append_message(
+                "chat-hm",
+                "user",
+                "I prefer dark mode and my dog is named Biscuit",
+                false,
+            )
             .await
             .unwrap();
         store
-            .append_message("chat-hm", "assistant", "Noted, switching to dark mode.", false)
+            .append_message(
+                "chat-hm",
+                "assistant",
+                "Noted, switching to dark mode.",
+                false,
+            )
             .await
             .unwrap();
         // Seed state two days ago.
@@ -1968,12 +1967,16 @@ mod tests {
             .unwrap();
         // SAFETY: same-process test flag flip; flag resolution re-reads env.
         unsafe { std::env::set_var("OPENCODE_FLAGS", "home_memory") };
-        let prompted = run_home_memory_maintenance(&store, dir.path()).await.unwrap();
+        let prompted = run_home_memory_maintenance(&store, dir.path())
+            .await
+            .unwrap();
         assert!(prompted);
         // Not again the same day.
-        assert!(!run_home_memory_maintenance(&store, dir.path())
-            .await
-            .unwrap());
+        assert!(
+            !run_home_memory_maintenance(&store, dir.path())
+                .await
+                .unwrap()
+        );
         let state: Value = store
             .plugin_kv_get(HOME_MEMORY_PLUGIN_ID, HOME_MEMORY_STATE_KEY)
             .await
@@ -1984,7 +1987,11 @@ mod tests {
         let maintenance_id = state["session"].as_str().unwrap();
         let inputs = store.list_inputs(maintenance_id).await.unwrap();
         assert_eq!(inputs.len(), 1);
-        assert!(inputs[0].body.contains("Daily maintenance of your personal workspace."));
+        assert!(
+            inputs[0]
+                .body
+                .contains("Daily maintenance of your personal workspace.")
+        );
         assert!(inputs[0].body.contains("Prefs chat"), "{}", inputs[0].body);
         assert!(inputs[0].body.contains("Biscuit"), "{}", inputs[0].body);
         assert!(inputs[0].body.contains("dark mode"), "{}", inputs[0].body);

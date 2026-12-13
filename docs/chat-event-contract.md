@@ -601,6 +601,16 @@ machine-path reads return 503 (not online), join tokens are
 opaque (the Noise worker handshake lands with the link slice),
 and update is unimplemented (503).
 
+Client-hosted MCP attach: `POST /api/experimental/client-mcp/token`
+(header `x-opencode-ticket: 1` + origin check) mints a single-use
+60s ticket; `GET /api/experimental/client-mcp?name=&ticket=`
+upgrades to a WebSocket carrying one JSON-RPC message per text
+frame (binary frames decoded as UTF-8; invalid frames dropped).
+The named server's tools/resources/prompts/skills serve while
+the socket is open, stacking over same-name attaches/configured
+servers and restoring the previous entry on disconnect. The auth
+middleware exempts only the ticket-carrying upgrade path.
+
 ## Plugin RPC
 
 `POST /api/rpc/{rpcID}/{method}` with body `{input}` dispatches to

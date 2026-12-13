@@ -380,6 +380,8 @@ struct McpServer {
     /// Runtime `connect` override: when true, a disabled config
     /// connects until restart (upstream connect semantics).
     force_connect: Arc<AtomicBool>,
+    /// Transport EOF flag (client-hosted attach watcher input).
+    transport_closed: Arc<AtomicBool>,
     /// A retained (saved) catalog was seeded at startup: tools are
     /// served while starting/failed/auth-required, never disabled
     /// (upstream lifecycle `retained`).
@@ -425,6 +427,7 @@ impl McpServer {
             session: Mutex::new(None),
             list_changed: Arc::new(AtomicBool::new(false)),
             force_connect: Arc::new(AtomicBool::new(false)),
+            transport_closed: Arc::new(AtomicBool::new(false)),
             retained_seeded: AtomicBool::new(false),
             connecting: AtomicBool::new(false),
             failures: AtomicU64::new(0),
@@ -797,6 +800,87 @@ impl rmcp::ClientHandler for StarkMcpHandler {
                 rmcp::model::ElicitationAction::Decline,
             )),
         }
+    }
+}
+
+/// MCP client transport over an accepted WebSocket (upstream
+/// `socket-client.ts`): one JSON-RPC message per text frame, no
+/// batching. Invalid frames are dropped and the connection stays
+/// open; a closed incoming channel ends the session (nothing is
+/// replayed after a disconnect — a reconnect starts fresh).
+pub struct WsClientTransport {
+    outgoing: tokio::sync::mpsc::UnboundedSender<String>,
+    incoming: tokio::sync::mpsc::UnboundedReceiver<String>,
+    closed: bool,
+    closed_flag: Arc<AtomicBool>,
+}
+
+impl WsClientTransport {
+    pub fn closed_flag(&self) -> Arc<AtomicBool> {
+        self.closed_flag.clone()
+    }
+
+    pub fn new(
+        outgoing: tokio::sync::mpsc::UnboundedSender<String>,
+        incoming: tokio::sync::mpsc::UnboundedReceiver<String>,
+    ) -> Self {
+        Self {
+            outgoing,
+            incoming,
+            closed: false,
+            closed_flag: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+impl rmcp::transport::Transport<rmcp::service::RoleClient> for WsClientTransport {
+    type Error = std::io::Error;
+
+    fn send(
+        &mut self,
+        item: rmcp::service::TxJsonRpcMessage<rmcp::service::RoleClient>,
+    ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send + 'static {
+        let outgoing = self.outgoing.clone();
+        let closed = self.closed;
+        async move {
+            if closed {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "transport closed",
+                ));
+            }
+            let text = serde_json::to_string(&item)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+            outgoing
+                .send(text)
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "socket closed"))
+        }
+    }
+
+    async fn receive(
+        &mut self,
+    ) -> Option<rmcp::service::RxJsonRpcMessage<rmcp::service::RoleClient>> {
+        loop {
+            let Some(text) = self.incoming.recv().await else {
+                self.closed_flag.store(true, Ordering::Release);
+                return None;
+            };
+            match serde_json::from_str::<rmcp::service::RxJsonRpcMessage<rmcp::service::RoleClient>>(
+                &text,
+            ) {
+                Ok(message) => return Some(message),
+                Err(error) => {
+                    tracing::debug!("[mcp] invalid client-mcp frame dropped: {error}");
+                    continue;
+                }
+            }
+        }
+    }
+
+    async fn close(&mut self) -> Result<(), Self::Error> {
+        self.closed = true;
+        self.closed_flag.store(true, Ordering::Release);
+        Ok(())
     }
 }
 
@@ -1938,6 +2022,10 @@ pub struct McpManager {
     /// successes land here as integration credentials.
     store: RwLock<Option<stark_store::ChatStore>>,
     oauth_attempts: std::sync::Mutex<BTreeMap<String, Arc<std::sync::Mutex<OAuthAttempt>>>>,
+    /// Client-hosted attach stacks by server name (upstream
+    /// `AttachedEntry`): the top entry serves tools; closing it
+    /// restores the previous attached entry.
+    attached_stacks: RwLock<BTreeMap<String, Vec<Arc<McpServer>>>>,
 }
 
 static MANAGER: OnceLock<Arc<McpManager>> = OnceLock::new();
@@ -1952,6 +2040,7 @@ impl McpManager {
 
                     store: RwLock::new(None),
                     oauth_attempts: std::sync::Mutex::new(BTreeMap::new()),
+                    attached_stacks: RwLock::new(BTreeMap::new()),
                 })
             })
             .clone()
@@ -3501,6 +3590,114 @@ impl McpManager {
         true
     }
 
+    /// Attaches a client-hosted MCP server over an accepted socket
+    /// (upstream `mcp.attach`): the initialize handshake runs, the
+    /// catalog installs, and the entry stacks on any existing
+    /// attached entry of the same name. Attachment lives until the
+    /// transport closes; a watcher restores the previous entry.
+    pub async fn attach_client_mcp(
+        self: &Arc<Self>,
+        name: String,
+        transport: WsClientTransport,
+    ) -> Result<(), String> {
+        use rmcp::ServiceExt as _;
+        let mut server_obj = McpServer::new(
+            name.clone(),
+            ServerConfig {
+                codemode: Some(true),
+                approval: "auto".to_string(),
+                ..ServerConfig::default()
+            },
+        );
+        server_obj.transport_closed = transport.closed_flag();
+        let server = Arc::new(server_obj);
+        let handler = StarkMcpHandler {
+            changed: server.list_changed.clone(),
+            resources_changed: server.resources_changed.clone(),
+            prompts_changed: server.prompts_changed.clone(),
+            elicit: server.elicit.clone(),
+        };
+        let service = handler
+            .serve(transport)
+            .await
+            .map_err(|error| format!("client MCP attach failed for '{name}': {error}"))?;
+        install_session(&server, RmcpSession { service }, &self.root)
+            .await
+            .map_err(|error| format!("client MCP attach failed for '{name}': {error}"))?;
+        {
+            let mut stacks = self
+                .attached_stacks
+                .write()
+                .map_err(|_| "MCP attach registry lock poisoned".to_string())?;
+            stacks.entry(name.clone()).or_default().push(server.clone());
+        }
+        {
+            let mut servers = self
+                .servers
+                .write()
+                .map_err(|_| "MCP server registry lock poisoned".to_string())?;
+            servers.insert(name.clone(), server.clone());
+        }
+        // Watcher: when the transport dies, detach (restoring the
+        // previous stacked entry, if any).
+        let manager = self.clone();
+        let watch_name = name.clone();
+        let watch_server = server.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let closed = watch_server.transport_closed.load(Ordering::Acquire)
+                    || {
+                        let guard = watch_server.session.lock().await;
+                        match guard.as_ref() {
+                            Some(session) => session.service.is_closed(),
+                            None => true,
+                        }
+                    };
+                if closed {
+                    manager.detach_client_mcp(&watch_name, &watch_server).await;
+                    return;
+                }
+            }
+        });
+        Ok(())
+    }
+
+    async fn detach_client_mcp(&self, name: &str, server: &Arc<McpServer>) {
+        let previous = {
+            let Ok(mut stacks) = self.attached_stacks.write() else {
+                return;
+            };
+            let Some(stack) = stacks.get_mut(name) else {
+                return;
+            };
+            stack.retain(|entry| !Arc::ptr_eq(entry, server));
+            let top = stack.last().cloned();
+            if stack.is_empty() {
+                stacks.remove(name);
+            }
+            top
+        };
+        if let Ok(mut servers) = self.servers.write() {
+            let is_top = servers
+                .get(name)
+                .is_some_and(|current| Arc::ptr_eq(current, server));
+            if is_top {
+                match previous {
+                    Some(previous) => {
+                        servers.insert(name.to_string(), previous);
+                    }
+                    None => {
+                        servers.remove(name);
+                    }
+                }
+            }
+        }
+        if let Some(session) = server.session.lock().await.take() {
+            close_session(session).await;
+        }
+    }
+
     pub async fn upsert_server(
         &self,
         name: &str,
@@ -4051,6 +4248,7 @@ mod tests {
 
             store: RwLock::new(None),
             oauth_attempts: std::sync::Mutex::new(BTreeMap::new()),
+            attached_stacks: RwLock::new(BTreeMap::new()),
         };
         let code = ServerConfig {
             scopes: vec!["developer".to_string()],
@@ -4295,6 +4493,7 @@ mod tests {
 
             store: RwLock::new(None),
             oauth_attempts: std::sync::Mutex::new(BTreeMap::new()),
+            attached_stacks: RwLock::new(BTreeMap::new()),
         };
         server.set_status("starting", "");
         assert_eq!(manager.tool_specs_for_scope("developer").len(), 1);
@@ -4391,6 +4590,7 @@ mod tests {
 
             store: RwLock::new(None),
             oauth_attempts: std::sync::Mutex::new(BTreeMap::new()),
+            attached_stacks: RwLock::new(BTreeMap::new()),
         };
         assert!(manager.tool_idempotent("mcp__srv__reader"));
         assert!(manager.tool_idempotent("mcp__srv__writer"));
@@ -4613,6 +4813,7 @@ rl.on('line', (line) => {
 
             store: RwLock::new(None),
             oauth_attempts: std::sync::Mutex::new(BTreeMap::new()),
+            attached_stacks: RwLock::new(BTreeMap::new()),
         });
         manager.clone().start_all().await;
         // start_all spawns the handshake in the background. CI Windows runners
@@ -4664,6 +4865,7 @@ rl.on('line', (line) => {
 
             store: RwLock::new(None),
             oauth_attempts: std::sync::Mutex::new(BTreeMap::new()),
+            attached_stacks: RwLock::new(BTreeMap::new()),
         });
         manager.clone().start_all().await;
         let mut catalog = Value::Null;
@@ -4735,6 +4937,102 @@ rl.on('line', (line) => {
             vec!["a", "b c", "d", "[Image 2]", "e"]
         );
         let _ = manager.remove_server("fake").await;
+    }
+
+    #[tokio::test]
+    async fn client_hosted_attach_stacks_tools_and_detaches() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Arc::new(McpManager {
+            root: dir.path().to_path_buf(),
+            servers: RwLock::new(BTreeMap::new()),
+            store: RwLock::new(None),
+            oauth_attempts: std::sync::Mutex::new(BTreeMap::new()),
+            attached_stacks: RwLock::new(BTreeMap::new()),
+        });
+        // Channel pair: transport sends requests out, receives replies in.
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (in_tx, in_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let transport = WsClientTransport::new(out_tx, in_rx);
+        let server_task = tokio::spawn(async move {
+            while let Some(text) = out_rx.recv().await {
+                let Ok(req) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                let Some(id) = req.get("id").cloned() else {
+                    continue;
+                };
+                let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                let result = match method {
+                    "initialize" => json!({
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "attached", "version": "1"},
+                    }),
+                    "tools/list" => json!({"tools": [{
+                        "name": "echo",
+                        "description": "Echo text",
+                        "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]},
+                    }]}),
+                    "tools/call" => {
+                        let value = req
+                            .pointer("/params/arguments/text")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        json!({"content": [{"type": "text", "text": format!("attached-echo:{value}")}]})
+                    }
+                    _ => json!({"resources": [], "resourceTemplates": [], "prompts": []}),
+                };
+                let reply = json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string();
+                if in_tx.send(reply).is_err() {
+                    break;
+                }
+            }
+        });
+        manager
+            .attach_client_mcp("attached".to_string(), transport)
+            .await
+            .unwrap();
+        let ctx = ToolContext::new(
+            dir.path(),
+            "attach-test",
+            Arc::new(crate::QuestionBroker::new()),
+        )
+        .with_scope("developer");
+        let specs = manager.tool_specs_for_scope("developer");
+        assert!(
+            specs
+                .iter()
+                .any(|s| s.pointer("/function/name").and_then(Value::as_str) == Some("mcp__attached__echo")),
+            "attached tools visible: {specs:?}"
+        );
+        let result = manager
+            .call("mcp__attached__echo", json!({"text": "hi"}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(result, "attached-echo:hi");
+
+        // Detach: drop the reply channel's sender clone held by the
+        // harness via closing the server task inputs is not directly
+        // possible; instead drop the transport by closing out_rx side
+        // through server_task abort, then poll for removal.
+        server_task.abort();
+        for _ in 0..50 {
+            if manager
+                .tool_specs_for_scope("developer")
+                .iter()
+                .all(|s| s.pointer("/function/name").and_then(Value::as_str) != Some("mcp__attached__echo"))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            manager
+                .tool_specs_for_scope("developer")
+                .iter()
+                .all(|s| s.pointer("/function/name").and_then(Value::as_str) != Some("mcp__attached__echo")),
+            "attached tools removed after disconnect"
+        );
     }
 
     #[tokio::test]
@@ -4889,6 +5187,7 @@ rl.on('line', (line) => {
 
             store: RwLock::new(None),
             oauth_attempts: std::sync::Mutex::new(BTreeMap::new()),
+            attached_stacks: RwLock::new(BTreeMap::new()),
         });
         manager.clone().start_all().await;
         for _ in 0..300 {
@@ -4987,6 +5286,7 @@ rl.on('line', (line) => {
 
             store: RwLock::new(None),
             oauth_attempts: std::sync::Mutex::new(BTreeMap::new()),
+            attached_stacks: RwLock::new(BTreeMap::new()),
         });
         manager.clone().start_all().await;
         for _ in 0..300 {
@@ -5089,6 +5389,7 @@ rl.on('line', (line) => {
 
             store: RwLock::new(None),
             oauth_attempts: std::sync::Mutex::new(BTreeMap::new()),
+            attached_stacks: RwLock::new(BTreeMap::new()),
         });
         manager.clone().start_all().await;
         for _ in 0..300 {

@@ -271,7 +271,6 @@ fn home_dir() -> PathBuf {
         .unwrap_or_default()
 }
 
-
 async fn resolve_local(state: &ServerState, path: &MachinePath) -> Result<PathBuf, (u16, String)> {
     match path {
         MachinePath::Local(path) => Ok(path.clone()),
@@ -490,7 +489,12 @@ pub(crate) async fn machine_file_read_handler(
     let mut response = slice.into_response();
     *response.status_mut() = status;
     for (name, value) in response_headers {
-        response.headers_mut().insert(name, value.parse().unwrap_or_else(|_| axum::http::HeaderValue::from_static("")));
+        response.headers_mut().insert(
+            name,
+            value
+                .parse()
+                .unwrap_or_else(|_| axum::http::HeaderValue::from_static("")),
+        );
     }
     response
 }

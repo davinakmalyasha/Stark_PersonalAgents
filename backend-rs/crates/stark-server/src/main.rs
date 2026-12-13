@@ -44,6 +44,7 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
+mod client_mcp;
 mod cloud;
 mod data_transfer;
 mod durable_agents;
@@ -1237,6 +1238,14 @@ async fn main() -> anyhow::Result<()> {
         )
         .route("/api/mcp/servers", get(mcp_servers_handler))
         .route("/api/mcp/resource", get(mcp_resource_catalog_handler))
+        .route(
+            "/api/experimental/client-mcp/token",
+            post(client_mcp::client_mcp_token_handler),
+        )
+        .route(
+            "/api/experimental/client-mcp",
+            get(client_mcp::client_mcp_ws_handler),
+        )
         .route("/api/integration", get(integration_list_handler))
         .route(
             "/api/integration/{integration_id}",
@@ -1593,9 +1602,7 @@ async fn main() -> anyhow::Result<()> {
                         tracing::warn!("home-memory maintenance failed: {error}")
                     }
                 }
-                if !sleep_or_shutdown(std::time::Duration::from_secs(3600), &hm_shutdown)
-                    .await
-                {
+                if !sleep_or_shutdown(std::time::Duration::from_secs(3600), &hm_shutdown).await {
                     break;
                 }
             }
@@ -14638,6 +14645,16 @@ async fn auth_middleware(
     if machines::is_ticket_file_read(path, request.uri().query()) {
         return next.run(request).await;
     }
+    // Client MCP sockets authorize by single-use ticket in the query
+    // (validated by the handler before upgrade).
+    if path == "/api/experimental/client-mcp"
+        && request
+            .uri()
+            .query()
+            .is_some_and(|q| q.split('&').any(|pair| pair.starts_with("ticket=")))
+    {
+        return next.run(request).await;
+    }
     let token = request
         .headers()
         .get("x-api-token")
@@ -16484,14 +16501,18 @@ mod tests {
         )
         .await;
         assert_eq!(added.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(added.into_body(), 1024 * 1024).await.unwrap();
+        let body = axum::body::to_bytes(added.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
         let value: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(value["data"]["name"], "gpu");
         assert!(value["data"]["join"].as_str().unwrap().len() >= 32);
         assert!(value["data"]["expires"].as_i64().unwrap() > 0);
 
         let listed = machines::machine_list_handler(State(state.clone())).await;
-        let body = axum::body::to_bytes(listed.into_body(), 1024 * 1024).await.unwrap();
+        let body = axum::body::to_bytes(listed.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
         let value: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(value["data"][0]["status"]["type"], "unpaired");
 
@@ -16504,7 +16525,9 @@ mod tests {
         )
         .await;
         assert_eq!(ticketed.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(ticketed.into_body(), 1024 * 1024).await.unwrap();
+        let body = axum::body::to_bytes(ticketed.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
         let value: Value = serde_json::from_slice(&body).unwrap();
         let url = value["data"]["url"].as_str().unwrap().to_string();
         assert!(url.contains("ticket="), "{url}");
@@ -16524,7 +16547,9 @@ mod tests {
         )
         .await;
         assert_eq!(read.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(read.into_body(), 1024 * 1024).await.unwrap();
+        let body = axum::body::to_bytes(read.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
         assert_eq!(String::from_utf8_lossy(&body), "hello world");
 
         // Range request.
@@ -16540,7 +16565,9 @@ mod tests {
         )
         .await;
         assert_eq!(ranged.status(), StatusCode::PARTIAL_CONTENT);
-        let body = axum::body::to_bytes(ranged.into_body(), 1024 * 1024).await.unwrap();
+        let body = axum::body::to_bytes(ranged.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
         assert_eq!(String::from_utf8_lossy(&body), "world");
 
         // Wrong ticket rejected.
@@ -16556,20 +16583,28 @@ mod tests {
 
         // Directory listing (dirs first) and machine-path 503.
         let mut list_query = std::collections::HashMap::new();
-        list_query.insert("path".to_string(), work.to_string_lossy().replace('\\', "/"));
-        let listed = machines::machine_file_list_handler(State(state.clone()), Query(list_query)).await;
+        list_query.insert(
+            "path".to_string(),
+            work.to_string_lossy().replace('\\', "/"),
+        );
+        let listed =
+            machines::machine_file_list_handler(State(state.clone()), Query(list_query)).await;
         assert_eq!(listed.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(listed.into_body(), 1024 * 1024).await.unwrap();
+        let body = axum::body::to_bytes(listed.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
         let value: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(value["data"][0]["type"], "file");
 
         let mut gpu_query = std::collections::HashMap::new();
         gpu_query.insert("path".to_string(), "gpu:/work/a.png".to_string());
-        let offline = machines::machine_file_list_handler(State(state.clone()), Query(gpu_query)).await;
+        let offline =
+            machines::machine_file_list_handler(State(state.clone()), Query(gpu_query)).await;
         assert_eq!(offline.status(), StatusCode::SERVICE_UNAVAILABLE);
 
         // Remove machine.
-        let removed = machines::machine_remove_handler(State(state.clone()), Path("gpu".to_string())).await;
+        let removed =
+            machines::machine_remove_handler(State(state.clone()), Path("gpu".to_string())).await;
         assert_eq!(removed.status(), StatusCode::NO_CONTENT);
     }
 

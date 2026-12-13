@@ -15,12 +15,11 @@
 //!   does not exist yet; internal plugins are compiled registrations.
 //!   The async-load law applies trivially: built-ins are registered
 //!   before the first run, so session entry points never wait.
-//! - Goal judge `background` shells list is empty: the core run loop
-//!   has no access to the server's ShellManager, so a `wait` verdict
-//!   is never offered (upstream maps it to "no usable verdict").
-//! - Goal 30-minute wait-limit timers are not armed: with no
-//!   background list, an active goal always judges immediately at
-//!   idle instead of waiting on background work.
+//! - Goal judge background shells come from the durable shell store
+//!   (this session's running shells only); upstream's idle event also
+//!   carries subagent/image/video/codemode work, which Stark's run
+//!   loop does not enumerate — own-session background jobs gate the
+//!   judge the same way via the job registry poll below.
 //! - Warming pings are single-message generations (no session
 //!   context) and the cache-miss stop is skipped: Stark's usage
 //!   carries cache reads (`cached_tokens`) but no cache-write count.
@@ -785,21 +784,51 @@ pub async fn goal_idle_hook(
     }
 }
 
+/// Running background shells owned by this session (upstream
+/// idle-event `background` shell entries for the session).
+async fn goal_background_shells(ctx: &RunContext) -> Vec<String> {
+    let Ok(store) = stark_store::ShellStore::open(ctx.store.harness_root()).await else {
+        return Vec::new();
+    };
+    let Ok(rows) = store.list_by_session(&ctx.chat_id, 100).await else {
+        return Vec::new();
+    };
+    rows.into_iter()
+        .filter(|row| row.status == "running")
+        .map(|row| row.command)
+        .collect()
+}
+
 async fn goal_judge(
     ctx: &RunContext,
     messages: &[ChatMessage],
     affinity: &str,
     goal: &GoalState,
 ) -> Result<Option<GoalVerdict>, String> {
+    let shells = goal_background_shells(ctx).await;
+    let (background, wait_line) = if shells.is_empty() {
+        (
+            "No background shells are running.".to_string(),
+            String::new(),
+        )
+    } else {
+        let mut lines = vec!["Background shells still running:".to_string()];
+        lines.extend(shells.iter().map(|command| format!("- {command}")));
+        lines.push(String::new());
+        lines.push(
+            "Answer \"wait\" only when the goal needs the result of one of these shells. Never wait for a long-running server such as a dev server.".to_string(),
+        );
+        (
+            lines.join("\n"),
+            "{\"verdict\":\"wait\",\"reason\":\"<the running shell whose result the goal needs>\"}\n".to_string(),
+        )
+    };
     let prompt = goal_render(
         GOAL_JUDGE,
         &[
             ("objective", goal_escape(&goal.objective)),
-            (
-                "background",
-                "No background shells are running.".to_string(),
-            ),
-            ("wait", String::new()),
+            ("background", background),
+            ("wait", wait_line),
         ],
     );
     let mut judge_messages = messages.to_vec();
@@ -818,8 +847,67 @@ async fn goal_judge(
         .complete_text_for_session(&judge_messages, 0.0, session)
         .await;
     match attempt {
-        Ok(done) => Ok(parse_goal_verdict(&done.text).filter(|v| v.verdict != "wait")),
+        Ok(done) => Ok(parse_goal_verdict(&done.text).filter(|verdict| {
+            // "wait" is only offered while a shell runs (upstream).
+            verdict.verdict != "wait" || !shells.is_empty()
+        })),
         Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Upstream `WAIT_LIMIT` (goal.ts): 30 minutes.
+pub const GOAL_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+fn goal_timers()
+-> &'static std::sync::Mutex<std::collections::HashMap<String, tokio::task::AbortHandle>> {
+    static TIMERS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, tokio::task::AbortHandle>>,
+    > = std::sync::OnceLock::new();
+    TIMERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Arms (upstream `watch`) the wait-limit timer for a session whose
+/// goal is active and waiting on background work: pauses the goal
+/// after WAIT_LIMIT of nothing running. Re-arming resets the timer
+/// (upstream touch semantics for steps below the session).
+pub fn goal_watch(store: stark_store::ChatStore, session_id: String) {
+    let mut timers = goal_timers().lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(previous) = timers.remove(&session_id) {
+        previous.abort();
+    }
+    let timer_session = session_id.clone();
+    let abort = tokio::spawn(async move {
+        tokio::time::sleep(GOAL_WAIT_LIMIT).await;
+        goal_timers()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&timer_session);
+        if let Some(goal) = goal_read(&store, &timer_session).await
+            && goal.status == "active"
+        {
+            goal_settle(
+                &store,
+                &timer_session,
+                &goal,
+                "paused",
+                "Nothing ran for 30 minutes while the goal waited on background work",
+            )
+            .await;
+        }
+    })
+    .abort_handle();
+    timers.insert(session_id, abort);
+}
+
+/// Disarms the wait-limit timer (upstream `FiberMap.remove` on
+/// execution.started / session.deleted).
+pub fn goal_unwatch(session_id: &str) {
+    if let Some(handle) = goal_timers()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(session_id)
+    {
+        handle.abort();
     }
 }
 
@@ -887,7 +975,14 @@ async fn goal_idle_inner(
         return Ok(IdleOutcome::None);
     }
     match verdict.verdict.as_str() {
+        "wait" => {
+            // Upstream returns quietly; the wait-limit timer (armed
+            // here) pauses the goal if nothing wakes the session.
+            goal_watch(store.clone(), ctx.chat_id.clone());
+            Ok(IdleOutcome::None)
+        }
         "done" => {
+            goal_unwatch(&ctx.chat_id);
             goal_settle(store, &ctx.chat_id, &latest, "complete", &verdict.reason).await;
             Ok(IdleOutcome::None)
         }
@@ -1682,6 +1777,42 @@ pub fn home_memory_description(harness_root: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn judge_prompt_offers_wait_only_with_background_shells() {
+        // Template shape (upstream judge.txt): ${background} and
+        // ${wait} placeholders both render.
+        let empty = goal_render(
+            GOAL_JUDGE,
+            &[
+                ("objective", "x".to_string()),
+                (
+                    "background",
+                    "No background shells are running.".to_string(),
+                ),
+                ("wait", String::new()),
+            ],
+        );
+        assert!(empty.contains("No background shells are running."));
+        assert!(!empty.contains("\"verdict\":\"wait\""));
+        let busy = goal_render(
+            GOAL_JUDGE,
+            &[
+                ("objective", "x".to_string()),
+                (
+                    "background",
+                    "Background shells still running:\n- sleep 100\n\nAnswer \"wait\" only when the goal needs the result of one of these shells. Never wait for a long-running server such as a dev server.".to_string(),
+                ),
+                (
+                    "wait",
+                    "{\"verdict\":\"wait\",\"reason\":\"<the running shell whose result the goal needs>\"}\n".to_string(),
+                ),
+            ],
+        );
+        assert!(busy.contains("- sleep 100"));
+        assert!(busy.contains("\"verdict\":\"wait\""));
+        assert_eq!(GOAL_WAIT_LIMIT, std::time::Duration::from_secs(30 * 60));
+    }
 
     #[test]
     fn optimize_rules_match_upstream_matrix() {

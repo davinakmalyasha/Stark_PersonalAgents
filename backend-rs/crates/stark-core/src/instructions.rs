@@ -1926,8 +1926,12 @@ mod machines_source_tests {
             ("old".to_string(), "needs-you".to_string()),
         ];
         let text = render_machines(&entries);
-        assert!(text.starts_with("Other machines are available: gpu.\nName one in a path, as in gpu:/work/file,"));
-        assert!(text.contains("These machines can't be used until someone acts on that machine or this server: old."));
+        assert!(text.starts_with(
+            "Other machines are available: gpu.\nName one in a path, as in gpu:/work/file,"
+        ));
+        assert!(text.contains(
+            "These machines can't be used until someone acts on that machine or this server: old."
+        ));
     }
 
     #[test]

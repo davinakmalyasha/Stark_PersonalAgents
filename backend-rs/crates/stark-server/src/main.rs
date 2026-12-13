@@ -1304,6 +1304,12 @@ async fn main() -> anyhow::Result<()> {
             post(credential_activate_handler),
         )
         .route(
+            "/api/experimental/secret",
+            get(env_secret_list_handler)
+                .put(env_secret_set_handler)
+                .delete(env_secret_remove_handler),
+        )
+        .route(
             "/api/mcp/servers/{server_name}",
             post(mcp_upsert_handler).delete(mcp_delete_handler),
         )
@@ -1611,6 +1617,37 @@ async fn main() -> anyhow::Result<()> {
                     }
                 }
                 if !sleep_or_shutdown(std::time::Duration::from_secs(3600), &hm_shutdown).await {
+                    break;
+                }
+            }
+        }));
+    }
+    // Code Mode snapshot sweep (upstream snapshot-sweep.ts: boot sweep,
+    // then hourly; only with full Code Mode on). Kept = running
+    // codemode job ids.
+    {
+        let sweep_root = state.harness_root.clone();
+        let sweep_shutdown = shutdown.clone();
+        background.push(tokio::spawn(async move {
+            loop {
+                if stark_config::flags::enabled("full_codemode") {
+                    let registry =
+                        stark_tools::job_registry::JobRegistry::for_root(sweep_root.clone());
+                    let keep: std::collections::HashSet<String> = registry
+                        .list(
+                            &stark_tools::job_registry::JobFilter {
+                                kind: Some(stark_tools::job_registry::JobKind::Codemode),
+                                status: Some(stark_tools::job_registry::JobStatus::Running),
+                                ..Default::default()
+                            },
+                            &|_| None,
+                        )
+                        .into_iter()
+                        .map(|info| info.id)
+                        .collect();
+                    stark_tools::sweep_code_mode_snapshots(&sweep_root, &keep);
+                }
+                if !sleep_or_shutdown(std::time::Duration::from_secs(3600), &sweep_shutdown).await {
                     break;
                 }
             }
@@ -3632,6 +3669,10 @@ async fn abort_handler(
     // quiescent. Stark-owned multi-level agents are the tree; jobs/chat
     // parents encode it. The stopping marks live in-process (like
     // `CodeModeAgents.markStopping`): late settlements check them.
+    // DIVERGES FROM vendor/opencode
+    // (packages/core/src/session/stop-tree.ts): recursion carries an
+    // ancestor cycle guard for corrupt parent links, and the settle
+    // wait polls active-run flags instead of `sessions.wait`.
     let root = request.chat_id.clone();
     let ok = stop_tree(&state, &root).await;
     Json(json!({"ok": ok}))
@@ -3652,101 +3693,151 @@ async fn stop_tree(state: &ServerState, root: &str) -> bool {
             return false;
         }
     }
-    let result = stop_tree_inner(state, root, 0).await;
+    let result = stop_tree_inner(state, root, &mut HashSet::new()).await;
     stopping.lock().unwrap().remove(root);
     result
 }
 
-async fn stop_tree_inner(state: &ServerState, root: &str, depth: usize) -> bool {
-    if depth > 8 {
+async fn stop_tree_inner(state: &ServerState, root: &str, ancestors: &mut HashSet<String>) -> bool {
+    // Cycle guard for corrupt parent links (upstream assumes a tree and
+    // recurses unbounded; Stark recurses the same way, with the
+    // ancestor set only breaking data cycles).
+    if !ancestors.insert(root.to_string()) {
         return false;
     }
-    let mut stopped_any = false;
-    // 1. Cancel this session's own background jobs FIRST (upstream: jobs
-    // cancel before interrupt so a finishing job cannot wake the session
-    // back up mid-stop). Jobs are keyed by parent chat with the child chat
-    // on the row.
-    if let Ok(jobs) = state.store.jobs().list(root, Some("running")).await {
-        for job in &jobs {
-            mark_stopping(job.chat_id.as_str());
-            if stark_core::cancel_child_run(&job.chat_id) {
-                stopped_any = true;
-            }
-            if stark_core::cancel_agent_run(&job.chat_id) {
-                stopped_any = true;
-            }
-            if !job.chat_id.trim().is_empty() {
-                let _ = state.store.jobs().get(&job.id).await;
-                stopped_any = true;
-            }
-        }
-    }
-    // 2. Cancel pending inbox, then interrupt this session's execution
-    // (top run, child run, durable agent), then wait for it to settle.
-    // `runs.cancel` is fire-and-forget token cancel, same as upstream
-    // interrupt-accept; `wait` is the active-settle poll below.
-    if let Ok(inputs) = state.store.list_inputs(root).await {
-        for input in &inputs {
-            if state.store.cancel_input(&input.id).await.unwrap_or(false) {
-                stopped_any = true;
-            }
-        }
-    }
+    // Upstream order (stop-tree.ts): mark stopping FIRST (root and
+    // children before any cancel, so no late settlement reports to a
+    // parent), then per pass: cancel pending inbox, cancel session
+    // jobs, interrupt, wait for settle, cancel jobs again, recurse
+    // into children; repeat until quiescent.
     mark_stopping(root);
-    if state.runs.cancel(root) {
-        stopped_any = true;
-    }
-    if stark_core::cancel_child_run(root) {
-        stopped_any = true;
-    }
-    if stark_core::cancel_agent_run(root) {
-        stopped_any = true;
-    }
-    // Wait for the session to leave the active set (bounded poll; the
-    // execution fiber settles on its own time, like upstream's `wait`).
-    for _ in 0..50 {
-        if !state.runs.is_running(root) && !stark_core::child_run_active(root) {
+    let mut stopped_any = false;
+    let mut stopped_children: HashSet<String> = HashSet::new();
+    loop {
+        if let Ok(inputs) = state.store.list_inputs(root).await {
+            for input in &inputs {
+                if state.store.cancel_input(&input.id).await.unwrap_or(false) {
+                    stopped_any = true;
+                }
+            }
+        }
+        let known_children = child_chat_ids(state, root).await;
+        for child in &known_children {
+            mark_stopping(child);
+        }
+        if cancel_session_jobs(state, root).await {
+            stopped_any = true;
+        }
+        if state.runs.cancel(root) {
+            stopped_any = true;
+        }
+        if stark_core::cancel_child_run(root) {
+            stopped_any = true;
+        }
+        if stark_core::cancel_agent_run(root) {
+            stopped_any = true;
+        }
+        // Upstream `sessions.wait`: poll until the execution settles
+        // (no arbitrary bound; cancel tokens fire at phase boundaries).
+        while state.runs.is_running(root) || stark_core::child_run_active(root) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if cancel_session_jobs(state, root).await {
+            stopped_any = true;
+        }
+        for child in child_chat_ids(state, root).await {
+            stopped_children.insert(child.clone());
+            if Box::pin(stop_tree_inner(state, &child, ancestors)).await {
+                stopped_any = true;
+            }
+        }
+        for child in &known_children {
+            unmark_stopping(child);
+        }
+        let remaining = state
+            .store
+            .list_inputs(root)
+            .await
+            .map(|rows| rows.len())
+            .unwrap_or(0);
+        let still_active = state.runs.is_running(root) || stark_core::child_run_active(root);
+        let has_new_child = child_chat_ids(state, root)
+            .await
+            .into_iter()
+            .any(|child| !stopped_children.contains(&child));
+        if remaining == 0 && !still_active && !has_new_child {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    // 3. Re-cancel jobs spawned during interrupt/wait, then recurse into
-    // children (depth-first), catching anything created mid-stop.
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut frontier: Vec<String> = vec![root.to_string()];
-    while let Some(parent) = frontier.pop() {
-        let children = child_chat_ids(state, &parent).await;
-        for child in children {
-            if !seen.insert(child.clone()) {
-                continue;
-            }
-            if Box::pin(stop_tree_inner(state, &child, depth + 1)).await {
-                stopped_any = true;
-            }
-            frontier.push(child);
-        }
-    }
-    // 4. Quiescence: no pending inbox and not active => done. New children
-    // created mid-stop are caught by re-listing once more.
-    let remaining = state
-        .store
-        .list_inputs(root)
-        .await
-        .map(|rows| rows.len())
-        .unwrap_or(0);
-    if remaining > 0 || state.runs.is_running(root) {
-        // One more pass over newly created children.
-        let children = child_chat_ids(state, root).await;
-        for child in children {
-            if seen.insert(child.clone())
-                && Box::pin(stop_tree_inner(state, &child, depth + 1)).await
-            {
-                stopped_any = true;
-            }
-        }
-    }
+    ancestors.remove(root);
     unmark_stopping(root);
     stopped_any
+}
+
+/// Cancels the session's running background jobs (upstream
+/// `jobs.cancelSession(sessionID, { quiet: true })`): generic-registry
+/// shell/codemode/subagent/image/video rows plus legacy durable
+/// JobStore rows (parent chat -> child chat runs). Returns whether
+/// anything was cancelled.
+async fn cancel_session_jobs(state: &ServerState, session_id: &str) -> bool {
+    use stark_tools::job_registry::{JobFilter, JobKind, JobRegistry, JobStatus};
+    let mut cancelled = false;
+    if let Ok(jobs) = state.store.jobs().list(session_id, Some("running")).await {
+        for job in &jobs {
+            if job.chat_id.trim().is_empty() {
+                continue;
+            }
+            mark_stopping(job.chat_id.as_str());
+            if stark_core::cancel_child_run(&job.chat_id)
+                || stark_core::cancel_agent_run(&job.chat_id)
+            {
+                cancelled = true;
+            }
+        }
+    }
+    let registry = JobRegistry::for_root(state.harness_root.clone());
+    let running = registry.list(
+        &JobFilter {
+            session_id: Some(session_id.to_string()),
+            status: Some(JobStatus::Running),
+            ..Default::default()
+        },
+        &|_| None,
+    );
+    for info in running {
+        match info.kind {
+            JobKind::Shell => {
+                let shell_id = info.shell_id.clone().unwrap_or_else(|| info.id.clone());
+                let _ = state.shells.stop(&shell_id, "killed").await;
+                registry.update(&info.id, JobStatus::Cancelled, None, None);
+                cancelled = true;
+            }
+            JobKind::Codemode => {
+                let manager =
+                    stark_tools::WorkerManager::for_chat(&state.harness_root, &info.session_id);
+                if !manager.cancel(&info.id).await {
+                    registry.update(&info.id, JobStatus::Cancelled, None, None);
+                }
+                cancelled = true;
+            }
+            JobKind::Subagent => {
+                if let Some(child) = info.child_session_id.as_deref()
+                    && let Ok(store) = AgentStore::open(&state.harness_root).await
+                    && let Ok(Some(agent)) = store.by_chat(child).await
+                {
+                    stark_core::cancel_agent_run(&agent.id);
+                    let _ = store.set_status(&agent.id, "cancelled", false).await;
+                }
+                registry.update(&info.id, JobStatus::Cancelled, None, None);
+                cancelled = true;
+            }
+            JobKind::Image | JobKind::Video => {
+                registry.update(&info.id, JobStatus::Cancelled, None, None);
+                cancelled = true;
+            }
+        }
+    }
+    cancelled
 }
 
 /// Child session ids of `parent`: chats with `parent_chat_id == parent`
@@ -8951,6 +9042,108 @@ async fn credential_remove_handler(
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => not_found(format!("credential not found: {credential_id}")).into_response(),
         Err(error) => bad_request(error.to_string()).into_response(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Environment secrets (upstream experimental secret group; requires the
+// `env_secrets` flag, 403 otherwise — upstream handler semantics).
+
+fn env_secrets_disabled() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({
+            "error": "Environment secrets are disabled; enable experimental.env_secrets."
+        })),
+    )
+        .into_response()
+}
+
+fn env_secret_invalid(error: &stark_store::env_secrets::InvalidEnvSecret) -> Response {
+    let mut body = json!({"error": error.message, "kind": "env_secret_invalid"});
+    if let Some(field) = &error.field {
+        body["field"] = json!(field);
+    }
+    (StatusCode::BAD_REQUEST, Json(body)).into_response()
+}
+
+fn env_secret_error(error: stark_store::env_secrets::EnvSecretError) -> Response {
+    match &error {
+        stark_store::env_secrets::EnvSecretError::Invalid(invalid) => env_secret_invalid(invalid),
+        stark_store::env_secrets::EnvSecretError::Store(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": error.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn env_secret_list_handler(
+    State(state): State<ServerState>,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    if !stark_config::flags::enabled("env_secrets") {
+        return env_secrets_disabled();
+    }
+    let scope = params.get("scope").map(String::as_str);
+    if let Some(scope) = scope
+        && !matches!(scope, "global" | "project")
+    {
+        return bad_request("scope must be global or project".to_string()).into_response();
+    }
+    match state
+        .store
+        .env_secret_list(params.get("projectID").map(String::as_str), scope)
+        .await
+    {
+        Ok(rows) => Json(json!({
+            "data": rows.iter().map(|row| row.summary_json()).collect::<Vec<_>>()
+        }))
+        .into_response(),
+        Err(error) => bad_request(error.to_string()).into_response(),
+    }
+}
+
+async fn env_secret_set_handler(
+    State(state): State<ServerState>,
+    Json(request): Json<Value>,
+) -> Response {
+    if !stark_config::flags::enabled("env_secrets") {
+        return env_secrets_disabled();
+    }
+    let name = request.get("name").and_then(Value::as_str).unwrap_or("");
+    let value = request.get("value").and_then(Value::as_str).unwrap_or("");
+    let scope = request.get("scope").and_then(Value::as_str).unwrap_or("");
+    let project_id = request
+        .get("projectID")
+        .and_then(Value::as_str)
+        .filter(|project| !project.is_empty());
+    match state
+        .store
+        .env_secret_set(name, value, scope, project_id)
+        .await
+    {
+        Ok(record) => Json(json!({"data": record.summary_json()})).into_response(),
+        Err(error) => env_secret_error(error),
+    }
+}
+
+async fn env_secret_remove_handler(
+    State(state): State<ServerState>,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    if !stark_config::flags::enabled("env_secrets") {
+        return env_secrets_disabled();
+    }
+    let name = params.get("name").map(String::as_str).unwrap_or("");
+    let scope = params.get("scope").map(String::as_str).unwrap_or("");
+    let project_id = params
+        .get("projectID")
+        .map(String::as_str)
+        .filter(|project| !project.is_empty());
+    match state.store.env_secret_remove(name, scope, project_id).await {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => env_secret_error(error),
     }
 }
 
@@ -15151,6 +15344,65 @@ mod tests {
             harness_root: root.to_path_buf(),
             voice: None,
         }
+    }
+
+    #[tokio::test]
+    async fn stop_tree_cancels_jobs_and_reaches_deep_children() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
+        let workspace = dir.path().to_string_lossy().to_string();
+        let root_chat = state
+            .store
+            .create_chat("ws-harness", &workspace, "Root", "mock")
+            .await
+            .unwrap();
+        let root_id = root_chat["id"].as_str().unwrap().to_string();
+        // A 12-deep child chain: beyond the old silent depth cap of 8.
+        let mut parent_id = root_id.clone();
+        let mut deepest_id = root_id.clone();
+        for _ in 0..12 {
+            let child = state
+                .store
+                .create_child_chat("ws-harness", &workspace, "lvl", "mock", &parent_id)
+                .await
+                .unwrap();
+            deepest_id = child["id"].as_str().unwrap().to_string();
+            parent_id = deepest_id.clone();
+        }
+        state
+            .store
+            .admit_input(
+                &deepest_id,
+                "in-deep",
+                "prompt",
+                "queue",
+                "hello",
+                &json!({}),
+                None,
+            )
+            .await
+            .unwrap();
+        // A running codemode job owned by the root session.
+        let registry = stark_tools::job_registry::JobRegistry::for_root(dir.path().to_path_buf());
+        registry.register(stark_tools::job_registry::JobInfo::new(
+            "cm_stop_test",
+            stark_tools::job_registry::JobKind::Codemode,
+            root_id.clone(),
+        ));
+        let stopped = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            stop_tree(&state, &root_id),
+        )
+        .await
+        .expect("stop_tree must settle, not hang");
+        assert!(stopped, "job cancel + deep inbox cancel must register");
+        let info = registry.get("cm_stop_test").expect("job retained");
+        assert_eq!(info.status, stark_tools::job_registry::JobStatus::Cancelled);
+        assert_eq!(
+            state.store.list_inputs(&deepest_id).await.unwrap().len(),
+            0,
+            "deepest pending inbox must be cancelled"
+        );
     }
 
     async fn group_with_items(dir: &std::path::Path, items: Value) -> GroupStore {

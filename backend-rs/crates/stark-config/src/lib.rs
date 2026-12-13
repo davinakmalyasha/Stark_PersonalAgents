@@ -677,6 +677,9 @@ pub struct AgentFile {
     /// Extra compatibility names. Aliases are never listed as agents.
     pub aliases: Option<Vec<String>>,
     pub delegation: Option<AgentDelegationFile>,
+    /// Upstream `Agent.steps` (PositiveInt): maximum steps per turn;
+    /// absent = unlimited. The run loop refuses tools on the last step.
+    pub steps: Option<u32>,
     pub ui: Option<AgentUiFile>,
     /// Custom-agent routing. Built-ins keep compiled routing.
     pub routing: Option<AgentRoutingFile>,
@@ -716,6 +719,11 @@ pub struct EffectiveAgent {
     pub delegatable: bool,
     pub can_delegate: bool,
     pub can_spawn: bool,
+    /// Upstream `Agent.steps`: per-turn step allowance (`None` =
+    /// unlimited). On the last step tools are refused (except a
+    /// structured-output ends-turn tool) and the turn ends.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steps: Option<u32>,
     pub ui_visible: bool,
     pub ui_order: i32,
     /// Custom-agent routing project classes (`main`/`coding`). Empty for built-ins unless compiled.
@@ -995,6 +1003,7 @@ pub fn builtin_effective(tier: &str) -> EffectiveAgent {
         delegatable: false,
         can_delegate: false,
         can_spawn: false,
+        steps: None,
         ui_visible: true,
         ui_order: 0,
         routing_workspace_kinds: Vec::new(),
@@ -1355,6 +1364,7 @@ impl ConfigStore {
             delegatable: delegation.delegatable.unwrap_or(false),
             can_delegate: delegation.can_delegate.unwrap_or(false),
             can_spawn: delegation.can_spawn.unwrap_or(false),
+            steps: agent.steps.filter(|steps| *steps > 0),
             ui_visible: ui.visible.unwrap_or(true),
             ui_order: ui.order.unwrap_or(0),
             routing_workspace_kinds: routing

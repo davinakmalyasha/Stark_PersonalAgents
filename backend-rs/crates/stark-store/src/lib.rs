@@ -12,6 +12,7 @@ mod agents;
 mod artifacts;
 mod blob_store;
 mod canvas;
+pub mod env_secrets;
 mod groups;
 mod inbox;
 mod instructions;

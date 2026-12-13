@@ -54,6 +54,10 @@ pub use agents::{
 pub type JobDoneHook = Arc<dyn Fn(String) + Send + Sync>;
 
 const HISTORY_LIMIT: usize = 200;
+/// Upstream `MAX_STEPS_PROMPT` (session/runner/llm.ts), appended as an
+/// assistant message on the agent's last allowed step.
+const MAX_STEPS_PROMPT: &str = "This is your last step: tools won't run. Reply with what you did, what's left, and what to do next.";
+
 const REPEAT_READ_LIMIT: usize = 4;
 const REPEAT_WRITE_LIMIT: usize = 5;
 const MAX_CONSECUTIVE_ERRORS: usize = 24;
@@ -1413,14 +1417,24 @@ async fn run_agent_inner(
     let mut stream_retries = 0u64;
     let stream_budget = stark_providers::stream_max_retries();
     let mut previous_tool_count: Option<usize> = None;
+    // Agent step allowance (upstream `Agent.steps`): completed sampling
+    // steps in this turn. A delivered follow-up starts a new turn at 0
+    // (upstream drain), steering does not reset.
+    let step_limit: Option<u64> = ctx
+        .config
+        .as_ref()
+        .and_then(|config| config.steps)
+        .map(|steps| steps as u64);
+    let mut step: u64 = 0;
 
     'turn_loop: loop {
         if ctx.cancel.is_cancelled() {
             finish_aborted(&ctx, &mut state, rollout.as_mut(), "", "", Some(&turn_id)).await;
             return Ok(());
         }
-        // No wall-clock, token, or tool-call budgets: the run continues until
-        // the task is done or the user cancels.
+        // No wall-clock or token budgets: the run continues until the
+        // task is done or the user cancels. The one upstream budget is
+        // the agent's step allowance (`Agent.steps`, enforced below).
 
         let steering_message = { ctx.steering.lock().unwrap().pop_front() };
         if let Some(input) = steering_message {
@@ -1489,14 +1503,21 @@ async fn run_agent_inner(
         );
         // A structured Code Mode child carries its own result tool shaped
         // by its schema (upstream codemode-agents context hook).
-        if let Some(spec) =
-            crate::agent_tools::structured_output_spec(ctx.store.harness_root(), &ctx.chat_id)
+        let structured_spec =
+            crate::agent_tools::structured_output_spec(ctx.store.harness_root(), &ctx.chat_id);
+        // Upstream ends-turn tool on the last step: a structured child
+        // may still call `structured_output` (llm.ts `endsTurnTool`).
+        let ends_turn_tool: Option<&str> = structured_spec.as_ref().map(|_| "structured_output");
+        if let Some(spec) = structured_spec
             && !tool_specs
                 .iter()
                 .any(|existing| existing["function"]["name"] == "structured_output")
         {
             tool_specs.push(spec);
         }
+        // Upstream `stepLimitReached`: this sampling attempt is the
+        // agent's last allowed step.
+        let last_step = step_limit.is_some_and(|limit| step + 1 >= limit);
         // todowrite is opt-in-only upstream (the `todo` flag registers it).
         if !stark_config::flags::enabled("todo") {
             tool_specs.retain(|spec| spec["function"]["name"] != "todowrite");
@@ -1585,6 +1606,23 @@ async fn run_agent_inner(
             plugins::warming_on_request(&ctx, last_user.as_deref()).await;
         }
 
+        // Last step (upstream llm.ts): the request carries the
+        // max-steps assistant message; the durable history does not.
+        let last_step_messages;
+        let request_messages: &Vec<ChatMessage> = if last_step {
+            let mut annotated = messages.clone();
+            annotated.push(ChatMessage::assistant(match ends_turn_tool {
+                Some(tool) => format!(
+                    "This is your last step: only {tool} will run. Call {tool} now with your result."
+                ),
+                None => MAX_STEPS_PROMPT.to_string(),
+            }));
+            last_step_messages = annotated;
+            &last_step_messages
+        } else {
+            &messages
+        };
+
         let mut stream: EventStream = {
             let max_attempts = stark_providers::stream_max_retries();
             let mut attempt = 0u64;
@@ -1593,7 +1631,7 @@ async fn run_agent_inner(
                 match ctx
                     .provider
                     .stream_chat_for_session(
-                        &messages,
+                        request_messages,
                         &tool_specs,
                         ctx.temperature,
                         ProviderSession {
@@ -2012,6 +2050,9 @@ async fn run_agent_inner(
         // A completed step means the next context overflow is a new event, not
         // a repeat of the one already compacted for.
         overflow_recovered = false;
+        // This sampling attempt completed: it consumes one step of the
+        // allowance (upstream `step++` per attempt outcome).
+        step += 1;
 
         if calls.is_empty() {
             // `finish_reason: tool_calls` with no delivered call is a broken
@@ -2261,6 +2302,9 @@ async fn run_agent_inner(
                 state.outputs = json!({});
                 state.state_version += 1;
                 ctx.emit_state(&mut state);
+                // A delivered follow-up is a new turn (upstream drain):
+                // the step allowance restarts.
+                step = 0;
                 continue;
             }
             state.active_node = "done".to_string();
@@ -2508,7 +2552,8 @@ async fn run_agent_inner(
         // concurrently. Calls touching the same file are grouped and run in
         // order, so parallel edits cannot race. Shell, subagents, groups and
         // long-running work stay sequential.
-        let parallel_batch = tool_calls.len() > 1
+        let parallel_batch = !last_step
+            && tool_calls.len() > 1
             && parsed_arguments.iter().all(|args| args.is_ok())
             && tool_calls
                 .iter()
@@ -2657,6 +2702,10 @@ async fn run_agent_inner(
                         "Error: {error}. The tool was not executed; re-send valid JSON arguments."
                     ),
                 )
+            } else if last_step && ends_turn_tool != Some(call.function.name.as_str()) {
+                // Upstream `executeTool` last-step refusal (step.ts):
+                // only the ends-turn tool (structured_output) may run.
+                ToolOutcome::err("Tools are disabled on the last step.")
             } else if let Some(outcome) = precomputed[call_index].take() {
                 outcome
             } else if call.function.name == "call_subagent" {
@@ -2905,6 +2954,30 @@ async fn run_agent_inner(
             }
         }
         timing.end_phase(turn_timing::Phase::ToolBlocking);
+
+        if last_step {
+            // Upstream: `needsContinuation` is false on the last step —
+            // the turn ends here even though tool results were recorded.
+            state.active_node = "done".to_string();
+            state.outputs = json!({"agent_report": assistant_text});
+            ctx.emit_state(&mut state);
+            if let Some(writer) = rollout.as_mut() {
+                rollout_trace::record_turn_complete(
+                    &ctx.store,
+                    writer,
+                    &ctx.chat_id,
+                    &turn_id,
+                    if assistant_text.trim().is_empty() {
+                        None
+                    } else {
+                        Some(&assistant_text)
+                    },
+                    None,
+                )
+                .await;
+            }
+            return Ok(());
+        }
 
         let images = stark_tools::drain_images(&ctx.chat_id);
         if !images.is_empty() {
@@ -3978,6 +4051,17 @@ async fn run_subagent_tool(ctx: &RunContext, args: &Value) -> ToolOutcome {
             }
             let cancel = ctx.cancel.child_token();
             let steering = Arc::new(Mutex::new(VecDeque::new()));
+            // Thread the child's effective agent config (system_prompt,
+            // persona, tool/MCP gates) exactly like the durable spawn
+            // path: without it the child silently ran on the default
+            // system prompt and the builder preview disagreed with
+            // delegated execution.
+            let registry = crate::agent_registry::AgentRegistry::open(&ctx.store.harness_root());
+            let child_config = registry
+                .get(name)
+                .or_else(|| registry.get(spec.key))
+                .cloned()
+                .map(Arc::new);
             let (child, latest) = child_context_with_access(
                 ctx,
                 &agent.chat_id,
@@ -3986,6 +4070,7 @@ async fn run_subagent_tool(ctx: &RunContext, args: &Value) -> ToolOutcome {
                 effective_workspace,
                 steering,
                 cancel.clone(),
+                child_config,
             );
             let result = Box::pin(run_agent(child, task.to_string())).await;
             let status = if cancel.is_cancelled() {
@@ -4166,6 +4251,7 @@ pub(crate) fn child_context(
         ctx.workspace.clone(),
         steering,
         cancel,
+        None,
     )
 }
 
@@ -4178,6 +4264,7 @@ pub(crate) fn child_context_with_access(
     workspace: PathBuf,
     steering: Arc<Mutex<VecDeque<RunInput>>>,
     cancel: CancellationToken,
+    config: Option<Arc<stark_config::EffectiveAgent>>,
 ) -> (RunContext, Arc<Mutex<Option<AppState>>>) {
     let (tx, _) = broadcast::channel(64);
     let latest = Arc::new(Mutex::new(None));
@@ -4202,7 +4289,7 @@ pub(crate) fn child_context_with_access(
         follow_up: Arc::new(Mutex::new(VecDeque::new())),
         checkpoint: None,
         cancel,
-        config: None,
+        config,
         on_job_done: None,
     };
     (child, latest)
@@ -4397,6 +4484,26 @@ mod tests {
                 json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
             ]
         };
+        let mut body = String::new();
+        for item in payload {
+            body.push_str(&format!("data: {item}\n\n"));
+        }
+        body.push_str("data: [DONE]\n\n");
+        Response::builder()
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .body(Body::from(body))
+            .unwrap()
+    }
+
+    async fn mock_last_step_provider(
+        axum::extract::State(seen): axum::extract::State<Arc<Mutex<Vec<String>>>>,
+        Json(body): Json<Value>,
+    ) -> Response {
+        seen.lock().unwrap().push(body.to_string());
+        let payload = vec![
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"bash","arguments":"{\"command\":\"printf ran > ran.txt\"}"}}]},"finish_reason":null}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+        ];
         let mut body = String::new();
         for item in payload {
             body.push_str(&format!("data: {item}\n\n"));
@@ -6426,6 +6533,84 @@ return await tools.read({ file_path: "a.txt" })"#;
                         .is_some_and(|text| text.contains("not valid JSON"))
             }),
             "missing typed argument failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn step_allowance_refuses_tools_on_last_step() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let app = Router::new()
+            .route("/chat/completions", post(mock_last_step_provider))
+            .with_state(seen.clone());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChatStore::open(dir.path()).await.unwrap();
+        let provider = Provider::new(ProviderConfig {
+            mode: "deepseek".to_string(),
+            base_url: format!("http://{address}"),
+            api_key: "test".to_string(),
+            model: "mock".to_string(),
+        })
+        .unwrap();
+        let (tx, mut rx) = broadcast::channel(256);
+        let latest = Arc::new(Mutex::new(None));
+        let mut effective = stark_config::builtin_effective("workspace");
+        effective.steps = Some(1);
+        let ctx = RunContext {
+            group: None,
+            chat_id: "chat".to_string(),
+            workspace_id: "ws-harness".to_string(),
+            workspace: dir.path().to_path_buf(),
+            role: None,
+            scope: "agent".to_string(),
+            depth: 0,
+            file_access: crate::FileAccess::Write,
+            model: "mock".to_string(),
+            temperature: 0.0,
+            images: Vec::new(),
+            provider,
+            store,
+            questions: Arc::new(QuestionBroker::new()),
+            tx,
+            latest: latest.clone(),
+            steering: Arc::new(Mutex::new(VecDeque::new())),
+            follow_up: Arc::new(Mutex::new(VecDeque::new())),
+            checkpoint: None,
+            cancel: CancellationToken::new(),
+            config: Some(Arc::new(effective)),
+            on_job_done: None,
+        };
+
+        run_agent(ctx, "hi".to_string()).await.unwrap();
+        // Exactly one sampling request, carrying the max-steps prompt.
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "turn must end after the last step");
+        assert!(
+            seen[0].contains("This is your last step: tools won't run."),
+            "request must carry MAX_STEPS_PROMPT: {}",
+            seen[0]
+        );
+        drop(seen);
+        // The tool was refused, never executed.
+        assert!(!dir.path().join("ran.txt").exists());
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        assert!(
+            events.iter().any(|event| {
+                event.event == "delta"
+                    && event.data["kind"] == "tool_finished"
+                    && event.data["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("Tools are disabled on the last step."))
+            }),
+            "missing last-step tool refusal"
         );
     }
 

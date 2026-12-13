@@ -16,7 +16,6 @@ use stark_tools::ToolOutcome;
 use crate::{RunContext, agents_tools};
 
 const MAX_CHILDREN: usize = 6;
-const MAX_DEPTH: i64 = 1;
 const DEFAULT_WAIT_MS: u64 = 120_000;
 const MAX_WAIT_MS: u64 = 3_600_000;
 
@@ -144,11 +143,25 @@ async fn is_descendant_of(
     Ok(false)
 }
 
+/// Upstream `SubagentDepth.reached` limit: `experimental.subagent_depth`
+/// from the highest-priority config document, default 1. `current.depth`
+/// is the parent-chain length, equivalent to upstream's ancestor walk.
+fn subagent_depth_limit(ctx: &RunContext) -> i64 {
+    let entries =
+        stark_config::document::load_documents(&ctx.store.harness_root(), Some(&ctx.workspace));
+    stark_config::document::experimental_i64(&entries, "subagent_depth")
+        .filter(|depth| *depth >= 0)
+        .unwrap_or(1)
+}
+
 async fn spawn_agent(ctx: &RunContext, args: &Value) -> Result<String, String> {
     let store = store(ctx).await?;
     let current = current(ctx, &store).await?;
-    if current.depth >= MAX_DEPTH {
-        return Err("Agent depth limit reached. Solve the task yourself.".to_string());
+    let depth_limit = subagent_depth_limit(ctx);
+    if current.depth >= depth_limit {
+        return Err(format!(
+            "agent() cannot start agents this deep (limit {depth_limit}). Increase \"experimental.subagent_depth\" to allow nested agents."
+        ));
     }
     let task_name = args
         .get("task_name")
@@ -500,6 +513,12 @@ async fn close_agent(ctx: &RunContext, args: &Value) -> Result<String, String> {
 /// wait loop re-reads recorded outputs from the child rollout.
 ///
 /// DIVERGES FROM vendor/opencode (packages/core/src/tool/plugin/codemode-agents.ts):
+/// - Spawn depth honors `experimental.subagent_depth` (default 1,
+///   upstream `SubagentDepth.reached` ancestor walk ≡ Stark
+///   `AgentRecord.depth`). Upstream's `mode: "primary"` rejection and
+///   per-agent `subagent` permission assert are not ported: Stark
+///   agents are tier-based (all eight built-ins may be delegated to)
+///   and the parent agent's `can_spawn` gate applies instead.
 /// - `model` overrides are parsed but the run's configured provider/model
 ///   serves the call (Stark has one active provider per run context).
 /// - `agent.start()` workers get one acknowledgement turn at spawn (Stark
@@ -1753,6 +1772,37 @@ mod tests {
         )
         .await;
         assert!(out.is_error);
-        assert!(out.content.contains("depth limit"), "{}", out.content);
+        assert!(
+            out.content.contains("experimental.subagent_depth"),
+            "{}",
+            out.content
+        );
+        assert!(out.content.contains("(limit 1)"), "{}", out.content);
+    }
+
+    #[tokio::test]
+    async fn depth_limit_reads_configured_subagent_depth() {
+        let dir = tempfile::tempdir().unwrap();
+        // Raise the limit via config: depth 1 may now spawn.
+        let config_dir = dir.path().join(".deep_agents").join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(
+            config_dir.join("opencode.jsonc"),
+            r#"{"experimental": {"subagent_depth": 2}}"#,
+        )
+        .unwrap();
+        let mut ctx = context(dir.path()).await;
+        ctx.depth = 1;
+        let out = handle(
+            &ctx,
+            "spawn_agent",
+            &json!({"task_name": "nested", "message": "go"}),
+        )
+        .await;
+        assert!(
+            !out.content.contains("cannot start agents this deep"),
+            "{}",
+            out.content
+        );
     }
 }

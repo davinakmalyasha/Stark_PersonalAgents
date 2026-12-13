@@ -85,6 +85,12 @@ pub fn write(harness_root: &Path, header: &Header, bytes: &[u8]) -> Result<(), S
     }
     let directory = snapshot_dir(harness_root);
     std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+    // Upstream: directory 0o700, temporary file 0o600 (non-Windows).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700));
+    }
     let temporary = directory.join(format!("{}.{}.tmp", header.run_id, uuid::Uuid::new_v4()));
     let target = snapshot_file(harness_root, &header.run_id);
     let mut content = Vec::with_capacity(size);
@@ -95,7 +101,29 @@ pub fn write(harness_root: &Path, header: &Header, bytes: &[u8]) -> Result<(), S
     content.extend_from_slice(bytes);
     // The temporary file sits beside its destination so the rename replaces
     // it atomically on the same file system.
-    std::fs::write(&temporary, &content)
+    let wrote: std::io::Result<()> = {
+        #[cfg(unix)]
+        {
+            use std::io::Write as _;
+            use std::os::unix::fs::OpenOptionsExt as _;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&temporary)
+                .and_then(|mut file| file.write_all(&content).and_then(|()| file.sync_all()))
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(&temporary, &content)
+        }
+    };
+    #[cfg(unix)]
+    if wrote.is_ok() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600));
+    }
+    wrote
         .and_then(|()| std::fs::rename(&temporary, &target))
         .map_err(|_error| {
             let _ = std::fs::remove_file(&temporary);
@@ -125,6 +153,43 @@ pub fn read(harness_root: &Path, run_id: &str) -> Option<Saved> {
 pub fn remove(harness_root: &Path, run_id: &str) {
     if safe_run_id(run_id) {
         let _ = std::fs::remove_file(snapshot_file(harness_root, run_id));
+    }
+}
+
+/// Upstream retention (snapshot-file.ts): kept snapshots live 7 days;
+/// unkept files (and stale temporaries) are removed after a 1-hour
+/// grace so in-progress writes survive. Unknown mtime never deletes.
+const RETENTION: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
+const GRACE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+pub fn sweep(harness_root: &Path, keep: &std::collections::HashSet<String>) {
+    let directory = snapshot_dir(harness_root);
+    let Ok(entries) = std::fs::read_dir(&directory) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let kept_run = name
+            .strip_suffix(EXTENSION)
+            .filter(|run_id| keep.contains(*run_id));
+        let is_target = name.ends_with(EXTENSION) || name.ends_with(".tmp");
+        if !is_target {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        let Ok(mtime) = metadata.modified() else {
+            continue;
+        };
+        let age_limit = if kept_run.is_some() { RETENTION } else { GRACE };
+        let cutoff = now
+            .checked_sub(age_limit)
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        if mtime < cutoff {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -194,5 +259,33 @@ mod tests {
         assert!(error.contains("over the"), "{error}");
 
         assert!(read(dir.path(), "../escape").is_none());
+    }
+
+    #[test]
+    fn sweep_removes_stale_unkept_and_expired_kept_only() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), &header("cm_kept_old"), b"x").unwrap();
+        write(dir.path(), &header("cm_kept_fresh"), b"x").unwrap();
+        write(dir.path(), &header("cm_orphan_old"), b"x").unwrap();
+        write(dir.path(), &header("cm_orphan_fresh"), b"x").unwrap();
+        let temporary = snapshot_dir(dir.path()).join("cm_live.1234.tmp");
+        std::fs::write(&temporary, b"partial").unwrap();
+        let age = |path: &Path, secs: u64| {
+            let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(secs))
+                .unwrap();
+        };
+        age(&snapshot_file(dir.path(), "cm_kept_old"), 8 * 24 * 60 * 60);
+        age(&snapshot_file(dir.path(), "cm_orphan_old"), 2 * 60 * 60);
+        let keep: std::collections::HashSet<String> = ["cm_kept_old", "cm_kept_fresh"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        sweep(dir.path(), &keep);
+        assert!(!snapshot_file(dir.path(), "cm_kept_old").exists());
+        assert!(snapshot_file(dir.path(), "cm_kept_fresh").exists());
+        assert!(!snapshot_file(dir.path(), "cm_orphan_old").exists());
+        assert!(snapshot_file(dir.path(), "cm_orphan_fresh").exists());
+        assert!(temporary.exists(), "in-progress temp survives the grace");
     }
 }

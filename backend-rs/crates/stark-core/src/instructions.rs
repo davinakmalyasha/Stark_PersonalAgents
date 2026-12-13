@@ -760,8 +760,10 @@ fn glob_walk(
         } else {
             path.strip_prefix(base).unwrap_or(&path).to_path_buf()
         };
-        let name = entry.file_name();
-        if set.is_match(&candidate) || (!absolute && set.is_match(Path::new(&name))) {
+        // Depth-accurate like upstream `glob` scans (`*` never crosses
+        // `/` with literal_separator): no bare-filename fallback, so
+        // `*.md` cannot match `docs/a.md` from the base directory.
+        if set.is_match(&candidate) {
             out.push(path);
         }
     }
@@ -1886,6 +1888,22 @@ mod tests {
         assert!(files[0].path.ends_with("a.md") && files[0].content == "A");
         assert!(files[1].path.ends_with("b.md") && files[1].content == "B");
         assert!(files[2].path.ends_with("note.md") && files[2].content == "N");
+
+        // Depth-accurate (upstream `glob` scan semantics): a bare
+        // `*.md` pattern matches only direct children of each searched
+        // ancestor, never `docs/a.md` from the root.
+        std::fs::write(root.join("top.md"), "T").unwrap();
+        let docs = vec![stark_config::document::ConfigEntry {
+            source: "test".to_string(),
+            value: serde_json::json!({"instructions": ["*.md"]}),
+        }];
+        let (files, unavailable) = configured_instruction_files(&docs, &nested, &root);
+        assert!(!unavailable);
+        let paths: Vec<&str> = files.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(paths.len(), 2, "{paths:?}");
+        assert!(files.iter().any(|file| file.path.ends_with("top.md")));
+        assert!(files.iter().any(|file| file.path.ends_with("note.md")));
+        assert!(!files.iter().any(|file| file.path.ends_with("a.md")));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

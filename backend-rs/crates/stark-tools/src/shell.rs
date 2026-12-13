@@ -273,7 +273,42 @@ impl ShellManager {
         self.registry().register(info);
     }
 
-    pub async fn create(self: &Arc<Self>, input: CreateShellInput) -> ShellResult<ShellRecord> {
+    /// Upstream shell `create.before` env-secret injection
+    /// (`tool/plugin/env-secret.ts`): resolved secrets for the
+    /// session's project land in the child environment, after the
+    /// caller's own env extras (secrets win on duplicate keys).
+    async fn env_secret_env(&self, session_id: Option<&str>) -> Vec<(String, String)> {
+        if !stark_config::flags::enabled("env_secrets") {
+            return Vec::new();
+        }
+        let Some(session_id) = session_id else {
+            return Vec::new();
+        };
+        let Ok(store) = stark_store::ChatStore::open(&self.harness_root).await else {
+            return Vec::new();
+        };
+        let project_id = store
+            .get_chat(session_id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|chat| {
+                chat.get("workspaceId")
+                    .or_else(|| chat.get("workspace_id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "ws-harness".to_string());
+        store
+            .env_secret_resolve(&project_id)
+            .await
+            .map(|resolved| resolved.into_iter().collect())
+            .unwrap_or_default()
+    }
+
+    pub async fn create(self: &Arc<Self>, mut input: CreateShellInput) -> ShellResult<ShellRecord> {
+        let secrets = self.env_secret_env(input.session_id.as_deref()).await;
+        input.env_extra.extend(secrets);
         if let Backend::Daemon(client) = &self.backend {
             let record = client.create(&input).await?;
             self.mirror_register_shell(&record);

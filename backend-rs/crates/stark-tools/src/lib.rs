@@ -54,6 +54,7 @@ pub use codemode::jobs::{
     notice_id as code_mode_notice_id, recover_notices as recover_code_mode_notices,
     recover_resumable_jobs as recover_resumable_code_mode_jobs,
 };
+pub use codemode::snapshots::sweep as sweep_code_mode_snapshots;
 pub use codemode::worker::suspend_code_mode_jobs;
 pub use codemode::worker::{WorkerManager, runtime_status as code_mode_runtime_status};
 pub use codemode::{
@@ -1551,22 +1552,10 @@ async fn dispatch_inner(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutc
     if name == "structured_output" {
         return ToolOutcome::err("structured_output must be called directly, not inside execute.");
     }
-    if !ctx.tool_allowed(name) {
-        ctx.audit_event(
-            "acl_denied",
-            name,
-            json!({"reason": "agent_tool_list", "scope": ctx.scope}),
-        );
-        return ToolOutcome::err_class(
-            ToolErrorClass::Blocked,
-            format!(
-                "[BLOCKED] Tool '{name}' is not enabled for this agent. Change the agent's tools config or continue without it."
-            ),
-        );
-    }
     // Removed tools answer with their replacement first: a legacy name is not
     // a scope problem, and telling the model to "use a listed tool" hides the
-    // exact rename it needs.
+    // exact rename it needs. This must precede the allowlist check, or
+    // allowlisted agents (which exclude legacy names) never see the hint.
     const LEGACY_REPLACEMENTS: &[(&str, &str)] = &[
         ("read_file", "read"),
         ("edit_file", "edit"),
@@ -1584,6 +1573,19 @@ async fn dispatch_inner(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutc
         return ToolOutcome::err_class(
             ToolErrorClass::Unknown,
             format!("[BLOCKED] Tool '{legacy}' was removed. Use '{replacement}' instead."),
+        );
+    }
+    if !ctx.tool_allowed(name) {
+        ctx.audit_event(
+            "acl_denied",
+            name,
+            json!({"reason": "agent_tool_list", "scope": ctx.scope}),
+        );
+        return ToolOutcome::err_class(
+            ToolErrorClass::Blocked,
+            format!(
+                "[BLOCKED] Tool '{name}' is not enabled for this agent. Change the agent's tools config or continue without it."
+            ),
         );
     }
     // Enforce the frozen scope contract at dispatch, not only when
@@ -1864,6 +1866,15 @@ mod tests {
             blocked.class.is_some(),
             "denials must be typed: {}",
             blocked.content
+        );
+        // Legacy names get the rename hint even when the agent's
+        // allowlist excludes them (hint precedes the allowlist check).
+        let legacy = dispatch("run_command", &json!({"command": "echo hi"}), &house).await;
+        assert!(legacy.is_error, "{}", legacy.content);
+        assert!(
+            legacy.content.contains("was removed. Use 'shell' instead"),
+            "{}",
+            legacy.content
         );
     }
 

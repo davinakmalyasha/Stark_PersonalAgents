@@ -328,7 +328,10 @@ fn merge_into(target: &mut Value, source: &Value) {
 
 /// The `experimental.*` flag layer (upstream flag resolver): the whole
 /// `experimental` object of the highest-priority document that sets
-/// one, as boolean entries (including `all_flags` when present).
+/// one, as boolean entries — except `all_flags`, which upstream
+/// resolves independently from the highest-priority document that
+/// sets it, so a global switch survives a higher document's own
+/// `experimental` block (flag/resolve.ts).
 /// Reads `experimental.<key>.model` from the highest-priority
 /// document that sets it (upstream `experimental.<kind>_generate`
 /// accepts `bool | { model }`; only the object form is retained
@@ -345,22 +348,56 @@ pub fn experimental_model(entries: &[ConfigEntry], key: &str) -> Option<String> 
     })
 }
 
+/// Reads `experimental.<key>` as an integer from the
+/// highest-priority document that sets it (upstream
+/// `Config.latest(entries, "experimental")?.<key>`; used for
+/// `subagent_depth`).
+pub fn experimental_i64(entries: &[ConfigEntry], key: &str) -> Option<i64> {
+    entries.iter().rev().find_map(|entry| {
+        let value = entry
+            .value
+            .get("experimental")
+            .and_then(|experimental| experimental.get(key))?;
+        value
+            .as_i64()
+            .or_else(|| value.as_u64().and_then(|n| i64::try_from(n).ok()))
+    })
+}
+
 pub fn experimental_flags(entries: &[ConfigEntry]) -> BTreeMap<String, bool> {
     let mut out = BTreeMap::new();
-    let Some(entry) = entries.iter().rev().find(|entry| {
+    if let Some(entry) = entries.iter().rev().find(|entry| {
         entry
             .value
             .get("experimental")
             .is_some_and(Value::is_object)
-    }) else {
-        return out;
-    };
-    if let Some(object) = entry.value.get("experimental").and_then(Value::as_object) {
+    }) && let Some(object) = entry.value.get("experimental").and_then(Value::as_object)
+    {
         for (key, value) in object {
             if let Some(flag) = value.as_bool() {
                 out.insert(key.clone(), flag);
             }
         }
+    }
+    // `all_flags` is looked up independently (upstream
+    // `findLast(... all_flags !== undefined)`): the highest document
+    // that sets it wins even when a higher document's `experimental`
+    // block says nothing about it. A non-boolean value counts as set
+    // (and not `true`), clearing any lower boolean.
+    out.remove("all_flags");
+    if let Some(entry) = entries.iter().rev().find(|entry| {
+        entry
+            .value
+            .get("experimental")
+            .and_then(|experimental| experimental.get("all_flags"))
+            .is_some()
+    }) && let Some(flag) = entry
+        .value
+        .get("experimental")
+        .and_then(|experimental| experimental.get("all_flags"))
+        .and_then(Value::as_bool)
+    {
+        out.insert("all_flags".to_string(), flag);
     }
     out
 }
@@ -443,12 +480,51 @@ mod tests {
         assert_eq!(merged["theme"]["fg"], json!("red"));
 
         // Highest document that sets `experimental` wins as a whole
-        // (upstream flag resolver), so the global all_flags does not
-        // leak into the project layer's map.
+        // (upstream flag resolver), but `all_flags` is resolved
+        // independently: the global switch survives the project
+        // layer's own block.
         let flags = experimental_flags(&entries);
         assert_eq!(flags.get("media_blob"), Some(&false));
         assert_eq!(flags.get("artifacts"), None);
+        assert_eq!(flags.get("all_flags"), Some(&true));
+    }
+
+    #[test]
+    fn all_flags_highest_defining_document_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let harness = dir.path().join("harness");
+        let config_dir = harness.join(".deep_agents").join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(
+            config_dir.join("opencode.jsonc"),
+            r#"{"experimental": {"all_flags": true}}"#,
+        )
+        .unwrap();
+        let workspace = harness.join("proj");
+        std::fs::create_dir_all(&workspace).unwrap();
+        // Higher document sets all_flags false: independent lookup
+        // picks it (false falls through in flag resolution).
+        std::fs::write(
+            workspace.join("opencode.jsonc"),
+            r#"{"experimental": {"all_flags": false, "media_blob": true}}"#,
+        )
+        .unwrap();
+        let entries = load_documents(&harness, Some(&workspace));
+        let flags = experimental_flags(&entries);
+        assert_eq!(flags.get("all_flags"), Some(&false));
+        assert_eq!(flags.get("media_blob"), Some(&true));
+
+        // A non-boolean all_flags counts as set (upstream `!== undefined`)
+        // and suppresses the lower document's true.
+        std::fs::write(
+            workspace.join("opencode.jsonc"),
+            r#"{"experimental": {"all_flags": "yes", "media_blob": true}}"#,
+        )
+        .unwrap();
+        let entries = load_documents(&harness, Some(&workspace));
+        let flags = experimental_flags(&entries);
         assert_eq!(flags.get("all_flags"), None);
+        assert_eq!(flags.get("media_blob"), Some(&true));
     }
 
     #[test]

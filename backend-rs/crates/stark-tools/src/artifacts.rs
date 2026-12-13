@@ -1,17 +1,17 @@
 //! Artifacts — a port of upstream `packages/core/src/artifact.ts`
-//! (local provider only) and `tool/plugin/artifact.ts`.
+//! (local + Console providers) and `tool/plugin/artifact.ts`.
 //!
 //! DIVERGES FROM vendor/opencode
 //! (packages/core/src/plugin/provider/opencode-artifacts.ts):
-//! - Only the built-in `local` provider exists (Console artifacts
-//!   land with the Console stack); capability/audience checks run
-//!   against it exactly like upstream (`static` + `local` only).
 //! - Directory publishing confines reads to the workspace (with a
 //!   broker approval prompt outside it) instead of upstream's
 //!   per-file permission assertions; symlink refusal and the
 //!   25 MiB/file + 100 MiB total caps are unchanged.
 //! - `artifact.updated` events are not published (no bus consumer;
 //!   tool descriptions render per call).
+//! - Console publishing requires an active Console credential
+//!   (device oauth or key); the slug mapping persists in the
+//!   artifact's manifest sidecar (`consoleSlug`).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -22,6 +22,7 @@ use stark_store::{ArtifactRecord, ChatStore};
 use crate::{ToolContext, ToolOutcome};
 
 pub const LOCAL_PROVIDER_ID: &str = "local";
+pub const CONSOLE_PROVIDER_ID: &str = "console";
 const PROJECT_ID: &str = "local";
 const MANIFEST_FILE: &str = "artifact.json";
 const MAX_FILE_BYTES: u64 = 25 * 1024 * 1024;
@@ -79,14 +80,26 @@ fn require_enabled() -> Result<(), ArtifactError> {
 }
 
 pub fn providers() -> Vec<Value> {
-    vec![json!({
+    let mut out = vec![json!({
         "id": LOCAL_PROVIDER_ID,
         "name": "Local",
         "capabilities": ["static"],
         "audiences": ["local"],
         "defaultAudience": "local",
         "default": true,
-    })]
+    })];
+    // The Console provider registers only while a Console credential
+    // could publish (upstream syncs it with the connection) — Stark
+    // advertises it unconditionally and refuses at publish time
+    // with upstream's not-connected text (documented divergence).
+    out.push(json!({
+        "id": CONSOLE_PROVIDER_ID,
+        "name": "OpenCode Console",
+        "capabilities": ["static"],
+        "audiences": ["private"],
+        "defaultAudience": "private",
+    }));
+    out
 }
 
 /// The create-tool description rendered from live providers
@@ -628,6 +641,16 @@ pub async fn create_artifact(
         .as_deref()
         .unwrap_or(LOCAL_PROVIDER_ID)
         .to_string();
+    if provider_id == CONSOLE_PROVIDER_ID {
+        return console_create(
+            store,
+            &CreateInput {
+                provider: Some(CONSOLE_PROVIDER_ID.to_string()),
+                ..input
+            },
+        )
+        .await;
+    }
     if provider_id != LOCAL_PROVIDER_ID {
         return Err(ArtifactError::ProviderNotFound(provider_id));
     }
@@ -669,6 +692,16 @@ pub async fn get_artifact(
 ) -> Result<Value, ArtifactError> {
     require_enabled()?;
     let record = require_record(store, id).await?;
+    if record.provider == CONSOLE_PROVIDER_ID {
+        let files = console_read(store, id).await?;
+        let (inlined, omitted) = inline_files(&files, &snapshot_entry(&record));
+        return Ok(json!({
+            "info": info_json(&record),
+            "files": inlined,
+            "omitted": omitted,
+            "source": "console",
+        }));
+    }
     if record.provider != LOCAL_PROVIDER_ID {
         return Err(ArtifactError::ProviderNotFound(record.provider.clone()));
     }
@@ -715,6 +748,43 @@ pub async fn update_artifact(
 ) -> Result<Value, ArtifactError> {
     require_enabled()?;
     let existing = require_record(store, id).await?;
+    if existing.provider == CONSOLE_PROVIDER_ID {
+        let title = input
+            .title
+            .clone()
+            .unwrap_or_else(|| existing.title.clone());
+        let files = normalize_files(&input.files)?;
+        let bundle = read_bundle(&files, input.entry.as_deref(), Some(&existing.entry))?;
+        if bundle.entry != "index.html" && bundle.entry != "index.md" {
+            return Err(ArtifactError::Provider(format!(
+                "OpenCode Console opens artifacts at index.html or index.md, not {}",
+                bundle.entry
+            )));
+        }
+        let updated = console_update(
+            store,
+            id,
+            &title,
+            &bundle.published,
+            &bundle.entry,
+            input
+                .session_id
+                .as_deref()
+                .or(existing.session_id.as_deref()),
+        )
+        .await?;
+        let mut record = existing.clone();
+        record.title = title;
+        record.entry = bundle.entry.clone();
+        record.manifest_json = bundle.manifest.to_string();
+        record.url = updated["url"].as_str().unwrap_or(&existing.url).to_string();
+        record.time_updated = now_ms();
+        store
+            .artifact_update(&record)
+            .await
+            .map_err(|e| ArtifactError::Provider(e.to_string()))?;
+        return Ok(info_json(&record));
+    }
     let title = match &input.title {
         Some(title) => {
             let trimmed = title.trim().to_string();
@@ -793,7 +863,15 @@ pub async fn remove_artifact(
     id: &str,
 ) -> Result<(), ArtifactError> {
     require_enabled()?;
-    let _existing = require_record(store, id).await?;
+    let existing = require_record(store, id).await?;
+    if existing.provider == CONSOLE_PROVIDER_ID {
+        console_delete(store, id).await?;
+        store
+            .artifact_delete(id)
+            .await
+            .map_err(|e| ArtifactError::Provider(e.to_string()))?;
+        return Ok(());
+    }
     let dir = item_dir(harness_root, id);
     let _ = std::fs::remove_dir_all(&dir);
     store
@@ -1257,6 +1335,125 @@ pub async fn artifact_delete(ctx: &ToolContext, args: &Value) -> ToolOutcome {
             .with_metadata(json!({"id": id, "deleted": true})),
         Err(error) => artifact_failure(&error),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Console provider (transport in stark-core::console_artifacts;
+// bundle/entry policy stays here with the local provider)
+
+/// Creates a Console artifact (upstream provider create): entry
+/// must be index.html/index.md, slug from title + id suffix.
+pub async fn console_create(
+    store: &ChatStore,
+    input: &CreateInput,
+) -> Result<Value, ArtifactError> {
+    let title = input.title.trim().to_string();
+    if title.is_empty() {
+        return Err(ArtifactError::invalid(
+            "Artifact title must not be empty",
+            "title",
+        ));
+    }
+    let files = normalize_files(&input.files)?;
+    let bundle = read_bundle(&files, input.entry.as_deref(), None)?;
+    if bundle.entry != "index.html" && bundle.entry != "index.md" {
+        return Err(ArtifactError::Provider(format!(
+            "OpenCode Console opens artifacts at index.html or index.md, not {}",
+            bundle.entry
+        )));
+    }
+    require_support(&bundle.needs, "private")?;
+    let destination = stark_store::console_artifacts::destination_workspace(store)
+        .await
+        .map_err(ArtifactError::Provider)?;
+    let id = new_id();
+    let slug = stark_store::console_artifacts::create_slug(&title, &id);
+    let url = stark_store::console_artifacts::publish(
+        store,
+        &slug,
+        &title,
+        &bundle.published,
+        false,
+        input.session_id.as_deref(),
+    )
+    .await
+    .map_err(ArtifactError::Provider)?;
+    stark_store::console_artifacts::slug_set(store, &id, &slug).await;
+    let now = now_ms();
+    let record = ArtifactRecord {
+        id: id.clone(),
+        project_id: PROJECT_ID.to_string(),
+        session_id: input.session_id.clone(),
+        directory: input.directory.clone(),
+        provider: CONSOLE_PROVIDER_ID.to_string(),
+        title,
+        entry: bundle.entry.clone(),
+        url,
+        visibility: Some("private".to_string()),
+        destination,
+        manifest_json: bundle.manifest.to_string(),
+        receipt: Some(slug),
+        time_created: now,
+        time_updated: now,
+    };
+    store
+        .artifact_create(&record)
+        .await
+        .map_err(|e| ArtifactError::Provider(e.to_string()))?;
+    Ok(info_json(&record))
+}
+
+pub async fn console_read(
+    store: &ChatStore,
+    id: &str,
+) -> Result<BTreeMap<String, Vec<u8>>, ArtifactError> {
+    let slug = stark_store::console_artifacts::slug_get(store, id)
+        .await
+        .ok_or_else(|| ArtifactError::Provider(format!("No OpenCode Console artifact for {id}")))?;
+    stark_store::console_artifacts::read_files(store, &slug)
+        .await
+        .map_err(ArtifactError::Provider)
+}
+
+pub async fn console_update(
+    store: &ChatStore,
+    id: &str,
+    title: &str,
+    files: &BTreeMap<String, Vec<u8>>,
+    entry: &str,
+    session_id: Option<&str>,
+) -> Result<Value, ArtifactError> {
+    let slug = stark_store::console_artifacts::slug_get(store, id)
+        .await
+        .ok_or_else(|| ArtifactError::Provider(format!("No OpenCode Console artifact for {id}")))?;
+    if entry != "index.html" && entry != "index.md" {
+        return Err(ArtifactError::Provider(format!(
+            "OpenCode Console opens artifacts at index.html or index.md, not {entry}"
+        )));
+    }
+    let url = stark_store::console_artifacts::publish(store, &slug, title, files, true, session_id)
+        .await
+        .map_err(ArtifactError::Provider)?;
+    Ok(json!({"url": url}))
+}
+
+pub async fn console_delete(store: &ChatStore, id: &str) -> Result<(), ArtifactError> {
+    let slug = stark_store::console_artifacts::slug_get(store, id)
+        .await
+        .ok_or_else(|| ArtifactError::Provider(format!("No OpenCode Console artifact for {id}")))?;
+    stark_store::console_artifacts::delete_artifact(store, &slug)
+        .await
+        .map_err(ArtifactError::Provider)?;
+    stark_store::console_artifacts::slug_remove(store, id).await;
+    Ok(())
+}
+
+pub fn slugify(title: &str) -> Option<String> {
+    stark_store::console_artifacts::slugify(title)
+}
+
+pub fn console_workspace_of(value: &Value) -> Result<String, String> {
+    stark_store::console_artifacts::workspace_of(value)
 }
 
 #[cfg(test)]

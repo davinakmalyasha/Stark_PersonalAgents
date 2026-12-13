@@ -573,9 +573,20 @@ path; 403 refusals notify once per reason. User prompts clear
 the streak; chat deletion forgets (72h marks) and cancels
 server-side. Divergences: single-process hub (no multi-Location
 refcount), WS acks also sent via HTTP `/ack`.
-Remaining Console application: Console artifacts and web search
-(documented divergence in `stark-core/src/console.rs` — no
-provider plugin host).
+Console artifacts provider (`console`): entry must be
+`index.html`/`index.md`; slug = slugified title (≤47, trimmed)
++ `-` + last 6 of the artifact id; publish flow = prepare
+(missing blobs only) → PUT blobs → PUT slug with title ≤200
+trimmed; read inlines texts and downloads blobs at the listing
+revision; delete tolerates 404. Refusals map upstream wordings
+(owner collision, no-artifact 404 GET, artifacts-off 404 writes,
+problem message or status). Destination =
+`console:<orgID>` / `console:key-<sha256(key)[..12]>` /
+`console:account-<id>` (+ host for non-default servers). Slug
+mapping persists in plugin KV (`opencode.artifacts`); updates
+republish the same slug with `replace`. Remaining Console
+application: web search (documented divergence in
+`stark-core/src/console.rs` — no provider plugin host).
 
 Connection attempts: `POST /api/integration/{id}/connect/oauth`
 begins an MCP OAuth attempt (10-minute lifetime; browser callback

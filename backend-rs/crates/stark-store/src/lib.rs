@@ -12,6 +12,8 @@ mod agents;
 mod artifacts;
 mod blob_store;
 mod canvas;
+pub mod console_access;
+pub mod console_artifacts;
 pub mod env_secrets;
 mod groups;
 mod inbox;

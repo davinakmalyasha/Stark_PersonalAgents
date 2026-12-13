@@ -608,6 +608,7 @@ async fn prepare_instructions(
         agent_name: display,
         agent_instructions,
         secrets: Vec::new(),
+        machines: Vec::new(),
     };
     let selection = crate::context::select(&ctx.store, &ctx.chat_id, input)
         .await
@@ -792,6 +793,10 @@ pub async fn preview_system_prompt(
             mcp,
             codemode,
             secrets: preview_secrets,
+            machines: match stark_store::env_secrets::cached_store(harness_root).await {
+                Ok(store) => crate::instructions::machine_entries(&store).await,
+                Err(_) => Vec::new(),
+            },
             codemode_agents_guide: if codemode_mode.agents {
                 Some(
                     if agent.can_spawn {

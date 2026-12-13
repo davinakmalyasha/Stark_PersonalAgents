@@ -24,11 +24,12 @@
 //! `stark-store::instructions`).
 //!
 //! DIVERGES FROM vendor/opencode (packages/core/src/session/context.ts):
-//! references and machines sources are not assembled here yet — Stark has
-//! no reference/machine concepts. The combined order in `context.rs`
-//! reserves their slots. Codemode sources (`core/codemode`,
-//! `core/codemode-agents`) are assembled by `context.rs` from
-//! `codemode_source`/`codemode_agents_source` below.
+//! the references source is not assembled here yet — Stark has no
+//! reference concept; its slot reads Removed. Machines
+//! (`core/machines/v2`) are assembled from the machine registry.
+//! Codemode sources (`core/codemode`, `core/codemode-agents`) are
+//! assembled by `context.rs` from `codemode_source`/
+//! `codemode_agents_source` below.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1751,8 +1752,159 @@ pub fn env_secrets_source(entries: Vec<(String, String)>) -> Vec<Source> {
     )]
 }
 
-/// An empty source list slot (machines/references until those concepts
-/// exist): reads Removed so an epoch that once held values narrates removal.
+const MACHINES_NEEDS_YOU: &str = "can't be used until someone acts on that machine or this server";
+
+/// Upstream `render` (machine/instructions.ts), verbatim.
+fn render_machines(entries: &[(String, String)]) -> String {
+    let usable: Vec<String> = entries
+        .iter()
+        .filter(|(_, availability)| availability == "usable")
+        .map(|(name, _)| name.clone())
+        .collect();
+    let blocked: Vec<String> = entries
+        .iter()
+        .filter(|(_, availability)| availability == "needs-you")
+        .map(|(name, _)| name.clone())
+        .collect();
+    let mut lines: Vec<String> = Vec::new();
+    if !usable.is_empty() {
+        lines.push(format!(
+            "Other machines are available: {}.",
+            usable.join(", ")
+        ));
+        lines.push(format!(
+            "Name one in a path, as in {}:/work/file, for the read, write, edit and patch tools, and as the shell tool's workdir to run a command there. Only these listed machines can be named in paths; use the shell tool (such as ssh) for any other host. A machine path is absolute or starts with ~/ for that machine's home. grep and glob cannot search another machine; run a search command there with the shell tool instead. A machine may be offline; the tool says so when it is.",
+            usable[0]
+        ));
+    }
+    if !blocked.is_empty() {
+        lines.push(format!(
+            "These machines {MACHINES_NEEDS_YOU}: {}.",
+            blocked.join(", ")
+        ));
+    }
+    lines.join("\n")
+}
+
+fn machine_entry_values(value: &Value) -> Vec<(String, String)> {
+    value
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    Some((
+                        item.get("name")?.as_str()?.to_string(),
+                        item.get("availability")?.as_str()?.to_string(),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Machines instruction source (upstream `core/machines/v2`): lists
+/// machines a tool path can name while the `machines` flag is on.
+/// `entries` are `(name, availability)` pre-sorted by name.
+pub fn machines_source(entries: Vec<(String, String)>) -> Vec<Source> {
+    let values: Vec<Value> = entries
+        .iter()
+        .map(|(name, availability)| serde_json::json!({"name": name, "availability": availability}))
+        .collect();
+    vec![Source::new(
+        "core/machines/v2",
+        move || {
+            if values.is_empty() {
+                Observed::Removed
+            } else {
+                Observed::Value(Value::Array(values.clone()))
+            }
+        },
+        |value| Some(render_machines(&machine_entry_values(value))),
+        |previous, current| {
+            let previous = machine_entry_values(previous);
+            let current = machine_entry_values(current);
+            let previous_usable = previous
+                .iter()
+                .filter(|(_, availability)| availability == "usable")
+                .count();
+            let current_usable = current
+                .iter()
+                .filter(|(_, availability)| availability == "usable")
+                .count();
+            if previous_usable == 0 && current_usable > 0 {
+                // First usable machine restates the whole list.
+                return Some(format!(
+                    "The available machines have changed. This list supersedes the previous available machines list.\n{}",
+                    render_machines(&current)
+                ));
+            }
+            Some(list_update(
+                &previous,
+                &current,
+                |(name, _)| name.clone(),
+                |before, after| before.1 != after.1,
+                |items| {
+                    items
+                        .iter()
+                        .map(|(name, availability)| {
+                            if availability == "usable" {
+                                name.clone()
+                            } else {
+                                format!("{name} ({MACHINES_NEEDS_YOU})")
+                            }
+                        })
+                        .collect()
+                },
+                render_machines,
+                "The available machines have changed. This list supersedes the previous available machines list.",
+                "New machines are available in addition to those previously listed:",
+                "The following machines have changed. Each entry replaces the previously listed machine with the same name:",
+                |names| {
+                    format!(
+                        "The following machines are no longer available and must not be used: {}.",
+                        names.join(", ")
+                    )
+                },
+            ))
+        },
+        |_| {
+            Some(
+                "Other machines are no longer available. Do not use any previously listed machine."
+                    .to_string(),
+            )
+        },
+    )]
+}
+
+/// Computes `core/machines/v2` entries from the machine registry:
+/// unpaired/incompatible → `needs-you`, everything else `usable`,
+/// name-sorted (upstream `machines.list()` mapping).
+pub async fn machine_entries(store: &stark_store::ChatStore) -> Vec<(String, String)> {
+    if !stark_config::flags::enabled("machines") {
+        return Vec::new();
+    }
+    let Ok(records) = store.machine_list().await else {
+        return Vec::new();
+    };
+    let mut entries: Vec<(String, String)> = records
+        .iter()
+        .map(|record| {
+            let paired = !record.paired_keys().is_empty() || record.paired_key.is_some();
+            let availability = if !paired || record.incompatible_json.is_some() {
+                "needs-you"
+            } else {
+                "usable"
+            };
+            (record.name.clone(), availability.to_string())
+        })
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries
+}
+
+/// An empty source list slot (references until that concept exists):
+/// reads Removed so an epoch that once held values narrates removal.
 pub fn empty_source(key: &str) -> Vec<Source> {
     vec![Source::new(
         key.to_string(),
@@ -1761,6 +1913,47 @@ pub fn empty_source(key: &str) -> Vec<Source> {
         |_, _| None,
         |_| None,
     )]
+}
+
+#[cfg(test)]
+mod machines_source_tests {
+    use super::*;
+
+    #[test]
+    fn render_machines_verbatim_lines() {
+        let entries = vec![
+            ("gpu".to_string(), "usable".to_string()),
+            ("old".to_string(), "needs-you".to_string()),
+        ];
+        let text = render_machines(&entries);
+        assert!(text.starts_with("Other machines are available: gpu.\nName one in a path, as in gpu:/work/file,"));
+        assert!(text.contains("These machines can't be used until someone acts on that machine or this server: old."));
+    }
+
+    #[test]
+    fn machines_source_key_and_delta_texts() {
+        let source = machines_source(vec![("gpu".into(), "usable".into())]);
+        assert_eq!(source[0].key, "core/machines/v2");
+        let initial = source[0]
+            .render_initial(&serde_json::json!([{"name":"gpu","availability":"usable"}]))
+            .unwrap();
+        assert!(initial.contains("Other machines are available: gpu."));
+        // First usable restates the whole list.
+        let changed = source[0]
+            .render_changed(
+                &serde_json::json!([{"name":"gpu","availability":"needs-you"}]),
+                &serde_json::json!([{"name":"gpu","availability":"usable"}]),
+            )
+            .unwrap();
+        assert!(changed.starts_with("The available machines have changed. This list supersedes"));
+        let removed = source[0]
+            .render_removed(&serde_json::json!([{"name":"gpu","availability":"usable"}]))
+            .unwrap();
+        assert_eq!(
+            removed,
+            "Other machines are no longer available. Do not use any previously listed machine."
+        );
+    }
 }
 
 #[cfg(test)]

@@ -228,6 +228,7 @@ async fn prepare(
             agent_name,
             agent_instructions,
             secrets: Vec::new(),
+            machines: Vec::new(),
         },
         entry_rows,
         has_stored,

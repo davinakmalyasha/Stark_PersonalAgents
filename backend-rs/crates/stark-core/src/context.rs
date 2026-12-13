@@ -49,6 +49,10 @@ pub struct SelectInput<'a> {
     /// session's project (flag-gated); direct `assemble` callers pass
     /// their own snapshot (empty = Removed).
     pub secrets: Vec<(String, String)>,
+    /// `(name, availability)` machine entries for the
+    /// `core/machines/v2` source. `select()` recomputes from the
+    /// registry (flag-gated); direct callers pass a snapshot.
+    pub machines: Vec<(String, String)>,
 }
 
 pub struct Selection {
@@ -82,6 +86,9 @@ pub async fn select(
             .await
             .map_err(|error| error.to_string())?;
     }
+    // Machine entries (upstream `machineInstructions.load()`): the
+    // registry is the source of truth; flag-gated inside.
+    input.machines = crate::instructions::machine_entries(store).await;
     let state = store
         .instruction_state(session_id)
         .await
@@ -121,7 +128,7 @@ pub fn assemble(
         } else {
             empty_source("core/reference-guidance")
         },
-        empty_source("core/machines/v2"),
+        crate::instructions::machines_source(input.machines),
         skill_guidance_source(input.skills),
         discovery_source(input.harness_root, input.workspace, true),
         builtins_source(input.harness_root, input.workspace, input.cwd),
@@ -448,6 +455,7 @@ mod tests {
                 agent_name: "Developer".to_string(),
                 agent_instructions: Some("Write code.".to_string()),
                 secrets: Vec::new(),
+                machines: Vec::new(),
             },
         )
         .await

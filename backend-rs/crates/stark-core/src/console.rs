@@ -1,0 +1,1051 @@
+//! OpenCode Console sign-in + usage limits — ports of upstream
+//! `packages/core/src/plugin/provider/opencode.ts` (device OAuth
+//! method + refresh + remote-config classification),
+//! `packages/core/src/console-access.ts` (server/headers), and
+//! `packages/core/src/usage-limits.ts` (budgets + Go allowance).
+//! (MIT, OpenCode authors.)
+//!
+//! DIVERGES FROM vendor/opencode
+//! (packages/core/src/plugin/provider/opencode.ts): there is no
+//! provider plugin host, so the Console remote config
+//! (`/api/v2/config` provider/policy merge, instructions/skills
+//! lists, watches/artifacts sync, web search) is NOT applied here —
+//! only the sign-in lifecycle, credential metadata/refresh, config
+//! transport classification, and usage limits. The fetch itself is
+//! provided (`fetch_remote_config`) for the Console stack slice.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use stark_store::{ChatStore, CredentialRecord};
+
+/// Upstream `ConsoleAccess.defaultServer`.
+pub const DEFAULT_SERVER: &str = "https://opencode.ai/console";
+/// Upstream integration id for the Console provider sign-in.
+pub const INTEGRATION_ID: &str = "opencode";
+/// Upstream device method id (`Integration.MethodID.make("device")`).
+pub const DEVICE_METHOD_ID: &str = "device";
+/// Upstream `clientID`.
+const CLIENT_ID: &str = "opencode-cli";
+/// High-water mark of the user agent is upstream's App.useragent; Stark
+/// stamps its own (Console reads UA to identify the client).
+const USER_AGENT: &str = concat!("Stark/", env!("CARGO_PKG_VERSION"));
+
+fn http() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .user_agent(USER_AGENT)
+        // Upstream `follow`: at most 5 redirects (we use reqwest's
+        // bounded policy; credential-header stripping on cross-origin
+        // hops is reqwest's default behavior).
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .build()
+        .map_err(|error| error.to_string())
+}
+
+/// Upstream `ConsoleAccess.server`: the credential's metadata server,
+/// with the retired `console.opencode.ai` host rewritten onto the
+/// default server path-for-path.
+pub fn console_server(value: &Value) -> String {
+    let raw = value
+        .get("metadata")
+        .and_then(|metadata| metadata.get("server"))
+        .and_then(Value::as_str)
+        .filter(|server| !server.trim().is_empty())
+        .unwrap_or(DEFAULT_SERVER);
+    if let Some(rest) = raw.strip_prefix("https://console.opencode.ai") {
+        format!("{DEFAULT_SERVER}{rest}")
+    } else {
+        raw.to_string()
+    }
+}
+
+/// Upstream `normalizeServer`: parse, require http(s), strip trailing
+/// path slashes. Stark form: `Invalid OpenCode server URL: <input>`.
+pub fn normalize_server(input: &str) -> Result<String, String> {
+    let url =
+        reqwest::Url::parse(input).map_err(|_| format!("Invalid OpenCode server URL: {input}"))?;
+    if url.scheme() != "http" && url.scheme() != "https" {
+        return Err(format!("Invalid OpenCode server URL: {input}"));
+    }
+    let mut out = format!("{}://{}", url.scheme(), url.host_str().unwrap_or_default());
+    if let Some(port) = url.port() {
+        out.push_str(&format!(":{port}"));
+    }
+    out.push_str(url.path().trim_end_matches('/'));
+    Ok(out)
+}
+
+/// Upstream `ConsoleAccess.headers`: bearer (access for oauth, key for
+/// key credentials) plus `x-org-id` when metadata names an org.
+pub fn console_headers(value: &Value) -> Vec<(String, String)> {
+    let token = if value.get("type").and_then(Value::as_str) == Some("oauth") {
+        value
+            .get("access")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    } else {
+        value
+            .get("key")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let mut headers = vec![("authorization".to_string(), format!("Bearer {token}"))];
+    if let Some(org) = value
+        .get("metadata")
+        .and_then(|metadata| metadata.get("orgID"))
+        .and_then(Value::as_str)
+    {
+        headers.push(("x-org-id".to_string(), org.to_string()));
+    }
+    headers
+}
+
+fn origin_of(server: &str) -> String {
+    reqwest::Url::parse(server)
+        .map(|url| {
+            let mut out = format!("{}://{}", url.scheme(), url.host_str().unwrap_or_default());
+            if let Some(port) = url.port() {
+                out.push_str(&format!(":{port}"));
+            }
+            out
+        })
+        .unwrap_or_else(|_| server.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Registration
+
+/// The `opencode` integration info (upstream `OpencodePlugin`
+/// transform: name "OpenCode", device oauth method with hidden server
+/// form, service-account key method).
+pub fn opencode_integration_info() -> Value {
+    json!({
+        "id": INTEGRATION_ID,
+        "name": "OpenCode",
+        "metadata": {"source": "console"},
+        "methods": [
+            {
+                "id": DEVICE_METHOD_ID,
+                "type": "oauth",
+                "label": "OpenCode account",
+                "form": [
+                    {
+                        "key": "server",
+                        "type": "string",
+                        "format": "uri",
+                        "hidden": true,
+                        "default": DEFAULT_SERVER,
+                    }
+                ],
+            },
+            {"type": "key", "label": "API key (service account)"},
+        ],
+        "connections": [],
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Device OAuth flow
+
+async fn post_json(
+    client: &reqwest::Client,
+    url: &str,
+    body: &Value,
+) -> Result<(reqwest::StatusCode, Value), String> {
+    let response = client
+        .post(url)
+        .header("accept", "application/json")
+        .json(body)
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    let status = response.status();
+    let value = response.json::<Value>().await.unwrap_or(Value::Null);
+    Ok((status, value))
+}
+
+async fn get_bearer(client: &reqwest::Client, url: &str, token: &str) -> Result<Value, String> {
+    let response = client
+        .get(url)
+        .header("accept", "application/json")
+        .header("authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("GET {url} failed with {}", response.status()));
+    }
+    response
+        .json::<Value>()
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// Upstream `credential()` identity resolution: user + orgs fetched
+/// with the fresh access token; org = token's org_id match, else the
+/// first org sorted by (name, id).
+async fn resolve_identity(
+    client: &reqwest::Client,
+    server: &str,
+    token: &Value,
+) -> Result<Value, String> {
+    let access = token
+        .get("access_token")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let user_url = format!("{server}/api/user");
+    let orgs_url = format!("{server}/api/orgs");
+    let (user, orgs) = tokio::try_join!(
+        get_bearer(client, &user_url, &access),
+        get_bearer(client, &orgs_url, &access),
+    )?;
+    let org_id = token.get("org_id").and_then(Value::as_str);
+    let org_list = orgs.as_array().cloned().unwrap_or_default();
+    let org = match org_id {
+        Some(wanted) => org_list
+            .iter()
+            .find(|org| org.get("id").and_then(Value::as_str) == Some(wanted))
+            .cloned()
+            .ok_or_else(|| format!("OpenCode organization not found: {wanted}"))?,
+        None => {
+            let mut sorted = org_list.clone();
+            sorted.sort_by(|a, b| {
+                let an = a.get("name").and_then(Value::as_str).unwrap_or("");
+                let bn = b.get("name").and_then(Value::as_str).unwrap_or("");
+                an.cmp(bn).then_with(|| {
+                    a.get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .cmp(b.get("id").and_then(Value::as_str).unwrap_or(""))
+                })
+            });
+            sorted.into_iter().next().unwrap_or(Value::Null)
+        }
+    };
+    let expires = chrono::Utc::now().timestamp_millis()
+        + token.get("expires_in").and_then(Value::as_i64).unwrap_or(0) * 1000;
+    let mut metadata = json!({
+        "server": server,
+        "accountID": user.get("id").and_then(Value::as_str).unwrap_or_default(),
+        "email": user.get("email").and_then(Value::as_str).unwrap_or_default(),
+    });
+    if let Some(id) = org.get("id").and_then(Value::as_str) {
+        metadata["orgID"] = json!(id);
+    }
+    if let Some(name) = org.get("name").and_then(Value::as_str) {
+        metadata["orgName"] = json!(name);
+    }
+    Ok(json!({
+        "type": "oauth",
+        "methodID": DEVICE_METHOD_ID,
+        "access": access,
+        "refresh": token.get("refresh_token").and_then(Value::as_str).unwrap_or_default(),
+        "expires": expires,
+        "metadata": metadata,
+    }))
+}
+
+/// Device authorization started (upstream `oauth().authorize` result).
+pub struct DeviceBegin {
+    pub server: String,
+    pub device_code: String,
+    pub user_code: String,
+    pub verification_url: String,
+    pub interval_secs: i64,
+    pub expires_secs: i64,
+}
+
+async fn begin_device(client: &reqwest::Client, server: &str) -> Result<DeviceBegin, String> {
+    let (status, device) = post_json(
+        client,
+        &format!("{server}/auth/device/code"),
+        &json!({"client_id": CLIENT_ID, "supports_org_scope": true}),
+    )
+    .await?;
+    if !status.is_success() {
+        return Err(format!("device authorization request failed with {status}"));
+    }
+    let uri_complete = device
+        .get("verification_uri_complete")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let base = reqwest::Url::parse(&format!("{server}/")).map_err(|error| error.to_string())?;
+    let verification = base
+        .join(uri_complete)
+        .map_err(|_| "Invalid device verification URL: expected HTTP(S)".to_string())?;
+    if verification.scheme() != "http" && verification.scheme() != "https" {
+        return Err("Invalid device verification URL: expected HTTP(S)".to_string());
+    }
+    Ok(DeviceBegin {
+        server: server.to_string(),
+        device_code: device
+            .get("device_code")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        user_code: device
+            .get("user_code")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        verification_url: verification.to_string(),
+        interval_secs: device
+            .get("interval")
+            .and_then(Value::as_i64)
+            .unwrap_or(5)
+            .max(1),
+        expires_secs: device
+            .get("expires_in")
+            .and_then(Value::as_i64)
+            .unwrap_or(600),
+    })
+}
+
+/// Upstream `poll`: sleep `wait`, exchange the device code; pending
+/// loops, slow_down adds 5s, anything else that isn't a token fails
+/// with `Device authorization failed: <error>`. `sleep`/`cancel` are
+/// injected so tests (and attempt cancellation) drive the loop.
+async fn poll_credential<F, Fut>(
+    client: &reqwest::Client,
+    server: &str,
+    device_code: &str,
+    initial_wait: Duration,
+    mut sleep: F,
+) -> Result<Value, String>
+where
+    F: FnMut(Duration) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let mut wait = initial_wait;
+    loop {
+        sleep(wait).await?;
+        let (_, result) = post_json(
+            client,
+            &format!("{server}/auth/device/token"),
+            &json!({
+                "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+                "device_code": device_code,
+                "client_id": CLIENT_ID,
+            }),
+        )
+        .await?;
+        if result.get("access_token").is_some() {
+            return resolve_identity(client, server, &result).await;
+        }
+        match result.get("error").and_then(Value::as_str) {
+            Some("authorization_pending") => {}
+            Some("slow_down") => wait += Duration::from_secs(5),
+            Some(other) => return Err(format!("Device authorization failed: {other}")),
+            None => return Err("Device authorization failed: unknown error".to_string()),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Device attempts (upstream Integration.Attempt surface, auto mode)
+
+#[derive(Clone, Debug)]
+enum DeviceAttemptState {
+    Pending,
+    Complete,
+    Failed(String),
+    Expired,
+}
+
+struct DeviceAttempt {
+    state: DeviceAttemptState,
+    created_ms: i64,
+    expires_ms: i64,
+    abort: Option<tokio::task::AbortHandle>,
+}
+
+fn device_attempts()
+-> &'static std::sync::Mutex<BTreeMap<String, Arc<std::sync::Mutex<DeviceAttempt>>>> {
+    static ATTEMPTS: std::sync::OnceLock<
+        std::sync::Mutex<BTreeMap<String, Arc<std::sync::Mutex<DeviceAttempt>>>>,
+    > = std::sync::OnceLock::new();
+    ATTEMPTS.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
+}
+
+fn new_attempt_id() -> String {
+    let now = chrono::Utc::now().timestamp_millis();
+    let rand: u64 = uuid::Uuid::new_v4().as_u128() as u64;
+    format!("con_{now:x}{rand:06x}")
+}
+
+fn attempt_time(created_ms: i64, expires_ms: i64) -> Value {
+    json!({"created": created_ms, "expires": expires_ms})
+}
+
+/// Normalized server for a connect answer (upstream authorize reads
+/// `answer.server ?? defaultServer`, then `normalizeServer`).
+fn answer_server(answer: Option<&Value>) -> Result<String, String> {
+    let raw = answer
+        .and_then(|answer| {
+            answer
+                .get("server")
+                .and_then(Value::as_str)
+                .filter(|server| !server.trim().is_empty())
+        })
+        .unwrap_or(DEFAULT_SERVER);
+    normalize_server(raw).map_err(|_| format!("Invalid OpenCode server URL: {raw}"))
+}
+
+/// Begins a Console device sign-in attempt: posts the device code
+/// request and spawns the poll loop, which stores the oauth
+/// credential (`methodID: device`) on success. Returns the upstream
+/// `Integration.Attempt` shape (auto mode; no paste for device flow).
+pub async fn begin_device_attempt(
+    store: &ChatStore,
+    answer: Option<&Value>,
+    label: Option<String>,
+) -> Result<Value, String> {
+    let server = answer_server(answer)?;
+    let client = http()?;
+    let begin = begin_device(&client, &server).await?;
+    let now = chrono::Utc::now().timestamp_millis();
+    let expires = now + begin.expires_secs.max(60) * 1000;
+    let attempt_id = new_attempt_id();
+    let entry = Arc::new(std::sync::Mutex::new(DeviceAttempt {
+        state: DeviceAttemptState::Pending,
+        created_ms: now,
+        expires_ms: expires,
+        abort: None,
+    }));
+    device_attempts()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(attempt_id.clone(), entry.clone());
+    let store = store.clone();
+    let flow_server = begin.server.clone();
+    let flow_code = begin.device_code.clone();
+    let entry_task = entry.clone();
+    let abort = tokio::spawn(async move {
+        let client = match http() {
+            Ok(client) => client,
+            Err(error) => {
+                settle(&entry_task, DeviceAttemptState::Failed(error));
+                return;
+            }
+        };
+        let interval = Duration::from_secs(begin.interval_secs.max(1) as u64);
+        let result = poll_credential(
+            &client,
+            &flow_server,
+            &flow_code,
+            interval,
+            |wait| async move {
+                tokio::time::sleep(wait).await;
+                Ok::<(), String>(())
+            },
+        )
+        .await;
+        match result {
+            Ok(credential) => {
+                let label = label.unwrap_or_else(|| {
+                    credential
+                        .get("metadata")
+                        .and_then(|metadata| metadata.get("orgName"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| "OpenCode account".to_string())
+                });
+                let id = crate::integrations::new_credential_id();
+                match store
+                    .credential_create(&id, INTEGRATION_ID, &label, &credential, true)
+                    .await
+                {
+                    Ok(()) => settle(&entry_task, DeviceAttemptState::Complete),
+                    Err(error) => {
+                        settle(&entry_task, DeviceAttemptState::Failed(error.to_string()))
+                    }
+                }
+            }
+            Err(error) => settle(&entry_task, DeviceAttemptState::Failed(error)),
+        }
+    });
+    if let Ok(mut guard) = entry.lock() {
+        guard.abort = Some(abort.abort_handle());
+    }
+    Ok(json!({
+        "attemptID": attempt_id,
+        "url": begin.verification_url,
+        "instructions": format!("Enter code: {}", begin.user_code),
+        "mode": "auto",
+        "time": attempt_time(now, expires),
+    }))
+}
+
+fn settle(entry: &Arc<std::sync::Mutex<DeviceAttempt>>, state: DeviceAttemptState) {
+    if let Ok(mut guard) = entry.lock()
+        && matches!(guard.state, DeviceAttemptState::Pending)
+    {
+        guard.state = state;
+    }
+}
+
+fn device_attempt_entry(attempt_id: &str) -> Option<Arc<std::sync::Mutex<DeviceAttempt>>> {
+    device_attempts()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(attempt_id)
+        .cloned()
+}
+
+/// Current device attempt status (`Integration.AttemptStatus`).
+pub fn device_attempt_status(attempt_id: &str) -> Option<Value> {
+    let entry = device_attempt_entry(attempt_id)?;
+    let mut guard = entry.lock().unwrap_or_else(|p| p.into_inner());
+    let now = chrono::Utc::now().timestamp_millis();
+    if matches!(guard.state, DeviceAttemptState::Pending) && now > guard.expires_ms {
+        guard.state = DeviceAttemptState::Expired;
+        if let Some(abort) = &guard.abort {
+            abort.abort();
+        }
+    }
+    let time = attempt_time(guard.created_ms, guard.expires_ms);
+    Some(match &guard.state {
+        DeviceAttemptState::Pending => json!({"status": "pending", "time": time}),
+        DeviceAttemptState::Complete => json!({"status": "complete", "time": time}),
+        DeviceAttemptState::Failed(message) => {
+            json!({"status": "failed", "message": message, "time": time})
+        }
+        DeviceAttemptState::Expired => json!({"status": "expired", "time": time}),
+    })
+}
+
+pub fn cancel_device_attempt(attempt_id: &str) -> bool {
+    let Some(entry) = device_attempt_entry(attempt_id) else {
+        return false;
+    };
+    if let Ok(guard) = entry.lock()
+        && let Some(abort) = &guard.abort
+    {
+        abort.abort();
+    }
+    device_attempts()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(attempt_id);
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Refresh
+
+/// Upstream `oauth().refresh`: exchange the refresh token, persist
+/// the rotated credential in place. `invalid_grant` → signed out.
+pub async fn refresh_console_credential(
+    store: &ChatStore,
+    record: &CredentialRecord,
+) -> Result<Value, String> {
+    let refresh = record
+        .value
+        .get("refresh")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let server = console_server(&record.value);
+    let client = http()?;
+    let (status, body) = post_json(
+        &client,
+        &format!("{server}/auth/device/token"),
+        &json!({
+            "grant_type": "refresh_token",
+            "refresh_token": refresh,
+            "client_id": CLIENT_ID,
+        }),
+    )
+    .await?;
+    if status.as_u16() == 400 && body.get("error").and_then(Value::as_str) == Some("invalid_grant")
+    {
+        return Err("Reconnect OpenCode Console to continue.".to_string());
+    }
+    if !status.is_success() {
+        return Err(format!("token refresh failed with {status}"));
+    }
+    let access = body
+        .get("access_token")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let new_refresh = body
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let expires = chrono::Utc::now().timestamp_millis()
+        + body.get("expires_in").and_then(Value::as_i64).unwrap_or(0) * 1000;
+    let mut next = record.value.clone();
+    next["access"] = json!(access);
+    next["refresh"] = json!(new_refresh);
+    next["expires"] = json!(expires);
+    if let Some(org_id) = body.get("org_id").and_then(Value::as_str) {
+        let existing_org = record
+            .value
+            .get("metadata")
+            .and_then(|metadata| metadata.get("orgID"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let org_name = if existing_org == org_id {
+            record
+                .value
+                .get("metadata")
+                .and_then(|metadata| metadata.get("orgName"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| org_id.to_string())
+        } else {
+            org_id.to_string()
+        };
+        if let Some(metadata) = next.get_mut("metadata").and_then(Value::as_object_mut) {
+            metadata.insert("orgID".to_string(), json!(org_id));
+            metadata.insert("orgName".to_string(), json!(org_name));
+        }
+    }
+    store
+        .credential_update_value(&record.id, &next)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(next)
+}
+
+// ---------------------------------------------------------------------------
+// Remote config classification (transport half of fetchConfig)
+
+/// Classified `GET /api/v2/config` outcome (upstream `fetchConfig`):
+/// config document plus the three capability header flags.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RemoteConfig {
+    pub document: Option<Value>,
+    pub watches: bool,
+    pub lists: bool,
+    pub artifacts: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RemoteConfigError {
+    /// SSO required; carries the organization name for the message.
+    SsoRequired { organization: Option<String> },
+    /// Session revoked/expired; only a new device login recovers.
+    SignedOut,
+    /// Anything else (transient).
+    Other(String),
+}
+
+impl std::fmt::Display for RemoteConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RemoteConfigError::SsoRequired { organization } => write!(
+                f,
+                "Sign in with SSO again to use {}",
+                organization
+                    .as_deref()
+                    .unwrap_or("your OpenCode Console organization")
+            ),
+            RemoteConfigError::SignedOut => {
+                write!(f, "Reconnect OpenCode Console to continue.")
+            }
+            RemoteConfigError::Other(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+async fn console_get(
+    client: &reqwest::Client,
+    value: &Value,
+    path: &str,
+) -> Result<(reqwest::StatusCode, Vec<(String, String)>, Value), RemoteConfigError> {
+    let server = console_server(value);
+    let mut request = client
+        .get(format!("{server}{path}"))
+        .header("accept", "application/json");
+    for (name, header_value) in console_headers(value) {
+        request = request.header(name, header_value);
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|error| RemoteConfigError::Other(error.to_string()))?;
+    let status = response.status();
+    let headers: Vec<(String, String)> = response
+        .headers()
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_ascii_lowercase(),
+                value.to_str().unwrap_or_default().to_string(),
+            )
+        })
+        .collect();
+    let body = response.json::<Value>().await.unwrap_or(Value::Null);
+    Ok((status, headers, body))
+}
+
+fn header_present(headers: &[(String, String)], name: &str) -> bool {
+    headers.iter().any(|(key, _)| key == name)
+}
+
+fn sso_url(server: &str, connection_id: &str) -> Result<String, RemoteConfigError> {
+    let base = normalize_server(server).map_err(RemoteConfigError::Other)?;
+    let origin = origin_of(&base);
+    let path = base[origin.len()..].trim_end_matches('/');
+    Ok(format!(
+        "{base}/auth/sso/{}/start?redirectTo={}",
+        percent_encode(connection_id),
+        percent_encode(&format!("{path}/"))
+    ))
+}
+
+fn percent_encode(text: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::new();
+    for byte in text.bytes() {
+        let ch = byte as char;
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '~') {
+            out.push(ch);
+        } else {
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 15) as usize] as char);
+        }
+    }
+    out
+}
+
+fn organization_name(value: &Value) -> Option<String> {
+    value
+        .get("metadata")
+        .and_then(|metadata| metadata.get("orgName"))
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+}
+
+/// Fetches and classifies the Console remote config (upstream
+/// `fetchConfig`): 404 → no document; 401 + `Unauthorized` → signed
+/// out; 403 + SSO body → SSO-required with URL; header flags for
+/// watches/lists/artifacts. 5s timeout like upstream.
+pub async fn fetch_remote_config(value: &Value) -> Result<RemoteConfig, RemoteConfigError> {
+    let client = http().map_err(RemoteConfigError::Other)?;
+    let work = async {
+        let (status, headers, body) = console_get(&client, value, "/api/v2/config").await?;
+        if status.as_u16() == 404 {
+            return Ok(RemoteConfig {
+                document: None,
+                watches: header_present(&headers, "x-opencode-event-watches"),
+                lists: header_present(&headers, "x-opencode-instructions-skills"),
+                artifacts: header_present(&headers, "x-opencode-artifacts"),
+            });
+        }
+        if status.as_u16() == 401
+            && body.get("_tag").and_then(Value::as_str) == Some("Unauthorized")
+        {
+            return Err(RemoteConfigError::SignedOut);
+        }
+        if status.as_u16() == 403
+            && body.get("_tag").and_then(Value::as_str) == Some("SsoRequired")
+            && let Some(connection_id) = body.get("connectionId").and_then(Value::as_str)
+        {
+            let server = console_server(value);
+            let _ = sso_url(&server, connection_id)?;
+            return Err(RemoteConfigError::SsoRequired {
+                organization: organization_name(value),
+            });
+        }
+        if !status.is_success() {
+            return Err(RemoteConfigError::Other(format!(
+                "Console config request failed with {status}"
+            )));
+        }
+        Ok(RemoteConfig {
+            document: Some(body),
+            watches: header_present(&headers, "x-opencode-event-watches"),
+            lists: header_present(&headers, "x-opencode-instructions-skills"),
+            artifacts: header_present(&headers, "x-opencode-artifacts"),
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(5), work)
+        .await
+        .map_err(|_| RemoteConfigError::Other("Console config request timed out".to_string()))?
+}
+
+// ---------------------------------------------------------------------------
+// Usage limits (upstream UsageLimits.get)
+
+fn rfc3339_to_ms(value: &Value) -> Option<i64> {
+    let text = value.as_str()?;
+    chrono::DateTime::parse_from_rfc3339(text)
+        .ok()
+        .map(|parsed| parsed.timestamp_millis())
+}
+
+fn meter(value: &Value) -> Value {
+    json!({
+        "percent": value.get("percent").and_then(Value::as_f64).unwrap_or(0.0),
+        "limited": value.get("status").and_then(Value::as_str) == Some("rate-limited"),
+        "resetsAt": rfc3339_to_ms(value.get("resetsAt").unwrap_or(&Value::Null)).unwrap_or(0),
+    })
+}
+
+async fn read_budgets(client: &reqwest::Client, value: &Value) -> Result<Vec<Value>, String> {
+    let server = console_server(value);
+    let (status, _, body) = console_get(client, value, "/api/policies/current-budgets")
+        .await
+        .map_err(|error| error.to_string())?;
+    if status.as_u16() == 403 {
+        return Ok(Vec::new());
+    }
+    if !status.is_success() {
+        return Err(format!("Console budgets request failed with {status}"));
+    }
+    let _ = &server;
+    let budgets = body.as_array().cloned().unwrap_or_default();
+    Ok(budgets
+        .iter()
+        .map(|budget| {
+            let mut out = json!({
+                "id": budget.get("ruleID").and_then(Value::as_str).unwrap_or_default(),
+                "limit": budget.get("limitDollars").and_then(Value::as_f64).unwrap_or(0.0),
+                "spent": budget.get("spentDollars").and_then(Value::as_f64).unwrap_or(0.0),
+                "scope": budget.get("scope").and_then(Value::as_str).unwrap_or_default(),
+                "per": budget.get("per").and_then(Value::as_str).unwrap_or_default(),
+                "coverage": budget.get("coverage").and_then(Value::as_str).unwrap_or_default(),
+                "models": (budget.get("models").and_then(Value::as_array).cloned().unwrap_or_default())
+                    .iter()
+                    .map(|model| {
+                        let mut entry = json!({
+                            "providerID": model.get("providerID").and_then(Value::as_str).unwrap_or_default(),
+                            "modelID": model.get("modelID").and_then(Value::as_str).unwrap_or_default(),
+                            "name": model.get("name").and_then(Value::as_str).unwrap_or_default(),
+                        });
+                        if let Some(spent) = model.get("spentDollars").and_then(Value::as_f64) {
+                            entry["spent"] = json!(spent);
+                        }
+                        entry
+                    })
+                    .collect::<Vec<_>>(),
+                "vendors": (budget.get("vendors").and_then(Value::as_array).cloned().unwrap_or_default())
+                    .iter()
+                    .filter_map(|vendor| vendor.get("name").and_then(Value::as_str).map(str::to_string))
+                    .collect::<Vec<_>>(),
+                "picked": budget.get("picked").and_then(Value::as_bool).unwrap_or(false),
+                "shared": budget.get("shared").and_then(Value::as_bool).unwrap_or(false),
+                "resetsAt": rfc3339_to_ms(budget.get("resetsAt").unwrap_or(&Value::Null)).unwrap_or(0),
+            });
+            if let Some(price) = budget.get("inputPriceAtLeast").and_then(Value::as_f64) {
+                out["inputPriceAtLeast"] = json!(price);
+            }
+            out
+        })
+        .collect())
+}
+
+async fn read_go(
+    client: &reqwest::Client,
+    value: &Value,
+    workspace_id: &str,
+) -> Result<Option<Value>, String> {
+    let server = console_server(value);
+    let origin = origin_of(&server);
+    let token = if value.get("type").and_then(Value::as_str) == Some("oauth") {
+        value
+            .get("access")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    } else {
+        value.get("key").and_then(Value::as_str).unwrap_or_default()
+    };
+    let response = client
+        .get(format!("{origin}/zen/go/v1/usage"))
+        .header("accept", "application/json")
+        .header("authorization", format!("Bearer {token}"))
+        .header("x-opencode-org-id", workspace_id)
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    if response.status().as_u16() == 403 {
+        return Ok(None);
+    }
+    if !response.status().is_success() {
+        return Err(format!(
+            "Go usage request failed with {}",
+            response.status()
+        ));
+    }
+    let body = response
+        .json::<Value>()
+        .await
+        .map_err(|error| error.to_string())?;
+    let usage = body.get("usage").cloned().unwrap_or(Value::Null);
+    Ok(Some(json!({
+        "rolling": meter(usage.get("rolling").unwrap_or(&Value::Null)),
+        "weekly": meter(usage.get("weekly").unwrap_or(&Value::Null)),
+        "monthly": meter(usage.get("monthly").unwrap_or(&Value::Null)),
+    })))
+}
+
+/// Upstream `UsageLimits.get`: `Ok(None)` when not signed in to a
+/// workspace (no credential, external, or no orgID), `Ok(Some(info))`
+/// otherwise, `Err` on fetch failure (→ 503 upstream).
+pub async fn usage_limits(store: &ChatStore) -> Result<Option<Value>, String> {
+    let Some(record) = store
+        .credential_active(INTEGRATION_ID)
+        .await
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(None);
+    };
+    if record.value.get("type").and_then(Value::as_str) == Some("external") {
+        return Ok(None);
+    }
+    let Some(workspace_id) = record
+        .value
+        .get("metadata")
+        .and_then(|metadata| metadata.get("orgID"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    else {
+        return Ok(None);
+    };
+    let value = effective_console_credential(store, &record).await?;
+    let server = console_server(&value);
+    let client = http()?;
+    let work = async {
+        let budgets = read_budgets(&client, &value).await?;
+        let go = read_go(&client, &value, &workspace_id).await?;
+        Ok::<Value, String>(json!({
+            "workspace": {
+                "id": workspace_id,
+                "usageURL": format!("{server}/{workspace_id}/activity/overview"),
+            },
+            "budgets": budgets,
+        }))
+        .map(|mut info| {
+            if let Some(go) = go {
+                // Rebuild in Info field order (workspace, go, budgets).
+                let mut ordered = serde_json::Map::new();
+                ordered.insert("workspace".to_string(), info["workspace"].clone());
+                ordered.insert("go".to_string(), go);
+                ordered.insert("budgets".to_string(), info["budgets"].clone());
+                json!(Value::Object(ordered))
+            } else {
+                if let Some(name) = value
+                    .get("metadata")
+                    .and_then(|metadata| metadata.get("orgName"))
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.is_empty())
+                {
+                    info["workspace"]["name"] = json!(name.to_string());
+                }
+                info
+            }
+        })
+    };
+    match tokio::time::timeout(Duration::from_secs(15), work).await {
+        Ok(result) => result.map(Some),
+        Err(_) => Err("OpenCode Console usage limits timed out".to_string()),
+    }
+}
+
+/// Active Console credential value, refreshing when expired (upstream
+/// `integration.connection.resolve`).
+pub async fn effective_console_credential(
+    store: &ChatStore,
+    record: &CredentialRecord,
+) -> Result<Value, String> {
+    let now = chrono::Utc::now().timestamp_millis();
+    let expired = record
+        .value
+        .get("expires")
+        .and_then(Value::as_i64)
+        .is_some_and(|expires| expires <= now);
+    if expired && record.value.get("type").and_then(Value::as_str) == Some("oauth") {
+        refresh_console_credential(store, record).await
+    } else {
+        Ok(record.value.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_rewrite_and_headers_match_upstream() {
+        let value = json!({
+            "type": "oauth",
+            "access": "tok",
+            "metadata": {"server": "https://console.opencode.ai/ws", "orgID": "org_1"},
+        });
+        assert_eq!(console_server(&value), "https://opencode.ai/console/ws");
+        let headers = console_headers(&value);
+        assert!(headers.contains(&("authorization".into(), "Bearer tok".into())));
+        assert!(headers.contains(&("x-org-id".into(), "org_1".into())));
+        assert_eq!(console_server(&json!({"type": "key"})), DEFAULT_SERVER);
+        let key_headers = console_headers(&json!({"type": "key", "key": "k1"}));
+        assert!(key_headers.contains(&("authorization".into(), "Bearer k1".into())));
+        assert_eq!(
+            normalize_server("https://opencode.ai/console/").unwrap(),
+            "https://opencode.ai/console"
+        );
+        assert!(normalize_server("ftp://x").is_err());
+    }
+
+    #[test]
+    fn integration_info_matches_upstream_transform() {
+        let info = opencode_integration_info();
+        assert_eq!(info["id"], "opencode");
+        assert_eq!(info["name"], "OpenCode");
+        let methods = info["methods"].as_array().unwrap();
+        assert_eq!(methods[0]["id"], "device");
+        assert_eq!(methods[0]["type"], "oauth");
+        assert_eq!(methods[0]["label"], "OpenCode account");
+        assert_eq!(
+            methods[0]["form"][0]["default"],
+            "https://opencode.ai/console"
+        );
+        assert_eq!(methods[0]["form"][0]["hidden"], true);
+        assert_eq!(methods[1]["type"], "key");
+        assert_eq!(methods[1]["label"], "API key (service account)");
+    }
+
+    #[test]
+    fn meter_and_budget_shapes() {
+        let m = meter(&json!({
+            "status": "rate-limited",
+            "percent": 42.5,
+            "resetsAt": "2026-12-20T00:00:00Z",
+        }));
+        assert_eq!(m["percent"], 42.5);
+        assert_eq!(m["limited"], true);
+        assert!(m["resetsAt"].as_i64().unwrap() > 0);
+    }
+
+    #[tokio::test]
+    async fn usage_limits_none_without_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChatStore::open(dir.path()).await.unwrap();
+        // No credential at all.
+        assert!(usage_limits(&store).await.unwrap().is_none());
+        // Key credential without orgID metadata.
+        store
+            .credential_create(
+                "cred_1",
+                INTEGRATION_ID,
+                "svc",
+                &json!({"type": "key", "key": "k"}),
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(usage_limits(&store).await.unwrap().is_none());
+    }
+}

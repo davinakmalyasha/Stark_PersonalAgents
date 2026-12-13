@@ -24,6 +24,7 @@ mod agents;
 mod agents_tools;
 pub mod canvas;
 pub mod compaction;
+pub mod console;
 pub mod context;
 pub mod context_usage;
 mod delegation;

@@ -514,6 +514,32 @@ grants surface as `needs_auth` connection status. Stark envelope
 is `{data}` instead of upstream's `Location.response` (documented
 divergence).
 
+Console (`opencode` integration): registered with a `device` OAuth
+method (hidden `server` form, default
+`https://opencode.ai/console`) and a service-account key method.
+`POST /api/integration/opencode/connect/oauth` starts the upstream
+device flow (`client_id: opencode-cli`, `supports_org_scope: true`),
+polls in the background, resolves user/org identity (org by token
+match, else name-sorted first), and stores an active oauth
+credential (`access`/`refresh`/`expires`/`methodID: device`,
+metadata `server`/`accountID`/`email`/`orgID`/`orgName`). Status/
+cancel ride the existing oauth attempt routes; `complete` is a
+no-op for device attempts. Credentials refresh on use
+(`/auth/device/token` grant `refresh_token`; rotated values persist
+in place; `invalid_grant` surfaces "Reconnect OpenCode Console to
+continue."). `GET /api/experimental/usage/limits` returns
+`{data: Info|null}` (503 on fetch failure, upstream
+`ServiceUnavailableError`): workspace id/name/usage URL, Go meters
+(403 = no Go), and Console budgets (403 = none). The
+`/api/v2/config` transport is classified in code (404 → none,
+401 `Unauthorized` → signed-out, 403 SSO body → SSO-required with
+`/auth/sso/<connectionID>/start?redirectTo=…`, header flags for
+watches/lists/artifacts) but not yet applied — no provider plugin
+host exists (documented divergence in `stark-core/src/console.rs`):
+remote-config provider/policy merge, instructions/skills sync,
+event watches, Console artifacts, and web search land with the
+Console application slice.
+
 Connection attempts: `POST /api/integration/{id}/connect/oauth`
 begins an MCP OAuth attempt (10-minute lifetime; browser callback
 or paste-code via `.../oauth/{attemptID}/complete`, status poll,

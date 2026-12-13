@@ -1309,6 +1309,7 @@ async fn main() -> anyhow::Result<()> {
                 .put(env_secret_set_handler)
                 .delete(env_secret_remove_handler),
         )
+        .route("/api/experimental/usage/limits", get(usage_limits_handler))
         .route(
             "/api/mcp/servers/{server_name}",
             post(mcp_upsert_handler).delete(mcp_delete_handler),
@@ -8844,16 +8845,36 @@ async fn integration_connect_external_handler(
 }
 
 async fn integration_oauth_connect_handler(
+    State(state): State<ServerState>,
     Path(integration_id): Path<String>,
     Json(request): Json<Value>,
 ) -> Response {
-    let Some(manager) = stark_tools::McpManager::global() else {
-        return bad_request("MCP manager is not initialized".to_string()).into_response();
-    };
     let label = request
         .get("label")
         .and_then(Value::as_str)
         .map(str::to_string);
+    // Console device sign-in (upstream `opencode` integration, `device`
+    // method): POST {device}/auth/device/code then poll in background.
+    if integration_id == stark_core::console::INTEGRATION_ID {
+        let method_id = request
+            .get("methodID")
+            .and_then(Value::as_str)
+            .unwrap_or(stark_core::console::DEVICE_METHOD_ID);
+        if method_id != stark_core::console::DEVICE_METHOD_ID {
+            return bad_request(format!("method not found: {integration_id}/{method_id}"))
+                .into_response();
+        }
+        let answer = request.get("answer").cloned();
+        return match stark_core::console::begin_device_attempt(&state.store, answer.as_ref(), label)
+            .await
+        {
+            Ok(attempt) => Json(json!({"data": attempt})).into_response(),
+            Err(error) => bad_request(error).into_response(),
+        };
+    }
+    let Some(manager) = stark_tools::McpManager::global() else {
+        return bad_request("MCP manager is not initialized".to_string()).into_response();
+    };
     match manager.begin_oauth_attempt(&integration_id, label).await {
         Ok(attempt) => Json(json!({"data": attempt})).into_response(),
         Err(error) => {
@@ -8869,6 +8890,12 @@ async fn integration_oauth_connect_handler(
 async fn integration_oauth_status_handler(
     Path((integration_id, attempt_id)): Path<(String, String)>,
 ) -> Response {
+    if integration_id == stark_core::console::INTEGRATION_ID {
+        return match stark_core::console::device_attempt_status(&attempt_id) {
+            Some(status) => Json(json!({"data": status})).into_response(),
+            None => not_found(format!("attempt not found: {attempt_id}")).into_response(),
+        };
+    }
     let Some(manager) = stark_tools::McpManager::global() else {
         return not_found(format!("attempt not found: {attempt_id}")).into_response();
     };
@@ -8882,6 +8909,11 @@ async fn integration_oauth_complete_handler(
     Path((integration_id, attempt_id)): Path<(String, String)>,
     Json(request): Json<Value>,
 ) -> Response {
+    // Device attempts are automatic (mode "auto", no paste): complete
+    // is a no-op acknowledgement; status carries the outcome.
+    if integration_id == stark_core::console::INTEGRATION_ID {
+        return StatusCode::NO_CONTENT.into_response();
+    }
     let Some(manager) = stark_tools::McpManager::global() else {
         return not_found(format!("attempt not found: {attempt_id}")).into_response();
     };
@@ -8902,10 +8934,25 @@ async fn integration_oauth_complete_handler(
 async fn integration_oauth_cancel_handler(
     Path((integration_id, attempt_id)): Path<(String, String)>,
 ) -> Response {
+    if integration_id == stark_core::console::INTEGRATION_ID {
+        stark_core::console::cancel_device_attempt(&attempt_id);
+        return StatusCode::NO_CONTENT.into_response();
+    }
     if let Some(manager) = stark_tools::McpManager::global() {
         manager.cancel_oauth_attempt(&integration_id, &attempt_id);
     }
     StatusCode::NO_CONTENT.into_response()
+}
+
+async fn usage_limits_handler(State(state): State<ServerState>) -> Response {
+    match stark_core::console::usage_limits(&state.store).await {
+        Ok(info) => Json(json!({"data": info})).into_response(),
+        Err(error) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": error})),
+        )
+            .into_response(),
+    }
 }
 
 async fn integration_command_connect_handler(

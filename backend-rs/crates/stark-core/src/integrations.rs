@@ -54,6 +54,22 @@ pub async fn credential_list_json(store: &ChatStore) -> Vec<Value> {
 
 /// Connection list for one integration: one entry per credential,
 /// with `needs_auth` status when an OAuth grant has expired.
+/// Connection label: upstream `label(credential)` returns the org
+/// name for Console oauth credentials.
+fn connection_label(record: &CredentialRecord) -> String {
+    if record.value.get("type").and_then(Value::as_str) == Some("oauth")
+        && let Some(name) = record
+            .value
+            .get("metadata")
+            .and_then(|metadata| metadata.get("orgName"))
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+    {
+        return name.to_string();
+    }
+    record.label.clone()
+}
+
 fn connections_json(records: &[CredentialRecord]) -> Vec<Value> {
     let now = chrono::Utc::now().timestamp_millis();
     records
@@ -67,7 +83,7 @@ fn connections_json(records: &[CredentialRecord]) -> Vec<Value> {
             let mut entry = json!({
                 "type": "credential",
                 "id": record.id,
-                "label": record.label,
+                "label": connection_label(record),
                 "method": method,
             });
             if method == "oauth"
@@ -368,6 +384,7 @@ pub async fn list_integrations(store: &ChatStore, harness_root: &Path) -> Vec<Va
     }
     let mut out = mcp_integration_infos();
     out.extend(wellknown_integration_infos(harness_root));
+    out.push(crate::console::opencode_integration_info());
     for info in &mut out {
         let id = info.get("id").and_then(Value::as_str).unwrap_or_default();
         if let Some(records) = by_integration.get(id) {

@@ -2741,6 +2741,24 @@ impl ChatStore {
         Ok(row.and_then(|row| credential_record(&row)))
     }
 
+    /// Replaces a credential's stored value (token rotation), keeping
+    /// id/label/active untouched.
+    pub async fn credential_update_value(
+        &self,
+        id: &str,
+        value: &Value,
+    ) -> Result<bool, StoreError> {
+        self.credentials_ensure().await?;
+        let result =
+            sqlx::query("UPDATE credentials SET value_json = ?, updated_at = ? WHERE id = ?")
+                .bind(value.to_string())
+                .bind(now_iso())
+                .bind(id)
+                .execute(&self.pool)
+                .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     pub async fn credential_update_label(&self, id: &str, label: &str) -> Result<bool, StoreError> {
         self.credentials_ensure().await?;
         let result = sqlx::query("UPDATE credentials SET label = ?, updated_at = ? WHERE id = ?")

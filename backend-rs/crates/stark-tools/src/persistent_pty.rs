@@ -13,7 +13,7 @@
 //! first use. Nothing about a terminal's metadata is stored by Stark
 //! itself — the daemon's `ProcessInfo` list is the registry.
 //!
-//! Divergences from upstream:
+//! DIVERGES FROM vendor/opencode (packages/core/src/persistent-pty):
 //! - No Effect/Bus layer: `added`/`removed`/`updated` bus events are not
 //!   published here; callers (HTTP handlers) publish their own events from
 //!   the returned [`TerminalInfo`] values.

@@ -1874,7 +1874,7 @@ fn fallback_agents() -> Vec<ProjectAgentOption> {
         ("ui", "UI", "Frontend design and browser verification"),
         ("devops", "DevOps", "Deployment, CI, and infrastructure"),
         ("explore", "Explore", "Read-only codebase mapping"),
-        ("house", "House", "Smart-home control"),
+        ("house", "House", "Read-only household records"),
         ("dfd", "DFD", "Agency clients and scaffolding"),
     ]
     .into_iter()

@@ -157,6 +157,10 @@ impl JobInfo {
     }
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredJob {
     info: JobInfo,
@@ -166,6 +170,11 @@ struct StoredJob {
     error: Option<String>,
     #[serde(default)]
     delivered: bool,
+    /// Set by `session.background`: the foreground waiter polls this
+    /// and detaches into background observation (upstream job
+    /// `backgrounded` Deferred).
+    #[serde(default, skip_serializing_if = "is_false")]
+    backgrounded: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -271,6 +280,7 @@ impl JobRegistry {
             output: None,
             error: None,
             delivered: false,
+            backgrounded: false,
         });
         let was_delivered = stored.delivered;
         stored.info = info;
@@ -326,6 +336,34 @@ impl JobRegistry {
         stored.delivered = true;
         self.save(&stored);
         self.prune_delivered_locked();
+    }
+
+    /// `session.background` (upstream `Job.backgroundAll`): flags every
+    /// running job of the given kinds owned by the session so its
+    /// foreground waiter detaches. Returns how many were flagged.
+    pub fn mark_session_backgrounded(&self, session_id: &str, kinds: &[JobKind]) -> usize {
+        let _guard = self
+            .lock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let mut flagged = 0;
+        for mut stored in self.load_all() {
+            if stored.info.status == JobStatus::Running
+                && stored.info.session_id == session_id
+                && kinds.contains(&stored.info.kind)
+                && !stored.backgrounded
+            {
+                stored.backgrounded = true;
+                self.save(&stored);
+                flagged += 1;
+            }
+        }
+        flagged
+    }
+
+    /// Whether `session.background` has flagged this job.
+    pub fn is_backgrounded(&self, id: &str) -> bool {
+        self.load_one(id).is_some_and(|stored| stored.backgrounded)
     }
 
     fn prune_delivered_locked(&self) {
@@ -503,6 +541,27 @@ mod tests {
             &parent_of,
         );
         assert_eq!(all.len(), 2);
+    }
+
+    #[test]
+    fn session_background_flags_running_jobs_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = registry(dir.path());
+        reg.register(JobInfo::new("sh-1", JobKind::Shell, "ses-1"));
+        reg.register(JobInfo::new("cm-1", JobKind::Codemode, "ses-1"));
+        reg.register(JobInfo::new("sh-2", JobKind::Shell, "ses-2"));
+        let flagged = reg.mark_session_backgrounded("ses-1", &[JobKind::Shell, JobKind::Codemode]);
+        assert_eq!(flagged, 2);
+        assert!(reg.is_backgrounded("sh-1"));
+        assert!(reg.is_backgrounded("cm-1"));
+        assert!(!reg.is_backgrounded("sh-2"));
+        assert!(!reg.is_backgrounded("missing"));
+        // Re-registering (producer mirror) keeps the flag; finishing
+        // does not clear it either (the waiter already detached).
+        reg.register(JobInfo::new("sh-1", JobKind::Shell, "ses-1"));
+        assert!(reg.is_backgrounded("sh-1"));
+        reg.update("cm-1", JobStatus::Completed, Some("ok".to_string()), None);
+        assert!(reg.is_backgrounded("cm-1"));
     }
 
     #[test]

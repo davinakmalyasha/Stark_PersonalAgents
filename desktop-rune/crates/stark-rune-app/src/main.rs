@@ -690,8 +690,10 @@ fn xml_escape(s: &str) -> String {
 }
 
 /// Pinned Rune revision and app version, stamped into release builds.
-/// Tracks `3592b1e33c4ffd62162c47ad71128a3109956df9` (opencode-rune pin).
-pub const RUNE_REV: &str = "3592b1e33c4ffd62162c47ad71128a3109956df9";
+/// Tracks the single Rune rev in `vendor/VENDOR.md` (lockstep rule:
+/// every `[patch.crates-io]` rev in `desktop-rune/Cargo.toml` and
+/// `vendor/opencode-rune/Cargo.toml` equals this value).
+pub const RUNE_REV: &str = "3c6fb2a3f0a5a0d528fc260517f177b041e9f9fa";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn print_usage() {

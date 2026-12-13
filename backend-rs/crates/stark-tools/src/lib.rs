@@ -2092,7 +2092,7 @@ mod tests {
         assert!(!overview.is_error, "{}", overview.content);
         assert!(overview.content.contains("1 open"), "{}", overview.content);
 
-        // House is read-only and never sees money.
+        // House is read-only: personal_os reads work, writes blocked.
         let house = context(dir.path()).with_scope("house").with_access("read");
         let read = dispatch("personal_os", &json!({"action": "todo_list"}), &house).await;
         assert!(!read.is_error, "{}", read.content);

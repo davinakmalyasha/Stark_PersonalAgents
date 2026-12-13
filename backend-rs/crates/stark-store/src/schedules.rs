@@ -886,6 +886,15 @@ pub fn validate_trigger(trigger: &Value) -> Result<(), String> {
                     return Err(format!("event trigger requires `{field}`"));
                 }
             }
+            // DIVERGES FROM vendor/opencode (packages/core/src/mcp/client.ts):
+            // event triggers need MCP Events (2026-07-28 negotiation), which
+            // rmcp does not negotiate yet; fail typed on every write path
+            // (create/update/tool/REST all validate here) instead of
+            // silently completing with no due slot.
+            return Err(
+                "event triggers are not supported yet (MCP Events needs 2026-07-28 negotiation)"
+                    .to_string(),
+            );
         }
         _ => return Err(format!("unknown trigger type: {kind}")),
     }
@@ -1356,5 +1365,61 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn event_trigger_rejected_typed_on_validate() {
+        // Field validation still runs first.
+        let missing = validate_trigger(&json!({"type": "event", "server": "srv"})).unwrap_err();
+        assert!(
+            missing.contains("event trigger requires `event`"),
+            "{missing}"
+        );
+        // A well-formed event trigger fails typed (MCP Events deferred),
+        // which covers create and update (both validate here).
+        let error = validate_trigger(&json!({"type": "event", "server": "srv", "event": "push"}))
+            .unwrap_err();
+        assert!(
+            error.contains("MCP Events needs 2026-07-28 negotiation"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn event_trigger_update_rejected_without_silent_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ScheduleStore::open(dir.path()).await.unwrap();
+        let record = record_at(String::new(), "");
+        let created = store
+            .create_automation(
+                record,
+                &json!({"type": "every", "every": "1 hour"}),
+                &json!({"type": "prompt", "prompt": "ping"}),
+            )
+            .await
+            .unwrap();
+        let error = store
+            .update(
+                &created.id,
+                None,
+                Some(&json!({"type": "event", "server": "srv", "event": "push"})),
+                None,
+                None,
+                None,
+                None,
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("MCP Events needs 2026-07-28 negotiation"),
+            "{error}"
+        );
+        // The row is untouched: still scheduled on the old trigger.
+        let after = store.get(&created.id).await.unwrap().unwrap();
+        assert_eq!(after.status, "scheduled");
+        assert_eq!(after.trigger()["type"], "every");
     }
 }

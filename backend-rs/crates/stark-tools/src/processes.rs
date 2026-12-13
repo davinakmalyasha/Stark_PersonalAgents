@@ -361,11 +361,11 @@ impl ProcessManager {
             #[cfg(windows)]
             {
                 let profile = stark_sandbox::for_workspace(workdir);
-                if stark_sandbox::appcontainer::would_enforce(&profile)
-                    && let Some(result) =
-                        self.spawn_container(&profile, spec, workdir, owner, output.clone())
-                {
-                    result?
+                if stark_sandbox::appcontainer::would_enforce(&profile) {
+                    // Fail closed: an opted-in sandbox never silently
+                    // degrades to unenforced pipes (appcontainer.rs
+                    // `Prepared::for_profile` contract).
+                    self.spawn_container(&profile, spec, workdir, owner, output.clone())?
                 } else {
                     stark_sandbox::ensure_enforced(workdir)?;
                     self.spawn_pipes(spec, workdir, owner, output.clone())?
@@ -399,8 +399,9 @@ impl ProcessManager {
     }
 
     /// Launch through the Windows AppContainer when the profile would
-    /// enforce. `None` falls back to the tokio pipes path (profile off /
-    /// full access / preparation failure logged once per attempt).
+    /// enforce. Failures are errors: the caller only routes here when
+    /// `would_enforce` holds, and an opted-in sandbox must not silently
+    /// degrade to the tokio pipes path.
     #[cfg(windows)]
     fn spawn_container(
         &self,
@@ -409,15 +410,20 @@ impl ProcessManager {
         workdir: &Path,
         owner: &str,
         output: Arc<Mutex<HeadTailBuffer>>,
-    ) -> Option<SpawnIoResult> {
+    ) -> SpawnIoResult {
         use std::ffi::OsString;
 
         let prepared = match stark_sandbox::appcontainer::Prepared::for_profile(profile) {
             Ok(Some(prepared)) => prepared,
-            Ok(None) => return None,
+            Ok(None) => {
+                return Err(
+                    "AppContainer declined this profile; refusing unenforced spawn".to_string(),
+                );
+            }
             Err(error) => {
-                tracing::warn!("AppContainer preparation unavailable, falling back: {error}");
-                return None;
+                return Err(format!(
+                    "AppContainer preparation failed; refusing unenforced spawn: {error}"
+                ));
             }
         };
         let mut command = stark_sandbox::appcontainer::ContainerCommand::for_profile(
@@ -453,8 +459,9 @@ impl ProcessManager {
         let mut spawned = match prepared.spawn(&command) {
             Ok(spawned) => spawned,
             Err(error) => {
-                tracing::warn!("AppContainer launch failed, falling back: {error}");
-                return None;
+                return Err(format!(
+                    "AppContainer launch failed; refusing unenforced spawn: {error}"
+                ));
             }
         };
         let pid = spawned.pid();
@@ -475,14 +482,14 @@ impl ProcessManager {
             );
         }
         let stdin = spawned.take_stdin().map(tokio::fs::File::from_std);
-        Some(Ok((
+        Ok((
             ProcessIo::Container(Box::new(ContainerIo {
                 spawned: Mutex::new(Some(spawned)),
                 stdin: AsyncMutex::new(stdin),
             })),
             pid,
             None,
-        )))
+        ))
     }
 
     fn spawn_pipes(

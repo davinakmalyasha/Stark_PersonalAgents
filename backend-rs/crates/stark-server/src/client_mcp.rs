@@ -3,8 +3,12 @@
 //! (`packages/server/src/handlers/mcp.ts`): a browser-held MCP server
 //! attaches over WebSocket; tools remain available while the socket
 //! is open. Tickets are single-use (60s), minted only with the
-//! `x-opencode-ticket: 1` header (forces a CORS preflight upstream),
-//! and the WS handler checks origin + ticket before upgrading.
+//! `x-opencode-ticket: 1` header (forces a CORS preflight upstream).
+//! The WS handler always checks the origin; a presented ticket is
+//! consumed and validated, while a missing ticket passes on origin
+//! alone — the same consume-when-present semantics as upstream's
+//! persistent-PTY connect, with the auth middleware still gating
+//! non-loopback deployments.
 
 use super::*;
 

@@ -9,6 +9,12 @@
 //! Stark stays above it: server config, approvals, scopes, enabled/disabled
 //! lists, per-run `active_mcp` deferral, catalog revision + refresh, tool
 //! naming, output truncation. No `rmcp::` types leak past `McpServer`.
+//!
+//! DIVERGES FROM vendor/opencode (packages/core/src/mcp/client.ts):
+//! MCP Events (`io.modelcontextprotocol/events`, `events/list`,
+//! `events/stream`) are not implemented: they require 2026-07-28
+//! negotiation, which rmcp does not offer. Consequence: automation
+//! `event` triggers fail typed at validation (stark-store schedules).
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -721,9 +727,10 @@ impl rmcp::ClientHandler for StarkMcpHandler {
                 rmcp::model::ElicitationAction::Decline,
             ));
         };
-        // Subagents run non-interactively: decline immediately instead
-        // of blocking on a question nobody answers (documented
-        // divergence from upstream's session forms).
+        // DIVERGES FROM vendor/opencode (packages/core/src/tool/mcp.ts):
+        // subagents run non-interactively, so decline immediately
+        // instead of blocking on a question nobody answers (upstream
+        // session forms).
         if !bridge.interactive {
             return Ok(rmcp::model::ElicitResult::new(
                 rmcp::model::ElicitationAction::Decline,
@@ -763,9 +770,10 @@ impl rmcp::ClientHandler for StarkMcpHandler {
             UrlElicitationParams { message, url, .. } => {
                 // URL mode (upstream external form field): the user
                 // completes the flow at the URL, then confirms here.
-                // rmcp's client handler has no completion-notification
-                // channel, so confirmation settles the elicitation
-                // (documented divergence).
+                // DIVERGES FROM vendor/opencode
+                // (packages/core/src/mcp/client.ts): rmcp's client
+                // handler has no completion-notification channel, so
+                // confirmation settles the elicitation.
                 let question = json!({
                     "id": "mcp-elicit-url",
                     "question": message,
@@ -1579,8 +1587,9 @@ async fn call_tool(
     shape_tool_result(&value, media_dir)
 }
 
-/// Upstream `toContent` shaping (tool/mcp.ts), adapted to Stark's
-/// text tool outcomes: text parts pass through; media-mime blobs are
+/// DIVERGES FROM vendor/opencode (packages/core/src/tool/mcp.ts):
+/// `toContent` shaping adapted to Stark's text tool outcomes —
+/// text parts pass through; media-mime blobs are
 /// saved to `media_dir` and referenced (upstream sends an inline
 /// file part — Stark tool results have no file-part channel, so the
 /// saved path is the model-facing equivalent, readable via the read

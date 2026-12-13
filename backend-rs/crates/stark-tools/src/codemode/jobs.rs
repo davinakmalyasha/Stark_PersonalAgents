@@ -197,6 +197,12 @@ fn waited(timeout_ms: Option<u64>) -> String {
     }
 }
 
+/// Upstream receipt when `session.background` released the foreground
+/// wait (`codemode/job.ts` `backgrounded`).
+pub fn backgrounded_text(id: &str) -> String {
+    format!("Script {id} is still running; its result will arrive in this session.")
+}
+
 /// Upstream receipt when the foreground wait expired and the script moved
 /// to the background (`job.ts`).
 pub fn background_moved_text(id: &str, timeout_ms: Option<u64>) -> String {

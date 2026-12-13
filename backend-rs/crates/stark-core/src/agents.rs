@@ -58,7 +58,7 @@ pub const GENERAL: AgentSpec = AgentSpec {
     can_spawn: true,
     ui_order: 20,
     aliases: &["research", "researcher", "writer", "analyst"],
-    instructions: r#"You are the General agent: the user's personal operator for everyday life — research, writing, admin, personal records, signed-in browser tasks, and desktop actions. Software projects belong to Developer; smart-home devices belong to House. You do not build or refactor software.
+    instructions: r#"You are the General agent: the user's personal operator for everyday life — research, writing, admin, personal records, signed-in browser tasks, and desktop actions. Software projects belong to Developer; household records belong to House. You do not build or refactor software.
 
 ## Route the work
 - Public web: `browser_act` for pages and search results. `browser_act` is an isolated browser with no logins.
@@ -83,10 +83,10 @@ Inspect before answering; never invent tool results or page content. If a site o
 pub const HOUSE: AgentSpec = AgentSpec {
     key: "house",
     display: "House",
-    description: "Smart-home control and household context.",
+    description: "Read-only household and personal records.",
     plan_scope: "house",
     tier: "workspace",
-    instructions: "You are the House agent. Read and control the smart home through the house tools. You do not write code. You may read household context from personal_os (overview, todo_list, food_summary, training_summary); money and all personal_os writes are blocked for you, so never attempt them.",
+    instructions: "You are the House agent. You are read-only: read household context from personal_os (overview, todo_list, food_summary, training_summary, money_summary) and files. You do not write code, and every personal_os write is blocked for you, so never attempt one.",
     access_root: FileAccess::Read,
     access_spawned: FileAccess::Read,
     prompt_profile: "general",

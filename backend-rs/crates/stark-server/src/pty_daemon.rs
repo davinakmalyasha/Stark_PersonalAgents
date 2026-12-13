@@ -21,7 +21,8 @@
 //! acquire deadline, 120 s handoff expiry), held `wait` connections, and
 //! streaming `subscribe` connections with replay-then-live events.
 //!
-//! Divergences from upstream:
+//! DIVERGES FROM vendor/opencode (packages/process-daemon/src/protocol.rs
+//! + packages/core/src/persistent-pty):
 //! - No libghostty: there is no VT parser. `snapshot` text and `read_rows`
 //!   lines are rendered by a small plain-text renderer over the retained
 //!   raw output (ANSI stripped, CR/LF/cursor-motion approximated), cursor

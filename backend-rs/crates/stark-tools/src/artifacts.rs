@@ -1,7 +1,8 @@
 //! Artifacts — a port of upstream `packages/core/src/artifact.ts`
 //! (local provider only) and `tool/plugin/artifact.ts`.
 //!
-//! Divergences (documented in docs/chat-event-contract.md):
+//! DIVERGES FROM vendor/opencode
+//! (packages/core/src/plugin/provider/opencode-artifacts.ts):
 //! - Only the built-in `local` provider exists (Console artifacts
 //!   land with the Console stack); capability/audience checks run
 //!   against it exactly like upstream (`static` + `local` only).

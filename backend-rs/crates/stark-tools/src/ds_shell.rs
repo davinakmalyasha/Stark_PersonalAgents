@@ -601,18 +601,30 @@ pub async fn shell(ctx: &ToolContext, args: &Value) -> ToolOutcome {
         return background_outcome(&record, None);
     }
 
-    // Foreground: race completion, user cancel, and the move-to-background
-    // timeout (upstream `jobs.block` + timeoutOption).
+    // Foreground: race completion, user cancel, `session.background`,
+    // and the move-to-background timeout (upstream `jobs.block` +
+    // timeoutOption).
     enum Settled {
         Done,
         TimedOut,
+        Backgrounded,
         Cancelled,
     }
     let wait_id = record.id.clone();
+    let poll_id = record.id.clone();
+    let poll_registry = crate::job_registry::JobRegistry::for_root(ctx.harness_root.clone());
     let manager_wait = manager.clone();
     let outcome = tokio::select! {
         biased;
         _ = ctx.cancel.cancelled() => Settled::Cancelled,
+        _ = async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if poll_registry.is_backgrounded(&poll_id) {
+                    break;
+                }
+            }
+        } => Settled::Backgrounded,
         done = async {
             if timeout_backgrounds && timeout > 0 {
                 tokio::select! {
@@ -657,6 +669,16 @@ pub async fn shell(ctx: &ToolContext, args: &Value) -> ToolOutcome {
             let _ = manager.timeout(&record.id, 0).await;
             spawn_notify(manager.clone(), fresh.clone(), ctx.background_hook.clone());
             background_outcome(&fresh, Some(timeout))
+        }
+        Settled::Backgrounded => {
+            // `session.background` detached this wait (upstream
+            // `Job.backgroundAll` releases the outer blocker).
+            let fresh = manager
+                .get(&record.id)
+                .await
+                .unwrap_or_else(|_| record.clone());
+            spawn_notify(manager.clone(), fresh.clone(), ctx.background_hook.clone());
+            background_outcome(&fresh, None)
         }
         Settled::Done => {
             let result = match manager.result(&record, Some(0)).await {

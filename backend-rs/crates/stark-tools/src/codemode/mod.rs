@@ -459,18 +459,28 @@ pub async fn handle(ctx: &ToolContext, args: &Value) -> ToolOutcome {
         request,
         defs.clone(),
     );
-    let completed = if full {
+    let poll_registry = crate::job_registry::JobRegistry::for_root(ctx.harness_root.clone());
+    let poll_id = run_id.clone();
+    let (completed, session_backgrounded) = if full {
         tokio::select! {
             biased;
-            _ = ctx.cancel.cancelled() => None,
-            result = &mut join => Some(result),
-            _ = tokio::time::sleep(std::time::Duration::from_millis(timeout_ms)) => None,
+            _ = ctx.cancel.cancelled() => (None, false),
+            result = &mut join => (Some(result), false),
+            _ = async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    if poll_registry.is_backgrounded(&poll_id) {
+                        break;
+                    }
+                }
+            } => (None, true),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(timeout_ms)) => (None, false),
         }
     } else {
         tokio::select! {
             biased;
-            _ = ctx.cancel.cancelled() => None,
-            result = &mut join => Some(result),
+            _ = ctx.cancel.cancelled() => (None, false),
+            result = &mut join => (Some(result), false),
         }
     };
     match completed {
@@ -513,8 +523,9 @@ pub async fn handle(ctx: &ToolContext, args: &Value) -> ToolOutcome {
                 manager.cancel(&run_id).await;
                 return crate::cancelled_outcome(EXECUTE_TOOL);
             }
-            // Foreground timed out: adopt the still-running execution instead
-            // of starting a second one (OpenCode: it is never stopped). The
+            // Foreground timed out (or `session.background` released the
+            // wait): adopt the still-running execution instead of
+            // starting a second one (OpenCode: it is never stopped). The
             // script keeps its own token, so a later Stop cannot kill it.
             job_manager.start_if_absent(&run_id, &ctx.chat_id, meta);
             spawn_background_join(
@@ -523,10 +534,14 @@ pub async fn handle(ctx: &ToolContext, args: &Value) -> ToolOutcome {
                 run_id.clone(),
                 ctx.background_hook.clone(),
             );
-            let moved = jobs::background_moved_text(
-                &run_id,
-                (timeout_ms != jobs::BLOCK_TIMEOUT_MS).then_some(timeout_ms),
-            );
+            let moved = if session_backgrounded {
+                jobs::backgrounded_text(&run_id)
+            } else {
+                jobs::background_moved_text(
+                    &run_id,
+                    (timeout_ms != jobs::BLOCK_TIMEOUT_MS).then_some(timeout_ms),
+                )
+            };
             background_outcome(&run_id, moved)
         }
     }

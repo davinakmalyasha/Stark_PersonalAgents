@@ -51,6 +51,10 @@ POST /api/chats/{chat_id}/run
 - `409 already_running` means a different command is live and no delivery was
   requested.
 - `503 draining` / `429 busy` are refusals; nothing was admitted.
+- `/init` and `/review` are built-in session commands with upstream
+  verbatim templates (`${path}` substitution, append-on-exists
+  semantics), handled by the session command route alongside
+  directory templates.
 
 ## Inbox
 
@@ -148,8 +152,8 @@ Model context follows upstream OpenCode (`session/context.ts`,
   compaction boundary.
 - There is no workspace memory store in core and no `memory` tool.
   Durable context is instructions + skills + compaction checkpoints, as
-  upstream core; upstream's `home_memory` is a flagged plugin (ported
-  with the plugin host).
+  upstream core; upstream's `home_memory` is a flagged internal plugin,
+  ported as a compiled built-in (see Internal plugins).
 - Divergences: `references`/`machines` have no Stark counterpart and read
   `Removed` through empty sources preserving upstream keys/removal
   narration; discovery has no file watcher
@@ -241,7 +245,12 @@ shell creation, legacy `bash` arguments (`timeoutMs`,
 `run_in_background`, `description`) still accepted). The persistent
 PTY surface (`/api/experimental/persistent-pty/*`) is protocol v9 over
 the daemon; its snapshot checkpoint is a Stark text-model state, not a
-ghostty checkpoint, and `foregroundProcess` is not tracked yet.
+ghostty checkpoint, and `foregroundProcess` is not tracked yet. On
+Windows, pipe shells run through the AppContainer direct-spawn path
+when the profile would enforce (fail-closed on preparation failure;
+workspaces under `%TEMP%` are declined by design); strict mode
+(`STARK_SANDBOX_STRICT=1`) refuses unenforced spawns via
+`ensure_enforced`.
 
 ## Code Mode (`execute`)
 
@@ -260,6 +269,10 @@ Mirrors upstream `codemode/*` (tool/catalog/instructions/job/fetch/bun):
   wholesale). Divergence: upstream resolves flags per Location
   including project documents; Stark flags are process-global, so
   project-layer `experimental` keys do not feed flag resolution.
+- `todowrite` is the upstream todo tool (opt-in `todo` flag): hidden
+  from run-loop specs unless the flag is on, but direct calls still
+  dispatch (documented divergence in `stark-tools/src/todo.rs`).
+  The invented `update_plan`/PlanStore are deleted.
 - The catalog rides instruction state as the `core/codemode` source
   (summary JSON; inline budget 0 — pinned listings only, the rest via
   `search()`), with `core/codemode-agents` second when agent globals are
@@ -341,8 +354,9 @@ shells stop via the shell manager, Code Mode jobs via the worker
 cancel, subagents via the durable-agent cancel.
 
 Divergences: no `experimental.job.updated` bus events yet (list is
-pull-based); image/video rows have no producers until the generate
-surface lands.
+pull-based); image/video rows are produced only by the generate
+surface's foreground paths (no background job producer — see
+Generate).
 
 ## Sessions (`/api/session/*`)
 
@@ -354,13 +368,15 @@ delete, active, fork, message list/get over the canonical rollout
 to the preceding assistant message), experimental wait, and
 export/import (rollout projection both ways). Tier-2: interrupt
 (stop-tree; `resume=true` cancels only the run), agent/model switch,
-move, view watermark, per-session environment overlay (merged under
-per-spawn shell env), compact (steers a `/compact` prompt), command
-templates from `.opencode/commands` dirs with `$ARGUMENTS`/`$1..$9`
-substitution, skill invocation as a synthetic follow-up delivery,
-synthetic inputs (idempotent per id+session), session shell creation
-with background-result delivery, background (accepted; delivery
-semantics unchanged — divergence), and instruction entries over the
+move, view watermark, `PUT` per-session environment overlay (merged
+under per-spawn shell env), compact (steers a `/compact` prompt),
+command templates from `.opencode/commands` dirs with
+`$ARGUMENTS`/`$1..$9` substitution,
+`POST /api/experimental/session/{id}/skill` invocation as a synthetic
+follow-up delivery, synthetic inputs (idempotent per id+session),
+session shell creation with background-result delivery, background
+(flags the session's running shell/codemode jobs; foreground waits
+detach into background observation), and instruction entries over the
 durable `instruction_entry` store (256 KiB cap, 413 on overflow).
 
 Not yet routed: `diff` and `revert` (stage/clear/commit) — Stark's
@@ -540,7 +556,7 @@ sole file → explicit), inline content caps (64 KiB/file, 256 KiB
 total, omitted sizes listed), and the same-ID/same-URL update
 semantics (omitted files carry over unless replaced; directory
 tool updates are complete). Tools `artifact_create/read/update/
-delete` (53 contract tools) register only while the `artifacts`
+delete` (56 contract tools) register only while the `artifacts`
 flag is on; create's description renders the live provider
 prompt. Divergences: only the local provider exists (Console
 artifacts deferred with the Console stack, so spa/server-code
@@ -631,6 +647,9 @@ registry is process-global with last-registration-wins and
 explicit dispose; internal definitions register at startup (no
 activation wait — the async-load law). Definition events publish
 as `rpc.<id>.<event>` on the owning session's event stream.
+Declared-error schemas are not validated yet (handlers return typed
+failures verbatim); schema-validated definitions land with external
+JS plugins (Phase 11).
 
 ## Internal plugins
 

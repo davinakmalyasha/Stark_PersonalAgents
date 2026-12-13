@@ -2,7 +2,8 @@
 //! `packages/server/src/space-store.ts` over the `SpaceRows` layer
 //! in `stark-store`.
 //!
-//! Stream mapping (documented divergence): upstream subscriptions
+//! DIVERGES FROM vendor/opencode (packages/server/src/space-store.ts):
+//! stream mapping — upstream subscriptions
 //! address a global `/api/event` stream by the id from its
 //! `server.connected` event. Stark's event streams are per-chat
 //! SSE (`/api/chats/{chat_id}/events`); the stream id is the chat

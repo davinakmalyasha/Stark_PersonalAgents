@@ -923,7 +923,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/session/{session_id}/view", post(session_view_handler))
         .route(
             "/api/session/{session_id}/environment",
-            post(session_environment_handler),
+            axum::routing::put(session_environment_handler),
         )
         .route(
             "/api/session/{session_id}/compact",
@@ -934,7 +934,7 @@ async fn main() -> anyhow::Result<()> {
             post(session_command_handler),
         )
         .route(
-            "/api/session/{session_id}/skill",
+            "/api/experimental/session/{session_id}/skill",
             post(session_skill_handler),
         )
         .route(
@@ -4983,7 +4983,9 @@ async fn session_stats_handler(
 
 // ---------------------------------------------------------------------------
 // Persistent PTY (experimental) — upstream handlers/persistent-pty.ts over
-// the stark-tools PersistentPtyService. Auth note: Stark has no server
+// the stark-tools PersistentPtyService.
+// DIVERGES FROM vendor/opencode
+// (packages/server/src/handlers/persistent-pty.ts): Stark has no server
 // auth layer, so the WS connect ticket is the only gate when present
 // (upstream additionally falls back to ServerAuth — absent here).
 
@@ -6901,7 +6903,9 @@ async fn session_import_handler(
 
 // ---------------------------------------------------------------------------
 // Blob + media (experimental) — upstream handlers/blob.ts over the
-// stark-store media_blob table. Divergences: blob IDs are the content
+// stark-store media_blob table.
+// DIVERGES FROM vendor/opencode (packages/server/src/handlers/blob.ts):
+// blob IDs are the content
 // hash (upstream ids are random `blob_…` rows sharing one file per
 // hash; Stark collapses to one row per hash), image/video dimensions
 // and durations are not probed, list cursors are offsets carrying no
@@ -8238,10 +8242,19 @@ async fn session_background_handler(
     if session_row(&state, &session_id).await.is_err() {
         return not_found(format!("session not found: {session_id}")).into_response();
     }
-    // Upstream backgrounds the session's foreground job. Stark's
-    // foreground exec settles through the caller's wait, so there is no
-    // detachable job to move: accept the request (204) — the running
-    // job keeps its delivery semantics (documented divergence).
+    // Upstream `session.background` (`Job.backgroundAll`): move active
+    // foreground backgroundable tools into background observation; idle
+    // requests are a no-op. Stark flags the session's running shell /
+    // codemode jobs in the registry — the foreground waits poll the
+    // flag and detach (shell: ds_shell race; codemode: execute select).
+    let registry = stark_tools::job_registry::JobRegistry::for_root(state.harness_root.clone());
+    registry.mark_session_backgrounded(
+        &session_id,
+        &[
+            stark_tools::job_registry::JobKind::Shell,
+            stark_tools::job_registry::JobKind::Codemode,
+        ],
+    );
     StatusCode::NO_CONTENT.into_response()
 }
 

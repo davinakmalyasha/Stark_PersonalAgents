@@ -10,10 +10,11 @@
 //! - well-known sources with a manifest `auth` command, id = origin,
 //!   with one `login` command method.
 //!
-//! Provider integrations (Console/Go sign-in) land with the OAuth
-//! depth slice. Connection attempts (OAuth/command) live in the
-//! follow-up slice; this module owns discovery + credential storage
-//! + the key/external connect paths.
+//! Provider integrations (Console/Go sign-in) land with the Console
+//! stack. Connection attempts exist: MCP OAuth attempts live in
+//! `stark-tools` (loopback/paste-code), well-known command attempts
+//! below (stdout → key credential); this module owns discovery +
+//! credential storage + the key/external connect paths.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

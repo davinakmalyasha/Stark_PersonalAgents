@@ -258,6 +258,15 @@ pub fn load_documents(harness_root: &Path, workspace: Option<&Path>) -> Vec<Conf
             });
         }
     }
+    // Integration documents (Console remote config), loaded right
+    // after the global layer like upstream (config loads them after
+    // managed policies; Stark has no managed layer).
+    for document in crate::flags::global_integration() {
+        entries.push(ConfigEntry {
+            source: "integration:opencode".to_string(),
+            value: document,
+        });
+    }
     if let Ok(explicit) = std::env::var("OPENCODE_CONFIG")
         && !explicit.is_empty()
     {

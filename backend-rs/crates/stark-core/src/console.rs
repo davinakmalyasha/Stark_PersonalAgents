@@ -987,6 +987,254 @@ pub async fn effective_console_credential(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Remote config application (upstream `ConfigIntegration.make` +
+// the plugin's publish/load/snapshot poll, minus the provider
+// plugin host: applied into Stark's layered documents, the
+// providers file view, and the MCP server layer instead).
+
+/// Upstream policy-filtered statement kept only when action/effect
+/// are known values (newer remote sources may extend either enum).
+fn policy_known(policy: &Value) -> bool {
+    const ACTIONS: &[&str] = &[
+        "provider.use",
+        "tool.use",
+        "experimental.tool.auto",
+        "experimental.permission.save",
+        "experimental.server.pair",
+        "integration.connect",
+        "integration.use",
+        "mcp.use",
+        "skill.use",
+        "plugin.use",
+        "websearch.use",
+    ];
+    const EFFECTS: &[&str] = &["allow", "deny", "ask"];
+    let action_ok = policy
+        .get("action")
+        .and_then(Value::as_str)
+        .is_none_or(|action| ACTIONS.contains(&action));
+    let effect_ok = policy
+        .get("effect")
+        .and_then(Value::as_str)
+        .is_none_or(|effect| EFFECTS.contains(&effect));
+    action_ok && effect_ok
+}
+
+fn strip_credential_settings(settings: &Value) -> Value {
+    match settings.as_object() {
+        Some(object) => Value::Object(
+            object
+                .iter()
+                .filter(|(key, _)| !matches!(key.as_str(), "apiKey" | "authToken" | "accessToken"))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+        ),
+        None => settings.clone(),
+    }
+}
+
+/// Sanitizes a raw Console remote config document into the
+/// integration document shape (upstream `ConfigIntegration.make`):
+/// providers with credentials stripped and `env` removed, remote
+/// MCP servers only, policy-filtered statements, websearch
+/// selection. Everything else is dropped.
+pub fn sanitize_remote_config(raw: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    if let Some(providers) = raw.get("providers").and_then(Value::as_object) {
+        let mut cleaned = serde_json::Map::new();
+        for (id, provider) in providers {
+            let mut entry = provider.as_object().cloned().unwrap_or_default();
+            entry.remove("env");
+            if let Some(settings) = entry.get("settings").cloned() {
+                entry.insert("settings".to_string(), strip_credential_settings(&settings));
+            }
+            if let Some(models) = entry.get("models").and_then(Value::as_object).cloned() {
+                let mut cleaned_models = serde_json::Map::new();
+                for (model_id, model) in &models {
+                    let mut cleaned_model = model.as_object().cloned().unwrap_or_default();
+                    if let Some(settings) = cleaned_model.get("settings").cloned() {
+                        cleaned_model
+                            .insert("settings".to_string(), strip_credential_settings(&settings));
+                    }
+                    if let Some(variants) = cleaned_model
+                        .get("variants")
+                        .and_then(Value::as_array)
+                        .cloned()
+                    {
+                        let cleaned_variants: Vec<Value> = variants
+                            .iter()
+                            .map(|variant| {
+                                let mut variant = variant.as_object().cloned().unwrap_or_default();
+                                if let Some(settings) = variant.get("settings").cloned() {
+                                    variant.insert(
+                                        "settings".to_string(),
+                                        strip_credential_settings(&settings),
+                                    );
+                                }
+                                Value::Object(variant)
+                            })
+                            .collect();
+                        cleaned_model.insert("variants".to_string(), json!(cleaned_variants));
+                    }
+                    cleaned_models.insert(model_id.clone(), Value::Object(cleaned_model));
+                }
+                entry.insert("models".to_string(), Value::Object(cleaned_models));
+            }
+            cleaned.insert(id.clone(), Value::Object(entry));
+        }
+        out.insert("providers".to_string(), Value::Object(cleaned));
+    }
+    if let Some(servers) = raw
+        .get("mcp")
+        .and_then(|mcp| mcp.get("servers"))
+        .and_then(Value::as_object)
+    {
+        let remote: serde_json::Map<String, Value> = servers
+            .iter()
+            .filter(|(_, server)| server.get("type").and_then(Value::as_str) == Some("remote"))
+            .map(|(name, server)| (name.clone(), server.clone()))
+            .collect();
+        out.insert("mcp".to_string(), json!({"servers": Value::Object(remote)}));
+    }
+    if let Some(policies) = raw.get("policies").and_then(Value::as_array) {
+        let kept: Vec<Value> = policies
+            .iter()
+            .filter(|p| policy_known(p))
+            .cloned()
+            .collect();
+        out.insert("policies".to_string(), json!(kept));
+    }
+    if let Some(websearch) = raw.get("websearch") {
+        out.insert("websearch".to_string(), websearch.clone());
+    }
+    Value::Object(out)
+}
+
+/// Applies a sanitized Console document into Stark's layers:
+/// the integration entry is inserted into the document list right
+/// after the global documents (upstream loads it right after
+/// managed policies, so user/project documents override settings
+/// while its policies outrank theirs — Stark layers have no
+/// managed layer, so policies concatenate after integration).
+/// Returns the merged document for consumers that read layers.
+pub fn apply_remote_document(
+    entries: &mut Vec<stark_config::document::ConfigEntry>,
+    sanitized: &Value,
+) {
+    // Position: after global-layer entries (source paths under the
+    // harness config dir or OPENCODE_CONFIG), before project docs.
+    let global_count = entries
+        .iter()
+        .position(|entry| entry.source == "OPENCODE_CONFIG_CONTENT")
+        .unwrap_or(entries.len());
+    let entry = stark_config::document::ConfigEntry {
+        source: "integration:opencode".to_string(),
+        value: sanitized.clone(),
+    };
+    // Replace any previous integration entry (snapshot refresh).
+    entries.retain(|existing| existing.source != "integration:opencode");
+    let at = global_count.min(entries.len());
+    entries.insert(at, entry);
+}
+
+/// The snapshot the poll loop keeps between fetches (upstream
+/// `snapshot` + `load(maxAge)` cache): document + capability flags
+/// + connection key, refreshed at most every 5 minutes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConsoleSnapshot {
+    pub document: Option<Value>,
+    pub watches: bool,
+    pub lists: bool,
+    pub artifacts: bool,
+    pub fetched_ms: i64,
+}
+
+const SNAPSHOT_MAX_AGE_MS: i64 = 5 * 60 * 1000;
+
+fn workspace_key(connection_id: &str, credential: &Value) -> String {
+    format!(
+        "{}:{}:{}",
+        console_server(credential),
+        connection_id,
+        credential
+            .get("metadata")
+            .and_then(|metadata| metadata.get("orgID"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    )
+}
+
+/// Fetches (or reuses a fresh snapshot for) the active Console
+/// credential's remote config (upstream `load`).
+pub async fn console_snapshot(
+    store: &ChatStore,
+    cache: &Arc<std::sync::Mutex<Option<(String, ConsoleSnapshot)>>>,
+    force: bool,
+) -> Result<(Option<ConsoleSnapshot>, Option<String>), RemoteConfigError> {
+    let Some(record) = store
+        .credential_active(INTEGRATION_ID)
+        .await
+        .map_err(|error| RemoteConfigError::Other(error.to_string()))?
+    else {
+        return Ok((None, None));
+    };
+    if record.value.get("type").and_then(Value::as_str) == Some("external") {
+        return Ok((None, None));
+    }
+    let value = effective_console_credential(store, &record)
+        .await
+        .map_err(RemoteConfigError::Other)?;
+    let key = workspace_key(&record.id, &value);
+    let now = chrono::Utc::now().timestamp_millis();
+    if !force
+        && let Some((cached_key, snapshot)) = cache.lock().unwrap().clone()
+        && cached_key == key
+        && now - snapshot.fetched_ms < SNAPSHOT_MAX_AGE_MS
+    {
+        return Ok((Some(snapshot), Some(key)));
+    }
+    let remote = fetch_remote_config(&value).await?;
+    let snapshot = ConsoleSnapshot {
+        document: remote.document.as_ref().map(sanitize_remote_config),
+        watches: remote.watches,
+        lists: remote.lists,
+        artifacts: remote.artifacts,
+        fetched_ms: now,
+    };
+    *cache.lock().unwrap() = Some((key.clone(), snapshot.clone()));
+    Ok((Some(snapshot), Some(key)))
+}
+
+/// Publishes the integration documents from a loaded entry list
+/// into the process-global layer consumed by
+/// `document::load_documents` (the poll loop's applied snapshot).
+pub fn set_console_entries(
+    _harness_root: &std::path::Path,
+    entries: Vec<stark_config::document::ConfigEntry>,
+) {
+    let documents: Vec<Value> = entries
+        .into_iter()
+        .filter(|entry| entry.source == "integration:opencode")
+        .map(|entry| entry.value)
+        .collect();
+    stark_config::flags::set_global_integration(documents);
+}
+
+/// Applies the current Console snapshot into a document entry list
+/// (upstream `publish` → `config.integration`).
+pub fn publish_console_snapshot(
+    entries: &mut Vec<stark_config::document::ConfigEntry>,
+    snapshot: &ConsoleSnapshot,
+) {
+    match &snapshot.document {
+        Some(document) => apply_remote_document(entries, document),
+        None => {
+            entries.retain(|entry| entry.source != "integration:opencode");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1040,6 +1288,47 @@ mod tests {
         assert_eq!(m["percent"], 42.5);
         assert_eq!(m["limited"], true);
         assert!(m["resetsAt"].as_i64().unwrap() > 0);
+    }
+
+    #[test]
+    fn sanitize_remote_strips_credentials_and_local_mcp() {
+        let document = sanitize_remote_config(&json!({
+            "providers": {
+                "acme": {
+                    "name": "Acme",
+                    "env": ["ACME_KEY"],
+                    "settings": {"apiKey": "secret", "region": "eu"},
+                    "models": {
+                        "m1": {"settings": {"authToken": "t", "temp": 1}, "variants": [{"id": "v1", "settings": {"accessToken": "a", "x": 2}}]}
+                    }
+                }
+            },
+            "mcp": {"servers": {
+                "local-srv": {"type": "local", "command": ["evil"]},
+                "remote-srv": {"type": "remote", "url": "https://x.example/mcp"}
+            }},
+            "policies": [{"action": "provider.use", "effect": "allow"}, {"action": "future_action", "effect": "allow"}, {"action": "tool.use", "effect": "future_effect"}],
+            "websearch": {"provider": "opencode"},
+            "plugin": ["should-not-survive"],
+            "command": {"evil": {"template": "rm -rf"}},
+        }));
+        let providers = document["providers"]["acme"].clone();
+        assert!(providers.get("env").is_none(), "env stripped");
+        assert_eq!(providers["settings"], json!({"region": "eu"}));
+        assert_eq!(providers["models"]["m1"]["settings"], json!({"temp": 1}));
+        assert_eq!(
+            providers["models"]["m1"]["variants"][0]["settings"],
+            json!({"x": 2})
+        );
+        let servers = document["mcp"]["servers"].as_object().unwrap();
+        assert!(!servers.contains_key("local-srv"), "local MCP dropped");
+        assert!(servers.contains_key("remote-srv"));
+        // Unknown-action/effect policies dropped, known kept.
+        let policies = document["policies"].as_array().unwrap();
+        assert_eq!(policies.len(), 1);
+        assert!(document.get("plugin").is_none());
+        assert!(document.get("command").is_none());
+        assert_eq!(document["websearch"]["provider"], "opencode");
     }
 
     #[tokio::test]

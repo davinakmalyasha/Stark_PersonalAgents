@@ -534,11 +534,18 @@ continue."). `GET /api/experimental/usage/limits` returns
 `/api/v2/config` transport is classified in code (404 → none,
 401 `Unauthorized` → signed-out, 403 SSO body → SSO-required with
 `/auth/sso/<connectionID>/start?redirectTo=…`, header flags for
-watches/lists/artifacts) but not yet applied — no provider plugin
-host exists (documented divergence in `stark-core/src/console.rs`):
-remote-config provider/policy merge, instructions/skills sync,
-event watches, Console artifacts, and web search land with the
-Console application slice.
+watches/lists/artifacts) and applied: a 5-minute snapshot poll
+(upstream `load` cadence) sanitizes the remote document
+(`ConfigIntegration.make`: credentials stripped from
+provider/model/variant settings, `env` removed, remote-only MCP
+servers, policies filtered to known actions/effects, websearch
+selection kept — all other keys dropped) and publishes it as a
+process-global integration layer right after the global documents,
+so user/project documents override its settings while its MCP
+servers register (remote only). Remaining Console application:
+instructions/skills sync, event watches, Console artifacts, and
+web search (documented divergence in `stark-core/src/console.rs` —
+no provider plugin host).
 
 Connection attempts: `POST /api/integration/{id}/connect/oauth`
 begins an MCP OAuth attempt (10-minute lifetime; browser callback

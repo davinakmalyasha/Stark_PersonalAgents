@@ -1377,6 +1377,18 @@ mod tests {
     }
 
     #[test]
+    fn version_at_least_matches_upstream() {
+        assert!(version_at_least("0.2.0", "0.2.0"));
+        assert!(version_at_least("1.0.0", "0.9.9"));
+        assert!(!version_at_least("0.1.9", "0.2.0"));
+        assert!(!version_at_least("bogus", "0.2.0"));
+        assert!(valid_version("10.20.30"));
+        assert!(!valid_version("01.2.3"));
+        assert!(!valid_version("1.2"));
+        assert!(!valid_version("1.2.x"));
+    }
+
+    #[test]
     fn output_trim_and_delivered_gap() {
         let mut process = ProcessState {
             started: Some(Ok(1)),

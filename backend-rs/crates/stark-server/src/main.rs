@@ -1654,6 +1654,54 @@ async fn main() -> anyhow::Result<()> {
             }
         }));
     }
+    // Console remote-config poll (upstream OpencodePlugin polling:
+    // 5min + jitter 0-60s, only while connected). Applies the
+    // sanitized integration document into the layered config.
+    {
+        let console_state = state.clone();
+        let console_shutdown = shutdown.clone();
+        background.push(tokio::spawn(async move {
+            let cache: Arc<
+                std::sync::Mutex<Option<(String, stark_core::console::ConsoleSnapshot)>>,
+            > = Arc::new(std::sync::Mutex::new(None));
+            loop {
+                match stark_core::console::console_snapshot(&console_state.store, &cache, false)
+                    .await
+                {
+                    Ok((Some(snapshot), Some(_key))) => {
+                        if snapshot.document.is_some()
+                            || snapshot.watches
+                            || snapshot.lists
+                            || snapshot.artifacts
+                        {
+                            let mut entries = stark_config::document::load_documents(
+                                &console_state.harness_root,
+                                None,
+                            );
+                            stark_core::console::publish_console_snapshot(&mut entries, &snapshot);
+                            stark_core::console::set_console_entries(
+                                &console_state.harness_root,
+                                entries,
+                            );
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::warn!("failed to load OpenCode provider config: {error}");
+                    }
+                }
+                let jitter = (console_state.harness_root.as_os_str().len() % 61) as u64;
+                if !sleep_or_shutdown(
+                    std::time::Duration::from_secs(300 + jitter),
+                    &console_shutdown,
+                )
+                .await
+                {
+                    break;
+                }
+            }
+        }));
+    }
     background.push(tokio::spawn(group_loop(
         group_runner_state,
         shutdown.clone(),

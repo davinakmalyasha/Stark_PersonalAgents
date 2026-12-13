@@ -175,6 +175,26 @@ pub fn set_global_experimental(map: BTreeMap<String, bool>) {
     }
 }
 
+static GLOBAL_INTEGRATION: std::sync::OnceLock<std::sync::RwLock<Vec<serde_json::Value>>> =
+    std::sync::OnceLock::new();
+
+/// Replaces the process-global integration documents (Console
+/// remote config snapshots applied by the server poll loop). These
+/// load right after the global layer in `document::load_documents`.
+pub fn set_global_integration(documents: Vec<serde_json::Value>) {
+    let cell = GLOBAL_INTEGRATION.get_or_init(|| std::sync::RwLock::new(Vec::new()));
+    if let Ok(mut guard) = cell.write() {
+        *guard = documents;
+    }
+}
+
+pub fn global_integration() -> Vec<serde_json::Value> {
+    GLOBAL_INTEGRATION
+        .get()
+        .and_then(|cell| cell.read().ok().map(|guard| guard.clone()))
+        .unwrap_or_default()
+}
+
 pub fn global_experimental() -> BTreeMap<String, bool> {
     GLOBAL_EXPERIMENTAL
         .get()

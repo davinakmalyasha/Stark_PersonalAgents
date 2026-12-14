@@ -107,7 +107,7 @@ pub use screen::{
     PendingImage, ScreenBridge, drain_images, latest_continuous_image, queue_image, screen_bridge,
 };
 pub use skills::{
-    SkillEntry, SkillSummary, catalog_block_for, catalog_block_for_agent, catalog_entries,
+    SkillEntry, SkillSummary, catalog_block_for, catalog_block_for_agent, catalog_entries, skill,
     skill_names, skill_summaries,
 };
 pub use todo::todowrite;

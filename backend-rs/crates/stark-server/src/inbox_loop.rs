@@ -36,6 +36,18 @@ pub(crate) async fn inbox_loop(state: ServerState, shutdown: CancellationToken) 
             let Some(input) = state.store.next_input(&chat_id).await.ok().flatten() else {
                 continue;
             };
+            // Parked rows (canonical prompt `resume: false`) never
+            // start a run by themselves; they ride the next run a
+            // queued row (or a direct admission) triggers.
+            if input.status == "parked"
+                && !state
+                    .store
+                    .has_queued_input(&chat_id)
+                    .await
+                    .unwrap_or(false)
+            {
+                continue;
+            }
             let Some(chat) = state.store.get_chat(&chat_id).await.ok().flatten() else {
                 let _ = state.store.cancel_input(&input.id).await;
                 continue;

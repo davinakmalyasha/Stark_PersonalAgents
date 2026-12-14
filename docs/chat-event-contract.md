@@ -69,6 +69,34 @@ it or the inbox loop will start one.
 `DELETE /api/chats/{chat_id}/inbox/{id}` cancels a queued/delivering row.
 `GET /api/chats/{chat_id}/messages/{id}` is the delivery receipt.
 
+Canonical session prompt/inbox (upstream `session.prompt`,
+`session.inbox.*`): `POST /api/session/{id}/prompt` takes
+`{id?, text, files?, agents?, skills?, metadata?, delivery?,
+resume?}` and returns `{data: SessionInbox.User}`
+(`{id,sessionID,time:{created},type:"user",payload,delivery}`).
+Files materialize upstream-style (`data:` URLs with canonical-base64
+checks, `file:` URLs with `?start&end` line slicing and sorted
+directory listings, `media:<sha256>` blob re-admission; 20 MiB cap;
+mime sniffed with declared/extension fallback) into uploads, riding
+the existing attachment note/image-part path; skills resolve through
+the skill catalog (unknown → 400 `Skill not found: {id}` with
+`field:"skills"`, prepared texts appended to the prompt body — see
+divergences below); agents are validated and stored on the payload.
+Reusing `id` in the same session returns the original item; using it
+in another session or kind conflicts 409 with upstream's message.
+`resume:false` parks the row (status `parked`): it never starts a run
+by itself and is delivered by the next run a queued row triggers.
+`GET /api/session/{id}/inbox` lists undelivered items oldest-first in
+`SessionInbox.Info` shape; `DELETE …/inbox/{item}` is always 204
+(missing items are no-ops) and emits `session.inbox.cancelled`;
+`PATCH …/inbox/{item} {delivery}` re-modes pending items (204 +
+`session.inbox.delivery.changed`) and conflicts 409 with upstream's
+text otherwise. Divergences: no image resizing on materialization,
+skill texts inline in the body instead of skill parts, agent
+attachments have no delivery-time effect, and a parked row older
+than a queued trigger is delivered by the following run rather than
+the same one.
+
 Live events: `inbox.enqueued` (`{chat_id, inbox_id, delivery}`) when a live run
 takes a row, `inbox.delivered` (`{chat_id, inbox_id, delivery}`) when it becomes
 a user message, and `inbox.cancelled` (`{chat_id, inbox_id}`). A delivered row

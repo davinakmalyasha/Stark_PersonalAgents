@@ -74,6 +74,26 @@ impl ChatStore {
         metadata: &Value,
         command_id: Option<&str>,
     ) -> Result<bool, StoreError> {
+        self.admit_input_with_status(
+            chat_id, id, kind, delivery, body, metadata, command_id, "queued",
+        )
+        .await
+    }
+
+    /// Like `admit_input` with an explicit initial status (`queued`
+    /// or `parked` for canonical prompt `resume: false`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn admit_input_with_status(
+        &self,
+        chat_id: &str,
+        id: &str,
+        kind: &str,
+        delivery: &str,
+        body: &str,
+        metadata: &Value,
+        command_id: Option<&str>,
+        status: &str,
+    ) -> Result<bool, StoreError> {
         validate_chat_id(chat_id)?;
         if id.trim().is_empty() {
             return Err(StoreError::Invalid("inbox id is empty".to_string()));
@@ -82,13 +102,14 @@ impl ChatStore {
             r#"
             INSERT OR IGNORE INTO chat_inbox
                 (id, chat_id, kind, delivery, status, body, metadata_json, command_id, created_at)
-            VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(id)
         .bind(chat_id)
         .bind(kind)
         .bind(delivery)
+        .bind(status)
         .bind(body)
         .bind(metadata.to_string())
         .bind(command_id)
@@ -98,11 +119,32 @@ impl ChatStore {
         Ok(result.rows_affected() == 1)
     }
 
+    /// One inbox row by id, any status (canonical prompt idempotency
+    /// and conflict checks).
+    pub async fn input_by_id(&self, id: &str) -> Result<Option<InboxRecord>, StoreError> {
+        let row = sqlx::query("SELECT * FROM chat_inbox WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.as_ref().map(InboxRecord::from_row))
+    }
+
+    /// Whether the chat has a normally-queued (non-parked) row.
+    pub async fn has_queued_input(&self, chat_id: &str) -> Result<bool, StoreError> {
+        let row = sqlx::query(
+            "SELECT EXISTS(SELECT 1 FROM chat_inbox WHERE chat_id = ? AND status = 'queued') AS present",
+        )
+        .bind(chat_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.is_some_and(|row| row.try_get::<i64, _>("present").unwrap_or(0) != 0))
+    }
+
     /// Move one row to `delivering`. The inbox loop uses this before spawning a
     /// run so a second loop cannot take the same row; a crash resets it.
     pub async fn claim_input(&self, id: &str, run_id: &str) -> Result<bool, StoreError> {
         let result = sqlx::query(
-            "UPDATE chat_inbox SET status = 'delivering', run_id = ?, claimed_at = ? WHERE id = ? AND status = 'queued'",
+            "UPDATE chat_inbox SET status = 'delivering', run_id = ?, claimed_at = ? WHERE id = ? AND status IN ('queued', 'parked')",
         )
         .bind(run_id)
         .bind(now_iso())
@@ -135,7 +177,7 @@ impl ChatStore {
 
     pub async fn list_inputs(&self, chat_id: &str) -> Result<Vec<InboxRecord>, StoreError> {
         let rows = sqlx::query(
-            "SELECT * FROM chat_inbox WHERE chat_id = ? AND status IN ('queued', 'delivering') ORDER BY created_at ASC, id ASC",
+            "SELECT * FROM chat_inbox WHERE chat_id = ? AND status IN ('queued', 'delivering', 'parked') ORDER BY created_at ASC, id ASC",
         )
         .bind(chat_id)
         .fetch_all(&self.pool)
@@ -145,7 +187,7 @@ impl ChatStore {
 
     pub async fn next_input(&self, chat_id: &str) -> Result<Option<InboxRecord>, StoreError> {
         let row = sqlx::query(
-            "SELECT * FROM chat_inbox WHERE chat_id = ? AND status = 'queued' ORDER BY created_at ASC, id ASC LIMIT 1",
+            "SELECT * FROM chat_inbox WHERE chat_id = ? AND status IN ('queued', 'parked') ORDER BY created_at ASC, id ASC LIMIT 1",
         )
         .bind(chat_id)
         .fetch_optional(&self.pool)
@@ -157,7 +199,7 @@ impl ChatStore {
     /// by the inbox loop, not for every run step.
     pub async fn pending_input_chats(&self, limit: usize) -> Result<Vec<String>, StoreError> {
         let rows = sqlx::query(
-            "SELECT chat_id, MIN(created_at) AS first FROM chat_inbox WHERE status = 'queued' GROUP BY chat_id ORDER BY first ASC LIMIT ?",
+            "SELECT chat_id, MIN(created_at) AS first FROM chat_inbox WHERE status IN ('queued', 'parked') GROUP BY chat_id ORDER BY first ASC LIMIT ?",
         )
         .bind(limit as i64)
         .fetch_all(&self.pool)
@@ -189,7 +231,7 @@ impl ChatStore {
             return Ok(None);
         };
         let status: String = row.get("status");
-        if status != "queued" && status != "delivering" {
+        if status != "queued" && status != "delivering" && status != "parked" {
             tx.rollback().await?;
             return Ok(None);
         }
@@ -245,9 +287,29 @@ impl ChatStore {
         Ok(result.rows_affected() == 1)
     }
 
+    /// Changes a pending row's delivery mode (upstream
+    /// `SessionInbox.steer`/`queue`). Returns whether a pending row
+    /// in this chat was updated.
+    pub async fn update_input_delivery(
+        &self,
+        chat_id: &str,
+        id: &str,
+        delivery: &str,
+    ) -> Result<bool, StoreError> {
+        let result = sqlx::query(
+            "UPDATE chat_inbox SET delivery = ? WHERE id = ? AND chat_id = ? AND status IN ('queued', 'parked')",
+        )
+        .bind(delivery)
+        .bind(id)
+        .bind(chat_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
     pub async fn cancel_input(&self, id: &str) -> Result<bool, StoreError> {
         let result = sqlx::query(
-            "UPDATE chat_inbox SET status = 'cancelled', claimed_at = NULL WHERE id = ? AND status IN ('queued', 'delivering')",
+            "UPDATE chat_inbox SET status = 'cancelled', claimed_at = NULL WHERE id = ? AND status IN ('queued', 'delivering', 'parked')",
         )
         .bind(id)
         .execute(&self.pool)
@@ -410,5 +472,59 @@ mod tests {
         );
         assert!(store.list_inputs(&chat_id).await.unwrap().is_empty());
         assert!(store.history(&chat_id, 10).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn parked_rows_wait_and_delivery_updates() {
+        let (_dir, store, chat_id) = store().await;
+        store
+            .admit_input_with_status(
+                &chat_id,
+                "parked-1",
+                "prompt",
+                "steer",
+                "later",
+                &json!({}),
+                None,
+                "parked",
+            )
+            .await
+            .unwrap();
+        store
+            .admit_input(&chat_id, "queued-1", "prompt", "queue", "now", &json!({}), None)
+            .await
+            .unwrap();
+        assert!(store.has_queued_input(&chat_id).await.unwrap());
+        // Oldest first across parked + queued.
+        let next = store.next_input(&chat_id).await.unwrap().unwrap();
+        assert_eq!(next.id, "parked-1");
+        assert_eq!(next.status, "parked");
+        assert_eq!(store.list_inputs(&chat_id).await.unwrap().len(), 2);
+        // Delivery update works on pending rows only.
+        assert!(store
+            .update_input_delivery(&chat_id, "parked-1", "queue")
+            .await
+            .unwrap());
+        assert_eq!(
+            store.input_by_id("parked-1").await.unwrap().unwrap().delivery,
+            "queue"
+        );
+        assert!(!store
+            .update_input_delivery(&chat_id, "missing", "steer")
+            .await
+            .unwrap());
+        // Parked rows deliver like queued ones.
+        assert_eq!(
+            store
+                .deliver_input("parked-1", "run-9", "user", "later", false, None)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("parked-1")
+        );
+        assert!(!store
+            .update_input_delivery(&chat_id, "parked-1", "steer")
+            .await
+            .unwrap());
     }
 }

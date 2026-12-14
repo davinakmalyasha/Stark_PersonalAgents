@@ -58,6 +58,7 @@ mod push_watcher;
 mod revert;
 mod schedule_runner;
 mod screen_routes;
+mod session_prompt;
 mod space_store;
 mod voice;
 mod watches;
@@ -960,6 +961,19 @@ async fn main() -> anyhow::Result<()> {
             post(revert_commit_handler),
         )
         .route("/api/session/{session_id}/diff", get(session_diff_handler))
+        .route(
+            "/api/session/{session_id}/prompt",
+            post(session_prompt::session_prompt_handler),
+        )
+        .route(
+            "/api/session/{session_id}/inbox",
+            get(session_prompt::session_inbox_list_handler),
+        )
+        .route(
+            "/api/session/{session_id}/inbox/{inbox_id}",
+            axum::routing::delete(session_prompt::session_inbox_cancel_handler)
+                .patch(session_prompt::session_inbox_update_handler),
+        )
         .route(
             "/api/experimental/session/{session_id}/wait",
             post(session_wait_handler),

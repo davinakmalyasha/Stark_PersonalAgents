@@ -1,7 +1,3 @@
-[submodule "vendor/opencode-rune"]
-	path = vendor/opencode-rune
-	url = https://github.com/anomalyco/opencode-rune
-	branch = dev
 [submodule "vendor/opencode"]
 	path = vendor/opencode
 	url = https://github.com/anomalyco/opencode

@@ -1,21 +1,35 @@
-# Vendored upstream references
+# Vendored upstream reference
 
-This directory holds the upstream repositories Stark follows. They are the
-source of truth for how core features are implemented. Stark code must follow
-them byte-identical in behavior; only Stark's visual design (tokens, layout
-constants, dark theme) and Stark-owned backend concepts may differ.
+This directory holds the upstream repository Stark follows. It is the source
+of truth for how core features and the Rune desktop UI are implemented. Stark
+code must follow it byte-identical in behavior; only Stark's visual design
+(tokens, layout constants, dark theme) and Stark-owned backend concepts may
+differ.
 
 | Reference | Submodule | Upstream branch | Pinned SHA (update on pull) |
 |---|---|---|---|
-| opencode-rune (Rust desktop UI) | `vendor/opencode-rune` | `dev` | `eb86c2765536f00f94ccd755a787b9782cb8b9eb` |
-| opencode (agent backend/CLI) | `vendor/opencode` | `dev` | `c02cfe446325e4deb93684ead2b76c7d9639989d` |
+| opencode (agent backend/CLI + Rune desktop UI) | `vendor/opencode` | `dev` | `f3fc5c1e26f1b5bd8b28ffff27297ad57f8dfade` |
 
-Rune framework revs (must stay in lockstep):
+The Rune desktop app lives inside the official reference at
+`vendor/opencode/packages/desktop/` (`apps/`, `features/`, `crates/`,
+`plugins/`, `skills/`, and assets). The former `vendor/opencode-rune`
+submodule was removed because official `anomalyco/opencode` now contains that
+tree. Map old references as:
+
+```text
+vendor/opencode-rune/<path>
+  -> vendor/opencode/packages/desktop/<path>
+```
+
+Rune framework revs:
 
 | Consumer | Rune rev |
 |---|---|
-| `vendor/opencode-rune` pins | `3c6fb2a3f0a5a0d528fc260517f177b041e9f9fa` |
-| `desktop-rune` pins (`desktop-rune/Cargo.toml` + `Cargo.lock`) | `3c6fb2a3f0a5a0d528fc260517f177b041e9f9fa` |
+| reference (`vendor/opencode/packages/desktop/Cargo.toml`) pins | `a3d635d18b546e83f992b14a4a34e982c2214d51` |
+| `desktop-rune` pins (`desktop-rune/Cargo.toml` + `Cargo.lock`, this branch's baseline; UI alignment to the reference rev pending) | `3c6fb2a3f0a5a0d528fc260517f177b041e9f9fa` |
+
+`desktop-rune` is intentionally unchanged by the reference-only sync; the UI
+workstream aligns it to the reference Rune rev when porting.
 
 ## What follows upstream byte-identical
 
@@ -25,31 +39,35 @@ changes one of these, port the change; do not invent a Stark variant.
 
 - Run lifecycle / inbox: `vendor/opencode/packages/core/src/session/prompt.ts`,
   `inbox.ts`, `execution.ts`, `run-coordinator.ts`, `session.ts`;
-  client `vendor/opencode-rune/apps/desktop/src/session/inbox/*`,
+  client `vendor/opencode/packages/desktop/apps/desktop/src/session/inbox/*`,
   `session/events/*`, `session/pages/*`,
-  `crates/opencode-runtime/src/machines/*`.
+  `packages/desktop/crates/opencode-runtime/src/machines/*`.
 - Stream/SSE: `vendor/opencode/packages/server/src/event-feed.ts`,
   `handlers/event.ts`, `core/src/session/event.ts`, `message-updater.ts`;
-  client `session/events/stream/*`, `events/incoming.ts`.
+  client `packages/desktop/apps/desktop/src/session/events/*`.
 - Tool calling + subagents: `vendor/opencode/packages/core/src/tool/*`,
   `session/subagent-*.ts`, `stop-tree.ts`;
-  client `crates/session-view/src/tools/*`, `activity/*`, `subagent_card.rs`,
-  `features/subagents/*`, `features/inbox/*`.
+  client `packages/desktop/crates/session-view/src/tools/*`, `activity/*`,
+  `subagent_card.rs`, `packages/desktop/features/subagents/*`,
+  `packages/desktop/features/inbox/*`.
 - Shell/PTY: `vendor/opencode` schema `shell/pty/persistent-pty`,
   `server/src/handlers/shell|pty|persistent-pty*`;
-  client `crates/terminal/*` (`persistent_pty.rs`, `pty.rs`),
-  `features/subagents/src/shells/*`, `features/terminal-surface/*`.
+  client `packages/desktop/crates/terminal/*` (`persistent_pty.rs`, `pty.rs`),
+  `packages/desktop/features/subagents/src/shells/*`,
+  `packages/desktop/features/terminal-surface/*`.
 - Memory/context: `vendor/opencode/packages/core/src/session/context*.ts`,
   `compaction*.ts`, `instructions*.ts`, `skill.ts`;
-  client `crates/session-view/src/compaction.rs`, `usage.rs`, `sources_chip.rs`.
+  client `packages/desktop/crates/session-view/src/compaction.rs`, `usage.rs`,
+  `sources_chip.rs`.
 - Codemode: `vendor/opencode/packages/codemode/src/codemode/*` (tool contract,
   snapshot/identity, step cap).
 - Session timeline/projection/composer/pickers/menus as listed before:
-  `crates/session-view/src/timeline/*`, `turns/*`, `working.rs`,
-  `run_state.rs`, `apps/desktop/src/session/*`, `apps/desktop/src/shell/*`.
+  `packages/desktop/crates/session-view/src/timeline/*`, `turns/*`,
+  `working.rs`, `run_state.rs`, `packages/desktop/apps/desktop/src/session/*`,
+  `packages/desktop/apps/desktop/src/shell/*`.
 
 If a Stark adaptation is unavoidable, note it inline with
-`// DIVERGES FROM vendor/opencode(-rune) (<path>): <reason>` so the next pull
+`// DIVERGES FROM vendor/opencode (<path>): <reason>` so the next pull
 can re-check it.
 
 ## What stays Stark-owned (concepts, not upstream code)
@@ -67,13 +85,13 @@ can re-check it.
 ## Updating (this is the "just pull" workflow)
 
 ```powershell
-# Update both references to latest upstream dev, then record the SHAs below.
+# Update the reference to latest upstream dev, then record the SHA above.
 .\scripts\vendor-pull.ps1
 ```
 
-The script runs `git submodule update --remote --merge` for both entries,
-prints the new SHAs, and prints the rune rev `vendor/opencode-rune` now pins
-(from its `Cargo.toml`) so `desktop-rune/Cargo.toml`, `Cargo.lock`, and the pin
-table above can be bumped in the same commit. Then re-run
-`.\scripts\check-rune.ps1` and port any upstream behavior changes before
-pushing.
+The script runs `git submodule update --remote --merge` for
+`vendor/opencode`, prints the new SHA, and reads the Rune rev now pinned by
+`vendor/opencode/packages/desktop/Cargo.toml` so `desktop-rune/Cargo.toml`,
+`Cargo.lock`, and the pin table above can be bumped when porting UI changes.
+Then re-run `.\scripts\check-rune.ps1` and port any upstream behavior changes
+before pushing.

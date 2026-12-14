@@ -1,8 +1,8 @@
-# Pull the vendored upstream references to latest dev.
+# Pull the vendored upstream reference to latest dev.
 # Usage: .\scripts\vendor-pull.ps1
-# Updates vendor/opencode-rune and vendor/opencode in place (see vendor/VENDOR.md),
-# prints the new SHAs, and prints the rune rev opencode-rune now pins so
-# desktop-rune/Cargo.toml + Cargo.lock can be bumped in lockstep in the same commit.
+# Updates vendor/opencode in place (see vendor/VENDOR.md), prints the new SHA,
+# and prints the rune rev packages/desktop now pins so desktop-rune/Cargo.toml
+# + Cargo.lock can be bumped in lockstep when porting UI changes.
 
 $ErrorActionPreference = "Stop"
 $root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
@@ -18,26 +18,24 @@ function Update-One([string]$path) {
     return $sha
 }
 
-$runeRef = Update-One "vendor/opencode-rune"
 $opencodeRef = Update-One "vendor/opencode"
 
 Write-Host ""
-Write-Host "New pins (record in vendor/VENDOR.md):"
-Write-Host "  opencode-rune: $runeRef"
-Write-Host "  opencode:      $opencodeRef"
+Write-Host "New pin (record in vendor/VENDOR.md):"
+Write-Host "  opencode: $opencodeRef"
 
-$refCargo = Join-Path $root "vendor/opencode-rune/Cargo.toml"
+$refCargo = Join-Path $root "vendor/opencode/packages/desktop/Cargo.toml"
 $runeRev = (Select-String -Path $refCargo -Pattern 'git = "https://github.com/anomalyco/rune", rev = "([0-9a-f]{40})"' |
     Select-Object -First 1).Matches.Groups[1].Value
 Write-Host ""
-Write-Host "opencode-rune now pins rune rev: $runeRev"
+Write-Host "opencode packages/desktop now pins rune rev: $runeRev"
 
 $ourCargo = Join-Path $root "desktop-rune/Cargo.toml"
 $ourRev = (Select-String -Path $ourCargo -Pattern 'rev = "([0-9a-f]{40})"' |
     Select-Object -First 1).Matches.Groups[1].Value
-Write-Host "desktop-rune currently pins:   $ourRev"
+Write-Host "desktop-rune currently pins:                $ourRev"
 if ($runeRev -ne $ourRev) {
-    Write-Host "ACTION: bump desktop-rune/Cargo.toml (+ lockfile) to $runeRev in the same commit." -ForegroundColor Yellow
+    Write-Host "ACTION: bump desktop-rune/Cargo.toml (+ lockfile) to $runeRev when porting UI changes." -ForegroundColor Yellow
 } else {
     Write-Host "Rune revs already match."
 }

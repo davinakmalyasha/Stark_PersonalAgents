@@ -224,6 +224,8 @@ pub async fn record_instructions_update(
     writer: &mut RolloutWriter,
     chat_id: &str,
     content: &str,
+    delta: &std::collections::BTreeMap<String, String>,
+    ordered_sources: &[String],
 ) -> u64 {
     record(
         store,
@@ -238,7 +240,11 @@ pub async fn record_instructions_update(
                 model: None,
                 stop_reason: None,
             },
-            metadata: Some(json!({ "notice": "instructions" })),
+            metadata: Some(json!({
+                "notice": "instructions",
+                "instructionSources": ordered_sources,
+                "instructionDelta": delta,
+            })),
         },
     )
     .await

@@ -613,6 +613,17 @@ preserved through records and import; unavailable captures use
 upstream's unavailable-output text). Start failures admit a
 synthetic error notice without waking, then return 503.
 
+Instruction updates record `system` messages carrying
+`metadata.notice = "instructions"` plus `instructionSources`
+(source order) and `instructionDelta` (source key → hash or
+`"removed"`), projected with upstream's
+`Instructions updated: <sources>` description and metadata, and
+emitted as `session.instructions.updated` (`{sessionID, delta,
+text?}`) after the fold commits. Initial-baseline and
+empty-render observations publish the delta event without text
+(durable delta-only records; no system message, as upstream);
+history retirement of notices at compaction epochs is unchanged.
+
 Canonical alias/debug routes: `GET /api/location` (+ `POST
 …/reload`), `GET /api/agent[/{id}]`, `GET /api/model` (repeatable
 `types`, default chat) and `/api/model/default`,

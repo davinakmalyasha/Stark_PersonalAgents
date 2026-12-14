@@ -191,6 +191,13 @@ pub enum EventMsgPayload {
         name: String,
         text: String,
     },
+    /// Upstream `session.instructions.updated` without rendered
+    /// text (initial baseline / empty-render deltas): durable-only
+    /// delta carrier; the projector applies it to instruction
+    /// state with no system message.
+    InstructionsUpdated {
+        delta: std::collections::BTreeMap<String, String>,
+    },
     /// Upstream `session.shell.started` for a session-opened shell.
     /// Session shells complete via a synthetic notice, so history
     /// replay ignores shell records (background semantics).

@@ -3487,13 +3487,35 @@ fn spawn_canvas_notification(state: ServerState, chat_id: String, report: String
 fn rollout_event(line: &stark_store::rollout::RolloutLine) -> (&'static str, String) {
     use stark_store::rollout::{EventMsgPayload, ResponseItemPayload, RolloutItem};
     match &line.item {
-        RolloutItem::ResponseItem { payload, .. } => match payload {
+        RolloutItem::ResponseItem { payload, metadata } => match payload {
             ResponseItemPayload::Message { role, content, .. } => {
                 let text = match content {
                     Value::String(text) => text.clone(),
                     other => other.to_string(),
                 };
-                ("delta", json!({"kind": "text", "role": role, "text": text}).to_string())
+                if role == "system"
+                    && metadata
+                        .as_ref()
+                        .and_then(|meta| meta.get("notice"))
+                        .and_then(Value::as_str)
+                        == Some("instructions")
+                {
+                    // Legacy pre-delta records replay with an empty
+                    // delta object (never null); empty text is
+                    // omitted like upstream initial observations.
+                    let delta = metadata
+                        .as_ref()
+                        .and_then(|meta| meta.get("instructionDelta"))
+                        .cloned()
+                        .unwrap_or_else(|| json!({}));
+                    let mut data = json!({"delta": delta});
+                    if !text.is_empty() {
+                        data["text"] = json!(text);
+                    }
+                    ("session.instructions.updated", data.to_string())
+                } else {
+                    ("delta", json!({"kind": "text", "role": role, "text": text}).to_string())
+                }
             }
             ResponseItemPayload::Reasoning { summary, .. } => {
                 let text = summary.first().map(|entry| entry.text.clone()).unwrap_or_default();
@@ -3601,6 +3623,10 @@ fn rollout_event(line: &stark_store::rollout::RolloutLine) -> (&'static str, Str
                 }
                 ("session.shell.ended", data.to_string())
             }
+            EventMsgPayload::InstructionsUpdated { delta } => (
+                "session.instructions.updated",
+                json!({"delta": delta}).to_string(),
+            ),
             EventMsgPayload::Idle { outcome, error } => (
                 match outcome {
                     stark_store::rollout::IdleOutcome::Succeeded => "session.execution.succeeded",
@@ -3828,6 +3854,7 @@ fn is_lifecycle_event(event: &str) -> bool {
             | "session.compaction.failed"
             | "session.shell.started"
             | "session.shell.ended"
+            | "session.instructions.updated"
     )
 }
 
@@ -7079,13 +7106,18 @@ fn map_rollout_messages(harness_root: &std::path::Path, chat_id: &str) -> Vec<Va
                         model,
                         ..
                     },
-                ..
+                metadata,
             } => {
-                let base = json!({
+                let mut base = json!({
                     "id": message_id(id),
                     "sessionID": chat_id,
                     "time": {"created": created},
                 });
+                if let Some(meta) = metadata
+                    && meta.as_object().is_some_and(|object| !object.is_empty())
+                {
+                    base["metadata"] = json!(meta);
+                }
                 match role.as_str() {
                     "user" => {
                         let mut message = base;
@@ -7120,6 +7152,24 @@ fn map_rollout_messages(harness_root: &std::path::Path, chat_id: &str) -> Vec<Va
                         let mut message = base;
                         message["type"] = json!("system");
                         message["text"] = json!(rollout_content_text(content));
+                        // Instruction-update notices carry upstream's
+                        // description + metadata (notice/sources/delta).
+                        if let Some(meta) = metadata
+                            && meta.get("notice").and_then(Value::as_str) == Some("instructions")
+                        {
+                            if let Some(sources) =
+                                meta.get("instructionSources").and_then(Value::as_array)
+                            {
+                                let joined = sources
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                message["description"] =
+                                    json!(format!("Instructions updated: {joined}"));
+                            }
+                            message["metadata"] = json!(meta);
+                        }
                         messages.push(message);
                         last_assistant = None;
                     }
@@ -7944,7 +7994,10 @@ async fn session_import_handler(
                 model: model_id,
                 stop_reason: None,
             },
-            metadata: None,
+            metadata: source
+                .get("metadata")
+                .filter(|value| value.is_object())
+                .cloned(),
         }
     };
     for message in &messages {
@@ -19973,6 +20026,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn instructions_notice_projects_description_and_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = stark_store::ChatStore::open(dir.path()).await.unwrap();
+        let mut writer = stark_store::rollout::RolloutWriter::open(
+            dir.path(),
+            "ses-instructions",
+            "ws-harness",
+            dir.path(),
+            "mock",
+        )
+        .await
+        .unwrap();
+        // Producer path: ordered sources are preserved as given
+        // (source order, not the delta map's alphabetical order).
+        let mut delta = std::collections::BTreeMap::new();
+        delta.insert("core/date".to_string(), "removed".to_string());
+        delta.insert("core/rules".to_string(), "abc123".to_string());
+        stark_core::record_instructions_update(
+            &store,
+            &mut writer,
+            "ses-instructions",
+            "Updated instructions text",
+            &delta,
+            &["core/rules".to_string(), "core/date".to_string()],
+        )
+        .await;
+        // Legacy notice-only record (pre-delta rollouts).
+        writer
+            .append(stark_store::rollout::RolloutItem::ResponseItem {
+                payload: stark_store::rollout::ResponseItemPayload::Message {
+                    id: None,
+                    role: "system".to_string(),
+                    content: json!("Legacy notice text"),
+                    provider: None,
+                    model: None,
+                    stop_reason: None,
+                },
+                metadata: Some(json!({"notice": "instructions"})),
+            })
+            .await
+            .unwrap();
+        drop(writer);
+
+        let messages = map_rollout_messages(dir.path(), "ses-instructions");
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        assert_eq!(messages[0]["type"], "system");
+        assert_eq!(messages[0]["text"], "Updated instructions text");
+        assert_eq!(
+            messages[0]["description"],
+            "Instructions updated: core/rules, core/date"
+        );
+        assert_eq!(messages[0]["metadata"]["notice"], "instructions");
+        assert_eq!(
+            messages[0]["metadata"]["instructionDelta"]["core/date"],
+            "removed"
+        );
+
+        // Durable replay uses the upstream event name/shape.
+        let rollout_path =
+            stark_store::rollout::find_rollout(dir.path(), "ses-instructions").unwrap();
+        let lines = stark_store::rollout::read_rollout(&rollout_path);
+        let (event_type, data) = rollout_event(&lines[1]);
+        assert_eq!(event_type, "session.instructions.updated");
+        let parsed: Value = serde_json::from_str(&data).unwrap();
+        assert_eq!(parsed["text"], "Updated instructions text");
+        assert_eq!(parsed["delta"]["core/rules"], "abc123");
+        // Legacy notice-only record replays with an empty delta
+        // object (never null) and its text.
+        let (event_type, data) = rollout_event(&lines[2]);
+        assert_eq!(event_type, "session.instructions.updated");
+        let parsed: Value = serde_json::from_str(&data).unwrap();
+        assert_eq!(parsed["delta"], json!({}));
+        assert_eq!(parsed["text"], "Legacy notice text");
+    }
+
+    #[tokio::test]
     async fn worktree_create_list_remove_refresh_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("repo");
@@ -21227,6 +21356,9 @@ mod tests {
         assert!(is_lifecycle_event("done"));
         assert!(is_lifecycle_event("error"));
         assert!(is_lifecycle_event("turn_complete"));
+        assert!(is_lifecycle_event("session.instructions.updated"));
+        assert!(is_lifecycle_event("session.shell.started"));
+        assert!(is_lifecycle_event("session.compaction.ended"));
         assert!(!is_lifecycle_event("delta"));
 
         let types = Some(Arc::new(HashSet::from(["delta".to_string()])));

@@ -45,6 +45,7 @@ mod prompt;
 pub mod push;
 pub mod references;
 mod rollout_trace;
+pub use rollout_trace::record_instructions_update;
 mod schedules;
 mod status_budget;
 mod turn_timing;
@@ -708,7 +709,18 @@ async fn prepare_instructions(
     let initial = match crate::context::prepare(&ctx.store, &ctx.chat_id, &sources).await {
         Ok(prepared) => {
             let mut seq = last_seq;
-            if let Some(update) = prepared.update_text.as_deref()
+            // Upstream publishes InstructionsUpdated for every
+            // non-empty observation (initial baseline and
+            // empty-render deltas included, without text); only the
+            // chronological system *message* requires rendered text.
+            let publish = prepared.initial || !prepared.admission.delta.is_empty();
+            let ordered_sources: Vec<String> = sources
+                .iter()
+                .map(|source| source.key.clone())
+                .filter(|key| prepared.admission.delta.contains_key(key))
+                .collect();
+            if publish
+                && let Some(update) = prepared.update_text.as_deref()
                 && let Some(writer) = writer.as_mut()
             {
                 let ordinal = rollout_trace::record_instructions_update(
@@ -716,6 +728,8 @@ async fn prepare_instructions(
                     writer,
                     &ctx.chat_id,
                     update,
+                    &prepared.admission.delta,
+                    &ordered_sources,
                 )
                 .await;
                 seq = ordinal as i64;
@@ -728,11 +742,46 @@ async fn prepare_instructions(
                         instructions_notice: true,
                     },
                 });
-            }
-            if let Err(error) =
-                crate::context::commit(&ctx.store, &ctx.chat_id, &prepared, seq).await
+            } else if publish
+                && prepared.update_text.is_none()
+                && let Some(writer) = writer.as_mut()
             {
+                rollout_trace::record(
+                    &ctx.store,
+                    writer,
+                    &ctx.chat_id,
+                    stark_store::rollout::RolloutItem::EventMsg {
+                        payload: stark_store::rollout::EventMsgPayload::InstructionsUpdated {
+                            delta: prepared.admission.delta.clone(),
+                        },
+                    },
+                )
+                .await;
+            }
+            let committed = crate::context::commit(&ctx.store, &ctx.chat_id, &prepared, seq).await;
+            if let Err(error) = &committed {
                 tracing::warn!("instruction commit failed for {}: {error}", ctx.chat_id);
+            }
+            if publish && committed.is_ok() {
+                let mut delta_object = serde_json::Map::new();
+                for key in &ordered_sources {
+                    if let Some(value) = prepared.admission.delta.get(key) {
+                        delta_object.insert(key.clone(), json!(value));
+                    }
+                }
+                for (key, value) in &prepared.admission.delta {
+                    delta_object
+                        .entry(key.clone())
+                        .or_insert_with(|| json!(value));
+                }
+                let mut data = json!({
+                    "sessionID": ctx.chat_id,
+                    "delta": Value::Object(delta_object),
+                });
+                if let Some(update) = prepared.update_text.as_deref() {
+                    data["text"] = json!(update);
+                }
+                ctx.emit("session.instructions.updated", data);
             }
             match crate::context::initial(&ctx.store, &ctx.chat_id, &sources).await {
                 Ok(initial) => initial,

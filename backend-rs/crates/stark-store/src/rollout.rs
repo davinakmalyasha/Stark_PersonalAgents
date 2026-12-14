@@ -159,6 +159,19 @@ pub enum EventMsgPayload {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<Box<CompactionErrorPayload>>,
     },
+    /// Upstream `session.moved`: the session's location changed.
+    /// Model-visible on replay as a user message (history.rs).
+    /// Stark sessions have no subpath; `project_id` is the Stark
+    /// workspace id the session moved to.
+    LocationSwitched {
+        directory: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        previous_directory: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        previous_project_id: Option<String>,
+    },
     TurnStarted {
         turn_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]

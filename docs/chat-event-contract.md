@@ -517,9 +517,26 @@ record an interrupted idle with reason `"user"`, settle the
 assistant, and pause goals. `started` is per run invocation
 (upstream: per busy period — Stark's last-step exit does not
 coalesce queued follow-ups into the same execution).
-`location-switched` records are not yet recorded (queued with
-the remaining message-projection slice: synthetic/skill/shell
-types and compaction states).
+
+Session moves (`POST /api/session/{id}/move`) record a
+`location-switched` message and publish `session.moved`
+(`{sessionID, location:{directory}, projectID?}`) after the move
+tool applies; `previous` carries the pre-move
+location/project. History replay lowers the record to a user
+message (`The working directory has been changed to <dir>.`),
+matching upstream `to-llm-message`. Nonexistent/file destinations
+are rejected with upstream's verbatim `Directory does not exist: …`
+/ `Not a directory: …` messages, and `delivery` must be
+`steer|queue` when present. Divergence (inline marker in
+`session_move_handler`): Stark applies moves immediately and
+re-roots the project at the target directory (upstream resolves
+the destination project computing subpath relative to it, hands
+active executions an inbox move applied at step boundaries,
+cascades to children, and probes destination configuration);
+Stark has no subpath or sandbox `workspaceID` model (its workspace
+id rides in `projectID`); codemode `session.move` tool calls are
+not yet record-equivalent. Synthetic/skill/shell message types
+and compaction running/failed states remain queued.
 
 Canonical alias/debug routes: `GET /api/location` (+ `POST
 …/reload`), `GET /api/agent[/{id}]`, `GET /api/model` (repeatable

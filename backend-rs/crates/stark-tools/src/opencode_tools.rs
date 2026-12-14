@@ -271,17 +271,28 @@ pub async fn session_move(ctx: &ToolContext, args: &Value) -> ToolOutcome {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let expanded = match input_directory.strip_prefix("~/") {
-        Some(rest) => std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
+    // Upstream FileAccess.resolvePath expands `~`, `~/` and (on
+    // Windows) `~\` against the home directory.
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    let expanded = if input_directory == "~" {
+        home.as_ref()
+            .map(|home| PathBuf::from(home).to_string_lossy().into_owned())
+            .unwrap_or_else(|| input_directory.clone())
+    } else if let Some(rest) = input_directory.strip_prefix("~/").or_else(|| {
+        cfg!(windows)
+            .then(|| input_directory.strip_prefix("~\\"))
+            .flatten()
+    }) {
+        home.as_ref()
             .map(|home| {
                 PathBuf::from(home)
                     .join(rest)
                     .to_string_lossy()
                     .into_owned()
             })
-            .unwrap_or_else(|| input_directory.clone()),
-        None => input_directory.clone(),
+            .unwrap_or_else(|| input_directory.clone())
+    } else {
+        input_directory.clone()
     };
     let base_dir = if current_dir.is_empty() {
         ctx.workspace.to_string_lossy().into_owned()
@@ -289,6 +300,14 @@ pub async fn session_move(ctx: &ToolContext, args: &Value) -> ToolOutcome {
         current_dir.clone()
     };
     let directory = crate::paths::resolve_lexical(std::path::Path::new(&base_dir), &expanded);
+    // Upstream DestinationNotFound/NotDirectory errors, verbatim.
+    let directory_display = directory.to_string_lossy().replace('\\', "/");
+    if !directory.exists() {
+        return ToolOutcome::err(format!("Directory does not exist: {directory_display}"));
+    }
+    if !directory.is_dir() {
+        return ToolOutcome::err(format!("Not a directory: {directory_display}"));
+    }
     let inside = directory.starts_with(&ctx.workspace)
         || (!current_dir.is_empty() && directory.starts_with(&current_dir));
     if !inside
@@ -308,7 +327,11 @@ pub async fn session_move(ctx: &ToolContext, args: &Value) -> ToolOutcome {
         Some(record) => (record.id, PathBuf::from(record.path)),
         None => match registry.add(&directory.to_string_lossy(), "") {
             Ok(record) => (record.id, PathBuf::from(record.path)),
-            Err(_) => (ctx.workspace_id.clone(), directory.clone()),
+            Err(error) => {
+                return ToolOutcome::err(format!(
+                    "Unable to move session to {input_directory}: {error}"
+                ));
+            }
         },
     };
     match store
@@ -326,6 +349,7 @@ pub async fn session_move(ctx: &ToolContext, args: &Value) -> ToolOutcome {
         .with_metadata(json!({
             "sessionID": session_id,
             "directory": workspace_path.to_string_lossy(),
+            "workspaceID": workspace_id,
         })),
         _ => ToolOutcome::err(format!("Unable to move session to {input_directory}")),
     }

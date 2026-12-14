@@ -3523,6 +3523,19 @@ fn rollout_event(line: &stark_store::rollout::RolloutLine) -> (&'static str, Str
                 "model_switched",
                 json!({"model": model, "previous": previous}).to_string(),
             ),
+            EventMsgPayload::LocationSwitched {
+                directory,
+                project_id,
+                previous_directory: _,
+                previous_project_id: _,
+            } => (
+                "session.moved",
+                json!({
+                    "location": {"directory": directory},
+                    "projectID": project_id,
+                })
+                .to_string(),
+            ),
             EventMsgPayload::Idle { outcome, error } => (
                 match outcome {
                     stark_store::rollout::IdleOutcome::Succeeded => "session.execution.succeeded",
@@ -3681,6 +3694,7 @@ fn is_lifecycle_event(event: &str) -> bool {
             | "session.execution.succeeded"
             | "session.execution.failed"
             | "session.execution.interrupted"
+            | "session.moved"
     )
 }
 
@@ -7115,6 +7129,38 @@ fn map_rollout_messages(harness_root: &std::path::Path, chat_id: &str) -> Vec<Va
                 last_assistant = None;
             }
             RolloutItem::EventMsg {
+                payload:
+                    stark_store::rollout::EventMsgPayload::LocationSwitched {
+                        directory,
+                        project_id,
+                        previous_directory,
+                        previous_project_id,
+                    },
+            } => {
+                let mut message = json!({
+                    "id": format!("m{ordinal}"),
+                    "sessionID": chat_id,
+                    "type": "location-switched",
+                    "location": {"directory": directory},
+                    "time": {"created": created},
+                });
+                if let Some(project_id) = project_id {
+                    message["projectID"] = json!(project_id);
+                }
+                if previous_directory.is_some() || previous_project_id.is_some() {
+                    let mut previous = json!({});
+                    if let Some(previous_directory) = previous_directory {
+                        previous["location"] = json!({"directory": previous_directory});
+                    }
+                    if let Some(previous_project_id) = previous_project_id {
+                        previous["projectID"] = json!(previous_project_id);
+                    }
+                    message["previous"] = previous;
+                }
+                messages.push(message);
+                last_assistant = None;
+            }
+            RolloutItem::EventMsg {
                 payload: stark_store::rollout::EventMsgPayload::Idle { outcome, error },
             } => {
                 // Upstream settleAssistant targets the latest
@@ -7651,6 +7697,41 @@ async fn session_import_handler(
                             previous: message
                                 .get("previous")
                                 .map(|previous| session_model_string(Some(previous))),
+                        },
+                    })
+                    .await;
+            }
+            "location-switched" => {
+                let directory = message
+                    .get("location")
+                    .and_then(|location| location.get("directory"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                if directory.is_empty() {
+                    // Upstream AbsolutePath is required; never
+                    // fabricate an empty-directory record.
+                    continue;
+                }
+                let _ = writer
+                    .append(RolloutItem::EventMsg {
+                        payload: stark_store::rollout::EventMsgPayload::LocationSwitched {
+                            directory,
+                            project_id: message
+                                .get("projectID")
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
+                            previous_directory: message
+                                .get("previous")
+                                .and_then(|previous| previous.get("location"))
+                                .and_then(|location| location.get("directory"))
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
+                            previous_project_id: message
+                                .get("previous")
+                                .and_then(|previous| previous.get("projectID"))
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
                         },
                     })
                     .await;
@@ -8451,10 +8532,12 @@ async fn record_rollout_event_msg(
             // lock, so the switch record goes through the store's
             // unlocked append (tail repair + raw ordinal scan +
             // follower broadcast; the locked writer rescans on its
-            // next append, so ordinals never collide). The record is
-            // still written before the chats-row update, so a failed
-            // update can leave a record ahead of the stored value
-            // (upstream's event-first order is replayable by seq).
+            // next append, so ordinals never collide). Switch
+            // callers write before the chats-row update, so a
+            // failed update can leave a record ahead of the stored
+            // value; the move caller writes after applying (see
+            // session_move_handler). Upstream's event-first order
+            // is replayable by seq in both cases.
             let ordinal = stark_store::rollout::append_rollout_item_unlocked(
                 &state.harness_root,
                 chat_id,
@@ -8683,12 +8766,104 @@ async fn session_move_handler(
     if let Some(object) = args.as_object_mut() {
         object.insert("sessionID".to_string(), json!(session_id));
     }
+    // Upstream delivery is `steer|queue` (default steer); Stark
+    // applies immediately either way (see marker below) but rejects
+    // other values at decode like the upstream schema.
+    if let Some(delivery) = request.get("delivery")
+        && !matches!(delivery, Value::String(value) if matches!(value.as_str(), "steer" | "queue"))
+    {
+        return bad_request("delivery must be steer or queue".to_string()).into_response();
+    }
     let outcome = stark_tools::opencode_tools::session_move(&ctx, &args).await;
     if outcome.is_error {
-        bad_request(outcome.content).into_response()
-    } else {
-        StatusCode::NO_CONTENT.into_response()
+        return bad_request(outcome.content).into_response();
     }
+    // DIVERGES FROM vendor/opencode (packages/core/src/session/move.ts):
+    // upstream resolves the destination project and computes
+    // subpath relative to it, hands active executions an inbox move
+    // applied at step boundaries, cascades to child sessions, and
+    // probes destination configuration (DestinationUnavailable).
+    // Stark applies the move immediately via the session_move tool,
+    // re-roots the project at the target directory, has no
+    // subpath/workspaceID (sandbox identity) model, and codemode
+    // session.move is not record-equivalent. The record/event are
+    // written after the tool applies the move; if recording fails
+    // the applied move stands (warned) rather than reporting
+    // failure for a succeeded move.
+    let post_row = state.store.get_chat(&session_id).await.ok().flatten();
+    // The tool's outcome metadata is authoritative for the
+    // destination it applied; the re-read row is only a fallback.
+    let directory = outcome
+        .metadata
+        .as_ref()
+        .and_then(|meta| meta.get("directory"))
+        .and_then(Value::as_str)
+        .filter(|path| !path.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            post_row
+                .as_ref()
+                .and_then(|row| row.get("workspacePath"))
+                .and_then(Value::as_str)
+                .filter(|path| !path.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    let project_id = outcome
+        .metadata
+        .as_ref()
+        .and_then(|meta| meta.get("workspaceID"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            post_row
+                .as_ref()
+                .and_then(|row| row.get("workspaceId"))
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+        });
+    let previous_directory = (!workspace_path.is_empty())
+        .then(|| workspace_path.clone())
+        .or_else(|| Some(state.harness_root.to_string_lossy().to_string()));
+    let previous_project_id = row
+        .get("workspaceId")
+        .or_else(|| row.get("workspace_id"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    if directory.is_empty() {
+        tracing::warn!(
+            "session move applied without a destination directory; skipping switch record for {session_id}"
+        );
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    let record_row = post_row.as_ref().unwrap_or(&row);
+    if let Err(error) = record_rollout_event_msg(
+        &state,
+        record_row,
+        &session_id,
+        stark_store::rollout::EventMsgPayload::LocationSwitched {
+            directory: directory.clone(),
+            project_id: project_id.clone(),
+            previous_directory,
+            previous_project_id,
+        },
+    )
+    .await
+    {
+        tracing::warn!("session move applied but switch record failed for {session_id}: {error}");
+    }
+    let mut data = json!({
+        "sessionID": session_id,
+        "location": {"directory": directory},
+    });
+    if let Some(project_id_value) = project_id {
+        data["projectID"] = json!(project_id_value);
+    }
+    emit_session_event(&state, &session_id, ServerEvent::new("session.moved", data));
+    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn session_view_handler(
@@ -17893,6 +18068,95 @@ mod tests {
             Some("yes")
         );
 
+        // Session move records a location-switched message and
+        // publishes session.moved on the global feed.
+        let (feed_id, mut feed_rx) = state.event_feed.subscribe(None);
+        let pre_move_id = state.store.get_chat("ses-tier2").await.unwrap().unwrap()["workspaceId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let subdir = work.join("sub");
+        std::fs::create_dir_all(&subdir).unwrap();
+        let moved = session_move_handler(
+            State(state.clone()),
+            Path("ses-tier2".to_string()),
+            Json(json!({"directory": subdir.to_string_lossy()})),
+        )
+        .await;
+        assert_eq!(moved.status(), StatusCode::NO_CONTENT);
+        let messages = map_rollout_messages(&state.harness_root, "ses-tier2");
+        let location_switched: Vec<&Value> = messages
+            .iter()
+            .filter(|message| message["type"] == "location-switched")
+            .collect();
+        assert_eq!(location_switched.len(), 1, "{messages:?}");
+        let directory = location_switched[0]["location"]["directory"]
+            .as_str()
+            .unwrap()
+            .replace('\\', "/");
+        assert!(directory.ends_with("/sub"), "{location_switched:?}");
+        let previous_directory = location_switched[0]["previous"]["location"]["directory"]
+            .as_str()
+            .unwrap()
+            .replace('\\', "/");
+        assert_eq!(
+            previous_directory,
+            work.to_string_lossy().replace('\\', "/")
+        );
+        let post_move_id = state.store.get_chat("ses-tier2").await.unwrap().unwrap()["workspaceId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(!post_move_id.is_empty(), "{location_switched:?}");
+        assert_eq!(location_switched[0]["projectID"], json!(post_move_id));
+        assert_eq!(
+            location_switched[0]["previous"]["projectID"],
+            json!(pre_move_id)
+        );
+        let mut saw_moved = false;
+        for _ in 0..20 {
+            let frame =
+                match tokio::time::timeout(std::time::Duration::from_millis(200), feed_rx.recv())
+                    .await
+                {
+                    Ok(Some(frame)) => frame,
+                    _ => break,
+                };
+            let parsed: Value = serde_json::from_str(&frame).unwrap_or(Value::Null);
+            if parsed["type"] == "session.moved" {
+                assert_eq!(parsed["data"]["sessionID"], "ses-tier2", "{frame}");
+                assert!(
+                    parsed["data"]["location"]["directory"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .replace('\\', "/")
+                        .ends_with("/sub"),
+                    "{frame}"
+                );
+                assert_eq!(parsed["data"]["projectID"], json!(post_move_id), "{frame}");
+                saw_moved = true;
+                break;
+            }
+        }
+        state.event_feed.unsubscribe(&feed_id);
+        assert!(saw_moved, "session.moved not on global feed");
+        // History replay lowers the switch to a user message
+        // (upstream to-llm-message semantics).
+        let rollout_path =
+            stark_store::rollout::find_rollout(&state.harness_root, "ses-tier2").unwrap();
+        let entries = stark_core::history::entries_from_rollout(
+            &stark_store::rollout::read_rollout(&rollout_path),
+        );
+        assert!(
+            entries.iter().any(|entry| matches!(
+                &entry.kind,
+                stark_core::history::EntryKind::User { text, .. }
+                    if text.contains("The working directory has been changed to")
+                        && text.replace('\\', "/").ends_with("/sub.")
+            )),
+            "{entries:?}"
+        );
+
         // Instruction entries: put/list/remove + size limit.
         let put = session_instruction_entry_put_handler(
             State(state.clone()),
@@ -17952,8 +18216,9 @@ mod tests {
         .await;
         assert_eq!(synthetic_again.status(), StatusCode::OK);
 
-        // Command template from the workspace .opencode/commands dir.
-        let commands_dir = work.join(".opencode").join("commands");
+        // Command template from the (post-move) workspace
+        // .opencode/commands dir.
+        let commands_dir = subdir.join(".opencode").join("commands");
         std::fs::create_dir_all(&commands_dir).unwrap();
         std::fs::write(commands_dir.join("greet.md"), "Say hello to $ARGUMENTS").unwrap();
         let commanded = session_command_handler(

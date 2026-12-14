@@ -6347,7 +6347,18 @@ return await tools.read({ file_path: "a.txt" })"#;
                 "full mode leaked direct {core}: {tool_names:?}"
             );
         }
-        assert_eq!(tool_names.last(), Some(&"execute"), "{tool_names:?}");
+        // `execute` heads the pinned extras (machine tools, websearch
+        // — pinned under full codemode upstream) that Stark appends
+        // after the codemode partition.
+        let execute_at = tool_names
+            .iter()
+            .position(|name| *name == "execute")
+            .expect("execute present");
+        for extra in ["machine_list", "websearch"] {
+            if let Some(at) = tool_names.iter().position(|name| name == &extra) {
+                assert!(execute_at < at, "{extra} before execute: {tool_names:?}");
+            }
+        }
         let execute = first["tools"]
             .as_array()
             .unwrap()

@@ -3515,6 +3515,14 @@ fn rollout_event(line: &stark_store::rollout::RolloutLine) -> (&'static str, Str
                 "agent_context",
                 json!({"agent_key": agent_key, "agent_hash": agent_hash}).to_string(),
             ),
+            EventMsgPayload::AgentSwitched { agent, previous } => (
+                "agent_switched",
+                json!({"agent": agent, "previous": previous}).to_string(),
+            ),
+            EventMsgPayload::ModelSwitched { model, previous } => (
+                "model_switched",
+                json!({"model": model, "previous": previous}).to_string(),
+            ),
             EventMsgPayload::TurnStarted { turn_id, .. } => ("turn_started", json!({"turn_id": turn_id}).to_string()),
             EventMsgPayload::TurnComplete { turn_id, error, last_agent_message, .. } => (
                 "turn_complete",
@@ -6871,6 +6879,9 @@ fn map_rollout_messages(harness_root: &std::path::Path, chat_id: &str) -> Vec<Va
     }
     let mut messages: Vec<Value> = Vec::new();
     let mut last_assistant: Option<usize> = None;
+    // Resolved agent in effect at each assistant message (upstream
+    // stamps `agent` on every Assistant at step start).
+    let mut current_agent: Option<String> = None;
     for (index, line) in lines.iter().enumerate() {
         let created = chrono::DateTime::parse_from_rfc3339(&line.timestamp)
             .map(|parsed| parsed.timestamp_millis())
@@ -6909,6 +6920,9 @@ fn map_rollout_messages(harness_root: &std::path::Path, chat_id: &str) -> Vec<Va
                     "assistant" => {
                         let mut message = base;
                         message["type"] = json!("assistant");
+                        if let Some(agent) = &current_agent {
+                            message["agent"] = json!(agent);
+                        }
                         if let (Some(provider), Some(model)) = (provider, model) {
                             message["model"] =
                                 session_model_ref(&format!("{provider}/{model}"), provider)
@@ -6961,6 +6975,9 @@ fn map_rollout_messages(harness_root: &std::path::Path, chat_id: &str) -> Vec<Va
                                 "cost": 0f64,
                                 "content": [part],
                             });
+                            if let Some(agent) = &current_agent {
+                                message["agent"] = json!(agent);
+                            }
                             messages.push(std::mem::take(&mut message));
                             last_assistant = Some(messages.len() - 1);
                         }
@@ -7009,6 +7026,9 @@ fn map_rollout_messages(harness_root: &std::path::Path, chat_id: &str) -> Vec<Va
                             "cost": 0f64,
                             "content": [part],
                         });
+                        if let Some(agent) = &current_agent {
+                            message["agent"] = json!(agent);
+                        }
                         messages.push(std::mem::take(&mut message));
                         last_assistant = Some(messages.len() - 1);
                     }
@@ -7034,6 +7054,45 @@ fn map_rollout_messages(harness_root: &std::path::Path, chat_id: &str) -> Vec<Va
                     "time": {"created": created},
                     "summary": payload.summary,
                 }));
+                last_assistant = None;
+            }
+            RolloutItem::EventMsg {
+                payload: stark_store::rollout::EventMsgPayload::AgentSwitched { agent, previous },
+            } => {
+                let mut message = json!({
+                    "id": format!("m{ordinal}"),
+                    "sessionID": chat_id,
+                    "type": "agent-switched",
+                    "time": {"created": created},
+                    "agent": agent,
+                });
+                if let Some(previous) = previous {
+                    message["previous"] = json!(previous);
+                }
+                current_agent = Some(agent.clone());
+                messages.push(message);
+                last_assistant = None;
+            }
+            RolloutItem::EventMsg {
+                payload: stark_store::rollout::EventMsgPayload::AgentContext { agent_key, .. },
+            } => {
+                current_agent = Some(agent_key.clone());
+            }
+            RolloutItem::EventMsg {
+                payload: stark_store::rollout::EventMsgPayload::ModelSwitched { model, previous },
+            } => {
+                let mut message = json!({
+                    "id": format!("m{ordinal}"),
+                    "sessionID": chat_id,
+                    "type": "model-switched",
+                    "time": {"created": created},
+                    "model": session_model_ref(model, "").unwrap_or(Value::Null),
+                });
+                if let Some(previous) = previous {
+                    message["previous"] =
+                        json!(session_model_ref(previous, "").unwrap_or(Value::Null));
+                }
+                messages.push(message);
                 last_assistant = None;
             }
             RolloutItem::EventMsg {
@@ -7508,6 +7567,31 @@ async fn session_import_handler(
                         .await;
                 }
             }
+            "agent-switched" => {
+                let _ = writer
+                    .append(RolloutItem::EventMsg {
+                        payload: stark_store::rollout::EventMsgPayload::AgentSwitched {
+                            agent: text_of(message.get("agent").unwrap_or(&Value::Null)),
+                            previous: message
+                                .get("previous")
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
+                        },
+                    })
+                    .await;
+            }
+            "model-switched" => {
+                let _ = writer
+                    .append(RolloutItem::EventMsg {
+                        payload: stark_store::rollout::EventMsgPayload::ModelSwitched {
+                            model: session_model_string(message.get("model")),
+                            previous: message
+                                .get("previous")
+                                .map(|previous| session_model_string(Some(previous))),
+                        },
+                    })
+                    .await;
+            }
             "compaction" => {
                 let summary = text_of(message);
                 let _ = writer
@@ -7532,8 +7616,8 @@ async fn session_import_handler(
                     })
                     .await;
             }
-            // Unsupported message types (idle/agent-selected/...) are
-            // skipped on import; Stark's history lowering needs only
+            // Unsupported message types (idle/...) are skipped on
+            // import; Stark's history lowering needs only
             // user/assistant/tool/compaction items.
             _ => {}
         }
@@ -8183,19 +8267,179 @@ async fn session_interrupt_handler(
     Json(json!({"interrupted": was_running})).into_response()
 }
 
+/// Last run-resolved agent from the rollout (`AgentContext`
+/// records).
+///
+/// DIVERGES FROM vendor/opencode (packages/core/src/session/store.ts):
+/// upstream's fallback is the newest completed, error-free
+/// assistant's agent (`lastAssistantAfter`); Stark records the
+/// run-resolved agent at turn start instead, so a crashed/failed
+/// turn still counts and a run without a definition hash is
+/// invisible here. In practice the run loop also persists the
+/// resolved agent to the chats row, so this rarely fires.
+fn rollout_last_agent_key(harness_root: &std::path::Path, chat_id: &str) -> Option<String> {
+    let path = stark_store::rollout::find_rollout(harness_root, chat_id)?;
+    let lines = stark_store::rollout::read_rollout(&path);
+    lines.iter().rev().find_map(|line| {
+        if let stark_store::rollout::RolloutItem::EventMsg {
+            payload: stark_store::rollout::EventMsgPayload::AgentContext { agent_key, .. },
+        } = &line.item
+        {
+            Some(agent_key.trim().to_ascii_lowercase())
+        } else {
+            None
+        }
+    })
+}
+
+/// Appends a switch record to the session rollout
+/// (upstream: the projector records the switched message when the
+/// durable selected event commits).
+async fn record_rollout_event_msg(
+    state: &ServerState,
+    row: &Value,
+    chat_id: &str,
+    payload: stark_store::rollout::EventMsgPayload,
+) -> Result<(), String> {
+    let workspace_id = row
+        .get("workspaceId")
+        .and_then(Value::as_str)
+        .unwrap_or("ws-harness")
+        .to_string();
+    let workspace = row
+        .get("workspacePath")
+        .and_then(Value::as_str)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| state.harness_root.clone());
+    let model = row
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let item = stark_store::rollout::RolloutItem::EventMsg { payload };
+    match stark_store::rollout::RolloutWriter::open(
+        &state.harness_root,
+        chat_id,
+        &workspace_id,
+        &workspace,
+        &model,
+    )
+    .await
+    {
+        Ok(mut writer) => {
+            let ordinal = writer
+                .append(item)
+                .await
+                .map_err(|error| error.to_string())?;
+            let relative = writer.relative_path(&state.harness_root);
+            let _ = state
+                .store
+                .record_rollout(chat_id, &relative, ordinal as i64, None)
+                .await;
+            Ok(())
+        }
+        Err(stark_store::StoreError::Locked(_)) => {
+            // DIVERGES FROM vendor/opencode (packages/core/src/session/projector.ts):
+            // upstream's projector appends inside the durable-event
+            // transaction; a live Stark run holds the rollout writer
+            // lock, so the switch record goes through the store's
+            // unlocked append (tail repair + raw ordinal scan +
+            // follower broadcast; the locked writer rescans on its
+            // next append, so ordinals never collide). The record is
+            // still written before the chats-row update, so a failed
+            // update can leave a record ahead of the stored value
+            // (upstream's event-first order is replayable by seq).
+            let ordinal = stark_store::rollout::append_rollout_item_unlocked(
+                &state.harness_root,
+                chat_id,
+                item,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            if let Some(path) = stark_store::rollout::find_rollout(&state.harness_root, chat_id) {
+                let relative = path
+                    .strip_prefix(&state.harness_root)
+                    .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| path.to_string_lossy().to_string());
+                let _ = state
+                    .store
+                    .record_rollout(chat_id, &relative, ordinal as i64, None)
+                    .await;
+            }
+            Ok(())
+        }
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn switch_record_error(error: String) -> Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({"error": error})),
+    )
+        .into_response()
+}
+
 async fn session_switch_agent_handler(
     State(state): State<ServerState>,
     Path(session_id): Path<String>,
     Json(request): Json<Value>,
 ) -> Response {
-    if session_row(&state, &session_id).await.is_err() {
-        return not_found(format!("session not found: {session_id}")).into_response();
-    }
-    let Some(agent) = request.get("agent").and_then(Value::as_str) else {
+    let row = match session_row(&state, &session_id).await {
+        Ok(row) => row,
+        Err(response) => return response.into_response(),
+    };
+    let Some(agent_raw) = request.get("agent").and_then(Value::as_str) else {
         return bad_request("agent is required".to_string()).into_response();
     };
-    match state.store.set_chat_agent(&session_id, agent).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+    // DIVERGES FROM vendor/opencode (packages/schema/src/agent.ts):
+    // upstream Agent.ID is an exact-match branded string; Stark
+    // agent keys are registry-lowercased, so input is trimmed +
+    // ASCII-lowercased before compare/store/record.
+    let agent = agent_raw.trim().to_ascii_lowercase();
+    if agent.is_empty() {
+        return bad_request("agent is required".to_string()).into_response();
+    }
+    let previous = row
+        .get("agentKey")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_string);
+    // Upstream no-ops when the effective current agent matches:
+    // stored agent, else the last run's resolved agent.
+    let current = previous
+        .clone()
+        .or_else(|| rollout_last_agent_key(&state.harness_root, &session_id));
+    if current.as_deref() == Some(agent.as_str()) {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    if let Err(error) = record_rollout_event_msg(
+        &state,
+        &row,
+        &session_id,
+        stark_store::rollout::EventMsgPayload::AgentSwitched {
+            agent: agent.clone(),
+            previous: previous.clone(),
+        },
+    )
+    .await
+    {
+        return switch_record_error(error);
+    }
+    match state.store.set_chat_agent(&session_id, &agent).await {
+        Ok(()) => {
+            let mut data = json!({"sessionID": session_id, "agent": agent});
+            if let Some(previous) = previous {
+                data["previous"] = json!(previous);
+            }
+            emit_session_event(
+                &state,
+                &session_id,
+                ServerEvent::new("session.agent.selected", data),
+            );
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(error) => bad_request(error.to_string()).into_response(),
     }
 }
@@ -8205,12 +8449,88 @@ async fn session_switch_model_handler(
     Path(session_id): Path<String>,
     Json(request): Json<Value>,
 ) -> Response {
-    if session_row(&state, &session_id).await.is_err() {
-        return not_found(format!("session not found: {session_id}")).into_response();
+    let row = match session_row(&state, &session_id).await {
+        Ok(row) => row,
+        Err(response) => return response.into_response(),
+    };
+    // Upstream requires a full Model.Ref object at decode; a
+    // missing/empty ref is a 400, never a silent model clear.
+    let model_ref_valid = request
+        .get("model")
+        .and_then(|model| {
+            Some((
+                model
+                    .get("providerID")?
+                    .as_str()
+                    .filter(|v| !v.is_empty())?,
+                model.get("id")?.as_str().filter(|v| !v.is_empty())?,
+            ))
+        })
+        .is_some();
+    if !model_ref_valid {
+        return bad_request("model is required".to_string()).into_response();
     }
     let model = session_model_string(request.get("model"));
+    let active_provider = state.config.active_provider();
+    let new_ref = session_model_ref(&model, &active_provider);
+    let previous_string = row
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let previous_ref = previous_string
+        .as_deref()
+        .and_then(|value| session_model_ref(value, &active_provider));
+    // Upstream no-ops when provider/id/variant all match.
+    let unchanged = match (&new_ref, &previous_ref) {
+        (Some(new), Some(previous)) => {
+            new["providerID"] == previous["providerID"]
+                && new["id"] == previous["id"]
+                && new["variant"].as_str().unwrap_or("default")
+                    == previous["variant"].as_str().unwrap_or("default")
+        }
+        _ => false,
+    };
+    if unchanged {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    // Record the resolved refs (provider always present) so the
+    // projection round-trips the same Model.Ref the event carries.
+    let recorded_model = new_ref
+        .as_ref()
+        .map(|reference| session_model_string(Some(reference)));
+    let recorded_previous = previous_ref
+        .as_ref()
+        .map(|reference| session_model_string(Some(reference)));
+    if let Some(recorded_model) = recorded_model
+        && let Err(error) = record_rollout_event_msg(
+            &state,
+            &row,
+            &session_id,
+            stark_store::rollout::EventMsgPayload::ModelSwitched {
+                model: recorded_model,
+                previous: recorded_previous,
+            },
+        )
+        .await
+    {
+        return switch_record_error(error);
+    }
     match state.store.set_chat_model(&session_id, &model).await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(true) => {
+            if let Some(new_ref) = new_ref {
+                let mut data = json!({"sessionID": session_id, "model": new_ref});
+                if let Some(previous_ref) = previous_ref {
+                    data["previous"] = json!(previous_ref);
+                }
+                emit_session_event(
+                    &state,
+                    &session_id,
+                    ServerEvent::new("session.model.selected", data),
+                );
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
         Ok(false) => not_found(format!("session not found: {session_id}")).into_response(),
         Err(error) => bad_request(error.to_string()).into_response(),
     }
@@ -17296,6 +17616,151 @@ mod tests {
         let row = state.store.get_chat("ses-tier2").await.unwrap().unwrap();
         assert_eq!(row["agentKey"], "developer");
         assert_eq!(row["model"], "mock/m1#low");
+
+        // Switches record agent-switched / model-switched messages;
+        // repeating the same switch is an upstream no-op.
+        let messages = map_rollout_messages(&state.harness_root, "ses-tier2");
+        let agent_switched: Vec<&Value> = messages
+            .iter()
+            .filter(|message| message["type"] == "agent-switched")
+            .collect();
+        assert_eq!(agent_switched.len(), 1, "{messages:?}");
+        assert_eq!(agent_switched[0]["agent"], "developer");
+        let model_switched: Vec<&Value> = messages
+            .iter()
+            .filter(|message| message["type"] == "model-switched")
+            .collect();
+        assert_eq!(model_switched.len(), 1, "{messages:?}");
+        assert_eq!(model_switched[0]["model"]["providerID"], "mock");
+        assert_eq!(model_switched[0]["model"]["id"], "m1");
+        assert_eq!(model_switched[0]["model"]["variant"], "low");
+        let switched_again = session_switch_agent_handler(
+            State(state.clone()),
+            Path("ses-tier2".to_string()),
+            Json(json!({"agent": "developer"})),
+        )
+        .await;
+        assert_eq!(switched_again.status(), StatusCode::NO_CONTENT);
+        let modeled_again = session_switch_model_handler(
+            State(state.clone()),
+            Path("ses-tier2".to_string()),
+            Json(json!({"model": {"providerID": "mock", "id": "m1", "variant": "low"}})),
+        )
+        .await;
+        assert_eq!(modeled_again.status(), StatusCode::NO_CONTENT);
+        let messages = map_rollout_messages(&state.harness_root, "ses-tier2");
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| message["type"] == "agent-switched")
+                .count(),
+            1
+        );
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| message["type"] == "model-switched")
+                .count(),
+            1
+        );
+
+        // Second switches carry the stored values as `previous`.
+        let switched = session_switch_agent_handler(
+            State(state.clone()),
+            Path("ses-tier2".to_string()),
+            Json(json!({"agent": "reviewer"})),
+        )
+        .await;
+        assert_eq!(switched.status(), StatusCode::NO_CONTENT);
+        let modeled = session_switch_model_handler(
+            State(state.clone()),
+            Path("ses-tier2".to_string()),
+            Json(json!({"model": {"providerID": "mock", "id": "m2"}})),
+        )
+        .await;
+        assert_eq!(modeled.status(), StatusCode::NO_CONTENT);
+        let messages = map_rollout_messages(&state.harness_root, "ses-tier2");
+        let agent_switched: Vec<&Value> = messages
+            .iter()
+            .filter(|message| message["type"] == "agent-switched")
+            .collect();
+        assert_eq!(agent_switched.len(), 2, "{messages:?}");
+        assert_eq!(agent_switched[1]["agent"], "reviewer");
+        assert_eq!(agent_switched[1]["previous"], "developer");
+        let model_switched: Vec<&Value> = messages
+            .iter()
+            .filter(|message| message["type"] == "model-switched")
+            .collect();
+        assert_eq!(model_switched.len(), 2, "{messages:?}");
+        assert_eq!(model_switched[1]["model"]["id"], "m2");
+        assert_eq!(model_switched[1]["previous"]["providerID"], "mock");
+        assert_eq!(model_switched[1]["previous"]["id"], "m1");
+        assert_eq!(model_switched[1]["previous"]["variant"], "low");
+
+        // Locked-writer fallback: while a writer is held (a live run),
+        // a switch appends unlocked with a strictly increasing
+        // ordinal, and the held writer's next append skips past it.
+        let row = state.store.get_chat("ses-tier2").await.unwrap().unwrap();
+        let workspace_id = row["workspaceId"]
+            .as_str()
+            .unwrap_or("ws-harness")
+            .to_string();
+        let mut held_writer = stark_store::rollout::RolloutWriter::open(
+            &state.harness_root,
+            "ses-tier2",
+            &workspace_id,
+            &work,
+            "mock/m2",
+        )
+        .await
+        .expect("hold writer");
+        let switched = session_switch_agent_handler(
+            State(state.clone()),
+            Path("ses-tier2".to_string()),
+            Json(json!({"agent": "developer"})),
+        )
+        .await;
+        assert_eq!(switched.status(), StatusCode::NO_CONTENT);
+        held_writer
+            .append(stark_store::rollout::RolloutItem::ResponseItem {
+                payload: stark_store::rollout::ResponseItemPayload::Message {
+                    id: None,
+                    role: "user".to_string(),
+                    content: json!("after fallback"),
+                    provider: None,
+                    model: None,
+                    stop_reason: None,
+                },
+                metadata: None,
+            })
+            .await
+            .expect("append after fallback");
+        drop(held_writer);
+        let rollout_path = stark_store::rollout::find_rollout(&state.harness_root, "ses-tier2")
+            .expect("rollout exists");
+        let raw = std::fs::read_to_string(&rollout_path).unwrap();
+        let ordinals: Vec<u64> = raw
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter_map(|line| line.get("ordinal").and_then(Value::as_u64))
+            .collect();
+        assert!(
+            ordinals.windows(2).all(|pair| pair[0] < pair[1]),
+            "ordinals must strictly increase: {ordinals:?}"
+        );
+        let messages = map_rollout_messages(&state.harness_root, "ses-tier2");
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| {
+                    message["type"] == "agent-switched"
+                        && message["agent"] == "developer"
+                        && message["previous"] == "reviewer"
+                })
+                .count(),
+            1,
+            "{messages:?}"
+        );
 
         // View watermark + environment overlay.
         let viewed = session_view_handler(

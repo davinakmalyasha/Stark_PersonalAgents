@@ -130,6 +130,27 @@ pub enum EventMsgPayload {
         agent_key: String,
         agent_hash: String,
     },
+    /// Upstream `session.agent.selected` recorded at switch time.
+    /// Model-invisible. `previous` is the stored agent before the
+    /// switch (absent when none was stored).
+    AgentSwitched {
+        agent: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        previous: Option<String>,
+    },
+    /// Upstream `session.model.selected` recorded at switch time.
+    /// Upstream replay synthesizes an effort directive from this
+    /// when the replay model is the switched-to model and only the
+    /// variant effort changed; Stark applies the stored
+    /// model/variant at run start instead, so no replay message is
+    /// synthesized from this record.
+    /// `model`/`previous` use the Stark model string form
+    /// (`provider/id[#variant]`).
+    ModelSwitched {
+        model: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        previous: Option<String>,
+    },
     TurnStarted {
         turn_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -704,6 +725,9 @@ pub struct RolloutWriter {
     path: PathBuf,
     chat_id: String,
     next_ordinal: u64,
+    /// File length after our last append, used to detect external
+    /// (unlocked) appends so their ordinals are never reused.
+    file_len: u64,
     _writer_lock: WriterLock,
 }
 
@@ -719,10 +743,14 @@ impl RolloutWriter {
         let writer_lock = acquire_writer_lock(harness_root, chat_id)?;
         if let Some(existing) = find_rollout(harness_root, chat_id) {
             repair_rollout_tail(&existing)?;
+            let file_len = std::fs::metadata(&existing)
+                .map(|meta| meta.len())
+                .unwrap_or(0);
             return Ok(Self {
                 next_ordinal: next_ordinal(&existing),
                 path: existing,
                 chat_id: chat_id.to_string(),
+                file_len,
                 _writer_lock: writer_lock,
             });
         }
@@ -739,6 +767,7 @@ impl RolloutWriter {
             path,
             chat_id: chat_id.to_string(),
             next_ordinal: 0,
+            file_len: 0,
             _writer_lock: writer_lock,
         };
         writer
@@ -771,6 +800,15 @@ impl RolloutWriter {
     }
 
     pub async fn append(&mut self, item: RolloutItem) -> Result<u64, StoreError> {
+        // An unlocked external append may have grown (or repaired)
+        // the tail since our last write; rescan so its ordinal is
+        // never reused by this writer.
+        if let Ok(metadata) = std::fs::metadata(&self.path)
+            && metadata.len() != self.file_len
+        {
+            self.next_ordinal = self.next_ordinal.max(next_ordinal(&self.path));
+            self.file_len = metadata.len();
+        }
         let ordinal = self.next_ordinal;
         self.next_ordinal += 1;
         let line = RolloutLine {
@@ -789,12 +827,53 @@ impl RolloutWriter {
             .await?;
         file.write_all(text.as_bytes()).await?;
         file.flush().await?;
+        self.file_len += text.len() as u64;
         let _ = append_sender().send(RolloutAppend {
             chat_id: self.chat_id.clone(),
             ordinal,
         });
         Ok(ordinal)
     }
+}
+
+/// Appends `item` to an existing rollout without taking the writer
+/// lock (for records produced while a run holds the lock, e.g.
+/// agent/model switch records). The tail is repaired and the raw
+/// ordinal scan (including unknown item types) allocates the next
+/// ordinal; the locked writer rescans on its next append (`file_len`
+/// check in `RolloutWriter::append`), so ordinals never collide and
+/// followers are notified exactly like a locked append. The rollout
+/// file must already exist.
+pub async fn append_rollout_item_unlocked(
+    harness_root: &Path,
+    chat_id: &str,
+    item: RolloutItem,
+) -> Result<u64, StoreError> {
+    crate::validate_chat_id(chat_id)?;
+    let path = find_rollout(harness_root, chat_id)
+        .ok_or_else(|| StoreError::Invalid(format!("rollout not found for chat: {chat_id}")))?;
+    repair_rollout_tail(&path)?;
+    let ordinal = next_ordinal(&path);
+    let line = RolloutLine {
+        timestamp: now_timestamp(),
+        ordinal: Some(ordinal),
+        item,
+    };
+    let mut text = serde_json::to_string(&line).map_err(|e| StoreError::Invalid(e.to_string()))?;
+    text.push('\n');
+    use tokio::io::AsyncWriteExt;
+    let mut file = tokio::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .await?;
+    file.write_all(text.as_bytes()).await?;
+    file.flush().await?;
+    let _ = append_sender().send(RolloutAppend {
+        chat_id: chat_id.to_string(),
+        ordinal,
+    });
+    Ok(ordinal)
 }
 
 #[cfg(test)]

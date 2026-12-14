@@ -466,6 +466,30 @@ state change. Session list honors `archived=true|false` filtering.
 Events emit on the chat stream, the idle space stream, and (via the
 run tap or directly when idle) the global feed.
 
+Agent/model switches (`POST /api/session/{id}/agent|model`) record
+`agent-switched`/`model-switched` messages in the rollout projection
+(upstream `session.agent.selected`/`session.model.selected` events,
+emitted on the same streams with `{sessionID, agent|model,
+previous?}`; `previous` is the stored value, omitted when none was
+stored). Re-selecting the effective current agent (stored, else the
+last run's resolved agent) or the same model
+provider/id/variant is a no-op: no record, no event, store untouched.
+Stark agent keys are stored trimmed/lowercased, so switch records
+carry that normalized form (inline divergence marker). Model
+switches require a full `{providerID, id}` ref object — a
+missing/empty ref is a 400, never a silent clear. Assistant
+projections stamp the resolved `agent` in effect (from run-start
+`AgentContext` records and agent switches). When a run holds the
+rollout writer lock, the switch record goes through the store's
+unlocked append (tail repair + raw ordinal scan; the locked writer
+rescan-skips past it, so ordinals never collide) and still precedes
+the chats-row update (inline divergence marker in
+`record_rollout_event_msg`). Session import preserves
+`agent-switched`/`model-switched` records. `location-switched` and
+`idle` records are not yet recorded (queued with the remaining
+message-projection slice: synthetic/skill/shell types and
+compaction states).
+
 Canonical alias/debug routes: `GET /api/location` (+ `POST
 …/reload`), `GET /api/agent[/{id}]`, `GET /api/model` (repeatable
 `types`, default chat) and `/api/model/default`,

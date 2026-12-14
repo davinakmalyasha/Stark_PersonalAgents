@@ -43,6 +43,7 @@ mod notes;
 pub mod plugins;
 mod prompt;
 pub mod push;
+pub mod references;
 mod rollout_trace;
 mod schedules;
 mod status_budget;
@@ -3664,6 +3665,7 @@ async fn run_compaction_trigger(
             session_id: ctx.chat_id.clone(),
             affinity: affinity.to_string(),
             started: Some(started),
+            store: Some(ctx.store.clone()),
         },
     )
     .await;
@@ -3937,6 +3939,7 @@ async fn auto_compact_and_precompute(
             ctx.cancel.clone(),
             &ctx.chat_id,
             affinity,
+            Some(ctx.store.clone()),
         )
         .await;
     }

@@ -23,9 +23,8 @@
 //! chronological update messages (see `InstructionState` in
 //! `stark-store::instructions`).
 //!
-//! DIVERGES FROM vendor/opencode (packages/core/src/session/context.ts):
-//! the references source is not assembled here yet — Stark has no
-//! reference concept; its slot reads Removed. Machines
+//! References (`core/reference-guidance`) are assembled in
+//! `crate::references`. Machines
 //! (`core/machines/v2`) are assembled from the machine registry.
 //! Codemode sources (`core/codemode`, `core/codemode-agents`) are
 //! assembled by `context.rs` from `codemode_source`/
@@ -1695,7 +1694,8 @@ pub fn home_memory_source(harness_root: &Path) -> Vec<Source> {
     crate::plugins::ensure_home_memory_dirs(harness_root);
     let description = crate::plugins::home_memory_description(harness_root);
     vec![Source::value(
-        "core/reference-guidance",
+        // Stark-owned slot (upstream key belongs to references now).
+        "core/home-memory",
         Value::String(description),
         |v| v.as_str().map(str::to_string),
         |_, v| v.as_str().map(str::to_string),

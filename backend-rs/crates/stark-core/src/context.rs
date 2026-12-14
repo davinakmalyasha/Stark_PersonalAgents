@@ -123,10 +123,11 @@ pub fn assemble(
         codemode_source(input.codemode),
         codemode_agents_source(input.codemode_agents_guide),
         mcp_instructions_source(input.mcp),
+        crate::references::reference_guidance_source(input.workspace, input.harness_root),
         if crate::plugins::home_memory_enabled() {
             crate::instructions::home_memory_source(input.harness_root)
         } else {
-            empty_source("core/reference-guidance")
+            empty_source("core/home-memory")
         },
         crate::instructions::machines_source(input.machines),
         skill_guidance_source(input.skills),

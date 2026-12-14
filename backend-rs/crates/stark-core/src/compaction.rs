@@ -16,10 +16,12 @@
 //! `metadata.keepID` and rebuilt by history loading, never stored twice.
 //!
 //! DIVERGES FROM vendor/opencode (packages/core/src/session/compaction.ts):
-//! no compaction request hooks and no compaction-agent model override —
-//! the session model writes the summary; native compaction always reports
-//! unsupported-operation because no Stark provider implements it (the
-//! plumbing and history boundary handling are ported regardless).
+//! no compaction-agent model override — the session model writes the
+//! summary; native compaction always reports unsupported-operation
+//! because no Stark provider implements it (the plumbing and history
+//! boundary handling are ported regardless). Context hooks do run on
+//! compaction requests (the goal reminder splice), matching upstream's
+//! "conversation as the runner would send it, after request hooks".
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -1263,6 +1265,7 @@ async fn send_prompted(
     size: Option<Estimate>,
     session_id: &str,
     affinity: &str,
+    store: Option<&stark_store::ChatStore>,
     spend: &mut Tokens,
     sink: &Option<Arc<Mutex<Vec<Tokens>>>>,
 ) -> Result<String, SendError> {
@@ -1271,6 +1274,12 @@ async fn send_prompted(
         estimated: size.map(|size| size.estimated).unwrap_or(0) + token_estimate(prompt),
     };
     let mut messages = base.messages();
+    // Context hooks see the conversation as the runner would send it
+    // (upstream compaction.ts): the goal reminder splice applies to
+    // compaction requests too, so the objective reaches the summary.
+    if let Some(store) = store {
+        crate::plugins::goal_context_reminder(store, session_id, &mut messages).await;
+    }
     messages.push(ChatMessage::user(prompt));
     let fitted = fit_output(
         base.max_tokens,
@@ -1344,6 +1353,7 @@ async fn summarize_inner(
     cancel: &CancellationToken,
     session_id: &str,
     affinity: &str,
+    store: Option<&stark_store::ChatStore>,
     spend: &mut Tokens,
 ) -> Result<ResultData, Failure> {
     let keep_id = match split_conversation(entries, keep) {
@@ -1467,7 +1477,8 @@ async fn summarize_inner(
             None
         };
         let attempt = send_prompted(
-            provider, cancel, &request, loaded, &prompt, size, session_id, affinity, spend, &sink,
+            provider, cancel, &request, loaded, &prompt, size, session_id, affinity, store, spend,
+            &sink,
         )
         .await;
         match attempt {
@@ -1590,6 +1601,7 @@ pub async fn precompute(
     cancel: CancellationToken,
     session_id: &str,
     affinity: &str,
+    store: Option<stark_store::ChatStore>,
 ) {
     let settings = settings();
     if !settings.background || !settings.auto || loaded.model.native {
@@ -1704,6 +1716,7 @@ pub async fn precompute(
     let task_cancel = cancel.clone();
     let task_session = session_id.to_string();
     let task_affinity = affinity.to_string();
+    let task_store = store.clone();
     let keep = settings.keep;
     let handle = tokio::spawn(async move {
         let mut spend = Tokens::default();
@@ -1719,6 +1732,7 @@ pub async fn precompute(
             &task_cancel,
             &task_session,
             &task_affinity,
+            task_store.as_ref(),
             &mut spend,
         )
         .await;
@@ -1800,6 +1814,9 @@ pub struct CompactCall {
     pub session_id: String,
     pub affinity: String,
     pub started: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Store for context hooks (goal reminder splice) on compaction
+    /// requests; `None` skips hooks.
+    pub store: Option<stark_store::ChatStore>,
 }
 
 pub async fn compact(
@@ -1876,6 +1893,7 @@ pub async fn compact(
             cancel,
             &call.session_id,
             &call.affinity,
+            call.store.as_ref(),
             &mut spent,
         )
         .await

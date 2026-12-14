@@ -288,11 +288,23 @@ impl Checkpoint {
         let mut unchanged = Vec::new();
         for (relative, entry) in &mut manifest.files {
             let target = self.workspace.join(relative);
-            entry.after_sha = if target.is_file() {
-                std::fs::read(&target).ok().map(|bytes| sha(&bytes))
+            let after_bytes = if target.is_file() {
+                std::fs::read(&target).ok()
             } else {
                 None
             };
+            entry.after_sha = after_bytes.as_ref().map(|bytes| sha(bytes));
+            // Record the after-content blob so turn diffs can compare
+            // end states without relying on later working-copy content
+            // (upstream compares recorded snapshot trees).
+            if let Some(bytes) = &after_bytes
+                && (entry.created || entry.after_sha.as_deref() != entry.before_sha.as_deref())
+            {
+                let safe_name = relative.replace('/', "__").replace(':', "_");
+                if std::fs::create_dir_all(&self.dir).is_ok() {
+                    let _ = std::fs::write(self.dir.join(format!("{safe_name}.after")), bytes);
+                }
+            }
             if entry.created {
                 continue;
             }
@@ -566,6 +578,169 @@ impl Checkpoint {
             Err(error) => (false, format!("{relative}: {error}")),
         }
     }
+
+    // -- Session diff / staged-revert support -------------------------
+
+    /// One run's identity for turn-range computation, oldest first.
+    pub fn ordered_runs(workspace: &Path, chat_id: &str) -> Vec<(String, String, i64)> {
+        let mut runs: Vec<(String, String, i64)> = Self::load_all(workspace, chat_id)
+            .into_iter()
+            .map(|manifest| {
+                (
+                    manifest.run_id,
+                    manifest.user_message_id,
+                    manifest.created_at,
+                )
+            })
+            .collect();
+        runs.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+        runs
+    }
+
+    /// Files a run touched (relative paths).
+    pub fn tracked_files(workspace: &Path, chat_id: &str, run_id: &str) -> Vec<String> {
+        Self::load(workspace, chat_id, run_id)
+            .map(|manifest| manifest.files.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Content before the run: `None` = file untracked by this run;
+    /// `Some(None)` = absent before; `Some(Some(bytes))` = present.
+    pub fn file_before(
+        workspace: &Path,
+        chat_id: &str,
+        run_id: &str,
+        relative: &str,
+    ) -> Option<Option<Vec<u8>>> {
+        let manifest = Self::load(workspace, chat_id, run_id)?;
+        let entry = manifest.files.get(relative)?;
+        if entry.created || !entry.existed {
+            return Some(None);
+        }
+        let safe_name = relative.replace('/', "__").replace(':', "_");
+        let path = Self::runs_dir(workspace, chat_id)
+            .join(run_id)
+            .join(format!("{safe_name}.snap"));
+        Some(std::fs::read(path).ok())
+    }
+
+    /// Content after the run (recorded at finalize; manifests from
+    /// before after-blobs existed fall back to the working copy at
+    /// read time in callers). Same Option shape as `file_before`.
+    pub fn file_after(
+        workspace: &Path,
+        chat_id: &str,
+        run_id: &str,
+        relative: &str,
+    ) -> Option<Option<Vec<u8>>> {
+        let manifest = Self::load(workspace, chat_id, run_id)?;
+        let entry = manifest.files.get(relative)?;
+        if entry.after_sha.is_none() {
+            return Some(None);
+        }
+        let safe_name = relative.replace('/', "__").replace(':', "_");
+        let path = Self::runs_dir(workspace, chat_id)
+            .join(run_id)
+            .join(format!("{safe_name}.after"));
+        Some(std::fs::read(path).ok())
+    }
+
+    fn revert_dir(workspace: &Path, chat_id: &str) -> PathBuf {
+        Self::runs_dir(workspace, chat_id).join("revert-staging")
+    }
+
+    /// Captures current contents of `files` into the revert staging
+    /// area (first capture wins per file, mirroring the upstream
+    /// single original snapshot tree reused across re-stages).
+    pub fn staging_capture(workspace: &Path, chat_id: &str, files: &[String]) {
+        let dir = Self::revert_dir(workspace, chat_id);
+        let _ = std::fs::create_dir_all(&dir);
+        let manifest_path = dir.join("manifest.json");
+        let mut staged: BTreeMap<String, bool> = std::fs::read_to_string(&manifest_path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
+        let mut changed = false;
+        for relative in files {
+            if staged.contains_key(relative) {
+                continue;
+            }
+            let Some(target) = safe_target(workspace, relative) else {
+                continue;
+            };
+            let exists = target.is_file();
+            if exists && let Ok(bytes) = std::fs::read(&target) {
+                let safe_name = relative.replace('/', "__").replace(':', "_");
+                if std::fs::write(dir.join(format!("{safe_name}.orig")), &bytes).is_ok() {
+                    staged.insert(relative.clone(), true);
+                    changed = true;
+                }
+            } else {
+                staged.insert(relative.clone(), false);
+                changed = true;
+            }
+        }
+        if changed && let Ok(text) = serde_json::to_string_pretty(&staged) {
+            let _ = std::fs::write(&manifest_path, text);
+        }
+    }
+
+    /// Staged original contents: rel -> Some(bytes) present at capture,
+    /// None absent at capture.
+    pub fn staging_contents(workspace: &Path, chat_id: &str) -> BTreeMap<String, Option<Vec<u8>>> {
+        let dir = Self::revert_dir(workspace, chat_id);
+        let Ok(text) = std::fs::read_to_string(dir.join("manifest.json")) else {
+            return BTreeMap::new();
+        };
+        let Ok(staged) = serde_json::from_str::<BTreeMap<String, bool>>(&text) else {
+            return BTreeMap::new();
+        };
+        staged
+            .into_iter()
+            .map(|(relative, existed)| {
+                if !existed {
+                    return (relative, None);
+                }
+                let safe_name = relative.replace('/', "__").replace(':', "_");
+                (
+                    relative,
+                    std::fs::read(dir.join(format!("{safe_name}.orig"))).ok(),
+                )
+            })
+            .collect()
+    }
+
+    /// Drops the revert staging area.
+    pub fn staging_clear(workspace: &Path, chat_id: &str) {
+        let _ = std::fs::remove_dir_all(Self::revert_dir(workspace, chat_id));
+    }
+
+    /// Writes (or deletes, when `content` is `None`) one workspace file.
+    pub fn write_workspace_file(workspace: &Path, relative: &str, content: Option<&[u8]>) -> bool {
+        let Some(target) = safe_target(workspace, relative) else {
+            return false;
+        };
+        match content {
+            None => target.is_file() && std::fs::remove_file(&target).is_ok(),
+            Some(bytes) => {
+                if let Some(parent) = target.parent()
+                    && std::fs::create_dir_all(parent).is_err()
+                {
+                    return false;
+                }
+                std::fs::write(&target, bytes).is_ok()
+            }
+        }
+    }
+
+    /// Current workspace file content, if present.
+    pub fn read_workspace_file(workspace: &Path, relative: &str) -> Option<Vec<u8>> {
+        let target = safe_target(workspace, relative)?;
+        target
+            .is_file()
+            .then(|| std::fs::read(&target).ok())
+            .flatten()
+    }
 }
 
 fn collect_files(root: &Path, dir: &Path, depth: usize, out: &mut Vec<(String, PathBuf)>) {
@@ -630,6 +805,60 @@ mod tests {
         let (ok, _) = Checkpoint::restore_snapshot(dir.path(), "chat", &snapshot_id);
         assert!(ok);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "before");
+    }
+
+    #[test]
+    fn after_blobs_and_revert_staging_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "before").unwrap();
+        let checkpoint = Checkpoint::begin("chat", dir.path());
+        checkpoint.set_user_message("u1");
+        checkpoint.snapshot_file(&file);
+        std::fs::write(&file, "after").unwrap();
+        let new_file = dir.path().join("b.txt");
+        checkpoint.snapshot_file(&new_file);
+        std::fs::write(&new_file, "created").unwrap();
+        checkpoint.finalize();
+
+        let run = checkpoint.run_id().to_string();
+        assert_eq!(
+            Checkpoint::file_before(dir.path(), "chat", &run, "a.txt"),
+            Some(Some(b"before".to_vec()))
+        );
+        assert_eq!(
+            Checkpoint::file_after(dir.path(), "chat", &run, "a.txt"),
+            Some(Some(b"after".to_vec()))
+        );
+        assert_eq!(
+            Checkpoint::file_before(dir.path(), "chat", &run, "b.txt"),
+            Some(None)
+        );
+        assert_eq!(
+            Checkpoint::file_after(dir.path(), "chat", &run, "b.txt"),
+            Some(Some(b"created".to_vec()))
+        );
+        assert_eq!(
+            Checkpoint::file_before(dir.path(), "chat", &run, "c.txt"),
+            None
+        );
+
+        // Revert staging: first capture wins.
+        Checkpoint::staging_capture(dir.path(), "chat", &["a.txt".to_string()]);
+        std::fs::write(&file, "changed-again").unwrap();
+        Checkpoint::staging_capture(dir.path(), "chat", &["a.txt".to_string()]);
+        let staged = Checkpoint::staging_contents(dir.path(), "chat");
+        assert_eq!(staged["a.txt"], Some(b"after".to_vec()));
+        assert!(Checkpoint::write_workspace_file(
+            dir.path(),
+            "a.txt",
+            staged["a.txt"].as_deref()
+        ));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
+        assert!(Checkpoint::write_workspace_file(dir.path(), "b.txt", None));
+        assert!(!new_file.exists());
+        Checkpoint::staging_clear(dir.path(), "chat");
+        assert!(Checkpoint::staging_contents(dir.path(), "chat").is_empty());
     }
 
     #[test]

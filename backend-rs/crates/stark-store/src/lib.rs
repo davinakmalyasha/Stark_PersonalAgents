@@ -511,6 +511,10 @@ impl ChatStore {
         migrate::ensure_column(&self.pool, "chats", "agent_hash", "TEXT").await?;
         // Session view watermark (upstream `time.viewed`, epoch ms as text).
         migrate::ensure_column(&self.pool, "chats", "viewed_at", "TEXT").await?;
+        // Staged session revert `{messageID, snapshot, files}` (upstream
+        // `Session.Info.revert`); internal staging blobs live with the
+        // checkpoint snapshots.
+        migrate::ensure_column(&self.pool, "chats", "revert_json", "TEXT").await?;
         sqlx::query(
             r#"
             CREATE TABLE IF NOT EXISTS workspace_agent_bindings (
@@ -2156,7 +2160,7 @@ impl ChatStore {
     pub async fn get_chat(&self, chat_id: &str) -> Result<Option<Value>, StoreError> {
         validate_chat_id(chat_id)?;
         let row = sqlx::query(
-            "SELECT id, workspace_id, workspace_path, title, model, created_at, updated_at, pinned, token_usage_json, parent_chat_id, parent_workspace_id, agent_key, agent_hash, viewed_at FROM chats WHERE id = ?",
+            "SELECT id, workspace_id, workspace_path, title, model, created_at, updated_at, pinned, token_usage_json, parent_chat_id, parent_workspace_id, agent_key, agent_hash, viewed_at, revert_json FROM chats WHERE id = ?",
         )
         .bind(chat_id)
         .fetch_optional(&self.pool)
@@ -2251,6 +2255,15 @@ impl ChatStore {
         {
             chat["agentHash"] = Value::String(agent_hash);
         }
+        if let Some(revert) = row
+            .try_get::<Option<String>, _>("revert_json")
+            .ok()
+            .flatten()
+            .filter(|text| !text.trim().is_empty())
+            && let Ok(parsed) = serde_json::from_str::<Value>(&revert)
+        {
+            chat["revert"] = parsed;
+        }
         if let Some(viewed) = row
             .try_get::<Option<String>, _>("viewed_at")
             .ok()
@@ -2268,6 +2281,122 @@ impl ChatStore {
             chat["token_usage"] = usage;
         }
         Ok(Some(chat))
+    }
+
+    /// Staged session revert JSON for a chat, if any.
+    pub async fn get_revert(&self, chat_id: &str) -> Result<Option<Value>, StoreError> {
+        validate_chat_id(chat_id)?;
+        let row = sqlx::query("SELECT revert_json FROM chats WHERE id = ?")
+            .bind(chat_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        Ok(row
+            .try_get::<Option<String>, _>("revert_json")
+            .ok()
+            .flatten()
+            .filter(|text| !text.trim().is_empty())
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok()))
+    }
+
+    /// Sets (or clears, with `None`) the staged session revert.
+    pub async fn set_revert(
+        &self,
+        chat_id: &str,
+        revert: Option<&Value>,
+    ) -> Result<(), StoreError> {
+        validate_chat_id(chat_id)?;
+        let text = revert.map(|value| value.to_string());
+        sqlx::query("UPDATE chats SET revert_json = ?, updated_at = ? WHERE id = ?")
+            .bind(text)
+            .bind(now_iso())
+            .bind(chat_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Ordered `(id, role, timestamp)` for a chat's messages (the
+    /// seq order upstream turn/revert math runs over).
+    pub async fn ordered_message_stubs(
+        &self,
+        chat_id: &str,
+    ) -> Result<Vec<(String, String, String)>, StoreError> {
+        validate_chat_id(chat_id)?;
+        let rows = sqlx::query(
+            "SELECT id, role, timestamp FROM messages WHERE chat_id = ? ORDER BY timestamp ASC, rowid ASC",
+        )
+        .bind(chat_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                (
+                    row.get::<String, _>("id"),
+                    row.get::<String, _>("role"),
+                    row.get::<String, _>("timestamp"),
+                )
+            })
+            .collect())
+    }
+
+    /// Deletes messages at or after `boundary_id` in chat order
+    /// (upstream revert commit truncation). Returns the boundary
+    /// message timestamp, when found.
+    pub async fn truncate_messages_from(
+        &self,
+        chat_id: &str,
+        boundary_id: &str,
+    ) -> Result<Option<String>, StoreError> {
+        validate_chat_id(chat_id)?;
+        let mut tx = begin_immediate(&self.pool).await?;
+        let row = sqlx::query("SELECT rowid, timestamp FROM messages WHERE chat_id = ? AND id = ?")
+            .bind(chat_id)
+            .bind(boundary_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(row) = row else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        let rowid: i64 = row.get("rowid");
+        let timestamp: String = row.get("timestamp");
+        sqlx::query("DELETE FROM messages WHERE chat_id = ? AND rowid >= ?")
+            .bind(chat_id)
+            .bind(rowid)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "UPDATE chats SET message_count = (SELECT COUNT(*) FROM messages WHERE chat_id = ?), updated_at = ? WHERE id = ?",
+        )
+        .bind(chat_id)
+        .bind(now_iso())
+        .bind(chat_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(Some(timestamp))
+    }
+
+    /// Deletes still-queued inbox items enqueued at or after `since`
+    /// (upstream commit inbox purge by enqueued seq).
+    pub async fn delete_queued_inbox_since(
+        &self,
+        chat_id: &str,
+        since: &str,
+    ) -> Result<u64, StoreError> {
+        validate_chat_id(chat_id)?;
+        let result = sqlx::query(
+            "DELETE FROM chat_inbox WHERE chat_id = ? AND status = 'queued' AND created_at >= ?",
+        )
+        .bind(chat_id)
+        .bind(since)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
     }
 
     pub async fn delete_chat(&self, chat_id: &str) -> Result<bool, StoreError> {

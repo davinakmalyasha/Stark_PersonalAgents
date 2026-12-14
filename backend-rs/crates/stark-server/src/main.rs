@@ -55,6 +55,7 @@ mod machines;
 mod pairing;
 mod pty_daemon;
 mod push_watcher;
+mod revert;
 mod schedule_runner;
 mod screen_routes;
 mod space_store;
@@ -946,6 +947,19 @@ async fn main() -> anyhow::Result<()> {
             "/api/session/{session_id}/message/{message_id}",
             get(session_message_get_handler),
         )
+        .route(
+            "/api/session/{session_id}/revert/stage",
+            post(revert_stage_handler),
+        )
+        .route(
+            "/api/session/{session_id}/revert",
+            axum::routing::delete(revert_clear_handler),
+        )
+        .route(
+            "/api/session/{session_id}/revert/commit",
+            post(revert_commit_handler),
+        )
+        .route("/api/session/{session_id}/diff", get(session_diff_handler))
         .route(
             "/api/experimental/session/{session_id}/wait",
             post(session_wait_handler),
@@ -6266,6 +6280,134 @@ async fn session_get_handler(
             .into_response()
         }
         Err(response) => response.into_response(),
+    }
+}
+
+fn revert_error_response(error: revert::RevertError) -> Response {
+    match error {
+        revert::RevertError::SessionNotFound(id) => {
+            not_found(format!("session not found: {id}")).into_response()
+        }
+        revert::RevertError::MessageNotFound {
+            session_id,
+            message_id,
+        } => not_found(format!(
+            "message {message_id} not found in session {session_id}"
+        ))
+        .into_response(),
+        revert::RevertError::Busy(id) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error": format!("session {id} is busy")})),
+        )
+            .into_response(),
+        revert::RevertError::TurnRange { field, message } => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": message, "field": field})),
+        )
+            .into_response(),
+        revert::RevertError::Invalid(message) => bad_request(message).into_response(),
+    }
+}
+
+async fn session_exists(state: &ServerState, session_id: &str) -> bool {
+    state
+        .store
+        .get_chat(session_id)
+        .await
+        .ok()
+        .flatten()
+        .is_some()
+}
+
+fn session_busy(state: &ServerState, session_id: &str) -> bool {
+    state.runs.is_running(session_id) || stark_core::child_run_active(session_id)
+}
+
+async fn revert_stage_handler(
+    State(state): State<ServerState>,
+    Path(session_id): Path<String>,
+    Json(request): Json<Value>,
+) -> Response {
+    let message_id = request
+        .get("messageID")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if message_id.is_empty() {
+        return bad_request("messageID is required".to_string()).into_response();
+    }
+    let apply_files = request
+        .get("files")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    match revert::stage_revert(&state, &session_id, message_id, apply_files).await {
+        Ok(revert) => Json(json!({"data": revert})).into_response(),
+        Err(error) => revert_error_response(error),
+    }
+}
+
+async fn revert_clear_handler(
+    State(state): State<ServerState>,
+    Path(session_id): Path<String>,
+) -> Response {
+    if !session_exists(&state, &session_id).await {
+        return not_found(format!("session not found: {session_id}")).into_response();
+    }
+    if session_busy(&state, &session_id) {
+        return revert_error_response(revert::RevertError::Busy(session_id.clone()));
+    }
+    match revert::clear_revert(&state, &session_id).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => revert_error_response(error),
+    }
+}
+
+async fn revert_commit_handler(
+    State(state): State<ServerState>,
+    Path(session_id): Path<String>,
+) -> Response {
+    if !session_exists(&state, &session_id).await {
+        return not_found(format!("session not found: {session_id}")).into_response();
+    }
+    if session_busy(&state, &session_id) {
+        return revert_error_response(revert::RevertError::Busy(session_id.clone()));
+    }
+    match revert::commit_revert(&state, &session_id).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => revert_error_response(error),
+    }
+}
+
+async fn session_diff_handler(
+    State(state): State<ServerState>,
+    Path(session_id): Path<String>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    if !session_exists(&state, &session_id).await {
+        return not_found(format!("session not found: {session_id}")).into_response();
+    }
+    let context = match query.get("context") {
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(parsed) => Some(parsed),
+            Err(_) => {
+                return bad_request(format!("invalid `context`: {raw}")).into_response();
+            }
+        },
+        None => None,
+    };
+    match revert::turn_diff(
+        &state,
+        &session_id,
+        query.get("from").map(String::as_str),
+        query.get("to").map(String::as_str),
+        context,
+    )
+    .await
+    {
+        Ok(diffs) => Json(json!({
+            "data": diffs.iter().map(revert::FileDiff::json).collect::<Vec<_>>()
+        }))
+        .into_response(),
+        Err(error) => revert_error_response(error),
     }
 }
 
@@ -14631,6 +14773,20 @@ async fn admit_chat_input(
     delivery: Delivery,
     text: &str,
 ) -> Result<(String, bool), String> {
+    // Upstream commits a staged revert before admitting new work
+    // (session preparation), but only once the session is idle;
+    // a steer into a running session defers it.
+    let staged = !session_busy(state, chat_id)
+        && state
+            .store
+            .get_revert(chat_id)
+            .await
+            .ok()
+            .flatten()
+            .is_some();
+    if staged && let Err(error) = revert::commit_revert(state, chat_id).await {
+        tracing::warn!("staged revert auto-commit failed for {chat_id}: {error}");
+    }
     let id = id
         .map(|id| id.trim().to_string())
         .filter(|id| !id.is_empty())

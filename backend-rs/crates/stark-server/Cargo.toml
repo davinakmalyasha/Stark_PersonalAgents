@@ -20,6 +20,7 @@ dotenvy.workspace = true
 futures-util.workspace = true
 hound = "3.5"
 serde.workspace = true
+similar = "2"
 serde_json.workspace = true
 stark-contract = { path = "../stark-contract" }
 stark-orchestration = { path = "../stark-orchestration" }

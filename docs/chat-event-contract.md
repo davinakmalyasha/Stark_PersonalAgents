@@ -379,9 +379,31 @@ session shell creation with background-result delivery, background
 detach into background observation), and instruction entries over the
 durable `instruction_entry` store (256 KiB cap, 413 on overflow).
 
-Not yet routed: `diff` and `revert` (stage/clear/commit) — Stark's
-own rewind route covers checkpoint restore today; the session diff
-and staged-revert semantics land with the checkpoint-diff slice.
+Session diff/revert (upstream `session.diff`, `session.revert.*`):
+`GET /api/session/{id}/diff?from&to&context` returns structured
+per-file diffs (`{file,patch,additions,deletions,status}`) over the
+legacy turn range (a user message's turn spans to the next user
+message; `to` extends through a later turn), comparing the range's
+first recorded before-states with its last after-states from
+checkpoint manifests (after-blobs recorded at run finalize; git-style
+`diff --git` patches via unified diff, binary files empty-patch,
+10 MiB total patch budget). `POST …/revert/stage {messageID,
+files?}` stages a reversible boundary: files changed after it are
+restored to their first later-step before-states (originals captured
+in checkpoint staging, first capture wins across re-stages), the
+staged `{messageID,snapshot,files}` persists on the chat and is
+exposed as `revert` in session info, and `session.revert.staged` is
+emitted; busy sessions refuse 409. `DELETE …/revert` restores the
+originals and emits `session.revert.cleared`; `POST …/revert/commit`
+truncates messages from the boundary and queued inbox since it,
+emits `session.revert.committed`, and auto-commits at prompt
+admission when the session is idle (upstream joins this to
+preparation; a steer into a running session defers). Stark's own
+destructive `/rewind` route remains as the non-staged path.
+Divergences: steered prompts form their own turns (no idle markers),
+no location-switch ranges exist in Stark, and the committed arm
+skips instruction-state rewind and blob/REPL release (no seq-keyed
+equivalents).
 
 ## MCP resources and prompts
 

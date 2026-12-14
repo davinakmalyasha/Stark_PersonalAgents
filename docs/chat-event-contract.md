@@ -503,6 +503,24 @@ TTL, 5m sweep, 256/location soonest-expiry eviction) publishing
 locations are always local, so remote-environment unavailable
 paths don't apply.
 
+VCS routes (`/api/vcs*`, upstream git adapter): `GET /api/vcs`
+(provider + current/default branch), `GET /api/vcs/base`
+(reflog-created-from inference with ancestor checks, else the
+default branch only when current; `DiffError` texts verbatim),
+`GET /api/vcs/branch` (for-each-ref order, symrefs excluded,
+search/limit clamped like upstream), `GET /api/vcs/status`
+(porcelain kinds + numstat counts, untracked line counts),
+`GET /api/vcs/diff?mode&base&context&untracked` (working/branch/
+committed modes; one batched patch with per-file fallbacks, 10 MiB
+per-file/total budgets degrading to the jsdiff empty patch, untracked
+files or folders with the `more` overflow entry), and
+`POST /api/vcs/init?provider=git|hg` (conflict 409 when a repo root
+already contains the directory, unknown provider 400, init failures
+503; success reloads config and emits `worktree.updated`).
+Divergences: only git reads exist (hg init shells out when present),
+and untracked stats/patches use per-file `--no-index` commands
+instead of upstream's throwaway-index batch (same outputs).
+
 Session diff/revert (upstream `session.diff`, `session.revert.*`):
 `GET /api/session/{id}/diff?from&to&context` returns structured
 per-file diffs (`{file,patch,additions,deletions,status}`) over the

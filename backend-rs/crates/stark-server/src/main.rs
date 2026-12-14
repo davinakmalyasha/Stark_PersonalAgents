@@ -63,6 +63,7 @@ mod schedule_runner;
 mod screen_routes;
 mod session_prompt;
 mod space_store;
+mod vcs;
 mod voice;
 mod watches;
 use durable_agents::agent_loop;
@@ -998,6 +999,12 @@ async fn main() -> anyhow::Result<()> {
         )
         .route("/api/info", get(aliases::server_info_handler))
         .route("/api/reference", get(aliases::reference_list_handler))
+        .route("/api/vcs", get(vcs::vcs_info_handler))
+        .route("/api/vcs/init", post(vcs::vcs_init_handler))
+        .route("/api/vcs/base", get(vcs::vcs_base_handler))
+        .route("/api/vcs/status", get(vcs::vcs_status_handler))
+        .route("/api/vcs/branch", get(vcs::vcs_branches_handler))
+        .route("/api/vcs/diff", get(vcs::vcs_diff_handler))
         .route("/api/fs/read/{*path}", get(fs_routes::fs_read_handler))
         .route("/api/fs/list", get(fs_routes::fs_list_handler))
         .route("/api/fs/find", get(fs_routes::fs_find_handler))

@@ -11965,8 +11965,10 @@ async fn automation_create_handler(
         return bad_request("trigger is required".to_string()).into_response();
     };
     if trigger.get("type").and_then(Value::as_str) == Some("event") {
-        return bad_request("event triggers require a tool call in a local session".to_string())
-            .into_response();
+        return bad_request(
+            "Create or update an event automation from a tool call in a local session".to_string(),
+        )
+        .into_response();
     }
     if let Err(error) = stark_store::validate_trigger(&trigger) {
         return bad_request(error).into_response();
@@ -12123,8 +12125,10 @@ async fn automation_update_handler(
         .and_then(Value::as_str)
         == Some("event")
     {
-        return bad_request("event triggers require a tool call in a local session".to_string())
-            .into_response();
+        return bad_request(
+            "Create or update an event automation from a tool call in a local session".to_string(),
+        )
+        .into_response();
     }
     let store = match automation_store(&state).await {
         Ok(store) => store,
@@ -12164,6 +12168,7 @@ async fn automation_update_handler(
             request
                 .as_object()
                 .is_some_and(|o| o.contains_key("expires")),
+            None,
         )
         .await
     {

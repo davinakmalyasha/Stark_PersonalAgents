@@ -18,8 +18,8 @@
 //! extension, and stream notifications arrive through
 //! `on_custom_notification` (routed by the JSON-RPC request id in
 //! `_meta.io.modelcontextprotocol/subscriptionId`). Automation
-//! `event` triggers remain typed-rejected until the stream follow
-//! is wired into the runner (next slice).
+//! `event` triggers follow streams through `follow_event_stream`
+//! in the scheduler runner (stark-server schedule_runner).
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -662,7 +662,7 @@ pub const SUBSCRIPTION_ID_KEY: &str = "io.modelcontextprotocol/subscriptionId";
 pub struct OpenEventStream {
     pub queue: tokio::sync::mpsc::UnboundedSender<crate::mcp_events::EventMessage>,
     pub heard: Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
-    pub silence: Duration,
+    pub silence: std::sync::Mutex<Duration>,
 }
 
 pub(crate) fn event_streams()
@@ -2905,6 +2905,19 @@ impl McpManager {
             .peer_info()
             .and_then(|info| info.capabilities.extensions.clone())
             .is_some_and(|extensions| extensions.contains_key(crate::mcp::EVENTS_EXTENSION_ID))
+    }
+
+    /// Whether the server currently holds a live session (any
+    /// capability set) — distinguishes "disconnected, keep waiting"
+    /// from "connected without events" for follow loops.
+    pub fn has_session(&self, name: &str) -> bool {
+        let Ok(server) = self.server_for(name) else {
+            return false;
+        };
+        let Ok(guard) = server.session.try_lock() else {
+            return false;
+        };
+        guard.is_some()
     }
 
     fn server_for(&self, name: &str) -> Result<Arc<McpServer>, String> {

@@ -45,6 +45,9 @@ pub struct ScheduleRecord {
     pub expires_at: Option<String>,
     pub timeout: Option<String>,
     pub state_json: Option<String>,
+    /// MCP event watch position `{agent, cursor}` (upstream
+    /// `event_position`); internal, never exposed in `record_json`.
+    pub event_position_json: Option<String>,
     pub run_count: i64,
     pub last_outcome: Option<String>,
     pub last_output: Option<String>,
@@ -163,6 +166,7 @@ impl ScheduleStore {
             ("last_output", "TEXT"),
             ("failures", "INTEGER"),
             ("retry_at", "TEXT"),
+            ("event_position", "TEXT"),
         ] {
             crate::migrate::ensure_column(&self.pool, "orchestrator_schedules", column, kind)
                 .await?;
@@ -204,8 +208,8 @@ impl ScheduleStore {
             INSERT INTO orchestrator_schedules
                 (id, chat_id, workspace_id, workspace_path, scope, role, model, temperature,
                  name, prompt, run_at, next_run_at, recurrence, status, created_at, updated_at,
-                 trigger_json, action_json, tz, expires_at, timeout, state_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 trigger_json, action_json, tz, expires_at, timeout, state_json, event_position)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&record.id)
@@ -230,6 +234,7 @@ impl ScheduleStore {
         .bind(&record.expires_at)
         .bind(&record.timeout)
         .bind(&record.state_json)
+        .bind(&record.event_position_json)
         .execute(&self.pool)
         .await?;
         Ok(record)
@@ -260,16 +265,24 @@ impl ScheduleStore {
         {
             record.prompt = prompt.to_string();
         }
-        let first_due = first_due_at(trigger, &tz, now)
-            .ok_or_else(|| StoreError::Invalid("trigger has no upcoming run".to_string()))?;
-        if let Some(expires) = record.expires_at.as_deref().and_then(parse_rfc3339)
-            && first_due > expires
-        {
-            return Err(StoreError::Invalid(
-                "The automation expires before it first runs".to_string(),
-            ));
+        let is_event = trigger.get("type").and_then(Value::as_str) == Some("event");
+        let first_due = first_due_at(trigger, &tz, now);
+        if !is_event {
+            let first_due = first_due
+                .ok_or_else(|| StoreError::Invalid("trigger has no upcoming run".to_string()))?;
+            if let Some(expires) = record.expires_at.as_deref().and_then(parse_rfc3339)
+                && first_due > expires
+            {
+                return Err(StoreError::Invalid(
+                    "The automation expires before it first runs".to_string(),
+                ));
+            }
+            record.next_run_at = first_due.to_rfc3339();
+        } else {
+            // Event triggers have no due slot (upstream `following`
+            // returns undefined); the watch reconcile owns them.
+            record.next_run_at = String::new();
         }
-        record.next_run_at = first_due.to_rfc3339();
         record.recurrence = String::new();
         if record.id.is_empty() {
             let suffix = &Uuid::new_v4().simple().to_string()[..10];
@@ -361,10 +374,23 @@ impl ScheduleStore {
         Ok(result.rows_affected() > 0)
     }
 
+    /// Claims a manual run-now on a scheduled row (event watches
+    /// fire it without advancing): clears the run-now stamp.
+    pub async fn claim_scheduled_manual_run(&self, id: &str) -> Result<bool, StoreError> {
+        let result = sqlx::query(
+            "UPDATE orchestrator_schedules SET retry_at = NULL, updated_at = ? WHERE id = ? AND status = 'scheduled' AND retry_at IS NOT NULL",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     pub async fn due(&self, limit: usize) -> Result<Vec<ScheduleRecord>, StoreError> {
         let now = Utc::now().to_rfc3339();
         let rows = sqlx::query(
-            "SELECT * FROM orchestrator_schedules WHERE (status = 'scheduled' AND next_run_at <= ? AND (retry_at IS NULL OR retry_at <= ?)) OR (status = 'paused' AND retry_at IS NOT NULL AND retry_at <= ?) ORDER BY next_run_at ASC LIMIT ?",
+            "SELECT * FROM orchestrator_schedules WHERE (status = 'scheduled' AND next_run_at != '' AND next_run_at <= ? AND (retry_at IS NULL OR retry_at <= ?)) OR (status = 'paused' AND retry_at IS NOT NULL AND retry_at <= ?) ORDER BY next_run_at ASC LIMIT ?",
         )
         .bind(&now)
         .bind(&now)
@@ -484,6 +510,7 @@ impl ScheduleStore {
         timeout: Option<Option<String>>,
         state_json: Option<Option<String>>,
         has_expiry_field: bool,
+        event_agent: Option<&str>,
     ) -> Result<Option<ScheduleRecord>, StoreError> {
         let Some(mut record) = self.get(id).await? else {
             return Ok(None);
@@ -491,6 +518,8 @@ impl ScheduleStore {
         let now = Utc::now();
         let was_done = record.status == "completed";
         let trigger_changed = trigger.is_some();
+        let previous_trigger = record.trigger();
+        let previous_position = record.event_position_json.clone();
         if let Some(name) = name {
             record.name = name.to_string();
         }
@@ -516,11 +545,36 @@ impl ScheduleStore {
             record.state_json = state;
         }
         let trigger = record.trigger();
+        let trigger_type = trigger.get("type").and_then(Value::as_str).unwrap_or("");
+        // Event watch position (upstream `prepare`): kept while the
+        // trigger is unchanged, reset to the authorizing agent when
+        // it changes to an event trigger, cleared when it stops
+        // being one.
+        if trigger_changed {
+            if trigger_type == "event" {
+                if trigger != previous_trigger {
+                    record.event_position_json = Some(
+                        json!({"agent": event_agent.unwrap_or(""), "cursor": null}).to_string(),
+                    );
+                } else {
+                    record.event_position_json = previous_position;
+                }
+            } else {
+                record.event_position_json = None;
+            }
+        }
         let restarts = was_done
             && record.next_run_at.is_empty()
             && has_expiry_field
             && trigger.get("type").and_then(Value::as_str) != Some("at");
-        if trigger_changed || restarts {
+        if trigger_type == "event" {
+            // Event triggers never complete from scheduling: the
+            // watch owns the row until expiry/pause/delete.
+            record.next_run_at = String::new();
+            if record.status == "completed" && (trigger_changed || restarts) {
+                record.status = "scheduled".to_string();
+            }
+        } else if trigger_changed || restarts {
             match first_due_at(&trigger, &record.tz_name(), now) {
                 Some(next) => {
                     record.next_run_at = next.to_rfc3339();
@@ -536,7 +590,7 @@ impl ScheduleStore {
         }
         sqlx::query(
             "UPDATE orchestrator_schedules SET name = ?, prompt = ?, trigger_json = ?, action_json = ?,
-             expires_at = ?, timeout = ?, state_json = ?, next_run_at = ?, status = ?, updated_at = ?
+             expires_at = ?, timeout = ?, state_json = ?, next_run_at = ?, status = ?, event_position = ?, updated_at = ?
              WHERE id = ?",
         )
         .bind(&record.name)
@@ -548,6 +602,7 @@ impl ScheduleStore {
         .bind(&record.state_json)
         .bind(&record.next_run_at)
         .bind(&record.status)
+        .bind(&record.event_position_json)
         .bind(now.to_rfc3339())
         .bind(id)
         .execute(&self.pool)
@@ -569,6 +624,44 @@ impl ScheduleStore {
         done: bool,
         new_state_json: Option<String>,
     ) -> Result<(), StoreError> {
+        self.settle_run_inner(snapshot, outcome, output, done, new_state_json, None)
+            .await
+    }
+
+    /// Settles one event-triggered run: like `settle_run`, plus the
+    /// watch cursor advance committed atomically (upstream
+    /// `advance` with an event).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn settle_run_event(
+        &self,
+        snapshot: &ScheduleRecord,
+        outcome: &str,
+        output: Option<String>,
+        done: bool,
+        new_state_json: Option<String>,
+        event_position_json: String,
+    ) -> Result<(), StoreError> {
+        self.settle_run_inner(
+            snapshot,
+            outcome,
+            output,
+            done,
+            new_state_json,
+            Some(event_position_json),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn settle_run_inner(
+        &self,
+        snapshot: &ScheduleRecord,
+        outcome: &str,
+        output: Option<String>,
+        done: bool,
+        new_state_json: Option<String>,
+        event_position_json: Option<String>,
+    ) -> Result<(), StoreError> {
         let now = Utc::now();
         let Some(mut current) = self.get(&snapshot.id).await? else {
             return Ok(());
@@ -589,8 +682,12 @@ impl ScheduleStore {
         if let Some(state) = new_state_json {
             current.state_json = Some(state);
         }
+        if let Some(position) = &event_position_json {
+            current.event_position_json = Some(position.clone());
+        }
         let trigger_changed = current.trigger_json != snapshot.trigger_json
             || current.expires_at != snapshot.expires_at;
+        let is_event = current.trigger().get("type").and_then(Value::as_str) == Some("event");
         if done {
             current.status = "completed".to_string();
             current.next_run_at = String::new();
@@ -601,6 +698,11 @@ impl ScheduleStore {
             if current.status == "queued" {
                 current.status = "scheduled".to_string();
             }
+        } else if is_event {
+            // Event runs advance the cursor (above), never a due
+            // slot; the watch keeps following.
+            current.status = "scheduled".to_string();
+            current.next_run_at = String::new();
         } else {
             let trigger = current.trigger();
             let due = parse_rfc3339(&current.next_run_at);
@@ -626,7 +728,7 @@ impl ScheduleStore {
         }
         sqlx::query(
             "UPDATE orchestrator_schedules SET status = ?, next_run_at = ?, run_count = ?, failures = ?,
-             retry_at = ?, last_outcome = ?, last_output = ?, last_run_at = ?, state_json = ?, updated_at = ?
+             retry_at = ?, last_outcome = ?, last_output = ?, last_run_at = ?, state_json = ?, event_position = ?, updated_at = ?
              WHERE id = ?",
         )
         .bind(&current.status)
@@ -638,6 +740,7 @@ impl ScheduleStore {
         .bind(&current.last_output)
         .bind(&current.last_run_at)
         .bind(&current.state_json)
+        .bind(&current.event_position_json)
         .bind(now.to_rfc3339())
         .bind(&current.id)
         .execute(&self.pool)
@@ -649,6 +752,89 @@ impl ScheduleStore {
     /// trigger phase.
     pub async fn mark_after_run(&self, record: &ScheduleRecord) -> Result<(), StoreError> {
         self.settle_run(record, "fired", None, false, None).await
+    }
+
+    /// Active event-triggered automations whose watch may open now
+    /// (upstream reconcile query: active, no due slot, retry passed).
+    pub async fn active_event_automations(&self) -> Result<Vec<ScheduleRecord>, StoreError> {
+        let now = Utc::now().to_rfc3339();
+        let rows = sqlx::query(
+            "SELECT * FROM orchestrator_schedules WHERE status = 'scheduled' AND (retry_at IS NULL OR retry_at <= ?)",
+        )
+        .bind(&now)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(row_to_record)
+            .filter(|record| record.trigger().get("type").and_then(Value::as_str) == Some("event"))
+            .collect())
+    }
+
+    /// Persists a watch position-only update (upstream position
+    /// settle: cursor move without a run).
+    pub async fn set_event_position(
+        &self,
+        id: &str,
+        position_json: &str,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "UPDATE orchestrator_schedules SET event_position = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(position_json)
+        .bind(Utc::now().to_rfc3339())
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Watch lifecycle settle without a run (upstream `disableWatch`
+    /// / `expireWatch`): outcome, optional retry stamp, optional
+    /// status, optional position replacement.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn settle_watch(
+        &self,
+        id: &str,
+        outcome: &str,
+        retry_at: Option<Option<String>>,
+        status: Option<&str>,
+        position_json: Option<String>,
+    ) -> Result<(), StoreError> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "UPDATE orchestrator_schedules SET last_outcome = ?,
+             retry_at = CASE WHEN ? = 1 THEN ? ELSE retry_at END,
+             status = CASE WHEN ? = 1 THEN ? ELSE status END,
+             event_position = CASE WHEN ? = 1 THEN ? ELSE event_position END,
+             updated_at = ? WHERE id = ?",
+        )
+        .bind(outcome)
+        .bind(i64::from(retry_at.is_some()))
+        .bind(retry_at.flatten())
+        .bind(i64::from(status.is_some()))
+        .bind(status)
+        .bind(i64::from(position_json.is_some()))
+        .bind(position_json)
+        .bind(now)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Pauses with a failure reason (upstream `pauseWith`): status
+    /// paused, outcome failed, output = reason (bounded by caller).
+    pub async fn pause_with_reason(&self, id: &str, reason: &str) -> Result<(), StoreError> {
+        sqlx::query(
+            "UPDATE orchestrator_schedules SET status = 'paused', last_outcome = 'failed', last_output = ?, retry_at = NULL, updated_at = ? WHERE id = ?",
+        )
+        .bind(reason)
+        .bind(Utc::now().to_rfc3339())
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 }
 
@@ -886,15 +1072,15 @@ pub fn validate_trigger(trigger: &Value) -> Result<(), String> {
                     return Err(format!("event trigger requires `{field}`"));
                 }
             }
-            // DIVERGES FROM vendor/opencode (packages/core/src/mcp/client.ts):
-            // event triggers need MCP Events (2026-07-28 negotiation), which
-            // rmcp does not negotiate yet; fail typed on every write path
-            // (create/update/tool/REST all validate here) instead of
-            // silently completing with no due slot.
-            return Err(
-                "event triggers are not supported yet (MCP Events needs 2026-07-28 negotiation)"
-                    .to_string(),
-            );
+            if let Some(args) = object.get("args")
+                && !args.is_object()
+            {
+                return Err("event trigger `args` must be an object".to_string());
+            }
+            // Authorization (tool-call invocation + events check) is
+            // enforced by creation callers, mirroring upstream
+            // `prepare`: REST rejects event triggers outright; the
+            // schedule tool checks the server/push/args first.
         }
         _ => return Err(format!("unknown trigger type: {kind}")),
     }
@@ -1119,6 +1305,7 @@ fn row_to_record(row: sqlx::sqlite::SqliteRow) -> ScheduleRecord {
         expires_at: opt_text("expires_at"),
         timeout: opt_text("timeout"),
         state_json: opt_text("state_json"),
+        event_position_json: opt_text("event_position"),
         run_count: row.try_get::<i64, _>("run_count").unwrap_or(0),
         last_outcome: opt_text("last_outcome"),
         last_output: opt_text("last_output"),
@@ -1346,6 +1533,7 @@ mod tests {
                 None,
                 None,
                 false,
+                None,
             )
             .await
             .unwrap()
@@ -1368,25 +1556,76 @@ mod tests {
     }
 
     #[test]
-    fn event_trigger_rejected_typed_on_validate() {
+    fn event_trigger_validates_fields_and_args() {
         // Field validation still runs first.
         let missing = validate_trigger(&json!({"type": "event", "server": "srv"})).unwrap_err();
         assert!(
             missing.contains("event trigger requires `event`"),
             "{missing}"
         );
-        // A well-formed event trigger fails typed (MCP Events deferred),
-        // which covers create and update (both validate here).
-        let error = validate_trigger(&json!({"type": "event", "server": "srv", "event": "push"}))
-            .unwrap_err();
-        assert!(
-            error.contains("MCP Events needs 2026-07-28 negotiation"),
-            "{error}"
-        );
+        let bad_args = validate_trigger(
+            &json!({"type": "event", "server": "srv", "event": "push", "args": 3}),
+        )
+        .unwrap_err();
+        assert!(bad_args.contains("`args` must be an object"), "{bad_args}");
+        validate_trigger(&json!({
+            "type": "event", "server": "srv", "event": "push", "args": {"room": "a"}
+        }))
+        .unwrap();
     }
 
     #[tokio::test]
-    async fn event_trigger_update_rejected_without_silent_complete() {
+    async fn event_automation_lifecycle_stays_scheduled() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ScheduleStore::open(dir.path()).await.unwrap();
+        let record = record_at(String::new(), "");
+        let created = store
+            .create_automation(
+                record,
+                &json!({"type": "event", "server": "srv", "event": "push", "args": {"room": "a"}}),
+                &json!({"type": "prompt", "prompt": "ping"}),
+            )
+            .await
+            .unwrap();
+        // No due slot; the watch reconcile owns the row.
+        assert_eq!(created.status, "scheduled");
+        assert_eq!(created.next_run_at, "");
+        assert_eq!(store.active_event_automations().await.unwrap().len(), 1);
+        // A settled event run advances the cursor, never completes.
+        store
+            .settle_run_event(
+                &created,
+                "fired",
+                None,
+                false,
+                None,
+                json!({"agent": "build", "cursor": "c1"}).to_string(),
+            )
+            .await
+            .unwrap();
+        let after = store.get(&created.id).await.unwrap().unwrap();
+        assert_eq!(after.status, "scheduled");
+        assert_eq!(after.run_count, 1);
+        let position: Value =
+            serde_json::from_str(after.event_position_json.as_deref().unwrap()).unwrap();
+        assert_eq!(position["cursor"], "c1");
+        // Driven by the timer due query? No: event rows are excluded
+        // from active watches only while retry is in the future.
+        store
+            .settle_watch(
+                &created.id,
+                "disabled",
+                Some(Some((Utc::now() + chrono::Duration::hours(1)).to_rfc3339())),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.active_event_automations().await.unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn event_trigger_update_resets_position() {
         let dir = tempfile::tempdir().unwrap();
         let store = ScheduleStore::open(dir.path()).await.unwrap();
         let record = record_at(String::new(), "");
@@ -1398,7 +1637,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let error = store
+        let updated = store
             .update(
                 &created.id,
                 None,
@@ -1408,18 +1647,42 @@ mod tests {
                 None,
                 None,
                 false,
+                Some("build"),
             )
             .await
-            .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("MCP Events needs 2026-07-28 negotiation"),
-            "{error}"
-        );
-        // The row is untouched: still scheduled on the old trigger.
-        let after = store.get(&created.id).await.unwrap().unwrap();
-        assert_eq!(after.status, "scheduled");
-        assert_eq!(after.trigger()["type"], "every");
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.status, "scheduled");
+        assert_eq!(updated.trigger()["type"], "event");
+        let position: Value =
+            serde_json::from_str(updated.event_position_json.as_deref().unwrap()).unwrap();
+        assert_eq!(position["agent"], "build");
+        assert_eq!(position["cursor"], Value::Null);
+        // Same-trigger update keeps the position.
+        store
+            .set_event_position(
+                &created.id,
+                &json!({"agent": "build", "cursor": "c9"}).to_string(),
+            )
+            .await
+            .unwrap();
+        let updated = store
+            .update(
+                &created.id,
+                None,
+                Some(&json!({"type": "event", "server": "srv", "event": "push"})),
+                None,
+                None,
+                None,
+                None,
+                false,
+                Some("other"),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let position: Value =
+            serde_json::from_str(updated.event_position_json.as_deref().unwrap()).unwrap();
+        assert_eq!(position["cursor"], "c9");
     }
 }

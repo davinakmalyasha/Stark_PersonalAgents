@@ -44,6 +44,42 @@ fn record_view(record: &ScheduleRecord) -> String {
     )
 }
 
+/// Upstream `AutomationEvent.check` at create/update (the
+/// `prepare` event branch): the server must be connected and offer
+/// events, the type must allow push delivery, and args must match
+/// its input schema. Returns the authorizing agent id recorded in
+/// the watch position. The upstream permission assert
+/// (`opencode_watch_mcp_event`) rides Stark's tool-approval surface
+/// at the creating tool call (documented divergence in
+/// stark-tools mcp_events header).
+#[allow(clippy::result_large_err)]
+async fn check_event_trigger(ctx: &RunContext, trigger: &Value) -> Result<String, ToolOutcome> {
+    let server = trigger["server"].as_str().unwrap_or("");
+    let event = trigger["event"].as_str().unwrap_or("");
+    // The authorizing agent key (upstream invocation agent id):
+    // watch re-checks compare it with the session's agent_key.
+    let agent = ctx.scope.clone();
+    if !stark_config::flags::enabled(stark_config::flags::MCP_EVENTS_FLAG) {
+        return Err(ToolOutcome::err(
+            "Error: MCP Events are disabled (enable the mcp_events flag)",
+        ));
+    }
+    let Some(manager) = stark_tools::McpManager::global() else {
+        return Err(ToolOutcome::err(format!(
+            "Error: MCP server {server} is not connected or offers no events"
+        )));
+    };
+    if !manager.server_declares_events(server) {
+        return Err(ToolOutcome::err(format!(
+            "Error: MCP server {server} is not connected or offers no events"
+        )));
+    }
+    stark_tools::mcp_events::check_event(&manager, server, event, trigger.get("args"))
+        .await
+        .map_err(|rejected| ToolOutcome::err(format!("Error: {}", rejected.message)))?;
+    Ok(agent)
+}
+
 fn validate_action(action: &Value, session_id: &str) -> Result<Value, String> {
     let Some(object) = action.as_object() else {
         return Err("action must be an object".to_string());
@@ -95,6 +131,14 @@ async fn create_automation(ctx: &RunContext, store: &ScheduleStore, args: &Value
     if let Err(error) = validate_trigger(&trigger) {
         return ToolOutcome::err(format!("Error: {error}"));
     }
+    let event_position_json = if trigger.get("type").and_then(Value::as_str) == Some("event") {
+        match check_event_trigger(ctx, &trigger).await {
+            Ok(agent) => Some(json!({"agent": agent, "cursor": null}).to_string()),
+            Err(outcome) => return outcome,
+        }
+    } else {
+        None
+    };
     let Some(raw_action) = args.get("do").cloned() else {
         return ToolOutcome::err("Error: `do` action is required to create an automation.");
     };
@@ -143,6 +187,7 @@ async fn create_automation(ctx: &RunContext, store: &ScheduleStore, args: &Value
             .and_then(Value::as_str)
             .map(str::to_string),
         state_json,
+        event_position_json,
         ..Default::default()
     };
     match store.create_automation(record, &trigger, &action).await {
@@ -299,6 +344,16 @@ pub(crate) async fn schedule(ctx: &RunContext, args: &Value) -> ToolOutcome {
             {
                 return ToolOutcome::err(format!("Error: {error}"));
             }
+            let event_agent: Option<String> = if trigger
+                .is_some_and(|t| t.get("type").and_then(Value::as_str) == Some("event"))
+            {
+                match check_event_trigger(ctx, trigger.unwrap()).await {
+                    Ok(agent) => Some(agent),
+                    Err(outcome) => return outcome,
+                }
+            } else {
+                None
+            };
             let action = match args.get("do") {
                 Some(raw) => match validate_action(raw, &ctx.chat_id) {
                     Ok(action) => Some(action),
@@ -348,6 +403,7 @@ pub(crate) async fn schedule(ctx: &RunContext, args: &Value) -> ToolOutcome {
                     timeout.clone(),
                     state_json.clone(),
                     has_expiry_field,
+                    event_agent.as_deref(),
                 )
                 .await
             {

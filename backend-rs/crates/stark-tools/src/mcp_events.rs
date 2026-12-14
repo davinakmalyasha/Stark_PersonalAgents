@@ -73,6 +73,7 @@ pub enum EventMessage {
     Active {
         cursor: Option<String>,
         truncated: bool,
+        heartbeat_ms: Option<i64>,
     },
     Event {
         event_id: String,
@@ -128,7 +129,18 @@ pub fn route_event_notification(notification: &rmcp::model::CustomNotification) 
                 .get("truncated")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            EventMessage::Active { cursor, truncated }
+            let heartbeat_ms = params.get("heartbeatMs").and_then(Value::as_i64);
+            // The server's grant is authoritative for silence
+            // (upstream `open.silence = heartbeatMs * MISSED_HEARTBEATS`).
+            if let Some(ms) = heartbeat_ms.filter(|ms| *ms > 0) {
+                *stream.silence.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Duration::from_millis((ms * 3) as u64);
+            }
+            EventMessage::Active {
+                cursor,
+                truncated,
+                heartbeat_ms,
+            }
         }
         "notifications/events/event" => {
             let (Some(event_id), Some(name), Some(timestamp), Some(data)) = (
@@ -464,7 +476,7 @@ pub async fn open_event_stream(
     let stream = Arc::new(OpenEventStream {
         queue: tx.clone(),
         heard: Arc::new(std::sync::Mutex::new(None)),
-        silence: UNGRANTED_SILENCE,
+        silence: std::sync::Mutex::new(UNGRANTED_SILENCE),
     });
     let mut params = json!({"name": event_name});
     if let Some(arguments) = &arguments {
@@ -495,10 +507,8 @@ pub async fn open_event_stream(
                         let mut slot = stream.heard.lock().unwrap_or_else(|p| p.into_inner());
                         *slot = Some(waiter_tx);
                     }
-                    if tokio::time::timeout(stream.silence, waiter_rx)
-                        .await
-                        .is_err()
-                    {
+                    let silence = *stream.silence.lock().unwrap_or_else(|p| p.into_inner());
+                    if tokio::time::timeout(silence, waiter_rx).await.is_err() {
                         let _ = tx.send(EventMessage::Error {
                             code: -32000,
                             message: format!(
@@ -726,6 +736,284 @@ pub fn event_matches(manager_server: &str, accepted_name: &str, message: &EventM
     }
 }
 
+/// Where following resumes: last cursor plus the latest delivered
+/// event IDs, oldest first (upstream `EventPosition`).
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct EventPosition {
+    pub cursor: Option<String>,
+    pub seen: Vec<String>,
+}
+
+impl EventPosition {
+    pub fn json(&self) -> Value {
+        json!({"cursor": self.cursor, "seen": self.seen})
+    }
+}
+
+/// One event delivered by a follow (upstream `EventUpdate` event).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FollowedEvent {
+    pub event_id: String,
+    pub name: String,
+    pub timestamp: String,
+    pub data: Value,
+    pub cursor: Option<String>,
+}
+
+/// What a follow yields (upstream `EventUpdate`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum FollowUpdate {
+    Event {
+        event: FollowedEvent,
+        position: EventPosition,
+        truncated: bool,
+    },
+    Position {
+        position: EventPosition,
+    },
+    /// Waiting to reopen (disconnected or backing off).
+    Pending,
+    /// Terminal failure (upstream stream failure): the follow ends
+    /// after this update.
+    Failed {
+        message: String,
+    },
+}
+
+const SEEN_EVENTS: usize = 100;
+const MAX_CURSOR: usize = 4096;
+
+enum FollowStep {
+    Yield(FollowUpdate),
+    Fail(String),
+    Skip,
+}
+
+/// One `followEvents` tap step (upstream mcp/index.ts): pure
+/// position bookkeeping over a stream message.
+fn follow_step(
+    server: &str,
+    position: &mut EventPosition,
+    gap: &mut bool,
+    message: &EventMessage,
+) -> FollowStep {
+    let oversized = |cursor: &Option<String>| -> Option<FollowStep> {
+        // A cursor is kept and sent back on every reopen, so a
+        // server cannot make it arbitrarily large.
+        if cursor.as_ref().is_some_and(|c| c.len() > MAX_CURSOR) {
+            Some(FollowStep::Fail(
+                "The MCP server sent an oversized event cursor.".to_string(),
+            ))
+        } else {
+            None
+        }
+    };
+    match message {
+        EventMessage::Error { code, message, .. } => {
+            tracing::warn!("mcp event stream error on {server}: ({code}) {message}");
+            FollowStep::Skip
+        }
+        EventMessage::Terminated { message, .. } => FollowStep::Fail(message.clone()),
+        EventMessage::Heartbeat { cursor } => {
+            if let Some(step) = oversized(cursor) {
+                return step;
+            }
+            if &position.cursor == cursor {
+                FollowStep::Skip
+            } else {
+                position.cursor = cursor.clone();
+                FollowStep::Yield(FollowUpdate::Position {
+                    position: position.clone(),
+                })
+            }
+        }
+        EventMessage::Active {
+            cursor, truncated, ..
+        } => {
+            if let Some(step) = oversized(cursor) {
+                return step;
+            }
+            *gap |= cursor.is_some() && *truncated;
+            position.cursor = cursor.clone();
+            FollowStep::Yield(FollowUpdate::Position {
+                position: position.clone(),
+            })
+        }
+        EventMessage::Event {
+            event_id,
+            name,
+            timestamp,
+            data,
+            cursor,
+        } => {
+            if let Some(step) = oversized(cursor) {
+                return step;
+            }
+            if position.seen.iter().any(|seen| seen == event_id) {
+                // Replayed from an older cursor: move only.
+                if &position.cursor == cursor {
+                    FollowStep::Skip
+                } else {
+                    position.cursor = cursor.clone();
+                    FollowStep::Yield(FollowUpdate::Position {
+                        position: position.clone(),
+                    })
+                }
+            } else {
+                position.cursor = cursor.clone();
+                position.seen.push(event_id.clone());
+                if position.seen.len() > SEEN_EVENTS {
+                    let excess = position.seen.len() - SEEN_EVENTS;
+                    position.seen.drain(..excess);
+                }
+                let truncated = *gap;
+                *gap = false;
+                FollowStep::Yield(FollowUpdate::Event {
+                    event: FollowedEvent {
+                        event_id: event_id.clone(),
+                        name: name.clone(),
+                        timestamp: timestamp.clone(),
+                        data: data.clone(),
+                        cursor: cursor.clone(),
+                    },
+                    position: position.clone(),
+                    truncated,
+                })
+            }
+        }
+    }
+}
+
+/// Upstream `reopen` schedule: exponential from 1s, capped at a
+/// 30s spacing, jittered (jitter approximate: sub-second by clock).
+fn reopen_delay(attempt: u32) -> Duration {
+    let secs = (1u64 << attempt.min(5)).min(30);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64 % 250)
+        .unwrap_or(0);
+    Duration::from_secs(secs) + Duration::from_millis(nanos)
+}
+
+/// Follows an event type (upstream `Mcp.follow` over
+/// `followEvents`): reopens broken streams with backoff, skips
+/// replayed events, yields positions as the cursor moves. Ends on
+/// rejection/termination (terminal `Failed`), server removal of
+/// the events offer, or receiver drop / cancel.
+#[allow(clippy::too_many_arguments)]
+pub fn follow_event_stream(
+    manager: Arc<crate::McpManager>,
+    server: String,
+    name: String,
+    arguments: Option<Value>,
+    position: EventPosition,
+    cancel: tokio_util::sync::CancellationToken,
+) -> tokio::sync::mpsc::UnboundedReceiver<FollowUpdate> {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut position = position;
+        let mut gap = false;
+        let mut attempt: u32 = 0;
+        'outer: loop {
+            if cancel.is_cancelled() {
+                break;
+            }
+            if manager.has_session(&server) && !manager.server_declares_events(&server) {
+                let _ = tx.send(FollowUpdate::Failed {
+                    message: "The MCP server offers no events.".to_string(),
+                });
+                break;
+            }
+            if !manager.has_session(&server) {
+                if tx.send(FollowUpdate::Pending).is_err() {
+                    break;
+                }
+                if sleep_or_cancel(reopen_delay(attempt), &cancel).await {
+                    break;
+                }
+                attempt = attempt.saturating_add(1);
+                continue;
+            }
+            let mut stream = match open_event_stream(
+                manager.clone(),
+                &server,
+                &name,
+                arguments.clone(),
+                position.cursor.clone(),
+                None,
+            )
+            .await
+            {
+                Ok(stream) => stream,
+                Err(rejected) => {
+                    if !manager.has_session(&server) {
+                        // Disconnected mid-open: wait and retry like
+                        // the pending path instead of ending.
+                        if tx.send(FollowUpdate::Pending).is_err() {
+                            break;
+                        }
+                        if sleep_or_cancel(reopen_delay(attempt), &cancel).await {
+                            break;
+                        }
+                        attempt = attempt.saturating_add(1);
+                        continue;
+                    }
+                    let _ = tx.send(FollowUpdate::Failed {
+                        message: rejected.message,
+                    });
+                    break;
+                }
+            };
+            let mut activated = false;
+            loop {
+                let next = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break 'outer,
+                    message = stream.recv() => message,
+                };
+                let Some(message) = next else {
+                    break;
+                };
+                if matches!(message, EventMessage::Active { .. }) {
+                    activated = true;
+                }
+                match follow_step(&server, &mut position, &mut gap, &message) {
+                    FollowStep::Yield(update) => {
+                        if tx.send(update).is_err() {
+                            break 'outer;
+                        }
+                    }
+                    FollowStep::Fail(message) => {
+                        let _ = tx.send(FollowUpdate::Failed { message });
+                        break 'outer;
+                    }
+                    FollowStep::Skip => {}
+                }
+            }
+            if tx.send(FollowUpdate::Pending).is_err() {
+                break;
+            }
+            // Only a confirmed open resets the backoff.
+            if activated {
+                attempt = 0;
+            }
+            if sleep_or_cancel(reopen_delay(attempt), &cancel).await {
+                break;
+            }
+            attempt = attempt.saturating_add(1);
+        }
+    });
+    rx
+}
+
+async fn sleep_or_cancel(delay: Duration, cancel: &tokio_util::sync::CancellationToken) -> bool {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => true,
+        _ = tokio::time::sleep(delay) => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -755,6 +1043,124 @@ mod tests {
         };
         assert!(known.data.is_valid(&json!({"id": "1"})));
         assert!(!known.data.is_valid(&json!({"id": 2})));
+    }
+
+    #[test]
+    fn follow_step_matches_upstream_bookkeeping() {
+        let mut position = EventPosition::default();
+        let mut gap = false;
+        // Heartbeat with same (null) cursor: no yield.
+        assert!(matches!(
+            follow_step(
+                "srv",
+                &mut position,
+                &mut gap,
+                &EventMessage::Heartbeat { cursor: None }
+            ),
+            FollowStep::Skip
+        ));
+        // Heartbeat moves cursor: Position yield.
+        assert!(matches!(
+            follow_step(
+                "srv",
+                &mut position,
+                &mut gap,
+                &EventMessage::Heartbeat {
+                    cursor: Some("c1".into())
+                }
+            ),
+            FollowStep::Yield(FollowUpdate::Position { .. })
+        ));
+        // Active truncated with cursor sets gap; always yields.
+        assert!(matches!(
+            follow_step(
+                "srv",
+                &mut position,
+                &mut gap,
+                &EventMessage::Active {
+                    cursor: Some("c2".into()),
+                    truncated: true,
+                    heartbeat_ms: None,
+                }
+            ),
+            FollowStep::Yield(FollowUpdate::Position { .. })
+        ));
+        assert!(gap);
+        // Event carries truncated flag once, then clears.
+        match follow_step(
+            "srv",
+            &mut position,
+            &mut gap,
+            &EventMessage::Event {
+                event_id: "e1".into(),
+                name: "push".into(),
+                timestamp: "2026-01-01T00:00:00Z".into(),
+                data: json!({"id": 1}),
+                cursor: Some("c3".into()),
+            },
+        ) {
+            FollowStep::Yield(FollowUpdate::Event {
+                truncated,
+                position,
+                ..
+            }) => {
+                assert!(truncated);
+                assert_eq!(position.cursor.as_deref(), Some("c3"));
+                assert_eq!(position.seen, vec!["e1".to_string()]);
+            }
+            _ => panic!("expected event yield"),
+        }
+        assert!(!gap);
+        // Replay of e1: cursor-only move.
+        assert!(matches!(
+            follow_step(
+                "srv",
+                &mut position,
+                &mut gap,
+                &EventMessage::Event {
+                    event_id: "e1".into(),
+                    name: "push".into(),
+                    timestamp: "2026-01-01T00:00:00Z".into(),
+                    data: json!({"id": 1}),
+                    cursor: Some("c4".into()),
+                }
+            ),
+            FollowStep::Yield(FollowUpdate::Position { .. })
+        ));
+        // Oversized cursor is terminal; terminated is terminal;
+        // error notifications are logged and skipped.
+        assert!(matches!(
+            follow_step(
+                "srv",
+                &mut position,
+                &mut gap,
+                &EventMessage::Heartbeat {
+                    cursor: Some("x".repeat(MAX_CURSOR + 1))
+                }
+            ),
+            FollowStep::Fail(_)
+        ));
+        assert!(matches!(
+            follow_step(
+                "srv",
+                &mut position,
+                &mut gap,
+                &EventMessage::Error {
+                    code: -1,
+                    message: "boom".into(),
+                    data: None,
+                }
+            ),
+            FollowStep::Skip
+        ));
+        assert!(matches!(
+            follow_step("srv", &mut position, &mut gap, &EventMessage::Terminated {
+                code: -32000,
+                message: "ended".into(),
+                data: None,
+            }),
+            FollowStep::Fail(message) if message == "ended"
+        ));
     }
 
     #[test]

@@ -648,8 +648,33 @@ stop (`done`) / hand off one `send` (steer creator or spawn a
 subagent child `ses_aut_<id>_<run>`); settlement is
 run-count-guarded so mid-run updates win. Divergences: no
 creation-time AST tool authorization for code actions (runtime
-catalog ACL enforces scope), no leader election (single process),
-event triggers deferred.
+catalog ACL enforces scope), no leader election (single process).
+
+Event-triggered automations: created/updated only from the
+`schedule` tool in a local session (REST refuses with upstream's
+reason; the tool runs the upstream `prepare` event branch —
+authorizing agent recorded, events check: server connected +
+declaring, push delivery, args vs inputSchema). The runner
+reconciles one watch per active event automation each tick
+(follow with cursor resume, 100-id replay dedupe, oversized-cursor
+terminal, reopen backoff 1s→30s jittered, pending while the
+server is disconnected, terminal pause with the upstream reason
+when the server rejects/terminates or stops offering events).
+Deliveries run the normal actions with the event threaded in
+(prompt gets the upstream untrusted-data block, >32 KiB settles
+`skipped` and moves past; code input gains `event`; shell
+unchanged) and commit the cursor advance in the same guarded
+settle. Watches re-check placement per delivery (creating session
+exists in the workspace, authorizing agent unchanged), settle
+`disabled` +1h retry when the directory's `automations` config is
+off, `expired` past expiry even idle, and close on edit/pause/
+delete for reconcile to reopen; manual run-now on an event row
+fires once without advancing. Position `{agent, cursor}` persists
+in the store (internal; never exposed in the API Info, matching
+upstream). Divergences: the `opencode_watch_mcp_event` permission
+assert rides the creating tool call's approval surface instead of
+re-asserting per delivery, and the agent re-check compares the
+recorded agent key with the session's when the chat carries one.
 
 MCP Events (SEP-3415, beta; opt-in `mcp_events` flag): the client
 declares `io.modelcontextprotocol/events` only under the flag and
@@ -669,8 +694,8 @@ dropping the receiver cancels the request. DIVERGES FROM
 vendor/opencode (packages/core/src/mcp/client.ts): rmcp 3.10
 lacks the typed subscriptions stream, so `x-mcp-header` mirrored
 headers ride params `_meta` and the header-mismatch relist/retry
-is not ported; automation `event` triggers still fail typed at
-validation until the runner follow lands.
+is not ported; the follow's connect-wake is replaced by backoff
+polling of server sessions.
 
 ## Artifacts
 
@@ -685,12 +710,12 @@ semantics (omitted files carry over unless replaced; directory
 tool updates are complete). Tools `artifact_create/read/update/
 delete` (56 contract tools) register only while the `artifacts`
 flag is on; create's description renders the live provider
-prompt. Divergences: only the local provider exists (Console
-artifacts deferred with the Console stack, so spa/server-code
-bundles are refused with upstream's capability message);
-directory publishing confines to the workspace with a broker
-approval outside it instead of per-file permission assertions;
-`artifact.updated` events are not published.
+prompt. The Console artifacts provider is also implemented
+(entry must be `index.html`/`index.md`; prepare/blobs/publish/
+read/delete with upstream refusal mapping — see Console section).
+Divergences: directory publishing confines to the workspace with
+a broker approval outside it instead of per-file permission
+assertions; `artifact.updated` events are not published.
 
 ## Push notifications
 

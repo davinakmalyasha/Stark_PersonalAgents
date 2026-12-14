@@ -594,7 +594,24 @@ Overflow triggers record reason `auto`. History loading ignores
 running markers (only terminal records bind, with the folded
 running/input identity). Import preserves status/reason/model/
 native/credentialID/cost/error/tokens and reads the summary from
-the `summary` field. Shell message types remain queued.
+the `summary` field.
+
+Session-opened shells (`POST /api/session/{id}/shell`) record
+`shell` messages (`{type:"shell", shellID, command, status,
+exit?, output?, metadata?:{background:true}, time:{created,
+completed?}}`) folded in place from started to ended records,
+and publish `session.shell.started` (full `Shell.Info`) and
+`session.shell.ended` (Info + captured output) on the session
+streams/global feed. Completion still also lands as the existing
+background-result synthetic notice (upstream's completion inbox
+item); history replay ignores background shell records
+(foreground shells — only reachable via import — replay as
+upstream's user message; foreground tool shells enter context
+via their tool results, as before). Ended output is the paged
+1 MiB preview (`cursor`/`size` are absolute capture-file offsets
+preserved through records and import; unavailable captures use
+upstream's unavailable-output text). Start failures admit a
+synthetic error notice without waking, then return 503.
 
 Canonical alias/debug routes: `GET /api/location` (+ `POST
 …/reload`), `GET /api/agent[/{id}]`, `GET /api/model` (repeatable

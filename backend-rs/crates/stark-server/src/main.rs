@@ -3554,6 +3554,53 @@ fn rollout_event(line: &stark_store::rollout::RolloutLine) -> (&'static str, Str
                 "session.skill.activated",
                 json!({"id": skill, "name": name, "text": text}).to_string(),
             ),
+            EventMsgPayload::ShellStarted {
+                shell_id,
+                command,
+                status,
+                info,
+                ..
+            } => (
+                "session.shell.started",
+                json!({
+                    "shell": info.clone().unwrap_or_else(|| json!({
+                        "id": shell_id, "command": command, "status": status,
+                    })),
+                })
+                .to_string(),
+            ),
+            EventMsgPayload::ShellEnded {
+                shell_id,
+                status,
+                exit,
+                output,
+                truncated,
+                output_cursor,
+                output_size,
+                info,
+            } => {
+                let mut shell = info.clone().unwrap_or_else(|| {
+                    let mut shell = json!({"id": shell_id, "status": status});
+                    if let Some(exit) = exit {
+                        shell["exit"] = json!(exit);
+                    }
+                    shell
+                });
+                if info.is_none() && exit.is_none() {
+                    let _ = shell.as_object_mut().map(|object| object.remove("exit"));
+                }
+                let mut data = json!({"shell": shell});
+                if let Some(output) = output {
+                    let size = output_size.unwrap_or(output.len() as i64);
+                    data["output"] = json!({
+                        "output": output,
+                        "cursor": output_cursor.unwrap_or(size),
+                        "size": size,
+                        "truncated": truncated,
+                    });
+                }
+                ("session.shell.ended", data.to_string())
+            }
             EventMsgPayload::Idle { outcome, error } => (
                 match outcome {
                     stark_store::rollout::IdleOutcome::Succeeded => "session.execution.succeeded",
@@ -3779,6 +3826,8 @@ fn is_lifecycle_event(event: &str) -> bool {
             | "session.compaction.started"
             | "session.compaction.ended"
             | "session.compaction.failed"
+            | "session.shell.started"
+            | "session.shell.ended"
     )
 }
 
@@ -7008,6 +7057,9 @@ fn map_rollout_messages(harness_root: &std::path::Path, chat_id: &str) -> Vec<Va
     // Index of a running compaction message awaiting its terminal
     // update (upstream updates the same message in place).
     let mut pending_compaction: Option<usize> = None;
+    // Shell messages by shell id awaiting their ended update.
+    let mut pending_shells: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
     for (index, line) in lines.iter().enumerate() {
         let created = chrono::DateTime::parse_from_rfc3339(&line.timestamp)
             .map(|parsed| parsed.timestamp_millis())
@@ -7294,6 +7346,77 @@ fn map_rollout_messages(harness_root: &std::path::Path, chat_id: &str) -> Vec<Va
                     if status == "running" {
                         pending_compaction = Some(messages.len() - 1);
                     }
+                }
+                last_assistant = None;
+            }
+            RolloutItem::EventMsg {
+                payload:
+                    stark_store::rollout::EventMsgPayload::ShellStarted {
+                        shell_id,
+                        command,
+                        status,
+                        metadata,
+                        info: _,
+                    },
+            } => {
+                let mut message = json!({
+                    "id": format!("m{ordinal}"),
+                    "sessionID": chat_id,
+                    "type": "shell",
+                    "shellID": shell_id,
+                    "command": command,
+                    "status": status,
+                    "time": {"created": created},
+                });
+                if let Some(metadata) = metadata
+                    && metadata
+                        .as_object()
+                        .is_some_and(|object| !object.is_empty())
+                {
+                    message["metadata"] = json!(metadata);
+                }
+                messages.push(message);
+                pending_shells.insert(shell_id.clone(), messages.len() - 1);
+                last_assistant = None;
+            }
+            RolloutItem::EventMsg {
+                payload:
+                    stark_store::rollout::EventMsgPayload::ShellEnded {
+                        shell_id,
+                        status,
+                        exit,
+                        output,
+                        truncated,
+                        output_cursor,
+                        output_size,
+                        ..
+                    },
+            } => {
+                // Upstream updates the shell message in place
+                // (re-applying a duplicate ended is harmless);
+                // an ended without a started is dropped.
+                if let Some(index) = pending_shells.get(shell_id).copied() {
+                    let message = &mut messages[index];
+                    message["status"] = json!(status);
+                    match exit {
+                        Some(exit) => message["exit"] = json!(exit),
+                        None => {
+                            let _ = message.as_object_mut().map(|object| object.remove("exit"));
+                        }
+                    }
+                    if let Some(output) = output {
+                        let size = output_size.unwrap_or(output.len() as i64);
+                        message["output"] = json!({
+                            "output": output,
+                            "cursor": output_cursor.unwrap_or(size),
+                            "size": size,
+                            "truncated": truncated,
+                        });
+                    }
+                    message["time"] = json!({
+                        "created": message["time"]["created"].clone(),
+                        "completed": created,
+                    });
                 }
                 last_assistant = None;
             }
@@ -8045,6 +8168,77 @@ async fn session_import_handler(
                         },
                     })
                     .await;
+            }
+            "shell" => {
+                let shell_id = message
+                    .get("shellID")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                if shell_id.is_empty() {
+                    continue;
+                }
+                let has_completed = message
+                    .get("time")
+                    .and_then(|time| time.get("completed"))
+                    .is_some();
+                // Upstream statuses are a closed union; sanitize
+                // instead of storing arbitrary strings.
+                let status = match message.get("status").and_then(Value::as_str) {
+                    Some("exited") => "exited",
+                    Some("timeout") => "timeout",
+                    Some("killed") => "killed",
+                    Some(_) => "running",
+                    None if has_completed => "exited",
+                    None => "running",
+                }
+                .to_string();
+                let _ = writer
+                    .append(RolloutItem::EventMsg {
+                        payload: stark_store::rollout::EventMsgPayload::ShellStarted {
+                            shell_id: shell_id.clone(),
+                            command: message
+                                .get("command")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string(),
+                            status: "running".to_string(),
+                            metadata: message.get("metadata").cloned(),
+                            info: None,
+                        },
+                    })
+                    .await;
+                if message
+                    .get("time")
+                    .and_then(|time| time.get("completed"))
+                    .is_some()
+                {
+                    let output = message.get("output");
+                    let _ = writer
+                        .append(RolloutItem::EventMsg {
+                            payload: stark_store::rollout::EventMsgPayload::ShellEnded {
+                                shell_id,
+                                status,
+                                exit: message.get("exit").and_then(Value::as_i64),
+                                output: output
+                                    .and_then(|value| value.get("output"))
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string),
+                                truncated: output
+                                    .and_then(|value| value.get("truncated"))
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false),
+                                output_cursor: output
+                                    .and_then(|value| value.get("cursor"))
+                                    .and_then(Value::as_i64),
+                                output_size: output
+                                    .and_then(|value| value.get("size"))
+                                    .and_then(Value::as_i64),
+                                info: None,
+                            },
+                        })
+                        .await;
+                }
             }
             "idle" => {
                 let outcome = match message
@@ -9836,7 +10030,7 @@ async fn session_shell_handler(
             shell_program: None,
             compat: true,
             env_extra: env_pairs,
-            metadata: json!({"sessionID": session_id}),
+            metadata: json!({"sessionID": session_id, "background": true}),
             tool_call: None,
             session_id: Some(session_id.clone()),
             call_id: None,
@@ -9846,38 +10040,154 @@ async fn session_shell_handler(
     {
         Ok(record) => record,
         Err(error) => {
+            // Upstream admits a synthetic start-failure notice
+            // (recorded, not resumed) before returning 503.
+            let message = error.to_string();
+            let text = format!("User shell command failed to start:\n{command}\n\n{message}");
+            let metadata = json!({"source": "shell", "state": "error"});
+            if let Err(record_error) = record_rollout_event_msg(
+                &state,
+                &row,
+                &session_id,
+                stark_store::rollout::EventMsgPayload::Synthetic {
+                    text: text.clone(),
+                    description: Some(command.to_string()),
+                    metadata: Some(metadata.clone()),
+                },
+            )
+            .await
+            {
+                tracing::warn!(
+                    "shell start-failure record failed for {session_id}: {record_error}"
+                );
+            }
+            emit_session_event(
+                &state,
+                &session_id,
+                ServerEvent::new(
+                    "session.synthetic",
+                    json!({
+                        "sessionID": session_id,
+                        "text": text,
+                        "description": command,
+                        "metadata": metadata,
+                    }),
+                ),
+            );
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"error": error.to_string(), "service": "shell"})),
+                Json(json!({"error": message, "service": "shell"})),
             )
                 .into_response();
         }
     };
+    // Upstream publishes Started at creation and Ended at settle;
+    // completion also lands as a synthetic notice (existing path).
+    if let Err(error) = record_rollout_event_msg(
+        &state,
+        &row,
+        &session_id,
+        stark_store::rollout::EventMsgPayload::ShellStarted {
+            shell_id: record.id.clone(),
+            command: record.command.clone(),
+            status: record.status.clone(),
+            metadata: Some(json!({"background": true})),
+            info: Some(record.to_info_json()),
+        },
+    )
+    .await
+    {
+        tracing::warn!("shell started record failed for {session_id}: {error}");
+    }
+    emit_session_event(
+        &state,
+        &session_id,
+        ServerEvent::new(
+            "session.shell.started",
+            json!({"sessionID": session_id, "shell": record.to_info_json()}),
+        ),
+    );
     // Deliver completion as a background-result notice (upstream shell
     // messages land in the session history when the command settles).
     let notify_state = state.clone();
     let notify_id = record.id.clone();
     let notify_command = record.command.clone();
+    let notify_initial = record.clone();
     tokio::spawn(async move {
-        let settled = notify_state.shells.wait(&notify_id).await;
-        let (state_word, text) = match &settled {
-            Ok(settled) => {
-                let result = notify_state.shells.result(settled, Some(0)).await;
-                let text = result
-                    .ok()
-                    .and_then(|result| result.capture)
-                    .map(|capture| capture.output)
-                    .unwrap_or_default();
-                let word = if settled.status == "killed" {
+        // `result` waits, snapshots killed-on-NotFound with a
+        // completion time, and captures the bounded notice text.
+        // The Ended preview is the paged output (upstream
+        // `shell.output` with a 1 MiB limit), not the elided capture.
+        let outcome = notify_state.shells.result(&notify_initial, None).await;
+        let (state_word, text) = match &outcome {
+            Ok(resolved) => {
+                let info = &resolved.info;
+                let word = if info.status == "killed" {
                     "cancelled"
-                } else if settled.status == "exited" && settled.exit == Some(0) {
+                } else if info.status == "exited" && info.exit == Some(0) {
                     "completed"
                 } else {
                     "error"
                 };
-                (word, text)
+                let capture_text = resolved
+                    .capture
+                    .as_ref()
+                    .map(|capture| capture.output.clone())
+                    .unwrap_or_default();
+                let page = notify_state
+                    .shells
+                    .output(&notify_id, 0, 1024 * 1024)
+                    .await
+                    .unwrap_or_else(|_| stark_tools::shell::ShellOutput::unavailable());
+                match notify_state.store.get_chat(&session_id).await {
+                    Ok(Some(chat)) => {
+                        if let Err(error) = record_rollout_event_msg(
+                            &notify_state,
+                            &chat,
+                            &session_id,
+                            stark_store::rollout::EventMsgPayload::ShellEnded {
+                                shell_id: notify_id.clone(),
+                                status: info.status.clone(),
+                                exit: info.exit,
+                                output: Some(page.output.clone()),
+                                truncated: page.truncated,
+                                output_cursor: Some(page.cursor),
+                                output_size: Some(page.size),
+                                info: Some(info.to_info_json()),
+                            },
+                        )
+                        .await
+                        {
+                            tracing::warn!("shell ended record failed for {session_id}: {error}");
+                        }
+                    }
+                    Ok(None) => {
+                        tracing::warn!("shell ended record skipped, session gone: {session_id}");
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            "shell ended record skipped, chat lookup failed for {session_id}: {error}"
+                        );
+                    }
+                }
+                emit_session_event(
+                    &notify_state,
+                    &session_id,
+                    ServerEvent::new(
+                        "session.shell.ended",
+                        json!({
+                            "sessionID": session_id,
+                            "shell": info.to_info_json(),
+                            "output": page.to_json(),
+                        }),
+                    ),
+                );
+                (word, capture_text)
             }
-            Err(_) => ("error", String::new()),
+            Err(error) => {
+                tracing::warn!("shell settle failed for {notify_id}: {error}");
+                ("error", String::new())
+            }
         };
         let rendered = format!(
             "<background-result kind=\"shell\" id=\"{notify_id}\" state=\"{state_word}\" command=\"{}\">\n{text}\n</background-result>",
@@ -19476,6 +19786,190 @@ mod tests {
             vec!["completed", "failed", "completed"],
             "{entries:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn session_shell_records_shell_message_and_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
+        let created = session_create_handler(
+            State(state.clone()),
+            Json(SessionCreateRequest {
+                id: Some("ses-shell".to_string()),
+                parent_id: None,
+                title: Some("Shell session".to_string()),
+                agent: Some("developer".to_string()),
+                model: None,
+                location: Some(json!({"directory": work.to_string_lossy()})),
+                metadata: None,
+                permissions: None,
+            }),
+        )
+        .await;
+        assert_eq!(created.status(), StatusCode::OK);
+
+        let (feed_id, mut feed_rx) = state.event_feed.subscribe(None);
+        let shelled = session_shell_handler(
+            State(state.clone()),
+            Path("ses-shell".to_string()),
+            Json(json!({"command": "echo hello-shell"})),
+        )
+        .await;
+        assert_eq!(shelled.status(), StatusCode::NO_CONTENT);
+
+        // Poll the projection until the shell settles (folded update).
+        let mut shell_message = None;
+        for _ in 0..50 {
+            let messages = map_rollout_messages(&state.harness_root, "ses-shell");
+            if let Some(message) = messages
+                .iter()
+                .find(|message| message["type"] == "shell")
+                .cloned()
+                && message["status"] == "exited"
+            {
+                shell_message = Some(message);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let shell_message = shell_message.expect("shell message settled in projection");
+        assert_eq!(shell_message["command"], "echo hello-shell");
+        assert_eq!(shell_message["exit"], 0);
+        assert_eq!(shell_message["metadata"]["background"], true);
+        assert!(!shell_message["time"]["completed"].is_null());
+        assert!(
+            shell_message["output"]["output"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("hello-shell"),
+            "{shell_message}"
+        );
+        assert_eq!(
+            shell_message["output"]["cursor"], shell_message["output"]["size"],
+            "{shell_message}"
+        );
+        assert_eq!(shell_message["output"]["truncated"], false);
+        let shell_id = shell_message["shellID"].as_str().unwrap().to_string();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut started_at: Option<usize> = None;
+        let mut ended_at: Option<usize> = None;
+        let mut index = 0usize;
+        while tokio::time::Instant::now() < deadline && ended_at.is_none() {
+            let frame =
+                match tokio::time::timeout(std::time::Duration::from_millis(200), feed_rx.recv())
+                    .await
+                {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) => break,
+                    Err(_) => continue,
+                };
+            let parsed: Value = serde_json::from_str(&frame).expect("feed frame is JSON");
+            match parsed["type"].as_str() {
+                Some("session.shell.started") => {
+                    assert_eq!(parsed["data"]["sessionID"], "ses-shell", "{frame}");
+                    assert_eq!(
+                        parsed["data"]["shell"]["command"], "echo hello-shell",
+                        "{frame}"
+                    );
+                    assert_eq!(parsed["data"]["shell"]["id"], shell_id, "{frame}");
+                    if started_at.is_none() {
+                        started_at = Some(index);
+                    }
+                }
+                Some("session.shell.ended") => {
+                    assert_eq!(parsed["data"]["sessionID"], "ses-shell", "{frame}");
+                    assert_eq!(parsed["data"]["shell"]["status"], "exited", "{frame}");
+                    assert_eq!(parsed["data"]["shell"]["exit"], 0, "{frame}");
+                    assert_eq!(parsed["data"]["shell"]["id"], shell_id, "{frame}");
+                    assert_eq!(
+                        parsed["data"]["output"]["cursor"], parsed["data"]["output"]["size"],
+                        "{frame}"
+                    );
+                    assert!(
+                        parsed["data"]["output"]["output"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .contains("hello-shell"),
+                        "{frame}"
+                    );
+                    ended_at = Some(index);
+                }
+                _ => {}
+            }
+            index += 1;
+        }
+        state.event_feed.unsubscribe(&feed_id);
+        let started_at = started_at.expect("started frame");
+        let ended_at = ended_at.expect("ended frame");
+        assert!(
+            started_at < ended_at,
+            "started@{started_at} ended@{ended_at}"
+        );
+    }
+
+    #[tokio::test]
+    async fn shell_import_preserves_command_and_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
+        let created = session_create_handler(
+            State(state.clone()),
+            Json(SessionCreateRequest {
+                id: Some("ses-shell-source".to_string()),
+                parent_id: None,
+                title: Some("Shell source".to_string()),
+                agent: Some("developer".to_string()),
+                model: None,
+                location: Some(json!({"directory": work.to_string_lossy()})),
+                metadata: None,
+                permissions: None,
+            }),
+        )
+        .await;
+        assert_eq!(created.status(), StatusCode::OK);
+        let exported = session_export_handler(
+            State(state.clone()),
+            Path("ses-shell-source".to_string()),
+            Query(SessionExportQuery::default()),
+        )
+        .await;
+        assert_eq!(exported.status(), StatusCode::OK);
+        let export_body = axum::body::to_bytes(exported.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let mut transfer: Value = serde_json::from_slice(&export_body).unwrap();
+        transfer["data"]["info"]["id"] = json!("ses-shell-imported");
+        transfer["data"]["messages"] = json!([{
+            "id": "msg_shell1",
+            "sessionID": "ses-shell-imported",
+            "type": "shell",
+            "shellID": "sh_imported1",
+            "command": "echo imported-shell",
+            "status": "exited",
+            "exit": 3,
+            "output": {"output": "imported-shell\r\n", "cursor": 5, "size": 100, "truncated": false},
+            "metadata": {"background": true},
+            "time": {"created": 1700000000000i64, "completed": 1700000001000i64},
+        }]);
+        let imported =
+            session_import_handler(State(state.clone()), Json(transfer["data"].clone())).await;
+        assert_eq!(imported.status(), StatusCode::OK);
+
+        let messages = map_rollout_messages(&state.harness_root, "ses-shell-imported");
+        let shell = messages
+            .iter()
+            .find(|message| message["type"] == "shell")
+            .expect("shell preserved through import");
+        assert_eq!(shell["shellID"], "sh_imported1");
+        assert_eq!(shell["command"], "echo imported-shell");
+        assert_eq!(shell["status"], "exited");
+        assert_eq!(shell["exit"], 3);
+        assert_eq!(shell["output"]["cursor"], 5);
+        assert_eq!(shell["output"]["size"], 100);
     }
 
     #[tokio::test]

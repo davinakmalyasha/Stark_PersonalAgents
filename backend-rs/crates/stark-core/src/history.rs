@@ -236,6 +236,8 @@ pub fn entries_from_rollout(lines: &[RolloutLine]) -> Vec<Entry> {
     let mut pending_usage: Option<Tokens> = None;
     let mut current_model: Option<String> = None;
     let mut pending_running_seq: Option<i64> = None;
+    let mut pending_shells: std::collections::HashMap<String, (String, bool)> =
+        std::collections::HashMap::new();
     let mut current_agent: Option<String> = None;
     let mut assistant_open = false;
 
@@ -315,6 +317,41 @@ pub fn entries_from_rollout(lines: &[RolloutLine]) -> Vec<Entry> {
                             images: Vec::new(),
                         },
                     });
+                } else if let EventMsgPayload::ShellStarted {
+                    shell_id,
+                    command,
+                    metadata,
+                    ..
+                } = payload
+                {
+                    let background = metadata
+                        .as_ref()
+                        .and_then(|meta| meta.get("background"))
+                        .and_then(Value::as_bool)
+                        == Some(true);
+                    pending_shells.insert(shell_id.clone(), (command.clone(), background));
+                } else if let EventMsgPayload::ShellEnded {
+                    shell_id, output, ..
+                } = payload
+                {
+                    // Upstream to-llm raises non-background shells
+                    // as a user message; background shells enter
+                    // once via their completion notice instead.
+                    if let Some((command, false)) = pending_shells.remove(shell_id) {
+                        assistant_open = false;
+                        entries.push(Entry {
+                            id: format!("m{seq}"),
+                            seq,
+                            time_ms,
+                            kind: EntryKind::User {
+                                text: format!(
+                                    "The following shell command was executed by the user:\n\nCommand:\n{command}\n\nOutput:\n{}",
+                                    output.as_deref().unwrap_or_default()
+                                ),
+                                images: Vec::new(),
+                            },
+                        });
+                    }
                 } else if let EventMsgPayload::LocationSwitched { directory, .. } = payload
                     && !directory.is_empty()
                 {

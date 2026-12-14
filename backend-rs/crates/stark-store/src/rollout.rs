@@ -191,6 +191,39 @@ pub enum EventMsgPayload {
         name: String,
         text: String,
     },
+    /// Upstream `session.shell.started` for a session-opened shell.
+    /// Session shells complete via a synthetic notice, so history
+    /// replay ignores shell records (background semantics).
+    ShellStarted {
+        shell_id: String,
+        command: String,
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metadata: Option<Value>,
+        /// Full upstream `Shell.Info` at creation, for durable
+        /// replay fidelity (absent on imported records).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        info: Option<Value>,
+    },
+    /// Upstream `session.shell.ended` terminal update for a shell.
+    /// `output` is the paged preview text; cursor/size are absolute
+    /// byte offsets into the capture file (upstream `Shell.Output`).
+    ShellEnded {
+        shell_id: String,
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
+        #[serde(default)]
+        truncated: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_cursor: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_size: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        info: Option<Value>,
+    },
     TurnStarted {
         turn_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]

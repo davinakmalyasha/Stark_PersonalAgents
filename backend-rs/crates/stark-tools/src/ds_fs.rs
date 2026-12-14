@@ -410,6 +410,21 @@ pub async fn edit(ctx: &ToolContext, args: &Value) -> ToolOutcome {
     if let Err(error) = tokio::fs::write(&path, &updated).await {
         return ToolOutcome::err_class(ToolErrorClass::Tool, format!("Error: {raw}: {error}"));
     }
+    // Formatter-on-write (upstream FileWrite.commit): run the first
+    // matching enabled formatter, then diff the formatted result.
+    let format_workspace = ctx.workspace.clone();
+    let format_harness = ctx.harness_root.clone();
+    let format_target = path.clone();
+    let formatted = tokio::task::spawn_blocking(move || {
+        crate::formatter::format_file_for(&format_workspace, &format_harness, &format_target)
+    })
+    .await
+    .unwrap_or(false);
+    let updated = if formatted {
+        tokio::fs::read_to_string(&path).await.unwrap_or(updated)
+    } else {
+        updated
+    };
     let diff = similar::TextDiff::from_lines(&content, &updated);
     let mut additions = 0usize;
     let mut deletions = 0usize;

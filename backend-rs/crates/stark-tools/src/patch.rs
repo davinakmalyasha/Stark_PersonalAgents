@@ -184,6 +184,20 @@ pub(crate) async fn apply_patch(ctx: &ToolContext, patch: &str) -> ToolOutcome {
         }
     }
 
+    // Formatter-on-write (upstream patch tool): format each
+    // added/modified file after the commit (summary metadata diffs
+    // above describe the pre-format writes).
+    for path in added.iter().chain(modified.iter()) {
+        if let Ok(resolved) = resolve_patch_path(ctx, path) {
+            let workspace = ctx.workspace.clone();
+            let harness = ctx.harness_root.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::formatter::format_file_for(&workspace, &harness, &resolved)
+            })
+            .await;
+        }
+    }
+
     // Codex `print_summary` order: added, modified, deleted.
     let mut summary = String::from("Success. Updated the following files:\n");
     for path in &added {

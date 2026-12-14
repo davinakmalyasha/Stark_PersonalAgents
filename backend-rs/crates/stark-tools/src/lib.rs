@@ -10,6 +10,7 @@ mod ds_fs;
 mod ds_session;
 pub mod ds_shell;
 mod ds_web;
+pub mod formatter;
 mod head_tail;
 mod images;
 mod inventory;

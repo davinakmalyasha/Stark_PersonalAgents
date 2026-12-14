@@ -12,9 +12,14 @@
 //!
 //! DIVERGES FROM vendor/opencode (packages/core/src/mcp/client.ts):
 //! MCP Events (`io.modelcontextprotocol/events`, `events/list`,
-//! `events/stream`) are not implemented: they require 2026-07-28
-//! negotiation, which rmcp does not offer. Consequence: automation
-//! `event` triggers fail typed at validation (stark-store schedules).
+//! `events/stream`) ride rmcp `CustomRequest`s instead of the
+//! subscriptions/listen machinery: they are declared only under the
+//! opt-in `mcp_events` flag, gated on the server declaring the
+//! extension, and stream notifications arrive through
+//! `on_custom_notification` (routed by the JSON-RPC request id in
+//! `_meta.io.modelcontextprotocol/subscriptionId`). Automation
+//! `event` triggers remain typed-rejected until the stream follow
+//! is wired into the runner (next slice).
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -646,11 +651,43 @@ fn elicitation_parse_typed(text: &str, property: Option<&Value>) -> Value {
     }
 }
 
+/// MCP Events (SEP-3415) extension id.
+pub const EVENTS_EXTENSION_ID: &str = "io.modelcontextprotocol/events";
+/// `_meta` subscription id key naming the stream's request id.
+pub const SUBSCRIPTION_ID_KEY: &str = "io.modelcontextprotocol/subscriptionId";
+
+/// One open `events/stream` following task (upstream `OpenStream`):
+/// events are pushed here; the silence deadline uses `heard`
+/// pulses (sliding 1-slot like upstream `Queue.sliding(1)`).
+pub struct OpenEventStream {
+    pub queue: tokio::sync::mpsc::UnboundedSender<crate::mcp_events::EventMessage>,
+    pub heard: Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+    pub silence: Duration,
+}
+
+pub(crate) fn event_streams()
+-> &'static std::sync::Mutex<std::collections::HashMap<String, Arc<OpenEventStream>>> {
+    static STREAMS: OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, Arc<OpenEventStream>>>,
+    > = OnceLock::new();
+    STREAMS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+pub(crate) fn pulse_event_stream(request_id: &str) {
+    let streams = event_streams().lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(stream) = streams.get(request_id) {
+        let mut slot = stream.heard.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(sender) = slot.take() {
+            let _ = sender.send(());
+        }
+    }
+}
+
 /// rmcp client handler: advertises our identity + form/url elicitation,
 /// and records catalog invalidations. Stateless besides shared flags;
 /// all Stark policy lives above.
 #[derive(Clone)]
-struct StarkMcpHandler {
+pub(crate) struct StarkMcpHandler {
     changed: Arc<AtomicBool>,
     resources_changed: Arc<AtomicBool>,
     prompts_changed: Arc<AtomicBool>,
@@ -665,7 +702,11 @@ impl rmcp::ClientHandler for StarkMcpHandler {
                 .with_form(rmcp::model::FormElicitationCapability::new())
                 .with_url(rmcp::model::UrlElicitationCapability::new()),
         );
-        if stark_config::flags::enabled("mcp_skills") || stark_config::flags::enabled("mcp_apps") {
+        let mcp_events = stark_config::flags::enabled(stark_config::flags::MCP_EVENTS_FLAG);
+        if stark_config::flags::enabled("mcp_skills")
+            || stark_config::flags::enabled("mcp_apps")
+            || mcp_events
+        {
             let mut extensions = rmcp::model::ExtensionCapabilities::new();
             if stark_config::flags::enabled("mcp_skills") {
                 extensions.insert(
@@ -680,6 +721,12 @@ impl rmcp::ClientHandler for StarkMcpHandler {
                     json!(["text/html;profile=mcp-app"]),
                 );
                 extensions.insert("io.modelcontextprotocol/ui".to_string(), ui_caps);
+            }
+            if mcp_events {
+                extensions.insert(
+                    "io.modelcontextprotocol/events".to_string(),
+                    serde_json::Map::new(),
+                );
             }
             capabilities.extensions = Some(extensions);
         }
@@ -711,6 +758,14 @@ impl rmcp::ClientHandler for StarkMcpHandler {
     ) -> impl Future<Output = ()> + rmcp::service::MaybeSendFuture + '_ {
         self.prompts_changed.store(true, Ordering::Release);
         std::future::ready(())
+    }
+
+    async fn on_custom_notification(
+        &self,
+        notification: rmcp::model::CustomNotification,
+        _context: rmcp::service::NotificationContext<rmcp::service::RoleClient>,
+    ) {
+        crate::mcp_events::route_event_notification(&notification);
     }
 
     async fn create_elicitation(
@@ -905,8 +960,8 @@ impl rmcp::transport::Transport<rmcp::service::RoleClient> for WsClientTransport
 /// One live rmcp connection. Stored in `McpServer`; dropping it tears down
 /// the transport (stdio child included) via rmcp's own cleanup, which
 /// SIGTERMs before killing, matching the old graceful shutdown.
-struct RmcpSession {
-    service: rmcp::service::RunningService<rmcp::service::RoleClient, StarkMcpHandler>,
+pub(crate) struct RmcpSession {
+    pub(crate) service: rmcp::service::RunningService<rmcp::service::RoleClient, StarkMcpHandler>,
 }
 
 /// Connect outcome: either a live session or a discovered OAuth challenge.
@@ -2817,6 +2872,39 @@ impl McpManager {
         let result = call_tool_raw(session, &actual, args, timeout).await;
         server.clear_bridge().await;
         result
+    }
+
+    /// Runs `f` under the server's session lock (MCP Events calls
+    /// serialize with tool calls like upstream's per-server lock).
+    pub(crate) async fn with_session<F, T>(&self, name: &str, f: F) -> Result<T, String>
+    where
+        F: AsyncFnOnce(&RmcpSession) -> Result<T, String>,
+    {
+        let server = self.server_for(name)?;
+        let guard = server.session.lock().await;
+        let session = guard
+            .as_ref()
+            .ok_or_else(|| format!("MCP server '{name}' is not connected"))?;
+        f(session).await
+    }
+
+    /// Whether the server declared the events extension at connect
+    /// time (upstream `getServerCapabilities()?.extensions?.[EVENTS]`).
+    pub fn server_declares_events(&self, name: &str) -> bool {
+        let Ok(server) = self.server_for(name) else {
+            return false;
+        };
+        let Ok(guard) = server.session.try_lock() else {
+            return false;
+        };
+        let Some(session) = guard.as_ref() else {
+            return false;
+        };
+        session
+            .service
+            .peer_info()
+            .and_then(|info| info.capabilities.extensions.clone())
+            .is_some_and(|extensions| extensions.contains_key(crate::mcp::EVENTS_EXTENSION_ID))
     }
 
     fn server_for(&self, name: &str) -> Result<Arc<McpServer>, String> {

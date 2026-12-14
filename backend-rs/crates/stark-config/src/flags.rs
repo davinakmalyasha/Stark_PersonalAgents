@@ -23,6 +23,12 @@ use std::collections::BTreeMap;
 /// Upstream `ConfigFlag.wildcard`: enables every flag except opt-in-only.
 pub const WILDCARD: &str = "all";
 
+/// Stark extension (`mcp_events`): declares the beta
+/// `io.modelcontextprotocol/events` extension and enables the
+/// `list_mcp_events` tool + `events/stream` following. Opt-in-only
+/// because the extension is beta (SEP-3415).
+pub const MCP_EVENTS_FLAG: &str = "mcp_events";
+
 /// Upstream `ConfigFlag.registry` keys, in registry order, plus two
 /// Stark extensions (`mcp_skills`, `google_ai_plan`) kept at their
 /// historical positions.
@@ -51,6 +57,7 @@ pub const REGISTRY: &[&str] = &[
     "browser_stream_tunnel",
     "rich_media",
     "mcp_apps",
+    "mcp_events",
     "sidebar_multi_select",
     "env_secrets",
 ];
@@ -65,7 +72,7 @@ pub const UI_FLAGS: &[&str] = &[
 ];
 
 /// Flags that skip both wildcards and default off on every channel.
-pub const OPT_IN_ONLY: &[&str] = &["todo", "env_secrets", "model_speeds"];
+pub const OPT_IN_ONLY: &[&str] = &["todo", "env_secrets", "model_speeds", MCP_EVENTS_FLAG];
 
 /// Flags that stay off outside local/dev builds, whatever overrides
 /// say. Upstream is `{opencode_api}`; `google_ai_plan` is a Stark
@@ -271,8 +278,9 @@ mod tests {
 
     #[test]
     fn registry_matches_upstream_plus_stark_extensions() {
-        // 24 upstream keys + mcp_skills + google_ai_plan.
-        assert_eq!(REGISTRY.len(), 26);
+        // 24 upstream keys + mcp_skills + google_ai_plan + mcp_events
+        // (Stark opt-in extension for the beta MCP Events protocol).
+        assert_eq!(REGISTRY.len(), 27);
         for key in [
             "model_promotions",
             "model_speeds",
@@ -289,6 +297,7 @@ mod tests {
         // Opt-in-only keys skip the wildcard in every channel.
         let map = resolve(Some("all"), &BTreeMap::new(), "local");
         assert_eq!(state(&map, "env_secrets"), (false, Source::Default));
+        assert_eq!(state(&map, MCP_EVENTS_FLAG), (false, Source::Default));
         assert_eq!(state(&map, "model_speeds"), (false, Source::Default));
         let map = resolve(
             Some("env_secrets,model_speeds"),

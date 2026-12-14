@@ -15,6 +15,7 @@ mod images;
 mod inventory;
 pub mod job_registry;
 mod mcp;
+pub mod mcp_events;
 pub mod opencode_tools;
 mod patch;
 mod paths;

@@ -833,6 +833,7 @@ pub async fn preview_system_prompt(
     crate::machine_tools::push_machine_tool_specs(&mut tool_specs);
     crate::push_server_tool_specs(&mut tool_specs);
     crate::websearch_tool::push_websearch_spec(&mut tool_specs);
+    stark_tools::mcp_events::push_list_mcp_events_spec(&mut tool_specs);
     let tool_names = spec_names(&tool_specs);
     let persona = agent
         .persona
@@ -1236,6 +1237,7 @@ async fn run_agent_inner(
     crate::machine_tools::push_machine_tool_specs(&mut initial_tool_specs);
     crate::push_server_tool_specs(&mut initial_tool_specs);
     crate::websearch_tool::push_websearch_spec(&mut initial_tool_specs);
+    stark_tools::mcp_events::push_list_mcp_events_spec(&mut initial_tool_specs);
     let initial_tool_names = spec_names(&initial_tool_specs);
     // InstructionState.prepare runs before input promotion: any rendered
     // update lands ahead of the user turn as a chronological system entry.
@@ -1675,6 +1677,7 @@ async fn run_agent_inner(
         crate::machine_tools::push_machine_tool_specs(&mut tool_specs);
         crate::push_server_tool_specs(&mut tool_specs);
         crate::websearch_tool::push_websearch_spec(&mut tool_specs);
+        stark_tools::mcp_events::push_list_mcp_events_spec(&mut tool_specs);
         // Group powers are runtime-scoped: only a group item/chat/supervisor
         // run gets them, and they stay direct even when Code Mode is enabled.
         if ctx.group.is_some() {
@@ -3006,6 +3009,33 @@ async fn run_agent_inner(
                 crate::machine_tools::cd_tool(&ctx, &args).await
             } else if call.function.name == "websearch" {
                 crate::websearch_tool::websearch_tool(&ctx, &args).await
+            } else if call.function.name == "list_mcp_events" {
+                // Upstream tool/plugin/mcp-events.ts (permission assert
+                // rides Stark's tool-approval surface).
+                let server_name = args.get("server").and_then(Value::as_str).unwrap_or("");
+                if server_name.is_empty() {
+                    ToolOutcome::err_class(
+                        stark_tools::ToolErrorClass::Args,
+                        "Error: list_mcp_events requires server",
+                    )
+                } else if !stark_config::flags::enabled(stark_config::flags::MCP_EVENTS_FLAG) {
+                    ToolOutcome::err("MCP Events are disabled (enable the mcp_events flag)")
+                } else {
+                    match stark_tools::McpManager::global() {
+                        None => ToolOutcome::err(format!(
+                            "MCP server \"{server_name}\" is not connected or sends no events"
+                        )),
+                        Some(manager) => match stark_tools::mcp_events::list_mcp_events_output(
+                            &manager,
+                            server_name,
+                        )
+                        .await
+                        {
+                            Ok(output) => ToolOutcome::ok(output.to_string()).with_metadata(output),
+                            Err(message) => ToolOutcome::err(message),
+                        },
+                    }
+                }
             } else if call.function.name == "request_secret" {
                 crate::env_secrets::request_secret(&ctx, &args).await
             } else if call.function.name == "ask_user_question" {

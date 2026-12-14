@@ -651,6 +651,27 @@ creation-time AST tool authorization for code actions (runtime
 catalog ACL enforces scope), no leader election (single process),
 event triggers deferred.
 
+MCP Events (SEP-3415, beta; opt-in `mcp_events` flag): the client
+declares `io.modelcontextprotocol/events` only under the flag and
+only follows servers that declare the extension. `events/list`
+(paginated, malformed/uncompilable schemas skipped with warnings)
+backs the `list_mcp_events` tool (upstream shape: push types only
+as `{server,event,description?,args,data}`); `events/stream`
+sends name/arguments/cursor(+`maxAgeMs` on resume, default 1h
+replay cap) as an rmcp custom request and routes
+`notifications/events/*` back by `_meta` subscription id
+(the request's JSON-RPC id), validating event names, payload
+schemas (compiled once per type), ISO-8601 timestamps and
+cursors; silence past three heartbeat intervals (90s pre-grant)
+fails the stream typed. Stream sends release the per-server
+session lock immediately (the handle owns the response channel);
+dropping the receiver cancels the request. DIVERGES FROM
+vendor/opencode (packages/core/src/mcp/client.ts): rmcp 3.10
+lacks the typed subscriptions stream, so `x-mcp-header` mirrored
+headers ride params `_meta` and the header-mismatch relist/retry
+is not ported; automation `event` triggers still fail typed at
+validation until the runner follow lands.
+
 ## Artifacts
 
 `/api/experimental/artifacts` (providers/list/create/get/update/

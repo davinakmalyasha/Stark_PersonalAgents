@@ -2460,6 +2460,11 @@ pub async fn receive_package(
                 .and_then(Value::as_str)
                 .map(str::to_string),
             added_at: now_iso(),
+            icon_url_override: None,
+            icon_color: None,
+            commands_start: None,
+            archived_at: None,
+            updated_at: None,
         };
         registry.upsert_record(stored)?
     };

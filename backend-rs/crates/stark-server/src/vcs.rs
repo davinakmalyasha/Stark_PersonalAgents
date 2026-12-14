@@ -19,7 +19,7 @@ const MAX_TOTAL_PATCH_BYTES: usize = 10_000_000;
 const MAX_PATCH_BYTES: usize = 10_000_000;
 const FULL_CONTEXT: usize = 2_147_483_647;
 
-const GIT_CFG: &[&str] = &[
+pub(crate) const GIT_CFG: &[&str] = &[
     "--no-optional-locks",
     "-c",
     "core.fsmonitor=false",
@@ -63,7 +63,7 @@ fn run_git(args: &[&str], cwd: &Path, max_output: Option<usize>) -> RunOut {
     }
 }
 
-fn git_executable() -> String {
+pub(crate) fn git_executable() -> String {
     std::env::var("GIT").unwrap_or_else(|_| "git".to_string())
 }
 
@@ -1262,10 +1262,16 @@ mod tests {
         assert!(branches.iter().any(|b| b == "main"), "{branches:?}");
 
         let status = ctx.status();
-        let a = status.iter().find(|row| row["file"] == "a.txt").expect("a row");
+        let a = status
+            .iter()
+            .find(|row| row["file"] == "a.txt")
+            .expect("a row");
         assert_eq!(a["status"], "modified");
         assert_eq!(a["additions"], 1);
-        let b = status.iter().find(|row| row["file"] == "b.txt").expect("b row");
+        let b = status
+            .iter()
+            .find(|row| row["file"] == "b.txt")
+            .expect("b row");
         assert_eq!(b["status"], "added");
         assert_eq!(b["additions"], 1);
 
@@ -1274,13 +1280,25 @@ mod tests {
         assert_eq!(base["source"], "default");
 
         let diff = ctx.diff("working", None, 3, "files").expect("diff");
-        let a_diff = diff.iter().find(|row| row["file"] == "a.txt").expect("a diff");
-        assert!(a_diff["patch"].as_str().unwrap().contains("+TWO"), "{}", a_diff["patch"]);
-        let b_diff = diff.iter().find(|row| row["file"] == "b.txt").expect("b diff");
+        let a_diff = diff
+            .iter()
+            .find(|row| row["file"] == "a.txt")
+            .expect("a diff");
+        assert!(
+            a_diff["patch"].as_str().unwrap().contains("+TWO"),
+            "{}",
+            a_diff["patch"]
+        );
+        let b_diff = diff
+            .iter()
+            .find(|row| row["file"] == "b.txt")
+            .expect("b diff");
         assert_eq!(b_diff["status"], "added");
         assert!(b_diff["patch"].as_str().unwrap().contains("+new"));
 
-        let committed = ctx.diff("committed", None, 3, "files").expect("committed diff");
+        let committed = ctx
+            .diff("committed", None, 3, "files")
+            .expect("committed diff");
         assert!(committed.is_empty(), "{committed:?}");
     }
 

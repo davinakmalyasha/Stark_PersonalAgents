@@ -1053,6 +1053,62 @@ skipped (Stark usage has cache reads but no cache-write count);
 compaction requests run the verbosity rule but not the
 goal-context reminder splice.
 
+## Projects and worktrees
+
+`GET /api/project[?archived=true|false]` lists Stark workspaces in
+upstream `Info` shape (`id`, `canonical`, `vcs`, `name`, `icon{override,color}`,
+`commands{start}`, `time{created,updated,active,archived?}`,
+`sandboxes` — always `[]`, matching upstream's never-populated
+column), ordered by `time.active` desc then id asc; archived rows
+are excluded unless `archived=true`, and any other `archived` value
+is a 400 `InvalidRequestError`. `PATCH /api/project/{projectID}`
+applies upstream `project.update` semantics: fields absent are
+untouched, empty string clears `name`/`icon.*`/`commands.start`
+(whitespace stored verbatim), `canonical` must be an absolute path,
+`time.updated` bumps on every update, and `project.updated` (full
+Info) is published on the global feed. Unknown projects return the
+upstream tagged shape (404 `_tag: ProjectNotFoundError` with
+`projectID`/`message`); validation failures are 400
+`_tag: InvalidRequestError` with `message`/`field`.
+
+Worktrees mirror upstream `worktree.list/create/remove/refresh`:
+saved inventory in `.deep_agents/worktree-inventory.json` (rows
+`{directory, strategy?}`, newest first; corrupt files fail closed
+with 500 rather than being overwritten). Create requires a valid
+git source (canonical checkout — lazily seeded once a repository
+backs it — or a saved row), defaults the parent to
+`.deep_agents/worktree/<first 6 of project id>`, names destinations
+with upstream's adjective-noun slug when `name` is absent, suffixes
+`-2…-10` on collision (then `Worktree destination already exists`),
+detaches at `branch` (default `HEAD`, schema-validated), runs the
+project's `commands.start` setup synchronously with
+`OPENCODE_WORKTREE_BASE`/`OPENCODE_WORKTREE_PATH` env, rolls back
+(git force-remove + row removal) on setup failure with upstream's
+`Command failed (exit N): …` message, and publishes
+`worktree.updated {projectID}` whenever the inventory changes.
+Remove requires an explicit boolean `force`; dirty linked
+worktrees fail with `forceRequired: true` (the boolean is always
+encoded for git failures, `false` when clean-operation errors
+occur), missing-repository rows discard only under `force`, and
+rows under unknown strategies are refused, never deleted. Refresh
+prunes vanished rows and, only when the canonical checkout exists,
+discovers git worktrees from the canonical + strategy-less roots
+(main checkout strategy-less, linked rows `strategy: "git"`;
+claims never overwrite an existing strategy or `time_created`).
+
+Documented divergences (also inline in `projects.rs`): only the
+git strategy exists (no plugin strategies); inventory lives in a
+JSON file instead of the project database and default parent is
+under `.deep_agents/worktree/` (a configured `worktree.directory`
+is ignored); project archival is not sweep-driven;
+`time.active` derives from latest chat activity instead of
+throttled `project.activate` (no `project.updated` on activate);
+discovered `icon.url` is not computed; `Info.vcs` is recomputed
+from filesystem markers per request instead of stored
+resolve-time state; rows seed lazily at list/create instead of at
+resolve; project ids are Stark per-folder workspace ids, so clones
+do not merge into one upstream project.
+
 ## Invariants
 
 - One chat has at most one live run.

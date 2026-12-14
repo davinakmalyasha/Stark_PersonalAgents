@@ -184,6 +184,20 @@ pub struct WorkspaceRecord {
     pub agent_key: Option<String>,
     #[serde(rename = "addedAt", default)]
     pub added_at: String,
+    /// Upstream project icon override/color (canonical project API).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_url_override: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_color: Option<String>,
+    /// Upstream project `commands.start` setup script.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commands_start: Option<String>,
+    /// Archive stamp (upstream `time.archived`); archival itself is
+    /// sweep-driven upstream and not yet automatic in Stark.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -251,6 +265,54 @@ impl WorkspaceRegistry {
         self.list().into_iter().find(|workspace| workspace.id == id)
     }
 
+    /// Applies upstream `project.update` field semantics and returns
+    /// the updated record (resolved). `name`/`icon_*`/`commands_start`
+    /// use Option<Option<T>>: outer None = untouched, inner None =
+    /// cleared (upstream empty-string clears name/icon, empty start
+    /// clears commands).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_project(
+        &self,
+        id: &str,
+        canonical: Option<&str>,
+        name: Option<Option<&str>>,
+        icon_override: Option<Option<&str>>,
+        icon_color: Option<Option<&str>>,
+        commands_start: Option<Option<&str>>,
+    ) -> Result<Option<WorkspaceRecord>, String> {
+        let mut registry = self.load();
+        let Some(stored) = registry.workspaces.iter_mut().find(|w| w.id == id) else {
+            return Ok(None);
+        };
+        if let Some(canonical) = canonical {
+            let absolute = std::path::absolute(Path::new(canonical))
+                .unwrap_or_else(|_| PathBuf::from(canonical));
+            let (root, rel) = portable_parts(&absolute);
+            stored.path = absolute.to_string_lossy().to_string();
+            stored.root = root;
+            stored.rel = rel;
+        }
+        // Upstream update: `value || null` — empty string clears,
+        // anything else (including whitespace) is stored verbatim.
+        if let Some(name) = name {
+            stored.name = name.unwrap_or("").to_string();
+        }
+        if let Some(override_) = icon_override {
+            stored.icon_url_override = override_.map(str::to_string).filter(|v| !v.is_empty());
+        }
+        if let Some(color) = icon_color {
+            stored.icon_color = color.map(str::to_string).filter(|v| !v.is_empty());
+        }
+        if let Some(start) = commands_start {
+            stored.commands_start = start.map(str::to_string).filter(|v| !v.is_empty());
+        }
+        stored.updated_at =
+            Some(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+        let updated = resolve_record(stored.clone(), &projects_root());
+        self.save(&registry)?;
+        Ok(Some(updated))
+    }
+
     pub fn find_by_path(&self, path: &str) -> Option<WorkspaceRecord> {
         let key = normalize_path(path);
         self.list()
@@ -302,6 +364,11 @@ impl WorkspaceRegistry {
             branch: None,
             agent_key: None,
             added_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            icon_url_override: None,
+            icon_color: None,
+            commands_start: None,
+            archived_at: None,
+            updated_at: None,
         };
         registry.workspaces.push(record.clone());
         self.save(&registry)?;
@@ -424,6 +491,11 @@ impl WorkspaceRegistry {
             branch: None,
             agent_key: agent_key.map(str::to_string),
             added_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            icon_url_override: None,
+            icon_color: None,
+            commands_start: None,
+            archived_at: None,
+            updated_at: None,
         });
         self.save(&registry)
     }
@@ -583,6 +655,11 @@ mod tests {
             branch: None,
             agent_key: None,
             added_at: String::new(),
+            icon_url_override: None,
+            icon_color: None,
+            commands_start: None,
+            archived_at: None,
+            updated_at: None,
         };
         let resolved = resolve_record(record, Path::new("/srv/stark-projects"));
         let expected = Path::new("/srv/stark-projects")
@@ -604,6 +681,11 @@ mod tests {
             branch: None,
             agent_key: None,
             added_at: String::new(),
+            icon_url_override: None,
+            icon_color: None,
+            commands_start: None,
+            archived_at: None,
+            updated_at: None,
         };
         let rebased = rebase_record(
             record,
@@ -629,6 +711,11 @@ mod tests {
             branch: None,
             agent_key: None,
             added_at: String::new(),
+            icon_url_override: None,
+            icon_color: None,
+            commands_start: None,
+            archived_at: None,
+            updated_at: None,
         };
         let rebased = rebase_record(
             record,

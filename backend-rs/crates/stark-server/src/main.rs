@@ -56,6 +56,7 @@ mod harness_lock;
 mod inbox_loop;
 mod machines;
 mod pairing;
+mod projects;
 mod pty_daemon;
 mod push_watcher;
 mod revert;
@@ -999,6 +1000,21 @@ async fn main() -> anyhow::Result<()> {
         )
         .route("/api/info", get(aliases::server_info_handler))
         .route("/api/reference", get(aliases::reference_list_handler))
+        .route("/api/project", get(projects::project_list_handler))
+        .route(
+            "/api/project/{project_id}",
+            axum::routing::patch(projects::project_update_handler),
+        )
+        .route(
+            "/api/worktree",
+            get(projects::worktree_list_handler)
+                .post(projects::worktree_create_handler)
+                .delete(projects::worktree_remove_handler),
+        )
+        .route(
+            "/api/worktree/refresh",
+            post(projects::worktree_refresh_handler),
+        )
         .route("/api/vcs", get(vcs::vcs_info_handler))
         .route("/api/vcs/init", post(vcs::vcs_init_handler))
         .route("/api/vcs/base", get(vcs::vcs_base_handler))
@@ -17834,6 +17850,210 @@ mod tests {
             machines::machine_remove_handler(State(state.clone()), Path("gpu-rt".to_string()))
                 .await;
         assert_eq!(removed.status(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn worktree_create_list_remove_refresh_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .expect("git available");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-b", "main"]);
+        std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+
+        let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
+        let record = state
+            .registry
+            .add(&repo.to_string_lossy(), "Proj")
+            .expect("register workspace");
+        let project_id = record.id.clone();
+
+        // Project list + info shape.
+        let listed = projects::project_list_handler(
+            State(state.clone()),
+            Query(std::collections::HashMap::new()),
+        )
+        .await;
+        let body = axum::body::to_bytes(listed.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let entry = value
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == project_id)
+            .expect("project listed");
+        assert_eq!(entry["vcs"], "git");
+        assert_eq!(entry["name"], "Proj");
+        // Upstream's stored sandboxes column is never populated.
+        assert_eq!(entry["sandboxes"], json!([]));
+
+        // Create a worktree.
+        let created = projects::worktree_create_handler(
+            State(state.clone()),
+            Json(json!({"projectID": project_id, "name": "feature-wt"})),
+        )
+        .await;
+        assert_eq!(created.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(created.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let wt_dir = value["directory"].as_str().unwrap().to_string();
+        assert!(wt_dir.ends_with("feature-wt"), "{wt_dir}");
+        assert!(std::path::Path::new(&wt_dir).join("a.txt").is_file());
+
+        // List shows it with the git strategy.
+        let listed = projects::worktree_list_handler(
+            State(state.clone()),
+            Query(std::collections::HashMap::from([(
+                "projectID".to_string(),
+                project_id.clone(),
+            )])),
+        )
+        .await;
+        let body = axum::body::to_bytes(listed.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            value
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["directory"] == wt_dir && row["strategy"] == "git"),
+            "{value}"
+        );
+
+        // Refresh discovers an externally created worktree.
+        let external = dir.path().join("external-wt");
+        git(&[
+            "worktree",
+            "add",
+            "--detach",
+            "--",
+            external.to_str().unwrap(),
+            "HEAD",
+        ]);
+        let refreshed = projects::worktree_refresh_handler(
+            State(state.clone()),
+            Json(json!({"projectID": project_id})),
+        )
+        .await;
+        assert_eq!(refreshed.status(), StatusCode::NO_CONTENT);
+        let listed = projects::worktree_list_handler(
+            State(state.clone()),
+            Query(std::collections::HashMap::from([(
+                "projectID".to_string(),
+                project_id.clone(),
+            )])),
+        )
+        .await;
+        let body = axum::body::to_bytes(listed.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            value
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["directory"].as_str().unwrap().ends_with("external-wt")),
+            "{value}"
+        );
+
+        // Remove the created worktree (clean, no force needed).
+        let removed = projects::worktree_remove_handler(
+            State(state.clone()),
+            Json(json!({"projectID": project_id, "directory": wt_dir, "force": false})),
+        )
+        .await;
+        assert_eq!(removed.status(), StatusCode::NO_CONTENT);
+        assert!(!std::path::Path::new(&wt_dir).exists());
+
+        // Unknown project is a 404 with the upstream tagged-error shape.
+        let missing = projects::worktree_list_handler(
+            State(state.clone()),
+            Query(std::collections::HashMap::from([(
+                "projectID".to_string(),
+                "nope".to_string(),
+            )])),
+        )
+        .await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        let body = axum::body::to_bytes(missing.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["_tag"], "ProjectNotFoundError");
+        assert_eq!(value["projectID"], "nope");
+        assert_eq!(value["message"], "Project not found: nope");
+
+        // Nameless create uses the upstream adjective-noun slug.
+        let created = projects::worktree_create_handler(
+            State(state.clone()),
+            Json(json!({"projectID": project_id})),
+        )
+        .await;
+        assert_eq!(created.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(created.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let leaf = value["directory"]
+            .as_str()
+            .unwrap()
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .to_string();
+        assert!(leaf.contains('-') && !leaf.starts_with("wt-"), "{leaf}");
+
+        // project.update: whitespace-only name stored verbatim,
+        // empty string clears, time.updated moves.
+        let updated = projects::project_update_handler(
+            State(state.clone()),
+            Path(project_id.clone()),
+            Json(json!({"name": "  ", "icon": {"color": "orange"}})),
+        )
+        .await;
+        assert_eq!(updated.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(updated.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["name"], "  ");
+        assert_eq!(value["icon"]["color"], "orange");
+        assert!(value["time"]["updated"].as_i64().unwrap() > 0);
+        let cleared = projects::project_update_handler(
+            State(state.clone()),
+            Path(project_id.clone()),
+            Json(json!({"name": "", "icon": {"color": ""}})),
+        )
+        .await;
+        let body = axum::body::to_bytes(cleared.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert!(value.get("name").is_none(), "{value}");
+        assert!(value.get("icon").is_none(), "{value}");
     }
 
     #[tokio::test]

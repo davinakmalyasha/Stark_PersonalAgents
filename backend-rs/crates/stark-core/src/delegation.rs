@@ -507,6 +507,11 @@ mod tests {
             branch: None,
             agent_key: None,
             added_at: String::new(),
+            icon_url_override: None,
+            icon_color: None,
+            commands_start: None,
+            archived_at: None,
+            updated_at: None,
         }
     }
 

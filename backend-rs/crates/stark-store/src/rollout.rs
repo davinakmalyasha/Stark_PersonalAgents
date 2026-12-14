@@ -258,6 +258,17 @@ pub struct CompactedPayload {
     /// one yet; plumbing mirrors upstream).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native: Option<Value>,
+    /// Manual-compaction input message id (upstream `inputID`):
+    /// the compaction message identity for manual triggers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_id: Option<String>,
+    /// Stored credential that served the compaction (upstream
+    /// `credentialID`); Stark has no per-compaction credential id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_id: Option<String>,
+    /// Cost of the compaction request itself, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<f64>,
 }
 
 fn default_compaction_status() -> String {

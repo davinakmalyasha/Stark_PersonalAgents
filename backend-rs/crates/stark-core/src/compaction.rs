@@ -363,7 +363,8 @@ impl Trigger {
     pub fn reason(&self) -> &'static str {
         match self {
             Trigger::Auto { .. } => "auto",
-            Trigger::Overflow { .. } => "overflow",
+            // Upstream maps overflow compactions to reason `auto`.
+            Trigger::Overflow { .. } => "auto",
             Trigger::Manual { .. } => "manual",
         }
     }

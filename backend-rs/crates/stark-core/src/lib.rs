@@ -4019,6 +4019,10 @@ async fn run_compaction_trigger(
     _code_mode_enabled: bool,
 ) -> bool {
     let reason = trigger.reason().to_string();
+    let input_id = match &trigger {
+        compaction::Trigger::Manual { input_id } => Some(input_id.clone()),
+        _ => None,
+    };
     let _guard_active = timing.begin_phase(turn_timing::Phase::Compaction);
     let loaded = loaded_for_compaction(ctx, entries, initial, system_base, tool_specs);
     let agent_label = ctx.agent_label();
@@ -4054,6 +4058,7 @@ async fn run_compaction_trigger(
             publish_compaction_completed(
                 ctx,
                 &reason,
+                input_id.as_deref(),
                 completed,
                 outcome.spent,
                 entries,
@@ -4068,17 +4073,97 @@ async fn run_compaction_trigger(
         }
         compaction::Outcome::Failed(outcome) => {
             let failure = outcome.result.expect_err("failed outcome carries failure");
-            publish_compaction_failed(ctx, &reason, &failure, outcome.spent, rollout).await;
+            publish_compaction_failed(
+                ctx,
+                &reason,
+                input_id.as_deref(),
+                &failure,
+                outcome.spent,
+                rollout,
+            )
+            .await;
             timing.end_phase(turn_timing::Phase::Compaction);
             false
         }
     }
 }
 
+fn running_compaction_payload(
+    reason: &str,
+    input_id: Option<&str>,
+) -> stark_store::rollout::CompactedPayload {
+    stark_store::rollout::CompactedPayload {
+        status: "running".to_string(),
+        reason: reason.to_string(),
+        input_id: input_id.map(str::to_string),
+        ..Default::default()
+    }
+}
+
+fn compaction_tokens_json(spent: &crate::history::Tokens) -> Value {
+    json!({
+        "input": spent.input,
+        "output": spent.output,
+        "reasoning": spent.reasoning,
+        "cache": {"read": spent.cache_read, "write": spent.cache_write},
+    })
+}
+
+fn emit_compaction_started(ctx: &RunContext, reason: &str, input_id: Option<&str>) {
+    let mut data = json!({"sessionID": ctx.chat_id, "reason": reason});
+    if let Some(input_id) = input_id {
+        data["inputID"] = json!(input_id);
+    }
+    ctx.emit("session.compaction.started", data);
+}
+
+/// Stark model string for compaction payloads (`provider/model`),
+/// qualifying a bare model id with the provider mode when needed.
+fn compaction_model_string(ctx: &RunContext) -> String {
+    let model = ctx.model.trim();
+    if model.contains('/') {
+        return model.to_string();
+    }
+    let mode = ctx.provider.config().mode.trim();
+    if mode.is_empty() {
+        model.to_string()
+    } else {
+        format!("{mode}/{model}")
+    }
+}
+
+/// Upstream `Model.Ref` for the compaction model (ended events).
+fn compaction_model_ref(ctx: &RunContext) -> Option<Value> {
+    let model = ctx.model.trim();
+    if model.is_empty() {
+        return None;
+    }
+    let (head, variant) = match model.split_once('#') {
+        Some((head, variant)) => (head, Some(variant.to_string())),
+        None => (model, None),
+    };
+    let (provider, id) = match head.split_once('/') {
+        Some((provider, id)) => (provider.to_string(), id.to_string()),
+        None => (
+            ctx.provider.config().mode.trim().to_string(),
+            head.to_string(),
+        ),
+    };
+    if id.is_empty() || provider.is_empty() {
+        return None;
+    }
+    let mut reference = json!({"providerID": provider, "id": id});
+    if let Some(variant) = variant.filter(|variant| !variant.is_empty()) {
+        reference["variant"] = json!(variant);
+    }
+    Some(reference)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn publish_compaction_completed(
     ctx: &RunContext,
     reason: &str,
+    input_id: Option<&str>,
     data: compaction::ResultData,
     spent: crate::history::Tokens,
     entries: &mut Vec<crate::history::Entry>,
@@ -4101,6 +4186,10 @@ async fn publish_compaction_completed(
     }
     let has_spend =
         spent.input + spent.output + spent.reasoning + spent.cache_read + spent.cache_write > 0;
+    // Upstream appends a Running compaction at start and updates it
+    // in place at end; the durable pair is written together here so
+    // skipped compactions record nothing.
+    let running_payload = running_compaction_payload(reason, input_id);
     let payload = stark_store::rollout::CompactedPayload {
         summary: data.text.clone(),
         retained_tail: Vec::new(),
@@ -4108,7 +4197,7 @@ async fn publish_compaction_completed(
         reason: reason.to_string(),
         keep_id: data.keep_id.clone(),
         recent: None,
-        model: Some(ctx.model.clone()),
+        model: Some(compaction_model_string(ctx)),
         input_tokens: has_spend.then_some(spent.input),
         output_tokens: has_spend.then_some(spent.output),
         reasoning_tokens: has_spend.then_some(spent.reasoning),
@@ -4118,13 +4207,41 @@ async fn publish_compaction_completed(
         metadata: (!metadata.as_object().is_some_and(|object| object.is_empty()))
             .then_some(metadata),
         native: data.native.clone(),
+        input_id: input_id.map(str::to_string),
+        credential_id: None,
+        cost: None,
     };
-    let seq = match rollout.as_mut() {
+    let (running_seq, seq) = match rollout.as_mut() {
         Some(writer) => {
-            rollout_trace::record_compacted(&ctx.store, writer, &ctx.chat_id, payload).await as i64
+            let running_seq =
+                rollout_trace::record_compacted(&ctx.store, writer, &ctx.chat_id, running_payload)
+                    .await as i64;
+            let seq = rollout_trace::record_compacted(&ctx.store, writer, &ctx.chat_id, payload)
+                .await as i64;
+            (running_seq, seq)
         }
-        None => entries.last().map(|entry| entry.seq + 1).unwrap_or(1),
+        None => {
+            let seq = entries.last().map(|entry| entry.seq + 1).unwrap_or(1);
+            (seq, seq)
+        }
     };
+    let _ = seq;
+    emit_compaction_started(ctx, reason, input_id);
+    let mut ended = json!({
+        "sessionID": ctx.chat_id,
+        "reason": reason,
+        "text": data.text,
+    });
+    if let Some(model_ref) = compaction_model_ref(ctx) {
+        ended["model"] = model_ref;
+    }
+    if let Some(native) = &data.native {
+        ended["native"] = json!(native);
+    }
+    if has_spend {
+        ended["tokens"] = compaction_tokens_json(&spent);
+    }
+    ctx.emit("session.compaction.ended", ended);
     // UI projection row (desktop quiet divider reads this metadata).
     let event_input = spent.input + spent.cache_read + spent.cache_write;
     let event_output = spent.output + spent.reasoning;
@@ -4187,7 +4304,11 @@ async fn publish_compaction_completed(
         None => String::new(),
     };
     let compaction_entry = crate::history::Entry {
-        id: format!("m{seq}"),
+        // Projected identity is the running message's (folded);
+        // manual compactions carry their input id end-to-end.
+        id: input_id
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("m{running_seq}")),
         seq,
         time_ms: chrono::Utc::now().timestamp_millis(),
         kind: crate::history::EntryKind::Compaction(crate::history::CompactionEntry {
@@ -4196,11 +4317,9 @@ async fn publish_compaction_completed(
             summary: data.text.clone(),
             keep_id: data.keep_id.clone(),
             recent: Some(recent),
-            model: Some(crate::history::ModelRef {
-                provider_id: "stark-rs".to_string(),
-                id: ctx.model.clone(),
-                variant: None,
-            }),
+            model: Some(crate::history::ModelRef::parse(&compaction_model_string(
+                ctx,
+            ))),
             tokens: has_spend.then_some(spent),
             error: None,
             subagents,
@@ -4218,12 +4337,27 @@ fn payload_summary(data: &compaction::ResultData) -> String {
 async fn publish_compaction_failed(
     ctx: &RunContext,
     reason: &str,
+    input_id: Option<&str>,
     failure: &compaction::Failure,
     spent: crate::history::Tokens,
     rollout: &mut Option<stark_store::rollout::RolloutWriter>,
 ) {
     let has_spend =
         spent.input + spent.output + spent.reasoning + spent.cache_read + spent.cache_write > 0;
+    // Upstream error taxonomy: payload-too-large/media-limit/
+    // context-overflow all surface as provider.invalid-request;
+    // a manual interrupt is `aborted`/"Compaction cancelled".
+    let (error_ty, error_message) = match failure.ty.as_str() {
+        "provider.payload-too-large" | "provider.media-limit" | "provider.context-overflow" => (
+            "provider.invalid-request".to_string(),
+            failure.message.clone(),
+        ),
+        "compaction.interrupted" if reason == "manual" => {
+            ("aborted".to_string(), "Compaction cancelled".to_string())
+        }
+        _ => (failure.ty.clone(), failure.message.clone()),
+    };
+    let running_payload = running_compaction_payload(reason, input_id);
     let payload = stark_store::rollout::CompactedPayload {
         summary: String::new(),
         retained_tail: Vec::new(),
@@ -4231,25 +4365,45 @@ async fn publish_compaction_failed(
         reason: reason.to_string(),
         keep_id: None,
         recent: None,
-        model: Some(ctx.model.clone()),
+        model: None,
         input_tokens: has_spend.then_some(spent.input),
         output_tokens: has_spend.then_some(spent.output),
         reasoning_tokens: has_spend.then_some(spent.reasoning),
         cache_read_tokens: has_spend.then_some(spent.cache_read),
         cache_write_tokens: has_spend.then_some(spent.cache_write),
         error: Some(Box::new(stark_store::rollout::CompactionErrorPayload {
-            ty: failure.ty.clone(),
-            message: failure.message.clone(),
+            ty: error_ty,
+            message: error_message,
             status: None,
             response_body: None,
             retry_after_ms: None,
         })),
         metadata: None,
         native: None,
+        input_id: input_id.map(str::to_string),
+        credential_id: None,
+        cost: None,
     };
+    let error_value = payload
+        .error
+        .as_ref()
+        .map(|error| stark_store::rollout::session_error_value(error));
     if let Some(writer) = rollout.as_mut() {
+        rollout_trace::record_compacted(&ctx.store, writer, &ctx.chat_id, running_payload).await;
         rollout_trace::record_compacted(&ctx.store, writer, &ctx.chat_id, payload).await;
     }
+    emit_compaction_started(ctx, reason, input_id);
+    let mut failed = json!({"sessionID": ctx.chat_id, "reason": reason});
+    if let Some(input_id) = input_id {
+        failed["inputID"] = json!(input_id);
+    }
+    if let Some(error_value) = error_value {
+        failed["error"] = error_value;
+    }
+    if has_spend {
+        failed["tokens"] = compaction_tokens_json(&spent);
+    }
+    ctx.emit("session.compaction.failed", failed);
     let event_input = spent.input + spent.cache_read + spent.cache_write;
     let event_output = spent.output + spent.reasoning;
     let _ = ctx
@@ -6210,6 +6364,134 @@ return await tools.read({ file_path: "a.txt" })"#;
             0,
             "{lines:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn publish_compaction_writes_running_then_completed_with_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChatStore::open(dir.path()).await.unwrap();
+        let provider = Provider::new(ProviderConfig {
+            mode: "deepseek".to_string(),
+            base_url: "http://127.0.0.1:1".to_string(),
+            api_key: "test".to_string(),
+            model: "mock".to_string(),
+        })
+        .unwrap();
+        let (tx, _rx) = broadcast::channel(256);
+        let mut events = tx.subscribe();
+        let ctx = RunContext {
+            group: None,
+            chat_id: "compact-chat".to_string(),
+            workspace_id: "ws-harness".to_string(),
+            workspace: dir.path().to_path_buf(),
+            role: Some("General".to_string()),
+            scope: "general".to_string(),
+            depth: 0,
+            file_access: crate::FileAccess::Write,
+            model: "mock".to_string(),
+            temperature: 0.0,
+            images: Vec::new(),
+            provider,
+            store: store.clone(),
+            questions: Arc::new(QuestionBroker::new()),
+            tx,
+            latest: Arc::new(Mutex::new(None)),
+            steering: Arc::new(Mutex::new(VecDeque::new())),
+            follow_up: Arc::new(Mutex::new(VecDeque::new())),
+            checkpoint: None,
+            cancel: CancellationToken::new(),
+            config: None,
+            on_job_done: None,
+        };
+        let writer = stark_store::rollout::RolloutWriter::open(
+            store.harness_root(),
+            "compact-chat",
+            "ws-harness",
+            dir.path(),
+            "mock",
+        )
+        .await
+        .unwrap();
+        let mut rollout = Some(writer);
+        let mut entries: Vec<crate::history::Entry> = Vec::new();
+        let mut initial: Vec<crate::instructions::Rendered> = Vec::new();
+        let spent = crate::history::Tokens {
+            input: 10,
+            output: 5,
+            reasoning: 1,
+            cache_read: 2,
+            cache_write: 0,
+        };
+        publish_compaction_completed(
+            &ctx,
+            "manual",
+            Some("msg_manual1"),
+            compaction::ResultData {
+                text: "summary text".to_string(),
+                native: None,
+                keep_id: None,
+            },
+            spent,
+            &mut entries,
+            &mut initial,
+            &[],
+            &mut rollout,
+            false,
+        )
+        .await;
+        drop(rollout);
+
+        // Durable pair: running (input id) then completed.
+        let harness = store.harness_root().to_path_buf();
+        let path = stark_store::rollout::find_rollout(&harness, "compact-chat").expect("rollout");
+        let lines = stark_store::rollout::read_rollout(&path);
+        let statuses: Vec<&str> = lines
+            .iter()
+            .filter_map(|line| {
+                if let stark_store::rollout::RolloutItem::Compacted { payload } = &line.item {
+                    Some(payload.status.as_str())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(statuses, vec!["running", "completed"], "{lines:?}");
+        assert!(
+            lines.iter().all(|line| match &line.item {
+                stark_store::rollout::RolloutItem::Compacted { payload } => {
+                    payload.input_id.as_deref() == Some("msg_manual1")
+                }
+                _ => true,
+            }),
+            "{lines:?}"
+        );
+        // In-run entry carries the manual identity.
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, "msg_manual1");
+
+        let mut collected = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            collected.push(event);
+        }
+        let started: Vec<&Value> = collected
+            .iter()
+            .filter(|event| event.event == "session.compaction.started")
+            .map(|event| &event.data)
+            .collect();
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0]["sessionID"], "compact-chat");
+        assert_eq!(started[0]["reason"], "manual");
+        assert_eq!(started[0]["inputID"], "msg_manual1");
+        let ended: Vec<&Value> = collected
+            .iter()
+            .filter(|event| event.event == "session.compaction.ended")
+            .map(|event| &event.data)
+            .collect();
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0]["text"], "summary text");
+        assert_eq!(ended[0]["model"]["providerID"], "deepseek");
+        assert_eq!(ended[0]["model"]["id"], "mock");
+        assert_eq!(ended[0]["tokens"]["input"], 10);
     }
 
     #[tokio::test]

@@ -3578,9 +3578,72 @@ fn rollout_event(line: &stark_store::rollout::RolloutLine) -> (&'static str, Str
             "delta",
             json!({"kind": "usage", "input": payload.input_tokens, "output": payload.output_tokens}).to_string(),
         ),
-        RolloutItem::SessionMeta { .. }
-        | RolloutItem::TurnContext { .. }
-        | RolloutItem::Compacted { .. } => ("state", json!({"kind": "rollout", "ordinal": line.ordinal}).to_string()),
+        RolloutItem::Compacted { payload } => match payload.status.as_str() {
+            "running" => (
+                "session.compaction.started",
+                json!({"reason": payload.reason}).to_string(),
+            ),
+            "failed" => {
+                let mut data = json!({"reason": payload.reason});
+                data["error"] = json!(payload.error.as_ref().map_or_else(
+                    || json!({"type": "unknown", "message": ""}),
+                    |error| stark_store::rollout::session_error_value(error),
+                ));
+                if payload.input_tokens.is_some()
+                    || payload.output_tokens.is_some()
+                    || payload.reasoning_tokens.is_some()
+                    || payload.cache_read_tokens.is_some()
+                    || payload.cache_write_tokens.is_some()
+                {
+                    data["tokens"] = json!({
+                        "input": payload.input_tokens.unwrap_or(0),
+                        "output": payload.output_tokens.unwrap_or(0),
+                        "reasoning": payload.reasoning_tokens.unwrap_or(0),
+                        "cache": {
+                            "read": payload.cache_read_tokens.unwrap_or(0),
+                            "write": payload.cache_write_tokens.unwrap_or(0),
+                        },
+                    });
+                }
+                ("session.compaction.failed", data.to_string())
+            }
+            _ => {
+                let mut data = json!({"reason": payload.reason, "text": payload.summary});
+                if let Some(model) = payload
+                    .model
+                    .as_deref()
+                    .filter(|value| !value.is_empty())
+                    .and_then(|value| session_model_ref(value, ""))
+                    .filter(|reference| {
+                        reference["providerID"]
+                            .as_str()
+                            .is_some_and(|provider| !provider.is_empty())
+                    })
+                {
+                    data["model"] = model;
+                }
+                if payload.input_tokens.is_some()
+                    || payload.output_tokens.is_some()
+                    || payload.reasoning_tokens.is_some()
+                    || payload.cache_read_tokens.is_some()
+                    || payload.cache_write_tokens.is_some()
+                {
+                    data["tokens"] = json!({
+                        "input": payload.input_tokens.unwrap_or(0),
+                        "output": payload.output_tokens.unwrap_or(0),
+                        "reasoning": payload.reasoning_tokens.unwrap_or(0),
+                        "cache": {
+                            "read": payload.cache_read_tokens.unwrap_or(0),
+                            "write": payload.cache_write_tokens.unwrap_or(0),
+                        },
+                    });
+                }
+                ("session.compaction.ended", data.to_string())
+            }
+        },
+        RolloutItem::SessionMeta { .. } | RolloutItem::TurnContext { .. } => {
+            ("state", json!({"kind": "rollout", "ordinal": line.ordinal}).to_string())
+        }
     }
 }
 
@@ -3713,6 +3776,9 @@ fn is_lifecycle_event(event: &str) -> bool {
             | "session.execution.failed"
             | "session.execution.interrupted"
             | "session.moved"
+            | "session.compaction.started"
+            | "session.compaction.ended"
+            | "session.compaction.failed"
     )
 }
 
@@ -6939,6 +7005,9 @@ fn map_rollout_messages(harness_root: &std::path::Path, chat_id: &str) -> Vec<Va
     // Resolved agent in effect at each assistant message (upstream
     // stamps `agent` on every Assistant at step start).
     let mut current_agent: Option<String> = None;
+    // Index of a running compaction message awaiting its terminal
+    // update (upstream updates the same message in place).
+    let mut pending_compaction: Option<usize> = None;
     for (index, line) in lines.iter().enumerate() {
         let created = chrono::DateTime::parse_from_rfc3339(&line.timestamp)
             .map(|parsed| parsed.timestamp_millis())
@@ -7104,13 +7173,128 @@ fn map_rollout_messages(harness_root: &std::path::Path, chat_id: &str) -> Vec<Va
                 }
             }
             RolloutItem::Compacted { payload } => {
-                messages.push(json!({
-                    "id": format!("m{ordinal}"),
+                // Status is a closed upstream union; unknown stored
+                // values normalize to completed.
+                let status = match payload.status.as_str() {
+                    "running" => "running",
+                    "failed" => "failed",
+                    _ => "completed",
+                };
+                let message_id = payload
+                    .input_id
+                    .clone()
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or_else(|| format!("m{ordinal}"));
+                let mut message = json!({
+                    "id": message_id,
                     "sessionID": chat_id,
                     "type": "compaction",
+                    "status": status,
+                    "reason": payload.reason,
                     "time": {"created": created},
-                    "summary": payload.summary,
-                }));
+                });
+                match status {
+                    "running" => {
+                        message["summary"] = json!("");
+                    }
+                    "failed" => {
+                        if let Some(error) = &payload.error {
+                            message["error"] =
+                                json!(stark_store::rollout::session_error_value(error));
+                        }
+                    }
+                    _ => {
+                        message["summary"] = json!(payload.summary);
+                        if let Some(model) = payload
+                            .model
+                            .as_deref()
+                            .filter(|value| !value.is_empty())
+                            .and_then(|value| session_model_ref(value, ""))
+                            .filter(|reference| {
+                                reference["providerID"]
+                                    .as_str()
+                                    .is_some_and(|provider| !provider.is_empty())
+                            })
+                        {
+                            message["model"] = model;
+                        }
+                        if let Some(metadata) = &payload.metadata {
+                            message["metadata"] = json!(metadata);
+                        }
+                        if let Some(native) = &payload.native {
+                            message["native"] = json!(native);
+                        }
+                        if let Some(credential_id) = &payload.credential_id {
+                            message["credentialID"] = json!(credential_id);
+                        }
+                        if let Some(cost) = payload.cost {
+                            message["cost"] = json!(cost);
+                        }
+                    }
+                }
+                if status != "running"
+                    && (payload.input_tokens.is_some()
+                        || payload.output_tokens.is_some()
+                        || payload.reasoning_tokens.is_some()
+                        || payload.cache_read_tokens.is_some()
+                        || payload.cache_write_tokens.is_some())
+                {
+                    message["tokens"] = json!({
+                        "input": payload.input_tokens.unwrap_or(0),
+                        "output": payload.output_tokens.unwrap_or(0),
+                        "reasoning": payload.reasoning_tokens.unwrap_or(0),
+                        "cache": {
+                            "read": payload.cache_read_tokens.unwrap_or(0),
+                            "write": payload.cache_write_tokens.unwrap_or(0),
+                        },
+                    });
+                }
+                let terminal = status == "completed" || status == "failed";
+                if terminal && let Some(index) = pending_compaction.take() {
+                    // Upstream updates the running message in place:
+                    // preserve its id and creation time. Metadata:
+                    // completed merges running under terminal; failed
+                    // keeps the running metadata when present.
+                    let id = messages[index]["id"].clone();
+                    let running_created = messages[index]["time"]["created"].clone();
+                    let running_metadata = messages[index].get("metadata").cloned();
+                    let merged_metadata = match (running_metadata, message.get("metadata").cloned())
+                    {
+                        (Some(mut running), Some(terminal_meta)) => {
+                            if let (Some(running_obj), Some(terminal_obj)) =
+                                (running.as_object_mut(), terminal_meta.as_object())
+                            {
+                                for (key, value) in terminal_obj {
+                                    running_obj.insert(key.clone(), value.clone());
+                                }
+                            }
+                            Some(running)
+                        }
+                        (running, terminal_meta) => {
+                            if status == "failed" {
+                                running.or(terminal_meta)
+                            } else {
+                                terminal_meta.or(running)
+                            }
+                        }
+                    };
+                    message["id"] = id;
+                    message["time"] = json!({"created": running_created});
+                    match merged_metadata {
+                        Some(metadata) => message["metadata"] = metadata,
+                        None => {
+                            let _ = message
+                                .as_object_mut()
+                                .map(|object| object.remove("metadata"));
+                        }
+                    }
+                    messages[index] = message;
+                } else {
+                    messages.push(message);
+                    if status == "running" {
+                        pending_compaction = Some(messages.len() - 1);
+                    }
+                }
                 last_assistant = None;
             }
             RolloutItem::EventMsg {
@@ -7463,6 +7647,37 @@ async fn session_export_handler(
         session_sanitize(&mut transfer);
     }
     Json(json!({"data": transfer})).into_response()
+}
+
+/// Parses an upstream `SessionError` object into the stored
+/// payload, defaulting a missing `type` to `unknown` (never
+/// dropping the whole error).
+fn parse_imported_session_error(
+    error: &Value,
+) -> Box<stark_store::rollout::CompactionErrorPayload> {
+    Box::new(stark_store::rollout::CompactionErrorPayload {
+        ty: error
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_string(),
+        message: error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        status: error
+            .get("status")
+            .and_then(Value::as_u64)
+            .filter(|status| (100..=599).contains(status))
+            .map(|status| status as u16),
+        response_body: error
+            .get("response")
+            .and_then(|response| response.get("body"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        retry_after_ms: error.get("retryAfterMs").and_then(Value::as_u64),
+    })
 }
 
 async fn session_import_handler(
@@ -7843,56 +8058,87 @@ async fn session_import_handler(
                     _ => None,
                 };
                 if let Some(outcome) = outcome {
-                    let error = message.get("error").and_then(|error| {
-                        Some(stark_store::rollout::CompactionErrorPayload {
-                            ty: error.get("type")?.as_str()?.to_string(),
-                            message: error
-                                .get("message")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_string(),
-                            status: error
-                                .get("status")
-                                .and_then(Value::as_u64)
-                                .map(|status| u16::try_from(status).unwrap_or(u16::MAX)),
-                            response_body: error
-                                .get("response")
-                                .and_then(|response| response.get("body"))
-                                .and_then(Value::as_str)
-                                .map(str::to_string),
-                            retry_after_ms: error.get("retryAfterMs").and_then(Value::as_u64),
-                        })
-                    });
+                    let error = message.get("error").map(parse_imported_session_error);
                     let _ = writer
                         .append(RolloutItem::EventMsg {
-                            payload: stark_store::rollout::EventMsgPayload::Idle {
-                                outcome,
-                                error: error.map(Box::new),
-                            },
+                            payload: stark_store::rollout::EventMsgPayload::Idle { outcome, error },
                         })
                         .await;
                 }
             }
             "compaction" => {
-                let summary = text_of(message);
+                // Upstream status/reason are closed literals; coerce
+                // anything else instead of storing invalid values.
+                let status = match message.get("status").and_then(Value::as_str) {
+                    Some("running") => "running",
+                    Some("failed") => "failed",
+                    _ => "completed",
+                }
+                .to_string();
+                let reason = match message.get("reason").and_then(Value::as_str) {
+                    Some("auto") => "auto",
+                    _ => "manual",
+                }
+                .to_string();
+                let tokens = message.get("tokens");
+                let error = (status == "failed")
+                    .then(|| message.get("error"))
+                    .flatten()
+                    .map(parse_imported_session_error);
                 let _ = writer
                     .append(RolloutItem::Compacted {
                         payload: stark_store::rollout::CompactedPayload {
-                            summary,
+                            // Completed summaries live in `summary`
+                            // (upstream message field); `text` is only
+                            // the ended-event field / legacy fallback.
+                            summary: if status == "running" {
+                                String::new()
+                            } else {
+                                message
+                                    .get("summary")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| text_of(message))
+                            },
                             retained_tail: Vec::new(),
-                            status: "completed".to_string(),
-                            reason: "manual".to_string(),
+                            status,
+                            reason,
                             keep_id: None,
                             recent: None,
-                            model: None,
-                            input_tokens: None,
-                            output_tokens: None,
-                            reasoning_tokens: None,
-                            cache_read_tokens: None,
-                            cache_write_tokens: None,
-                            error: None,
-                            metadata: None,
-                            native: None,
+                            model: message
+                                .get("model")
+                                .map(|model| session_model_string(Some(model)))
+                                .filter(|value| !value.is_empty()),
+                            input_tokens: tokens
+                                .and_then(|tokens| tokens.get("input"))
+                                .and_then(Value::as_u64),
+                            output_tokens: tokens
+                                .and_then(|tokens| tokens.get("output"))
+                                .and_then(Value::as_u64),
+                            reasoning_tokens: tokens
+                                .and_then(|tokens| tokens.get("reasoning"))
+                                .and_then(Value::as_u64),
+                            cache_read_tokens: tokens
+                                .and_then(|tokens| tokens.get("cache"))
+                                .and_then(|cache| cache.get("read"))
+                                .and_then(Value::as_u64),
+                            cache_write_tokens: tokens
+                                .and_then(|tokens| tokens.get("cache"))
+                                .and_then(|cache| cache.get("write"))
+                                .and_then(Value::as_u64),
+                            error,
+                            metadata: message.get("metadata").cloned(),
+                            native: message.get("native").cloned(),
+                            input_id: message
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .filter(|value| !value.is_empty())
+                                .map(str::to_string),
+                            credential_id: message
+                                .get("credentialID")
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
+                            cost: message.get("cost").and_then(Value::as_f64),
                         },
                     })
                     .await;
@@ -19131,6 +19377,104 @@ mod tests {
                 .count(),
             2,
             "{messages:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn compaction_projection_folds_running_into_terminal() {
+        async fn append_compaction(
+            writer: &mut stark_store::rollout::RolloutWriter,
+            status: &str,
+            summary: &str,
+        ) {
+            writer
+                .append(stark_store::rollout::RolloutItem::Compacted {
+                    payload: stark_store::rollout::CompactedPayload {
+                        summary: summary.to_string(),
+                        retained_tail: Vec::new(),
+                        status: status.to_string(),
+                        reason: "auto".to_string(),
+                        keep_id: None,
+                        recent: None,
+                        // Writer-shaped: running carries no model/tokens.
+                        model: (status == "completed").then(|| "mock/m1".to_string()),
+                        input_tokens: (status != "running").then_some(10),
+                        output_tokens: (status != "running").then_some(5),
+                        reasoning_tokens: None,
+                        cache_read_tokens: (status != "running").then_some(2),
+                        cache_write_tokens: None,
+                        error: (status == "failed").then(|| {
+                            Box::new(stark_store::rollout::CompactionErrorPayload {
+                                ty: "provider.transport".to_string(),
+                                message: "boom".to_string(),
+                                status: None,
+                                response_body: None,
+                                retry_after_ms: None,
+                            })
+                        }),
+                        metadata: None,
+                        native: None,
+                        input_id: None,
+                        credential_id: None,
+                        cost: None,
+                    },
+                })
+                .await
+                .unwrap();
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = stark_store::rollout::RolloutWriter::open(
+            dir.path(),
+            "ses-compact",
+            "ws-harness",
+            dir.path(),
+            "mock",
+        )
+        .await
+        .unwrap();
+        append_compaction(&mut writer, "running", "").await;
+        append_compaction(&mut writer, "completed", "summary one").await;
+        append_compaction(&mut writer, "running", "").await;
+        append_compaction(&mut writer, "failed", "").await;
+        append_compaction(&mut writer, "completed", "standalone").await;
+        drop(writer);
+
+        let messages = map_rollout_messages(dir.path(), "ses-compact");
+        let compactions: Vec<&Value> = messages
+            .iter()
+            .filter(|message| message["type"] == "compaction")
+            .collect();
+        assert_eq!(compactions.len(), 3, "{messages:?}");
+        // Running folded into completed: one message, running id/time.
+        assert_eq!(compactions[0]["status"], "completed");
+        assert_eq!(compactions[0]["summary"], "summary one");
+        assert_eq!(compactions[0]["id"], "m1");
+        assert_eq!(compactions[0]["model"]["providerID"], "mock");
+        assert_eq!(compactions[0]["model"]["id"], "m1");
+        assert_eq!(compactions[0]["tokens"]["input"], 10);
+        assert_eq!(compactions[0]["tokens"]["cache"]["read"], 2);
+        // Running folded into failed with structured error.
+        assert_eq!(compactions[1]["status"], "failed");
+        assert_eq!(compactions[1]["id"], "m3");
+        assert_eq!(compactions[1]["error"]["type"], "provider.transport");
+        // Standalone completed appends as its own message.
+        assert_eq!(compactions[2]["status"], "completed");
+        assert_eq!(compactions[2]["summary"], "standalone");
+
+        // History: running records never bound; terminal entries only.
+        let rollout_path = stark_store::rollout::find_rollout(dir.path(), "ses-compact").unwrap();
+        let entries = stark_core::history::entries_from_rollout(
+            &stark_store::rollout::read_rollout(&rollout_path),
+        );
+        let statuses: Vec<&str> = entries
+            .iter()
+            .filter_map(|entry| entry.compaction().map(|c| c.status.as_str()))
+            .collect();
+        assert_eq!(
+            statuses,
+            vec!["completed", "failed", "completed"],
+            "{entries:?}"
         );
     }
 

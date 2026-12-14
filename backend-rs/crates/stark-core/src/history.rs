@@ -75,6 +75,30 @@ pub struct ModelRef {
     pub variant: Option<String>,
 }
 
+impl ModelRef {
+    /// Parses a Stark model string (`provider/id[#variant]`); bare
+    /// ids keep the legacy `stark-rs` provider placeholder so
+    /// pre-qualification rollouts reload identically.
+    pub fn parse(value: &str) -> Self {
+        let (main, variant) = match value.split_once('#') {
+            Some((main, variant)) if !variant.is_empty() => (main, Some(variant.to_string())),
+            _ => (value, None),
+        };
+        match main.split_once('/') {
+            Some((provider, id)) => Self {
+                provider_id: provider.to_string(),
+                id: id.to_string(),
+                variant,
+            },
+            None => Self {
+                provider_id: "stark-rs".to_string(),
+                id: main.to_string(),
+                variant,
+            },
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Call {
     pub id: String,
@@ -211,6 +235,7 @@ pub fn entries_from_rollout(lines: &[RolloutLine]) -> Vec<Entry> {
     let mut entries: Vec<Entry> = Vec::new();
     let mut pending_usage: Option<Tokens> = None;
     let mut current_model: Option<String> = None;
+    let mut pending_running_seq: Option<i64> = None;
     let mut current_agent: Option<String> = None;
     let mut assistant_open = false;
 
@@ -311,6 +336,16 @@ pub fn entries_from_rollout(lines: &[RolloutLine]) -> Vec<Entry> {
                 pending_usage = Some(Tokens::from_rollout(payload));
             }
             RolloutItem::Compacted { payload } => {
+                if payload.status == "running" {
+                    // Running markers fold into their terminal
+                    // record; they never bound history themselves.
+                    pending_running_seq = Some(seq);
+                    continue;
+                }
+                let entry_id = payload
+                    .input_id
+                    .clone()
+                    .unwrap_or_else(|| format!("m{}", pending_running_seq.take().unwrap_or(seq)));
                 assistant_open = false;
                 let compaction = CompactionEntry {
                     status: payload.status.clone(),
@@ -318,11 +353,7 @@ pub fn entries_from_rollout(lines: &[RolloutLine]) -> Vec<Entry> {
                     summary: payload.summary.clone(),
                     keep_id: payload.keep_id.clone(),
                     recent: payload.recent.clone(),
-                    model: payload.model.clone().map(|id| ModelRef {
-                        provider_id: "stark-rs".to_string(),
-                        id,
-                        variant: None,
-                    }),
+                    model: payload.model.clone().map(|s| ModelRef::parse(&s)),
                     tokens: match (
                         payload.input_tokens,
                         payload.output_tokens,
@@ -362,7 +393,7 @@ pub fn entries_from_rollout(lines: &[RolloutLine]) -> Vec<Entry> {
                     native: payload.native.clone(),
                 };
                 entries.push(Entry {
-                    id: format!("m{seq}"),
+                    id: entry_id,
                     seq,
                     time_ms,
                     kind: EntryKind::Compaction(compaction),

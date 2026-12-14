@@ -571,8 +571,30 @@ recent-verbatim window therefore treats them as user entries —
 documented limitation). Legacy pre-redesign `skill` inbox rows
 still record+emit at delivery. A live run does not reload
 mid-run history, so an activation during a run is model-visible
-from the next run (upstream reloads per step). Shell message
-types and compaction running/failed states remain queued.
+from the next run (upstream reloads per step).
+
+Compaction messages carry upstream status shapes:
+`{type:"compaction", status:"running"|"completed"|"failed",
+reason, summary|error, model?, credentialID?, native?, cost?,
+tokens?, metadata?}`. Writers record a running marker followed
+by the terminal record at publish (skipped compactions record
+nothing; the running timestamp is therefore the publish time,
+not the attempt start), and the projection folds the terminal
+update into the running message (same id/creation time; manual
+compactions carry their `inputID` as message identity
+end-to-end). `session.compaction.started` / `ended` / `failed`
+events are emitted at publish with `{sessionID, reason,
+inputID?, ...}` payloads (ended carries model ref, native when
+present, text, and tokens when spent; failed errors map through
+upstream's taxonomy — payload-too-large/media-limit/
+context-overflow become `provider.invalid-request`, manual
+interrupts become `aborted`); the timely live signal during the
+model call remains Stark's internal `compaction_started` delta.
+Overflow triggers record reason `auto`. History loading ignores
+running markers (only terminal records bind, with the folded
+running/input identity). Import preserves status/reason/model/
+native/credentialID/cost/error/tokens and reads the summary from
+the `summary` field. Shell message types remain queued.
 
 Canonical alias/debug routes: `GET /api/location` (+ `POST
 …/reload`), `GET /api/agent[/{id}]`, `GET /api/model` (repeatable

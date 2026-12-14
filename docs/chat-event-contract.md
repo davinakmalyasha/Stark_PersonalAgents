@@ -112,6 +112,22 @@ Delivered/cancelled rows are pruned after 30 days.
 {"type":"server.connected","chat_id":"c1","running":true,"seq":42,"run_id":"r1"}
 ```
 
+`GET /api/event` is the global feed (upstream `event.subscribe`):
+every run's broadcast is relayed through a process-wide tap into
+per-subscriber queues (4096 frames; a full queue ends that stream,
+upstream `SubscriberOverflowError` semantics), framed as
+`data: {…}\n\n` with heartbeat comments. The first frame is
+`server.connected` with `data: {stream}` carrying this stream's
+random UUID — the address `experimental.space.subscribe` resolves,
+with space events reaching global streams through the same
+extension path (bypassing the `types` filter, as upstream).
+`?types=a&types=b` (repeatable) restricts to those types plus the
+initial `server.connected`. Volatile by contract: events during
+disconnection are missed and lagging taps skip. Divergences: no
+`location`/`metadata` envelope fields (Stark events are chat-scoped
+with the chat id in `data`), child-run events are not relayed, and
+`types` values are not validated against a manifest.
+
 `GET /api/chats/{chat_id}/log?after=<seq>&follow=1` replays durable frames and
 ends the replay with a flat `log.synced`:
 

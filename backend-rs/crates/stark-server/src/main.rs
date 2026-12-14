@@ -48,6 +48,7 @@ mod client_mcp;
 mod cloud;
 mod data_transfer;
 mod durable_agents;
+mod event_feed;
 mod group_runner;
 mod harness_lock;
 mod inbox_loop;
@@ -179,6 +180,8 @@ struct ServerState {
     voice: Option<Arc<voice::VoiceRuntime>>,
     /// Revisioned KV spaces (upstream SpaceStore; streams keyed by chat id).
     spaces: Arc<space_store::SpaceStore>,
+    /// Global `/api/event` feed (upstream EventFeed).
+    event_feed: Arc<event_feed::EventFeed>,
 }
 
 #[derive(Clone)]
@@ -731,8 +734,10 @@ async fn main() -> anyhow::Result<()> {
             .join("command_ledger.json"),
     );
     let spaces = space_store::SpaceStore::new(store.clone()).await;
+    let event_feed = event_feed::EventFeed::new(spaces.clone());
     let state = ServerState {
         spaces,
+        event_feed,
         store,
         provider,
         config: config.clone(),
@@ -960,6 +965,7 @@ async fn main() -> anyhow::Result<()> {
             "/api/session/{session_id}/revert/commit",
             post(revert_commit_handler),
         )
+        .route("/api/event", get(event_feed::event_subscribe_handler))
         .route("/api/session/{session_id}/diff", get(session_diff_handler))
         .route(
             "/api/session/{session_id}/prompt",
@@ -1677,6 +1683,22 @@ async fn main() -> anyhow::Result<()> {
         scheduler_state,
         shutdown.clone(),
     )));
+    // Global event feed relay: RunManager tap -> EventFeed publish.
+    {
+        let feed = state.event_feed.clone();
+        let mut global_rx = state.runs.subscribe_global();
+        background.push(tokio::spawn(async move {
+            loop {
+                match global_rx.recv().await {
+                    Ok(event) => feed.publish(&event),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
+                        tracing::warn!(missed, "global event tap lagged; events dropped");
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }));
+    }
     background.push(tokio::spawn(push_watcher::push_watcher_loop(
         state.clone(),
         shutdown.clone(),
@@ -15793,6 +15815,7 @@ mod tests {
         provider_map.insert("opencode".to_string(), provider.clone());
         let spaces = space_store::SpaceStore::new(store.clone()).await;
         ServerState {
+            event_feed: event_feed::EventFeed::new(spaces.clone()),
             spaces,
             store,
             provider,
@@ -16491,6 +16514,7 @@ mod tests {
         let mut provider_map = HashMap::new();
         provider_map.insert("opencode".to_string(), provider.clone());
         let providers = Arc::new(provider_map);
+        let spaces = space_store::SpaceStore::new(store.clone()).await;
         let state = ServerState {
             store: store.clone(),
             provider,
@@ -16510,7 +16534,8 @@ mod tests {
             ui_state_path: dir.path().join("ui_state.json"),
             harness_root: dir.path().to_path_buf(),
             voice: None,
-            spaces: space_store::SpaceStore::new(store.clone()).await,
+            spaces: spaces.clone(),
+            event_feed: event_feed::EventFeed::new(spaces),
         };
         let _ = spawn_follow_up_run(
             state.clone(),

@@ -126,6 +126,10 @@ pub struct RunManager {
     /// store is being closed.
     shutting_down: AtomicBool,
     ledger: Arc<dyn CommandLedger>,
+    /// Process-wide event tap feeding the global `/api/event` stream
+    /// (upstream EventFeed bus): every run's broadcast is relayed
+    /// here at claim time.
+    global_tx: broadcast::Sender<ServerEvent>,
 }
 
 impl Default for RunManager {
@@ -136,6 +140,7 @@ impl Default for RunManager {
 
 impl RunManager {
     pub fn with_limit(max_runs: usize, ledger: Arc<dyn CommandLedger>) -> Self {
+        let (global_tx, _) = broadcast::channel(4096);
         Self {
             runs: DashMap::new(),
             last_state: DashMap::new(),
@@ -144,6 +149,7 @@ impl RunManager {
             admission: Mutex::new(()),
             shutting_down: AtomicBool::new(false),
             ledger,
+            global_tx,
         }
     }
 
@@ -230,6 +236,27 @@ impl RunManager {
                 initial: Mutex::new(Some(initial)),
             },
         );
+        // Relay this run's broadcast into the global tap. A fresh
+        // subscription (not `initial`, which the first SSE attach
+        // consumes) so the relay lives for the whole run; it ends
+        // when the run's senders drop at finish.
+        let mut relay_rx = self.runs.get(chat_id).map(|h| h.tx.subscribe());
+        if let Some(mut relay_rx) = relay_rx.take()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let global_tx = self.global_tx.clone();
+            handle.spawn(async move {
+                loop {
+                    match relay_rx.recv().await {
+                        Ok(event) => {
+                            let _ = global_tx.send(event);
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
+        }
         Ok(())
     }
 
@@ -354,6 +381,12 @@ impl RunManager {
 
     /// Send a lifecycle event on the live chat's feed. Returns false when no
     /// run is live; the durable inbox row and listing remain the source.
+    /// Subscribes to the process-wide event tap (global `/api/event`
+    /// feed). Volatile: lagging receivers skip events.
+    pub fn subscribe_global(&self) -> broadcast::Receiver<ServerEvent> {
+        self.global_tx.subscribe()
+    }
+
     pub fn emit(&self, chat_id: &str, event: ServerEvent) -> bool {
         let Some(handle) = self.runs.get(chat_id) else {
             return false;

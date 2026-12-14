@@ -491,7 +491,15 @@ mod tests {
             .await
             .unwrap();
         store
-            .admit_input(&chat_id, "queued-1", "prompt", "queue", "now", &json!({}), None)
+            .admit_input(
+                &chat_id,
+                "queued-1",
+                "prompt",
+                "queue",
+                "now",
+                &json!({}),
+                None,
+            )
             .await
             .unwrap();
         assert!(store.has_queued_input(&chat_id).await.unwrap());
@@ -501,18 +509,27 @@ mod tests {
         assert_eq!(next.status, "parked");
         assert_eq!(store.list_inputs(&chat_id).await.unwrap().len(), 2);
         // Delivery update works on pending rows only.
-        assert!(store
-            .update_input_delivery(&chat_id, "parked-1", "queue")
-            .await
-            .unwrap());
+        assert!(
+            store
+                .update_input_delivery(&chat_id, "parked-1", "queue")
+                .await
+                .unwrap()
+        );
         assert_eq!(
-            store.input_by_id("parked-1").await.unwrap().unwrap().delivery,
+            store
+                .input_by_id("parked-1")
+                .await
+                .unwrap()
+                .unwrap()
+                .delivery,
             "queue"
         );
-        assert!(!store
-            .update_input_delivery(&chat_id, "missing", "steer")
-            .await
-            .unwrap());
+        assert!(
+            !store
+                .update_input_delivery(&chat_id, "missing", "steer")
+                .await
+                .unwrap()
+        );
         // Parked rows deliver like queued ones.
         assert_eq!(
             store
@@ -522,9 +539,11 @@ mod tests {
                 .as_deref(),
             Some("parked-1")
         );
-        assert!(!store
-            .update_input_delivery(&chat_id, "parked-1", "steer")
-            .await
-            .unwrap());
+        assert!(
+            !store
+                .update_input_delivery(&chat_id, "parked-1", "steer")
+                .await
+                .unwrap()
+        );
     }
 }

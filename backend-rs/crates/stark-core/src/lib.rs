@@ -1291,19 +1291,19 @@ async fn run_agent_inner(
                     json!({"type": "message", "role": "user", "content": prompt.clone()}),
                 )
                 .await?;
-            if let Some(writer) = rollout.as_mut() {
-                let seq = rollout_trace::record_user(&ctx.store, writer, &ctx.chat_id, &prompt)
-                    .await as i64;
-                entries.push(crate::history::Entry {
-                    id: format!("m{seq}"),
-                    seq,
-                    time_ms: chrono::Utc::now().timestamp_millis(),
-                    kind: crate::history::EntryKind::User {
-                        text: prompt.clone(),
-                        images: ctx.images.clone(),
-                    },
-                });
-            }
+            let synthetic = match prompt_id.as_deref() {
+                Some(prompt_id) => synthetic_delivery(&ctx, prompt_id).await,
+                None => None,
+            };
+            record_delivered_message(
+                &ctx,
+                &mut rollout,
+                &mut entries,
+                &prompt,
+                ctx.images.clone(),
+                &synthetic,
+            )
+            .await;
             ctx.emit(
                 "inbox.delivered",
                 json!({"chat_id": ctx.chat_id, "inbox_id": user_message_id, "delivery": "opening"}),
@@ -1611,20 +1611,16 @@ async fn run_agent_inner(
                         }),
                     )
                     .await;
-                if let Some(writer) = rollout.as_mut() {
-                    let seq =
-                        rollout_trace::record_user(&ctx.store, writer, &ctx.chat_id, &input.text)
-                            .await as i64;
-                    entries.push(crate::history::Entry {
-                        id: format!("m{seq}"),
-                        seq,
-                        time_ms: chrono::Utc::now().timestamp_millis(),
-                        kind: crate::history::EntryKind::User {
-                            text: input.text.clone(),
-                            images: Vec::new(),
-                        },
-                    });
-                }
+                let synthetic = synthetic_delivery(&ctx, &input.id).await;
+                record_delivered_message(
+                    &ctx,
+                    &mut rollout,
+                    &mut entries,
+                    &input.text,
+                    Vec::new(),
+                    &synthetic,
+                )
+                .await;
                 ctx.emit(
                     "inbox.delivered",
                     json!({"chat_id": ctx.chat_id, "inbox_id": input.id, "delivery": "steer"}),
@@ -2431,24 +2427,16 @@ async fn run_agent_inner(
                             json!({"type": "message", "role": "user", "content": input.text}),
                         )
                         .await?;
-                    if let Some(writer) = rollout.as_mut() {
-                        let seq = rollout_trace::record_user(
-                            &ctx.store,
-                            writer,
-                            &ctx.chat_id,
-                            &input.text,
-                        )
-                        .await as i64;
-                        entries.push(crate::history::Entry {
-                            id: format!("m{seq}"),
-                            seq,
-                            time_ms: chrono::Utc::now().timestamp_millis(),
-                            kind: crate::history::EntryKind::User {
-                                text: input.text.clone(),
-                                images: Vec::new(),
-                            },
-                        });
-                    }
+                    let synthetic = synthetic_delivery(&ctx, &input.id).await;
+                    record_delivered_message(
+                        &ctx,
+                        &mut rollout,
+                        &mut entries,
+                        &input.text,
+                        Vec::new(),
+                        &synthetic,
+                    )
+                    .await;
                     ctx.emit(
                         "inbox.delivered",
                         json!({"chat_id": ctx.chat_id, "inbox_id": input.id, "delivery": "queue"}),
@@ -3620,6 +3608,122 @@ fn failure_repair(
     (!extra.is_empty()).then_some(extra)
 }
 
+/// If the inbox row behind a delivery is a synthetic admission,
+/// returns its `(description, metadata)` for record/emit. The
+/// delivery queues carry only id+text, so kind/metadata are read
+/// back from the durable inbox row at delivery time.
+async fn synthetic_delivery(
+    ctx: &RunContext,
+    input_id: &str,
+) -> Option<(Option<String>, Option<Value>)> {
+    let record = match ctx.store.input_by_id(input_id).await {
+        Ok(record) => record?,
+        Err(error) => {
+            tracing::warn!("synthetic delivery lookup failed for {input_id}: {error}");
+            return None;
+        }
+    };
+    if record.kind != "synthetic" {
+        return None;
+    }
+    let description = record
+        .metadata
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    // The HTTP handler nests payload metadata under `metadata`;
+    // internal producers (goal/schedule) store flat metadata.
+    // Preserve both (dropping the routing keys either way).
+    let metadata = match record.metadata.get("metadata") {
+        Some(nested) if nested.is_object() => Some(nested.clone()),
+        _ => {
+            let mut flat = record.metadata.clone();
+            if let Some(object) = flat.as_object_mut() {
+                let _ = object.remove("description");
+                let _ = object.remove("metadata");
+            }
+            flat.as_object()
+                .is_some_and(|object| !object.is_empty())
+                .then_some(flat)
+        }
+    };
+    Some((description, metadata))
+}
+
+fn emit_synthetic(
+    ctx: &RunContext,
+    text: &str,
+    description: Option<&str>,
+    metadata: Option<&Value>,
+) {
+    let mut data = json!({"sessionID": ctx.chat_id, "text": text});
+    if let Some(description) = description {
+        data["description"] = json!(description);
+    }
+    if let Some(metadata) = metadata {
+        data["metadata"] = json!(metadata);
+    }
+    ctx.emit("session.synthetic", data);
+}
+
+fn synthetic_paths(metadata: &Option<Value>) -> Vec<String> {
+    metadata
+        .as_ref()
+        .map(crate::history::synthetic_instruction_paths)
+        .unwrap_or_default()
+}
+
+/// Records a delivered input (plain user or synthetic admission)
+/// in the rollout and the in-run entry list. Inbox synthetic
+/// deliveries do NOT emit `session.synthetic` — upstream reserves
+/// that event for direct publishes (discovery/REPL/output-limit);
+/// the synthetic message derives from the inbox delivery itself.
+/// Synthetic entries ignore images (upstream Synthetic has none).
+async fn record_delivered_message(
+    ctx: &RunContext,
+    rollout: &mut Option<stark_store::rollout::RolloutWriter>,
+    entries: &mut Vec<crate::history::Entry>,
+    text: &str,
+    images: Vec<ImagePart>,
+    synthetic: &Option<(Option<String>, Option<Value>)>,
+) {
+    let Some(writer) = rollout.as_mut() else {
+        return;
+    };
+    if let Some((description, metadata)) = synthetic {
+        let seq = rollout_trace::record_synthetic_message(
+            &ctx.store,
+            writer,
+            &ctx.chat_id,
+            text,
+            description.as_deref(),
+            metadata.clone(),
+        )
+        .await as i64;
+        entries.push(crate::history::Entry {
+            id: format!("m{seq}"),
+            seq,
+            time_ms: chrono::Utc::now().timestamp_millis(),
+            kind: crate::history::EntryKind::Synthetic {
+                text: text.to_string(),
+                description: description.clone().unwrap_or_default(),
+                paths: synthetic_paths(metadata),
+            },
+        });
+    } else {
+        let seq = rollout_trace::record_user(&ctx.store, writer, &ctx.chat_id, text).await as i64;
+        entries.push(crate::history::Entry {
+            id: format!("m{seq}"),
+            seq,
+            time_ms: chrono::Utc::now().timestamp_millis(),
+            kind: crate::history::EntryKind::User {
+                text: text.to_string(),
+                images,
+            },
+        });
+    }
+}
+
 /// Drains synthetic instruction injections discovered by reads during the
 /// previous step: records each durably, appends the entry, and shows it to
 /// the model as the next user message (upstream synthetic messages).
@@ -3661,6 +3765,8 @@ async fn drain_synthetics(
                 text: item.text.clone(),
             },
         });
+        let metadata = rollout_trace::instruction_metadata(&item.paths);
+        emit_synthetic(ctx, &item.text, Some(&item.description), metadata.as_ref());
         messages.push(ChatMessage::user(&item.text));
     }
 }
@@ -5628,6 +5734,256 @@ return await tools.read({ file_path: "a.txt" })"#;
             .collect();
         assert_eq!(idle.len(), 1, "{lines:?}");
         assert_eq!(idle[0].ty, "provider.transport");
+    }
+
+    #[tokio::test]
+    async fn synthetic_follow_up_records_synthetic_message_and_event() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let state = TextState {
+            requests: Arc::new(Mutex::new(Vec::new())),
+        };
+        let app = Router::new()
+            .route("/chat/completions", post(mock_text_provider))
+            .with_state(state);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChatStore::open(dir.path()).await.unwrap();
+        store
+            .admit_input(
+                "synthetic-chat",
+                "syn-1",
+                "synthetic",
+                "queue",
+                "remember this note",
+                &json!({"description": "because tests"}),
+                None,
+            )
+            .await
+            .unwrap();
+        store
+            .admit_input(
+                "synthetic-chat",
+                "syn-2",
+                "synthetic",
+                "queue",
+                "flat note",
+                &json!({"source": "goal", "goalID": "g1"}),
+                None,
+            )
+            .await
+            .unwrap();
+        let provider = Provider::new(ProviderConfig {
+            mode: "deepseek".to_string(),
+            base_url: format!("http://{address}"),
+            api_key: "test".to_string(),
+            model: "mock".to_string(),
+        })
+        .unwrap();
+        let (tx, _rx) = broadcast::channel(256);
+        let mut events = tx.subscribe();
+        let ctx = RunContext {
+            group: None,
+            chat_id: "synthetic-chat".to_string(),
+            workspace_id: "ws-harness".to_string(),
+            workspace: dir.path().to_path_buf(),
+            role: Some("General".to_string()),
+            scope: "general".to_string(),
+            depth: 0,
+            file_access: crate::FileAccess::Write,
+            model: "mock".to_string(),
+            temperature: 0.0,
+            images: Vec::new(),
+            provider,
+            store: store.clone(),
+            questions: Arc::new(QuestionBroker::new()),
+            tx,
+            latest: Arc::new(Mutex::new(None)),
+            steering: Arc::new(Mutex::new(VecDeque::new())),
+            follow_up: Arc::new(Mutex::new(VecDeque::from([
+                RunInput {
+                    id: "syn-1".to_string(),
+                    text: "remember this note".to_string(),
+                },
+                RunInput {
+                    id: "syn-2".to_string(),
+                    text: "flat note".to_string(),
+                },
+            ]))),
+            checkpoint: None,
+            cancel: CancellationToken::new(),
+            config: None,
+            on_job_done: None,
+        };
+        run_agent(ctx, "say done".to_string()).await.unwrap();
+
+        // Inbox synthetic deliveries do NOT emit session.synthetic
+        // (upstream reserves it for direct publishes); they emit
+        // inbox.delivered like any queued input.
+        let mut synthetic_events = 0;
+        let mut queue_deliveries = 0;
+        while let Ok(event) = events.try_recv() {
+            if event.event == "session.synthetic" {
+                synthetic_events += 1;
+            }
+            if event.event == "inbox.delivered" && event.data["delivery"] == "queue" {
+                queue_deliveries += 1;
+            }
+        }
+        assert_eq!(synthetic_events, 0);
+        assert_eq!(queue_deliveries, 2);
+
+        let harness = store.harness_root().to_path_buf();
+        let path = stark_store::rollout::find_rollout(&harness, "synthetic-chat").expect("rollout");
+        let lines = stark_store::rollout::read_rollout(&path);
+        let synthetics: Vec<&stark_store::rollout::EventMsgPayload> = lines
+            .iter()
+            .filter_map(|line| {
+                if let stark_store::rollout::RolloutItem::EventMsg { payload } = &line.item
+                    && matches!(
+                        payload,
+                        stark_store::rollout::EventMsgPayload::Synthetic { .. }
+                    )
+                {
+                    Some(payload)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(synthetics.len(), 2, "{lines:?}");
+        let stark_store::rollout::EventMsgPayload::Synthetic {
+            text,
+            description,
+            metadata,
+        } = synthetics[0]
+        else {
+            unreachable!()
+        };
+        assert_eq!(text, "remember this note");
+        assert_eq!(description.as_deref(), Some("because tests"));
+        assert!(metadata.is_none(), "{metadata:?}");
+        let stark_store::rollout::EventMsgPayload::Synthetic {
+            text,
+            description,
+            metadata,
+        } = synthetics[1]
+        else {
+            unreachable!()
+        };
+        assert_eq!(text, "flat note");
+        assert!(description.is_none(), "{description:?}");
+        assert_eq!(
+            metadata.as_ref().and_then(|meta| meta.get("source")),
+            Some(&json!("goal"))
+        );
+        assert_eq!(
+            metadata.as_ref().and_then(|meta| meta.get("goalID")),
+            Some(&json!("g1"))
+        );
+    }
+
+    #[tokio::test]
+    async fn synthetic_steer_records_synthetic_message_without_event() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let state = TextState {
+            requests: Arc::new(Mutex::new(Vec::new())),
+        };
+        let app = Router::new()
+            .route("/chat/completions", post(mock_text_provider))
+            .with_state(state);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChatStore::open(dir.path()).await.unwrap();
+        store
+            .admit_input(
+                "steer-synthetic-chat",
+                "syn-steer",
+                "synthetic",
+                "steer",
+                "steered note",
+                &json!({"description": "via steer", "metadata": {"origin": "test"}}),
+                None,
+            )
+            .await
+            .unwrap();
+        let provider = Provider::new(ProviderConfig {
+            mode: "deepseek".to_string(),
+            base_url: format!("http://{address}"),
+            api_key: "test".to_string(),
+            model: "mock".to_string(),
+        })
+        .unwrap();
+        let (tx, _rx) = broadcast::channel(256);
+        let mut events = tx.subscribe();
+        let ctx = RunContext {
+            group: None,
+            chat_id: "steer-synthetic-chat".to_string(),
+            workspace_id: "ws-harness".to_string(),
+            workspace: dir.path().to_path_buf(),
+            role: Some("General".to_string()),
+            scope: "general".to_string(),
+            depth: 0,
+            file_access: crate::FileAccess::Write,
+            model: "mock".to_string(),
+            temperature: 0.0,
+            images: Vec::new(),
+            provider,
+            store: store.clone(),
+            questions: Arc::new(QuestionBroker::new()),
+            tx,
+            latest: Arc::new(Mutex::new(None)),
+            steering: Arc::new(Mutex::new(VecDeque::from([RunInput {
+                id: "syn-steer".to_string(),
+                text: "steered note".to_string(),
+            }]))),
+            follow_up: Arc::new(Mutex::new(VecDeque::new())),
+            checkpoint: None,
+            cancel: CancellationToken::new(),
+            config: None,
+            on_job_done: None,
+        };
+        run_agent(ctx, "say done".to_string()).await.unwrap();
+
+        let mut synthetic_events = 0;
+        let mut steer_deliveries = 0;
+        while let Ok(event) = events.try_recv() {
+            if event.event == "session.synthetic" {
+                synthetic_events += 1;
+            }
+            if event.event == "inbox.delivered" && event.data["delivery"] == "steer" {
+                steer_deliveries += 1;
+            }
+        }
+        assert_eq!(synthetic_events, 0);
+        assert_eq!(steer_deliveries, 1);
+
+        let harness = store.harness_root().to_path_buf();
+        let path =
+            stark_store::rollout::find_rollout(&harness, "steer-synthetic-chat").expect("rollout");
+        let lines = stark_store::rollout::read_rollout(&path);
+        assert!(
+            lines.iter().any(|line| matches!(
+                &line.item,
+                stark_store::rollout::RolloutItem::EventMsg {
+                    payload: stark_store::rollout::EventMsgPayload::Synthetic {
+                        text,
+                        description: Some(description),
+                        metadata: Some(metadata),
+                    }
+                } if text == "steered note"
+                    && description == "via steer"
+                    && metadata.get("origin") == Some(&json!("test"))
+            )),
+            "{lines:?}"
+        );
     }
 
     #[tokio::test]

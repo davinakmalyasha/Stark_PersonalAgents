@@ -245,7 +245,9 @@ pub async fn record_instructions_update(
 }
 
 /// Synthetic context discovered mid-run (e.g. instruction files found by
-/// walking up from a file the tools touched). Replays as a user message.
+/// walking up from a file the tools touched). Upstream publishes
+/// `session.synthetic` with `{instruction: {paths}}` metadata for
+/// discovery. Replays as a user message.
 pub async fn record_synthetic(
     store: &stark_store::ChatStore,
     writer: &mut RolloutWriter,
@@ -254,22 +256,36 @@ pub async fn record_synthetic(
     description: &str,
     paths: &[String],
 ) -> u64 {
+    let metadata = instruction_metadata(paths);
+    record_synthetic_message(store, writer, chat_id, text, Some(description), metadata).await
+}
+
+/// Upstream discovery metadata (`{instruction: {paths}}`), absent
+/// when no paths were loaded.
+pub fn instruction_metadata(paths: &[String]) -> Option<Value> {
+    (!paths.is_empty()).then(|| json!({"instruction": {"paths": paths}}))
+}
+
+/// Records an upstream `session.synthetic` message (inbox synthetic
+/// admission delivered into a run).
+pub async fn record_synthetic_message(
+    store: &stark_store::ChatStore,
+    writer: &mut RolloutWriter,
+    chat_id: &str,
+    text: &str,
+    description: Option<&str>,
+    metadata: Option<Value>,
+) -> u64 {
     record(
         store,
         writer,
         chat_id,
-        RolloutItem::ResponseItem {
-            payload: ResponseItemPayload::Message {
-                id: None,
-                role: "system".to_string(),
-                content: Value::String(text.to_string()),
-                provider: None,
-                model: None,
-                stop_reason: None,
+        RolloutItem::EventMsg {
+            payload: EventMsgPayload::Synthetic {
+                text: text.to_string(),
+                description: description.map(str::to_string),
+                metadata,
             },
-            metadata: Some(json!({
-                "synthetic": { "description": description, "paths": paths }
-            })),
         },
     )
     .await

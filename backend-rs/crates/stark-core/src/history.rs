@@ -255,6 +255,28 @@ pub fn entries_from_rollout(lines: &[RolloutLine]) -> Vec<Entry> {
             RolloutItem::EventMsg { payload } => {
                 if let EventMsgPayload::AgentContext { agent_key, .. } = payload {
                     current_agent = Some(agent_key.clone());
+                } else if let EventMsgPayload::Synthetic {
+                    text,
+                    description,
+                    metadata,
+                } = payload
+                {
+                    // Upstream runner/to-llm-message.ts replays a
+                    // synthetic message as a user message.
+                    assistant_open = false;
+                    entries.push(Entry {
+                        id: format!("m{seq}"),
+                        seq,
+                        time_ms,
+                        kind: EntryKind::Synthetic {
+                            text: text.clone(),
+                            description: description.clone().unwrap_or_default(),
+                            paths: metadata
+                                .as_ref()
+                                .map(synthetic_instruction_paths)
+                                .unwrap_or_default(),
+                        },
+                    });
                 } else if let EventMsgPayload::LocationSwitched { directory, .. } = payload
                     && !directory.is_empty()
                 {
@@ -798,6 +820,24 @@ pub fn previous_compaction(entries: &[Entry]) -> Option<&CompactionEntry> {
         .first()
         .and_then(|entry| entry.compaction())
         .filter(|compaction| compaction.status == "completed")
+}
+
+/// Instruction paths carried in a synthetic message's
+/// `metadata.instruction.paths` (upstream discovery synthetics).
+/// Seeds instruction-state claims on replay/resume.
+pub fn synthetic_instruction_paths(metadata: &Value) -> Vec<String> {
+    metadata
+        .get("instruction")
+        .and_then(|instruction| instruction.get("paths"))
+        .and_then(Value::as_array)
+        .map(|paths| {
+            paths
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------

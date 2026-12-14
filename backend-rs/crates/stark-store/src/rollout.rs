@@ -172,6 +172,16 @@ pub enum EventMsgPayload {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         previous_project_id: Option<String>,
     },
+    /// Upstream `session.synthetic`: synthetic text injected into
+    /// the context (inbox synthetic admissions, instruction
+    /// discovery). Replays as a user message.
+    Synthetic {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metadata: Option<Value>,
+    },
     TurnStarted {
         turn_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]

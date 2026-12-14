@@ -535,8 +535,28 @@ active executions an inbox move applied at step boundaries,
 cascades to children, and probes destination configuration);
 Stark has no subpath or sandbox `workspaceID` model (its workspace
 id rides in `projectID`); codemode `session.move` tool calls are
-not yet record-equivalent. Synthetic/skill/shell message types
-and compaction running/failed states remain queued.
+not yet record-equivalent.
+
+Synthetic inputs (`POST /api/session/{id}/synthetic` admissions
+and mid-run instruction-discovery injections) record `synthetic`
+messages (`{type:"synthetic", text, description?, metadata?}`).
+Inbox deliveries do not emit `session.synthetic` (upstream
+reserves it for direct publishes; the message derives from the
+inbox delivery, which emits `inbox.delivered`); discovery
+injections do emit it (`{sessionID, text, description?,
+metadata?}` with `metadata.instruction.paths`). Delivery
+kind/metadata are read back from the durable inbox row (nested
+handler shape or flat internal-producer metadata both preserved),
+so initial/steer/queue deliveries all record synthetically.
+History replay lowers synthetics to user messages (upstream
+`to-llm-message`), preserving discovery paths for
+instruction-state reseeding; arbitrary metadata beyond
+instruction paths is retained in the rollout/projection but not
+in LLM entries. REPL-empty, output-limit-continuation, and
+restart synthetic producers are not yet ported (queued).
+Secondary SQL/session-entry stores still record synthetic
+deliveries with user role (rollout is canonical). Skill/shell
+message types and compaction running/failed states remain queued.
 
 Canonical alias/debug routes: `GET /api/location` (+ `POST
 …/reload`), `GET /api/agent[/{id}]`, `GET /api/model` (repeatable

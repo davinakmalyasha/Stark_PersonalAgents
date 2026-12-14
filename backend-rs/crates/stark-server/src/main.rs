@@ -3536,6 +3536,20 @@ fn rollout_event(line: &stark_store::rollout::RolloutLine) -> (&'static str, Str
                 })
                 .to_string(),
             ),
+            EventMsgPayload::Synthetic {
+                text,
+                description,
+                metadata,
+            } => {
+                let mut data = json!({"text": text});
+                if let Some(description) = description {
+                    data["description"] = json!(description);
+                }
+                if let Some(metadata) = metadata {
+                    data["metadata"] = json!(metadata);
+                }
+                ("session.synthetic", data.to_string())
+            }
             EventMsgPayload::Idle { outcome, error } => (
                 match outcome {
                     stark_store::rollout::IdleOutcome::Succeeded => "session.execution.succeeded",
@@ -3928,7 +3942,13 @@ fn log_values(
 fn durable_event_value(chat_id: &str, line: &stark_store::rollout::RolloutLine) -> Option<Value> {
     let ordinal = line.ordinal?;
     let (event_type, data) = rollout_event(line);
-    let data = serde_json::from_str(&data).unwrap_or(Value::String(data));
+    let mut data = serde_json::from_str(&data).unwrap_or(Value::String(data));
+    // Upstream durable event payloads carry sessionID (Base).
+    if let Some(object) = data.as_object_mut() {
+        object
+            .entry("sessionID".to_string())
+            .or_insert_with(|| json!(chat_id));
+    }
     Some(json!({
         "id": format!("evt_{chat_id}_{ordinal}"),
         "type": event_type,
@@ -7161,6 +7181,30 @@ fn map_rollout_messages(harness_root: &std::path::Path, chat_id: &str) -> Vec<Va
                 last_assistant = None;
             }
             RolloutItem::EventMsg {
+                payload:
+                    stark_store::rollout::EventMsgPayload::Synthetic {
+                        text,
+                        description,
+                        metadata,
+                    },
+            } => {
+                let mut message = json!({
+                    "id": format!("m{ordinal}"),
+                    "sessionID": chat_id,
+                    "type": "synthetic",
+                    "text": text,
+                    "time": {"created": created},
+                });
+                if let Some(description) = description {
+                    message["description"] = json!(description);
+                }
+                if let Some(metadata) = metadata {
+                    message["metadata"] = json!(metadata);
+                }
+                messages.push(message);
+                last_assistant = None;
+            }
+            RolloutItem::EventMsg {
                 payload: stark_store::rollout::EventMsgPayload::Idle { outcome, error },
             } => {
                 // Upstream settleAssistant targets the latest
@@ -7557,7 +7601,7 @@ async fn session_import_handler(
                 .unwrap_or_default()
         };
         match message_type {
-            "user" | "system" | "synthetic" => {
+            "user" | "system" => {
                 let role = if message_type == "user" {
                     "user"
                 } else {
@@ -7697,6 +7741,20 @@ async fn session_import_handler(
                             previous: message
                                 .get("previous")
                                 .map(|previous| session_model_string(Some(previous))),
+                        },
+                    })
+                    .await;
+            }
+            "synthetic" => {
+                let _ = writer
+                    .append(RolloutItem::EventMsg {
+                        payload: stark_store::rollout::EventMsgPayload::Synthetic {
+                            text: text_of(message),
+                            description: message
+                                .get("description")
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
+                            metadata: message.get("metadata").cloned(),
                         },
                     })
                     .await;
@@ -18759,6 +18817,114 @@ mod tests {
             .expect("idle projected");
         assert_eq!(idle["outcome"], "failed");
         assert_eq!(idle["error"]["type"], "provider.transport");
+    }
+
+    #[tokio::test]
+    async fn synthetic_projection_and_history_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = stark_store::rollout::RolloutWriter::open(
+            dir.path(),
+            "ses-synthetic",
+            "ws-harness",
+            dir.path(),
+            "mock",
+        )
+        .await
+        .unwrap();
+        writer
+            .append(stark_store::rollout::RolloutItem::EventMsg {
+                payload: stark_store::rollout::EventMsgPayload::Synthetic {
+                    text: "remember this".to_string(),
+                    description: Some("a note".to_string()),
+                    metadata: Some(
+                        json!({"instruction": {"paths": ["/x/AGENTS.md", "/y/AGENTS.md"]}}),
+                    ),
+                },
+            })
+            .await
+            .unwrap();
+        drop(writer);
+
+        let messages = map_rollout_messages(dir.path(), "ses-synthetic");
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert_eq!(messages[0]["type"], "synthetic");
+        assert_eq!(messages[0]["text"], "remember this");
+        assert_eq!(messages[0]["description"], "a note");
+        assert_eq!(
+            messages[0]["metadata"]["instruction"]["paths"][0],
+            "/x/AGENTS.md"
+        );
+
+        let rollout_path = stark_store::rollout::find_rollout(dir.path(), "ses-synthetic").unwrap();
+        let entries = stark_core::history::entries_from_rollout(
+            &stark_store::rollout::read_rollout(&rollout_path),
+        );
+        assert!(
+            entries.iter().any(|entry| matches!(
+                &entry.kind,
+                stark_core::history::EntryKind::Synthetic { text, description, paths }
+                    if text == "remember this"
+                        && description == "a note"
+                        && paths == &vec!["/x/AGENTS.md".to_string(), "/y/AGENTS.md".to_string()]
+            )),
+            "{entries:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn synthetic_import_preserves_synthetic_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
+        let created = session_create_handler(
+            State(state.clone()),
+            Json(SessionCreateRequest {
+                id: Some("ses-syn-source".to_string()),
+                parent_id: None,
+                title: Some("Synthetic source".to_string()),
+                agent: Some("developer".to_string()),
+                model: None,
+                location: Some(json!({"directory": work.to_string_lossy()})),
+                metadata: None,
+                permissions: None,
+            }),
+        )
+        .await;
+        assert_eq!(created.status(), StatusCode::OK);
+        let exported = session_export_handler(
+            State(state.clone()),
+            Path("ses-syn-source".to_string()),
+            Query(SessionExportQuery::default()),
+        )
+        .await;
+        assert_eq!(exported.status(), StatusCode::OK);
+        let export_body = axum::body::to_bytes(exported.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let mut transfer: Value = serde_json::from_slice(&export_body).unwrap();
+        transfer["data"]["info"]["id"] = json!("ses-syn-imported");
+        transfer["data"]["messages"] = json!([{
+            "id": "msg_syn1",
+            "sessionID": "ses-syn-imported",
+            "type": "synthetic",
+            "text": "imported note",
+            "description": "imported description",
+            "metadata": {"origin": "test"},
+            "time": {"created": 1700000000000i64},
+        }]);
+        let imported =
+            session_import_handler(State(state.clone()), Json(transfer["data"].clone())).await;
+        assert_eq!(imported.status(), StatusCode::OK);
+
+        let messages = map_rollout_messages(&state.harness_root, "ses-syn-imported");
+        let synthetic = messages
+            .iter()
+            .find(|message| message["type"] == "synthetic")
+            .expect("synthetic preserved through import");
+        assert_eq!(synthetic["text"], "imported note");
+        assert_eq!(synthetic["description"], "imported description");
+        assert_eq!(synthetic["metadata"]["origin"], "test");
     }
 
     #[tokio::test]

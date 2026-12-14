@@ -515,6 +515,10 @@ impl ChatStore {
         // `Session.Info.revert`); internal staging blobs live with the
         // checkpoint snapshots.
         migrate::ensure_column(&self.pool, "chats", "revert_json", "TEXT").await?;
+        // Upstream Session.Info mutable fields (session.update).
+        migrate::ensure_column(&self.pool, "chats", "archived_at", "TEXT").await?;
+        migrate::ensure_column(&self.pool, "chats", "metadata_json", "TEXT").await?;
+        migrate::ensure_column(&self.pool, "chats", "permissions_json", "TEXT").await?;
         sqlx::query(
             r#"
             CREATE TABLE IF NOT EXISTS workspace_agent_bindings (
@@ -1775,6 +1779,28 @@ impl ChatStore {
                 {
                     item["lastKind"] = Value::String(kind.to_string());
                 }
+                if let Some(archived) = row
+                    .try_get::<Option<String>, _>("archived_at")
+                    .ok()
+                    .flatten()
+                    .filter(|text| !text.trim().is_empty())
+                {
+                    item["archivedAt"] = Value::String(archived);
+                }
+                for (column, key) in [
+                    ("metadata_json", "metadata"),
+                    ("permissions_json", "permissions"),
+                ] {
+                    if let Some(raw) = row
+                        .try_get::<Option<String>, _>(column)
+                        .ok()
+                        .flatten()
+                        .filter(|text| !text.trim().is_empty())
+                        && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
+                    {
+                        item[key] = parsed;
+                    }
+                }
                 if let Some(message) = preview_from_row(
                     &row,
                     "last_user_id",
@@ -1830,6 +1856,7 @@ impl ChatStore {
             r#"
             SELECT c.id, c.workspace_id, c.workspace_path, c.title, c.model,
                    c.created_at, c.updated_at, c.message_count, c.parent_chat_id,
+                   c.archived_at, c.metadata_json, c.permissions_json,
                    (SELECT m.content FROM messages m WHERE m.chat_id = c.id AND m.role != 'system'
                     AND m.content NOT LIKE '[AGENT RESULT]%' AND m.content NOT LIKE '[GROUP RESULT]%' AND m.content NOT LIKE '[DELEGATION RESULT]%'
                     ORDER BY m.timestamp DESC, m.rowid DESC LIMIT 1) AS last_message,
@@ -2160,7 +2187,7 @@ impl ChatStore {
     pub async fn get_chat(&self, chat_id: &str) -> Result<Option<Value>, StoreError> {
         validate_chat_id(chat_id)?;
         let row = sqlx::query(
-            "SELECT id, workspace_id, workspace_path, title, model, created_at, updated_at, pinned, token_usage_json, parent_chat_id, parent_workspace_id, agent_key, agent_hash, viewed_at, revert_json FROM chats WHERE id = ?",
+            "SELECT id, workspace_id, workspace_path, title, model, created_at, updated_at, pinned, token_usage_json, parent_chat_id, parent_workspace_id, agent_key, agent_hash, viewed_at, revert_json, archived_at, metadata_json, permissions_json FROM chats WHERE id = ?",
         )
         .bind(chat_id)
         .fetch_optional(&self.pool)
@@ -2254,6 +2281,28 @@ impl ChatStore {
             .filter(|hash| !hash.trim().is_empty())
         {
             chat["agentHash"] = Value::String(agent_hash);
+        }
+        if let Some(archived) = row
+            .try_get::<Option<String>, _>("archived_at")
+            .ok()
+            .flatten()
+            .filter(|text| !text.trim().is_empty())
+        {
+            chat["archivedAt"] = Value::String(archived);
+        }
+        for (column, key) in [
+            ("metadata_json", "metadata"),
+            ("permissions_json", "permissions"),
+        ] {
+            if let Some(raw) = row
+                .try_get::<Option<String>, _>(column)
+                .ok()
+                .flatten()
+                .filter(|text| !text.trim().is_empty())
+                && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
+            {
+                chat[key] = parsed;
+            }
         }
         if let Some(revert) = row
             .try_get::<Option<String>, _>("revert_json")
@@ -2598,6 +2647,65 @@ impl ChatStore {
         .bind(&viewed)
         .execute(&self.pool)
         .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Archives (stamps `archived_at`) or restores (clears) a chat.
+    /// Returns whether the state changed (upstream archive/unarchive
+    /// are no-ops when already in the target state).
+    pub async fn set_chat_archived(
+        &self,
+        chat_id: &str,
+        archived: bool,
+    ) -> Result<bool, StoreError> {
+        validate_chat_id(chat_id)?;
+        let stamp: Option<String> = if archived { Some(now_iso()) } else { None };
+        let result = sqlx::query(
+            "UPDATE chats SET archived_at = ?, updated_at = ? WHERE id = ? AND ((? IS NOT NULL AND archived_at IS NULL) OR (? IS NULL AND archived_at IS NOT NULL))",
+        )
+        .bind(&stamp)
+        .bind(now_iso())
+        .bind(chat_id)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Replaces the opaque session metadata document (upstream
+    /// `session.setMetadata`).
+    pub async fn set_chat_metadata(
+        &self,
+        chat_id: &str,
+        metadata: &Value,
+    ) -> Result<bool, StoreError> {
+        validate_chat_id(chat_id)?;
+        let result = sqlx::query("UPDATE chats SET metadata_json = ?, updated_at = ? WHERE id = ?")
+            .bind(metadata.to_string())
+            .bind(now_iso())
+            .bind(chat_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Replaces the session permission ruleset (upstream
+    /// `session.setPermissions`); enforcement rides the permission
+    /// service slice.
+    pub async fn set_chat_permissions(
+        &self,
+        chat_id: &str,
+        permissions: &Value,
+    ) -> Result<bool, StoreError> {
+        validate_chat_id(chat_id)?;
+        let result =
+            sqlx::query("UPDATE chats SET permissions_json = ?, updated_at = ? WHERE id = ?")
+                .bind(permissions.to_string())
+                .bind(now_iso())
+                .bind(chat_id)
+                .execute(&self.pool)
+                .await?;
         Ok(result.rows_affected() > 0)
     }
 

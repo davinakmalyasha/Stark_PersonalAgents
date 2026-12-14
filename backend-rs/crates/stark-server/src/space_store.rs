@@ -109,6 +109,18 @@ impl SpaceStore {
         )
     }
 
+    /// Sends an event to one attached stream (chat-keyed SSE viewers
+    /// and global-feed space extensions), if attached.
+    pub fn emit(&self, stream_id: &str, event: ServerEvent) -> bool {
+        let Ok(streams) = self.streams.lock() else {
+            return false;
+        };
+        match streams.get(stream_id) {
+            Some(attached) => attached.tx.send(event).is_ok(),
+            None => false,
+        }
+    }
+
     fn detach(&self, id: &str) {
         if let Ok(mut streams) = self.streams.lock() {
             streams.remove(id);

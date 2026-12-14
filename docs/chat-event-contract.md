@@ -198,9 +198,22 @@ Model context follows upstream OpenCode (`session/context.ts`,
   Durable context is instructions + skills + compaction checkpoints, as
   upstream core; upstream's `home_memory` is a flagged internal plugin,
   ported as a compiled built-in (see Internal plugins).
-- Divergences: `references`/`machines` have no Stark counterpart and read
-  `Removed` through empty sources preserving upstream keys/removal
-  narration; discovery has no file watcher
+- Project references (`core/reference-guidance`): config documents'
+  `references` record resolves low→high (string shorthand entries are
+  local when they start `.`/`/`/`~`, objects with `path` are local,
+  others are git remotes; invalid aliases skipped). Local paths resolve
+  against their document's directory (`~/` against home); git sources
+  parse upstream-style (github shorthand, scp-like, URLs) into
+  `.deep_agents/repos/<host>/<segments>[@branch]` cache paths
+  (unparseable files/invalid branches drop out) and materialize by
+  clone/fetch+reset on a detached thread with a 24h marker throttle.
+  Described references render as the upstream `<available_references>`
+  block (sorted by name) with list-update narration for
+  added/changed/removed; hidden references still list via
+  `GET /api/reference` (public source shape). Stark's home-memory
+  guidance moved to its own `core/home-memory` key.
+- Divergences: `machines` has no Stark counterpart beyond its assembled
+  source; discovery has no file watcher
   (files are re-read per selection, so edits land on the next step) and the
   global file is the harness `.deep_agents` dir instead of the user config
   dir; the default
@@ -236,10 +249,13 @@ Compaction follows upstream `session/compaction.ts`:
   upstream quiet-compaction row: "Compacting" → "Compacted" (expandable
   summary, `{{input}} in · {{output}} out`), failures name cancelled /
   interrupted / failed with an error card.
-- Divergences: no compaction hooks or compaction-agent model override,
-  native provider compaction unsupported (boundary handling ported). The
-  epoch advance rebaselines every instruction source, `core/codemode`
-  included, exactly like upstream instruction state.
+- Divergences: no compaction-agent model override (the session model
+  writes the summary), native provider compaction unsupported (boundary
+  handling ported). The epoch advance rebaselines every instruction
+  source, `core/codemode` included, exactly like upstream instruction
+  state. Context hooks do run on compaction requests: the goal
+  reminder splice reaches the summary call (and background precompute)
+  exactly as on regular requests.
 
 ## Context usage
 
@@ -361,6 +377,20 @@ Mirrors upstream `codemode/*` (tool/catalog/instructions/job/fetch/bun):
   (5 min subagent). Suspended REPL cells resume via
   `experimental.resume`.
 
+Formatter-on-write (upstream `Formatter.file` via FileWrite/patch):
+the `edit` tool and `apply_patch` run the first matching enabled
+formatter after committing (edit diffs the formatted result; patch
+metadata describes pre-format writes). Builtins port upstream's
+26 formatters (executable resolution, prettier/oxfmt/biome npm-bin
+and config-file gating, ruff/air/uv/clang/pint enable rules) and
+activate only when a config document sets `formatter` (bool resets,
+objects merge low→high with per-name disabled/command/extensions/
+environment overrides), exactly like upstream's config plugin.
+Divergences: npm bins resolve via `node_modules/.bin` ancestors +
+PATH (no bun runtime), codemode-worker file writes are not formatted
+(they bypass the tool layer, as upstream's codemode fs does), and
+spawn runs synchronously off a blocking task.
+
 Divergences: `llm()` model overrides ride the run's configured provider
 (parsed, not honored per call); foreground scripts interrupted by a
 restart resume as background results instead of settling the original
@@ -422,6 +452,56 @@ session shell creation with background-result delivery, background
 (flags the session's running shell/codemode jobs; foreground waits
 detach into background observation), and instruction entries over the
 durable `instruction_entry` store (256 KiB cap, 413 on overflow).
+
+`PATCH /api/session/{id}` (upstream `session.update`) applies
+title/metadata/permissions/archived in upstream order: non-empty
+title renames (`session.renamed`; empty regenerates — Stark derives
+from the first user message instead of upstream's LLM title service),
+metadata replaces wholesale (`session.metadata.updated`), permissions
+validate as `{action,resource,effect}` rules and replace
+(`session.permissions`; enforcement rides the permission-service
+slice, storage/exposure are live), archived stamps/clears
+`time.archived` with `session.archived`/`session.unarchived` only on
+state change. Session list honors `archived=true|false` filtering.
+Events emit on the chat stream, the idle space stream, and (via the
+run tap or directly when idle) the global feed.
+
+Canonical alias/debug routes: `GET /api/location` (+ `POST
+…/reload`), `GET /api/agent[/{id}]`, `GET /api/model` (repeatable
+`types`, default chat) and `/api/model/default`,
+`GET /api/provider/{id}` (list keeps Stark's divergent UI payload),
+`GET /api/config` (bare document entries), `PATCH
+/api/experimental/config` (shell/agents/experimental patch into the
+global document + reload), `GET /api/config/shell`, `GET
+/api/experimental/flag` (resolved registry map), `GET /api/command`
+(builtins + templates + MCP prompts), `GET /api/skill` +
+`GET /api/experimental/skill/{id}/file/*` (confined reads),
+`GET /api/info` (bare ServerInfo; `persistentPty: true`),
+`POST /api/pair` + `GET /auth/connect/{code}` (5-minute single-use
+codes; session token minted only with an env server password,
+browser redirect+cookie otherwise upstream-shaped; managed-policy
+`experimental.server.pair` deny honored from document policies),
+`POST /api/debug/heap-dump` (JSON memory dump — no JS heap in Rust;
+only `rss` is real), `GET/DELETE /api/debug/location` (registry
+workspaces; evict reloads config + drops the agent cache), and
+`GET /api/experimental/migration/v1` (always `completed` — Stark's
+store is native). Stark's `{data}` envelope replaces upstream
+`Location.response` throughout.
+
+Canonical filesystem (`/api/fs/*`, `/api/experimental/fs/*`):
+`read` serves confined files with upstream `serveFile` semantics
+(weak ETag `W/"<size-hex>-<mtime-hex>"`, Last-Modified, conditional
+304s, single-range 206/416 with If-Range, download headers with CSP
+sandbox); `list` returns direct children relative to the location
+(dirs first, trailing `/`); `find` fuzzy-ranks recursive entries
+(subsequence scorer instead of upstream's fuzzysort index);
+`write` takes the raw body to an absolute or location-relative path
+(created parents, unconfined) and returns the absolute path;
+`watch`/`unwatch` register files with the FileWatch service (24h
+TTL, 5m sweep, 256/location soonest-expiry eviction) publishing
+`filesystem.changed {file,event}` on the global feed. Stark
+locations are always local, so remote-environment unavailable
+paths don't apply.
 
 Session diff/revert (upstream `session.diff`, `session.revert.*`):
 `GET /api/session/{id}/diff?from&to&context` returns structured

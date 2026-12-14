@@ -44,11 +44,13 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
+mod aliases;
 mod client_mcp;
 mod cloud;
 mod data_transfer;
 mod durable_agents;
 mod event_feed;
+mod fs_routes;
 mod group_runner;
 mod harness_lock;
 mod inbox_loop;
@@ -942,7 +944,9 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/session/active", get(session_active_handler))
         .route(
             "/api/session/{session_id}",
-            get(session_get_handler).delete(session_remove_handler),
+            get(session_get_handler)
+                .delete(session_remove_handler)
+                .patch(session_update_handler),
         )
         .route("/api/session/{session_id}/fork", post(session_fork_handler))
         .route(
@@ -966,6 +970,60 @@ async fn main() -> anyhow::Result<()> {
             post(revert_commit_handler),
         )
         .route("/api/event", get(event_feed::event_subscribe_handler))
+        .route("/api/location", get(aliases::location_get_handler))
+        .route(
+            "/api/location/reload",
+            post(aliases::location_reload_handler),
+        )
+        .route("/api/agent", get(aliases::agent_list_handler))
+        .route("/api/agent/{agent_id}", get(aliases::agent_get_handler))
+        .route("/api/model", get(aliases::model_list_handler))
+        .route("/api/model/default", get(aliases::model_default_handler))
+        .route(
+            "/api/provider/{provider_id}",
+            get(aliases::provider_get_handler),
+        )
+        .route("/api/config", get(aliases::config_get_handler))
+        .route("/api/config/shell", get(aliases::config_shells_handler))
+        .route(
+            "/api/experimental/config",
+            axum::routing::patch(aliases::config_update_handler),
+        )
+        .route("/api/experimental/flag", get(aliases::flag_get_handler))
+        .route("/api/command", get(aliases::command_list_handler))
+        .route("/api/skill", get(aliases::skill_list_handler))
+        .route(
+            "/api/experimental/skill/{skill_id}/file/{*file}",
+            get(aliases::skill_file_handler),
+        )
+        .route("/api/info", get(aliases::server_info_handler))
+        .route("/api/reference", get(aliases::reference_list_handler))
+        .route("/api/fs/read/{*path}", get(fs_routes::fs_read_handler))
+        .route("/api/fs/list", get(fs_routes::fs_list_handler))
+        .route("/api/fs/find", get(fs_routes::fs_find_handler))
+        .route(
+            "/api/experimental/fs/write",
+            post(fs_routes::fs_write_handler)
+                .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .route(
+            "/api/experimental/fs/watch",
+            post(fs_routes::fs_watch_handler).delete(fs_routes::fs_unwatch_handler),
+        )
+        .route(
+            "/api/debug/heap-dump",
+            post(aliases::debug_heap_dump_handler),
+        )
+        .route(
+            "/api/debug/location",
+            get(aliases::debug_location_list_handler).delete(aliases::debug_location_evict_handler),
+        )
+        .route(
+            "/api/experimental/migration/v1",
+            get(aliases::migration_v1_status_handler),
+        )
+        .route("/api/pair", post(aliases::server_pair_handler))
+        .route("/auth/connect/{code}", get(aliases::server_connect_handler))
         .route("/api/session/{session_id}/diff", get(session_diff_handler))
         .route(
             "/api/session/{session_id}/prompt",
@@ -1683,6 +1741,7 @@ async fn main() -> anyhow::Result<()> {
         scheduler_state,
         shutdown.clone(),
     )));
+    fs_routes::init_file_watch(state.event_feed.clone());
     // Global event feed relay: RunManager tap -> EventFeed publish.
     {
         let feed = state.event_feed.clone();
@@ -5893,6 +5952,18 @@ fn session_info(
     if let Some(viewed) = field("viewedAt", "viewed_at") {
         info["time"]["viewed"] = json!(session_ms(viewed));
     }
+    if let Some(archived) = field("archivedAt", "archived_at")
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+    {
+        info["time"]["archived"] = json!(session_ms(&Value::String(archived.to_string())));
+    }
+    if let Some(metadata) = field("metadata", "metadata_json") {
+        info["metadata"] = metadata.clone();
+    }
+    if let Some(permissions) = field("permissions", "permissions_json") {
+        info["permissions"] = permissions.clone();
+    }
     if let Some(title) = row
         .get("title")
         .and_then(Value::as_str)
@@ -6039,9 +6110,24 @@ async fn session_list_handler(
         };
 
     let mut rows = state.store.all_chats().await;
-    if query.archived.as_deref() == Some("true") {
-        // Stark chats have no archived state yet.
-        rows.retain(|_| false);
+    match query.archived.as_deref() {
+        Some("true") => {
+            rows.retain(|row| {
+                row.get("archivedAt")
+                    .or_else(|| row.get("archived_at"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| !text.is_empty())
+            });
+        }
+        Some("false") => {
+            rows.retain(|row| {
+                row.get("archivedAt")
+                    .or_else(|| row.get("archived_at"))
+                    .and_then(Value::as_str)
+                    .is_none_or(|text| text.is_empty())
+            });
+        }
+        _ => {}
     }
     // all_chats rows are camelCase (workspaceId/workspacePath/
     // parentChatId/createdAt); accept snake_case too for safety.
@@ -6445,6 +6531,153 @@ async fn session_diff_handler(
         .into_response(),
         Err(error) => revert_error_response(error),
     }
+}
+
+/// Emits a session lifecycle event to every live surface: the run
+/// broadcast (relayed into the global feed), the chat-keyed space
+/// stream (idle SSE viewers), and — when no run is live to relay
+/// it — the global feed directly.
+fn emit_session_event(state: &ServerState, chat_id: &str, event: ServerEvent) {
+    if !state.runs.emit(chat_id, event.clone()) {
+        state.event_feed.publish(&event);
+    }
+    state.spaces.emit(chat_id, event);
+}
+
+/// `PATCH /api/session/:id` (upstream `session.update`): title
+/// (empty string regenerates — Stark derives from the first user
+/// message instead of upstream's LLM title service), metadata,
+/// permissions, archived; each applied in upstream order with its
+/// durable event emitted on the chat stream.
+async fn session_update_handler(
+    State(state): State<ServerState>,
+    Path(session_id): Path<String>,
+    Json(request): Json<Value>,
+) -> Response {
+    let row = match session_row(&state, &session_id).await {
+        Ok(row) => row,
+        Err(response) => return response.into_response(),
+    };
+    if let Some(title_value) = request.get("title") {
+        let Some(title) = title_value.as_str() else {
+            return bad_request("title must be a string".to_string()).into_response();
+        };
+        let title = if title.is_empty() {
+            // DIVERGES FROM vendor/opencode (handlers/session.ts):
+            // empty title regenerates via the LLM title service
+            // upstream; Stark derives from the first user message.
+            row.get("messages")
+                .and_then(Value::as_array)
+                .and_then(|messages| {
+                    messages.iter().find_map(|message| {
+                        (message["role"] == "user")
+                            .then(|| message["content"].as_str().unwrap_or_default().to_string())
+                    })
+                })
+                .map(|content| {
+                    let first: String = content
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .chars()
+                        .take(80)
+                        .collect();
+                    let first = first.trim().to_string();
+                    if first.is_empty() {
+                        "Untitled".to_string()
+                    } else {
+                        first
+                    }
+                })
+                .unwrap_or_else(|| "Untitled".to_string())
+        } else {
+            title.to_string()
+        };
+        if let Err(error) = state.store.update_chat_title(&session_id, &title).await {
+            return bad_request(error.to_string()).into_response();
+        }
+        emit_session_event(
+            &state,
+            &session_id,
+            ServerEvent::new(
+                "session.renamed",
+                json!({"sessionID": session_id, "title": title}),
+            ),
+        );
+    }
+    if let Some(metadata) = request.get("metadata") {
+        if !metadata.is_object() {
+            return bad_request("metadata must be an object".to_string()).into_response();
+        }
+        if let Err(error) = state.store.set_chat_metadata(&session_id, metadata).await {
+            return bad_request(error.to_string()).into_response();
+        }
+        emit_session_event(
+            &state,
+            &session_id,
+            ServerEvent::new(
+                "session.metadata.updated",
+                json!({"sessionID": session_id, "metadata": metadata}),
+            ),
+        );
+    }
+    if let Some(permissions) = request.get("permissions") {
+        let valid = permissions.as_array().is_some_and(|rules| {
+            rules.iter().all(|rule| {
+                rule.get("action").and_then(Value::as_str).is_some()
+                    && rule.get("resource").and_then(Value::as_str).is_some()
+                    && matches!(
+                        rule.get("effect").and_then(Value::as_str),
+                        Some("allow" | "deny" | "ask")
+                    )
+            })
+        });
+        if !valid {
+            return bad_request(
+                "permissions must be an array of {action, resource, effect} rules".to_string(),
+            )
+            .into_response();
+        }
+        if let Err(error) = state
+            .store
+            .set_chat_permissions(&session_id, permissions)
+            .await
+        {
+            return bad_request(error.to_string()).into_response();
+        }
+        emit_session_event(
+            &state,
+            &session_id,
+            ServerEvent::new(
+                "session.permissions",
+                json!({"sessionID": session_id, "permissions": permissions}),
+            ),
+        );
+    }
+    if let Some(archived) = request.get("archived") {
+        let Some(archived) = archived.as_bool() else {
+            return bad_request("archived must be a boolean".to_string()).into_response();
+        };
+        match state.store.set_chat_archived(&session_id, archived).await {
+            Ok(true) => {
+                emit_session_event(
+                    &state,
+                    &session_id,
+                    ServerEvent::new(
+                        if archived {
+                            "session.archived"
+                        } else {
+                            "session.unarchived"
+                        },
+                        json!({"sessionID": session_id}),
+                    ),
+                );
+            }
+            Ok(false) => {}
+            Err(error) => return bad_request(error.to_string()).into_response(),
+        }
+    }
+    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn session_remove_handler(
@@ -17482,7 +17715,7 @@ mod tests {
         let added = machines::machine_add_handler(
             State(state.clone()),
             Json(json!({
-                "name": "gpu",
+                "name": "gpu-rt",
                 "reach": [{"type": "url", "url": "https://relay.example:4000"}],
             })),
         )
@@ -17492,7 +17725,7 @@ mod tests {
             .await
             .unwrap();
         let value: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(value["data"]["name"], "gpu");
+        assert_eq!(value["data"]["name"], "gpu-rt");
         assert!(value["data"]["join"].as_str().unwrap().len() >= 32);
         assert!(value["data"]["expires"].as_i64().unwrap() > 0);
 
@@ -17584,14 +17817,15 @@ mod tests {
         assert_eq!(value["data"][0]["type"], "file");
 
         let mut gpu_query = std::collections::HashMap::new();
-        gpu_query.insert("path".to_string(), "gpu:/work/a.png".to_string());
+        gpu_query.insert("path".to_string(), "gpu-rt:/work/a.png".to_string());
         let offline =
             machines::machine_file_list_handler(State(state.clone()), Query(gpu_query)).await;
         assert_eq!(offline.status(), StatusCode::SERVICE_UNAVAILABLE);
 
         // Remove machine.
         let removed =
-            machines::machine_remove_handler(State(state.clone()), Path("gpu".to_string())).await;
+            machines::machine_remove_handler(State(state.clone()), Path("gpu-rt".to_string()))
+                .await;
         assert_eq!(removed.status(), StatusCode::NO_CONTENT);
     }
 
@@ -18279,7 +18513,18 @@ mod tests {
             .collect();
         // Dev channel: full_codemode defaults on, so every program tool
         // (read included) leaves the direct surface; execute is the door.
-        assert_eq!(tools, vec!["execute".to_string()], "{tools:?}");
+        assert_eq!(
+            tools,
+            vec![
+                "execute".to_string(),
+                "machine_list".to_string(),
+                "machine_copy".to_string(),
+                "machine_move".to_string(),
+                "cd".to_string(),
+                "websearch".to_string()
+            ],
+            "{tools:?}"
+        );
         let system = body["messages"][0]["content"].as_str().unwrap_or("");
         assert!(system.contains("# Code Mode"), "{system}");
         // Pinned read listing is inline; unpinned files_changed is named
@@ -18828,7 +19073,18 @@ mod tests {
                         .map(str::to_string)
                 })
                 .collect();
-            assert_eq!(tools, vec!["read", "grep"]);
+            assert_eq!(
+                tools,
+                vec![
+                    "read",
+                    "grep",
+                    "machine_list",
+                    "machine_copy",
+                    "machine_move",
+                    "cd",
+                    "websearch"
+                ]
+            );
         }
 
         // Follow-up with no explicit agent must keep the persisted custom
@@ -18874,7 +19130,18 @@ mod tests {
                         .map(str::to_string)
                 })
                 .collect();
-            assert_eq!(tools, vec!["read", "grep"]);
+            assert_eq!(
+                tools,
+                vec![
+                    "read",
+                    "grep",
+                    "machine_list",
+                    "machine_copy",
+                    "machine_move",
+                    "cd",
+                    "websearch"
+                ]
+            );
         }
 
         // Deleting the agent makes the persisted chat fail explicitly instead

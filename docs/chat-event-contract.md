@@ -485,10 +485,41 @@ unlocked append (tail repair + raw ordinal scan; the locked writer
 rescan-skips past it, so ordinals never collide) and still precedes
 the chats-row update (inline divergence marker in
 `record_rollout_event_msg`). Session import preserves
-`agent-switched`/`model-switched` records. `location-switched` and
-`idle` records are not yet recorded (queued with the remaining
-message-projection slice: synthetic/skill/shell types and
-compaction states).
+`agent-switched`/`model-switched` records.
+
+Execution lifecycle: the run wrapper emits
+`session.execution.started` before the turn and exactly one
+terminal event on every exit (including pre-turn store failures
+after `started`) — `session.execution.succeeded`,
+`session.execution.failed` (`{sessionID, error}` in upstream
+`SessionError` shape `{type,message,status?,response?,retryAfterMs?}`,
+type mapped from Stark's typed provider errors to upstream's
+`provider.*` taxonomy; trace-only `RunError::Message` failures
+fall back to type `unknown`), or
+`session.execution.interrupted` (`reason: "user"`; interrupts win
+over failures). The deprecated `session.idle` event is never
+emitted (upstream has no publisher for it). Every exit also
+records one durable `idle` rollout message
+(`outcome: succeeded|failed|interrupted`, structured `error` on
+failure with status/body/retry preserved) after the turn's
+terminal record whenever a rollout exists; the projection settles
+the latest incomplete assistant at the idle timestamp
+(`time.completed`, plus `finish:"error"` and `error` on
+failed/interrupted outcomes). Execution events are lifecycle
+events on the chat streams and face the global feed via the run
+tap; child-run execution events currently have no live relay
+(pre-existing channel design — durable records exist).
+Divergence (inline marker in `run_agent_timed`): upstream records
+no idle for shutdown interruptions (claim preserved for resume)
+and emits only `user|shutdown` reasons from its coordinator;
+Stark's cancel token carries no reason, so shutdown cancels also
+record an interrupted idle with reason `"user"`, settle the
+assistant, and pause goals. `started` is per run invocation
+(upstream: per busy period — Stark's last-step exit does not
+coalesce queued follow-ups into the same execution).
+`location-switched` records are not yet recorded (queued with
+the remaining message-projection slice: synthetic/skill/shell
+types and compaction states).
 
 Canonical alias/debug routes: `GET /api/location` (+ `POST
 …/reload`), `GET /api/agent[/{id}]`, `GET /api/model` (repeatable

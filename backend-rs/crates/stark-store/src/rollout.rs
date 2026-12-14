@@ -151,6 +151,14 @@ pub enum EventMsgPayload {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         previous: Option<String>,
     },
+    /// Upstream execution terminal marker, projected as an `idle`
+    /// message: written once per execution drain, after the turn's
+    /// terminal record. Model-invisible on replay.
+    Idle {
+        outcome: IdleOutcome,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<Box<CompactionErrorPayload>>,
+    },
     TurnStarted {
         turn_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -210,7 +218,7 @@ pub struct CompactedPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<CompactionErrorPayload>,
+    pub error: Option<Box<CompactionErrorPayload>>,
     /// Lists captured at publish time: `subagents`, `background`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Value>,
@@ -228,11 +236,55 @@ fn default_compaction_reason() -> String {
     "auto".to_string()
 }
 
+/// Execution terminal outcome (upstream `Idle.outcome` literals).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum IdleOutcome {
+    Succeeded,
+    Failed,
+    Interrupted,
+}
+
+impl IdleOutcome {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Interrupted => "interrupted",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CompactionErrorPayload {
     #[serde(rename = "type")]
     pub ty: String,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_body: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
+}
+
+/// Upstream `SessionError` wire shape (`{type, message, status?,
+/// response{body}?, retryAfterMs?}`) for a stored error payload.
+pub fn session_error_value(error: &CompactionErrorPayload) -> serde_json::Value {
+    let mut value = serde_json::json!({
+        "type": error.ty,
+        "message": error.message,
+    });
+    if let Some(status) = error.status {
+        value["status"] = serde_json::json!(status);
+    }
+    if let Some(body) = &error.response_body {
+        value["response"] = serde_json::json!({"body": body});
+    }
+    if let Some(retry_after_ms) = error.retry_after_ms {
+        value["retryAfterMs"] = serde_json::json!(retry_after_ms);
+    }
+    value
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

@@ -3309,10 +3309,165 @@ pub fn run_agent(
 async fn run_agent_timed(ctx: RunContext, prompt: String) -> Result<(), RunError> {
     let mut timing = turn_timing::TurnTiming::new();
     let tx = ctx.tx.clone();
+    let chat_id = ctx.chat_id.clone();
+    let cancelled = ctx.cancel.clone();
+    let store = ctx.store.clone();
+    let workspace_id = ctx.workspace_id.clone();
+    let workspace = ctx.workspace.clone();
+    let model = ctx.model.clone();
+    ctx.emit("session.execution.started", json!({"sessionID": chat_id}));
     let result = run_agent_inner(ctx, prompt, &mut timing).await;
+    // DIVERGES FROM vendor/opencode (packages/core/src/session/execution.ts):
+    // upstream settles every fiber exit uninterruptibly (started hook
+    // first) and records NO idle for shutdown interruptions — the
+    // claim is preserved for resume and the projector skips the
+    // summary update (projector.ts). Stark's cancel token carries no
+    // reason, so every cancel (user or shutdown) classifies here as
+    // interrupted{reason:"user"} WITH a durable idle (settling the
+    // assistant and breaking the upstream turn group), and Stark
+    // also pauses goals in finish_aborted on shutdown where upstream
+    // only pauses on user interrupts. Interrupts win over failures
+    // (upstream settlement mapping); the durable idle is appended
+    // through a reopened writer only when a rollout already exists,
+    // so pre-turn failures before any trace stay record-free.
+    let (outcome, error) = if cancelled.is_cancelled() {
+        (stark_store::rollout::IdleOutcome::Interrupted, None)
+    } else if result.is_ok() {
+        (stark_store::rollout::IdleOutcome::Succeeded, None)
+    } else {
+        (
+            stark_store::rollout::IdleOutcome::Failed,
+            Some(idle_error_for(result.as_ref().unwrap_err())),
+        )
+    };
+    if stark_store::rollout::find_rollout(store.harness_root(), &chat_id).is_some()
+        && let Ok(mut writer) = stark_store::rollout::RolloutWriter::open(
+            store.harness_root(),
+            &chat_id,
+            &workspace_id,
+            &workspace,
+            &model,
+        )
+        .await
+    {
+        rollout_trace::record_idle(&store, &mut writer, &chat_id, outcome, error.clone()).await;
+    }
+    match outcome {
+        stark_store::rollout::IdleOutcome::Succeeded => {
+            let _ = tx.send(ServerEvent::new(
+                "session.execution.succeeded",
+                json!({"sessionID": chat_id}),
+            ));
+        }
+        stark_store::rollout::IdleOutcome::Failed => {
+            let error = error.expect("failed outcome carries an error");
+            let _ = tx.send(ServerEvent::new(
+                "session.execution.failed",
+                json!({
+                    "sessionID": chat_id,
+                    "error": stark_store::rollout::session_error_value(&error),
+                }),
+            ));
+        }
+        stark_store::rollout::IdleOutcome::Interrupted => {
+            let _ = tx.send(ServerEvent::new(
+                "session.execution.interrupted",
+                json!({"sessionID": chat_id, "reason": "user"}),
+            ));
+        }
+    }
     let report = timing.complete();
     let _ = tx.send(ServerEvent::new("delta", Delta::status(report.as_json())));
     result
+}
+
+/// Maps a terminal run error to upstream's `SessionError` taxonomy
+/// (core/src/session/to-session-error.ts), preserving HTTP
+/// status/body/retry advice where Stark's provider captured them.
+/// Stark-specific failure codes recorded by the trace paths (e.g.
+/// timeouts surfaced as `RunError::Message`) fall back to `unknown`,
+/// upstream's catch-all type.
+fn idle_error_for(error: &RunError) -> stark_store::rollout::CompactionErrorPayload {
+    use stark_providers::ProviderError;
+    fn payload(
+        ty: &str,
+        message: String,
+        status: Option<u16>,
+        response_body: Option<String>,
+        retry_after_ms: Option<u64>,
+    ) -> stark_store::rollout::CompactionErrorPayload {
+        stark_store::rollout::CompactionErrorPayload {
+            ty: ty.to_string(),
+            message,
+            status,
+            response_body,
+            retry_after_ms,
+        }
+    }
+    match error {
+        RunError::Provider(ProviderError::MissingApiKey) => {
+            payload("provider.auth", error.to_string(), None, None, None)
+        }
+        RunError::Provider(ProviderError::HttpStatus {
+            status,
+            body,
+            retry_after,
+        }) => {
+            let ty = match status {
+                429 => "provider.rate-limit",
+                401 | 403 => "provider.auth",
+                404 => "provider.no-route",
+                408 => "provider.transport",
+                400 | 409 | 413 | 422 => "provider.invalid-request",
+                500..=599 => "provider.internal",
+                _ => "provider.invalid-request",
+            };
+            payload(
+                ty,
+                error.to_string(),
+                Some(*status),
+                (!body.is_empty()).then(|| body.clone()),
+                retry_after.map(|retry| retry.remaining().as_millis() as u64),
+            )
+        }
+        RunError::Provider(ProviderError::UsageLimit(_)) => {
+            payload("provider.quota", error.to_string(), None, None, None)
+        }
+        RunError::Provider(ProviderError::Request(_)) => {
+            payload("provider.transport", error.to_string(), None, None, None)
+        }
+        RunError::Provider(ProviderError::Transport(_)) => {
+            payload("provider.transport", error.to_string(), None, None, None)
+        }
+        RunError::Provider(ProviderError::Stream {
+            message,
+            retry_after,
+        }) => payload(
+            "provider.transport",
+            message.clone(),
+            None,
+            None,
+            retry_after.map(|retry| retry.remaining().as_millis() as u64),
+        ),
+        RunError::Provider(ProviderError::ContentFilter(_)) => payload(
+            "provider.content-filter",
+            error.to_string(),
+            None,
+            None,
+            None,
+        ),
+        RunError::Provider(ProviderError::Json(_)) => payload(
+            "provider.invalid-output",
+            error.to_string(),
+            None,
+            None,
+            None,
+        ),
+        RunError::Store(store_error) => {
+            payload("unknown", store_error.to_string(), None, None, None)
+        }
+        RunError::Message(message) => payload("unknown", message.clone(), None, None, None),
+    }
 }
 
 /// Tools that may run inside a parallel batch. Same-path calls are grouped and
@@ -3862,10 +4017,13 @@ async fn publish_compaction_failed(
         reasoning_tokens: has_spend.then_some(spent.reasoning),
         cache_read_tokens: has_spend.then_some(spent.cache_read),
         cache_write_tokens: has_spend.then_some(spent.cache_write),
-        error: Some(stark_store::rollout::CompactionErrorPayload {
+        error: Some(Box::new(stark_store::rollout::CompactionErrorPayload {
             ty: failure.ty.clone(),
             message: failure.message.clone(),
-        }),
+            status: None,
+            response_body: None,
+            retry_after_ms: None,
+        })),
         metadata: None,
         native: None,
     };
@@ -5286,6 +5444,269 @@ return await tools.read({ file_path: "a.txt" })"#;
         assert_eq!(
             final_state.outputs["agent_report"].as_str().unwrap(),
             "Now I'll build the page."
+        );
+    }
+
+    #[tokio::test]
+    async fn successful_turn_records_idle_and_execution_events() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let state = TextState {
+            requests: Arc::new(Mutex::new(Vec::new())),
+        };
+        let app = Router::new()
+            .route("/chat/completions", post(mock_text_provider))
+            .with_state(state);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChatStore::open(dir.path()).await.unwrap();
+        let provider = Provider::new(ProviderConfig {
+            mode: "deepseek".to_string(),
+            base_url: format!("http://{address}"),
+            api_key: "test".to_string(),
+            model: "mock".to_string(),
+        })
+        .unwrap();
+        let (tx, _rx) = broadcast::channel(256);
+        let mut events = tx.subscribe();
+        let latest = Arc::new(Mutex::new(None));
+        let ctx = RunContext {
+            group: None,
+            chat_id: "idle-chat".to_string(),
+            workspace_id: "ws-harness".to_string(),
+            workspace: dir.path().to_path_buf(),
+            role: Some("General".to_string()),
+            scope: "general".to_string(),
+            depth: 0,
+            file_access: crate::FileAccess::Write,
+            model: "mock".to_string(),
+            temperature: 0.0,
+            images: Vec::new(),
+            provider,
+            store: store.clone(),
+            questions: Arc::new(QuestionBroker::new()),
+            tx,
+            latest: latest.clone(),
+            steering: Arc::new(Mutex::new(VecDeque::new())),
+            follow_up: Arc::new(Mutex::new(VecDeque::new())),
+            checkpoint: None,
+            cancel: CancellationToken::new(),
+            config: None,
+            on_job_done: None,
+        };
+        run_agent(ctx, "say done".to_string()).await.unwrap();
+
+        let mut collected = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            collected.push(event);
+        }
+        let event_types: Vec<&str> = collected.iter().map(|event| event.event.as_str()).collect();
+        let started_at = event_types
+            .iter()
+            .position(|kind| *kind == "session.execution.started")
+            .expect("started emitted");
+        let succeeded_at: Vec<usize> = event_types
+            .iter()
+            .enumerate()
+            .filter_map(|(index, kind)| (*kind == "session.execution.succeeded").then_some(index))
+            .collect();
+        assert_eq!(succeeded_at.len(), 1, "{event_types:?}");
+        assert!(started_at < succeeded_at[0], "{event_types:?}");
+        // Upstream has no session.idle publisher; Stark emits none.
+        assert!(!event_types.contains(&"session.idle"), "{event_types:?}");
+        for event in &collected {
+            if event.event.starts_with("session.execution.") {
+                assert_eq!(event.data["sessionID"], "idle-chat", "{event:?}");
+            }
+        }
+
+        let harness = store.harness_root().to_path_buf();
+        let path =
+            stark_store::rollout::find_rollout(&harness, "idle-chat").expect("rollout exists");
+        let lines = stark_store::rollout::read_rollout(&path);
+        let idle: Vec<&stark_store::rollout::EventMsgPayload> = lines
+            .iter()
+            .filter_map(|line| {
+                if let stark_store::rollout::RolloutItem::EventMsg { payload } = &line.item
+                    && matches!(payload, stark_store::rollout::EventMsgPayload::Idle { .. })
+                {
+                    Some(payload)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(idle.len(), 1, "{lines:?}");
+        let stark_store::rollout::EventMsgPayload::Idle { outcome, error } = idle[0] else {
+            unreachable!()
+        };
+        assert_eq!(*outcome, stark_store::rollout::IdleOutcome::Succeeded);
+        assert!(error.is_none());
+    }
+
+    #[tokio::test]
+    async fn failed_turn_records_failed_idle_and_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChatStore::open(dir.path()).await.unwrap();
+        let provider = Provider::new(ProviderConfig {
+            mode: "deepseek".to_string(),
+            base_url: "http://127.0.0.1:1".to_string(),
+            api_key: "test".to_string(),
+            model: "mock".to_string(),
+        })
+        .unwrap();
+        let (tx, _rx) = broadcast::channel(256);
+        let mut events = tx.subscribe();
+        let ctx = RunContext {
+            group: None,
+            chat_id: "failed-chat".to_string(),
+            workspace_id: "ws-harness".to_string(),
+            workspace: dir.path().to_path_buf(),
+            role: Some("General".to_string()),
+            scope: "general".to_string(),
+            depth: 0,
+            file_access: crate::FileAccess::Write,
+            model: "mock".to_string(),
+            temperature: 0.0,
+            images: Vec::new(),
+            provider,
+            store: store.clone(),
+            questions: Arc::new(QuestionBroker::new()),
+            tx,
+            latest: Arc::new(Mutex::new(None)),
+            steering: Arc::new(Mutex::new(VecDeque::new())),
+            follow_up: Arc::new(Mutex::new(VecDeque::new())),
+            checkpoint: None,
+            cancel: CancellationToken::new(),
+            config: None,
+            on_job_done: None,
+        };
+        let result = run_agent(ctx, "say done".to_string()).await;
+        assert!(result.is_err(), "{result:?}");
+
+        let mut failed: Vec<Value> = Vec::new();
+        let mut event_types = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if event.event == "session.execution.failed" {
+                failed.push(event.data.clone());
+            }
+            event_types.push(event.event.clone());
+        }
+        assert_eq!(failed.len(), 1, "{event_types:?}");
+        assert_eq!(failed[0]["sessionID"], "failed-chat");
+        assert_eq!(failed[0]["error"]["type"], "provider.transport");
+        assert!(
+            event_types
+                .iter()
+                .any(|kind| kind == "session.execution.started"),
+            "{event_types:?}"
+        );
+
+        let harness = store.harness_root().to_path_buf();
+        let path =
+            stark_store::rollout::find_rollout(&harness, "failed-chat").expect("rollout exists");
+        let lines = stark_store::rollout::read_rollout(&path);
+        let idle: Vec<&Box<stark_store::rollout::CompactionErrorPayload>> = lines
+            .iter()
+            .filter_map(|line| {
+                if let stark_store::rollout::RolloutItem::EventMsg {
+                    payload:
+                        stark_store::rollout::EventMsgPayload::Idle {
+                            outcome: stark_store::rollout::IdleOutcome::Failed,
+                            error,
+                        },
+                } = &line.item
+                {
+                    error.as_ref()
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(idle.len(), 1, "{lines:?}");
+        assert_eq!(idle[0].ty, "provider.transport");
+    }
+
+    #[tokio::test]
+    async fn cancelled_turn_records_interrupted_idle_and_event() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let state = TextState {
+            requests: Arc::new(Mutex::new(Vec::new())),
+        };
+        let app = Router::new()
+            .route("/chat/completions", post(mock_text_provider))
+            .with_state(state);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChatStore::open(dir.path()).await.unwrap();
+        let provider = Provider::new(ProviderConfig {
+            mode: "deepseek".to_string(),
+            base_url: format!("http://{address}"),
+            api_key: "test".to_string(),
+            model: "mock".to_string(),
+        })
+        .unwrap();
+        let (tx, _rx) = broadcast::channel(256);
+        let mut events = tx.subscribe();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let ctx = RunContext {
+            group: None,
+            chat_id: "cancelled-chat".to_string(),
+            workspace_id: "ws-harness".to_string(),
+            workspace: dir.path().to_path_buf(),
+            role: Some("General".to_string()),
+            scope: "general".to_string(),
+            depth: 0,
+            file_access: crate::FileAccess::Write,
+            model: "mock".to_string(),
+            temperature: 0.0,
+            images: Vec::new(),
+            provider,
+            store: store.clone(),
+            questions: Arc::new(QuestionBroker::new()),
+            tx,
+            latest: Arc::new(Mutex::new(None)),
+            steering: Arc::new(Mutex::new(VecDeque::new())),
+            follow_up: Arc::new(Mutex::new(VecDeque::new())),
+            checkpoint: None,
+            cancel,
+            config: None,
+            on_job_done: None,
+        };
+        run_agent(ctx, "say done".to_string()).await.unwrap();
+
+        let mut interrupted: Vec<Value> = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if event.event == "session.execution.interrupted" {
+                interrupted.push(event.data.clone());
+            }
+        }
+        assert_eq!(interrupted.len(), 1);
+        assert_eq!(interrupted[0]["sessionID"], "cancelled-chat");
+        assert_eq!(interrupted[0]["reason"], "user");
+
+        let harness = store.harness_root().to_path_buf();
+        let path = stark_store::rollout::find_rollout(&harness, "cancelled-chat").expect("rollout");
+        let lines = stark_store::rollout::read_rollout(&path);
+        assert!(
+            lines.iter().any(|line| matches!(
+                &line.item,
+                stark_store::rollout::RolloutItem::EventMsg {
+                    payload: stark_store::rollout::EventMsgPayload::Idle {
+                        outcome: stark_store::rollout::IdleOutcome::Interrupted,
+                        ..
+                    }
+                }
+            )),
+            "{lines:?}"
         );
     }
 

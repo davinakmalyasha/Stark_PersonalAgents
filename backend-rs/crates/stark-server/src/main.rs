@@ -3523,6 +3523,16 @@ fn rollout_event(line: &stark_store::rollout::RolloutLine) -> (&'static str, Str
                 "model_switched",
                 json!({"model": model, "previous": previous}).to_string(),
             ),
+            EventMsgPayload::Idle { outcome, error } => (
+                match outcome {
+                    stark_store::rollout::IdleOutcome::Succeeded => "session.execution.succeeded",
+                    stark_store::rollout::IdleOutcome::Failed => "session.execution.failed",
+                    stark_store::rollout::IdleOutcome::Interrupted => {
+                        "session.execution.interrupted"
+                    }
+                },
+                json!({"outcome": outcome, "error": error}).to_string(),
+            ),
             EventMsgPayload::TurnStarted { turn_id, .. } => ("turn_started", json!({"turn_id": turn_id}).to_string()),
             EventMsgPayload::TurnComplete { turn_id, error, last_agent_message, .. } => (
                 "turn_complete",
@@ -3661,7 +3671,16 @@ async fn chat_events_handler(
 fn is_lifecycle_event(event: &str) -> bool {
     matches!(
         event,
-        "done" | "error" | "turn_started" | "turn_complete" | "turn_aborted" | "run.finished"
+        "done"
+            | "error"
+            | "turn_started"
+            | "turn_complete"
+            | "turn_aborted"
+            | "run.finished"
+            | "session.execution.started"
+            | "session.execution.succeeded"
+            | "session.execution.failed"
+            | "session.execution.interrupted"
     )
 }
 
@@ -7096,6 +7115,50 @@ fn map_rollout_messages(harness_root: &std::path::Path, chat_id: &str) -> Vec<Va
                 last_assistant = None;
             }
             RolloutItem::EventMsg {
+                payload: stark_store::rollout::EventMsgPayload::Idle { outcome, error },
+            } => {
+                // Upstream settleAssistant targets the latest
+                // incomplete assistant regardless of intervening
+                // records; Stark failed turns record an Error event
+                // between assistant and idle, so a pointer-based
+                // settle would never fire there.
+                let assistant = messages.iter_mut().rev().find(|message| {
+                    message["type"] == "assistant" && message["time"]["completed"].is_null()
+                });
+                if let Some(assistant) = assistant {
+                    assistant["time"]["completed"] = json!(created);
+                    match outcome {
+                        stark_store::rollout::IdleOutcome::Succeeded => {}
+                        stark_store::rollout::IdleOutcome::Failed => {
+                            assistant["finish"] = json!("error");
+                            if let Some(error) = error {
+                                assistant["error"] =
+                                    json!(stark_store::rollout::session_error_value(error));
+                            }
+                        }
+                        stark_store::rollout::IdleOutcome::Interrupted => {
+                            assistant["finish"] = json!("error");
+                            assistant["error"] = json!(error.as_ref().map_or_else(
+                                || json!({"type": "aborted", "message": "Step interrupted"}),
+                                |error| stark_store::rollout::session_error_value(error),
+                            ));
+                        }
+                    }
+                }
+                let mut message = json!({
+                    "id": format!("m{ordinal}"),
+                    "sessionID": chat_id,
+                    "type": "idle",
+                    "outcome": outcome.as_str(),
+                    "time": {"created": created},
+                });
+                if let Some(error) = error {
+                    message["error"] = json!(stark_store::rollout::session_error_value(error));
+                }
+                messages.push(message);
+                last_assistant = None;
+            }
+            RolloutItem::EventMsg {
                 payload: stark_store::rollout::EventMsgPayload::Error { message, .. },
             } => {
                 messages.push(json!({
@@ -7592,6 +7655,48 @@ async fn session_import_handler(
                     })
                     .await;
             }
+            "idle" => {
+                let outcome = match message
+                    .get("outcome")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                {
+                    "failed" => Some(stark_store::rollout::IdleOutcome::Failed),
+                    "interrupted" => Some(stark_store::rollout::IdleOutcome::Interrupted),
+                    "succeeded" => Some(stark_store::rollout::IdleOutcome::Succeeded),
+                    _ => None,
+                };
+                if let Some(outcome) = outcome {
+                    let error = message.get("error").and_then(|error| {
+                        Some(stark_store::rollout::CompactionErrorPayload {
+                            ty: error.get("type")?.as_str()?.to_string(),
+                            message: error
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string(),
+                            status: error
+                                .get("status")
+                                .and_then(Value::as_u64)
+                                .map(|status| u16::try_from(status).unwrap_or(u16::MAX)),
+                            response_body: error
+                                .get("response")
+                                .and_then(|response| response.get("body"))
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
+                            retry_after_ms: error.get("retryAfterMs").and_then(Value::as_u64),
+                        })
+                    });
+                    let _ = writer
+                        .append(RolloutItem::EventMsg {
+                            payload: stark_store::rollout::EventMsgPayload::Idle {
+                                outcome,
+                                error: error.map(Box::new),
+                            },
+                        })
+                        .await;
+                }
+            }
             "compaction" => {
                 let summary = text_of(message);
                 let _ = writer
@@ -7616,8 +7721,8 @@ async fn session_import_handler(
                     })
                     .await;
             }
-            // Unsupported message types (idle/...) are skipped on
-            // import; Stark's history lowering needs only
+            // Unsupported message types are skipped on import;
+            // Stark's history lowering needs only
             // user/assistant/tool/compaction items.
             _ => {}
         }
@@ -18315,6 +18420,80 @@ mod tests {
             machines::machine_remove_handler(State(state.clone()), Path("gpu-rt".to_string()))
                 .await;
         assert_eq!(removed.status(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn idle_projection_settles_failed_assistant() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = stark_store::rollout::RolloutWriter::open(
+            dir.path(),
+            "ses-idle",
+            "ws-harness",
+            dir.path(),
+            "mock",
+        )
+        .await
+        .unwrap();
+        writer
+            .append(stark_store::rollout::RolloutItem::ResponseItem {
+                payload: stark_store::rollout::ResponseItemPayload::Message {
+                    id: None,
+                    role: "assistant".to_string(),
+                    content: json!("partial"),
+                    provider: Some("mock".to_string()),
+                    model: Some("m1".to_string()),
+                    stop_reason: None,
+                },
+                metadata: None,
+            })
+            .await
+            .unwrap();
+        writer
+            .append(stark_store::rollout::RolloutItem::EventMsg {
+                payload: stark_store::rollout::EventMsgPayload::Error {
+                    message: "boom".to_string(),
+                    code: None,
+                },
+            })
+            .await
+            .unwrap();
+        writer
+            .append(stark_store::rollout::RolloutItem::EventMsg {
+                payload: stark_store::rollout::EventMsgPayload::Idle {
+                    outcome: stark_store::rollout::IdleOutcome::Failed,
+                    error: Some(Box::new(stark_store::rollout::CompactionErrorPayload {
+                        ty: "provider.transport".to_string(),
+                        message: "boom".to_string(),
+                        status: None,
+                        response_body: None,
+                        retry_after_ms: None,
+                    })),
+                },
+            })
+            .await
+            .unwrap();
+        drop(writer);
+
+        let messages = map_rollout_messages(dir.path(), "ses-idle");
+        let assistant = messages
+            .iter()
+            .find(|message| message["type"] == "assistant")
+            .expect("assistant projected");
+        // The Error record between assistant and idle must not
+        // prevent the settle (latest-incomplete lookup).
+        assert!(
+            assistant["time"]["completed"].as_i64().unwrap_or(0) > 0,
+            "{assistant}"
+        );
+        assert_eq!(assistant["finish"], "error");
+        assert_eq!(assistant["error"]["type"], "provider.transport");
+        assert_eq!(assistant["error"]["message"], "boom");
+        let idle = messages
+            .iter()
+            .find(|message| message["type"] == "idle")
+            .expect("idle projected");
+        assert_eq!(idle["outcome"], "failed");
+        assert_eq!(idle["error"]["type"], "provider.transport");
     }
 
     #[tokio::test]

@@ -431,6 +431,27 @@ pub async fn record_turn_aborted(
     .await;
 }
 
+pub async fn record_idle(
+    store: &stark_store::ChatStore,
+    writer: &mut RolloutWriter,
+    chat_id: &str,
+    outcome: stark_store::rollout::IdleOutcome,
+    error: Option<stark_store::rollout::CompactionErrorPayload>,
+) {
+    record(
+        store,
+        writer,
+        chat_id,
+        RolloutItem::EventMsg {
+            payload: EventMsgPayload::Idle {
+                outcome,
+                error: error.map(Box::new),
+            },
+        },
+    )
+    .await;
+}
+
 /// Metadata stored on the `chats.db` projection so reloads show the trace.
 pub fn projection_metadata(thinking: &str, segments: &[Value], stopped: bool) -> Value {
     let mut metadata = json!({});

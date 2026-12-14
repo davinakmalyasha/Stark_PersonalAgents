@@ -555,8 +555,24 @@ instruction paths is retained in the rollout/projection but not
 in LLM entries. REPL-empty, output-limit-continuation, and
 restart synthetic producers are not yet ported (queued).
 Secondary SQL/session-entry stores still record synthetic
-deliveries with user role (rollout is canonical). Skill/shell
-message types and compaction running/failed states remain queued.
+deliveries with user role (rollout is canonical).
+
+Skill invocations (`POST /api/session/{id}/skill`) resolve by
+exact ID (disk directory name, builtin id, or MCP
+`<server>:<name>` id; unknown → 404, load failure → 502),
+record a `skill` message and emit `session.skill.activated`
+(`{sessionID, id, name, text}`) at invocation for any resume
+value, with the frontmatter-stripped body (MCP skills carry
+upstream's origin prefix). `resume: false` records without
+waking; otherwise a wake-only inbox row starts/continues a run
+whose context includes the skill text without a second record.
+History replay lowers skills to user messages (compaction's
+recent-verbatim window therefore treats them as user entries —
+documented limitation). Legacy pre-redesign `skill` inbox rows
+still record+emit at delivery. A live run does not reload
+mid-run history, so an activation during a run is model-visible
+from the next run (upstream reloads per step). Shell message
+types and compaction running/failed states remain queued.
 
 Canonical alias/debug routes: `GET /api/location` (+ `POST
 …/reload`), `GET /api/agent[/{id}]`, `GET /api/model` (repeatable

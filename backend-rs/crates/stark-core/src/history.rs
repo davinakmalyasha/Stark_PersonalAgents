@@ -277,6 +277,19 @@ pub fn entries_from_rollout(lines: &[RolloutLine]) -> Vec<Entry> {
                                 .unwrap_or_default(),
                         },
                     });
+                } else if let EventMsgPayload::Skill { text, .. } = payload {
+                    // Upstream runner/to-llm-message.ts replays a
+                    // skill activation as a user message.
+                    assistant_open = false;
+                    entries.push(Entry {
+                        id: format!("m{seq}"),
+                        seq,
+                        time_ms,
+                        kind: EntryKind::User {
+                            text: text.clone(),
+                            images: Vec::new(),
+                        },
+                    });
                 } else if let EventMsgPayload::LocationSwitched { directory, .. } = payload
                     && !directory.is_empty()
                 {

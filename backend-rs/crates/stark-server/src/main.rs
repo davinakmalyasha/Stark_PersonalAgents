@@ -3550,6 +3550,10 @@ fn rollout_event(line: &stark_store::rollout::RolloutLine) -> (&'static str, Str
                 }
                 ("session.synthetic", data.to_string())
             }
+            EventMsgPayload::Skill { skill, name, text } => (
+                "session.skill.activated",
+                json!({"id": skill, "name": name, "text": text}).to_string(),
+            ),
             EventMsgPayload::Idle { outcome, error } => (
                 match outcome {
                     stark_store::rollout::IdleOutcome::Succeeded => "session.execution.succeeded",
@@ -7205,6 +7209,20 @@ fn map_rollout_messages(harness_root: &std::path::Path, chat_id: &str) -> Vec<Va
                 last_assistant = None;
             }
             RolloutItem::EventMsg {
+                payload: stark_store::rollout::EventMsgPayload::Skill { skill, name, text },
+            } => {
+                messages.push(json!({
+                    "id": format!("m{ordinal}"),
+                    "sessionID": chat_id,
+                    "type": "skill",
+                    "skill": skill,
+                    "name": name,
+                    "text": text,
+                    "time": {"created": created},
+                }));
+                last_assistant = None;
+            }
+            RolloutItem::EventMsg {
                 payload: stark_store::rollout::EventMsgPayload::Idle { outcome, error },
             } => {
                 // Upstream settleAssistant targets the latest
@@ -7741,6 +7759,25 @@ async fn session_import_handler(
                             previous: message
                                 .get("previous")
                                 .map(|previous| session_model_string(Some(previous))),
+                        },
+                    })
+                    .await;
+            }
+            "skill" => {
+                let _ = writer
+                    .append(RolloutItem::EventMsg {
+                        payload: stark_store::rollout::EventMsgPayload::Skill {
+                            skill: message
+                                .get("skill")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string(),
+                            name: message
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string(),
+                            text: text_of(message),
                         },
                     })
                     .await;
@@ -9315,75 +9352,145 @@ async fn session_skill_handler(
         Ok(row) => row,
         Err(response) => return response.into_response(),
     };
-    let skill_id = request.get("id").and_then(Value::as_str).unwrap_or("");
-    let workspace = PathBuf::from(
-        row.get("workspacePath")
-            .or_else(|| row.get("workspace_path"))
-            .and_then(Value::as_str)
-            .unwrap_or_default(),
-    );
-    let entries = stark_tools::catalog_entries(&workspace, &state.harness_root, None).await;
-    let Some(entry) = entries
-        .iter()
-        .find(|entry| entry.name.eq_ignore_ascii_case(skill_id))
+    let Some(skill_id) = request
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
     else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({"error": format!("Skill not found: {skill_id}")})),
-        )
-            .into_response();
+        return bad_request("id is required".to_string()).into_response();
     };
-    // Locate the SKILL.md body under the same roots the catalog scans.
-    let mut roots = vec![
-        workspace.join(".agents").join("skills"),
-        state.harness_root.join(".agents").join("skills"),
-        state.harness_root.join(".deep_agents").join("skills"),
-    ];
-    roots.sort();
-    roots.dedup();
-    let mut content: Option<String> = None;
-    'outer: for root in &roots {
-        let Ok(mut dir) = tokio::fs::read_dir(root).await else {
-            continue;
-        };
-        while let Ok(Some(dir_entry)) = dir.next_entry().await {
-            let Ok(text) = tokio::fs::read_to_string(dir_entry.path().join("SKILL.md")).await
-            else {
-                continue;
-            };
-            let name_line = text
-                .lines()
-                .find_map(|line| line.trim().strip_prefix("name:"))
-                .map(|value| value.trim().to_string());
-            if name_line
-                .as_deref()
-                .is_some_and(|n| n.eq_ignore_ascii_case(&entry.name))
-            {
-                content = Some(text);
-                break 'outer;
+    let resume = match request.get("resume") {
+        None => true,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return bad_request("resume must be a boolean".to_string()).into_response(),
+    };
+    let workspace_path = row
+        .get("workspacePath")
+        .or_else(|| row.get("workspace_path"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let workspace = if workspace_path.is_empty() {
+        state.harness_root.clone()
+    } else {
+        PathBuf::from(workspace_path)
+    };
+    let target = match canvas_target(&state, &row) {
+        Ok(target) => target,
+        Err(error) => return bad_request(error).into_response(),
+    };
+    let ctx = stark_tools::ToolContext::new(
+        workspace.clone(),
+        session_id.clone(),
+        state.questions.clone(),
+    )
+    .with_harness_root(state.harness_root.clone())
+    .with_workspace_id(target.workspace_id.clone())
+    .with_scope(target.scope.clone());
+    let resolved = match stark_tools::resolve_skill_invocation(&ctx, skill_id).await {
+        Ok(resolved) => resolved,
+        Err(stark_tools::SkillResolveError::NotFound) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({"error": format!("Skill not found: {skill_id}")})),
+            )
+                .into_response();
+        }
+        Err(stark_tools::SkillResolveError::Load(message)) => {
+            return (StatusCode::BAD_GATEWAY, Json(json!({"error": message}))).into_response();
+        }
+    };
+    // Upstream publishes Skill.Activated at invocation for every
+    // resume value; the projector appends the message in-band.
+    // Stark records+emits here; resume only wakes execution via a
+    // wake-only inbox row (no second record at delivery), so a
+    // live run still does not reload mid-run history (marker in
+    // record_delivered_message covers the legacy delivery path).
+    let content = resolved.content.clone();
+    if let Err(error) = record_rollout_event_msg(
+        &state,
+        &row,
+        &session_id,
+        stark_store::rollout::EventMsgPayload::Skill {
+            skill: resolved.id.clone(),
+            name: resolved.name.clone(),
+            text: content.clone(),
+        },
+    )
+    .await
+    {
+        return switch_record_error(error);
+    }
+    emit_session_event(
+        &state,
+        &session_id,
+        ServerEvent::new(
+            "session.skill.activated",
+            json!({
+                "sessionID": session_id,
+                "id": resolved.id,
+                "name": resolved.name,
+                "text": content,
+            }),
+        ),
+    );
+    if resume {
+        let wake_id = next_input_id();
+        match state
+            .store
+            .admit_input_with_status(
+                &session_id,
+                &wake_id,
+                "skill-wake",
+                "queue",
+                &content,
+                &json!({}),
+                None,
+                "queued",
+            )
+            .await
+        {
+            Ok(true) => {
+                let input = RunInput {
+                    id: wake_id,
+                    text: content.clone(),
+                };
+                if state.runs.follow_up(&session_id, input.clone()) {
+                    state.runs.emit(
+                        &session_id,
+                        ServerEvent::new(
+                            "inbox.enqueued",
+                            json!({
+                                "chat_id": session_id,
+                                "inbox_id": input.id,
+                                "delivery": "queue",
+                            }),
+                        ),
+                    );
+                } else {
+                    // Upstream ignores resume errors (the activation
+                    // already persisted); log only.
+                    match spawn_follow_up_run_input(state.clone(), &target, input, Delivery::Queue)
+                    {
+                        crate::FollowUpOutcome::Rejected | crate::FollowUpOutcome::Stopped => {
+                            tracing::warn!(
+                                "skill activation recorded but wake run rejected for {session_id}"
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ok(false) => {
+                tracing::warn!("skill wake row conflict for {session_id}");
+            }
+            Err(error) => {
+                tracing::warn!(
+                    "skill activation recorded but wake admission failed for {session_id}: {error}"
+                );
             }
         }
     }
-    let Some(content) = content else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({"error": format!("Skill not found: {skill_id}")})),
-        )
-            .into_response();
-    };
-    let resume = request
-        .get("resume")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let delivery = if resume {
-        Delivery::Steer
-    } else {
-        Delivery::Queue
-    };
-    match admit_chat_input(&state, &session_id, None, delivery, &content).await {
-        Ok(_) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => bad_request(error).into_response(),
-    }
+    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn session_synthetic_handler(
@@ -18925,6 +19032,106 @@ mod tests {
         assert_eq!(synthetic["text"], "imported note");
         assert_eq!(synthetic["description"], "imported description");
         assert_eq!(synthetic["metadata"]["origin"], "test");
+    }
+
+    #[tokio::test]
+    async fn skill_invocation_records_skill_message_on_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        let skill_dir = work.join(".agents").join("skills").join("demo");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: demo\ndescription: Demo skill\n---\n# Demo\nDo the thing.\n",
+        )
+        .unwrap();
+        let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
+        let created = session_create_handler(
+            State(state.clone()),
+            Json(SessionCreateRequest {
+                id: Some("ses-skill".to_string()),
+                parent_id: None,
+                title: Some("Skill session".to_string()),
+                agent: Some("developer".to_string()),
+                model: None,
+                location: Some(json!({"directory": work.to_string_lossy()})),
+                metadata: None,
+                permissions: None,
+            }),
+        )
+        .await;
+        assert_eq!(created.status(), StatusCode::OK);
+
+        // resume:false records+emits at invocation (upstream
+        // semantics) without waking: the skill message is durable
+        // immediately and no wake row is admitted.
+        let parked = session_skill_handler(
+            State(state.clone()),
+            Path("ses-skill".to_string()),
+            Json(json!({"id": "demo", "resume": false})),
+        )
+        .await;
+        assert_eq!(parked.status(), StatusCode::NO_CONTENT);
+        let messages = map_rollout_messages(&state.harness_root, "ses-skill");
+        let skill_messages: Vec<&Value> = messages
+            .iter()
+            .filter(|message| message["type"] == "skill")
+            .collect();
+        assert_eq!(skill_messages.len(), 1, "{messages:?}");
+        assert_eq!(skill_messages[0]["skill"], "demo");
+        assert_eq!(skill_messages[0]["name"], "demo");
+        let text = skill_messages[0]["text"].as_str().unwrap_or_default();
+        assert!(text.starts_with("# Demo"), "{text}");
+        assert!(!text.contains("name: demo"), "{text}");
+        assert!(text.contains("Do the thing."), "{text}");
+        let inputs = state.store.list_inputs("ses-skill").await.unwrap();
+        assert!(
+            !inputs.iter().any(|row| row.kind == "skill-wake"),
+            "{inputs:?}"
+        );
+
+        // Exact-ID lookup: wrong case and display-name forms 404.
+        let wrong_case = session_skill_handler(
+            State(state.clone()),
+            Path("ses-skill".to_string()),
+            Json(json!({"id": "DEMO", "resume": false})),
+        )
+        .await;
+        assert_eq!(wrong_case.status(), StatusCode::NOT_FOUND);
+
+        // Builtin skills resolve by id with their proper name.
+        let builtin = session_skill_handler(
+            State(state.clone()),
+            Path("ses-skill".to_string()),
+            Json(json!({"id": "report", "resume": false})),
+        )
+        .await;
+        assert_eq!(builtin.status(), StatusCode::NO_CONTENT);
+        let messages = map_rollout_messages(&state.harness_root, "ses-skill");
+        let builtin_message = messages
+            .iter()
+            .find(|message| message["type"] == "skill" && message["skill"] == "report")
+            .expect("builtin skill recorded");
+        assert_eq!(builtin_message["name"], "Report");
+
+        // resume:true records a second activation immediately and
+        // wakes a run via a wake-only row (no duplicate record).
+        let activated = session_skill_handler(
+            State(state.clone()),
+            Path("ses-skill".to_string()),
+            Json(json!({"id": "demo", "resume": true})),
+        )
+        .await;
+        assert_eq!(activated.status(), StatusCode::NO_CONTENT);
+        let messages = map_rollout_messages(&state.harness_root, "ses-skill");
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| message["type"] == "skill" && message["skill"] == "demo")
+                .count(),
+            2,
+            "{messages:?}"
+        );
     }
 
     #[tokio::test]

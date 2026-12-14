@@ -1291,9 +1291,9 @@ async fn run_agent_inner(
                     json!({"type": "message", "role": "user", "content": prompt.clone()}),
                 )
                 .await?;
-            let synthetic = match prompt_id.as_deref() {
-                Some(prompt_id) => synthetic_delivery(&ctx, prompt_id).await,
-                None => None,
+            let delivered = match prompt_id.as_deref() {
+                Some(prompt_id) => classify_delivery(&ctx, prompt_id).await,
+                None => DeliveredKind::User,
             };
             record_delivered_message(
                 &ctx,
@@ -1301,7 +1301,7 @@ async fn run_agent_inner(
                 &mut entries,
                 &prompt,
                 ctx.images.clone(),
-                &synthetic,
+                &delivered,
             )
             .await;
             ctx.emit(
@@ -1611,14 +1611,14 @@ async fn run_agent_inner(
                         }),
                     )
                     .await;
-                let synthetic = synthetic_delivery(&ctx, &input.id).await;
+                let delivered = classify_delivery(&ctx, &input.id).await;
                 record_delivered_message(
                     &ctx,
                     &mut rollout,
                     &mut entries,
                     &input.text,
                     Vec::new(),
-                    &synthetic,
+                    &delivered,
                 )
                 .await;
                 ctx.emit(
@@ -2427,14 +2427,14 @@ async fn run_agent_inner(
                             json!({"type": "message", "role": "user", "content": input.text}),
                         )
                         .await?;
-                    let synthetic = synthetic_delivery(&ctx, &input.id).await;
+                    let delivered = classify_delivery(&ctx, &input.id).await;
                     record_delivered_message(
                         &ctx,
                         &mut rollout,
                         &mut entries,
                         &input.text,
                         Vec::new(),
-                        &synthetic,
+                        &delivered,
                     )
                     .await;
                     ctx.emit(
@@ -3612,42 +3612,92 @@ fn failure_repair(
 /// returns its `(description, metadata)` for record/emit. The
 /// delivery queues carry only id+text, so kind/metadata are read
 /// back from the durable inbox row at delivery time.
-async fn synthetic_delivery(
-    ctx: &RunContext,
-    input_id: &str,
-) -> Option<(Option<String>, Option<Value>)> {
+/// Classification of a delivered inbox input by its durable row
+/// kind (delivery queues carry only id+text).
+enum DeliveredKind {
+    User,
+    Synthetic {
+        description: Option<String>,
+        metadata: Option<Value>,
+    },
+    Skill {
+        skill_id: String,
+        skill_name: String,
+    },
+    /// Wake-only row queued by skill invocation after the
+    /// activation was already recorded: delivery pushes the skill
+    /// text into the running context without recording again.
+    SkillWake,
+}
+
+async fn classify_delivery(ctx: &RunContext, input_id: &str) -> DeliveredKind {
     let record = match ctx.store.input_by_id(input_id).await {
-        Ok(record) => record?,
+        Ok(record) => record,
         Err(error) => {
-            tracing::warn!("synthetic delivery lookup failed for {input_id}: {error}");
-            return None;
+            tracing::warn!("delivery lookup failed for {input_id}: {error}");
+            None
         }
     };
-    if record.kind != "synthetic" {
-        return None;
-    }
-    let description = record
-        .metadata
-        .get("description")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    // The HTTP handler nests payload metadata under `metadata`;
-    // internal producers (goal/schedule) store flat metadata.
-    // Preserve both (dropping the routing keys either way).
-    let metadata = match record.metadata.get("metadata") {
-        Some(nested) if nested.is_object() => Some(nested.clone()),
-        _ => {
-            let mut flat = record.metadata.clone();
-            if let Some(object) = flat.as_object_mut() {
-                let _ = object.remove("description");
-                let _ = object.remove("metadata");
+    let Some(record) = record else {
+        return DeliveredKind::User;
+    };
+    match record.kind.as_str() {
+        "synthetic" => {
+            let description = record
+                .metadata
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            // The HTTP handler nests payload metadata under
+            // `metadata`; internal producers (goal/schedule) store
+            // flat metadata. Preserve both (dropping routing keys).
+            let metadata = match record.metadata.get("metadata") {
+                Some(nested) if nested.is_object() => Some(nested.clone()),
+                _ => {
+                    let mut flat = record.metadata.clone();
+                    if let Some(object) = flat.as_object_mut() {
+                        let _ = object.remove("description");
+                        let _ = object.remove("metadata");
+                    }
+                    flat.as_object()
+                        .is_some_and(|object| !object.is_empty())
+                        .then_some(flat)
+                }
+            };
+            DeliveredKind::Synthetic {
+                description,
+                metadata,
             }
-            flat.as_object()
-                .is_some_and(|object| !object.is_empty())
-                .then_some(flat)
         }
-    };
-    Some((description, metadata))
+        "skill" => {
+            let skill_id = record
+                .metadata
+                .get("skillID")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let skill_name = record
+                .metadata
+                .get("skillName")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| skill_id.clone());
+            if skill_id.is_empty() {
+                tracing::warn!(
+                    "skill delivery {} has no skillID; recording as user",
+                    record.id
+                );
+                return DeliveredKind::User;
+            }
+            DeliveredKind::Skill {
+                skill_id,
+                skill_name,
+            }
+        }
+        "skill-wake" => DeliveredKind::SkillWake,
+        _ => DeliveredKind::User,
+    }
 }
 
 fn emit_synthetic(
@@ -3673,54 +3723,118 @@ fn synthetic_paths(metadata: &Option<Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Records a delivered input (plain user or synthetic admission)
-/// in the rollout and the in-run entry list. Inbox synthetic
-/// deliveries do NOT emit `session.synthetic` — upstream reserves
-/// that event for direct publishes (discovery/REPL/output-limit);
-/// the synthetic message derives from the inbox delivery itself.
-/// Synthetic entries ignore images (upstream Synthetic has none).
+/// Records a delivered input (plain user, synthetic admission, or
+/// skill activation) in the rollout and the in-run entry list.
+/// Inbox synthetic deliveries do NOT emit `session.synthetic` —
+/// upstream reserves that event for direct publishes
+/// (discovery/REPL/output-limit); the synthetic message derives
+/// from the inbox delivery itself. Synthetic/skill entries ignore
+/// images (upstream payloads have none).
 async fn record_delivered_message(
     ctx: &RunContext,
     rollout: &mut Option<stark_store::rollout::RolloutWriter>,
     entries: &mut Vec<crate::history::Entry>,
     text: &str,
     images: Vec<ImagePart>,
-    synthetic: &Option<(Option<String>, Option<Value>)>,
+    delivered: &DeliveredKind,
 ) {
-    let Some(writer) = rollout.as_mut() else {
-        return;
-    };
-    if let Some((description, metadata)) = synthetic {
-        let seq = rollout_trace::record_synthetic_message(
-            &ctx.store,
-            writer,
-            &ctx.chat_id,
-            text,
-            description.as_deref(),
-            metadata.clone(),
-        )
-        .await as i64;
-        entries.push(crate::history::Entry {
-            id: format!("m{seq}"),
-            seq,
-            time_ms: chrono::Utc::now().timestamp_millis(),
-            kind: crate::history::EntryKind::Synthetic {
-                text: text.to_string(),
-                description: description.clone().unwrap_or_default(),
-                paths: synthetic_paths(metadata),
-            },
-        });
-    } else {
-        let seq = rollout_trace::record_user(&ctx.store, writer, &ctx.chat_id, text).await as i64;
+    if matches!(delivered, DeliveredKind::SkillWake) {
+        let seq = entries.last().map(|entry| entry.seq + 1).unwrap_or(1);
         entries.push(crate::history::Entry {
             id: format!("m{seq}"),
             seq,
             time_ms: chrono::Utc::now().timestamp_millis(),
             kind: crate::history::EntryKind::User {
                 text: text.to_string(),
-                images,
+                images: Vec::new(),
             },
         });
+        return;
+    }
+    let Some(writer) = rollout.as_mut() else {
+        return;
+    };
+    match delivered {
+        DeliveredKind::Synthetic {
+            description,
+            metadata,
+        } => {
+            let seq = rollout_trace::record_synthetic_message(
+                &ctx.store,
+                writer,
+                &ctx.chat_id,
+                text,
+                description.as_deref(),
+                metadata.clone(),
+            )
+            .await as i64;
+            entries.push(crate::history::Entry {
+                id: format!("m{seq}"),
+                seq,
+                time_ms: chrono::Utc::now().timestamp_millis(),
+                kind: crate::history::EntryKind::Synthetic {
+                    text: text.to_string(),
+                    description: description.clone().unwrap_or_default(),
+                    paths: synthetic_paths(metadata),
+                },
+            });
+        }
+        DeliveredKind::SkillWake => {
+            // Handled above (in-run entry only, no rollout record).
+        }
+        DeliveredKind::Skill {
+            skill_id,
+            skill_name,
+        } => {
+            // Legacy rows admitted before invocation-time recording:
+            // upstream publishes Skill.Activated at invocation (any
+            // resume value); this branch keeps pre-existing `skill`
+            // inbox rows recordable at delivery.
+            let seq = rollout_trace::record(
+                &ctx.store,
+                writer,
+                &ctx.chat_id,
+                stark_store::rollout::RolloutItem::EventMsg {
+                    payload: stark_store::rollout::EventMsgPayload::Skill {
+                        skill: skill_id.clone(),
+                        name: skill_name.clone(),
+                        text: text.to_string(),
+                    },
+                },
+            )
+            .await as i64;
+            entries.push(crate::history::Entry {
+                id: format!("m{seq}"),
+                seq,
+                time_ms: chrono::Utc::now().timestamp_millis(),
+                kind: crate::history::EntryKind::User {
+                    text: text.to_string(),
+                    images: Vec::new(),
+                },
+            });
+            ctx.emit(
+                "session.skill.activated",
+                json!({
+                    "sessionID": ctx.chat_id,
+                    "id": skill_id,
+                    "name": skill_name,
+                    "text": text,
+                }),
+            );
+        }
+        DeliveredKind::User => {
+            let seq =
+                rollout_trace::record_user(&ctx.store, writer, &ctx.chat_id, text).await as i64;
+            entries.push(crate::history::Entry {
+                id: format!("m{seq}"),
+                seq,
+                time_ms: chrono::Utc::now().timestamp_millis(),
+                kind: crate::history::EntryKind::User {
+                    text: text.to_string(),
+                    images,
+                },
+            });
+        }
     }
 }
 
@@ -5982,6 +6096,118 @@ return await tools.read({ file_path: "a.txt" })"#;
                     && description == "via steer"
                     && metadata.get("origin") == Some(&json!("test"))
             )),
+            "{lines:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn skill_follow_up_records_skill_message_and_event() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let state = TextState {
+            requests: Arc::new(Mutex::new(Vec::new())),
+        };
+        let app = Router::new()
+            .route("/chat/completions", post(mock_text_provider))
+            .with_state(state);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChatStore::open(dir.path()).await.unwrap();
+        let skill_text = "# Demo\nDo the thing.";
+        store
+            .admit_input(
+                "skill-chat",
+                "skill-1",
+                "skill",
+                "queue",
+                skill_text,
+                &json!({"skillID": "demo", "skillName": "demo"}),
+                None,
+            )
+            .await
+            .unwrap();
+        let provider = Provider::new(ProviderConfig {
+            mode: "deepseek".to_string(),
+            base_url: format!("http://{address}"),
+            api_key: "test".to_string(),
+            model: "mock".to_string(),
+        })
+        .unwrap();
+        let (tx, _rx) = broadcast::channel(256);
+        let mut events = tx.subscribe();
+        let ctx = RunContext {
+            group: None,
+            chat_id: "skill-chat".to_string(),
+            workspace_id: "ws-harness".to_string(),
+            workspace: dir.path().to_path_buf(),
+            role: Some("General".to_string()),
+            scope: "general".to_string(),
+            depth: 0,
+            file_access: crate::FileAccess::Write,
+            model: "mock".to_string(),
+            temperature: 0.0,
+            images: Vec::new(),
+            provider,
+            store: store.clone(),
+            questions: Arc::new(QuestionBroker::new()),
+            tx,
+            latest: Arc::new(Mutex::new(None)),
+            steering: Arc::new(Mutex::new(VecDeque::new())),
+            follow_up: Arc::new(Mutex::new(VecDeque::from([RunInput {
+                id: "skill-1".to_string(),
+                text: skill_text.to_string(),
+            }]))),
+            checkpoint: None,
+            cancel: CancellationToken::new(),
+            config: None,
+            on_job_done: None,
+        };
+        run_agent(ctx, "say done".to_string()).await.unwrap();
+
+        let mut activated: Vec<Value> = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if event.event == "session.skill.activated" {
+                activated.push(event.data.clone());
+            }
+        }
+        assert_eq!(activated.len(), 1);
+        assert_eq!(activated[0]["sessionID"], "skill-chat");
+        assert_eq!(activated[0]["id"], "demo");
+        assert_eq!(activated[0]["name"], "demo");
+        assert_eq!(activated[0]["text"], skill_text);
+
+        let harness = store.harness_root().to_path_buf();
+        let path = stark_store::rollout::find_rollout(&harness, "skill-chat").expect("rollout");
+        let lines = stark_store::rollout::read_rollout(&path);
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| matches!(
+                    &line.item,
+                    stark_store::rollout::RolloutItem::EventMsg {
+                        payload: stark_store::rollout::EventMsgPayload::Skill { .. }
+                    }
+                ))
+                .count(),
+            1,
+            "{lines:?}"
+        );
+        // The skill text is not duplicated as a plain user record.
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| matches!(
+                    &line.item,
+                    stark_store::rollout::RolloutItem::ResponseItem {
+                        payload: stark_store::rollout::ResponseItemPayload::Message { role, content, .. },
+                        metadata: _,
+                    } if role == "user" && content.as_str() == Some(skill_text)
+                ))
+                .count(),
+            0,
             "{lines:?}"
         );
     }

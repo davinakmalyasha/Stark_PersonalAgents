@@ -182,6 +182,15 @@ pub enum EventMsgPayload {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         metadata: Option<Value>,
     },
+    /// Upstream `session.skill.activated`: a skill invocation
+    /// recorded at delivery time. Stark's catalog has no skill id
+    /// distinct from its name, so both fields carry the entry name.
+    /// Replays as a user message.
+    Skill {
+        skill: String,
+        name: String,
+        text: String,
+    },
     TurnStarted {
         turn_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]

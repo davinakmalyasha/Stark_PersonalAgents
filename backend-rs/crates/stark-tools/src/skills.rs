@@ -968,6 +968,164 @@ pub async fn skill(ctx: &ToolContext, args: &Value) -> ToolOutcome {
     ToolOutcome::err(format!("Error: unknown skill '{name}'"))
 }
 
+/// A skill resolved for session invocation (upstream
+/// `SessionSkill.get` + `Skill.instructions`): exact-ID lookup,
+/// frontmatter-stripped body, MCP origin prefix.
+pub struct ResolvedSkill {
+    pub id: String,
+    pub name: String,
+    pub content: String,
+}
+
+pub enum SkillResolveError {
+    NotFound,
+    Load(String),
+}
+
+/// Resolves a skill for HTTP session invocation by exact ID
+/// (upstream `Skill.ID`): disk directory name, builtin id, or MCP
+/// `<server>:<name>` id. Unlike the model-facing `skill` tool this
+/// applies no agent allowlist/pin gate and returns the raw body
+/// (no `<skill_content>` wrapper).
+pub async fn resolve_skill_invocation(
+    ctx: &ToolContext,
+    id: &str,
+) -> Result<ResolvedSkill, SkillResolveError> {
+    if id.contains(':') {
+        return mcp_resolve_invocation(ctx, id).await;
+    }
+    for root in roots(ctx) {
+        let Ok(metadata) = tokio::fs::symlink_metadata(&root).await else {
+            continue;
+        };
+        if !metadata.file_type().is_dir() {
+            continue;
+        }
+        // Exact-ID lookup: compare directory entry names as strings
+        // (path joins resolve case-insensitively on Windows).
+        let Ok(mut entries) = tokio::fs::read_dir(&root).await else {
+            continue;
+        };
+        let mut skill_dir = None;
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            if entry.file_name() == std::ffi::OsStr::new(id) {
+                skill_dir = Some(entry.path());
+                break;
+            }
+        }
+        let Some(skill_dir) = skill_dir else {
+            continue;
+        };
+        let Ok(metadata) = tokio::fs::symlink_metadata(&skill_dir).await else {
+            continue;
+        };
+        if !metadata.file_type().is_dir() {
+            continue;
+        }
+        let path = skill_dir.join("SKILL.md");
+        let Some((name, _, text, _)) = read_skill(&path).await else {
+            continue;
+        };
+        return Ok(ResolvedSkill {
+            id: id.to_string(),
+            name,
+            content: skill_body(&text).to_string(),
+        });
+    }
+    if let Some(builtin) = builtin_skills().into_iter().find(|b| b.id == id) {
+        return Ok(ResolvedSkill {
+            id: builtin.id.to_string(),
+            name: builtin.name.to_string(),
+            content: skill_body(&builtin.content).to_string(),
+        });
+    }
+    Err(SkillResolveError::NotFound)
+}
+
+async fn mcp_resolve_invocation(
+    ctx: &ToolContext,
+    name: &str,
+) -> Result<ResolvedSkill, SkillResolveError> {
+    if !stark_config::flags::enabled("mcp_skills") {
+        return Err(SkillResolveError::NotFound);
+    }
+    let Some(manager) = crate::McpManager::global() else {
+        return Err(SkillResolveError::NotFound);
+    };
+    let colon = name.find(':').unwrap_or(0);
+    let rest = &name[colon + 1..];
+    let is_address = colon > 0
+        && rest.ends_with("/SKILL.md")
+        && rest.split_once(':').is_some_and(|(scheme, after)| {
+            !scheme.is_empty()
+                && scheme
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
+                && scheme
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic())
+                && !after.is_empty()
+        });
+    let (id, served) = if is_address {
+        let server_label = &name[..colon];
+        let server = server_label
+            .replace("%2F", "/")
+            .replace("%2f", "/")
+            .replace("%5C", "\\");
+        match manager.confirm_skill(&server, rest, ctx).await {
+            Ok(served) => {
+                let id = format!("{server_label}:{}", {
+                    let uri = served.get("uri").and_then(Value::as_str).unwrap_or(rest);
+                    let stripped = match uri.find("://") {
+                        Some(index) => &uri[index + 3..],
+                        None => uri,
+                    };
+                    stripped
+                        .strip_suffix("/SKILL.md")
+                        .unwrap_or(stripped)
+                        .replace('/', ".")
+                });
+                (id, served)
+            }
+            Err(error) => return Err(SkillResolveError::Load(error)),
+        }
+    } else {
+        match mcp_virtual_skills()
+            .into_iter()
+            .find(|(cid, _)| cid == name)
+        {
+            Some(pair) => pair,
+            None => return Err(SkillResolveError::NotFound),
+        }
+    };
+    let bytes = manager
+        .read_skill_file(&served, "SKILL.md", ctx)
+        .await
+        .map_err(SkillResolveError::Load)?;
+    let text = String::from_utf8_lossy(&bytes).to_string();
+    let body = skill_body(&text).to_string();
+    let server_name = served.get("server").and_then(Value::as_str).unwrap_or("");
+    let content = if server_name.is_empty() {
+        body
+    } else {
+        format!(
+            "This skill comes from MCP server \"{server_name}\", not from this machine.\n\n{body}"
+        )
+    };
+    let skill_name = served
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| id.rsplit(':').next().unwrap_or(&id).to_string());
+    Ok(ResolvedSkill {
+        id,
+        name: skill_name,
+        content,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;

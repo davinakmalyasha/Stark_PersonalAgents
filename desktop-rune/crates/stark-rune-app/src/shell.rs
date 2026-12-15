@@ -3167,7 +3167,8 @@ fn poll_thread_history(thread: &mut RuneTranscriptState, clock: f64, tx: &mut ru
 /// in-flight ticket here means every visible surface schedules its own wake,
 /// including cards behind the active chat.
 fn poll_thread_ask(thread: &mut RuneTranscriptState, clock: f64, tx: &mut rune::Tx) -> bool {
-    let changed = crate::ask::poll_ask_state(thread, clock);
+    let mut changed = crate::ask::poll_ask_state(thread, clock);
+    changed |= crate::permission_prompt::poll_permission_ask(thread, clock, tx);
     if crate::ask::ask_busy(thread) {
         tx.wake_after(std::time::Duration::from_millis(100));
     } else if let Some(ms) = crate::ask::poll_wait_ms(thread, clock) {

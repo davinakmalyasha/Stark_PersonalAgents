@@ -392,6 +392,12 @@ impl SvTimelineHost for RuneTranscriptState {
     ) -> Option<std::rc::Rc<std::collections::HashMap<String, Option<String>>>> {
         None // standalone host has no session directory to resolve against
     }
+    fn full_codemode(&self, session: &str) -> bool {
+        (session == self.chat_id.as_str())
+            .then_some(self.full_codemode)
+            .flatten()
+            .unwrap_or(false)
+    }
     fn shell_output(&self, shell: &str) -> Option<&str> {
         self.shell_follow.get(shell).map(|f| f.output.as_str())
     }
@@ -718,6 +724,11 @@ impl SvTimelineHost for ShellState {
                 f(&thread.chat_id);
             }
         }
+    }
+    fn full_codemode(&self, session: &str) -> bool {
+        self.shell_thread(session)
+            .and_then(|thread| thread.full_codemode)
+            .unwrap_or(false)
     }
     fn shell_output(&self, shell: &str) -> Option<&str> {
         if let Some(out) = self.transcript.shell_follow.get(shell) {
@@ -1050,6 +1061,11 @@ impl SvTimelineHost for CanvasState {
         for thread in self.sessions.threads.values() {
             f(&thread.chat_id);
         }
+    }
+    fn full_codemode(&self, session: &str) -> bool {
+        thread_by_chat_id(&self.sessions.threads, session)
+            .and_then(|thread| thread.full_codemode)
+            .unwrap_or(false)
     }
     fn shell_output(&self, shell: &str) -> Option<&str> {
         self.sessions
@@ -1547,6 +1563,7 @@ pub fn poll_shell(s: &mut ShellState, now: f64, tx: &mut Tx) -> bool {
 pub fn poll_canvas(s: &mut CanvasState, now: f64, tx: &mut Tx) -> bool {
     if let Some(thread) = s.sheet_thread_mut() {
         crate::rune_transcript::sync_canonical_inbox(thread);
+        crate::permission_prompt::poll_permission_ask(thread, now, tx);
     }
     opencode_ui::popup::poll(s, tx) | session_view::poll(s, now, tx)
 }
@@ -1554,6 +1571,7 @@ pub fn poll_canvas(s: &mut CanvasState, now: f64, tx: &mut Tx) -> bool {
 /// Advance canonical timeline animations/timers for one transcript frame.
 pub fn poll_transcript(s: &mut RuneTranscriptState, now: f64, tx: &mut Tx) -> bool {
     crate::rune_transcript::sync_canonical_inbox(s);
+    crate::permission_prompt::poll_permission_ask(s, now, tx);
     opencode_ui::popup::poll(s, tx) | session_view::poll(s, now, tx)
 }
 

@@ -64,6 +64,9 @@ pub mod motion;
 #[path = "notes.rs"]
 pub mod notes;
 #[cfg(feature = "rune-real")]
+#[path = "permission_prompt.rs"]
+pub mod permission_prompt;
+#[cfg(feature = "rune-real")]
 #[path = "prefs.rs"]
 pub mod prefs;
 #[cfg(all(feature = "rune-real", not(target_arch = "wasm32")))]

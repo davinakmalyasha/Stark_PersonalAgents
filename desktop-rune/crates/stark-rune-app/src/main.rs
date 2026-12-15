@@ -66,6 +66,8 @@ mod motion;
 #[cfg(feature = "rune-real")]
 mod notes;
 #[cfg(feature = "rune-real")]
+mod permission_prompt;
+#[cfg(feature = "rune-real")]
 #[path = "prefs.rs"]
 mod prefs;
 #[cfg(all(feature = "rune-real", not(target_arch = "wasm32")))]

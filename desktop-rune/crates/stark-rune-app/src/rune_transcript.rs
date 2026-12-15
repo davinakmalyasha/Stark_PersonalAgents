@@ -1279,6 +1279,19 @@ pub struct RuneTranscriptState {
     pub inbox_sig: Vec<(String, String, String)>,
     /// Wall-clock seconds of the last shell-follow fetch (poll throttle).
     pub shell_fetched_at: f64,
+    /// Server `full_codemode` flag (`/api/experimental/flag`), fetched once
+    /// by the shell-follow poll; `None` while loading (canonical default).
+    pub full_codemode: Option<bool>,
+    /// Pending backend permission ask (dock panel owns the prompt dock
+    /// while set); refreshed by `poll_permission_ask`.
+    pub permission_ask: Option<crate::permission_prompt::PermissionAsk>,
+    /// Wall-clock seconds of the last permission-list fetch (poll throttle).
+    pub permission_fetched_at: f64,
+    /// Wasm permission-list fetch channel (native polls synchronously).
+    #[allow(dead_code)] // read only by the wasm poll path
+    pub permission_inbox: Option<
+        std::sync::mpsc::Receiver<Result<Option<crate::permission_prompt::PermissionAsk>, String>>,
+    >,
 }
 
 impl std::fmt::Debug for RuneTranscriptState {
@@ -1414,6 +1427,10 @@ impl Clone for RuneTranscriptState {
             popup: Default::default(),
             shell_follow: std::collections::HashMap::new(),
             shell_fetched_at: 0.0,
+            full_codemode: self.full_codemode,
+            permission_ask: self.permission_ask.clone(),
+            permission_fetched_at: 0.0,
+            permission_inbox: None,
             canonical_inbox: None,
             inbox_sig: Vec::new(),
         }
@@ -1567,6 +1584,10 @@ impl RuneTranscriptState {
             popup: Default::default(),
             shell_follow: std::collections::HashMap::new(),
             shell_fetched_at: 0.0,
+            full_codemode: None,
+            permission_ask: None,
+            permission_fetched_at: 0.0,
+            permission_inbox: None,
             canonical_inbox: None,
             inbox_sig: Vec::new(),
         }
@@ -1667,6 +1688,10 @@ impl RuneTranscriptState {
             popup: Default::default(),
             shell_follow: std::collections::HashMap::new(),
             shell_fetched_at: 0.0,
+            full_codemode: None,
+            permission_ask: None,
+            permission_fetched_at: 0.0,
+            permission_inbox: None,
             canonical_inbox: None,
             inbox_sig: Vec::new(),
         }
@@ -1772,6 +1797,10 @@ impl RuneTranscriptState {
             popup: Default::default(),
             shell_follow: std::collections::HashMap::new(),
             shell_fetched_at: 0.0,
+            full_codemode: None,
+            permission_ask: None,
+            permission_fetched_at: 0.0,
+            permission_inbox: None,
             canonical_inbox: None,
             inbox_sig: Vec::new(),
         }
@@ -5089,6 +5118,17 @@ pub fn poll_shell_follow(s: &mut RuneTranscriptState) -> bool {
             return false;
         }
         let (api_host, api_port) = (s.api_host.clone(), s.api_port);
+        // One-shot server flag read (canonical `full_codemode` host hook).
+        if s.full_codemode.is_none() {
+            if let Ok(flags) =
+                crate::transport::get_json(&api_host, api_port, "/api/experimental/flag")
+            {
+                s.full_codemode = flags
+                    .get("data")
+                    .and_then(|data| data.get("full_codemode"))
+                    .and_then(serde_json::Value::as_bool);
+            }
+        }
         let mut changed = false;
         for id in ids {
             let known = s.shell_follow.get(&id).cloned().unwrap_or_default();
@@ -8548,11 +8588,15 @@ fn transcript_body_with<
     // return) instead of stacking above it. The composer is not built at all
     // while the panel is up, so its draft/state stays untouched for later.
     let ask_batch = s.ask.visible_batch(&s.chat_id).cloned();
+    // A pending permission ask owns the dock too (same replacement
+    // contract as the ask panel): the composer is not built while either
+    // panel is up.
+    let permission_pending = s.permission_ask.is_some();
     // Composer card: shared `.premium-surface` dock (see `composer.rs`).
     // Send (button or Enter) stages the field as a user row, marks the run
     // live, and spawns the blocking chat-run thread; frames land in
     // `inbox`, drained by the `poll` hook before every frame.
-    let composer_card = if ask_batch.is_some() {
+    let composer_card = if ask_batch.is_some() || permission_pending {
         None
     } else {
         Some(thread_composer::<S>(s, which, dock_compact))
@@ -8564,7 +8608,7 @@ fn transcript_body_with<
         // The ask slot has the same 6pt top/bottom (its inline paddingBottom
         // overrides `md:pb-2`), while the composer dock keeps the tuned 10pt
         // top the transcript math above already proved out.
-        let ask_up = ask_batch.is_some();
+        let ask_up = ask_batch.is_some() || permission_pending;
         rune::el()
             .key("composer-dock")
             .w_full()
@@ -8579,15 +8623,19 @@ fn transcript_body_with<
             .pt(6.0)
             .pb(14.0)
     };
-    let ask_up = ask_batch.is_some();
-    let dock_child = match ask_batch {
-        Some(batch) => {
-            // The home card's PromptDock renders the ask panel without the
-            // canvas card's `compact` variant (only `CanvasItemCard` passes
-            // `compact`), so its type scale stays full-size inside the card.
-            super::ask::ask_panel::<S>(&batch, &s.ask, which, false, window_h)
+    let ask_up = ask_batch.is_some() || permission_pending;
+    let dock_child = if permission_pending {
+        super::permission_prompt::permission_panel::<S>(s, which)
+    } else {
+        match ask_batch {
+            Some(batch) => {
+                // The home card's PromptDock renders the ask panel without the
+                // canvas card's `compact` variant (only `CanvasItemCard` passes
+                // `compact`), so its type scale stays full-size inside the card.
+                super::ask::ask_panel::<S>(&batch, &s.ask, which, false, window_h)
+            }
+            None => composer_card.expect("composer built when no question is pending"),
         }
-        None => composer_card.expect("composer built when no question is pending"),
     };
     // The queue pullout attaches to the top edge of the composer, matching
     // the reference `SessionQueuePanel`. A pending question owns the dock, so
@@ -10729,6 +10777,49 @@ mod tests {
                 .iter()
                 .map(|r| (r.key.as_str(), r.role))
                 .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn permission_panel_replaces_dock_and_allow_clears() {
+        use super::*;
+        use rune::{Env, Runtime};
+        let mut init = RuneTranscriptState::screenshot();
+        init.live = false;
+        init.api_port = 1; // closed port: the reply POST never lands
+        init.permission_ask = Some(crate::permission_prompt::PermissionAsk {
+            id: "perm-1".to_string(),
+            action: "edit".to_string(),
+            resources: vec!["src/main.rs".to_string()],
+            message: Some("Allow editing this file?".to_string()),
+            save: vec!["src/**".to_string()],
+        });
+        fn home_view(s: &RuneTranscriptState, _cx: &mut Cx<RuneTranscriptState>) -> El {
+            home_transcript_body::<RuneTranscriptState>(s, Thread::Main, 468.0, 720.0, false)
+        }
+        let mut rt = Runtime::new(init, home_view, (468.0, 720.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("permission-panel").is_some(), "panel owns the dock");
+        assert!(
+            rt.find("permission-allow-once").is_some(),
+            "allow once mounted"
+        );
+        assert!(
+            rt.find("permission-allow-always").is_some(),
+            "always mounted when saveable"
+        );
+        assert!(rt.find("permission-reject").is_some(), "reject mounted");
+        assert!(
+            rt.find("composer-input").is_none(),
+            "composer not built while the ask is pending"
+        );
+        let (x, y) = rt.find("permission-allow-once").expect("allow placed");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(
+            rt.state.permission_ask.is_none(),
+            "allow clears the ask optimistically"
         );
     }
 

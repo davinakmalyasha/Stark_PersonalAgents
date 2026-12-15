@@ -1458,6 +1458,19 @@ hash (no per-blob row id), hydration has no byte cache, and
 tool-result media externalizes only through the user-message
 image path (Stark tool outcomes are text-only).
 
+## Browser tunnel
+
+`GET /api/experimental/browser/tunnel` runs upstream's check
+order (origin, WS upgrade, ticket-not-in-query, ticket header,
+session/connection/protocol headers, attachment binding) and
+answers empty 403s throughout: Stark has no browser attachment
+registry or ticket minting yet, so no ticket can bind (the
+auth layer bypasses pairing for ticketed upgrades like
+upstream). Non-upgrade requests get Axum's 426 from the
+`WebSocketUpgrade` extractor before handler checks (upstream
+answers empty 400/403). The multiplexed attachment gateway
+lands with the desktop browser attachment subsystem.
+
 ## Voice routes (canonical)
 
 `GET /api/experimental/voice/models` lists custom realtime

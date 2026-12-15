@@ -1200,6 +1200,10 @@ async fn main() -> anyhow::Result<()> {
             post(permissions::voice_session_handler),
         )
         .route(
+            "/api/experimental/browser/tunnel",
+            get(browser_tunnel_handler),
+        )
+        .route(
             "/api/permission/request",
             get(permissions::permission_request_list_handler),
         )
@@ -17850,6 +17854,69 @@ async fn pty_connect_handler(
     .into_response()
 }
 
+/// `GET /api/experimental/browser/tunnel` (upstream
+/// `browser.tunnel`): binary WebSocket multiplexing one live
+/// desktop browser attachment, authorized by a single-use
+/// attachment-bound ticket header minted via browser RPC. Stark
+/// has no browser attachment registry or ticket minting yet, so
+/// no ticket can bind and every well-formed upgrade answers the
+/// upstream 403 (checks run in upstream order).
+async fn browser_tunnel_handler(
+    axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
+    headers: HeaderMap,
+    ws: axum::extract::ws::WebSocketUpgrade,
+) -> Response {
+    let _ = ws;
+    if !pty_origin_allowed(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let query_ticket = raw_query.as_deref().is_some_and(|query| {
+        url::form_urlencoded::parse(query.as_bytes()).any(|(key, _)| key == "ticket")
+    });
+    if query_ticket {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let header = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    };
+    if header("x-opencode-browser-ticket").is_none() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let session_id = header("x-opencode-browser-session")
+        .map(str::to_string)
+        .or_else(|| {
+            raw_query
+                .as_deref()
+                .and_then(|query| single_search_param(Some(query), "sessionID"))
+        });
+    let connection_id = header("x-opencode-browser-connection")
+        .map(str::to_string)
+        .or_else(|| {
+            raw_query
+                .as_deref()
+                .and_then(|query| single_search_param(Some(query), "connectionID"))
+        });
+    let protocol_raw = header("x-opencode-browser-protocol")
+        .map(str::to_string)
+        .or_else(|| {
+            raw_query
+                .as_deref()
+                .and_then(|query| single_search_param(Some(query), "protocol"))
+        });
+    let protocol_ok = protocol_raw
+        .and_then(|raw| raw.parse::<f64>().ok())
+        .is_some_and(|value| value == 1.0);
+    if session_id.is_none() || connection_id.is_none() || !protocol_ok {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    // No live attachment can bind a ticket in Stark yet.
+    StatusCode::FORBIDDEN.into_response()
+}
+
 // ---------------------------------------------------------------------------
 // Shell commands (upstream `Shell` service handlers).
 // ---------------------------------------------------------------------------
@@ -18285,6 +18352,23 @@ async fn auth_middleware(
     if request.method() == axum::http::Method::GET
         && is_pty_connect_path(path)
         && single_search_param(request.uri().query(), "ticket").is_some()
+    {
+        return next.run(request).await;
+    }
+    // Browser tunnel upgrades authorize by attachment ticket header
+    // (upstream bypass); the handler validates it.
+    if request.method() == axum::http::Method::GET
+        && path == "/api/experimental/browser/tunnel"
+        && request
+            .headers()
+            .get("x-opencode-browser-ticket")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| !value.trim().is_empty())
+        && request
+            .headers()
+            .get("upgrade")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.eq_ignore_ascii_case("websocket"))
     {
         return next.run(request).await;
     }
@@ -22482,6 +22566,74 @@ mod tests {
         let value: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(value["_tag"], "ServiceUnavailableError");
         assert_eq!(value["service"], "opencode");
+    }
+
+    #[tokio::test]
+    async fn browser_tunnel_rejects_without_binding() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
+        let app = Router::new()
+            .route(
+                "/api/experimental/browser/tunnel",
+                get(browser_tunnel_handler),
+            )
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        async fn handshake(port: u16, request: &str) -> String {
+            let mut stream = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
+                .await
+                .unwrap();
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut buf = [0u8; 1024];
+            let n = tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut buf))
+                .await
+                .expect("response within deadline")
+                .unwrap();
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        }
+
+        let base = "Host: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n";
+        // No ticket header -> upstream 403.
+        let resp = handshake(
+            port,
+            &format!("GET /api/experimental/browser/tunnel HTTP/1.1\r\n{base}\r\n"),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+        // Ticket in query -> 403 even with header ticket present.
+        let resp = handshake(
+            port,
+            &format!(
+                "GET /api/experimental/browser/tunnel?ticket=abc HTTP/1.1\r\n{base}x-opencode-browser-ticket: abc\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+        // Full headers but no live attachment can bind -> 403.
+        let resp = handshake(
+            port,
+            &format!(
+                "GET /api/experimental/browser/tunnel HTTP/1.1\r\n{base}x-opencode-browser-ticket: abc\r\nx-opencode-browser-session: chat-1\r\nx-opencode-browser-connection: conn-1\r\nx-opencode-browser-protocol: 1\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+        // Wrong protocol version -> 403.
+        let resp = handshake(
+            port,
+            &format!(
+                "GET /api/experimental/browser/tunnel HTTP/1.1\r\n{base}x-opencode-browser-ticket: abc\r\nx-opencode-browser-session: chat-1\r\nx-opencode-browser-connection: conn-1\r\nx-opencode-browser-protocol: 2\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
     }
 
     #[test]

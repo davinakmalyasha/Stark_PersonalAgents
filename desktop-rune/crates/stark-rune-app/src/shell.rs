@@ -2579,6 +2579,10 @@ fn icon_arrow_right(size: f32, color: rune::Color) -> Shape {
 /// and refreshes status rooms at most every 10–15s, so runs started from the
 /// dock keep streaming on the map. Card `running` flags mirror thread liveness.
 pub fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
+    // Canonical dock morph compares the shown request across this poll
+    // (reference kernel `poll_dock_morph`): appear/disappear springs the
+    // composer surface and moves focus.
+    let dock_shown_before = session_view::dock::shown(s);
     // Canonical timeline animations/timers (disclosures, line reveal,
     // working/jump state) advance every frame, like the reference host.
     let mut changed = crate::canonical_host::poll_shell(s, clock, tx);
@@ -2922,6 +2926,11 @@ pub fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
     if crate::presence::tick(s, clock, tx) {
         changed = true;
     }
+    session_view::dock::permission::sync(s);
+    if session_view::dock::shown(s) != dock_shown_before {
+        session_view::dock::morph(s, tx);
+        changed = true;
+    }
     changed
 }
 
@@ -3170,6 +3179,9 @@ fn poll_thread_history(thread: &mut RuneTranscriptState, clock: f64, tx: &mut ru
 fn poll_thread_ask(thread: &mut RuneTranscriptState, clock: f64, tx: &mut rune::Tx) -> bool {
     let mut changed = crate::ask::poll_ask_state(thread, clock);
     changed |= crate::permission_prompt::poll_permission_ask(thread, clock, tx);
+    // Canonical permission FIFO pin reconciles against this thread's queue
+    // every poll (the reference kernel's `poll_dock_morph`).
+    changed |= session_view::dock::permission::sync(thread);
     if crate::ask::ask_busy(thread) {
         tx.wake_after(std::time::Duration::from_millis(100));
     } else if let Some(ms) = crate::ask::poll_wait_ms(thread, clock) {
@@ -4228,6 +4240,13 @@ fn shell_key(s: &mut ShellState, key: &rune::KeyEvent, tx: &mut rune::Tx) -> boo
         return true;
     }
     if crate::find::handle_key(s, key, tx) {
+        return true;
+    }
+    // Canonical question dock keys while a question shows on the active
+    // surface (arrows/Enter/digits, arrival guard inside).
+    if session_view::dock::question::id(s).is_some()
+        && session_view::dock::question::key(s, key, tx)
+    {
         return true;
     }
     if !s.palette.open && key.mods.primary() && key.key == rune::Key::Tab {

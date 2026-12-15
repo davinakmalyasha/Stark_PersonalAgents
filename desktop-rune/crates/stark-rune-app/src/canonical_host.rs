@@ -42,10 +42,12 @@ fn subagent_waiting_in(thread: &RuneTranscriptState) -> bool {
     !thread.ask.batches.is_empty()
 }
 
-/// Canonical waiting state for one thread: a pending question batch reads
-/// as Answer (Desktop's form pending); permission asks ride Stark's ask
-/// panel too, so they surface here until the canonical dock lands (A7).
+/// Canonical waiting state for one thread: a pending permission reads as
+/// Approval, a pending question batch as Answer (Desktop's pending kinds).
 fn session_waiting_in(thread: &RuneTranscriptState) -> Option<session_view::working::Waiting> {
+    if !thread.permission_pending.is_empty() {
+        return Some(session_view::working::Waiting::Approval);
+    }
     (!thread.ask.batches.is_empty()).then_some(session_view::working::Waiting::Answer)
 }
 
@@ -459,6 +461,278 @@ impl SvTimelineHost for RuneTranscriptState {
             .flatten()
     }
     session_view::delegate_view_state!(canonical_view);
+}
+
+// ---------------------------------------------------------------------------
+// Canonical dock (question / permission faces) — Stark transport adapter.
+// Rendering + state machine are upstream `session_view::dock`; Stark
+// translates its ask batches / permission list into canonical `Pending`
+// values and sends replies over Stark endpoints (see `permission_prompt`,
+// `ask`). The reference app's `DockHost` impl
+// (`apps/desktop/src/shell/view/composer.rs`) is the model.
+// ---------------------------------------------------------------------------
+
+use opencode_kit::model::{Field, FieldKind, FieldOption, Pending};
+
+impl RuneTranscriptState {
+    /// The visible ask batch as a canonical question form. Canonical
+    /// classic prompts render `description` (falling back to `title`), so
+    /// the Stark question text goes in `description` and the optional
+    /// detail in `title`; every Stark question is required and offers a
+    /// custom answer, matching the old Stark panel's submit guard.
+    pub fn ask_pending_form(&self) -> Option<Pending> {
+        let batch = self.ask.visible_batch(&self.chat_id)?;
+        let fields = batch
+            .questions
+            .iter()
+            .map(|q| Field {
+                key: q.id.clone(),
+                title: q.detail.clone().unwrap_or_default(),
+                description: q.question.clone(),
+                kind: if q.multi {
+                    FieldKind::Multi
+                } else {
+                    FieldKind::Text
+                },
+                options: q
+                    .options
+                    .iter()
+                    .map(|o| FieldOption {
+                        value: o.label.clone(),
+                        label: o.label.clone(),
+                        description: o.description.clone().unwrap_or_default(),
+                    })
+                    .collect(),
+                custom: true,
+                required: true,
+                min_items: None,
+                max_items: None,
+            })
+            .collect();
+        Some(Pending::Form {
+            id: batch.batch_id.clone(),
+            session: self.chat_id.clone(),
+            directory: None,
+            title: String::new(),
+            fields,
+            secret: None,
+            kind: Some("question".to_string()),
+        })
+    }
+
+    /// This thread's canonical pending queue: permission asks (FIFO,
+    /// already canonical `Pending`s from the backend list) plus the
+    /// visible question batch as a form. `dock::face` picks precedence
+    /// (question > permission); `permission::sync` pins the FIFO head.
+    pub fn dock_pending_list(&self) -> Vec<Pending> {
+        let mut out = self.permission_pending.clone();
+        if let Some(form) = self.ask_pending_form() {
+            out.push(form);
+        }
+        out
+    }
+
+    /// Stark ask answer body translated from canonical Dock answers
+    /// (picks = option values = Stark labels, typed = custom text when
+    /// the custom row is on).
+    pub fn dock_question_body(&self, id: &str) -> Option<serde_json::Value> {
+        let batch = self.ask.visible_batch(&self.chat_id)?;
+        if batch.batch_id != id {
+            return None;
+        }
+        let answers: Vec<serde_json::Value> = batch
+            .questions
+            .iter()
+            .map(|q| {
+                let k = format!("{id}/{}", q.id);
+                let selected = self.dock.picks.get(&k).cloned().unwrap_or_default();
+                let custom = if self.dock.custom_on(&k) {
+                    self.dock
+                        .typed
+                        .get(&k)
+                        .map(|t| t.text.trim().to_string())
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                serde_json::json!({ "id": q.id, "selected": selected, "custom": custom })
+            })
+            .collect();
+        Some(serde_json::json!({ "batch_id": id, "answers": answers }))
+    }
+
+    fn dock_thread_submit_form(&mut self, id: &str) {
+        if self.ask.submitting {
+            return;
+        }
+        let Some(batch) = self.ask.visible_batch(&self.chat_id).cloned() else {
+            return;
+        };
+        let Some(body) = self.dock_question_body(id) else {
+            return;
+        };
+        crate::ask::submit_prepared(self, &batch, body);
+    }
+}
+
+impl session_view::composer::ComposerHost for RuneTranscriptState {
+    fn composer_edit(&self) -> &rune::TextEdit {
+        &self.edit
+    }
+    fn composer_edit_mut(&mut self) -> &mut rune::TextEdit {
+        &mut self.edit
+    }
+    fn composer_busy(&self) -> bool {
+        self.live
+    }
+    fn composer_send(&mut self, _tx: &mut Tx) {
+        crate::rune_transcript::stage_send(self);
+    }
+    fn composer_stop(&mut self, _tx: &mut Tx) {
+        crate::rune_transcript::stage_abort(self);
+    }
+    fn composer_face(&self, p: &session_view::palette::Pal) -> Option<Vec<rune::El>> {
+        session_view::dock::face(self, p)
+    }
+    fn composer_face_bare(&self) -> bool {
+        session_view::dock::bare(self)
+    }
+    fn composer_face_transition(&self) -> rune::Transition {
+        session_view::dock::face_transition(self.knobs())
+    }
+}
+
+impl session_view::dock::DockHost for RuneTranscriptState {
+    fn dock(&self) -> &session_view::dock::Dock {
+        &self.dock
+    }
+    fn dock_mut(&mut self) -> &mut session_view::dock::Dock {
+        &mut self.dock
+    }
+    fn dock_pending(&self, _id: &str) -> Vec<Pending> {
+        self.dock_pending_list()
+    }
+    fn dock_parent(&self, _id: &str) -> Option<String> {
+        // Per-thread adapter: this thread's queue only ever holds its own
+        // session, so no lineage filtering applies.
+        None
+    }
+    fn dock_question_composer(&self) -> bool {
+        // Reference default (Desktop `questionComposer`, on in every build).
+        true
+    }
+    fn dock_pane_h(&self) -> Option<f32> {
+        let (_, h) = crate::rune_transcript::transcript_window();
+        (h > 0.0).then_some(h)
+    }
+    fn dock_reply_permission(&mut self, id: &str, decision: &str) {
+        crate::permission_prompt::reply_permission(self, id, decision);
+    }
+    fn dock_submit_form(&mut self, id: &str) {
+        self.dock_thread_submit_form(id);
+    }
+    fn dock_dismiss_form(&mut self, id: &str) {
+        // Stark ask semantics: dismiss is client-only (the batch stays
+        // pending for voice/other surfaces), exactly as before.
+        self.ask.dismiss(id);
+        self.dock.forget(id);
+    }
+    fn dock_waiting(&self, id: &str) -> bool {
+        self.dock_pending_list().iter().any(|p| p.id() == id)
+    }
+    fn dock_busy(&self, id: &str) -> bool {
+        self.ask.submitting
+            && self
+                .ask
+                .visible_batch(&self.chat_id)
+                .is_some_and(|b| b.batch_id == id)
+    }
+}
+
+fn shell_dock_thread(s: &ShellState) -> &RuneTranscriptState {
+    s.canvas.sheet_thread().unwrap_or(&s.transcript)
+}
+
+fn shell_dock_thread_mut(s: &mut ShellState) -> &mut RuneTranscriptState {
+    if s.canvas.sheet_thread().is_some() {
+        s.canvas.sheet_thread_mut().expect("sheet thread checked")
+    } else {
+        &mut s.transcript
+    }
+}
+
+impl session_view::composer::ComposerHost for ShellState {
+    fn composer_edit(&self) -> &rune::TextEdit {
+        &shell_dock_thread(self).edit
+    }
+    fn composer_edit_mut(&mut self) -> &mut rune::TextEdit {
+        &mut shell_dock_thread_mut(self).edit
+    }
+    fn composer_busy(&self) -> bool {
+        shell_dock_thread(self).live
+    }
+    fn composer_send(&mut self, _tx: &mut Tx) {
+        crate::rune_transcript::stage_send(shell_dock_thread_mut(self));
+    }
+    fn composer_stop(&mut self, _tx: &mut Tx) {
+        crate::rune_transcript::stage_abort(shell_dock_thread_mut(self));
+    }
+    fn composer_face(&self, p: &session_view::palette::Pal) -> Option<Vec<rune::El>> {
+        session_view::dock::face(self, p)
+    }
+    fn composer_face_bare(&self) -> bool {
+        session_view::dock::bare(self)
+    }
+    fn composer_face_transition(&self) -> rune::Transition {
+        session_view::dock::face_transition(self.knobs())
+    }
+}
+
+impl session_view::dock::DockHost for ShellState {
+    fn dock(&self) -> &session_view::dock::Dock {
+        &shell_dock_thread(self).dock
+    }
+    fn dock_mut(&mut self) -> &mut session_view::dock::Dock {
+        &mut shell_dock_thread_mut(self).dock
+    }
+    fn dock_pending(&self, _id: &str) -> Vec<Pending> {
+        shell_dock_thread(self).dock_pending_list()
+    }
+    fn dock_parent(&self, _id: &str) -> Option<String> {
+        None
+    }
+    fn dock_question_composer(&self) -> bool {
+        true
+    }
+    fn dock_pane_h(&self) -> Option<f32> {
+        let (_, h) = crate::rune_transcript::transcript_window();
+        (h > 0.0).then_some(h)
+    }
+    fn dock_reply_permission(&mut self, id: &str, decision: &str) {
+        crate::permission_prompt::reply_permission(shell_dock_thread_mut(self), id, decision);
+    }
+    fn dock_submit_form(&mut self, id: &str) {
+        shell_dock_thread_mut(self).dock_thread_submit_form(id);
+    }
+    fn dock_dismiss_form(&mut self, id: &str) {
+        let thread = shell_dock_thread_mut(self);
+        thread.ask.dismiss(id);
+        thread.dock.forget(id);
+    }
+    fn dock_waiting(&self, id: &str) -> bool {
+        shell_dock_thread(self)
+            .dock_pending_list()
+            .iter()
+            .any(|p| p.id() == id)
+    }
+    fn dock_busy(&self, id: &str) -> bool {
+        let thread = shell_dock_thread(self);
+        thread.ask.submitting
+            && thread
+                .ask
+                .visible_batch(&thread.chat_id)
+                .is_some_and(|b| b.batch_id == id)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1603,14 +1877,20 @@ pub fn poll_canvas(s: &mut CanvasState, now: f64, tx: &mut Tx) -> bool {
     if let Some(thread) = s.sheet_thread_mut() {
         crate::rune_transcript::sync_canonical_inbox(thread);
         crate::permission_prompt::poll_permission_ask(thread, now, tx);
+        session_view::dock::permission::sync(thread);
     }
     opencode_ui::popup::poll(s, tx) | session_view::poll(s, now, tx)
 }
 
 /// Advance canonical timeline animations/timers for one transcript frame.
 pub fn poll_transcript(s: &mut RuneTranscriptState, now: f64, tx: &mut Tx) -> bool {
+    let shown_before = session_view::dock::shown(s);
     crate::rune_transcript::sync_canonical_inbox(s);
     crate::permission_prompt::poll_permission_ask(s, now, tx);
+    session_view::dock::permission::sync(s);
+    if session_view::dock::shown(s) != shown_before {
+        session_view::dock::morph(s, tx);
+    }
     opencode_ui::popup::poll(s, tx) | session_view::poll(s, now, tx)
 }
 
@@ -1643,5 +1923,104 @@ mod tests {
             assert!(resolve_reply_media(Some(&dir_str), "../escape.png", None).is_none());
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    fn ask_state() -> RuneTranscriptState {
+        let mut s = RuneTranscriptState::screenshot();
+        s.chat_id = "chat-a".to_string();
+        let batches = crate::ask::AskBatch::list_from_json(&serde_json::json!({
+            "batches": [{
+                "batch_id": "b1",
+                "chat_id": "chat-a",
+                "created": 42,
+                "questions": [{
+                    "id": "q1",
+                    "question": "Which branch?",
+                    "detail": "Pick one",
+                    "options": ["main", {"label": "dev", "description": "integration"}],
+                }, {
+                    "id": "q2",
+                    "question": "Which files?",
+                    "multi_select": true,
+                    "options": [{"label": "frontend"}, "backend"],
+                }]
+            }]
+        }));
+        s.ask.adopt(batches);
+        assert!(s.ask.bind_visible("chat-a"));
+        s
+    }
+
+    #[test]
+    fn ask_batch_maps_to_canonical_form() {
+        use opencode_kit::model::{FieldKind, Pending};
+        let s = ask_state();
+        let Some(Pending::Form {
+            id,
+            session,
+            fields,
+            secret,
+            ..
+        }) = s.ask_pending_form()
+        else {
+            panic!("visible batch must map to a canonical form");
+        };
+        assert_eq!(id, "b1");
+        assert_eq!(session, "chat-a");
+        assert!(secret.is_none());
+        assert_eq!(fields.len(), 2);
+        // Canonical prompt renders `description` (upstream question fields:
+        // description = the question, title = short detail/header).
+        assert_eq!(fields[0].description, "Which branch?");
+        assert_eq!(fields[0].title, "Pick one");
+        assert_eq!(fields[0].kind, FieldKind::Text);
+        assert!(fields[0].custom && fields[0].required);
+        assert_eq!(fields[0].options.len(), 2);
+        assert_eq!(fields[0].options[1].value, "dev");
+        assert_eq!(fields[0].options[1].description, "integration");
+        assert_eq!(fields[1].kind, FieldKind::Multi);
+    }
+
+    #[test]
+    fn dock_answers_translate_to_stark_ask_body() {
+        let mut s = ask_state();
+        s.dock
+            .picks
+            .insert("b1/q1".to_string(), vec!["dev".to_string()]);
+        s.dock
+            .picks
+            .insert("b1/q2".to_string(), vec!["backend".to_string()]);
+        let body = s.dock_question_body("b1").expect("body");
+        assert_eq!(body["batch_id"], "b1");
+        assert_eq!(body["answers"][0]["id"], "q1");
+        assert_eq!(body["answers"][0]["selected"], serde_json::json!(["dev"]));
+        assert_eq!(body["answers"][0]["custom"], "");
+        assert_eq!(
+            body["answers"][1]["selected"],
+            serde_json::json!(["backend"])
+        );
+        assert!(s.dock_question_body("other").is_none());
+    }
+
+    #[test]
+    fn dock_dismiss_is_local_and_clears_answers() {
+        use session_view::dock::DockHost;
+        let mut s = ask_state();
+        s.dock
+            .picks
+            .insert("b1/q1".to_string(), vec!["main".to_string()]);
+        s.dock_dismiss_form("b1");
+        assert!(
+            s.ask.visible_batch("chat-a").is_none(),
+            "dismissed batch hides locally"
+        );
+        assert!(
+            s.dock.picks.is_empty(),
+            "canonical dock answers cleared on dismiss"
+        );
+        assert!(
+            s.ask_pending_form().is_none(),
+            "dismissed batch leaves the canonical pending queue"
+        );
     }
 }

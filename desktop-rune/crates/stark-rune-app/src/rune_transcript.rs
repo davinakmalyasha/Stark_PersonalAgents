@@ -1282,21 +1282,25 @@ pub struct RuneTranscriptState {
     /// Server `full_codemode` flag (`/api/experimental/flag`), fetched once
     /// by the shell-follow poll; `None` while loading (canonical default).
     pub full_codemode: Option<bool>,
-    /// Pending backend permission ask (dock panel owns the prompt dock
-    /// while set); refreshed by `poll_permission_ask`.
-    pub permission_ask: Option<crate::permission_prompt::PermissionAsk>,
+    /// Pending backend permission asks in FIFO order (canonical
+    /// `Pending::Permission`s; the canonical permission dock owns the
+    /// prompt dock while non-empty); refreshed by `poll_permission_ask`.
+    pub permission_pending: Vec<opencode_kit::model::Pending>,
     /// Wall-clock seconds of the last permission-list fetch (poll throttle).
     pub permission_fetched_at: f64,
     /// Wasm permission-list fetch channel (native polls synchronously).
     #[allow(dead_code)] // read only by the wasm poll path
-    pub permission_inbox: Option<
-        std::sync::mpsc::Receiver<Result<Option<crate::permission_prompt::PermissionAsk>, String>>,
-    >,
+    pub permission_inbox:
+        Option<std::sync::mpsc::Receiver<Result<Vec<opencode_kit::model::Pending>, String>>>,
     /// Synthetic child thread backing the canonical drill timeline
     /// (rows mirrored from the open drill; see `sync_drill_canonical`).
     pub drill_canonical: std::cell::RefCell<Option<Box<RuneTranscriptState>>>,
     /// Signature of the rows the synthetic drill thread was synced from.
     pub drill_canonical_sig: std::cell::Cell<u64>,
+    /// Canonical dock state for this thread (question picks/typed/custom,
+    /// permission FIFO pin, arrival guard) — `session_view::dock::Dock`,
+    /// the same state the reference app keeps in its window slot.
+    pub dock: session_view::dock::Dock,
 }
 
 impl std::fmt::Debug for RuneTranscriptState {
@@ -1433,11 +1437,12 @@ impl Clone for RuneTranscriptState {
             shell_follow: std::collections::HashMap::new(),
             shell_fetched_at: 0.0,
             full_codemode: self.full_codemode,
-            permission_ask: self.permission_ask.clone(),
+            permission_pending: self.permission_pending.clone(),
             permission_fetched_at: 0.0,
             permission_inbox: None,
             drill_canonical: std::cell::RefCell::new(None),
             drill_canonical_sig: std::cell::Cell::new(0),
+            dock: session_view::dock::Dock::default(),
             canonical_inbox: None,
             inbox_sig: Vec::new(),
         }
@@ -1592,11 +1597,12 @@ impl RuneTranscriptState {
             shell_follow: std::collections::HashMap::new(),
             shell_fetched_at: 0.0,
             full_codemode: None,
-            permission_ask: None,
+            permission_pending: Vec::new(),
             permission_fetched_at: 0.0,
             permission_inbox: None,
             drill_canonical: std::cell::RefCell::new(None),
             drill_canonical_sig: std::cell::Cell::new(0),
+            dock: session_view::dock::Dock::default(),
             canonical_inbox: None,
             inbox_sig: Vec::new(),
         }
@@ -1698,11 +1704,12 @@ impl RuneTranscriptState {
             shell_follow: std::collections::HashMap::new(),
             shell_fetched_at: 0.0,
             full_codemode: None,
-            permission_ask: None,
+            permission_pending: Vec::new(),
             permission_fetched_at: 0.0,
             permission_inbox: None,
             drill_canonical: std::cell::RefCell::new(None),
             drill_canonical_sig: std::cell::Cell::new(0),
+            dock: session_view::dock::Dock::default(),
             canonical_inbox: None,
             inbox_sig: Vec::new(),
         }
@@ -1809,11 +1816,12 @@ impl RuneTranscriptState {
             shell_follow: std::collections::HashMap::new(),
             shell_fetched_at: 0.0,
             full_codemode: None,
-            permission_ask: None,
+            permission_pending: Vec::new(),
             permission_fetched_at: 0.0,
             permission_inbox: None,
             drill_canonical: std::cell::RefCell::new(None),
             drill_canonical_sig: std::cell::Cell::new(0),
+            dock: session_view::dock::Dock::default(),
             canonical_inbox: None,
             inbox_sig: Vec::new(),
         }
@@ -2077,7 +2085,7 @@ pub(crate) fn with_kit<R>(f: impl FnOnce(&rune_kit::Kit) -> R) -> R {
 /// through every transcript builder.
 static mut TRANSCRIPT_WINDOW: (f32, f32) = (468.0, 720.0);
 
-fn transcript_window() -> (f32, f32) {
+pub(crate) fn transcript_window() -> (f32, f32) {
     // SAFETY: views run single-threaded on the UI thread.
     unsafe { TRANSCRIPT_WINDOW }
 }
@@ -3949,13 +3957,22 @@ pub fn transcript_view(s: &RuneTranscriptState, cx: &mut Cx<RuneTranscriptState>
     let pal = session_view::palette::pal(true);
     root = root.children(session_view::overlays(s, &pal, cx));
     root = root.children(opencode_ui::popup::view(s, &pal));
-    root
+    // Canonical question keys (arrows/Enter/digits) while a question shows.
+    root.on_key(
+        |s: &mut RuneTranscriptState, key: &rune::KeyEvent, tx: &mut rune::Tx| {
+            session_view::dock::question::key(s, key, tx)
+        },
+    )
 }
 
 /// Transcript body shared by the standalone view and the shell: rows read
 /// `s`, handlers resolve through `S: TranscriptHost` for `which` thread.
 pub fn transcript_body<
-    S: TranscriptHost + crate::settings::SettingsHost + session_view::TimelineHost + 'static,
+    S: TranscriptHost
+        + crate::settings::SettingsHost
+        + session_view::TimelineHost
+        + session_view::dock::DockHost
+        + 'static,
 >(
     host: &S,
     which: Thread,
@@ -3977,7 +3994,11 @@ pub fn transcript_body<
 
 /// The body without the live banner (sheet uses this + its own banner).
 pub fn transcript_view_body<
-    S: TranscriptHost + crate::settings::SettingsHost + session_view::TimelineHost + 'static,
+    S: TranscriptHost
+        + crate::settings::SettingsHost
+        + session_view::TimelineHost
+        + session_view::dock::DockHost
+        + 'static,
 >(
     host: &S,
     which: Thread,
@@ -7391,7 +7412,11 @@ fn conversation_rail<S: TranscriptHost + 'static>(
 /// Home chat card body (`HouseChat` `variant="home"`): no header row — the
 /// card is the floating conversation panel, just messages + prompt dock.
 pub fn home_transcript_body<
-    S: TranscriptHost + crate::settings::SettingsHost + session_view::TimelineHost + 'static,
+    S: TranscriptHost
+        + crate::settings::SettingsHost
+        + session_view::TimelineHost
+        + session_view::dock::DockHost
+        + 'static,
 >(
     host: &S,
     which: Thread,
@@ -8159,7 +8184,11 @@ fn canonical_viewport<
 // Layout flags stay explicit: head, dock, sheets, home width, window height, fold.
 #[allow(clippy::too_many_arguments)]
 fn transcript_body_with<
-    S: TranscriptHost + crate::settings::SettingsHost + session_view::TimelineHost + 'static,
+    S: TranscriptHost
+        + crate::settings::SettingsHost
+        + session_view::TimelineHost
+        + session_view::dock::DockHost
+        + 'static,
 >(
     host: &S,
     which: Thread,
@@ -8677,19 +8706,25 @@ fn transcript_body_with<
                 .color(rune::color::hex("#ededf0").unwrap_or(rune::Color::BLACK)),
         );
     }
-    // A pending question replaces the whole prompt dock (`PromptDock`'s early
-    // return) instead of stacking above it. The composer is not built at all
-    // while the panel is up, so its draft/state stays untouched for later.
-    let ask_batch = s.ask.visible_batch(&s.chat_id).cloned();
-    // A pending permission ask owns the dock too (same replacement
-    // contract as the ask panel): the composer is not built while either
-    // panel is up.
-    let permission_pending = s.permission_ask.is_some();
+    // Canonical dock face (question > permission, upstream
+    // `session_view::dock`) owns the prompt dock while a request waits:
+    // the composer is not built at all while the face is up, so its draft
+    // stays untouched for later. The face renders through the root host's
+    // active session (ShellState: sheet thread when open, else main), so
+    // only the body that IS the active session mounts it.
+    let dock_pal = session_view::palette::pal(true);
+    let is_active_body = host.active_session_id() == Some(s.chat_id.as_str());
+    let dock_face = if is_active_body {
+        session_view::composer::request_dock(host, &dock_pal)
+    } else {
+        None
+    };
+    let face_up = dock_face.is_some();
     // Composer card: shared `.premium-surface` dock (see `composer.rs`).
     // Send (button or Enter) stages the field as a user row, marks the run
     // live, and spawns the blocking chat-run thread; frames land in
     // `inbox`, drained by the `poll` hook before every frame.
-    let composer_card = if ask_batch.is_some() || permission_pending {
+    let composer_card = if face_up {
         None
     } else {
         Some(thread_composer::<S>(s, which, dock_compact))
@@ -8701,7 +8736,7 @@ fn transcript_body_with<
         // The ask slot has the same 6pt top/bottom (its inline paddingBottom
         // overrides `md:pb-2`), while the composer dock keeps the tuned 10pt
         // top the transcript math above already proved out.
-        let ask_up = ask_batch.is_some() || permission_pending;
+        let ask_up = face_up;
         rune::el()
             .key("composer-dock")
             .w_full()
@@ -8716,19 +8751,10 @@ fn transcript_body_with<
             .pt(6.0)
             .pb(14.0)
     };
-    let ask_up = ask_batch.is_some() || permission_pending;
-    let dock_child = if permission_pending {
-        super::permission_prompt::permission_panel::<S>(s, which)
-    } else {
-        match ask_batch {
-            Some(batch) => {
-                // The home card's PromptDock renders the ask panel without the
-                // canvas card's `compact` variant (only `CanvasItemCard` passes
-                // `compact`), so its type scale stays full-size inside the card.
-                super::ask::ask_panel::<S>(&batch, &s.ask, which, false, window_h)
-            }
-            None => composer_card.expect("composer built when no question is pending"),
-        }
+    let ask_up = face_up;
+    let dock_child = match dock_face {
+        Some(face) => face,
+        None => composer_card.expect("composer built when no dock request is pending"),
     };
     // The queue pullout attaches to the top edge of the composer, matching
     // the reference `SessionQueuePanel`. A pending question owns the dock, so
@@ -10884,39 +10910,76 @@ mod tests {
         let mut init = RuneTranscriptState::screenshot();
         init.live = false;
         init.api_port = 1; // closed port: the reply POST never lands
-        init.permission_ask = Some(crate::permission_prompt::PermissionAsk {
-            id: "perm-1".to_string(),
-            action: "edit".to_string(),
-            resources: vec!["src/main.rs".to_string()],
-            message: Some("Allow editing this file?".to_string()),
-            save: vec!["src/**".to_string()],
-        });
+        init.permission_pending = vec![opencode_kit::model::parse_permission(&serde_json::json!({
+            "id": "perm-1",
+            "sessionID": init.chat_id.clone(),
+            "action": "edit",
+            "resources": ["src/main.rs"],
+            "message": "Allow editing this file?",
+            "save": ["src/**"],
+        }))
+        .expect("canonical permission parse")];
         fn home_view(s: &RuneTranscriptState, _cx: &mut Cx<RuneTranscriptState>) -> El {
             home_transcript_body::<RuneTranscriptState>(s, Thread::Main, 468.0, 720.0, false)
         }
         let mut rt = Runtime::new(init, home_view, (468.0, 720.0), Env::new(true, 1.0));
         rt.frame(0.0);
-        assert!(rt.find("permission-panel").is_some(), "panel owns the dock");
         assert!(
-            rt.find("permission-allow-once").is_some(),
-            "allow once mounted"
+            rt.find("permission-card").is_some(),
+            "canonical permission dock owns the dock"
         );
+        assert!(rt.find("perm-once").is_some(), "allow once mounted");
         assert!(
-            rt.find("permission-allow-always").is_some(),
+            rt.find("perm-always").is_some(),
             "always mounted when saveable"
         );
-        assert!(rt.find("permission-reject").is_some(), "reject mounted");
+        assert!(rt.find("perm-deny").is_some(), "deny mounted");
         assert!(
             rt.find("composer-input").is_none(),
             "composer not built while the ask is pending"
         );
-        let (x, y) = rt.find("permission-allow-once").expect("allow placed");
+        let (x, y) = rt.find("perm-once").expect("allow placed");
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.0);
         assert!(
-            rt.state.permission_ask.is_none(),
+            rt.state.permission_pending.is_empty(),
             "allow clears the ask optimistically"
+        );
+    }
+
+    #[test]
+    fn ask_dock_replaces_composer_with_canonical_face() {
+        use rune::{Env, Runtime};
+        let mut init = RuneTranscriptState::screenshot();
+        init.live = false;
+        init.chat_id = "chat-a".to_string();
+        let batches = crate::ask::AskBatch::list_from_json(&serde_json::json!({
+            "batches": [{
+                "batch_id": "b1",
+                "chat_id": "chat-a",
+                "created": 42,
+                "questions": [{
+                    "id": "q1",
+                    "question": "Which branch?",
+                    "options": ["main", "dev"],
+                }]
+            }]
+        }));
+        init.ask.adopt(batches);
+        assert!(init.ask.bind_visible("chat-a"));
+        fn home_view(s: &RuneTranscriptState, _cx: &mut Cx<RuneTranscriptState>) -> El {
+            home_transcript_body::<RuneTranscriptState>(s, Thread::Main, 468.0, 720.0, false)
+        }
+        let mut rt = Runtime::new(init, home_view, (468.0, 720.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(
+            rt.find("composer-input").is_none(),
+            "composer not built while a question is pending"
+        );
+        assert!(
+            rt.find("q-opt-0").is_some() || rt.find("q-options-0").is_some(),
+            "canonical question face mounted (option rows present)"
         );
     }
 

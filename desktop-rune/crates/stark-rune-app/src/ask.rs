@@ -355,6 +355,21 @@ pub fn submit<S: TranscriptHost + 'static>(s: &mut S, which: Thread, batch: &Ask
         return;
     }
     let body = thread.ask.submit_body(batch);
+    submit_prepared(thread, batch, body);
+}
+
+/// Send a pre-built `POST /api/ask/answer` body for `batch` (the canonical
+/// dock builds it from `session_view::dock::Dock` answers; the Stark panel
+/// builds it from `AskState`). Shared transport: submitting flag, error
+/// reset, and the reply inbox the poll drains.
+pub fn submit_prepared(
+    thread: &mut RuneTranscriptState,
+    batch: &AskBatch,
+    body: serde_json::Value,
+) {
+    if thread.ask.submitting {
+        return;
+    }
     thread.ask.submitting = true;
     thread.ask.error = None;
     let (tx, rx) = std::sync::mpsc::channel();
@@ -437,6 +452,7 @@ pub fn poll_ask_state(s: &mut RuneTranscriptState, clock: f64) -> bool {
                 s.ask.batches.retain(|batch| batch.batch_id != batch_id);
                 s.ask.bound_batch = None;
                 s.ask.reset_form();
+                s.dock.forget(&batch_id);
             }
             Err(_) => {
                 s.ask.error = Some(
@@ -455,6 +471,13 @@ pub fn poll_ask_state(s: &mut RuneTranscriptState, clock: f64) -> bool {
         changed = true;
     }
     let _ = poll_dead;
+    // A batch that left the server list (answered elsewhere, timed out)
+    // must not keep canonical dock answers alive for a future reuse of its id.
+    if let Some(bound) = s.ask.bound_batch.clone() {
+        if !s.ask.batches.iter().any(|b| b.batch_id == bound) {
+            s.dock.forget(&bound);
+        }
+    }
     if s.ask.bind_visible(&s.chat_id) {
         changed = true;
     }
@@ -1236,6 +1259,11 @@ mod tests {
             let mut gets = 0;
             for _ in 0..8 {
                 let (mut sock, _) = listener.accept().unwrap();
+                // Fail fast instead of hanging the client (120s read timeout)
+                // when a peer stalls under parallel-test load.
+                let timeout = Some(std::time::Duration::from_secs(10));
+                let _ = sock.set_read_timeout(timeout);
+                let _ = sock.set_write_timeout(timeout);
                 let mut raw = Vec::new();
                 let mut buf = [0u8; 4096];
                 loop {
@@ -1292,14 +1320,26 @@ mod tests {
         s.api_port = port;
         s.services_auto = true;
         s.ask.last_poll = f64::NEG_INFINITY;
-        let mut clock = 0.0;
-        let mut waited = 0;
-        while s.ask.visible_batch("chat-a").is_none() && waited < 500 {
+        let mut clock: f64 = 0.0;
+        // Wall-clock deadlines, not iteration budgets: under parallel
+        // `cargo test` load a fixed 500×10ms loop can burn every iteration
+        // waiting for CPU while round-trips still make progress.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while s.ask.visible_batch("chat-a").is_none() {
+            // Drive the fake clock from state so the 1.5s poll gate always
+            // re-arms, regardless of how iterations interleave with threads.
+            if s.ask.last_poll.is_finite() {
+                clock = clock.max(s.ask.last_poll) + POLL_MS as f64 / 1000.0 + 0.1;
+            }
             poll_ask_state(&mut s, clock);
             if s.ask.visible_batch("chat-a").is_none() {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-                clock += 1.6;
-                waited += 1;
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "batch never landed within 30s (batches={:?}, poll_inbox={})",
+                    s.ask.batches.len(),
+                    s.ask.poll_inbox.is_some()
+                );
+                std::thread::sleep(std::time::Duration::from_millis(2));
             }
         }
         let batch = s
@@ -1316,19 +1356,23 @@ mod tests {
         assert!(s.ask.all_answered(&batch));
         submit(&mut s, Thread::Main, &batch);
         assert!(s.ask.submitting);
-        waited = 0;
-        while s.ask.submitting && waited < 500 {
+        while s.ask.submitting {
             poll_ask_state(&mut s, clock);
             if s.ask.submitting {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-                waited += 1;
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "submit never drained within 30s (submit_inbox={})",
+                    s.ask.submit_inbox.is_some()
+                );
+                std::thread::sleep(std::time::Duration::from_millis(2));
             }
         }
         assert!(!s.ask.submitting);
         assert!(s.ask.error.is_none());
         assert!(s.ask.batches.is_empty());
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         let posted = posted_rx
-            .recv_timeout(std::time::Duration::from_secs(2))
+            .recv_timeout(remaining.max(std::time::Duration::from_secs(2)))
             .expect("answer POST");
         assert!(posted.starts_with("POST /api/ask/answer"));
         assert!(posted.contains("\"batch_id\":\"b1\""));

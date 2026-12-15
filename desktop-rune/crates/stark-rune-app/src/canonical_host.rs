@@ -316,6 +316,9 @@ impl SvTimelineHost for RuneTranscriptState {
     fn turn_diffs(&self) -> bool {
         self.settings.live.show_turn_diffs
     }
+    fn reveal_file(&mut self, path: &std::path::Path) -> bool {
+        self.try_open_document_preview(path) || session_view::images::menu::reveal_with_system(path)
+    }
     fn turn_diff(&self, session: &str, from: &str) -> session_view::turn_diff::State<'_> {
         if session == self.chat_id.as_str() {
             if let Some(files) = self.turn_diff_cache.get(from) {
@@ -1226,6 +1229,35 @@ fn fork_error(msg: String) -> opencode_kit::wire_error::WireError {
 }
 
 impl RuneTranscriptState {
+    /// Open the document preview sheet for a previewable server
+    /// attachment named by `path` (canonical attachment cards reveal by
+    /// basename), if this thread carries one. Returns true when handled.
+    pub fn try_open_document_preview(&mut self, path: &std::path::Path) -> bool {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        let file = self
+            .rows
+            .iter()
+            .flat_map(|row| row.attachments.iter())
+            .find(|f| {
+                crate::document_preview::is_previewable(f)
+                    && (f.name == name
+                        || std::path::Path::new(&f.name)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            == Some(name))
+            })
+            .cloned();
+        match file {
+            Some(file) => {
+                crate::document_preview::start(self, file);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Start an upstream fork attempt on this thread via Stark's fork
     /// endpoint plumbing (shared with the legacy picker flow).
     pub fn fork_send_write(&mut self, attempt: u32, session: &str, before: Option<String>) -> bool {
@@ -1703,6 +1735,10 @@ impl SvTimelineHost for ShellState {
     fn turn_diffs(&self) -> bool {
         self.settings.live.show_turn_diffs
     }
+    fn reveal_file(&mut self, path: &std::path::Path) -> bool {
+        shell_dock_thread_mut(self).try_open_document_preview(path)
+            || session_view::images::menu::reveal_with_system(path)
+    }
     fn turn_diff(&self, session: &str, from: &str) -> session_view::turn_diff::State<'_> {
         match self
             .shell_thread(session)
@@ -2114,6 +2150,12 @@ impl SvTimelineHost for CanvasState {
     fn turn_diffs(&self) -> bool {
         self.sheet_thread()
             .is_some_and(|thread| thread.settings.live.show_turn_diffs)
+    }
+    fn reveal_file(&mut self, path: &std::path::Path) -> bool {
+        let handled = self
+            .sheet_thread_mut()
+            .is_some_and(|thread| thread.try_open_document_preview(path));
+        handled || session_view::images::menu::reveal_with_system(path)
     }
     fn turn_diff(&self, session: &str, from: &str) -> session_view::turn_diff::State<'_> {
         match self

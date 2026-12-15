@@ -159,7 +159,7 @@ each gap is tracked until the backend supplies the field.
 
 ## Deviation ledger
 
-Status after slices 0–2 (Rune pin alignment, bridge, canonical wiring):
+Status: canonical transcript, dock (question/permission), Find, todos pill, message navigation, fork, toasts, turn-diffs (pref-gated), auto-accept (global), and document preview are adopted; legacy Stark row stack deleted. Open: rewind staging (backend gap 11), per-project auto-accept overrides, canvas/drill canonical dock faces, canonical composer motion.
 
 | # | Deviation | Reason | Removal path |
 |---|---|---|---|
@@ -177,7 +177,7 @@ Status after slices 0–2 (Rune pin alignment, bridge, canonical wiring):
 
 ## Stark-owned surfaces (intentionally not canonical)
 
-| 12 | Document-preview fetch is unwired: the sheet renders fixtures (Docx/Unsupported) but nothing spawns the server preview request since the legacy attachment-click path retired — `parse()` and the Text/Xlsx/Pdf bodies were deleted with it as dead code. Attachment audio playback (`AudioEngine.play/snapshot`) went the same way; the engine keeps only lifecycle (`stop_all`/`has_active`/`revision`). | Canonical attachment handling owns these surfaces upstream; Stark wiring was legacy-only. | Wire canonical attachment-open → server preview fetch (and media playback hooks) if Stark re-adopts these surfaces. |
+| 12 | Document preview rewired: bodies/`parse()` restored, canonical attachment cards reach the sheet via `TimelineHost::reveal_file` (previewable basename match → server preview fetch → sheet poll). Inline attachment audio playback retired with the legacy bubble — audio attachments now follow the canonical file-card path (reveal/preview/save); the engine keeps only lifecycle (`stop_all`/`has_active`/`revision`). | Canonical file-card handling owns attachments upstream. | Rewire inline audio only if Stark re-adopts it as a concept. |
 
 | 13 | Auto-accept permissions adopted at the global-default level only (`LivePrefs.auto_accept_permissions`, Settings toggle, ⇧⌘A with canonical toast feedback, host polls answer non-`required` asks "once", canonical `dock_auto_accept` filter). Upstream per-project overrides are not modelled (Stark has no project-settings surface for it). Standalone canvas window threads do not load the pref (default off there). Canonical toast host adopted (`ToastHost`/`AppFeedback` on both window hosts; `StarkToastAction::UndoRewind` carried for history). | Stark settings surface scope. | Per-project overrides with project settings. |
 

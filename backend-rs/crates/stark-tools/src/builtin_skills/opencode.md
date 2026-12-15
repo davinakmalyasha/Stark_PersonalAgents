@@ -12,9 +12,10 @@ and group projects on top. Before answering a question or editing
 config, read the repo sources of truth: `docs/architecture.md`,
 `docs/chat-event-contract.md`, `docs/agent-builder-api.md`, and
 `vendor/VENDOR.md` (upstream pins and the byte-identical map). The
-vendored upstream trees under `vendor/opencode` and
-`vendor/opencode-rune` are read-only references: read them to answer
-how upstream behaves, never edit them.
+vendored upstream tree at `vendor/opencode` (backend/CLI under
+`packages/`; the Rune desktop app under `packages/desktop/`) is a
+read-only reference: read it to answer how upstream behaves,
+never edit it.
 
 ## Layout
 
@@ -23,8 +24,8 @@ how upstream behaves, never edit them.
   `stark-store` SQLite, `stark-providers`, `stark-config`,
   `stark-orchestration`, `stark-policy`, `stark-sandbox`,
   `stark-voice`, `stark-contract`).
-- `desktop-rune/` — the Rune desktop and web apps (pinned to the same
-  Rune revision as `vendor/opencode-rune`; see `vendor/VENDOR.md`).
+- `desktop-rune/` — the Rune desktop and web apps (see
+  `vendor/VENDOR.md` for the pinned Rune revisions).
 - `backend-rs/codemode-worker/` — the TypeScript Code Mode worker
   (`@opencode/codemode` + `psychoscript`); rebuild with `bun run build`
   after TS changes.

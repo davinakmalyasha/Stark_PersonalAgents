@@ -299,6 +299,9 @@ pub struct ShellState {
     pub jump: opencode_feature_history::message_nav::JumpState,
     /// Canonical toast stack (one per window).
     pub toast_stack: opencode_ui::toast::StatusToast<crate::canonical_host::StarkToastAction>,
+    /// Canonical fork machine state + forked-session infos (one per window).
+    pub fork_state: opencode_feature_history::ForkState,
+    pub fork_sessions: Vec<opencode_kit::model::SessionInfo>,
     /// Canonical todo pill/panel state (one per window, like the
     /// reference TODO_OPEN/TODO_TICKS slots).
     pub todo_open: bool,
@@ -390,6 +393,8 @@ impl Clone for ShellState {
             message_nav: opencode_feature_history::MessageNav::default(),
             jump: opencode_feature_history::message_nav::JumpState::default(),
             toast_stack: opencode_ui::toast::StatusToast::default(),
+            fork_state: opencode_feature_history::ForkState::default(),
+            fork_sessions: Vec::new(),
             todo_open: false,
             todo_ticks: opencode_feature_timeline_extras::todos::Ticks::default(),
             history: self.history.clone(),
@@ -435,6 +440,8 @@ impl Default for ShellState {
             message_nav: opencode_feature_history::MessageNav::default(),
             jump: opencode_feature_history::message_nav::JumpState::default(),
             toast_stack: opencode_ui::toast::StatusToast::default(),
+            fork_state: opencode_feature_history::ForkState::default(),
+            fork_sessions: Vec::new(),
             todo_open: false,
             todo_ticks: opencode_feature_timeline_extras::todos::Ticks::default(),
             history: crate::session_history::SessionHistoryState::default(),
@@ -2334,6 +2341,10 @@ pub fn shell_view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
             let [scrim, card] = opencode_feature_history::message_nav::jump::view(s, &pal, cx);
             root = root.child(scrim).child(card);
         }
+        if <ShellState as opencode_feature_history::ForkHost>::fork(s).is_open() {
+            let [scrim, card] = opencode_feature_history::fork::view(s, &pal, cx);
+            root = root.child(scrim).child(card);
+        }
         if let Some(toast) = opencode_ui::toast::view(s, &pal) {
             root = root.child(toast);
         }
@@ -2585,6 +2596,7 @@ pub fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
         changed |= opencode_feature_find::poll(s, tx);
         changed |= opencode_feature_timeline_extras::todos::sync(s, clock, tx);
         changed |= opencode_feature_history::message_nav::poll(s, tx);
+        changed |= opencode_feature_history::fork::poll(s, tx);
         changed |= opencode_ui::toast::poll(s, clock, tx);
     }
     #[cfg(target_arch = "wasm32")]
@@ -2622,6 +2634,8 @@ pub fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
     .max(240.0);
     changed |= s.canvas.set_viewport(stage_w, stage_h);
     changed |= drain_run_inbox(&mut s.transcript, clock, tx);
+    // Upstream fork settlements drain before the legacy fork collector.
+    changed |= s.drain_fork_settled(tx);
     changed |= poll_session_history(s, clock, tx);
     changed |= crate::terminal::poll(&mut s.terminal, clock, tx);
     changed |= crate::browser_pane::poll(&mut s.browser, tx);

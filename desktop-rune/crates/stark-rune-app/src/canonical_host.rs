@@ -397,8 +397,8 @@ impl SvTimelineHost for RuneTranscriptState {
                 fork_enabled: fork_enabled_in(self),
             },
             MenuActions {
-                fork: |s: &mut RuneTranscriptState, _sid, mid| {
-                    crate::session_history::start_fork(s, mid.to_string());
+                fork: |s: &mut RuneTranscriptState, sid, mid, tx| {
+                    opencode_feature_history::fork::fork_from(s, sid, mid, tx);
                 },
                 rewind: |s: &mut RuneTranscriptState, _sid, mid| {
                     rewind_thread(s, mid);
@@ -1211,6 +1211,451 @@ impl opencode_feature_history::MessageNavHost for ShellState {
 }
 
 // ---------------------------------------------------------------------------
+// Canonical fork (`opencode-feature-history::fork`): the upstream machine
+// owns dialog/attempt state; Stark's fork endpoint does the server work
+// through the legacy fork inbox plumbing, settled back into the machine
+// from polls. Rewind stays Stark's immediate truncate (backend gap 11).
+// ---------------------------------------------------------------------------
+
+fn fork_error(msg: String) -> opencode_kit::wire_error::WireError {
+    opencode_kit::wire_error::WireError::new(
+        "POST",
+        "/fork",
+        opencode_kit::wire_error::WireKind::Other(msg),
+    )
+}
+
+impl RuneTranscriptState {
+    /// Start an upstream fork attempt on this thread via Stark's fork
+    /// endpoint plumbing (shared with the legacy picker flow).
+    pub fn fork_send_write(&mut self, attempt: u32, session: &str, before: Option<String>) -> bool {
+        if session != self.chat_id.as_str() || self.fork_inbox.is_some() {
+            return false;
+        }
+        let message_id = match before {
+            Some(m) => m,
+            None => match self.rows.iter().rev().find(|r| r.role == "user") {
+                Some(r) => r.key.clone(),
+                None => return false,
+            },
+        };
+        crate::session_history::start_fork(self, message_id);
+        if self.fork_inbox.is_none() {
+            return false;
+        }
+        self.fork_attempt = Some(attempt);
+        true
+    }
+
+    /// Take a settled upstream-fork outcome off this thread's fork inbox.
+    /// On success the result also lands in `fork_open` for `open_session`
+    /// to consume (the legacy Stark open path).
+    pub fn take_fork_settlement(
+        &mut self,
+        tx: &mut Tx,
+    ) -> Option<(u32, Result<crate::session_history::ForkOk, String>)> {
+        let attempt = self.fork_attempt?;
+        let rx = self.fork_inbox.take()?;
+        match rx.try_recv() {
+            Ok(result) => {
+                self.fork_busy = None;
+                self.fork_attempt = None;
+                if let Ok(ok) = &result {
+                    self.fork_open = Some(ok.clone());
+                }
+                Some((attempt, result))
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.fork_inbox = Some(rx);
+                tx.wake_after(std::time::Duration::from_millis(100));
+                None
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.fork_busy = None;
+                self.fork_attempt = None;
+                Some((attempt, Err("fork request dropped".to_string())))
+            }
+        }
+    }
+
+    fn fork_settled_info(
+        &self,
+        ok: &crate::session_history::ForkOk,
+    ) -> opencode_kit::model::SessionInfo {
+        let now = wall_now_ms();
+        opencode_kit::model::SessionInfo {
+            id: ok.chat_id.as_str().into(),
+            title: opencode_feature_history::fork::fork_title(&self.title).into_boxed_str(),
+            created: now,
+            updated: now,
+            ..Default::default()
+        }
+    }
+
+    /// Standalone-window drain: settle this thread's fork into its machine.
+    pub fn drain_fork_settled(&mut self, tx: &mut Tx) -> bool {
+        let Some((attempt, result)) = self.take_fork_settlement(tx) else {
+            return false;
+        };
+        match result {
+            Ok(ok) => {
+                let info = self.fork_settled_info(&ok);
+                opencode_feature_history::fork::settled(self, attempt, Ok(Some(info)), tx);
+            }
+            Err(msg) => {
+                opencode_feature_history::fork::settled(self, attempt, Err(fork_error(msg)), tx);
+            }
+        }
+        true
+    }
+}
+
+/// Settle an extracted fork outcome into a host machine. The forking
+/// thread's borrow has ended by now; `open_session` consumes the
+/// `fork_open` payload left on that thread.
+fn settle_fork_into<S: opencode_feature_history::ForkHost>(
+    host: &mut S,
+    done: (u32, Result<crate::session_history::ForkOk, String>),
+    parent_title: &str,
+    tx: &mut Tx,
+) -> bool {
+    let (attempt, result) = done;
+    match result {
+        Ok(ok) => {
+            let now = wall_now_ms();
+            let info = opencode_kit::model::SessionInfo {
+                id: ok.chat_id.as_str().into(),
+                title: opencode_feature_history::fork::fork_title(parent_title).into_boxed_str(),
+                created: now,
+                updated: now,
+                ..Default::default()
+            };
+            opencode_feature_history::fork::settled(host, attempt, Ok(Some(info)), tx);
+        }
+        Err(msg) => {
+            opencode_feature_history::fork::settled(host, attempt, Err(fork_error(msg)), tx);
+        }
+    }
+    true
+}
+
+impl ShellState {
+    /// Drain at most one settled upstream fork (main or any canvas
+    /// thread) into the fork machine. Runs before the legacy fork
+    /// collector in the shell poll so the machine's open path wins.
+    pub fn drain_fork_settled(&mut self, tx: &mut Tx) -> bool {
+        if self.transcript.fork_attempt.is_some() {
+            let title = self.transcript.title.clone();
+            if let Some(done) = self.transcript.take_fork_settlement(tx) {
+                return settle_fork_into(self, done, &title, tx);
+            }
+            return false;
+        }
+        let mut extracted = None;
+        for thread in self.canvas.sessions.threads.values_mut() {
+            if thread.fork_attempt.is_some() {
+                let title = thread.title.clone();
+                extracted = thread.take_fork_settlement(tx).map(|done| (done, title));
+                if extracted.is_some() {
+                    break;
+                }
+            }
+        }
+        match extracted {
+            Some((done, title)) => settle_fork_into(self, done, &title, tx),
+            None => false,
+        }
+    }
+}
+
+impl CanvasState {
+    /// Drain at most one settled upstream fork into the fork machine.
+    pub fn drain_fork_settled(&mut self, tx: &mut Tx) -> bool {
+        let mut extracted = None;
+        for thread in self.sessions.threads.values_mut() {
+            if thread.fork_attempt.is_some() {
+                let title = thread.title.clone();
+                extracted = thread.take_fork_settlement(tx).map(|done| (done, title));
+                if extracted.is_some() {
+                    break;
+                }
+            }
+        }
+        match extracted {
+            Some((done, title)) => settle_fork_into(self, done, &title, tx),
+            None => false,
+        }
+    }
+}
+
+impl opencode_feature_history::ForkHost for RuneTranscriptState {
+    fn fork(&self) -> &opencode_feature_history::ForkState {
+        &self.fork_state
+    }
+    fn fork_mut(&mut self) -> &mut opencode_feature_history::ForkState {
+        &mut self.fork_state
+    }
+    fn session(&self, session: &str) -> Option<&opencode_kit::model::SessionInfo> {
+        self.fork_sessions
+            .iter()
+            .find(|info| info.id.as_str() == session)
+    }
+    fn upsert_session_front(&mut self, info: opencode_kit::model::SessionInfo) {
+        self.fork_sessions.retain(|i| i.id != info.id);
+        self.fork_sessions.insert(0, info);
+    }
+    fn transcript(&self, session: &str) -> Option<&opencode_kit::model::Transcript> {
+        self.find_thread_transcript(session)
+    }
+    fn insert_transcript(&mut self, session: String, transcript: opencode_kit::model::Transcript) {
+        if session == self.chat_id {
+            self.find_transcript = Some(transcript);
+            self.find_transcript_fp = 0;
+        }
+    }
+    fn open_session(&mut self, session: &str, _tx: &mut Tx) {
+        if let Some(ok) = self.fork_open.take().filter(|ok| ok.chat_id == session) {
+            self.workspace_id = ok.workspace_id.clone();
+            self.chat_id = ok.chat_id.clone();
+            self.title = ok.title.clone();
+            self.rows.clear();
+            self.edit = rune::TextEdit::new(&ok.prompt);
+            self.draft_attachments = ok.attachments.clone();
+            self.refresh_chat = Some((ok.workspace_id, ok.chat_id));
+        }
+    }
+    fn apply_draft(&mut self, session: &str, draft: opencode_feature_history::SavedDraft) {
+        if session == self.chat_id.as_str() {
+            draft.entry.put(&mut self.edit, draft.caret);
+        }
+    }
+    fn send_write(&mut self, write: opencode_kit::client::Write) -> bool {
+        let opencode_kit::client::Write::Tracked { ticket, write } = &write else {
+            return false;
+        };
+        let opencode_kit::client::Write::Fork { session, before } = &**write else {
+            return false;
+        };
+        self.fork_send_write(ticket.attempt, session, before.clone())
+    }
+    fn before_fork_open(&mut self) -> bool {
+        let focused = self.edit.focused;
+        self.edit.focused = false;
+        focused
+    }
+    fn restore_composer_focus(&mut self, focused: bool) {
+        self.edit.focused = focused;
+    }
+}
+
+impl opencode_feature_history::ForkHost for ShellState {
+    fn fork(&self) -> &opencode_feature_history::ForkState {
+        &self.fork_state
+    }
+    fn fork_mut(&mut self) -> &mut opencode_feature_history::ForkState {
+        &mut self.fork_state
+    }
+    fn session(&self, session: &str) -> Option<&opencode_kit::model::SessionInfo> {
+        self.fork_sessions
+            .iter()
+            .find(|info| info.id.as_str() == session)
+    }
+    fn upsert_session_front(&mut self, info: opencode_kit::model::SessionInfo) {
+        self.fork_sessions.retain(|i| i.id != info.id);
+        self.fork_sessions.insert(0, info);
+    }
+    fn transcript(&self, session: &str) -> Option<&opencode_kit::model::Transcript> {
+        self.shell_thread(session)
+            .and_then(|thread| thread.find_thread_transcript(session))
+    }
+    fn insert_transcript(&mut self, session: String, transcript: opencode_kit::model::Transcript) {
+        if let Some(thread) = self.shell_thread_mut(&session) {
+            thread.find_transcript = Some(transcript);
+            thread.find_transcript_fp = 0;
+        }
+    }
+    fn open_session(&mut self, session: &str, _tx: &mut Tx) {
+        let forked = [&self.transcript]
+            .into_iter()
+            .chain(self.canvas.sessions.threads.values())
+            .find_map(|thread| thread.fork_open.clone())
+            .filter(|ok| ok.chat_id == session);
+        if let Some(ok) = forked {
+            // Clear the consumed payload on its source thread, then open
+            // through the legacy canvas path (creates + selects the chat).
+            for thread in std::iter::once(&mut self.transcript)
+                .chain(self.canvas.sessions.threads.values_mut())
+            {
+                if thread
+                    .fork_open
+                    .as_ref()
+                    .is_some_and(|o| o.chat_id == session)
+                {
+                    thread.fork_open = None;
+                }
+            }
+            self.canvas.open_forked_chat(&ok);
+            return;
+        }
+        if let Some(key) = find_key(&self.canvas.sessions.threads, session) {
+            self.canvas.select_card(&key);
+        }
+    }
+    fn apply_draft(&mut self, session: &str, draft: opencode_feature_history::SavedDraft) {
+        if let Some(thread) = self.shell_thread_mut(session) {
+            draft.entry.put(&mut thread.edit, draft.caret);
+        }
+    }
+    fn send_write(&mut self, write: opencode_kit::client::Write) -> bool {
+        let opencode_kit::client::Write::Tracked { ticket, write } = &write else {
+            return false;
+        };
+        let opencode_kit::client::Write::Fork { session, before } = &**write else {
+            return false;
+        };
+        match self.shell_thread_mut(session) {
+            Some(thread) => thread.fork_send_write(ticket.attempt, session, before.clone()),
+            None => false,
+        }
+    }
+    fn before_fork_open(&mut self) -> bool {
+        self.palette.close();
+        crate::shell::close_canonical_find(self);
+        opencode_feature_history::message_nav::jump::close(self, false);
+        let thread = shell_dock_thread_mut(self);
+        let focused = thread.edit.focused;
+        thread.edit.focused = false;
+        focused
+    }
+    fn restore_composer_focus(&mut self, focused: bool) {
+        shell_dock_thread_mut(self).edit.focused = focused;
+    }
+}
+
+impl opencode_kernel::AppEnv for CanvasState {
+    fn active_session_id(&self) -> Option<&str> {
+        SvTimelineHost::active_session_id(self)
+    }
+    fn clock(&self) -> f64 {
+        SvTimelineHost::clock(self)
+    }
+    fn now_ms(&self) -> i64 {
+        SvTimelineHost::now_ms(self)
+    }
+}
+
+impl opencode_kernel::AppOverlays for CanvasState {}
+
+impl opencode_ui::toast::ToastHost for CanvasState {
+    type CustomAction = StarkToastAction;
+    fn toast(&self) -> &opencode_ui::toast::StatusToast<StarkToastAction> {
+        &self.toast_stack
+    }
+    fn toast_mut(&mut self) -> &mut opencode_ui::toast::StatusToast<StarkToastAction> {
+        &mut self.toast_stack
+    }
+    fn clock(&self) -> f64 {
+        SvTimelineHost::clock(self)
+    }
+}
+
+impl opencode_kernel::AppFeedback for CanvasState {
+    fn toast_say(&mut self, title: String, description: String) {
+        opencode_ui::toast::say(self, title, description);
+    }
+    fn toast_succeed(&mut self, title: String, description: String) {
+        opencode_ui::toast::succeed(self, title, description);
+    }
+    fn toast_fail(&mut self, title: String, description: String) {
+        opencode_ui::toast::fail(self, title, description);
+    }
+}
+
+impl opencode_feature_history::ForkHost for CanvasState {
+    fn fork(&self) -> &opencode_feature_history::ForkState {
+        &self.fork_state
+    }
+    fn fork_mut(&mut self) -> &mut opencode_feature_history::ForkState {
+        &mut self.fork_state
+    }
+    fn session(&self, session: &str) -> Option<&opencode_kit::model::SessionInfo> {
+        self.fork_sessions
+            .iter()
+            .find(|info| info.id.as_str() == session)
+    }
+    fn upsert_session_front(&mut self, info: opencode_kit::model::SessionInfo) {
+        self.fork_sessions.retain(|i| i.id != info.id);
+        self.fork_sessions.insert(0, info);
+    }
+    fn transcript(&self, session: &str) -> Option<&opencode_kit::model::Transcript> {
+        thread_by_chat_id(&self.sessions.threads, session)
+            .and_then(|thread| thread.find_thread_transcript(session))
+    }
+    fn insert_transcript(&mut self, session: String, transcript: opencode_kit::model::Transcript) {
+        if let Some(thread) = thread_mut_by_chat_id(&mut self.sessions.threads, &session) {
+            thread.find_transcript = Some(transcript);
+            thread.find_transcript_fp = 0;
+        }
+    }
+    fn open_session(&mut self, session: &str, _tx: &mut Tx) {
+        let forked = self
+            .sessions
+            .threads
+            .values()
+            .find_map(|thread| thread.fork_open.clone())
+            .filter(|ok| ok.chat_id == session);
+        if let Some(ok) = forked {
+            for thread in self.sessions.threads.values_mut() {
+                if thread
+                    .fork_open
+                    .as_ref()
+                    .is_some_and(|o| o.chat_id == session)
+                {
+                    thread.fork_open = None;
+                }
+            }
+            self.open_forked_chat(&ok);
+            return;
+        }
+        if let Some(key) = find_key(&self.sessions.threads, session) {
+            self.select_card(&key);
+        }
+    }
+    fn apply_draft(&mut self, session: &str, draft: opencode_feature_history::SavedDraft) {
+        if let Some(thread) = thread_mut_by_chat_id(&mut self.sessions.threads, session) {
+            draft.entry.put(&mut thread.edit, draft.caret);
+        }
+    }
+    fn send_write(&mut self, write: opencode_kit::client::Write) -> bool {
+        let opencode_kit::client::Write::Tracked { ticket, write } = &write else {
+            return false;
+        };
+        let opencode_kit::client::Write::Fork { session, before } = &**write else {
+            return false;
+        };
+        match thread_mut_by_chat_id(&mut self.sessions.threads, session) {
+            Some(thread) => thread.fork_send_write(ticket.attempt, session, before.clone()),
+            None => false,
+        }
+    }
+    fn before_fork_open(&mut self) -> bool {
+        match self.sheet_thread_mut() {
+            Some(thread) => {
+                let focused = thread.edit.focused;
+                thread.edit.focused = false;
+                focused
+            }
+            None => false,
+        }
+    }
+    fn restore_composer_focus(&mut self, focused: bool) {
+        if let Some(thread) = self.sheet_thread_mut() {
+            thread.edit.focused = focused;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Shell state (the real app window: home thread + canvas card threads)
 // ---------------------------------------------------------------------------
 
@@ -1324,10 +1769,8 @@ impl SvTimelineHost for ShellState {
                 fork_enabled: fork_enabled_in(thread),
             },
             MenuActions {
-                fork: |s: &mut ShellState, sid, mid| {
-                    if let Some(t) = s.shell_thread_mut(sid) {
-                        crate::session_history::start_fork(t, mid.to_string());
-                    }
+                fork: |s: &mut ShellState, sid, mid, tx| {
+                    opencode_feature_history::fork::fork_from(s, sid, mid, tx);
                 },
                 rewind: |s: &mut ShellState, sid, mid| {
                     if let Some(t) = s.shell_thread_mut(sid) {
@@ -1766,10 +2209,8 @@ impl SvTimelineHost for CanvasState {
                 fork_enabled: fork_enabled_in(thread),
             },
             MenuActions {
-                fork: |s: &mut CanvasState, sid, mid| {
-                    if let Some(t) = thread_mut_by_chat_id(&mut s.sessions.threads, sid) {
-                        crate::session_history::start_fork(t, mid.to_string());
-                    }
+                fork: |s: &mut CanvasState, sid, mid, tx| {
+                    opencode_feature_history::fork::fork_from(s, sid, mid, tx);
                 },
                 rewind: |s: &mut CanvasState, sid, mid| {
                     if let Some(t) = thread_mut_by_chat_id(&mut s.sessions.threads, sid) {
@@ -2156,7 +2597,7 @@ fn reply_media_version_for(directory: Option<&str>) -> u64 {
 }
 
 struct MenuActions<S> {
-    fork: fn(&mut S, &str, &str),
+    fork: fn(&mut S, &str, &str, &mut Tx),
     rewind: fn(&mut S, &str, &str),
 }
 
@@ -2249,7 +2690,7 @@ where
                     Some("copy") => {
                         tx.copy(body_owned.clone());
                     }
-                    Some("fork") => fork(s, &sid, &mid),
+                    Some("fork") => fork(s, &sid, &mid, tx),
                     Some("revert") => rewind(s, &sid, &mid),
                     _ => {}
                 },
@@ -2359,25 +2800,30 @@ pub fn poll_shell(s: &mut ShellState, now: f64, tx: &mut Tx) -> bool {
 
 /// Advance canonical timeline animations/timers for one canvas frame.
 pub fn poll_canvas(s: &mut CanvasState, now: f64, tx: &mut Tx) -> bool {
+    s.drain_fork_settled(tx);
     if let Some(thread) = s.sheet_thread_mut() {
         crate::rune_transcript::sync_canonical_inbox(thread);
         thread.sync_turn_diffs();
         crate::permission_prompt::poll_permission_ask(thread, now, tx);
         session_view::dock::permission::sync(thread);
     }
-    opencode_ui::popup::poll(s, tx) | session_view::poll(s, now, tx)
+    opencode_feature_history::fork::poll(s, tx)
+        | opencode_ui::popup::poll(s, tx)
+        | session_view::poll(s, now, tx)
 }
 
 /// Advance canonical timeline animations/timers for one transcript frame.
 pub fn poll_transcript(s: &mut RuneTranscriptState, now: f64, tx: &mut Tx) -> bool {
     let shown_before = session_view::dock::shown(s);
     crate::rune_transcript::sync_canonical_inbox(s);
+    s.drain_fork_settled(tx);
     s.sync_find_transcript();
     s.sync_turn_diffs();
     crate::permission_prompt::answer_auto_accepted_with(s, s.settings.live.auto_accept_permissions);
     opencode_feature_find::poll(s, tx);
     opencode_feature_timeline_extras::todos::sync(s, now, tx);
     opencode_feature_history::message_nav::poll(s, tx);
+    opencode_feature_history::fork::poll(s, tx);
     opencode_ui::toast::poll(s, now, tx);
     crate::permission_prompt::poll_permission_ask(s, now, tx);
     session_view::dock::permission::sync(s);
@@ -2460,6 +2906,134 @@ mod tests {
         assert_eq!(
             timeline_content_width("focused", 1200.0),
             opencode_ui::style::Width::Focused.content()
+        );
+    }
+
+    #[test]
+    fn fork_from_message_opens_forked_chat() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let timeout = Some(std::time::Duration::from_secs(10));
+            let _ = sock.set_read_timeout(timeout);
+            let _ = sock.set_write_timeout(timeout);
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match sock.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        raw.extend_from_slice(&buf[..n]);
+                        if raw.windows(4).position(|w| w == b"\r\n\r\n").is_some() {
+                            let head = String::from_utf8_lossy(&raw).to_string();
+                            let len = head
+                                .lines()
+                                .find_map(|line| line.strip_prefix("Content-Length: "))
+                                .and_then(|v| v.parse::<usize>().ok())
+                                .unwrap_or(0);
+                            let head_end = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+                            if raw.len() >= head_end + 4 + len {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let body = r#"{"id":"chat-forked","title":"Parent (fork #1)"}"#;
+            let _ = sock.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+        });
+        let mut s = ShellState::default();
+        s.transcript.chat_id = "chat-1".to_string();
+        s.transcript.workspace_id = "ws-1".to_string();
+        s.transcript.title = "Parent".to_string();
+        s.transcript.api_host = "127.0.0.1".to_string();
+        s.transcript.api_port = port;
+        s.transcript.chat_ready = true;
+        s.transcript.rows = vec![crate::rune_transcript::RowData {
+            key: "u1".to_string(),
+            role: "user",
+            body: "hello fork".to_string(),
+            raw_body: "hello fork".to_string(),
+            ..crate::rune_transcript::RowData::default()
+        }];
+        s.transcript.sync_find_transcript();
+        let mut tx = Tx::default();
+        assert!(
+            opencode_feature_history::fork::fork_from(&mut s, "chat-1", "u1", &mut tx),
+            "fork starts"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let forked_open = loop {
+            s.drain_fork_settled(&mut tx);
+            opencode_feature_history::fork::poll(&mut s, &mut tx);
+            let found = s
+                .canvas
+                .sessions
+                .threads
+                .values()
+                .find(|t| t.chat_id == "chat-forked");
+            if found.is_some() {
+                break true;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "fork never settled/opened"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert!(forked_open);
+        let forked = s
+            .canvas
+            .sessions
+            .threads
+            .values()
+            .find(|t| t.chat_id == "chat-forked")
+            .expect("forked thread opened on canvas");
+        assert_eq!(
+            forked.edit.text, "hello fork",
+            "forked message restored as the composer draft"
+        );
+    }
+
+    #[test]
+    fn fork_failure_toasts_and_closes() {
+        let mut s = ShellState::default();
+        s.transcript.chat_id = "chat-1".to_string();
+        s.transcript.workspace_id = "ws-1".to_string();
+        s.transcript.api_host = "127.0.0.1".to_string();
+        s.transcript.api_port = 1; // closed: the fork POST never lands
+        s.transcript.chat_ready = true;
+        s.transcript.rows = vec![crate::rune_transcript::RowData {
+            key: "u1".to_string(),
+            role: "user",
+            body: "hello fork".to_string(),
+            raw_body: "hello fork".to_string(),
+            ..crate::rune_transcript::RowData::default()
+        }];
+        s.transcript.sync_find_transcript();
+        let mut tx = Tx::default();
+        assert!(opencode_feature_history::fork::fork_from(
+            &mut s, "chat-1", "u1", &mut tx
+        ));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while s.transcript.fork_attempt.is_some() {
+            s.drain_fork_settled(&mut tx);
+            opencode_feature_history::fork::poll(&mut s, &mut tx);
+            assert!(std::time::Instant::now() < deadline, "fork never settled");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            !s.toast_stack.stack.entries().is_empty(),
+            "failure surfaced as a toast"
         );
     }
 

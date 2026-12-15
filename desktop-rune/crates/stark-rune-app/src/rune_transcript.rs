@@ -1189,6 +1189,12 @@ pub struct RuneTranscriptState {
     /// Canonical toast stack (standalone window; the shell window keeps
     /// its own on `ShellState`).
     pub toast_stack: opencode_ui::toast::StatusToast<crate::canonical_host::StarkToastAction>,
+    /// Canonical fork machine state (standalone window).
+    pub fork_state: opencode_feature_history::ForkState,
+    /// Forked-session infos upserted by the fork machine (front = newest).
+    pub fork_sessions: Vec<opencode_kit::model::SessionInfo>,
+    /// Upstream fork attempt in flight on this thread (settled via poll).
+    pub fork_attempt: Option<u32>,
 }
 
 impl std::fmt::Debug for RuneTranscriptState {
@@ -1341,6 +1347,9 @@ impl Clone for RuneTranscriptState {
             message_nav: opencode_feature_history::MessageNav::default(),
             jump: opencode_feature_history::message_nav::JumpState::default(),
             toast_stack: opencode_ui::toast::StatusToast::default(),
+            fork_state: opencode_feature_history::ForkState::default(),
+            fork_sessions: Vec::new(),
+            fork_attempt: None,
             canonical_inbox: None,
             inbox_sig: Vec::new(),
         }
@@ -1511,6 +1520,9 @@ impl RuneTranscriptState {
             message_nav: opencode_feature_history::MessageNav::default(),
             jump: opencode_feature_history::message_nav::JumpState::default(),
             toast_stack: opencode_ui::toast::StatusToast::default(),
+            fork_state: opencode_feature_history::ForkState::default(),
+            fork_sessions: Vec::new(),
+            fork_attempt: None,
             canonical_inbox: None,
             inbox_sig: Vec::new(),
         }
@@ -1628,6 +1640,9 @@ impl RuneTranscriptState {
             message_nav: opencode_feature_history::MessageNav::default(),
             jump: opencode_feature_history::message_nav::JumpState::default(),
             toast_stack: opencode_ui::toast::StatusToast::default(),
+            fork_state: opencode_feature_history::ForkState::default(),
+            fork_sessions: Vec::new(),
+            fork_attempt: None,
             canonical_inbox: None,
             inbox_sig: Vec::new(),
         }
@@ -1750,6 +1765,9 @@ impl RuneTranscriptState {
             message_nav: opencode_feature_history::MessageNav::default(),
             jump: opencode_feature_history::message_nav::JumpState::default(),
             toast_stack: opencode_ui::toast::StatusToast::default(),
+            fork_state: opencode_feature_history::ForkState::default(),
+            fork_sessions: Vec::new(),
+            fork_attempt: None,
             canonical_inbox: None,
             inbox_sig: Vec::new(),
         }
@@ -3863,6 +3881,10 @@ pub fn transcript_view(s: &RuneTranscriptState, cx: &mut Cx<RuneTranscriptState>
     root = root.children(opencode_ui::popup::view(s, &pal));
     if s.jump.open() {
         let [scrim, card] = opencode_feature_history::message_nav::jump::view(s, &pal, cx);
+        root = root.child(scrim).child(card);
+    }
+    if <RuneTranscriptState as opencode_feature_history::ForkHost>::fork(s).is_open() {
+        let [scrim, card] = opencode_feature_history::fork::view(s, &pal, cx);
         root = root.child(scrim).child(card);
     }
     if let Some(toast) = opencode_ui::toast::view(s, &pal) {
@@ -7597,6 +7619,9 @@ mod tests {
             "latest prompt offers Undo (not Revert)"
         );
         // Fork from the menu starts Stark's fork flow for this prompt.
+        // (Prod polls sync the owned transcript every frame; the fork
+        // machine reads it to resolve the boundary.)
+        rt.state.sync_find_transcript();
         let fork_path = item(&rt, "Fork from here").expect("fork item");
         rt.click(&fork_path);
         rt.frame(0.0);

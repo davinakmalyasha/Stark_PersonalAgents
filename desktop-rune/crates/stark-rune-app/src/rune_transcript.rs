@@ -1203,6 +1203,14 @@ pub struct RuneTranscriptState {
     pub rewind_staged: Option<String>,
     /// Draft remembered by the rewind machine for undo restore.
     pub rewind_saved_draft: Option<opencode_feature_history::SavedDraft>,
+    /// Prompt deferred while a committed revert's server truncate is in
+    /// flight (sent on rewind completion, restored to draft on failure).
+    pub rewind_pending_prompt: Option<(String, Vec<ChatAttachment>)>,
+    /// Pre-commit rows backup, restored if the commit truncate fails.
+    pub rewind_backup_rows: Option<Vec<RowData>>,
+    /// Queued upstream rewind settlements (attempt, result) to deliver
+    /// into the machine on the next poll.
+    pub rewind_settle_pending: Vec<(String, u32, Result<(), String>)>,
 }
 
 impl std::fmt::Debug for RuneTranscriptState {
@@ -1361,6 +1369,9 @@ impl Clone for RuneTranscriptState {
             rewind_state: opencode_feature_history::RewindState::default(),
             rewind_staged: None,
             rewind_saved_draft: None,
+            rewind_pending_prompt: None,
+            rewind_backup_rows: None,
+            rewind_settle_pending: Vec::new(),
             canonical_inbox: None,
             inbox_sig: Vec::new(),
         }
@@ -1537,6 +1548,9 @@ impl RuneTranscriptState {
             rewind_state: opencode_feature_history::RewindState::default(),
             rewind_staged: None,
             rewind_saved_draft: None,
+            rewind_pending_prompt: None,
+            rewind_backup_rows: None,
+            rewind_settle_pending: Vec::new(),
             canonical_inbox: None,
             inbox_sig: Vec::new(),
         }
@@ -1660,6 +1674,9 @@ impl RuneTranscriptState {
             rewind_state: opencode_feature_history::RewindState::default(),
             rewind_staged: None,
             rewind_saved_draft: None,
+            rewind_pending_prompt: None,
+            rewind_backup_rows: None,
+            rewind_settle_pending: Vec::new(),
             canonical_inbox: None,
             inbox_sig: Vec::new(),
         }
@@ -1788,6 +1805,9 @@ impl RuneTranscriptState {
             rewind_state: opencode_feature_history::RewindState::default(),
             rewind_staged: None,
             rewind_saved_draft: None,
+            rewind_pending_prompt: None,
+            rewind_backup_rows: None,
+            rewind_settle_pending: Vec::new(),
             canonical_inbox: None,
             inbox_sig: Vec::new(),
         }
@@ -3865,6 +3885,12 @@ pub enum Thread {
 pub trait TranscriptHost {
     fn thread(&self, which: Thread) -> &RuneTranscriptState;
     fn thread_mut(&mut self, which: Thread) -> &mut RuneTranscriptState;
+    /// Commit a staged revert before sending (upstream
+    /// `commit_staged_revert`): truncates locally + server-side and
+    /// defers the prompt until the truncate lands. True when deferred.
+    fn commit_staged_revert(&mut self, _which: Thread) -> bool {
+        false
+    }
 }
 
 impl TranscriptHost for RuneTranscriptState {
@@ -3873,6 +3899,14 @@ impl TranscriptHost for RuneTranscriptState {
     }
     fn thread_mut(&mut self, _which: Thread) -> &mut RuneTranscriptState {
         self
+    }
+    fn commit_staged_revert(&mut self, _which: Thread) -> bool {
+        let session = self.chat_id.clone();
+        let deferred = self.begin_revert_commit();
+        if deferred {
+            opencode_feature_history::rewind::commit_staged_revert(self, &session);
+        }
+        deferred
     }
 }
 impl crate::settings::SettingsHost for RuneTranscriptState {
@@ -6500,7 +6534,9 @@ fn thread_composer<S: TranscriptHost + crate::settings::SettingsHost + 'static>(
                 s.thread_mut(which).usage_open = !open;
             }),
             send: std::rc::Rc::new(move |s: &mut S| {
-                stage_send(s.thread_mut(which));
+                if !s.commit_staged_revert(which) {
+                    stage_send(s.thread_mut(which));
+                }
             }),
             model_menu: std::rc::Rc::new(move |s: &mut S| {
                 let open = s.thread_mut(which).model_open;
@@ -7390,15 +7426,35 @@ pub fn drain_run_inbox(s: &mut RuneTranscriptState, clock: f64, tx: &mut rune::T
         Some(Ok(Ok(result))) => {
             s.rewind_inbox = None;
             apply_rewind(s, result);
+            s.rewind_backup_rows = None;
+            // A prompt deferred behind a staged-revert commit sends now
+            // that the truncate has landed server-side.
+            if let Some((prompt, atts)) = s.rewind_pending_prompt.take() {
+                let _ = stage_send_prompt_with_attachments(s, prompt, atts);
+            }
             changed = true;
         }
         Some(Ok(Err(_message))) => {
-            // No visible error banner in the reference UI's HouseChat.
             s.rewind_inbox = None;
+            // Commit truncate failed: restore the pre-commit rows; the
+            // deferred prompt stays in the composer untouched.
+            if let Some(backup) = s.rewind_backup_rows.take() {
+                s.rows = backup;
+            }
+            s.rewind_pending_prompt = None;
+            opencode_ui::toast::fail(
+                s,
+                "Rewind failed",
+                "The staged revert could not be applied.",
+            );
             changed = true;
         }
         Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
             s.rewind_inbox = None;
+            if let Some(backup) = s.rewind_backup_rows.take() {
+                s.rows = backup;
+            }
+            s.rewind_pending_prompt = None;
             changed = true;
         }
         Some(Err(std::sync::mpsc::TryRecvError::Empty)) | None => {}
@@ -9427,6 +9483,217 @@ mod tests {
             rt.find("a1-artifact-undo").is_some(),
             "undo action retained on the gated panel"
         );
+    }
+
+    fn staged_state() -> RuneTranscriptState {
+        let mut s = RuneTranscriptState::screenshot();
+        s.chat_id = "chat-x".to_string();
+        s.workspace_id = "ws-1".to_string();
+        s.live = false;
+        s.rows = vec![
+            RowData {
+                key: "u1".to_string(),
+                role: "user",
+                body: "first prompt".to_string(),
+                raw_body: "first prompt".to_string(),
+                at: "2026-11-24T10:00:00Z".to_string(),
+                ..RowData::default()
+            },
+            RowData {
+                key: "a1".to_string(),
+                role: "agent",
+                body: "answer one".to_string(),
+                final_text: "answer one".to_string(),
+                at: "2026-11-24T10:00:02Z".to_string(),
+                ..RowData::default()
+            },
+            RowData {
+                key: "u2".to_string(),
+                role: "user",
+                body: "second prompt".to_string(),
+                raw_body: "second prompt".to_string(),
+                at: "2026-11-24T10:01:00Z".to_string(),
+                ..RowData::default()
+            },
+            RowData {
+                key: "a2".to_string(),
+                role: "agent",
+                body: "answer two".to_string(),
+                final_text: "answer two".to_string(),
+                at: "2026-11-24T10:01:02Z".to_string(),
+                ..RowData::default()
+            },
+        ];
+        s.sync_find_transcript();
+        s
+    }
+
+    #[test]
+    fn staged_revert_hides_tail_and_undo_restores() {
+        use rune::Tx;
+        let mut s = staged_state();
+        s.edit = rune::TextEdit::new("my draft");
+        let mut tx = Tx::default();
+        opencode_feature_history::rewind::rewind_to(&mut s, "chat-x", "u2", &mut tx);
+        assert_eq!(s.rewind_staged.as_deref(), Some("u2"), "boundary staged");
+        assert_eq!(
+            s.edit.text, "second prompt",
+            "prompt restored into composer"
+        );
+        // Bridge hides the staged tail.
+        let bridged = crate::transcript_bridge::canonical_transcript(&s);
+        let ids: Vec<&str> = bridged.messages.iter().map(|m| m.id()).collect();
+        assert!(
+            ids.contains(&"u1") && !ids.contains(&"u2"),
+            "tail hidden: {ids:?}"
+        );
+        // Settlement lands the machine in Restored; toast carries the undo.
+        assert!(s.drain_rewind_settled(&mut tx));
+        let undo = s
+            .toast_stack
+            .stack
+            .entries()
+            .iter()
+            .find_map(|e| match &e.options {
+                opencode_ui::toast::Shown::Status(entry) => match &entry.action {
+                    Some(opencode_ui::toast::ToastAction::Custom(
+                        crate::canonical_host::StarkToastAction::UndoRewind(u),
+                    )) => Some(u.clone()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("rewound toast with Undo action");
+        opencode_feature_history::rewind::undo_rewind(&mut s, undo, &mut tx);
+        assert_eq!(s.rewind_staged, None, "undo clears the boundary");
+        assert_eq!(s.edit.text, "my draft", "prior draft restored");
+        s.drain_rewind_settled(&mut tx);
+        let bridged = crate::transcript_bridge::canonical_transcript(&s);
+        assert!(
+            bridged.messages.iter().any(|m| m.id() == "u2"),
+            "tail visible again after undo"
+        );
+    }
+
+    #[test]
+    fn commit_failure_restores_rows_and_keeps_draft() {
+        use crate::rune_transcript::TranscriptHost as _;
+        use rune::Tx;
+        let mut s = staged_state();
+        s.api_port = 1; // closed: the commit truncate POST never lands
+        let mut tx = Tx::default();
+        opencode_feature_history::rewind::rewind_to(&mut s, "chat-x", "u2", &mut tx);
+        assert!(s.drain_rewind_settled(&mut tx));
+        s.edit = rune::TextEdit::new("follow up");
+        assert!(
+            s.commit_staged_revert(Thread::Main),
+            "send deferred behind the commit truncate"
+        );
+        assert_eq!(s.rows.len(), 2, "local rows truncated at the boundary");
+        assert!(s.rewind_pending_prompt.is_some(), "prompt parked");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while s.rewind_inbox.is_some() {
+            drain_run_inbox(&mut s, 1.0, &mut tx);
+            assert!(std::time::Instant::now() < deadline, "rewind never settled");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        drain_run_inbox(&mut s, 2.0, &mut tx);
+        assert_eq!(s.rows.len(), 4, "pre-commit rows restored on failure");
+        assert!(s.rewind_pending_prompt.is_none(), "parked prompt dropped");
+        assert_eq!(s.edit.text, "follow up", "draft untouched by the failure");
+        assert!(
+            s.toast_stack
+                .stack
+                .entries()
+                .iter()
+                .any(|e| matches!(&e.options, opencode_ui::toast::Shown::Status(en) if en.title == "Rewind failed")),
+            "failure toasted"
+        );
+    }
+
+    #[test]
+    fn commit_sends_parked_prompt_after_truncate_lands() {
+        use crate::rune_transcript::TranscriptHost as _;
+        use rune::Tx;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for _ in 0..10 {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    return;
+                };
+                let timeout = Some(std::time::Duration::from_secs(10));
+                let _ = sock.set_read_timeout(timeout);
+                let _ = sock.set_write_timeout(timeout);
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    match sock.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            raw.extend_from_slice(&buf[..n]);
+                            if let Some(head_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let head = String::from_utf8_lossy(&raw[..head_end]).to_string();
+                                let len = head
+                                    .lines()
+                                    .find_map(|line| line.strip_prefix("Content-Length: "))
+                                    .and_then(|v| v.parse::<usize>().ok())
+                                    .unwrap_or(0);
+                                if raw.len() >= head_end + 4 + len {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                let request = String::from_utf8_lossy(&raw).to_string();
+                let body = if request.contains("/rewind") {
+                    r#"{"prompt":"second prompt"}"#
+                } else if request.starts_with("GET") {
+                    r#"{"messages":[{"id":"u1","role":"user","content":"first prompt"},{"id":"a1","role":"assistant","content":"answer one"}]}"#
+                } else {
+                    "{}"
+                };
+                let _ = sock.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        let mut s = staged_state();
+        s.api_host = "127.0.0.1".to_string();
+        s.api_port = port;
+        let mut tx = Tx::default();
+        opencode_feature_history::rewind::rewind_to(&mut s, "chat-x", "u2", &mut tx);
+        assert!(s.drain_rewind_settled(&mut tx));
+        s.edit = rune::TextEdit::new("follow up");
+        assert!(
+            s.commit_staged_revert(Thread::Main),
+            "commit defers the send"
+        );
+        assert_eq!(s.rows.len(), 2, "local truncate at the boundary");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            drain_run_inbox(&mut s, 1.0, &mut tx);
+            if s.rewind_pending_prompt.is_none() && s.rows.iter().any(|r| r.body == "follow up") {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "parked prompt never sent (inbox={:?} pending={:?} edit={:?})",
+                s.rewind_inbox.is_some(),
+                s.rewind_pending_prompt.is_some(),
+                s.edit.text
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let keys: Vec<&str> = s.rows.iter().map(|r| r.key.as_str()).collect();
+        assert_eq!(keys[..2], vec!["u1", "a1"], "server page applied");
     }
 
     #[test]

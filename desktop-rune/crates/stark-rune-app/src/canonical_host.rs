@@ -14,6 +14,7 @@ use rune::{Tx, Waker};
 use session_view::TimelineHost as SvTimelineHost;
 
 use crate::rune_canvas::CanvasState;
+use crate::rune_transcript::TranscriptHost as _;
 use crate::rune_transcript::{open_subagent, RuneTranscriptState};
 use crate::shell::ShellState;
 use crate::transcript_bridge;
@@ -388,16 +389,7 @@ impl SvTimelineHost for RuneTranscriptState {
         if session != self.chat_id.as_str() {
             return session_view::timeline::default_user_menu(self, p, id, body);
         }
-        user_menu_impl(
-            self,
-            p,
-            UserMenuRequest { session, id },
-            MenuActions {
-                rewind: |s: &mut RuneTranscriptState, _sid, mid| {
-                    rewind_thread(s, mid);
-                },
-            },
-        )
+        user_menu_impl(self, p, UserMenuRequest { session, id })
     }
     fn user_menu_open_on(&self, id: &str) -> bool {
         self.popup.open_at(&format!("user-menu-{id}"))
@@ -692,7 +684,9 @@ impl session_view::composer::ComposerHost for RuneTranscriptState {
         self.live
     }
     fn composer_send(&mut self, _tx: &mut Tx) {
-        crate::rune_transcript::stage_send(self);
+        if !self.commit_staged_revert(crate::rune_transcript::Thread::Main) {
+            crate::rune_transcript::stage_send(self);
+        }
     }
     fn composer_stop(&mut self, _tx: &mut Tx) {
         crate::rune_transcript::stage_abort(self);
@@ -781,7 +775,9 @@ impl session_view::composer::ComposerHost for ShellState {
         shell_dock_thread(self).live
     }
     fn composer_send(&mut self, _tx: &mut Tx) {
-        crate::rune_transcript::stage_send(shell_dock_thread_mut(self));
+        if !self.commit_staged_revert(crate::rune_transcript::Thread::Open) {
+            crate::rune_transcript::stage_send(shell_dock_thread_mut(self));
+        }
     }
     fn composer_stop(&mut self, _tx: &mut Tx) {
         crate::rune_transcript::stage_abort(shell_dock_thread_mut(self));
@@ -1065,6 +1061,21 @@ impl opencode_ui::toast::ToastHost for RuneTranscriptState {
     fn clock(&self) -> f64 {
         SvTimelineHost::clock(self)
     }
+    fn custom_action_meta(&self, _action: &StarkToastAction) -> opencode_ui::toast::ActionMeta {
+        opencode_ui::toast::ActionMeta {
+            key: "toast-undo",
+            label: opencode_i18n::t!("session.rewind.toast.undo").to_owned(),
+            dedup: "undo".to_owned(),
+        }
+    }
+    fn on_custom_action(&mut self, id: u64, action: StarkToastAction, tx: &mut Tx) {
+        match action {
+            StarkToastAction::UndoRewind(undo) => {
+                opencode_ui::toast::dismiss_id(self, id);
+                opencode_feature_history::rewind::undo_rewind(self, undo, tx);
+            }
+        }
+    }
 }
 
 impl opencode_ui::toast::ToastHost for ShellState {
@@ -1077,6 +1088,21 @@ impl opencode_ui::toast::ToastHost for ShellState {
     }
     fn clock(&self) -> f64 {
         SvTimelineHost::clock(self)
+    }
+    fn custom_action_meta(&self, _action: &StarkToastAction) -> opencode_ui::toast::ActionMeta {
+        opencode_ui::toast::ActionMeta {
+            key: "toast-undo",
+            label: opencode_i18n::t!("session.rewind.toast.undo").to_owned(),
+            dedup: "undo".to_owned(),
+        }
+    }
+    fn on_custom_action(&mut self, id: u64, action: StarkToastAction, tx: &mut Tx) {
+        match action {
+            StarkToastAction::UndoRewind(undo) => {
+                opencode_ui::toast::dismiss_id(self, id);
+                opencode_feature_history::rewind::undo_rewind(self, undo, tx);
+            }
+        }
     }
 }
 
@@ -1210,6 +1236,20 @@ impl opencode_feature_history::MessageNavHost for ShellState {
 // from polls. Rewind stays Stark's immediate truncate (backend gap 11).
 // ---------------------------------------------------------------------------
 
+/// Deliver queued rewind settlements into the machine (host polls).
+fn settle_rewind_pending<S: opencode_feature_history::RewindHost>(
+    host: &mut S,
+    items: Vec<(String, u32, Result<(), String>)>,
+    tx: &mut Tx,
+) -> bool {
+    for (session, attempt, result) in items {
+        let mapped = result.map_err(fork_error);
+        opencode_feature_history::rewind::revert_settled(host, &session, attempt, mapped);
+        let _ = tx;
+    }
+    true
+}
+
 fn fork_error(msg: String) -> opencode_kit::wire_error::WireError {
     opencode_kit::wire_error::WireError::new(
         "POST",
@@ -1311,6 +1351,70 @@ impl RuneTranscriptState {
             caret: self.edit.focus,
             ..Default::default()
         }
+    }
+
+    /// Mirror a staged revert point onto this thread and its synthesized
+    /// `SessionInfo` (the machine reads the boundary back via `session()`).
+    pub fn set_rewind_staged(&mut self, revert: Option<String>) {
+        self.rewind_staged = revert.clone();
+        if self.chat_id.is_empty() {
+            return;
+        }
+        let now = wall_now_ms();
+        let info = opencode_kit::model::SessionInfo {
+            id: self.chat_id.as_str().into(),
+            title: self.title.clone().into_boxed_str(),
+            created: now,
+            updated: now,
+            cold: opencode_kit::model::SessionCold::pack(
+                revert.map(|s| s.into_boxed_str()),
+                None,
+                Default::default(),
+            ),
+            ..Default::default()
+        };
+        self.fork_sessions.retain(|i| i.id != info.id);
+        self.fork_sessions.insert(0, info);
+    }
+
+    /// Begin committing a staged revert on this thread: truncate local
+    /// rows at the boundary (mirroring upstream's local commit), stash a
+    /// backup for failure restore, defer the composer's prompt until
+    /// Stark's server truncate lands, and fire that truncate now.
+    /// Returns true when the prompt was deferred.
+    pub fn begin_revert_commit(&mut self) -> bool {
+        let Some(boundary) = self.rewind_staged.clone() else {
+            return false;
+        };
+        let prompt = self.edit.text.clone();
+        let attachments = self.draft_attachments.clone();
+        if prompt.trim().is_empty() && attachments.is_empty() {
+            return false;
+        }
+        let boundary_atts = self
+            .rows
+            .iter()
+            .find(|r| r.key == boundary)
+            .map(|r| r.attachments.clone())
+            .unwrap_or_default();
+        self.rewind_backup_rows = Some(self.rows.clone());
+        if let Some(idx) = self.rows.iter().position(|r| r.key == boundary) {
+            self.rows.truncate(idx);
+        }
+        self.queue.items.retain(|i| i.id < boundary);
+        self.rewind_pending_prompt = Some((prompt, attachments));
+        self.rewind_staged = None;
+        crate::rune_transcript::rewind_row(self, &boundary, boundary_atts);
+        true
+    }
+
+    /// Deliver queued upstream rewind settlements into the machine.
+    pub fn drain_rewind_settled(&mut self, tx: &mut Tx) -> bool {
+        if self.rewind_settle_pending.is_empty() {
+            return false;
+        }
+        let items = std::mem::take(&mut self.rewind_settle_pending);
+        settle_rewind_pending(self, items, tx)
     }
 
     /// Start an upstream fork attempt on this thread via Stark's fork
@@ -1427,6 +1531,15 @@ fn settle_fork_into<S: opencode_feature_history::ForkHost>(
 }
 
 impl ShellState {
+    /// Deliver queued upstream rewind settlements into the machine.
+    pub fn drain_rewind_settled(&mut self, tx: &mut Tx) -> bool {
+        if self.rewind_settle_pending.is_empty() {
+            return false;
+        }
+        let items = std::mem::take(&mut self.rewind_settle_pending);
+        settle_rewind_pending(self, items, tx)
+    }
+
     /// Drain at most one settled upstream fork (main or any canvas
     /// thread) into the fork machine. Runs before the legacy fork
     /// collector in the shell poll so the machine's open path wins.
@@ -1456,6 +1569,15 @@ impl ShellState {
 }
 
 impl CanvasState {
+    /// Deliver queued upstream rewind settlements into the machine.
+    pub fn drain_rewind_settled(&mut self, tx: &mut Tx) -> bool {
+        if self.rewind_settle_pending.is_empty() {
+            return false;
+        }
+        let items = std::mem::take(&mut self.rewind_settle_pending);
+        settle_rewind_pending(self, items, tx)
+    }
+
     /// Drain at most one settled upstream fork into the fork machine.
     pub fn drain_fork_settled(&mut self, tx: &mut Tx) -> bool {
         let mut extracted = None;
@@ -1644,6 +1766,21 @@ impl opencode_ui::toast::ToastHost for CanvasState {
     fn clock(&self) -> f64 {
         SvTimelineHost::clock(self)
     }
+    fn custom_action_meta(&self, _action: &StarkToastAction) -> opencode_ui::toast::ActionMeta {
+        opencode_ui::toast::ActionMeta {
+            key: "toast-undo",
+            label: opencode_i18n::t!("session.rewind.toast.undo").to_owned(),
+            dedup: "undo".to_owned(),
+        }
+    }
+    fn on_custom_action(&mut self, id: u64, action: StarkToastAction, tx: &mut Tx) {
+        match action {
+            StarkToastAction::UndoRewind(undo) => {
+                opencode_ui::toast::dismiss_id(self, id);
+                opencode_feature_history::rewind::undo_rewind(self, undo, tx);
+            }
+        }
+    }
 }
 
 impl opencode_kernel::AppFeedback for CanvasState {
@@ -1805,7 +1942,29 @@ impl opencode_feature_history::RewindHost for RuneTranscriptState {
     }
     fn set_session_revert(&mut self, session: &str, revert: Option<String>) {
         if session == self.chat_id.as_str() {
-            self.rewind_staged = revert;
+            self.set_rewind_staged(revert);
+        }
+    }
+    fn send_write(&mut self, write: opencode_kit::client::Write) -> bool {
+        let opencode_kit::client::Write::Tracked { ticket, write } = &write else {
+            return false;
+        };
+        match &**write {
+            opencode_kit::client::Write::RevertStage { session, .. }
+            | opencode_kit::client::Write::RevertClear(session) => {
+                self.rewind_settle_pending
+                    .push((session.clone(), ticket.attempt, Ok(())));
+                true
+            }
+            opencode_kit::client::Write::Cancel { session, item } => {
+                if session == &self.chat_id {
+                    self.withdraw_pending_item(item);
+                }
+                self.rewind_settle_pending
+                    .push((session.clone(), ticket.attempt, Ok(())));
+                true
+            }
+            _ => false,
         }
     }
     fn transcript(&self, session: &str) -> Option<&opencode_kit::model::Transcript> {
@@ -1894,13 +2053,44 @@ impl opencode_feature_history::RewindHost for ShellState {
         &mut self.rewind_state
     }
     fn session(&self, session: &str) -> Option<&opencode_kit::model::SessionInfo> {
-        self.fork_sessions
-            .iter()
-            .find(|info| info.id.as_str() == session)
+        self.shell_thread(session)
+            .and_then(|thread| {
+                thread
+                    .fork_sessions
+                    .iter()
+                    .find(|info| info.id.as_str() == session)
+            })
+            .or_else(|| {
+                self.fork_sessions
+                    .iter()
+                    .find(|info| info.id.as_str() == session)
+            })
     }
     fn set_session_revert(&mut self, session: &str, revert: Option<String>) {
         if let Some(thread) = self.shell_thread_mut(session) {
-            thread.rewind_staged = revert;
+            thread.set_rewind_staged(revert);
+        }
+    }
+    fn send_write(&mut self, write: opencode_kit::client::Write) -> bool {
+        let opencode_kit::client::Write::Tracked { ticket, write } = &write else {
+            return false;
+        };
+        match &**write {
+            opencode_kit::client::Write::RevertStage { session, .. }
+            | opencode_kit::client::Write::RevertClear(session) => {
+                self.rewind_settle_pending
+                    .push((session.clone(), ticket.attempt, Ok(())));
+                true
+            }
+            opencode_kit::client::Write::Cancel { session, item } => {
+                if let Some(thread) = self.shell_thread_mut(session) {
+                    thread.withdraw_pending_item(item);
+                }
+                self.rewind_settle_pending
+                    .push((session.clone(), ticket.attempt, Ok(())));
+                true
+            }
+            _ => false,
         }
     }
     fn transcript(&self, session: &str) -> Option<&opencode_kit::model::Transcript> {
@@ -1984,13 +2174,44 @@ impl opencode_feature_history::RewindHost for CanvasState {
         &mut self.rewind_state
     }
     fn session(&self, session: &str) -> Option<&opencode_kit::model::SessionInfo> {
-        self.fork_sessions
-            .iter()
-            .find(|info| info.id.as_str() == session)
+        thread_by_chat_id(&self.sessions.threads, session)
+            .and_then(|thread| {
+                thread
+                    .fork_sessions
+                    .iter()
+                    .find(|info| info.id.as_str() == session)
+            })
+            .or_else(|| {
+                self.fork_sessions
+                    .iter()
+                    .find(|info| info.id.as_str() == session)
+            })
     }
     fn set_session_revert(&mut self, session: &str, revert: Option<String>) {
         if let Some(thread) = thread_mut_by_chat_id(&mut self.sessions.threads, session) {
-            thread.rewind_staged = revert;
+            thread.set_rewind_staged(revert);
+        }
+    }
+    fn send_write(&mut self, write: opencode_kit::client::Write) -> bool {
+        let opencode_kit::client::Write::Tracked { ticket, write } = &write else {
+            return false;
+        };
+        match &**write {
+            opencode_kit::client::Write::RevertStage { session, .. }
+            | opencode_kit::client::Write::RevertClear(session) => {
+                self.rewind_settle_pending
+                    .push((session.clone(), ticket.attempt, Ok(())));
+                true
+            }
+            opencode_kit::client::Write::Cancel { session, item } => {
+                if let Some(thread) = thread_mut_by_chat_id(&mut self.sessions.threads, session) {
+                    thread.withdraw_pending_item(item);
+                }
+                self.rewind_settle_pending
+                    .push((session.clone(), ticket.attempt, Ok(())));
+                true
+            }
+            _ => false,
         }
     }
     fn transcript(&self, session: &str) -> Option<&opencode_kit::model::Transcript> {
@@ -2117,6 +2338,10 @@ impl SvTimelineHost for ShellState {
     fn turn_diffs(&self) -> bool {
         self.settings.live.show_turn_diffs
     }
+    fn session_revert(&self, session: &str) -> Option<&str> {
+        self.shell_thread(session)
+            .and_then(|thread| thread.rewind_staged.as_deref())
+    }
     fn reveal_file(&mut self, path: &std::path::Path) -> bool {
         shell_dock_thread_mut(self).try_open_document_preview(path)
             || session_view::images::menu::reveal_with_system(path)
@@ -2175,18 +2400,7 @@ impl SvTimelineHost for ShellState {
         let Some(_thread) = self.shell_thread(session) else {
             return session_view::timeline::default_user_menu(self, p, id, body);
         };
-        user_menu_impl(
-            self,
-            p,
-            UserMenuRequest { session, id },
-            MenuActions {
-                rewind: |s: &mut ShellState, sid, mid| {
-                    if let Some(t) = s.shell_thread_mut(sid) {
-                        rewind_thread(t, mid);
-                    }
-                },
-            },
-        )
+        user_menu_impl(self, p, UserMenuRequest { session, id })
     }
     fn user_menu_open_on(&self, id: &str) -> bool {
         self.popup.open_at(&format!("user-menu-{id}"))
@@ -2523,6 +2737,10 @@ impl SvTimelineHost for CanvasState {
         self.sheet_thread()
             .is_some_and(|thread| thread.settings.live.show_turn_diffs)
     }
+    fn session_revert(&self, session: &str) -> Option<&str> {
+        thread_by_chat_id(&self.sessions.threads, session)
+            .and_then(|thread| thread.rewind_staged.as_deref())
+    }
     fn reveal_file(&mut self, path: &std::path::Path) -> bool {
         let handled = self
             .sheet_thread_mut()
@@ -2611,18 +2829,7 @@ impl SvTimelineHost for CanvasState {
         let Some(_thread) = thread_by_chat_id(&self.sessions.threads, session) else {
             return session_view::timeline::default_user_menu(self, p, id, body);
         };
-        user_menu_impl(
-            self,
-            p,
-            UserMenuRequest { session, id },
-            MenuActions {
-                rewind: |s: &mut CanvasState, sid, mid| {
-                    if let Some(t) = thread_mut_by_chat_id(&mut s.sessions.threads, sid) {
-                        rewind_thread(t, mid);
-                    }
-                },
-            },
-        )
+        user_menu_impl(self, p, UserMenuRequest { session, id })
     }
     fn user_menu_open_on(&self, id: &str) -> bool {
         self.popup.open_at(&format!("user-menu-{id}"))
@@ -3000,10 +3207,6 @@ fn reply_media_version_for(directory: Option<&str>) -> u64 {
     hasher.finish()
 }
 
-struct MenuActions<S> {
-    rewind: fn(&mut S, &str, &str),
-}
-
 struct UserMenuRequest<'a> {
     session: &'a str,
     id: &'a str,
@@ -3013,7 +3216,6 @@ fn user_menu_impl<S>(
     host: &S,
     p: &session_view::palette::Pal,
     req: UserMenuRequest<'_>,
-    actions: MenuActions<S>,
 ) -> Option<rune::El>
 where
     S: opencode_ui::popup::PopupHost + opencode_feature_history::RewindHost + 'static,
@@ -3034,7 +3236,6 @@ where
         crate::rune_transcript::activity::chevron(16.0, true, glyph_color),
     ));
     let (sid, mid) = (session.to_string(), id.to_string());
-    let rewind = actions.rewind;
     Some(
         button.menu_button(key.clone(), move |s: &mut S, tx: &mut Tx| {
             if s.popup().open_at(&key) {
@@ -3061,29 +3262,17 @@ where
                 menu,
                 key.clone(),
                 tx,
-                move |s: &mut S, picked: Option<&str>, tx: &mut Tx| match picked {
-                    Some("revert") => rewind(s, &sid, &mid),
-                    Some(item) => {
+                move |s: &mut S, picked: Option<&str>, tx: &mut Tx| {
+                    if let Some(item) = picked {
                         let host_dyn: &mut dyn opencode_feature_history::RewindHost = s;
                         opencode_feature_history::rewind::run_message_item(
                             host_dyn, &sid, &mid, item, tx,
                         );
                     }
-                    _ => {}
                 },
             );
         }),
     )
-}
-
-fn rewind_thread(thread: &mut RuneTranscriptState, mid: &str) {
-    let attachments = thread
-        .rows
-        .iter()
-        .find(|r| r.key == mid)
-        .map(|r| r.attachments.clone())
-        .unwrap_or_default();
-    crate::rune_transcript::rewind_row(thread, mid, attachments);
 }
 
 impl opencode_ui::popup::PopupHost for RuneTranscriptState {
@@ -3165,6 +3354,7 @@ pub fn poll_shell(s: &mut ShellState, now: f64, tx: &mut Tx) -> bool {
 /// Advance canonical timeline animations/timers for one canvas frame.
 pub fn poll_canvas(s: &mut CanvasState, now: f64, tx: &mut Tx) -> bool {
     s.drain_fork_settled(tx);
+    s.drain_rewind_settled(tx);
     if let Some(thread) = s.sheet_thread_mut() {
         crate::rune_transcript::sync_canonical_inbox(thread);
         thread.sync_turn_diffs();
@@ -3172,6 +3362,7 @@ pub fn poll_canvas(s: &mut CanvasState, now: f64, tx: &mut Tx) -> bool {
         session_view::dock::permission::sync(thread);
     }
     opencode_feature_history::fork::poll(s, tx)
+        | opencode_feature_history::rewind::revert_timeouts(s, tx)
         | opencode_ui::popup::poll(s, tx)
         | session_view::poll(s, now, tx)
 }
@@ -3181,6 +3372,7 @@ pub fn poll_transcript(s: &mut RuneTranscriptState, now: f64, tx: &mut Tx) -> bo
     let shown_before = session_view::dock::shown(s);
     crate::rune_transcript::sync_canonical_inbox(s);
     s.drain_fork_settled(tx);
+    s.drain_rewind_settled(tx);
     s.sync_find_transcript();
     s.sync_turn_diffs();
     crate::permission_prompt::answer_auto_accepted_with(s, s.settings.live.auto_accept_permissions);
@@ -3188,6 +3380,7 @@ pub fn poll_transcript(s: &mut RuneTranscriptState, now: f64, tx: &mut Tx) -> bo
     opencode_feature_timeline_extras::todos::sync(s, now, tx);
     opencode_feature_history::message_nav::poll(s, tx);
     opencode_feature_history::fork::poll(s, tx);
+    opencode_feature_history::rewind::revert_timeouts(s, tx);
     opencode_ui::toast::poll(s, now, tx);
     crate::permission_prompt::poll_permission_ask(s, now, tx);
     session_view::dock::permission::sync(s);

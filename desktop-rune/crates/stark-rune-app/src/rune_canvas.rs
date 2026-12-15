@@ -529,6 +529,8 @@ pub struct CanvasState {
     pub fork_sessions: Vec<opencode_kit::model::SessionInfo>,
     /// Canonical rewind machine state (standalone canvas window).
     pub rewind_state: opencode_feature_history::RewindState,
+    /// Queued upstream rewind settlements to deliver on the next poll.
+    pub rewind_settle_pending: Vec<(String, u32, Result<(), String>)>,
     /// Canonical toast stack (standalone canvas window).
     pub toast_stack: opencode_ui::toast::StatusToast<crate::canonical_host::StarkToastAction>,
     /// Drawn popup state (user menu etc., `PopupHost`).
@@ -597,6 +599,7 @@ impl Clone for CanvasState {
             fork_state: opencode_feature_history::ForkState::default(),
             fork_sessions: Vec::new(),
             rewind_state: opencode_feature_history::RewindState::default(),
+            rewind_settle_pending: Vec::new(),
             toast_stack: opencode_ui::toast::StatusToast::default(),
             canonical_knobs: self.canonical_knobs.clone(),
             popup: Default::default(),
@@ -661,6 +664,7 @@ impl CanvasState {
             fork_state: opencode_feature_history::ForkState::default(),
             fork_sessions: Vec::new(),
             rewind_state: opencode_feature_history::RewindState::default(),
+            rewind_settle_pending: Vec::new(),
             toast_stack: opencode_ui::toast::StatusToast::default(),
             canonical_knobs: rune_knobs::Knobs::default(),
             popup: Default::default(),
@@ -770,6 +774,7 @@ impl CanvasState {
             fork_state: opencode_feature_history::ForkState::default(),
             fork_sessions: Vec::new(),
             rewind_state: opencode_feature_history::RewindState::default(),
+            rewind_settle_pending: Vec::new(),
             toast_stack: opencode_ui::toast::StatusToast::default(),
             canonical_knobs: rune_knobs::Knobs::default(),
             popup: Default::default(),
@@ -2442,6 +2447,17 @@ impl crate::rune_transcript::TranscriptHost for CanvasState {
                 self.thread_mut(&fallback)
             }
         }
+    }
+    fn commit_staged_revert(&mut self, which: crate::rune_transcript::Thread) -> bool {
+        let (session, deferred) = {
+            let thread =
+                <CanvasState as crate::rune_transcript::TranscriptHost>::thread_mut(self, which);
+            (thread.chat_id.clone(), thread.begin_revert_commit())
+        };
+        if deferred {
+            opencode_feature_history::rewind::commit_staged_revert(self, &session);
+        }
+        deferred
     }
 }
 

@@ -304,6 +304,8 @@ pub struct ShellState {
     pub fork_sessions: Vec<opencode_kit::model::SessionInfo>,
     /// Canonical rewind machine state (one per window).
     pub rewind_state: opencode_feature_history::RewindState,
+    /// Queued upstream rewind settlements to deliver on the next poll.
+    pub rewind_settle_pending: Vec<(String, u32, Result<(), String>)>,
     /// Canonical todo pill/panel state (one per window, like the
     /// reference TODO_OPEN/TODO_TICKS slots).
     pub todo_open: bool,
@@ -398,6 +400,7 @@ impl Clone for ShellState {
             fork_state: opencode_feature_history::ForkState::default(),
             fork_sessions: Vec::new(),
             rewind_state: opencode_feature_history::RewindState::default(),
+            rewind_settle_pending: Vec::new(),
             todo_open: false,
             todo_ticks: opencode_feature_timeline_extras::todos::Ticks::default(),
             history: self.history.clone(),
@@ -446,6 +449,7 @@ impl Default for ShellState {
             fork_state: opencode_feature_history::ForkState::default(),
             fork_sessions: Vec::new(),
             rewind_state: opencode_feature_history::RewindState::default(),
+            rewind_settle_pending: Vec::new(),
             todo_open: false,
             todo_ticks: opencode_feature_timeline_extras::todos::Ticks::default(),
             history: crate::session_history::SessionHistoryState::default(),
@@ -511,6 +515,16 @@ impl TranscriptHost for ShellState {
                 }
             }
         }
+    }
+    fn commit_staged_revert(&mut self, which: Thread) -> bool {
+        let (session, deferred) = {
+            let thread = self.thread_mut(which);
+            (thread.chat_id.clone(), thread.begin_revert_commit())
+        };
+        if deferred {
+            opencode_feature_history::rewind::commit_staged_revert(self, &session);
+        }
+        deferred
     }
 }
 
@@ -2601,6 +2615,7 @@ pub fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
         changed |= opencode_feature_timeline_extras::todos::sync(s, clock, tx);
         changed |= opencode_feature_history::message_nav::poll(s, tx);
         changed |= opencode_feature_history::fork::poll(s, tx);
+        changed |= opencode_feature_history::rewind::revert_timeouts(s, tx);
         changed |= opencode_ui::toast::poll(s, clock, tx);
     }
     #[cfg(target_arch = "wasm32")]
@@ -2640,6 +2655,7 @@ pub fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
     changed |= drain_run_inbox(&mut s.transcript, clock, tx);
     // Upstream fork settlements drain before the legacy fork collector.
     changed |= s.drain_fork_settled(tx);
+    changed |= s.drain_rewind_settled(tx);
     changed |= poll_session_history(s, clock, tx);
     changed |= crate::terminal::poll(&mut s.terminal, clock, tx);
     changed |= crate::browser_pane::poll(&mut s.browser, tx);

@@ -207,6 +207,9 @@ pub fn fingerprint(state: &RuneTranscriptState) -> u64 {
             mix(&mut h, att.size);
         }
     }
+    // The staged revert boundary changes the visible transcript without
+    // changing any row.
+    mix_str(&mut h, state.rewind_staged.as_deref().unwrap_or(""));
     h
 }
 
@@ -216,7 +219,17 @@ pub fn build_transcript(state: &RuneTranscriptState) -> opencode_kit::model::Tra
     // `parse_messages` sorts by (created, id): keep created strictly
     // increasing in row order so the canonical order is Stark's order.
     let mut cursor: i64 = SYNTHETIC_BASE;
-    for row in &state.rows {
+    // A locally staged revert hides the tail at the boundary (upstream
+    // `visible_len(revert)` semantics) until commit truncates for real.
+    let staged_cut = state
+        .rewind_staged
+        .as_ref()
+        .and_then(|mid| state.rows.iter().position(|r| &r.key == mid));
+    let visible_rows = match staged_cut {
+        Some(idx) => &state.rows[..idx],
+        None => &state.rows[..],
+    };
+    for row in visible_rows {
         let next = |at: &str, cursor: &mut i64| -> i64 {
             let parsed = iso_ms(at).unwrap_or(0);
             let created = parsed.max(*cursor);

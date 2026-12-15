@@ -189,6 +189,8 @@ struct ServerState {
     event_feed: Arc<event_feed::EventFeed>,
     /// Canonical permission service (upstream Permission.Service).
     permissions: Arc<stark_core::PermissionService>,
+    /// Canonical form service (upstream Form.Service).
+    forms: Arc<stark_core::FormService>,
 }
 
 #[derive(Clone)]
@@ -744,8 +746,10 @@ async fn main() -> anyhow::Result<()> {
     let event_feed = event_feed::EventFeed::new(spaces.clone());
     let (permissions, permission_rx) =
         permissions::build_permission_service(store.clone(), &harness_root);
+    let (forms, forms_rx) = permissions::build_form_service();
     let state = ServerState {
         permissions,
+        forms,
         spaces,
         event_feed,
         store,
@@ -1097,6 +1101,7 @@ async fn main() -> anyhow::Result<()> {
             "/api/session/{session_id}/environment",
             axum::routing::put(session_environment_handler),
         )
+        .route("/api/form", get(permissions::form_list_handler))
         .route(
             "/api/permission/request",
             get(permissions::permission_request_list_handler),
@@ -1813,32 +1818,13 @@ async fn main() -> anyhow::Result<()> {
             }
         }));
     }
-    // Permission-service events relay onto session streams + feed.
-    {
-        let relay_state = state.clone();
-        let mut permission_rx = permission_rx;
-        background.push(tokio::spawn(async move {
-            loop {
-                match permission_rx.recv().await {
-                    Ok(event) => {
-                        let chat_id = event
-                            .data
-                            .get("sessionID")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string();
-                        if !chat_id.is_empty() {
-                            emit_session_event(&relay_state, &chat_id, event);
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
-                        tracing::warn!(missed, "permission event relay lagged; events dropped");
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                }
-            }
-        }));
-    }
+    // Permission/form service events relay onto session streams + feed.
+    background.push(spawn_session_relay(
+        state.clone(),
+        permission_rx,
+        "permission",
+    ));
+    background.push(spawn_session_relay(state.clone(), forms_rx, "form"));
     background.push(tokio::spawn(push_watcher::push_watcher_loop(
         state.clone(),
         shutdown.clone(),
@@ -1996,6 +1982,7 @@ async fn main() -> anyhow::Result<()> {
             tracing::info!("shutdown: suspended {suspended} Code Mode run(s) for resume");
         }
         signal_state.permissions.close().await;
+        signal_state.forms.close().await;
         signal_shutdown.cancel();
         let runs = signal_state.runs.cancel_all();
         let children = stark_core::cancel_all_child_runs();
@@ -6848,6 +6835,50 @@ fn emit_session_event(state: &ServerState, chat_id: &str, event: ServerEvent) {
     state.spaces.emit(chat_id, event);
 }
 
+/// Relays service-broadcast events (permissions/forms) onto the
+/// owning session's streams. `form.created` nests the session id
+/// under `data.form.sessionID`; other events carry it top-level.
+fn spawn_session_relay(
+    state: ServerState,
+    mut rx: tokio::sync::broadcast::Receiver<ServerEvent>,
+    label: &'static str,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(event) => {
+                    let chat_id = event
+                        .data
+                        .get("sessionID")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .or_else(|| {
+                            event
+                                .data
+                                .get("form")
+                                .and_then(|form| form.get("sessionID"))
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                        })
+                        .unwrap_or_default();
+                    if chat_id.is_empty() {
+                        tracing::warn!(
+                            "{label} relay dropped event without sessionID: {}",
+                            event.event
+                        );
+                        continue;
+                    }
+                    emit_session_event(&state, &chat_id, event);
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
+                    tracing::warn!(missed, "{label} event relay lagged; events dropped");
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    })
+}
+
 /// `PATCH /api/session/:id` (upstream `session.update`): title
 /// (empty string regenerates — Stark derives from the first user
 /// message instead of upstream's LLM title service), metadata,
@@ -7018,6 +7049,7 @@ async fn session_remove_handler(
     for id in &doomed {
         // Upstream settles pending interactions on session delete.
         state.permissions.reject_session(id).await;
+        state.forms.cancel_session(id).await;
         let _ = state.store.delete_chat(id).await;
         let _ = state.store.remove_session_search(id).await;
         state.runs.forget(id);
@@ -9442,6 +9474,8 @@ async fn session_move_handler(
     if outcome.is_error {
         return bad_request(outcome.content).into_response();
     }
+    // Upstream settles the source location's forms on move.
+    state.forms.cancel_session(&session_id).await;
     // DIVERGES FROM vendor/opencode (packages/core/src/session/move.ts):
     // upstream resolves the destination project and computes
     // subpath relative to it, hands active executions an inbox move
@@ -13475,6 +13509,7 @@ async fn delete_chat_handler(
     Path((_workspace_id, chat_id)): Path<(String, String)>,
 ) -> Json<Value> {
     state.permissions.reject_session(&chat_id).await;
+    state.forms.cancel_session(&chat_id).await;
     let ok = state.store.delete_chat(&chat_id).await.unwrap_or(false);
     if ok {
         let _ = state.store.remove_session_search(&chat_id).await;
@@ -17524,8 +17559,10 @@ mod tests {
         let spaces = space_store::SpaceStore::new(store.clone()).await;
         let (permissions, _permission_rx) =
             permissions::build_permission_service(store.clone(), root);
+        let (forms, _forms_rx) = permissions::build_form_service();
         ServerState {
             permissions,
+            forms,
             event_feed: event_feed::EventFeed::new(spaces.clone()),
             spaces,
             store,
@@ -18228,8 +18265,10 @@ mod tests {
         let spaces = space_store::SpaceStore::new(store.clone()).await;
         let (permissions, _permission_rx) =
             permissions::build_permission_service(store.clone(), dir.path());
+        let (forms, _forms_rx) = permissions::build_form_service();
         let state = ServerState {
             permissions,
+            forms,
             store: store.clone(),
             provider,
             config,
@@ -20336,6 +20375,80 @@ mod tests {
         )
         .await;
         assert_eq!(removed.status(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn form_list_route_returns_pending_forms() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
+        let created = session_create_handler(
+            State(state.clone()),
+            Json(SessionCreateRequest {
+                id: Some("ses-form".to_string()),
+                parent_id: None,
+                title: Some("Form session".to_string()),
+                agent: Some("developer".to_string()),
+                model: None,
+                location: Some(json!({"directory": work.to_string_lossy()})),
+                metadata: None,
+                permissions: None,
+            }),
+        )
+        .await;
+        assert_eq!(created.status(), StatusCode::OK);
+
+        let form = state
+            .forms
+            .create(stark_core::FormCreateInput {
+                id: None,
+                session_id: "ses-form".to_string(),
+                title: "Confirm".to_string(),
+                metadata: None,
+                fields: vec![json!({"key": "name", "type": "string", "required": true})],
+            })
+            .await
+            .unwrap();
+        assert!(form.id.starts_with("frm_"), "{form:?}");
+
+        let listed = permissions::form_list_handler(
+            State(state.clone()),
+            Query(std::collections::HashMap::from([(
+                "directory".to_string(),
+                work.to_string_lossy().to_string(),
+            )])),
+        )
+        .await;
+        assert_eq!(listed.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(listed.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            value["location"]["directory"],
+            json!(work.to_string_lossy())
+        );
+        let forms = value["data"].as_array().unwrap();
+        assert_eq!(forms.len(), 1, "{value}");
+        assert_eq!(forms[0]["id"], form.id);
+        assert_eq!(forms[0]["sessionID"], "ses-form");
+        assert_eq!(forms[0]["fields"][0]["key"], "name");
+
+        state.forms.cancel(&form.id, None).await.unwrap();
+        let listed = permissions::form_list_handler(
+            State(state.clone()),
+            Query(std::collections::HashMap::from([(
+                "directory".to_string(),
+                work.to_string_lossy().to_string(),
+            )])),
+        )
+        .await;
+        let body = axum::body::to_bytes(listed.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert!(value["data"].as_array().unwrap().is_empty(), "{value}");
     }
 
     #[tokio::test]

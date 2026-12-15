@@ -50,6 +50,44 @@ fn location_not_found(directory: &str) -> Response {
         .into_response()
 }
 
+/// Builds the form service with its event relay channel (same
+/// broadcast relay pattern as permissions).
+pub(crate) fn build_form_service() -> (
+    Arc<stark_core::FormService>,
+    tokio::sync::broadcast::Receiver<ServerEvent>,
+) {
+    let (tx, rx) = tokio::sync::broadcast::channel(4096);
+    let service = stark_core::FormService::new(Arc::new(move |event: ServerEvent| {
+        let _ = tx.send(event);
+    }));
+    (service, rx)
+}
+
+/// `GET /api/form` (upstream `form.list`): location envelope +
+/// pending forms.
+pub(crate) async fn form_list_handler(
+    State(state): State<ServerState>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let directory = aliases::query_directory(&state, &query);
+    if !std::path::Path::new(&directory).is_dir() {
+        return location_not_found(&directory);
+    }
+    let project = location_project(&state, &directory);
+    let forms: Vec<Value> = state
+        .forms
+        .list(None)
+        .await
+        .iter()
+        .map(stark_core::FormInfo::to_json)
+        .collect();
+    Json(json!({
+        "location": {"directory": directory, "project": project},
+        "data": forms,
+    }))
+    .into_response()
+}
+
 fn permission_not_found(request_id: &str) -> Response {
     (
         StatusCode::NOT_FOUND,

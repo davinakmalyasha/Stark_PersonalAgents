@@ -1302,6 +1302,31 @@ resolve-time state; rows seed lazily at list/create instead of at
 resolve; project ids are Stark per-folder workspace ids, so clones
 do not merge into one upstream project.
 
+## Forms
+
+`FormService` ports upstream `Form.Service`: create/ask/get/list/
+state/reply/cancel/close with field validation (unknown fields,
+required/`when`-active gating, per-type format/pattern/range/
+option checks) and answer validation at reply, pending forms
+held in memory with 10-minute settled retention, and
+session-delete/shutdown settlement as cancelled. Stark runs one
+process-global form service (upstream is per-location; a session
+move settles its forms like source-location teardown). Reply/
+cancel publish before settling state; publish failure cannot
+roll back in Stark (broadcast emit is infallible). Events
+`form.created` (`{form}`), `form.replied` (`{id, sessionID,
+answer}`), and `form.cancelled` (`{id, sessionID}`) publish on
+the owning session's streams. The only canonical HTTP surface
+is `GET /api/form` (location envelope, pending forms only);
+create/ask/reply/cancel are producer APIs (plugin host Phase 11,
+MCP elicitation migration queued — Stark elicitation still
+routes through the question broker). The `question` tool keeps
+its divergent broker path for now. The list route accepts
+Stark's flat `directory=` parameter (not upstream's canonical
+`location[directory]`/header, which are ignored) and echoes
+`project` in the location envelope; an explicitly named
+nonexistent directory 404s.
+
 ## Upstream sync notes (f3fc5c1)
 
 The vendor pin moved from `c02cfe4` to canonical `f3fc5c1`

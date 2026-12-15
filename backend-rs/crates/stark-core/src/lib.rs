@@ -27,6 +27,8 @@ pub mod compaction;
 pub mod console;
 pub mod context;
 pub mod context_usage;
+pub mod form_service;
+pub use form_service::{FormCreateInput, FormError, FormInfo, FormService, FormState};
 pub mod permission_service;
 pub use permission_service::{PermissionRequest, PermissionRule, PermissionService};
 mod delegation;

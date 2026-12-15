@@ -6603,6 +6603,19 @@ async fn session_create_handler(
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
+        // Upstream FolderNotFoundError: parent session folder gone.
+        if !workspace_path.is_empty() && !std::path::Path::new(&workspace_path).is_dir() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "_tag": "InvalidRequestError",
+                    "message": format!(
+                        "Session folder {workspace_path} no longer exists. Move this session to an existing folder with session.move or recreate it, then retry."
+                    ),
+                })),
+            )
+                .into_response();
+        }
         let title = request.title.clone().unwrap_or_default();
         match state
             .store

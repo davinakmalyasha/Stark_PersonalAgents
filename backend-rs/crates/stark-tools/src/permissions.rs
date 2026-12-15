@@ -66,6 +66,16 @@ pub trait PermissionAsker: Send + Sync {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<(), PermissionAskError>> + Send + 'a>,
     >;
+    /// Whether every resource for `action` is guaranteed denied
+    /// (upstream `isActionDenied`); used to hide the subagent tool.
+    fn is_action_denied<'a>(
+        &'a self,
+        session_id: &'a str,
+        agent: Option<String>,
+        action: &'a str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<bool, PermissionAskError>> + Send + 'a>,
+    >;
 }
 
 /// Doom-loop gate: `Some(outcome)` blocks the repeat, `None` lets it run.

@@ -144,14 +144,14 @@ async fn is_descendant_of(
 }
 
 /// Upstream `SubagentDepth.reached` limit: `experimental.subagent_depth`
-/// from the highest-priority config document, default 1. `current.depth`
+/// from the highest-priority config document, default 2. `current.depth`
 /// is the parent-chain length, equivalent to upstream's ancestor walk.
 pub(crate) fn subagent_depth_limit(ctx: &RunContext) -> i64 {
     let entries =
         stark_config::document::load_documents(ctx.store.harness_root(), Some(&ctx.workspace));
     stark_config::document::experimental_i64(&entries, "subagent_depth")
         .filter(|depth| *depth >= 0)
-        .unwrap_or(1)
+        .unwrap_or(2)
 }
 
 async fn spawn_agent(ctx: &RunContext, args: &Value) -> Result<String, String> {
@@ -1765,7 +1765,8 @@ mod tests {
     async fn depth_limit_blocks_nested_spawn() {
         let dir = tempfile::tempdir().unwrap();
         let mut ctx = context(dir.path()).await;
-        ctx.depth = 1;
+        // Upstream default limit is now 2: depth 2 may not spawn.
+        ctx.depth = 2;
         let out = handle(
             &ctx,
             "spawn_agent",
@@ -1778,7 +1779,7 @@ mod tests {
             "{}",
             out.content
         );
-        assert!(out.content.contains("(limit 1)"), "{}", out.content);
+        assert!(out.content.contains("(limit 2)"), "{}", out.content);
     }
 
     #[tokio::test]

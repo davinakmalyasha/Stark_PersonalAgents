@@ -422,14 +422,15 @@ impl PermissionService {
             .unwrap_or_default()
     }
 
-    async fn evaluate_input(
+    /// Loads (base rules, saved rules, project id) for a session:
+    /// agent rules (injected resolver) overridden by session rules,
+    /// plus per-project saved allows.
+    async fn configured_layers(
         &self,
-        input: &PermissionAskInput,
-    ) -> Result<Evaluation, PermissionAskError> {
-        // Actions evaluate lowercase (Stark gate/file rules are
-        // lowercase-canonical); the request keeps the original.
-        let action = input.action.to_ascii_lowercase();
-        let row = match self.store.get_chat(&input.session_id).await {
+        session_id: &str,
+        agent: Option<&str>,
+    ) -> Result<(Vec<PermissionRule>, Vec<PermissionRule>, String), PermissionAskError> {
+        let row = match self.store.get_chat(session_id).await {
             Ok(Some(row)) => row,
             Ok(None) => return Err(PermissionAskError::SessionNotFound),
             Err(error) => return Err(PermissionAskError::Internal(error.to_string())),
@@ -439,10 +440,9 @@ impl PermissionService {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        let agent_key = input
-            .agent
-            .clone()
+        let agent_key = agent
             .filter(|value| !value.is_empty())
+            .map(str::to_string)
             .or_else(|| {
                 row.get("agentKey")
                     .and_then(Value::as_str)
@@ -455,6 +455,31 @@ impl PermissionService {
             .map(PermissionRule::from)
             .collect();
         base.extend(Self::session_rules(&row));
+        let saved: Vec<PermissionRule> =
+            match self.store.permission_saved_list(Some(&project_id)).await {
+                Ok(rows) => rows
+                    .into_iter()
+                    .map(|saved| PermissionRule {
+                        action: saved.action.to_ascii_lowercase(),
+                        resource: saved.resource,
+                        effect: "allow".to_string(),
+                    })
+                    .collect(),
+                Err(error) => return Err(PermissionAskError::Internal(error.to_string())),
+            };
+        Ok((base, saved, project_id))
+    }
+
+    async fn evaluate_input(
+        &self,
+        input: &PermissionAskInput,
+    ) -> Result<Evaluation, PermissionAskError> {
+        // Actions evaluate lowercase (Stark gate/file rules are
+        // lowercase-canonical); the request keeps the original.
+        let action = input.action.to_ascii_lowercase();
+        let (base, saved, _project_id) = self
+            .configured_layers(&input.session_id, input.agent.as_deref())
+            .await?;
 
         let base_effects: Vec<String> = input
             .resources
@@ -474,18 +499,6 @@ impl PermissionService {
             });
         }
 
-        let saved: Vec<PermissionRule> =
-            match self.store.permission_saved_list(Some(&project_id)).await {
-                Ok(rows) => rows
-                    .into_iter()
-                    .map(|saved| PermissionRule {
-                        action: saved.action.to_ascii_lowercase(),
-                        resource: saved.resource,
-                        effect: "allow".to_string(),
-                    })
-                    .collect(),
-                Err(error) => return Err(PermissionAskError::Internal(error.to_string())),
-            };
         let effects: Vec<String> = input
             .resources
             .iter()
@@ -683,6 +696,32 @@ impl PermissionService {
             return Err(blocked_error(&input, &evaluation));
         }
         Ok(())
+    }
+
+    /// Upstream `isActionDenied` over the configured policy with
+    /// saved fallback: true only when every resource is guaranteed
+    /// deny.
+    pub async fn is_action_denied(
+        &self,
+        session_id: &str,
+        agent: Option<String>,
+        action: &str,
+    ) -> Result<bool, PermissionAskError> {
+        let action = action.to_ascii_lowercase();
+        let (base, saved, _project_id) =
+            self.configured_layers(session_id, agent.as_deref()).await?;
+        let base_reachable = reachable_effects(&base, &action);
+        let reachable = if base_reachable.contains("ask") {
+            let mut merged: std::collections::HashSet<String> = base_reachable
+                .into_iter()
+                .filter(|effect| effect != "ask")
+                .collect();
+            merged.extend(reachable_effects(&saved, &action));
+            merged
+        } else {
+            base_reachable
+        };
+        Ok(reachable.len() == 1 && reachable.contains("deny"))
     }
 
     pub async fn reply(
@@ -919,6 +958,16 @@ impl PermissionAsker for PermissionService {
     ) -> Pin<Box<dyn std::future::Future<Output = Result<(), PermissionAskError>> + Send + 'a>>
     {
         Box::pin(self.assert_not_denied(input))
+    }
+
+    fn is_action_denied<'a>(
+        &'a self,
+        session_id: &'a str,
+        agent: Option<String>,
+        action: &'a str,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<bool, PermissionAskError>> + Send + 'a>>
+    {
+        Box::pin(self.is_action_denied(session_id, agent, action))
     }
 }
 

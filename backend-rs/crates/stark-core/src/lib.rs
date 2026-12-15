@@ -589,6 +589,39 @@ fn filter_generate_specs(specs: Vec<Value>, harness_root: &Path) -> Vec<Value> {
         .collect()
 }
 
+/// Upstream delegate gate (session/context.ts): the subagent tool
+/// is hidden when the permission policy wholly denies the
+/// `subagent` action or the configured depth limit is reached.
+async fn delegate_allowed(ctx: &RunContext) -> bool {
+    if (ctx.depth as i64) >= crate::agent_tools::subagent_depth_limit(ctx) {
+        return false;
+    }
+    match &ctx.permission_asker {
+        Some(asker) => !asker
+            .is_action_denied(&ctx.chat_id, Some(ctx.scope.clone()), "subagent")
+            .await
+            .unwrap_or(false),
+        None => true,
+    }
+}
+
+fn hide_subagent_tools(specs: Vec<Value>, delegate: bool) -> Vec<Value> {
+    if delegate {
+        return specs;
+    }
+    specs
+        .into_iter()
+        .filter(|spec| {
+            let name = spec
+                .pointer("/function/name")
+                .and_then(Value::as_str)
+                .or_else(|| spec.get("name").and_then(Value::as_str))
+                .unwrap_or("");
+            name != "spawn_agent"
+        })
+        .collect()
+}
+
 fn spec_names(specs: &[Value]) -> Vec<String> {
     specs
         .iter()
@@ -1282,7 +1315,8 @@ async fn run_agent_inner(
         ),
         ctx.store.harness_root(),
     );
-    let mut initial_tool_specs = initial_tool_specs;
+    let mut initial_tool_specs =
+        hide_subagent_tools(initial_tool_specs, delegate_allowed(&ctx).await);
     if let Some(spec) =
         crate::agent_tools::structured_output_spec(ctx.store.harness_root(), &ctx.chat_id)
     {
@@ -1693,19 +1727,22 @@ async fn run_agent_inner(
             .lock()
             .map(|set| set.clone())
             .unwrap_or_default();
-        let mut tool_specs = filter_generate_specs(
-            stark_tools::tool_specs_for_run_with_code_mode_full(
-                &mode,
-                &ctx.scope,
-                ctx.file_access.as_str(),
-                &active_mcp,
-                ctx.config
-                    .as_ref()
-                    .and_then(|config| config.tools.as_deref()),
-                ctx.config.as_ref().and_then(|config| config.mcp.as_deref()),
-                codemode_mode,
+        let mut tool_specs = hide_subagent_tools(
+            filter_generate_specs(
+                stark_tools::tool_specs_for_run_with_code_mode_full(
+                    &mode,
+                    &ctx.scope,
+                    ctx.file_access.as_str(),
+                    &active_mcp,
+                    ctx.config
+                        .as_ref()
+                        .and_then(|config| config.tools.as_deref()),
+                    ctx.config.as_ref().and_then(|config| config.mcp.as_deref()),
+                    codemode_mode,
+                ),
+                ctx.store.harness_root(),
             ),
-            ctx.store.harness_root(),
+            delegate_allowed(&ctx).await,
         );
         // A structured Code Mode child carries its own result tool shaped
         // by its schema (upstream codemode-agents context hook).

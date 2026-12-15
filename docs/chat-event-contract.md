@@ -1302,6 +1302,25 @@ resolve-time state; rows seed lazily at list/create instead of at
 resolve; project ids are Stark per-folder workspace ids, so clones
 do not merge into one upstream project.
 
+## Upstream sync notes (f3fc5c1)
+
+The vendor pin moved from `c02cfe4` to canonical `f3fc5c1`
+(reference sync cherry-pick). Backend-relevant changes ported:
+subagent delegation hides the spawn tool when the `subagent`
+action is wholly denied or the depth limit (default now 2) is
+reached; session create under a missing parent folder returns
+the upstream FolderNotFound message as a 400; browser pairing
+redirects to `/#pair=<code>` without consuming the code (JSON
+clients redeem for a token). No-equivalent-surface items (no
+code change): hosted-tool JSON-result replay markers and the
+OpenAI `persistent` effort mapping (Stark applies model/variant
+at run start), title-generation variant stripping (Stark derives
+titles from the first user message), Responses-API audio
+modality (no Stark Responses audio path), store subpath root
+fallback (Stark sessions have no subpath), and the plugin
+`experimental.step` hook (no Stark plugin step-hook surface;
+Phase 11 plugin hosts will need it).
+
 ## Invariants
 
 - One chat has at most one live run.

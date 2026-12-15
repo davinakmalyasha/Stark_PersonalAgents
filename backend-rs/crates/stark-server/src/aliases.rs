@@ -824,23 +824,34 @@ pub(crate) async fn server_connect_handler(
         .get(axum::http::header::ACCEPT)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|accept| accept.contains("text/html"));
+    // Upstream: browser navigations redirect to the web app with
+    // the pairing code in the URL fragment, without consuming it
+    // or setting a cookie; JSON clients redeem via the token.
+    if browser {
+        let encoded = code
+            .bytes()
+            .map(|byte| match byte {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    (byte as char).to_string()
+                }
+                _ => format!("%{byte:02X}"),
+            })
+            .collect::<String>();
+        return (
+            StatusCode::FOUND,
+            [
+                (axum::http::header::LOCATION, format!("/#pair={encoded}")),
+                (axum::http::header::CACHE_CONTROL, "no-store".to_string()),
+            ],
+        )
+            .into_response();
+    }
     let consumed = pairing_consume(&code);
     let token = match (&consumed, server_password()) {
         (true, Some(password)) => Some(issue_session_token(&password)),
         _ => None,
     };
     let Some(token) = token else {
-        if browser {
-            return (
-                StatusCode::UNAUTHORIZED,
-                [(
-                    axum::http::header::CONTENT_TYPE,
-                    "text/plain; charset=utf-8",
-                )],
-                "This pairing link expired or was already used. Run `opencode pair` to get a new one.",
-            )
-                .into_response();
-        }
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({
@@ -850,32 +861,7 @@ pub(crate) async fn server_connect_handler(
         )
             .into_response();
     };
-    if !browser {
-        return Json(json!({"token": token})).into_response();
-    }
-    let host = headers
-        .get(axum::http::header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("");
-    let port = url::Url::parse(&format!("http://{host}"))
-        .ok()
-        .and_then(|url| url.port())
-        .map(|port| port.to_string());
-    let cookie_name = match port {
-        Some(port) => format!("opencode_session_{port}"),
-        None => "opencode_session".to_string(),
-    };
-    let cookie = format!(
-        "{cookie_name}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_COOKIE_SECONDS}"
-    );
-    (
-        StatusCode::FOUND,
-        [
-            (axum::http::header::LOCATION, "/".to_string()),
-            (axum::http::header::SET_COOKIE, cookie),
-        ],
-    )
-        .into_response()
+    Json(json!({"token": token})).into_response()
 }
 
 // ---------------------------------------------------------------------------

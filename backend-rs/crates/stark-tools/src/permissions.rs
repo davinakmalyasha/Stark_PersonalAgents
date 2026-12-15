@@ -5,7 +5,7 @@
 //! `STARK_AUTO_APPROVE` (or `"auto_approve": true`) turns asks into allows,
 //! but never overrides a deny.
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use stark_policy::{Effect, PermissionSet};
 
@@ -13,6 +13,59 @@ use crate::{ToolContext, ToolOutcome};
 
 pub async fn effect(ctx: &ToolContext, action: &str, resources: &[String]) -> Effect {
     PermissionSet::load_for(&ctx.harness_root, &ctx.scope).evaluate(action, resources)
+}
+
+/// Canonical permission-service surface (upstream
+/// `Permission.Service`): the gate delegates evaluation here when an
+/// asker is attached; the implementation lives in stark-core.
+#[derive(Clone)]
+pub struct PermissionAskInput {
+    pub id: Option<String>,
+    pub session_id: String,
+    pub agent: Option<String>,
+    pub action: String,
+    pub resources: Vec<String>,
+    pub save: Option<Vec<String>>,
+    pub metadata: Option<Value>,
+    pub source: Option<Value>,
+    pub unattended: Option<Vec<stark_policy::PermissionRule>>,
+}
+
+pub struct PermissionAskResult {
+    pub id: String,
+    pub effect: String,
+}
+
+#[derive(Clone, Debug)]
+pub enum PermissionAskError {
+    Blocked {
+        message: String,
+        rules: Vec<stark_policy::PermissionRule>,
+        permission: String,
+        resources: Vec<String>,
+    },
+    Declined,
+    Corrected(String),
+    NotFound,
+    SessionNotFound,
+    AlreadyExists(String),
+    Internal(String),
+}
+
+pub trait PermissionAsker: Send + Sync {
+    fn assert_permission<'a>(
+        &'a self,
+        input: PermissionAskInput,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), PermissionAskError>> + Send + 'a>,
+    >;
+    fn assert_not_denied<'a>(
+        &'a self,
+        input: PermissionAskInput,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), PermissionAskError>> + Send + 'a>,
+    >;
 }
 
 /// Doom-loop gate: `Some(outcome)` blocks the repeat, `None` lets it run.
@@ -61,6 +114,59 @@ pub async fn gate(
     let key = session_key(action, resources);
     if ctx.approvals.is_session_allowed(&key) {
         return None;
+    }
+    // Canonical service path: evaluation (agent + session + saved
+    // rules) and ask/reply live in PermissionService. The sandbox
+    // never-approve profile keeps its legacy file-rule behavior.
+    let sandbox_never = stark_sandbox::SandboxProfile::from_env(&ctx.workspace).approval
+        == stark_sandbox::ApprovalPolicy::Never;
+    if let Some(asker) = &ctx.permission_asker
+        && !sandbox_never
+    {
+        let input = PermissionAskInput {
+            id: None,
+            session_id: ctx.chat_id.clone(),
+            agent: Some(ctx.scope.clone()),
+            action: action.to_string(),
+            resources: resources.to_vec(),
+            // Upstream save patterns: path actions save their
+            // resources; glob/grep save the universal pattern.
+            save: match action {
+                "read" | "edit" | "external_directory" => Some(resources.to_vec()),
+                "glob" | "grep" => Some(vec!["*".to_string()]),
+                _ => None,
+            },
+            metadata: None,
+            source: None,
+            unattended: None,
+        };
+        if stark_policy::auto_approve(&ctx.harness_root) {
+            return match asker.assert_not_denied(input).await {
+                Ok(()) => None,
+                Err(PermissionAskError::Blocked { message, .. }) => {
+                    Some(ToolOutcome::err(format!("[BLOCKED] {message}")))
+                }
+                Err(_) => Some(ToolOutcome::err(format!(
+                    "[BLOCKED] {action} on {label} was not approved."
+                ))),
+            };
+        }
+        return match asker.assert_permission(input, ctx.cancel.clone()).await {
+            Ok(()) => None,
+            Err(PermissionAskError::Blocked { message, .. }) => {
+                Some(ToolOutcome::err(format!("[BLOCKED] {message}")))
+            }
+            Err(PermissionAskError::Declined | PermissionAskError::NotFound) => Some(
+                ToolOutcome::err(format!("[BLOCKED] {action} on {label} was not approved.")),
+            ),
+            Err(PermissionAskError::Corrected(feedback)) => Some(ToolOutcome::err(feedback)),
+            Err(PermissionAskError::SessionNotFound | PermissionAskError::Internal(_)) => Some(
+                ToolOutcome::err(format!("[BLOCKED] {action} on {label} was not approved.")),
+            ),
+            Err(PermissionAskError::AlreadyExists(id)) => Some(ToolOutcome::err(format!(
+                "[BLOCKED] Permission request already pending: {id}"
+            ))),
+        };
     }
     match effect(ctx, action, resources).await {
         Effect::Allow => None,

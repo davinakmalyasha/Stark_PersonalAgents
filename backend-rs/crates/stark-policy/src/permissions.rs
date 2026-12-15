@@ -17,7 +17,7 @@ pub enum Effect {
 }
 
 impl Effect {
-    fn parse(value: &str) -> Option<Self> {
+    pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "allow" => Some(Self::Allow),
             "ask" => Some(Self::Ask),
@@ -48,6 +48,10 @@ pub struct PermissionSet {
 }
 
 impl PermissionSet {
+    pub fn rules(&self) -> &[Rule] {
+        &self.rules
+    }
+
     pub fn from_json(value: &Value) -> Self {
         let mut rules = Vec::new();
         if let Some(items) = value.get("permissions").and_then(Value::as_array) {
@@ -154,7 +158,10 @@ pub fn auto_approve(harness_root: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn default_effect(action: &str, resource: &str) -> Effect {
+/// Stark's no-rule-match default (used by the canonical permission
+/// service when no layer matches): only external-directory,
+/// doom-loop, and env-file reads ask; everything else allows.
+pub fn default_effect(action: &str, resource: &str) -> Effect {
     match action {
         "external_directory" | "doom_loop" => Effect::Ask,
         "read" if is_env_file(resource) => Effect::Ask,

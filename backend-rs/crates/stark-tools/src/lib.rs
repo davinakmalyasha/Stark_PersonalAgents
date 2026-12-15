@@ -68,7 +68,10 @@ pub use images::{InlineImage, collect_inline_images, is_image_mime, mime_for_ext
 pub use inventory::{
     INVENTORY, is_codemode, is_implemented, is_plan_write, is_program, is_read_blocked,
 };
-pub use permissions::doom_loop_gate;
+pub use permissions::{
+    PermissionAskError, PermissionAskInput, PermissionAskResult, PermissionAsker, doom_loop_gate,
+    gate,
+};
 pub use persistent_pty::{
     PersistentOptions, PersistentPtyService, PtyServiceError, PtyServiceResult,
 };
@@ -306,6 +309,10 @@ pub struct ToolContext {
     /// Code Mode agents host implementation; `None` means agent()/llm()
     /// are unavailable in this session (upstream no registration).
     pub codemode_agents_hook: Option<CodemodeAgentsHook>,
+    /// Canonical permission service asker (upstream
+    /// `Permission.Service`); `None` keeps the legacy
+    /// permissions.json + question-broker gate path.
+    pub permission_asker: Option<Arc<dyn permissions::PermissionAsker>>,
     /// Cancels cancel-safe tools when the user stops the run. Tools that
     /// mutate files are deliberately not wrapped: Stop must never leave a
     /// half-written file. Codex kills the process group of a cancelled exec
@@ -369,6 +376,7 @@ impl ToolContext {
             worker_manager: None,
             background_hook: None,
             codemode_agents_hook: None,
+            permission_asker: None,
             cancel: CancellationToken::new(),
             synthetic_sink: Arc::new(Mutex::new(Vec::new())),
             injected_instruction_dirs: Arc::new(Mutex::new(HashSet::new())),
@@ -378,6 +386,14 @@ impl ToolContext {
 
     /// Session working directory (upstream `SessionCwd.current`):
     /// relative tool paths resolve from here.
+    pub fn with_permission_asker(
+        mut self,
+        asker: Option<Arc<dyn permissions::PermissionAsker>>,
+    ) -> Self {
+        self.permission_asker = asker;
+        self
+    }
+
     pub fn with_cwd(self, cwd: impl Into<PathBuf>) -> Self {
         *self.cwd.lock().unwrap_or_else(|p| p.into_inner()) = cwd.into();
         self

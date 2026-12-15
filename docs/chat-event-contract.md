@@ -624,6 +624,41 @@ empty-render observations publish the delta event without text
 (durable delta-only records; no system message, as upstream);
 history retirement of notices at compaction epochs is unchanged.
 
+## Permissions
+
+`PermissionService` (upstream `Permission.Service` core semantics)
+evaluates agent rules (Stark: scope-keyed `permissions.json` via
+the injected resolver) overridden by session rules
+(`session.update` permissions, now enforced), with per-project
+saved allow rules as ask-settling fallback. No-match defaults are
+Stark's existing `default_effect` (external_directory / doom_loop
+/ env-file reads ask; everything else allows) instead of
+upstream's builtin agent tables. Routes mirror upstream:
+`GET /api/permission/request` (location envelope),
+`GET/PATCH/DELETE /api/permission/saved[/{id}]` (tagged
+404/409 errors), `POST/GET /api/session/{id}/permission`,
+`GET .../{requestID}`, `POST .../{requestID}/reply`
+(`once|always|reject`; reject cascades same-session +
+same-source-message batch, always persists saved rules and
+settles newly-allowed pendings). Asks publish
+`permission.asked` (full request) and replies
+`permission.replied` (`{sessionID, requestID, reply}`) on the
+session streams/global feed; session delete rejects pendings.
+The tool gate delegates to the service when attached (canonical
+runs): deny blocks with the upstream message, reject declines,
+correction returns the feedback as the tool error; `always`
+replies save only the resources the caller supplied (the gate
+supplies path-action resources and `*` for glob/grep; tool-call
+source attribution is not yet stamped by dispatch, so requests
+carry no source). Managed-policy statements and plugin evaluate
+hooks are not ported; unattended rulesets are accepted per ask
+(no production caller supplies them yet). Canonical runs
+evaluate permissions.json rules with upstream wildcard semantics
+(`*` crosses separators); legacy asker-less contexts keep the
+segment-limited matcher. Without an attached service (tests,
+direct tool contexts) the legacy permissions.json +
+question-broker gate applies unchanged.
+
 Canonical alias/debug routes: `GET /api/location` (+ `POST
 …/reload`), `GET /api/agent[/{id}]`, `GET /api/model` (repeatable
 `types`, default chat) and `/api/model/default`,

@@ -199,6 +199,7 @@ pub(crate) async fn spawn_agent_run(
         cancel: cancel.clone(),
         config: Some(target.effective.clone()),
         on_job_done: Some(job_hook(state.clone(), target.clone())),
+        permission_asker: Some(state.permissions.clone()),
     };
     stark_core::register_agent_cancel(&agent.id, cancel.clone());
     let manager = state.runs.clone();

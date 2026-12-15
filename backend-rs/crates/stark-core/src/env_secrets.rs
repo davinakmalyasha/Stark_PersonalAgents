@@ -285,6 +285,7 @@ mod tests {
             cancel: tokio_util::sync::CancellationToken::new(),
             config: None,
             on_job_done: None,
+            permission_asker: None,
         }
     }
 }

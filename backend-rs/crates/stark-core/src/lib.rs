@@ -27,6 +27,8 @@ pub mod compaction;
 pub mod console;
 pub mod context;
 pub mod context_usage;
+pub mod permission_service;
+pub use permission_service::{PermissionRequest, PermissionRule, PermissionService};
 mod delegation;
 pub mod env_secrets;
 pub mod generate;
@@ -362,6 +364,9 @@ pub struct RunContext {
     /// `None` in tests and background jobs keeps the built-in contract.
     pub config: Option<Arc<stark_config::EffectiveAgent>>,
     pub on_job_done: Option<JobDoneHook>,
+    /// Canonical permission service asker; `None` in tests keeps the
+    /// legacy permissions.json + question-broker gate path.
+    pub permission_asker: Option<Arc<dyn stark_tools::PermissionAsker>>,
 }
 
 impl RunContext {
@@ -452,6 +457,7 @@ struct CodemodeAgentsContext {
     cancel: CancellationToken,
     config: Option<Arc<stark_config::EffectiveAgent>>,
     on_job_done: Option<JobDoneHook>,
+    permission_asker: Option<Arc<dyn stark_tools::PermissionAsker>>,
 }
 
 impl CodemodeAgentsContext {
@@ -479,6 +485,7 @@ impl CodemodeAgentsContext {
             cancel: ctx.cancel.clone(),
             config: ctx.config.clone(),
             on_job_done: ctx.on_job_done.clone(),
+            permission_asker: ctx.permission_asker.clone(),
         }
     }
 
@@ -506,6 +513,7 @@ impl CodemodeAgentsContext {
             cancel: self.cancel.clone(),
             config: self.config.clone(),
             on_job_done: self.on_job_done.clone(),
+            permission_asker: self.permission_asker.clone(),
         }
     }
 
@@ -1510,6 +1518,7 @@ async fn run_agent_inner(
         ctx.chat_id.clone(),
         ctx.questions.clone(),
     )
+    .with_permission_asker(ctx.permission_asker.clone())
     .with_harness_root(ctx.store.harness_root().to_path_buf())
     .with_cwd(
         ctx.store
@@ -5156,6 +5165,7 @@ pub(crate) fn child_context_with_access(
         cancel,
         config,
         on_job_done: None,
+        permission_asker: ctx.permission_asker.clone(),
     };
     (child, latest)
 }
@@ -5730,6 +5740,7 @@ return await tools.read({ file_path: "a.txt" })"#;
             cancel: CancellationToken::new(),
             config: None,
             on_job_done: None,
+            permission_asker: None,
         };
         run_agent(ctx, "read the missing file".to_string())
             .await
@@ -5803,6 +5814,7 @@ return await tools.read({ file_path: "a.txt" })"#;
             cancel: CancellationToken::new(),
             config: None,
             on_job_done: None,
+            permission_asker: None,
         };
         run_agent(ctx, "write a big file".to_string())
             .await
@@ -5859,6 +5871,7 @@ return await tools.read({ file_path: "a.txt" })"#;
             cancel: CancellationToken::new(),
             config: None,
             on_job_done: None,
+            permission_asker: None,
         };
         run_agent(ctx, "build the page".to_string()).await.unwrap();
 
@@ -5919,6 +5932,7 @@ return await tools.read({ file_path: "a.txt" })"#;
             cancel: CancellationToken::new(),
             config: None,
             on_job_done: None,
+            permission_asker: None,
         };
         run_agent(ctx, "say done".to_string()).await.unwrap();
 
@@ -6006,6 +6020,7 @@ return await tools.read({ file_path: "a.txt" })"#;
             cancel: CancellationToken::new(),
             config: None,
             on_job_done: None,
+            permission_asker: None,
         };
         let result = run_agent(ctx, "say done".to_string()).await;
         assert!(result.is_err(), "{result:?}");
@@ -6134,6 +6149,7 @@ return await tools.read({ file_path: "a.txt" })"#;
             cancel: CancellationToken::new(),
             config: None,
             on_job_done: None,
+            permission_asker: None,
         };
         run_agent(ctx, "say done".to_string()).await.unwrap();
 
@@ -6266,6 +6282,7 @@ return await tools.read({ file_path: "a.txt" })"#;
             cancel: CancellationToken::new(),
             config: None,
             on_job_done: None,
+            permission_asker: None,
         };
         run_agent(ctx, "say done".to_string()).await.unwrap();
 
@@ -6367,6 +6384,7 @@ return await tools.read({ file_path: "a.txt" })"#;
             cancel: CancellationToken::new(),
             config: None,
             on_job_done: None,
+            permission_asker: None,
         };
         run_agent(ctx, "say done".to_string()).await.unwrap();
 
@@ -6451,6 +6469,7 @@ return await tools.read({ file_path: "a.txt" })"#;
             cancel: CancellationToken::new(),
             config: None,
             on_job_done: None,
+            permission_asker: None,
         };
         let writer = stark_store::rollout::RolloutWriter::open(
             store.harness_root(),
@@ -6593,6 +6612,7 @@ return await tools.read({ file_path: "a.txt" })"#;
             cancel,
             config: None,
             on_job_done: None,
+            permission_asker: None,
         };
         run_agent(ctx, "say done".to_string()).await.unwrap();
 
@@ -6695,6 +6715,7 @@ return await tools.read({ file_path: "a.txt" })"#;
             cancel: CancellationToken::new(),
             config: None,
             on_job_done: None,
+            permission_asker: None,
         };
         run_agent(ctx, "read both".to_string()).await.unwrap();
 
@@ -6814,6 +6835,7 @@ return await tools.read({ file_path: "a.txt" })"#;
             cancel: CancellationToken::new(),
             config: None,
             on_job_done: None,
+            permission_asker: None,
         };
         run_agent(ctx, "write files".to_string()).await.unwrap();
 
@@ -6883,6 +6905,7 @@ return await tools.read({ file_path: "a.txt" })"#;
             cancel: CancellationToken::new(),
             config: Some(full_codemode_agent()),
             on_job_done: None,
+            permission_asker: None,
         };
         run_agent(ctx, "run it".to_string()).await.unwrap();
 
@@ -6984,6 +7007,7 @@ return await tools.read({ file_path: "a.txt" })"#;
                 cancel: CancellationToken::new(),
                 config: Some(Arc::new(effective)),
                 on_job_done: None,
+                permission_asker: None,
             }
         };
         run_agent(context(&["execute", "read"]), "first".to_string())
@@ -7100,6 +7124,7 @@ return await tools.read({ file_path: "a.txt" })"#;
             cancel: CancellationToken::new(),
             config: Some(full_codemode_agent()),
             on_job_done: None,
+            permission_asker: None,
         };
         run_agent(ctx, "rename hello to bye".to_string())
             .await
@@ -7157,6 +7182,7 @@ return await tools.read({ file_path: "a.txt" })"#;
             cancel: CancellationToken::new(),
             config: None,
             on_job_done: None,
+            permission_asker: None,
         };
 
         run_agent(ctx, "make a plan".to_string()).await.unwrap();
@@ -7220,6 +7246,7 @@ return await tools.read({ file_path: "a.txt" })"#;
             cancel: CancellationToken::new(),
             config: None,
             on_job_done: None,
+            permission_asker: None,
         };
         run_agent(ctx, "delegate".to_string()).await.unwrap();
         let chats = store.list_chats("ws-harness").await;
@@ -7330,6 +7357,7 @@ return await tools.read({ file_path: "a.txt" })"#;
                 cancel: CancellationToken::new(),
                 config: None,
                 on_job_done: None,
+                permission_asker: None,
             }
         };
 
@@ -7432,6 +7460,7 @@ return await tools.read({ file_path: "a.txt" })"#;
             cancel: CancellationToken::new(),
             config: None,
             on_job_done: None,
+            permission_asker: None,
         };
 
         run_agent(ctx, "read a.txt".to_string()).await.unwrap();
@@ -7519,6 +7548,7 @@ return await tools.read({ file_path: "a.txt" })"#;
             cancel: CancellationToken::new(),
             config: None,
             on_job_done: None,
+            permission_asker: None,
         };
 
         run_agent(ctx, "hi".to_string()).await.unwrap();
@@ -7575,6 +7605,7 @@ return await tools.read({ file_path: "a.txt" })"#;
             cancel: CancellationToken::new(),
             config: None,
             on_job_done: None,
+            permission_asker: None,
         };
 
         run_agent(ctx, "hi".to_string()).await.unwrap();
@@ -7664,6 +7695,7 @@ return await tools.read({ file_path: "a.txt" })"#;
             cancel: CancellationToken::new(),
             config: None,
             on_job_done: None,
+            permission_asker: None,
         };
         run_agent(ctx, "say hi".to_string()).await.unwrap();
 
@@ -7851,6 +7883,7 @@ return await tools.read({ file_path: "a.txt" })"#;
             cancel: CancellationToken::new(),
             config: None,
             on_job_done: None,
+            permission_asker: None,
         };
 
         run_agent(ctx, "hi".to_string()).await.unwrap();
@@ -7936,6 +7969,7 @@ return await tools.read({ file_path: "a.txt" })"#;
             cancel: CancellationToken::new(),
             config: None,
             on_job_done: None,
+            permission_asker: None,
         };
 
         run_agent(ctx, "hi".to_string()).await.unwrap();
@@ -7991,6 +8025,7 @@ return await tools.read({ file_path: "a.txt" })"#;
             cancel: CancellationToken::new(),
             config: None,
             on_job_done: None,
+            permission_asker: None,
         };
 
         run_agent(ctx, "hi".to_string()).await.unwrap();
@@ -8143,6 +8178,7 @@ return await tools.read({ file_path: "a.txt" })"#;
             cancel: CancellationToken::new(),
             config: None,
             on_job_done: None,
+            permission_asker: None,
         };
 
         run_agent(ctx, "hi".to_string()).await.unwrap();
@@ -8213,6 +8249,7 @@ return await tools.read({ file_path: "a.txt" })"#;
             cancel: CancellationToken::new(),
             config: Some(Arc::new(effective)),
             on_job_done: None,
+            permission_asker: None,
         };
 
         run_agent(ctx, "hi".to_string()).await.unwrap();
@@ -8289,6 +8326,7 @@ return await tools.read({ file_path: "a.txt" })"#;
             cancel: CancellationToken::new(),
             config: None,
             on_job_done: None,
+            permission_asker: None,
         };
 
         run_agent(ctx, "hi".to_string()).await.unwrap();
@@ -8351,6 +8389,7 @@ return await tools.read({ file_path: "a.txt" })"#;
             cancel: CancellationToken::new(),
             config: None,
             on_job_done: None,
+            permission_asker: None,
         };
         let approved = ToolOutcome::ok(
             "[USER ANSWERS]\n- plan-review: Approve plan\n[PLAN APPROVED] Stop here.",

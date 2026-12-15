@@ -56,6 +56,7 @@ mod harness_lock;
 mod inbox_loop;
 mod machines;
 mod pairing;
+mod permissions;
 mod projects;
 mod pty_daemon;
 mod push_watcher;
@@ -186,6 +187,8 @@ struct ServerState {
     spaces: Arc<space_store::SpaceStore>,
     /// Global `/api/event` feed (upstream EventFeed).
     event_feed: Arc<event_feed::EventFeed>,
+    /// Canonical permission service (upstream Permission.Service).
+    permissions: Arc<stark_core::PermissionService>,
 }
 
 #[derive(Clone)]
@@ -739,7 +742,10 @@ async fn main() -> anyhow::Result<()> {
     );
     let spaces = space_store::SpaceStore::new(store.clone()).await;
     let event_feed = event_feed::EventFeed::new(spaces.clone());
+    let (permissions, permission_rx) =
+        permissions::build_permission_service(store.clone(), &harness_root);
     let state = ServerState {
+        permissions,
         spaces,
         event_feed,
         store,
@@ -1090,6 +1096,32 @@ async fn main() -> anyhow::Result<()> {
         .route(
             "/api/session/{session_id}/environment",
             axum::routing::put(session_environment_handler),
+        )
+        .route(
+            "/api/permission/request",
+            get(permissions::permission_request_list_handler),
+        )
+        .route(
+            "/api/permission/saved",
+            get(permissions::permission_saved_list_handler),
+        )
+        .route(
+            "/api/permission/saved/{id}",
+            axum::routing::patch(permissions::permission_saved_update_handler)
+                .delete(permissions::permission_saved_remove_handler),
+        )
+        .route(
+            "/api/session/{session_id}/permission",
+            post(permissions::session_permission_create_handler)
+                .get(permissions::session_permission_list_handler),
+        )
+        .route(
+            "/api/session/{session_id}/permission/{request_id}",
+            get(permissions::session_permission_get_handler),
+        )
+        .route(
+            "/api/session/{session_id}/permission/{request_id}/reply",
+            post(permissions::session_permission_reply_handler),
         )
         .route(
             "/api/session/{session_id}/compact",
@@ -1781,6 +1813,32 @@ async fn main() -> anyhow::Result<()> {
             }
         }));
     }
+    // Permission-service events relay onto session streams + feed.
+    {
+        let relay_state = state.clone();
+        let mut permission_rx = permission_rx;
+        background.push(tokio::spawn(async move {
+            loop {
+                match permission_rx.recv().await {
+                    Ok(event) => {
+                        let chat_id = event
+                            .data
+                            .get("sessionID")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        if !chat_id.is_empty() {
+                            emit_session_event(&relay_state, &chat_id, event);
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
+                        tracing::warn!(missed, "permission event relay lagged; events dropped");
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }));
+    }
     background.push(tokio::spawn(push_watcher::push_watcher_loop(
         state.clone(),
         shutdown.clone(),
@@ -1937,6 +1995,7 @@ async fn main() -> anyhow::Result<()> {
         if suspended > 0 {
             tracing::info!("shutdown: suspended {suspended} Code Mode run(s) for resume");
         }
+        signal_state.permissions.close().await;
         signal_shutdown.cancel();
         let runs = signal_state.runs.cancel_all();
         let children = stark_core::cancel_all_child_runs();
@@ -2878,6 +2937,7 @@ Attached files:
         cancel,
         config: Some(effective.clone()),
         on_job_done: Some(job_hook(state.clone(), target)),
+        permission_asker: Some(state.permissions.clone()),
     };
 
     let manager = state.runs.clone();
@@ -3350,6 +3410,7 @@ fn spawn_follow_up_run_input(
         cancel,
         config: Some(target.effective.clone()),
         on_job_done: Some(job_hook(state.clone(), target.clone())),
+        permission_asker: Some(state.permissions.clone()),
     };
     let manager = state.runs.clone();
     let done_tx = tx.clone();
@@ -6942,6 +7003,8 @@ async fn session_remove_handler(
         }
     }
     for id in &doomed {
+        // Upstream settles pending interactions on session delete.
+        state.permissions.reject_session(id).await;
         let _ = state.store.delete_chat(id).await;
         let _ = state.store.remove_session_search(id).await;
         state.runs.forget(id);
@@ -11233,6 +11296,7 @@ async fn watch_run_context(state: &ServerState, chat_id: &str) -> stark_core::Ru
         cancel: tokio_util::sync::CancellationToken::new(),
         config: None,
         on_job_done: None,
+        permission_asker: Some(state.permissions.clone()),
     }
 }
 
@@ -13397,6 +13461,7 @@ async fn delete_chat_handler(
     State(state): State<ServerState>,
     Path((_workspace_id, chat_id)): Path<(String, String)>,
 ) -> Json<Value> {
+    state.permissions.reject_session(&chat_id).await;
     let ok = state.store.delete_chat(&chat_id).await.unwrap_or(false);
     if ok {
         let _ = state.store.remove_session_search(&chat_id).await;
@@ -17444,7 +17509,10 @@ mod tests {
         let mut provider_map = HashMap::new();
         provider_map.insert("opencode".to_string(), provider.clone());
         let spaces = space_store::SpaceStore::new(store.clone()).await;
+        let (permissions, _permission_rx) =
+            permissions::build_permission_service(store.clone(), root);
         ServerState {
+            permissions,
             event_feed: event_feed::EventFeed::new(spaces.clone()),
             spaces,
             store,
@@ -18145,7 +18213,10 @@ mod tests {
         provider_map.insert("opencode".to_string(), provider.clone());
         let providers = Arc::new(provider_map);
         let spaces = space_store::SpaceStore::new(store.clone()).await;
+        let (permissions, _permission_rx) =
+            permissions::build_permission_service(store.clone(), dir.path());
         let state = ServerState {
+            permissions,
             store: store.clone(),
             provider,
             config,
@@ -20099,6 +20170,159 @@ mod tests {
         let parsed: Value = serde_json::from_str(&data).unwrap();
         assert_eq!(parsed["delta"], json!({}));
         assert_eq!(parsed["text"], "Legacy notice text");
+    }
+
+    #[tokio::test]
+    async fn permission_routes_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
+        let created = session_create_handler(
+            State(state.clone()),
+            Json(SessionCreateRequest {
+                id: Some("ses-perm".to_string()),
+                parent_id: None,
+                title: Some("Permission session".to_string()),
+                agent: Some("developer".to_string()),
+                model: None,
+                location: Some(json!({"directory": work.to_string_lossy()})),
+                metadata: None,
+                permissions: None,
+            }),
+        )
+        .await;
+        assert_eq!(created.status(), StatusCode::OK);
+
+        // Ask: external_directory defaults to ask in Stark's policy.
+        let asked = permissions::session_permission_create_handler(
+            State(state.clone()),
+            Path("ses-perm".to_string()),
+            Json(json!({
+                "action": "external_directory",
+                "resources": ["/outside"],
+                "save": ["/outside"],
+            })),
+        )
+        .await;
+        assert_eq!(asked.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(asked.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["data"]["effect"], "ask");
+        let request_id = value["data"]["id"].as_str().unwrap().to_string();
+        assert!(request_id.starts_with("per_"), "{request_id}");
+
+        let listed = permissions::session_permission_list_handler(
+            State(state.clone()),
+            Path("ses-perm".to_string()),
+        )
+        .await;
+        let body = axum::body::to_bytes(listed.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["data"].as_array().unwrap().len(), 1, "{value}");
+        assert_eq!(value["data"][0]["id"], request_id);
+
+        let fetched = permissions::session_permission_get_handler(
+            State(state.clone()),
+            Path(("ses-perm".to_string(), request_id.clone())),
+        )
+        .await;
+        assert_eq!(fetched.status(), StatusCode::OK);
+
+        // Reply "always" persists a saved rule for the project.
+        let replied = permissions::session_permission_reply_handler(
+            State(state.clone()),
+            Path(("ses-perm".to_string(), request_id.clone())),
+            Json(json!({"decision": "always"})),
+        )
+        .await;
+        assert_eq!(replied.status(), StatusCode::NO_CONTENT);
+        let listed = permissions::session_permission_list_handler(
+            State(state.clone()),
+            Path("ses-perm".to_string()),
+        )
+        .await;
+        let body = axum::body::to_bytes(listed.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert!(value["data"].as_array().unwrap().is_empty(), "{value}");
+
+        // Replying again is a tagged 404.
+        let again = permissions::session_permission_reply_handler(
+            State(state.clone()),
+            Path(("ses-perm".to_string(), request_id.clone())),
+            Json(json!({"decision": "once"})),
+        )
+        .await;
+        assert_eq!(again.status(), StatusCode::NOT_FOUND);
+        let body = axum::body::to_bytes(again.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["_tag"], "PermissionNotFoundError");
+        assert_eq!(value["requestID"], request_id);
+
+        // The saved rule now settles the same ask as allow.
+        let after = permissions::session_permission_create_handler(
+            State(state.clone()),
+            Path("ses-perm".to_string()),
+            Json(json!({"action": "external_directory", "resources": ["/outside"]})),
+        )
+        .await;
+        let body = axum::body::to_bytes(after.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["data"]["effect"], "allow", "{value}");
+
+        // Saved CRUD: list, patch, conflict, remove.
+        let workspace_id = state.store.get_chat("ses-perm").await.unwrap().unwrap()["workspaceId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let listed = permissions::permission_saved_list_handler(
+            State(state.clone()),
+            Query(std::collections::HashMap::from([(
+                "projectID".to_string(),
+                workspace_id.clone(),
+            )])),
+        )
+        .await;
+        let body = axum::body::to_bytes(listed.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let saved = value["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["resource"] == "/outside")
+            .cloned()
+            .expect("saved rule listed");
+        let saved_id = saved["id"].as_str().unwrap().to_string();
+        let patched = permissions::permission_saved_update_handler(
+            State(state.clone()),
+            Path(saved_id.clone()),
+            Json(json!({"resource": "/elsewhere"})),
+        )
+        .await;
+        assert_eq!(patched.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(patched.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["data"]["resource"], "/elsewhere");
+        let removed = permissions::permission_saved_remove_handler(
+            State(state.clone()),
+            Path(saved_id.clone()),
+        )
+        .await;
+        assert_eq!(removed.status(), StatusCode::NO_CONTENT);
     }
 
     #[tokio::test]

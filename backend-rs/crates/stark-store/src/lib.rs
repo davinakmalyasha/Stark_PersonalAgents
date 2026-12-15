@@ -21,6 +21,7 @@ mod instructions;
 mod jobs;
 mod machines;
 mod migrate;
+mod permission_saved;
 pub mod rollout;
 mod schedules;
 mod session_search;
@@ -42,6 +43,7 @@ pub use instructions::{
 };
 pub use jobs::{JobRecord, JobStore};
 pub use machines::MachineRecord;
+pub use permission_saved::{SavedPermission, new_permission_id, new_saved_permission_id};
 pub use schedules::{
     ScheduleRecord, ScheduleStore, parse_automation_time, parse_duration_ms,
     parse_time as parse_schedule_time, record_json as schedule_json, resolve_local_tz,
@@ -92,6 +94,10 @@ pub enum StoreError {
     Locked(String),
     #[error("invalid state: {0}")]
     Invalid(String),
+    #[error("saved permission not found: {0}")]
+    SavedPermissionNotFound(String),
+    #[error("saved permission conflict: {action} {resource}")]
+    SavedPermissionConflict { action: String, resource: String },
 }
 
 /// One stored integration credential (upstream `Credential.Entry`).
@@ -606,6 +612,25 @@ impl ChatStore {
         .await?;
         sqlx::query(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_inbox_command ON chat_inbox(chat_id, command_id) WHERE command_id IS NOT NULL",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS permission_saved (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                action TEXT NOT NULL,
+                resource TEXT NOT NULL,
+                time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL
+            )
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_permission_saved_unique ON permission_saved(project_id, action, resource)",
         )
         .execute(&self.pool)
         .await?;

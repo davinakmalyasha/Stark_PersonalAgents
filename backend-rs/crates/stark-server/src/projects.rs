@@ -175,7 +175,7 @@ fn slash(path: &std::path::Path) -> String {
 }
 
 /// Upstream `InvalidRequestError` wire shape (protocol errors.ts).
-fn invalid_request(message: &str, field: &str) -> Response {
+pub(crate) fn invalid_request(message: &str, field: &str) -> Response {
     (
         StatusCode::BAD_REQUEST,
         Json(json!({

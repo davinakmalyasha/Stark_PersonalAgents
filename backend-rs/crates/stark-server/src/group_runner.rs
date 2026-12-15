@@ -777,6 +777,7 @@ pub(crate) async fn run_group_item(
         cancel,
         config: Some(effective.clone()),
         on_job_done: None,
+        permission_asker: Some(state.permissions.clone()),
     };
     // Read the member's unread mail for this attempt. The cursor advances only
     // on a terminal write, so a crash replays the message for the retry.
@@ -1257,6 +1258,7 @@ pub(crate) async fn run_group_chat(
         cancel,
         config: Some(effective.clone()),
         on_job_done: None,
+        permission_asker: Some(state.permissions.clone()),
     };
     let result = run_agent(ctx, prompt).await;
     let state_snapshot = latest.lock().ok().and_then(|guard| guard.clone());
@@ -1547,6 +1549,7 @@ pub(crate) async fn run_group_supervisor(
         cancel,
         config: Some(effective.clone()),
         on_job_done: None,
+        permission_asker: Some(state.permissions.clone()),
     };
     let result = run_agent(ctx, prompt).await;
     let state_snapshot = latest.lock().ok().and_then(|guard| guard.clone());

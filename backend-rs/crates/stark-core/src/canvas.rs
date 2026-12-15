@@ -519,6 +519,7 @@ mod tests {
             cancel: CancellationToken::new(),
             config: None,
             on_job_done: None,
+            permission_asker: None,
         };
         (dir, ctx)
     }
@@ -606,6 +607,7 @@ mod notify_tests {
             cancel: CancellationToken::new(),
             config: None,
             on_job_done: None,
+            permission_asker: None,
         }
     }
 

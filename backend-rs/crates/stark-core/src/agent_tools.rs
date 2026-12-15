@@ -1550,6 +1550,7 @@ mod tests {
             cancel: CancellationToken::new(),
             config: None,
             on_job_done: None,
+            permission_asker: None,
         }
     }
 

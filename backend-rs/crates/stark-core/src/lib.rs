@@ -371,6 +371,46 @@ pub struct RunContext {
     pub permission_asker: Option<Arc<dyn stark_tools::PermissionAsker>>,
 }
 
+/// Maps a provider finish_reason onto upstream's FinishReason
+/// literals, keeping the raw value when it does not map.
+fn canonical_finish(raw: Option<&str>) -> (Value, Option<Value>) {
+    // Upstream always propagates the raw provider finish string.
+    let raw_value = raw.map(|value| json!(value));
+    match raw {
+        Some("stop" | "end") => (json!("stop"), raw_value),
+        Some("length" | "model_context_window_exceeded") => (json!("length"), raw_value),
+        Some("tool_calls" | "function_call") => (json!("tool-calls"), raw_value),
+        Some("content_filter" | "sensitive") => (json!("content-filter"), raw_value),
+        Some(_) => (json!("unknown"), raw_value),
+        None => (json!("unknown"), None),
+    }
+}
+
+/// Session-cumulative usage totals seeded from durable usage
+/// records (upstream projector sums), as
+/// (input-miss, visible-output, reasoning, cache-read, cost).
+fn seed_usage_totals(store: &ChatStore, chat_id: &str) -> (u64, u64, u64, u64, f64) {
+    let mut miss = 0u64;
+    let mut visible = 0u64;
+    let mut reasoning = 0u64;
+    let mut cache_read = 0u64;
+    let mut cost = 0f64;
+    if let Some(path) = stark_store::rollout::find_rollout(store.harness_root(), chat_id) {
+        for line in stark_store::rollout::read_rollout(&path) {
+            if let stark_store::rollout::RolloutItem::TokenUsageRecord { payload } = line.item {
+                let cached = payload.cached_tokens.unwrap_or(0).min(payload.input_tokens);
+                miss += payload.input_tokens - cached;
+                let step_reasoning = payload.reasoning_tokens.unwrap_or(0);
+                reasoning += step_reasoning;
+                visible += payload.output_tokens.saturating_sub(step_reasoning);
+                cache_read += cached;
+                cost += payload.cost.unwrap_or(0.0);
+            }
+        }
+    }
+    (miss, visible, reasoning, cache_read, cost)
+}
+
 impl RunContext {
     fn emit(&self, event: impl Into<String>, data: impl serde::Serialize) {
         let _ = self.tx.send(ServerEvent::new(event, data));
@@ -395,6 +435,148 @@ impl RunContext {
             *latest = Some(state.clone());
         }
         self.emit("state", state.clone());
+    }
+
+    /// Closes the open canonical text/reasoning part, emitting its
+    /// ended event with the accumulated part text.
+    fn canonical_close_part(
+        &self,
+        message_id: &str,
+        open: &mut Option<(bool, usize)>,
+        text_buf: &mut String,
+        reasoning_buf: &mut String,
+    ) {
+        let Some((is_reasoning, ordinal)) = open.take() else {
+            return;
+        };
+        if is_reasoning {
+            let text = std::mem::take(reasoning_buf);
+            self.emit(
+                "session.reasoning.ended",
+                json!({"sessionID": self.chat_id, "assistantMessageID": message_id, "ordinal": ordinal, "text": text}),
+            );
+        } else {
+            let text = std::mem::take(text_buf);
+            self.emit(
+                "session.text.ended",
+                json!({"sessionID": self.chat_id, "assistantMessageID": message_id, "ordinal": ordinal, "text": text}),
+            );
+        }
+    }
+
+    /// Opens (or reuses) the canonical text/reasoning part for the
+    /// next chunk, closing any different-kind part first. Returns
+    /// the part ordinal.
+    #[allow(clippy::too_many_arguments)]
+    fn canonical_open_part(
+        &self,
+        message_id: &str,
+        want_reasoning: bool,
+        open: &mut Option<(bool, usize)>,
+        next_text_ordinal: &mut usize,
+        next_reasoning_ordinal: &mut usize,
+        text_buf: &mut String,
+        reasoning_buf: &mut String,
+    ) -> usize {
+        if let Some((is_reasoning, ordinal)) = *open {
+            if is_reasoning == want_reasoning {
+                return ordinal;
+            }
+            self.canonical_close_part(message_id, open, text_buf, reasoning_buf);
+        }
+        // Upstream ordinals are per-kind counters (text and
+        // reasoning fragments each start at 0).
+        let ordinal = if want_reasoning {
+            let ordinal = *next_reasoning_ordinal;
+            *next_reasoning_ordinal += 1;
+            ordinal
+        } else {
+            let ordinal = *next_text_ordinal;
+            *next_text_ordinal += 1;
+            ordinal
+        };
+        if want_reasoning {
+            reasoning_buf.clear();
+            self.emit(
+                "session.reasoning.started",
+                json!({"sessionID": self.chat_id, "assistantMessageID": message_id, "ordinal": ordinal}),
+            );
+        } else {
+            text_buf.clear();
+            self.emit(
+                "session.text.started",
+                json!({"sessionID": self.chat_id, "assistantMessageID": message_id, "ordinal": ordinal}),
+            );
+        }
+        *open = Some((want_reasoning, ordinal));
+        ordinal
+    }
+
+    fn canonical_step_ended(
+        &self,
+        message_id: &str,
+        finish_raw: Option<&str>,
+        tokens: &crate::history::Tokens,
+        cost: f64,
+    ) {
+        let (finish, raw_finish) = canonical_finish(finish_raw);
+        let mut data = json!({
+            "sessionID": self.chat_id,
+            "assistantMessageID": message_id,
+            "finish": finish,
+            "cost": cost,
+            "tokens": {
+                "input": tokens.input,
+                "output": tokens.output.saturating_sub(tokens.reasoning),
+                "reasoning": tokens.reasoning,
+                "cache": {"read": tokens.cache_read, "write": tokens.cache_write},
+            },
+        });
+        if let Some(raw) = raw_finish {
+            data["rawFinish"] = raw;
+        }
+        self.emit("session.step.ended", data);
+    }
+
+    /// Terminal step settlement: `session.step.ended` (always, with
+    /// zero tokens when no usage arrived — upstream never leaves a
+    /// started step dangling) followed by `session.usage.updated`
+    /// with session-cumulative totals. Once per step.
+    #[allow(clippy::too_many_arguments)]
+    fn canonical_finish_step(
+        &self,
+        message_id: &str,
+        finish_raw: Option<&str>,
+        tokens: Option<&crate::history::Tokens>,
+        cost: f64,
+        totals: &(u64, u64, u64, u64, f64),
+        emitted: &mut bool,
+    ) {
+        if *emitted {
+            return;
+        }
+        *emitted = true;
+        let zero = crate::history::Tokens {
+            input: 0,
+            cache_read: 0,
+            cache_write: 0,
+            output: 0,
+            reasoning: 0,
+        };
+        self.canonical_step_ended(message_id, finish_raw, tokens.unwrap_or(&zero), cost);
+        self.emit(
+            "session.usage.updated",
+            json!({
+                "sessionID": self.chat_id,
+                "cost": totals.4,
+                "tokens": {
+                    "input": totals.0,
+                    "output": totals.1,
+                    "reasoning": totals.2,
+                    "cache": {"read": totals.3, "write": 0},
+                },
+            }),
+        );
     }
 
     fn agent_label(&self) -> String {
@@ -1504,6 +1686,9 @@ async fn run_agent_inner(
         ..AppState::default()
     };
     ctx.emit_state(&mut state);
+    // Session-cumulative usage totals (upstream projector sums durable
+    // usage records); usage.updated publishes from these.
+    let mut usage_totals = seed_usage_totals(&ctx.store, &ctx.chat_id);
 
     let agent_label = ctx.agent_label();
     let audit_store = ctx.store.clone();
@@ -1873,6 +2058,7 @@ async fn run_agent_inner(
             &messages
         };
 
+        let step_dispatched_at = chrono::Utc::now().timestamp_millis();
         let mut stream: EventStream = {
             let max_attempts = stark_providers::stream_max_retries();
             let mut attempt = 0u64;
@@ -1991,6 +2177,44 @@ async fn run_agent_inner(
         // still drained briefly for the trailing usage chunk, then endings
         // after this point are accepted instead of retried.
         let mut completion_seen = false;
+        // Canonical step identity + part tracking (session.step.* /
+        // session.text.* / session.reasoning.* alongside the Stark
+        // `delta` stream). The assistant id is minted up front so
+        // step.started can carry it; the record sites claim it via
+        // `recordable_id.take()`.
+        let step_message_id = format!("msg_{}", uuid::Uuid::new_v4().simple());
+        let mut recordable_id: Option<String> = Some(step_message_id.clone());
+        let mut step_first_token = false;
+        let mut step_streamed = false;
+        let mut step_cost = 0f64;
+        let mut open_part: Option<(bool, usize)> = None;
+        let mut next_text_ordinal: usize = 0;
+        let mut next_reasoning_ordinal: usize = 0;
+        let mut step_ended_emitted = false;
+        let mut text_part_buffer = String::new();
+        let mut reasoning_part_buffer = String::new();
+        {
+            let parts = crate::plugins::parse_model_ref(&ctx.model);
+            let provider_id = if parts.provider_id.is_empty() {
+                ctx.provider.config().mode.clone()
+            } else {
+                parts.provider_id.clone()
+            };
+            let mut model_json = json!({"providerID": provider_id, "id": parts.id});
+            if let Some(variant) = parts.variant {
+                model_json["variant"] = json!(variant);
+            }
+            ctx.emit(
+                "session.step.started",
+                json!({
+                    "sessionID": ctx.chat_id,
+                    "assistantMessageID": &step_message_id,
+                    "agent": ctx.scope,
+                    "model": model_json,
+                    "started": step_dispatched_at,
+                }),
+            );
+        }
         // Watchdog: a provider that stops emitting (dead socket, stalled
         // gateway) must not hang a run forever and burn wall-clock. Reset on
         // every event; 0 disables it.
@@ -2030,12 +2254,54 @@ async fn run_agent_inner(
             match event {
                 Ok(ProviderEvent::Text(chunk)) => {
                     timing.record_first_token();
+                    if !step_first_token {
+                        step_first_token = true;
+                        ctx.emit(
+                            "session.step.first-token",
+                            json!({"sessionID": ctx.chat_id, "assistantMessageID": &step_message_id}),
+                        );
+                    }
+                    let ordinal = ctx.canonical_open_part(
+                        &step_message_id,
+                        false,
+                        &mut open_part,
+                        &mut next_text_ordinal,
+                        &mut next_reasoning_ordinal,
+                        &mut text_part_buffer,
+                        &mut reasoning_part_buffer,
+                    );
+                    ctx.emit(
+                        "session.text.delta",
+                        json!({"sessionID": ctx.chat_id, "assistantMessageID": &step_message_id, "ordinal": ordinal, "delta": chunk}),
+                    );
                     text.push_str(&chunk);
+                    text_part_buffer.push_str(&chunk);
                     ctx.emit_delta(Delta::text(chunk).with_agent(agent_label.clone()));
                 }
                 Ok(ProviderEvent::Reasoning(chunk)) => {
                     timing.record_first_token();
+                    if !step_first_token {
+                        step_first_token = true;
+                        ctx.emit(
+                            "session.step.first-token",
+                            json!({"sessionID": ctx.chat_id, "assistantMessageID": &step_message_id}),
+                        );
+                    }
+                    let ordinal = ctx.canonical_open_part(
+                        &step_message_id,
+                        true,
+                        &mut open_part,
+                        &mut next_text_ordinal,
+                        &mut next_reasoning_ordinal,
+                        &mut text_part_buffer,
+                        &mut reasoning_part_buffer,
+                    );
+                    ctx.emit(
+                        "session.reasoning.delta",
+                        json!({"sessionID": ctx.chat_id, "assistantMessageID": &step_message_id, "ordinal": ordinal, "delta": chunk}),
+                    );
                     reasoning.push_str(&chunk);
+                    reasoning_part_buffer.push_str(&chunk);
                     ctx.emit_delta(Delta::reasoning(chunk).with_agent(agent_label.clone()));
                 }
                 Ok(ProviderEvent::Usage(usage)) => {
@@ -2097,8 +2363,28 @@ async fn run_agent_inner(
                         )
                         .await;
                     }
+                    step_cost += cost;
+                    usage_totals.0 += miss;
+                    usage_totals.1 += usage.output_tokens.saturating_sub(usage.reasoning_tokens);
+                    usage_totals.2 += usage.reasoning_tokens;
+                    usage_totals.3 += cached;
+                    usage_totals.4 += cost;
                 }
-                Ok(ProviderEvent::CustomTool { .. }) => {}
+                Ok(ProviderEvent::CustomTool { .. }) => {
+                    if !step_first_token {
+                        step_first_token = true;
+                        ctx.emit(
+                            "session.step.first-token",
+                            json!({"sessionID": ctx.chat_id, "assistantMessageID": &step_message_id}),
+                        );
+                    }
+                    ctx.canonical_close_part(
+                        &step_message_id,
+                        &mut open_part,
+                        &mut text_part_buffer,
+                        &mut reasoning_part_buffer,
+                    );
+                }
                 Ok(ProviderEvent::ToolCallFinal {
                     index,
                     id,
@@ -2107,6 +2393,19 @@ async fn run_agent_inner(
                     header,
                 }) => {
                     timing.record_first_token();
+                    if !step_first_token {
+                        step_first_token = true;
+                        ctx.emit(
+                            "session.step.first-token",
+                            json!({"sessionID": ctx.chat_id, "assistantMessageID": &step_message_id}),
+                        );
+                    }
+                    ctx.canonical_close_part(
+                        &step_message_id,
+                        &mut open_part,
+                        &mut text_part_buffer,
+                        &mut reasoning_part_buffer,
+                    );
                     let call = calls.entry(index).or_default();
                     if let Some(id) = id {
                         call.id = Some(id);
@@ -2126,6 +2425,19 @@ async fn run_agent_inner(
                     arguments,
                 }) => {
                     timing.record_first_token();
+                    if !step_first_token {
+                        step_first_token = true;
+                        ctx.emit(
+                            "session.step.first-token",
+                            json!({"sessionID": ctx.chat_id, "assistantMessageID": &step_message_id}),
+                        );
+                    }
+                    ctx.canonical_close_part(
+                        &step_message_id,
+                        &mut open_part,
+                        &mut text_part_buffer,
+                        &mut reasoning_part_buffer,
+                    );
                     let call = calls.entry(index).or_default();
                     if let Some(id) = id {
                         call.id = Some(id);
@@ -2140,6 +2452,19 @@ async fn run_agent_inner(
                 Ok(ProviderEvent::Done {
                     finish_reason: reason,
                 }) => {
+                    if !step_streamed {
+                        step_streamed = true;
+                        ctx.canonical_close_part(
+                            &step_message_id,
+                            &mut open_part,
+                            &mut text_part_buffer,
+                            &mut reasoning_part_buffer,
+                        );
+                        ctx.emit(
+                            "session.step.streamed",
+                            json!({"sessionID": ctx.chat_id, "assistantMessageID": &step_message_id}),
+                        );
+                    }
                     if let Some(reason) = reason {
                         finish_reason = Some(reason);
                         completion_seen = true;
@@ -2345,6 +2670,14 @@ async fn run_agent_inner(
                     ))
                     .with_agent(agent_label.clone()),
                 );
+                ctx.canonical_finish_step(
+                    &step_message_id,
+                    finish_reason.as_deref(),
+                    step_tokens.as_ref(),
+                    step_cost,
+                    &usage_totals,
+                    &mut step_ended_emitted,
+                );
                 continue 'turn_loop;
             }
             if !text.trim().is_empty()
@@ -2381,8 +2714,23 @@ async fn run_agent_inner(
                 messages.push(ChatMessage::user(
                     "Your previous message was cut by the provider output limit. Continue exactly where you stopped. Do not repeat completed text. If a single write/edit is too large, split it into several smaller calls.",
                 ));
+                ctx.canonical_finish_step(
+                    &step_message_id,
+                    finish_reason.as_deref(),
+                    step_tokens.as_ref(),
+                    step_cost,
+                    &usage_totals,
+                    &mut step_ended_emitted,
+                );
                 continue;
             }
+            // Loop-exit part settlement (no-op when Done already closed it).
+            ctx.canonical_close_part(
+                &step_message_id,
+                &mut open_part,
+                &mut text_part_buffer,
+                &mut reasoning_part_buffer,
+            );
             let final_text = format!("{carried_text}{text}");
             carried_text.clear();
             length_continuations = 0;
@@ -2420,19 +2768,22 @@ async fn run_agent_inner(
                         }),
                     )
                     .await?;
+                let ended_tokens = step_tokens;
                 if let Some(writer) = rollout.as_mut() {
-                    let seq = rollout_trace::record_assistant(
+                    let record_id = recordable_id.take();
+                    let seq = rollout_trace::record_assistant_with_id(
                         &ctx.store,
                         writer,
                         &ctx.chat_id,
                         &final_text,
                         &ctx.model,
                         finish_reason.clone(),
+                        record_id.as_deref(),
                     )
                     .await as i64;
                     if seq > 0 {
                         entries.push(crate::history::Entry {
-                            id: format!("m{seq}"),
+                            id: record_id.unwrap_or_else(|| format!("m{seq}")),
                             seq,
                             time_ms: chrono::Utc::now().timestamp_millis(),
                             kind: crate::history::EntryKind::Assistant {
@@ -2447,6 +2798,14 @@ async fn run_agent_inner(
                         step_assistant_open = true;
                     }
                 }
+                ctx.canonical_finish_step(
+                    &step_message_id,
+                    finish_reason.as_deref(),
+                    ended_tokens.as_ref(),
+                    step_cost,
+                    &usage_totals,
+                    &mut step_ended_emitted,
+                );
             }
             let mut next_follow_up = ctx.follow_up.lock().unwrap().pop_front();
             if next_follow_up.is_none() && ctx.depth == 0 {
@@ -2641,6 +3000,14 @@ async fn run_agent_inner(
                 ))
                 .with_agent(agent_label.clone()),
             );
+            ctx.canonical_finish_step(
+                &step_message_id,
+                finish_reason.as_deref(),
+                step_tokens.as_ref(),
+                step_cost,
+                &usage_totals,
+                &mut step_ended_emitted,
+            );
             continue 'turn_loop;
         }
         empty_tool_call_retries = 0;
@@ -2649,21 +3016,24 @@ async fn run_agent_inner(
         {
             rollout_trace::record_reasoning(&ctx.store, writer, &ctx.chat_id, &reasoning).await;
         }
+        let ended_tokens = step_tokens;
         if !assistant_text.is_empty()
             && let Some(writer) = rollout.as_mut()
         {
-            let seq = rollout_trace::record_assistant(
+            let record_id = recordable_id.take();
+            let seq = rollout_trace::record_assistant_with_id(
                 &ctx.store,
                 writer,
                 &ctx.chat_id,
                 &assistant_text,
                 &ctx.model,
                 finish_reason.clone(),
+                record_id.as_deref(),
             )
             .await as i64;
             if seq > 0 {
                 entries.push(crate::history::Entry {
-                    id: format!("m{seq}"),
+                    id: record_id.unwrap_or_else(|| format!("m{seq}")),
                     seq,
                     time_ms: chrono::Utc::now().timestamp_millis(),
                     kind: crate::history::EntryKind::Assistant {
@@ -2679,6 +3049,16 @@ async fn run_agent_inner(
             }
         }
         if tool_calls.is_empty() {
+            // Tool steps end after tool settlement (tool taxonomy
+            // slice); text-only steps end here.
+            ctx.canonical_finish_step(
+                &step_message_id,
+                finish_reason.as_deref(),
+                ended_tokens.as_ref(),
+                step_cost,
+                &usage_totals,
+                &mut step_ended_emitted,
+            );
             if !assistant_text.is_empty() {
                 messages.push(ChatMessage::assistant(&assistant_text));
             }
@@ -5566,6 +5946,31 @@ return await tools.read({ file_path: "a.txt" })"#;
             .unwrap()
     }
 
+    async fn mock_canonical_provider(
+        axum::extract::State(state): axum::extract::State<TextState>,
+        Json(body): Json<Value>,
+    ) -> Response {
+        state.requests.lock().unwrap().push(body);
+        let mut body = String::new();
+        for item in [
+            json!({"choices":[{"delta":{"reasoning_content":"thinking "}}]}),
+            json!({"choices":[{"delta":{"content":"Hel"}}]}),
+            json!({"choices":[{"delta":{"reasoning_content":"more "}}]}),
+            json!({"choices":[{"delta":{"content":"lo"}}]}),
+            json!({"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15,"prompt_tokens_details":{"cached_tokens":3},"completion_tokens_details":{"reasoning_tokens":2}}}),
+            json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+        ] {
+            body.push_str("data: ");
+            body.push_str(&item.to_string());
+            body.push_str("\n\n");
+        }
+        body.push_str("data: [DONE]\n\n");
+        Response::builder()
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .body(Body::from(body))
+            .unwrap()
+    }
+
     async fn mock_plan_provider(
         axum::extract::State(counter): axum::extract::State<Arc<AtomicUsize>>,
         Json(_body): Json<Value>,
@@ -5919,6 +6324,171 @@ return await tools.read({ file_path: "a.txt" })"#;
         assert_eq!(
             final_state.outputs["agent_report"].as_str().unwrap(),
             "Now I'll build the page."
+        );
+    }
+
+    #[tokio::test]
+    async fn canonical_step_events_stream_in_upstream_order() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let state = TextState {
+            requests: Arc::new(Mutex::new(Vec::new())),
+        };
+        let app = Router::new()
+            .route("/chat/completions", post(mock_canonical_provider))
+            .with_state(state);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChatStore::open(dir.path()).await.unwrap();
+        let provider = Provider::new(ProviderConfig {
+            mode: "deepseek".to_string(),
+            base_url: format!("http://{address}"),
+            api_key: "test".to_string(),
+            model: "mock".to_string(),
+        })
+        .unwrap();
+        let (tx, _rx) = broadcast::channel(512);
+        let mut events = tx.subscribe();
+        let ctx = RunContext {
+            group: None,
+            chat_id: "canonical-chat".to_string(),
+            workspace_id: "ws-harness".to_string(),
+            workspace: dir.path().to_path_buf(),
+            role: Some("General".to_string()),
+            scope: "general".to_string(),
+            depth: 0,
+            file_access: crate::FileAccess::Write,
+            model: "mock".to_string(),
+            temperature: 0.0,
+            images: Vec::new(),
+            provider,
+            store: store.clone(),
+            questions: Arc::new(QuestionBroker::new()),
+            tx,
+            latest: Arc::new(Mutex::new(None)),
+            steering: Arc::new(Mutex::new(VecDeque::new())),
+            follow_up: Arc::new(Mutex::new(VecDeque::new())),
+            checkpoint: None,
+            cancel: CancellationToken::new(),
+            config: None,
+            on_job_done: None,
+            permission_asker: None,
+        };
+        run_agent(ctx, "say hello".to_string()).await.unwrap();
+
+        let mut collected = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            collected.push(event);
+        }
+        let canonical: Vec<&ServerEvent> = collected
+            .iter()
+            .filter(|event| {
+                event.event.starts_with("session.step.")
+                    || event.event.starts_with("session.text.")
+                    || event.event.starts_with("session.reasoning.")
+                    || event.event == "session.usage.updated"
+            })
+            .collect();
+        let kinds: Vec<&str> = canonical.iter().map(|event| event.event.as_str()).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "session.step.started",
+                "session.step.first-token",
+                "session.reasoning.started",
+                "session.reasoning.delta",
+                "session.reasoning.ended",
+                "session.text.started",
+                "session.text.delta",
+                "session.text.ended",
+                "session.reasoning.started",
+                "session.reasoning.delta",
+                "session.reasoning.ended",
+                "session.text.started",
+                "session.text.delta",
+                "session.text.ended",
+                "session.step.streamed",
+                "session.step.ended",
+                "session.usage.updated",
+            ],
+            "{kinds:?}\n{collected:?}"
+        );
+        let step_id = canonical[0].data["assistantMessageID"].as_str().unwrap();
+        assert!(step_id.starts_with("msg_"), "{step_id}");
+        assert_eq!(canonical[0].data["agent"], "general");
+        assert_eq!(canonical[0].data["model"]["providerID"], "deepseek");
+        assert_eq!(canonical[0].data["model"]["id"], "mock");
+        assert!(canonical[0].data["started"].as_i64().is_some());
+        for event in &canonical {
+            // usage.updated carries no assistantMessageID upstream.
+            if event.event != "session.usage.updated" {
+                assert_eq!(
+                    event.data["assistantMessageID"].as_str(),
+                    Some(step_id),
+                    "{event:?}"
+                );
+            }
+            assert_eq!(event.data["sessionID"], "canonical-chat", "{event:?}");
+        }
+        // Per-kind ordinals: interleaved reasoning/text each count from 0.
+        let reasoning_ordinals: Vec<u64> = canonical
+            .iter()
+            .filter(|event| event.event == "session.reasoning.started")
+            .map(|event| event.data["ordinal"].as_u64().unwrap())
+            .collect();
+        assert_eq!(reasoning_ordinals, vec![0, 1]);
+        let text_ordinals: Vec<u64> = canonical
+            .iter()
+            .filter(|event| event.event == "session.text.started")
+            .map(|event| event.data["ordinal"].as_u64().unwrap())
+            .collect();
+        assert_eq!(text_ordinals, vec![0, 1]);
+        let ended = canonical
+            .iter()
+            .find(|event| event.event == "session.step.ended")
+            .expect("step.ended emitted");
+        assert_eq!(ended.data["finish"], "stop");
+        assert_eq!(ended.data["rawFinish"], "stop");
+        assert_eq!(ended.data["tokens"]["input"], 7);
+        assert_eq!(ended.data["tokens"]["output"], 3);
+        assert_eq!(ended.data["tokens"]["reasoning"], 2);
+        assert_eq!(ended.data["tokens"]["cache"]["read"], 3);
+        assert!(ended.data["cost"].as_f64().is_some());
+        let usage_updated = canonical
+            .iter()
+            .find(|event| event.event == "session.usage.updated")
+            .expect("usage.updated emitted");
+        assert_eq!(usage_updated.data["tokens"]["input"], 7);
+        assert_eq!(usage_updated.data["tokens"]["reasoning"], 2);
+
+        // The minted id lands on the durable assistant record.
+        let harness = store.harness_root().to_path_buf();
+        let path =
+            stark_store::rollout::find_rollout(&harness, "canonical-chat").expect("rollout exists");
+        let lines = stark_store::rollout::read_rollout(&path);
+        let assistant_ids: Vec<Option<String>> = lines
+            .iter()
+            .filter_map(|line| {
+                if let stark_store::rollout::RolloutItem::ResponseItem {
+                    payload: stark_store::rollout::ResponseItemPayload::Message { id, role, .. },
+                    ..
+                } = &line.item
+                    && role == "assistant"
+                {
+                    Some(id.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert!(
+            assistant_ids
+                .iter()
+                .any(|id| id.as_deref() == Some(step_id)),
+            "{assistant_ids:?}"
         );
     }
 

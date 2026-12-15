@@ -135,6 +135,24 @@ ends the replay with a flat `log.synced`:
 {"type":"log.synced","aggregateID":"c1","seq":42}
 ```
 
+Canonical step streaming (upstream `session.step.*` /
+`session.text.*` / `session.reasoning.*` / `session.usage.updated`)
+is dual-emitted alongside Stark's `delta`/`state` stream on the
+same channels: per sampling step, `session.step.started`
+(assistant id minted up front as `msg_{uuid}` and recorded onto
+the durable assistant message; `started` is the dispatch time),
+`session.step.first-token`, text/reasoning
+`started`/`delta`/`ended` parts with per-kind ordinals,
+`session.step.streamed` at the response-body boundary, then
+`session.step.ended` (always terminated, zero tokens when no
+usage arrived) followed by `session.usage.updated` with
+session-cumulative totals seeded from durable usage records.
+Tool-call steps emit started/parts/streamed; their
+`session.tool.*` events and `session.step.ended` land with the
+tool taxonomy slice. Canonical events are live-only this slice
+(not yet in the durable replay). Stark `delta` events remain
+byte-identical for existing clients.
+
 Both streams use the same envelope:
 
 ```json

@@ -76,6 +76,21 @@ pub async fn record_assistant(
     model: &str,
     stop_reason: Option<String>,
 ) -> u64 {
+    record_assistant_with_id(store, writer, chat_id, content, model, stop_reason, None).await
+}
+
+/// `record_assistant` with a caller-minted message id (canonical
+/// step events need the assistant id before the record exists).
+#[allow(clippy::too_many_arguments)]
+pub async fn record_assistant_with_id(
+    store: &stark_store::ChatStore,
+    writer: &mut RolloutWriter,
+    chat_id: &str,
+    content: &str,
+    model: &str,
+    stop_reason: Option<String>,
+    message_id: Option<&str>,
+) -> u64 {
     if content.trim().is_empty() {
         return 0;
     }
@@ -85,7 +100,7 @@ pub async fn record_assistant(
         chat_id,
         RolloutItem::ResponseItem {
             payload: ResponseItemPayload::Message {
-                id: None,
+                id: message_id.map(str::to_string),
                 role: "assistant".to_string(),
                 content: Value::String(content.to_string()),
                 provider: Some("stark-rs".to_string()),

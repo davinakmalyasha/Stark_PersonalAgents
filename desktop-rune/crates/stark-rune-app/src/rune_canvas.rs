@@ -527,6 +527,8 @@ pub struct CanvasState {
     /// canvas window).
     pub fork_state: opencode_feature_history::ForkState,
     pub fork_sessions: Vec<opencode_kit::model::SessionInfo>,
+    /// Canonical rewind machine state (standalone canvas window).
+    pub rewind_state: opencode_feature_history::RewindState,
     /// Canonical toast stack (standalone canvas window).
     pub toast_stack: opencode_ui::toast::StatusToast<crate::canonical_host::StarkToastAction>,
     /// Drawn popup state (user menu etc., `PopupHost`).
@@ -594,6 +596,7 @@ impl Clone for CanvasState {
             canonical_view: session_view::ViewState::default(),
             fork_state: opencode_feature_history::ForkState::default(),
             fork_sessions: Vec::new(),
+            rewind_state: opencode_feature_history::RewindState::default(),
             toast_stack: opencode_ui::toast::StatusToast::default(),
             canonical_knobs: self.canonical_knobs.clone(),
             popup: Default::default(),
@@ -657,6 +660,7 @@ impl CanvasState {
             canonical_view: session_view::ViewState::default(),
             fork_state: opencode_feature_history::ForkState::default(),
             fork_sessions: Vec::new(),
+            rewind_state: opencode_feature_history::RewindState::default(),
             toast_stack: opencode_ui::toast::StatusToast::default(),
             canonical_knobs: rune_knobs::Knobs::default(),
             popup: Default::default(),
@@ -765,6 +769,7 @@ impl CanvasState {
             canonical_view: session_view::ViewState::default(),
             fork_state: opencode_feature_history::ForkState::default(),
             fork_sessions: Vec::new(),
+            rewind_state: opencode_feature_history::RewindState::default(),
             toast_stack: opencode_ui::toast::StatusToast::default(),
             canonical_knobs: rune_knobs::Knobs::default(),
             popup: Default::default(),

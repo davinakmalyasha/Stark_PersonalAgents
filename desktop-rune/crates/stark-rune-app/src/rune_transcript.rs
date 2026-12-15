@@ -1195,6 +1195,14 @@ pub struct RuneTranscriptState {
     pub fork_sessions: Vec<opencode_kit::model::SessionInfo>,
     /// Upstream fork attempt in flight on this thread (settled via poll).
     pub fork_attempt: Option<u32>,
+    /// Canonical rewind machine state (menu-grade adoption; staged
+    /// revert execution stays Stark's immediate truncate for now).
+    pub rewind_state: opencode_feature_history::RewindState,
+    /// Locally staged revert point (message id), when the upstream
+    /// machine stages one; hidden by the bridge until commit/cancel.
+    pub rewind_staged: Option<String>,
+    /// Draft remembered by the rewind machine for undo restore.
+    pub rewind_saved_draft: Option<opencode_feature_history::SavedDraft>,
 }
 
 impl std::fmt::Debug for RuneTranscriptState {
@@ -1350,6 +1358,9 @@ impl Clone for RuneTranscriptState {
             fork_state: opencode_feature_history::ForkState::default(),
             fork_sessions: Vec::new(),
             fork_attempt: None,
+            rewind_state: opencode_feature_history::RewindState::default(),
+            rewind_staged: None,
+            rewind_saved_draft: None,
             canonical_inbox: None,
             inbox_sig: Vec::new(),
         }
@@ -1523,6 +1534,9 @@ impl RuneTranscriptState {
             fork_state: opencode_feature_history::ForkState::default(),
             fork_sessions: Vec::new(),
             fork_attempt: None,
+            rewind_state: opencode_feature_history::RewindState::default(),
+            rewind_staged: None,
+            rewind_saved_draft: None,
             canonical_inbox: None,
             inbox_sig: Vec::new(),
         }
@@ -1643,6 +1657,9 @@ impl RuneTranscriptState {
             fork_state: opencode_feature_history::ForkState::default(),
             fork_sessions: Vec::new(),
             fork_attempt: None,
+            rewind_state: opencode_feature_history::RewindState::default(),
+            rewind_staged: None,
+            rewind_saved_draft: None,
             canonical_inbox: None,
             inbox_sig: Vec::new(),
         }
@@ -1768,6 +1785,9 @@ impl RuneTranscriptState {
             fork_state: opencode_feature_history::ForkState::default(),
             fork_sessions: Vec::new(),
             fork_attempt: None,
+            rewind_state: opencode_feature_history::RewindState::default(),
+            rewind_staged: None,
+            rewind_saved_draft: None,
             canonical_inbox: None,
             inbox_sig: Vec::new(),
         }
@@ -7571,6 +7591,9 @@ mod tests {
                 ..RowData::default()
             },
         ];
+        // Upstream message_items reads the owned bridged transcript
+        // (prod polls sync it every frame before interactions).
+        init.sync_find_transcript();
         fn home_view(s: &RuneTranscriptState, cx: &mut Cx<RuneTranscriptState>) -> El {
             // Mirror the app roots: canonical overlays + drawn popups ride
             // alongside the transcript body.
@@ -7629,6 +7652,85 @@ mod tests {
             rt.state.fork_busy.as_deref(),
             Some("short-user"),
             "fork starts from the menu"
+        );
+    }
+
+    #[test]
+    fn pending_message_menu_moves_to_queue_and_deletes() {
+        use rune::{Env, Runtime};
+        let mut init = RuneTranscriptState::new_empty();
+        init.chat_id = "chat-1".to_string();
+        init.workspace_id = "ws-1".to_string();
+        init.api_port = 1; // closed: inbox mutations never land, local state leads
+        init.live = false;
+        init.rows = vec![RowData {
+            key: "u0".to_string(),
+            role: "user",
+            body: "first prompt".to_string(),
+            raw_body: "first prompt".to_string(),
+            ..RowData::default()
+        }];
+        init.queue.items = vec![crate::session_history::QueueItem {
+            kind: "steering".to_string(),
+            text: "go on".to_string(),
+            id: "msg-queue-1".to_string(),
+            delivery: "steer".to_string(),
+        }];
+        sync_canonical_inbox(&mut init);
+        init.sync_find_transcript();
+        fn home_view(s: &RuneTranscriptState, cx: &mut Cx<RuneTranscriptState>) -> El {
+            let pal = session_view::palette::pal(true);
+            home_transcript_body::<RuneTranscriptState>(s, Thread::Main, 468.0, 720.0, false)
+                .children(session_view::overlays(s, &pal, cx))
+                .children(opencode_ui::popup::view(s, &pal))
+        }
+        let mut rt = Runtime::new(init, home_view, (468.0, 720.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let item = |rt: &Runtime<RuneTranscriptState>, label: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.label.as_deref() == Some(label))
+                .map(|e| e.path.clone())
+        };
+        let buttons = rt.find_all_by_role("button", "More actions");
+        assert!(!buttons.is_empty(), "pending row chevron mounted");
+        // The pending steer renders after the settled prompt: last chevron.
+        let path = buttons.last().expect("chevron").path.clone();
+        rt.click(&path);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        assert!(has_text(&rt, "Pending"), "pending header group mounted");
+        assert!(
+            item(&rt, "Move to queue").is_some(),
+            "upstream Move-to-queue item mounted"
+        );
+        assert!(
+            item(&rt, "Delete").is_some(),
+            "upstream Delete item mounted"
+        );
+        let queue_path = item(&rt, "Move to queue").expect("move to queue item");
+        rt.click(&queue_path);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.queue.items[0].delivery, "queue",
+            "move-to-queue flips local delivery"
+        );
+        assert_eq!(rt.state.queue.items[0].kind, "follow_up");
+        // Reopen and delete the pending prompt.
+        let buttons = rt.find_all_by_role("button", "More actions");
+        assert!(!buttons.is_empty(), "chevron still mounted");
+        let path = buttons.last().expect("chevron").path.clone();
+        rt.click(&path);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let delete_path = item(&rt, "Delete").expect("delete item");
+        rt.click(&delete_path);
+        rt.frame(0.0);
+        assert!(
+            rt.state.queue.items.is_empty(),
+            "delete withdrew the pending prompt"
         );
     }
 

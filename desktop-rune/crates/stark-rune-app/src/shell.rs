@@ -302,6 +302,8 @@ pub struct ShellState {
     /// Canonical fork machine state + forked-session infos (one per window).
     pub fork_state: opencode_feature_history::ForkState,
     pub fork_sessions: Vec<opencode_kit::model::SessionInfo>,
+    /// Canonical rewind machine state (one per window).
+    pub rewind_state: opencode_feature_history::RewindState,
     /// Canonical todo pill/panel state (one per window, like the
     /// reference TODO_OPEN/TODO_TICKS slots).
     pub todo_open: bool,
@@ -395,6 +397,7 @@ impl Clone for ShellState {
             toast_stack: opencode_ui::toast::StatusToast::default(),
             fork_state: opencode_feature_history::ForkState::default(),
             fork_sessions: Vec::new(),
+            rewind_state: opencode_feature_history::RewindState::default(),
             todo_open: false,
             todo_ticks: opencode_feature_timeline_extras::todos::Ticks::default(),
             history: self.history.clone(),
@@ -442,6 +445,7 @@ impl Default for ShellState {
             toast_stack: opencode_ui::toast::StatusToast::default(),
             fork_state: opencode_feature_history::ForkState::default(),
             fork_sessions: Vec::new(),
+            rewind_state: opencode_feature_history::RewindState::default(),
             todo_open: false,
             todo_ticks: opencode_feature_timeline_extras::todos::Ticks::default(),
             history: crate::session_history::SessionHistoryState::default(),

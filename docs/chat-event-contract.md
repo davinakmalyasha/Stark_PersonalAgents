@@ -1502,20 +1502,32 @@ TTS/ASR voice surface remains under `/api/voice/*`.
 `GET /api/plugin` lists Stark's compiled builtin plugins
 (`opencode.home-memory`, `opencode.goal` — both always listed
 active; the home-memory flag gates its maintenance loop, not
-its listing) in upstream `Plugin.Info` shape inside the
-location envelope (bad directories 404 with
-`LocationNotFoundError` before the handler).
-`GET /api/plugin/gui?id=` answers the tagged
-`PluginNotFoundError` 404 for any id (including empty) — no
-Stark builtin exports a `./gui-experimental` manifest; a missing
-`id` parameter is a plain 400. `POST /api/plugin/check` returns
-the inventory unchanged (no package plugins exist to be outdated;
-payload decode, then location, then a named target answers
-tagged `InvalidRequestError` field `target`), and
-`POST /api/plugin/update` applies the same ordering and rejects
-every named target as not in the package-free inventory (field
-`targets`; empty list is a 204 no-op once location resolves).
-External JS plugin hosts are Phase 11.
+its listing) followed by discovered external plugins in
+upstream `Plugin.Info` shape inside the location envelope
+(bad directories 404 with `LocationNotFoundError` before the
+handler). Discovery scans the harness `.deep_agents/{plugin,
+plugins}` directories (`.ts`/`.js` files and entrypoint-bearing
+directories; empty/TUI-only dirs gate out) and global config
+documents' `plugins` entries (legacy `plugin` first, tuple and
+`{package}` object forms accepted, relative/`file://` targets
+resolve against the document directory, absolute file targets
+drop, selectors are no-ops, `-target` disables earlier entries
+in place); discovered locals/packages list as `failed` ("not
+supported") until the Phase 11 JS host lands. Per-workspace
+plugin roots are not scanned (global inventory model). `GET /api/plugin/gui?id=` answers the
+tagged `PluginNotFoundError` 404 for any id (including empty) —
+no Stark plugin exports a `./gui-experimental` manifest; a
+missing `id` parameter is a plain 400.
+`POST /api/plugin/check` returns the inventory unchanged for
+known package targets (no registry client, so nothing is ever
+outdated; payload decode, then location, then a named unknown
+target answers tagged `InvalidRequestError` field `target`),
+and `POST /api/plugin/update` applies the same ordering:
+unknown targets are field-`targets` invalid requests, known
+package targets fail aggregated as tagged
+`ServiceUnavailableError` (no updater exists), and an empty
+list is a 204 no-op once location resolves. External JS plugin
+hosts are Phase 11 (slice 2+).
 
 ## Forms
 

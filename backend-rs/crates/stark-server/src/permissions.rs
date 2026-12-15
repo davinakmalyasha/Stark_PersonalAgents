@@ -142,12 +142,12 @@ fn plugin_envelope(
 }
 
 /// Stark's plugin inventory in the upstream `Plugin.Info` shape:
-/// compiled builtins only (no package/local/sdk plugins exist in
-/// Stark yet — external JS hosts are Phase 11).
-fn plugin_inventory() -> Vec<Value> {
-    // Upstream internal generations are unconditional (the
-    // home-memory flag gates its effect, not its listing).
-    vec![
+/// compiled builtins (always listed active — the home-memory flag
+/// gates its effect, not its listing) followed by discovered
+/// external plugins, which list as `failed` until the Phase 11
+/// JS host lands (no runtime exists to activate them).
+fn plugin_inventory(state: &ServerState) -> Vec<Value> {
+    let mut plugins = vec![
         json!({
             "id": stark_core::plugins::HOME_MEMORY_PLUGIN_ID,
             "source": {"type": "builtin"},
@@ -160,7 +160,274 @@ fn plugin_inventory() -> Vec<Value> {
             "features": {"server": true, "rpc": true},
             "state": {"status": "active"},
         }),
-    ]
+    ];
+    plugins.extend(discovered_plugins(state));
+    plugins
+}
+
+const PLUGIN_UNSUPPORTED_ERROR: &str = "External JS plugins are not supported by this server yet";
+
+fn discovered_plugin_failed(source: Value) -> Value {
+    let digest = stark_store::blob_hash(format!("{source}").as_bytes());
+    json!({
+        "source": source,
+        "features": {"server": true},
+        "state": {
+            "status": "failed",
+            "error": PLUGIN_UNSUPPORTED_ERROR,
+            "ref": format!("err_{}", &digest[..8]),
+        },
+    })
+}
+
+/// Lexical absolute-path normalization (`.`/`..` resolution without
+/// touching the filesystem), for configured local plugin targets.
+fn normalize_plugin_path(path: std::path::PathBuf) -> std::path::PathBuf {
+    use std::path::{Component, PathBuf};
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Whether a plugin directory resolves a server/gui entrypoint
+/// (upstream `Host.resolve` gate): conventional server/index files
+/// at the root, a `gui-experimental` entry, or package.json exports
+/// naming `.`/`./server`/`./gui-experimental`.
+fn plugin_dir_has_entrypoint(dir: &std::path::Path) -> bool {
+    for name in [
+        "server.ts",
+        "server.js",
+        "server.mjs",
+        "server.cjs",
+        "index.ts",
+        "index.js",
+        "index.mjs",
+        "index.cjs",
+    ] {
+        if dir.join(name).is_file() {
+            return true;
+        }
+    }
+    if dir.join("gui-experimental").exists() {
+        return true;
+    }
+    if let Ok(text) = std::fs::read_to_string(dir.join("package.json"))
+        && let Ok(value) = serde_json::from_str::<Value>(&text)
+    {
+        match value.get("exports") {
+            Some(Value::String(_)) => return true,
+            Some(Value::Object(exports)) => {
+                return exports.contains_key(".")
+                    || exports.contains_key("./server")
+                    || exports.contains_key("./gui-experimental");
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// `file://` URL to path (upstream `fileURLToPath` approximation:
+/// percent-decoding plus Windows drive-letter handling).
+fn file_url_to_path(target: &str) -> String {
+    let rest = target.strip_prefix("file://").unwrap_or(target);
+    let bytes = rest.as_bytes();
+    let mut decoded: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                decoded.push(byte);
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    let decoded = String::from_utf8_lossy(&decoded).to_string();
+    let bytes = decoded.as_bytes();
+    if bytes.len() > 2 && bytes[0] == b'/' && bytes[2] == b':' {
+        decoded[1..].to_string()
+    } else {
+        decoded
+    }
+}
+
+/// Plugin discovery (upstream `PluginSourceDirectory.discover` +
+/// config `plugins` operations): scans the harness
+/// `.deep_agents/{plugin,plugins}` directories (`.ts`/`.js` files
+/// and entrypoint-bearing directories, sorted by target), then
+/// applies configured entries from global config documents in
+/// order (legacy `plugin` before native `plugins`, like upstream
+/// normalize) — `file://` and `./`/`../` targets resolve against
+/// the document directory, absolute file targets are dropped
+/// (upstream requires directories), bare specs are package
+/// targets, selectors (`*`, `prefix.*`) are no-ops until the JS
+/// host exists, and `-target` entries disable earlier ones in
+/// place. External plugins list as failed until the JS host lands.
+fn discovered_plugins(state: &ServerState) -> Vec<Value> {
+    // (key, source json, enabled) in operation order; removes
+    // disable in place (upstream Map position retention).
+    let mut ops: Vec<(String, Value, bool)> = Vec::new();
+    fn apply_add(ops: &mut Vec<(String, Value, bool)>, key: String, source: Value) {
+        if let Some(existing) = ops.iter_mut().find(|(k, _, _)| *k == key) {
+            existing.1 = source;
+            existing.2 = true;
+        } else {
+            ops.push((key, source, true));
+        }
+    }
+    fn apply_remove(ops: &mut [(String, Value, bool)], key: &str) {
+        for (k, _, enabled) in ops.iter_mut() {
+            if k == key {
+                *enabled = false;
+            }
+        }
+    }
+
+    let harness = state.harness_root.clone();
+    for dir_name in ["plugin", "plugins"] {
+        let dir = harness.join(".deep_agents").join(dir_name);
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut children: Vec<std::path::PathBuf> =
+            entries.flatten().map(|entry| entry.path()).collect();
+        children.sort();
+        for target in children {
+            let Ok(metadata) = std::fs::metadata(&target) else {
+                continue;
+            };
+            let is_source_file = target
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext == "ts" || ext == "js");
+            if metadata.is_file() && !is_source_file {
+                continue;
+            }
+            if !metadata.is_file() && !metadata.is_dir() {
+                continue;
+            }
+            if metadata.is_dir() && !plugin_dir_has_entrypoint(&target) {
+                continue;
+            }
+            let key = target.to_string_lossy().to_string();
+            apply_add(
+                &mut ops,
+                key,
+                json!({"type": "local", "path": target.to_string_lossy()}),
+            );
+        }
+    }
+
+    for entry in stark_config::document::load_documents(&harness, None) {
+        let document_dir = std::path::Path::new(&entry.source)
+            .parent()
+            .map(std::path::Path::to_path_buf);
+        // Upstream normalize order: legacy `plugin` entries first,
+        // then native `plugins`.
+        let mut specs: Vec<Value> = Vec::new();
+        if let Some(legacy) = entry.value.get("plugin").and_then(Value::as_array) {
+            specs.extend(legacy.iter().cloned());
+        }
+        if let Some(plugins) = entry.value.get("plugins").and_then(Value::as_array) {
+            specs.extend(plugins.iter().cloned());
+        }
+        for spec in specs {
+            // (raw target, is_tuple_form)
+            let (raw, from_tuple) = match &spec {
+                Value::String(text) => (text.clone(), false),
+                Value::Array(items) => match items.first().and_then(Value::as_str) {
+                    Some(target) => (target.to_string(), true),
+                    None => continue,
+                },
+                Value::Object(object) => match object.get("package").and_then(Value::as_str) {
+                    Some(target) => (target.to_string(), false),
+                    None => continue,
+                },
+                _ => continue,
+            };
+            // Selector specs enable/disable by plugin ID upstream;
+            // with no loaded external plugins they are no-ops here.
+            if raw == "*" || raw.ends_with(".*") {
+                continue;
+            }
+            let (remove, target) = if from_tuple {
+                (false, raw.clone())
+            } else {
+                match raw.strip_prefix('-') {
+                    Some(rest) if !rest.is_empty() => (true, rest.to_string()),
+                    Some(_) => continue,
+                    None => (false, raw.clone()),
+                }
+            };
+            if target == "*" || target.ends_with(".*") {
+                continue;
+            }
+            // Resolve configured targets like upstream scan().
+            let resolved: String = if target.starts_with("file://") {
+                file_url_to_path(&target)
+            } else if target.starts_with("./") || target.starts_with("../") {
+                let base = document_dir.clone().unwrap_or_else(|| harness.clone());
+                normalize_plugin_path(base.join(&target))
+                    .to_string_lossy()
+                    .to_string()
+            } else {
+                target.clone()
+            };
+            if remove {
+                apply_remove(&mut ops, &resolved);
+                continue;
+            }
+            let target_path = std::path::Path::new(&resolved);
+            let is_absolute = target_path.is_absolute();
+            if is_absolute && target_path.is_file() {
+                // Upstream drops configured absolute files (a plugin
+                // path must be a directory) with a warning.
+                tracing::warn!("configured plugin path must be a directory: {resolved}");
+                continue;
+            }
+            if is_absolute {
+                apply_add(
+                    &mut ops,
+                    resolved.clone(),
+                    json!({"type": "local", "path": resolved}),
+                );
+            } else {
+                apply_add(
+                    &mut ops,
+                    resolved.clone(),
+                    json!({"type": "package", "target": resolved}),
+                );
+            }
+        }
+    }
+
+    ops.into_iter()
+        .filter(|(_, _, enabled)| *enabled)
+        .map(|(_, source, _)| discovered_plugin_failed(source))
+        .collect()
+}
+
+fn plugin_package_targets(inventory: &[Value]) -> Vec<String> {
+    inventory
+        .iter()
+        .filter_map(|plugin| {
+            (plugin["source"]["type"] == "package")
+                .then(|| plugin["source"]["target"].as_str().map(str::to_string))
+                .flatten()
+        })
+        .collect()
 }
 
 /// `GET /api/plugin` (upstream `plugin.list`).
@@ -168,7 +435,7 @@ pub(crate) async fn plugin_list_handler(
     State(state): State<ServerState>,
     Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    plugin_envelope(&state, &query, Value::Array(plugin_inventory()))
+    plugin_envelope(&state, &query, Value::Array(plugin_inventory(&state)))
 }
 
 /// `GET /api/plugin/gui` (upstream `plugin.gui`): no Stark builtin
@@ -195,9 +462,10 @@ pub(crate) async fn plugin_gui_handler(
         .into_response()
 }
 
-/// `POST /api/plugin/check` (upstream `plugin.check`): with no
-/// package plugins in the inventory, a named target is not in the
-/// current inventory; unnamed checks return the inventory as-is.
+/// `POST /api/plugin/check` (upstream `plugin.check`): a named
+/// target must be a package in the current inventory (unknown
+/// targets error); known targets return the inventory unchanged
+/// (no registry client yet, so nothing is ever outdated).
 pub(crate) async fn plugin_check_handler(
     State(state): State<ServerState>,
     Query(query): Query<std::collections::HashMap<String, String>>,
@@ -216,7 +484,10 @@ pub(crate) async fn plugin_check_handler(
         Ok(resolved) => resolved,
         Err(response) => return *response,
     };
-    if let Some(target) = target {
+    let inventory = plugin_inventory(&state);
+    if let Some(target) = &target
+        && !plugin_package_targets(&inventory).contains(target)
+    {
         return invalid_request(
             format!("Plugin package is not in the current server inventory: {target}"),
             Some("target"),
@@ -224,16 +495,16 @@ pub(crate) async fn plugin_check_handler(
     }
     Json(json!({
         "location": {"directory": directory, "project": project},
-        "data": Value::Array(plugin_inventory()),
+        "data": Value::Array(inventory),
     }))
     .into_response()
 }
 
 /// `POST /api/plugin/update` (upstream `plugin.update`): payload
 /// decode, then location resolution, then the unknown-target
-/// check; an empty target list is a no-op 204 once location
-/// resolves. With no package plugins every named target is
-/// unknown.
+/// check; known package targets fail aggregated as unavailable
+/// (no updater exists yet); an empty target list is a no-op 204
+/// once location resolves.
 pub(crate) async fn plugin_update_handler(
     State(state): State<ServerState>,
     Query(query): Query<std::collections::HashMap<String, String>>,
@@ -252,13 +523,30 @@ pub(crate) async fn plugin_update_handler(
     if let Err(response) = plugin_location(&state, &query) {
         return *response;
     }
-    if !targets.is_empty() {
+    let known = plugin_package_targets(&plugin_inventory(&state));
+    let unknown: Vec<String> = targets
+        .iter()
+        .filter(|target| !known.contains(*target))
+        .cloned()
+        .collect();
+    if !unknown.is_empty() {
         return invalid_request(
             format!(
                 "Plugin packages are not in the current server inventory: {}",
-                targets.join(", ")
+                unknown.join(", ")
             ),
             Some("targets"),
+        );
+    }
+    if !targets.is_empty() {
+        let failures = targets
+            .iter()
+            .map(|target| format!("{target}: Plugin updates are not supported by this server"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        return service_unavailable(
+            format!("Failed to update plugin packages: {failures}"),
+            "plugin",
         );
     }
     StatusCode::NO_CONTENT.into_response()

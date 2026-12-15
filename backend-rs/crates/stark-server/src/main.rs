@@ -23380,6 +23380,114 @@ mod tests {
         assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
     }
 
+    #[tokio::test]
+    async fn plugin_discovery_surfaces_local_and_package_plugins() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
+
+        // On-disk plugins: one loose file, one directory plugin.
+        let plugins_dir = dir.path().join(".deep_agents").join("plugins");
+        std::fs::create_dir_all(plugins_dir.join("dirplug")).unwrap();
+        std::fs::write(plugins_dir.join("local-one.ts"), "export default {}").unwrap();
+        std::fs::write(plugins_dir.join("dirplug").join("package.json"), "{}").unwrap();
+        std::fs::write(
+            plugins_dir.join("dirplug").join("server.js"),
+            "export default {}",
+        )
+        .unwrap();
+        // Directory without any entrypoint: gated out of the inventory.
+        std::fs::create_dir_all(plugins_dir.join("empty-one")).unwrap();
+        // Configured entries: package later removed, local relative, package kept.
+        let config_dir = dir.path().join(".deep_agents").join("config");
+        std::fs::write(
+            config_dir.join("opencode.json"),
+            json!({"plugins": ["pkg-one@1.0", "./local-two.ts", "-pkg-one@1.0", "pkg-two"]})
+                .to_string(),
+        )
+        .unwrap();
+
+        let listed =
+            permissions::plugin_list_handler(State(state.clone()), Query(Default::default())).await;
+        assert_eq!(listed.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(listed.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let plugins = value["data"].as_array().unwrap();
+        let sources: Vec<&Value> = plugins.iter().map(|plugin| &plugin["source"]).collect();
+        // Builtins first.
+        assert_eq!(sources[0]["type"], "builtin");
+        assert_eq!(sources[1]["type"], "builtin");
+        // Discovered locals/packages list as failed (no JS host yet).
+        let locals: Vec<&str> = sources
+            .iter()
+            .filter(|source| source["type"] == "local")
+            .map(|source| source["path"].as_str().unwrap())
+            .collect();
+        assert!(
+            locals.iter().any(|path| path.ends_with("local-one.ts")),
+            "{locals:?}"
+        );
+        assert!(
+            locals.iter().any(|path| path.ends_with("dirplug")),
+            "{locals:?}"
+        );
+        assert!(
+            !locals.iter().any(|path| path.ends_with("empty-one")),
+            "{locals:?}"
+        );
+        assert!(
+            locals.iter().any(|path| path.ends_with("local-two.ts")),
+            "{locals:?}"
+        );
+        let packages: Vec<&str> = sources
+            .iter()
+            .filter(|source| source["type"] == "package")
+            .map(|source| source["target"].as_str().unwrap())
+            .collect();
+        assert_eq!(packages, vec!["pkg-two"], "{sources:?}");
+        let failed = plugins
+            .iter()
+            .filter(|plugin| plugin["state"]["status"] == "failed")
+            .count();
+        assert_eq!(failed, 4, "{plugins:?}");
+        assert!(
+            plugins[2]["state"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("not supported")
+        );
+
+        // Check passes for a known package target; update fails unavailable.
+        let checked = permissions::plugin_check_handler(
+            State(state.clone()),
+            Query(Default::default()),
+            Json(json!({"target": "pkg-two"})),
+        )
+        .await;
+        assert_eq!(checked.status(), StatusCode::OK);
+        let updated = permissions::plugin_update_handler(
+            State(state.clone()),
+            Query(Default::default()),
+            Json(json!({"targets": ["pkg-two"]})),
+        )
+        .await;
+        assert_eq!(updated.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(updated.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["_tag"], "ServiceUnavailableError");
+        assert_eq!(value["service"], "plugin");
+        assert!(
+            value["message"]
+                .as_str()
+                .unwrap()
+                .contains("Failed to update plugin packages: pkg-two:"),
+            "{value}"
+        );
+    }
+
     #[test]
     fn pty_cursor_parser_mirrors_js_number() {
         assert_eq!(parse_pty_cursor("0"), Some(0));

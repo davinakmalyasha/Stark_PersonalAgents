@@ -94,7 +94,7 @@ web-sys = { version = "=0.3.106", features = [
 default = ["native-file-dialog", "native-audio"]
 # GPU-free and offline. Run tests with the real Rune dependency:
 # `cargo test -p stark-rune-app --features rune-real`
-rune-real = ["dep:rune", "dep:rune-kit", "dep:rune-mermaid", "dep:rune-knobs", "dep:session-view", "dep:opencode-kit", "dep:opencode-ui"]
+rune-real = ["dep:rune", "dep:rune-kit", "dep:rune-mermaid", "dep:rune-knobs", "dep:session-view", "dep:opencode-kit", "dep:opencode-ui", "dep:opencode-i18n"]
 # Headless snap scenes only (`--snap` fixtures). Production binaries must
 # never register demo scenes; this feature gates them (plus `cfg(test)`).
 rune-snap = []
@@ -167,6 +167,10 @@ optional = true
 
 [dependencies.opencode-ui]
 path = "../../../vendor/opencode/packages/desktop/crates/opencode-ui"
+optional = true
+
+[dependencies.opencode-i18n]
+path = "../../../vendor/opencode/packages/desktop/crates/opencode-i18n"
 optional = true
 
 [target.'cfg(windows)'.dependencies]

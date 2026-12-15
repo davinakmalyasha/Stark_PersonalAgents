@@ -43,7 +43,7 @@ pub struct RewindOk {
 }
 
 #[path = "rune_transcript/activity.rs"]
-mod activity;
+pub(crate) mod activity;
 #[path = "rune_transcript/md_render.rs"]
 mod md_render;
 
@@ -922,6 +922,15 @@ impl SubagentDrill {
     }
 }
 
+/// Live-follow state for one background shell (`shell_follow` in the
+/// canonical host): output paged in by cursor, plus its running flag.
+#[derive(Debug, Clone, Default)]
+pub struct ShellFollow {
+    pub output: String,
+    pub cursor: u64,
+    pub running: bool,
+}
+
 /// Each row's drawn rect, by row key.
 type RowRects =
     std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, rune::Live<[f32; 4]>>>>;
@@ -1255,6 +1264,13 @@ pub struct RuneTranscriptState {
     /// media, line-reveal, jump ends, math) for the standalone host; the
     /// shell host delegates to its own `ViewState` instead.
     pub canonical_view: session_view::ViewState,
+    /// Drawn popup state for the canonical user menu (`PopupHost`).
+    pub popup: opencode_ui::popup::Popup<RuneTranscriptState>,
+    /// Background-shell follow cache (shell id -> paged output + running),
+    /// refreshed by `poll_shell_follow` for the canonical console follow.
+    pub shell_follow: std::collections::HashMap<String, ShellFollow>,
+    /// Wall-clock seconds of the last shell-follow fetch (poll throttle).
+    pub shell_fetched_at: f64,
 }
 
 impl std::fmt::Debug for RuneTranscriptState {
@@ -1387,6 +1403,9 @@ impl Clone for RuneTranscriptState {
             canonical_cache: std::cell::RefCell::new(self.canonical_cache.borrow().clone()),
             canonical_knobs: self.canonical_knobs.clone(),
             canonical_view: session_view::ViewState::default(),
+            popup: Default::default(),
+            shell_follow: std::collections::HashMap::new(),
+            shell_fetched_at: 0.0,
         }
     }
 }
@@ -1535,6 +1554,9 @@ impl RuneTranscriptState {
             canonical_cache: std::cell::RefCell::new(None),
             canonical_knobs: rune_knobs::Knobs::default(),
             canonical_view: session_view::ViewState::default(),
+            popup: Default::default(),
+            shell_follow: std::collections::HashMap::new(),
+            shell_fetched_at: 0.0,
         }
     }
 
@@ -1630,6 +1652,9 @@ impl RuneTranscriptState {
             canonical_cache: std::cell::RefCell::new(None),
             canonical_knobs: rune_knobs::Knobs::default(),
             canonical_view: session_view::ViewState::default(),
+            popup: Default::default(),
+            shell_follow: std::collections::HashMap::new(),
+            shell_fetched_at: 0.0,
         }
     }
 
@@ -1730,6 +1755,9 @@ impl RuneTranscriptState {
             canonical_cache: std::cell::RefCell::new(None),
             canonical_knobs: rune_knobs::Knobs::default(),
             canonical_view: session_view::ViewState::default(),
+            popup: Default::default(),
+            shell_follow: std::collections::HashMap::new(),
+            shell_fetched_at: 0.0,
         }
     }
 
@@ -3862,6 +3890,7 @@ pub fn transcript_view(s: &RuneTranscriptState, cx: &mut Cx<RuneTranscriptState>
     let mut root = transcript_body::<RuneTranscriptState>(s, Thread::Main);
     let pal = session_view::palette::pal(true);
     root = root.children(session_view::overlays(s, &pal, cx));
+    root = root.children(opencode_ui::popup::view(s, &pal));
     root
 }
 
@@ -4995,6 +5024,99 @@ pub fn poll_drill_live(s: &mut RuneTranscriptState) -> bool {
         }
         changed
     } // cfg(not wasm)
+}
+
+/// Page background-shell output into the thread's follow cache (canonical
+/// `TimelineHost::shell_output`/`shell_running` read it), throttled like the
+/// other thread polls. Native only, mirroring `poll_child_runs`: known
+/// shell ids come from tool metadata on this thread's rows.
+pub fn poll_shell_follow(s: &mut RuneTranscriptState) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = s;
+        return false;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let now = crate::clock::now_millis() as f64 / 1000.0;
+        if now - s.shell_fetched_at < 0.25 {
+            return false;
+        }
+        s.shell_fetched_at = now;
+        let mut ids: Vec<String> = Vec::new();
+        let mut collect = |ev: &crate::stream_accum::LiveToolEvent| {
+            if let Some(id) = ev
+                .metadata
+                .as_ref()
+                .and_then(|m| m.get("shellID"))
+                .and_then(serde_json::Value::as_str)
+            {
+                if !id.is_empty() && !ids.iter().any(|known| known == id) {
+                    ids.push(id.to_string());
+                }
+            }
+        };
+        for row in &s.rows {
+            if let Some(accum) = &row.accum {
+                for ev in &accum.tool_events {
+                    collect(ev);
+                }
+            }
+            for segment in row.timeline.iter().chain(row.activity.iter()) {
+                if let crate::stream_accum::StreamSegment::Tool { ev } = segment {
+                    collect(ev);
+                }
+            }
+        }
+        if ids.is_empty() {
+            return false;
+        }
+        let (api_host, api_port) = (s.api_host.clone(), s.api_port);
+        let mut changed = false;
+        for id in ids {
+            let known = s.shell_follow.get(&id).cloned().unwrap_or_default();
+            if known.cursor > 0 && !known.running {
+                continue;
+            }
+            let Ok(page) = crate::transport::get_json(
+                &api_host,
+                api_port,
+                &format!("/api/shell/{id}/output?cursor={}&limit=65536", known.cursor),
+            ) else {
+                continue;
+            };
+            let text = page
+                .get("output")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let cursor = page.get("cursor").and_then(serde_json::Value::as_u64);
+            let size = page.get("size").and_then(serde_json::Value::as_u64);
+            let entry = s.shell_follow.entry(id.clone()).or_default();
+            if !text.is_empty() {
+                entry.output.push_str(&text);
+                changed = true;
+            }
+            if let Some(cursor) = cursor {
+                entry.cursor = cursor;
+            }
+            entry.running = matches!((entry.cursor, size), (cursor, Some(size)) if cursor < size);
+            if entry.cursor >= size.unwrap_or(0) {
+                // Caught up: the record is the running truth.
+                if let Ok(record) =
+                    crate::transport::get_json(&api_host, api_port, &format!("/api/shell/{id}"))
+                {
+                    let running =
+                        record.get("status").and_then(serde_json::Value::as_str) == Some("running");
+                    if running != entry.running {
+                        entry.running = running;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
+    }
 }
 
 /// Refresh parent delegation map from the subagents endpoint. Called from the
@@ -9112,6 +9234,7 @@ mod tests {
         use rune::{Env, Runtime};
         let mut init = RuneTranscriptState::screenshot();
         init.live = false;
+        init.chat_ready = true; // saved chat: Fork enables in the menu
         init.rows = vec![
             RowData {
                 key: "short-user".to_string(),
@@ -9137,41 +9260,61 @@ mod tests {
                 ..RowData::default()
             },
         ];
-        fn home_view(s: &RuneTranscriptState, _cx: &mut Cx<RuneTranscriptState>) -> El {
+        fn home_view(s: &RuneTranscriptState, cx: &mut Cx<RuneTranscriptState>) -> El {
+            // Mirror the app roots: canonical overlays + drawn popups ride
+            // alongside the transcript body.
+            let pal = session_view::palette::pal(true);
             home_transcript_body::<RuneTranscriptState>(s, Thread::Main, 468.0, 720.0, false)
+                .children(session_view::overlays(s, &pal, cx))
+                .children(opencode_ui::popup::view(s, &pal))
         }
         let mut rt = Runtime::new(init, home_view, (900.0, 700.0), Env::new(true, 1.0));
         rt.frame(0.0);
         assert!(has_text(&rt, "hello"), "user bubble renders");
         assert!(has_text(&rt, "Hi."), "agent answer renders");
-        // Canonical actions: the user bubble's copy ("Copy message") and the
-        // turn footer's copy ("Copy"). Fork/rewind live in the session
-        // history sheet (docs/ui-parity-ledger.md deviation 7).
-        assert!(
-            !rt.find_all_by_role("button", "Copy message").is_empty(),
-            "user copy mounted"
-        );
         assert!(
             !rt.find_all_by_role("button", "Copy response").is_empty(),
             "agent footer copy mounted"
         );
+        // The user bubble's corner chevron ("More actions") opens the
+        // canonical popup menu: Copy / Fork / Undo-or-Revert, wired to
+        // Stark's fork/rewind flows.
+        let mut buttons = rt.find_all_by_role("button", "More actions");
         assert!(
-            rt.find_all_by_role("button", "Fork").is_empty(),
-            "no bubble fork in the canonical menu"
+            !buttons.is_empty(),
+            "user menu chevron mounted ({} buttons)",
+            rt.elements()
+                .iter()
+                .filter(|e| e.role == "button")
+                .map(|e| e.label.clone().unwrap_or_default())
+                .collect::<Vec<_>>()
+                .join(",")
         );
-        assert!(
-            rt.find_all_by_role("button", "Rewind").is_empty(),
-            "no bubble rewind in the canonical menu"
-        );
-        // Pressing user copy records canonical copied state.
-        let path = rt.find_all_by_role("button", "Copy message")[0]
-            .path
-            .clone();
+        let path = buttons.remove(0).path.clone();
         rt.click(&path);
         rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let item = |rt: &Runtime<RuneTranscriptState>, label: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.label.as_deref() == Some(label))
+                .map(|e| e.path.clone())
+        };
+        assert!(item(&rt, "Copy message").is_some(), "menu copy mounted");
+        assert!(item(&rt, "Fork from here").is_some(), "menu fork mounted");
         assert!(
-            rt.state.canonical_view.copied.contains("copy-u-short-user"),
-            "user copy marks copied"
+            item(&rt, "Undo").is_some(),
+            "latest prompt offers Undo (not Revert)"
+        );
+        // Fork from the menu starts Stark's fork flow for this prompt.
+        let fork_path = item(&rt, "Fork from here").expect("fork item");
+        rt.click(&fork_path);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.fork_busy.as_deref(),
+            Some("short-user"),
+            "fork starts from the menu"
         );
     }
 

@@ -79,6 +79,11 @@ pub trait FindHost: 'static {
     fn find(&self) -> &FindState;
     fn find_mut(&mut self) -> &mut FindState;
     fn find_rows(&self) -> &[RowData];
+    /// Element key to reveal for a Stark row key (identity by default;
+    /// the canonical timeline keys rows differently — see the shell impl).
+    fn find_reveal_key(&self, key: &str) -> String {
+        key.to_string()
+    }
     /// Another modal owns the screen, so Ctrl+F must not open over it.
     fn find_blocked(&self) -> bool {
         false
@@ -228,7 +233,7 @@ pub fn sync<S: FindHost>(s: &mut S, tx: &mut rune::Tx) -> bool {
 
     if scroll {
         if let Some(key) = key {
-            tx.scroll_center(key);
+            tx.scroll_center(s.find_reveal_key(&key));
         }
     }
     true
@@ -256,7 +261,7 @@ pub fn move_match<S: FindHost>(s: &mut S, delta: isize, tx: &mut rune::Tx) {
     let find = s.find_mut();
     find.active = next;
     find.active_key = Some(key.clone());
-    tx.scroll_center(key);
+    tx.scroll_center(s.find_reveal_key(&key));
 }
 
 fn find_shortcut(key: &rune::KeyEvent) -> bool {

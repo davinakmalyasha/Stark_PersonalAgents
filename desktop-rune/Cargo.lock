@@ -4237,6 +4237,7 @@ dependencies = [
  "image",
  "js-sys",
  "minisign-verify",
+ "opencode-i18n",
  "opencode-kit",
  "opencode-ui",
  "regex",

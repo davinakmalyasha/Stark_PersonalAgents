@@ -522,6 +522,8 @@ pub struct CanvasState {
     /// canvas app host (`docs/ui-parity-ledger.md`).
     pub canonical_view: session_view::ViewState,
     pub canonical_knobs: rune_knobs::Knobs,
+    /// Drawn popup state (user menu etc., `PopupHost`).
+    pub popup: opencode_ui::popup::Popup<CanvasState>,
 }
 
 impl std::fmt::Debug for CanvasState {
@@ -584,6 +586,7 @@ impl Clone for CanvasState {
             card_menu: self.card_menu.clone(),
             canonical_view: session_view::ViewState::default(),
             canonical_knobs: self.canonical_knobs.clone(),
+            popup: Default::default(),
         }
     }
 }
@@ -643,6 +646,7 @@ impl CanvasState {
             card_menu: None,
             canonical_view: session_view::ViewState::default(),
             canonical_knobs: rune_knobs::Knobs::default(),
+            popup: Default::default(),
         }
     }
 
@@ -747,6 +751,7 @@ impl CanvasState {
             card_menu: None,
             canonical_view: session_view::ViewState::default(),
             canonical_knobs: rune_knobs::Knobs::default(),
+            popup: Default::default(),
         };
         state.seed_sessions();
         state
@@ -4182,7 +4187,9 @@ fn add_row<S: 'static>(
 pub fn canvas_view(s: &CanvasState, cx: &mut Cx<CanvasState>) -> El {
     cx.press_on_return();
     let pal = session_view::palette::pal(true);
-    canvas_body::<CanvasState>(s).children(session_view::overlays(s, &pal, cx))
+    canvas_body::<CanvasState>(s)
+        .children(session_view::overlays(s, &pal, cx))
+        .children(opencode_ui::popup::view(s, &pal))
 }
 
 /// Canvas body shared by the standalone view and the shell.

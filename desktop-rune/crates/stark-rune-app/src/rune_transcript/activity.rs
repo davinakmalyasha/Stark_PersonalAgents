@@ -90,7 +90,7 @@ fn rotating_chevron(size: f32, open: bool, color: rune::Color, hover: rune::Colo
         ))
 }
 
-fn chevron(size: f32, down: bool, color: rune::Color) -> rune::Shape {
+pub(crate) fn chevron(size: f32, down: bool, color: rune::Color) -> rune::Shape {
     let p = if down {
         rune::Path::new()
             .move_to([6.0, 9.0])

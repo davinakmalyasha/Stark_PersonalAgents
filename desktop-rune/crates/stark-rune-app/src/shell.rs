@@ -333,6 +333,8 @@ pub struct ShellState {
     /// (`session_view::TimelineHost` for the shell; `docs/ui-parity-ledger.md`).
     pub canonical_view: session_view::ViewState,
     pub canonical_knobs: rune_knobs::Knobs,
+    /// Drawn popup state (user menu etc., `PopupHost`).
+    pub popup: opencode_ui::popup::Popup<ShellState>,
 }
 
 // Manual Debug/Clone: the canonical timeline `ViewState` is neither, so a
@@ -391,6 +393,7 @@ impl Clone for ShellState {
             attached_runs: self.attached_runs.clone(),
             canonical_view: session_view::ViewState::default(),
             canonical_knobs: self.canonical_knobs.clone(),
+            popup: Default::default(),
         }
     }
 }
@@ -430,6 +433,7 @@ impl Default for ShellState {
             attached_runs: std::collections::HashMap::new(),
             canonical_view: session_view::ViewState::default(),
             canonical_knobs: rune_knobs::Knobs::default(),
+            popup: Default::default(),
         }
     }
 }
@@ -959,6 +963,22 @@ impl FindHost for ShellState {
         } else {
             &self.transcript.rows
         }
+    }
+
+    fn find_reveal_key(&self, stark_key: &str) -> String {
+        // Canonical rows key by upstream stems (`u-{id}`, `t-{id}-{n}`);
+        // reveal the first canonical row holding this Stark row's message.
+        let thread = self.canvas.sheet_thread().unwrap_or(&self.transcript);
+        let transcript = crate::transcript_bridge::canonical_transcript(thread);
+        let Some(index) = transcript.messages.iter().position(|m| m.id() == stark_key) else {
+            return stark_key.to_string();
+        };
+        for key in session_view::timeline::row_keys(self, &transcript) {
+            if session_view::timeline::row_message(self, &transcript, &key) == Some(index) {
+                return key;
+            }
+        }
+        stark_key.to_string()
     }
 
     fn find_blocked(&self) -> bool {
@@ -2322,10 +2342,11 @@ pub fn shell_view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
         root = root.child(pairing_gate(s, w, h));
     }
     // Canonical timeline modal overlays (image viewer, diagram lightbox,
-    // execute details) — upstream layers keyed off the shell ViewState.
+    // execute details) + drawn popups (user menu) at the shell root.
     {
         let pal = session_view::palette::pal(true);
         root = root.children(session_view::overlays(s, &pal, cx));
+        root = root.children(opencode_ui::popup::view(s, &pal));
     }
     root
 }
@@ -2633,6 +2654,7 @@ pub fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
     changed |= crate::rune_transcript::poll_subagent(&mut s.transcript);
     changed |= crate::rune_transcript::poll_drill_live(&mut s.transcript);
     changed |= crate::rune_transcript::poll_child_runs(&mut s.transcript);
+    changed |= crate::rune_transcript::poll_shell_follow(&mut s.transcript);
     // Ensure child card threads for open drills so the drill composer and
     // live rows have a thread to bind to, even when the child is not a tab.
     // opencode-rune keeps subagents as background sessions; Stark keeps the
@@ -2708,6 +2730,7 @@ pub fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
             changed |= crate::rune_transcript::poll_subagent(thread);
             changed |= crate::rune_transcript::poll_drill_live(thread);
             changed |= crate::rune_transcript::poll_child_runs(thread);
+            changed |= crate::rune_transcript::poll_shell_follow(thread);
             let live = thread.live;
             if let Some(card) = s.canvas.cards.iter_mut().find(|c| c.id == *id) {
                 if card.running != live {
@@ -4342,6 +4365,21 @@ pub fn run_shell_headless(extra_args: Vec<String>) {
 mod tests {
     use super::*;
     use rune::{Env, Key, KeyEvent, Mods, Runtime};
+
+    #[test]
+    fn find_reveal_key_maps_to_canonical_row_keys() {
+        let mut state = ShellState::default();
+        state.transcript.rows = crate::rune_transcript::RuneTranscriptState::screenshot().rows;
+        // User rows reveal their canonical `u-{id}` bubble row; agent rows
+        // reveal the canonical turn row holding their message.
+        assert_eq!(state.find_reveal_key("msg-0"), "u-msg-0");
+        let turn_key = state.find_reveal_key("msg-1");
+        assert!(
+            turn_key.starts_with("t-msg-1"),
+            "agent row reveals its turn row, got {turn_key}"
+        );
+        assert_eq!(state.find_reveal_key("no-such-row"), "no-such-row");
+    }
 
     #[test]
     fn provider_pill_opens_without_an_open_chat() {

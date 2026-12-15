@@ -266,12 +266,76 @@ impl SvTimelineHost for RuneTranscriptState {
     fn subagent_waiting(&self, child: &str) -> bool {
         child == self.chat_id.as_str() && subagent_waiting_in(self)
     }
+    fn user_menu(
+        &self,
+        p: &session_view::palette::Pal,
+        session: &str,
+        id: &str,
+        body: &str,
+        pending: bool,
+    ) -> Option<rune::El> {
+        if session != self.chat_id.as_str() {
+            return session_view::timeline::default_user_menu(self, p, id, body);
+        }
+        user_menu_impl(
+            self,
+            p,
+            UserMenuRequest {
+                session,
+                id,
+                body,
+                pending,
+                latest: latest_user_is(self, id),
+                fork_enabled: fork_enabled_in(self),
+            },
+            MenuActions {
+                fork: |s: &mut RuneTranscriptState, _sid, mid| {
+                    crate::session_history::start_fork(s, mid.to_string());
+                },
+                rewind: |s: &mut RuneTranscriptState, _sid, mid| {
+                    rewind_thread(s, mid);
+                },
+            },
+        )
+    }
+    fn user_menu_open_on(&self, id: &str) -> bool {
+        self.popup.open_at(&format!("user-menu-{id}"))
+    }
     fn session_waiting(&self, session: &str) -> Option<session_view::working::Waiting> {
         if session == self.chat_id.as_str() {
             session_waiting_in(self)
         } else {
             None
         }
+    }
+    fn can_switch_model(&self) -> bool {
+        true
+    }
+    fn switch_model(&mut self, _tx: &mut Tx) {
+        self.model_open = true;
+    }
+    fn focus_composer(&mut self, tx: &mut Tx) {
+        self.edit.focused = true;
+        tx.focus("composer-input", tx.by_keys());
+    }
+    fn model_name(&self, model: &opencode_kit::model::ModelRef) -> String {
+        self.models
+            .iter()
+            .find(|m| m.id == model.id && !m.name.trim().is_empty())
+            .map(|m| m.name.clone())
+            .unwrap_or_else(|| model.display())
+    }
+    fn shell_output(&self, shell: &str) -> Option<&str> {
+        self.shell_follow.get(shell).map(|f| f.output.as_str())
+    }
+    fn shell_output_version(&self) -> u64 {
+        self.shell_follow.values().map(|f| f.cursor).sum()
+    }
+    fn shell_running(&self, shell: &str) -> bool {
+        self.shell_follow.get(shell).is_some_and(|f| f.running)
+    }
+    fn shell_job_running(&self, job: &str) -> bool {
+        self.shell_running(job)
     }
     fn subagents_awaited(&self, session: &str) -> usize {
         if session == self.chat_id.as_str() {
@@ -390,6 +454,45 @@ impl SvTimelineHost for ShellState {
     fn subagent_waiting(&self, child: &str) -> bool {
         self.shell_thread(child).is_some_and(subagent_waiting_in)
     }
+    fn user_menu(
+        &self,
+        p: &session_view::palette::Pal,
+        session: &str,
+        id: &str,
+        body: &str,
+        pending: bool,
+    ) -> Option<rune::El> {
+        let Some(thread) = self.shell_thread(session) else {
+            return session_view::timeline::default_user_menu(self, p, id, body);
+        };
+        user_menu_impl(
+            self,
+            p,
+            UserMenuRequest {
+                session,
+                id,
+                body,
+                pending,
+                latest: latest_user_is(thread, id),
+                fork_enabled: fork_enabled_in(thread),
+            },
+            MenuActions {
+                fork: |s: &mut ShellState, sid, mid| {
+                    if let Some(t) = s.shell_thread_mut(sid) {
+                        crate::session_history::start_fork(t, mid.to_string());
+                    }
+                },
+                rewind: |s: &mut ShellState, sid, mid| {
+                    if let Some(t) = s.shell_thread_mut(sid) {
+                        rewind_thread(t, mid);
+                    }
+                },
+            },
+        )
+    }
+    fn user_menu_open_on(&self, id: &str) -> bool {
+        self.popup.open_at(&format!("user-menu-{id}"))
+    }
     fn session_waiting(&self, session: &str) -> Option<session_view::working::Waiting> {
         self.shell_thread(session).and_then(session_waiting_in)
     }
@@ -425,6 +528,78 @@ impl SvTimelineHost for ShellState {
             })
             .map(|w| w.path.as_str())
     }
+    fn can_switch_model(&self) -> bool {
+        // Error-card Switch-model hides while a drill drives the child.
+        self.canvas
+            .sheet_thread()
+            .map(|t| t.active_subagent.is_none())
+            .unwrap_or(true)
+    }
+    fn switch_model(&mut self, _tx: &mut Tx) {
+        let thread = self
+            .canvas
+            .sheet_thread_mut()
+            .unwrap_or(&mut self.transcript);
+        thread.model_open = true;
+    }
+    fn focus_composer(&mut self, tx: &mut Tx) {
+        let thread = self
+            .canvas
+            .sheet_thread_mut()
+            .unwrap_or(&mut self.transcript);
+        thread.edit.focused = true;
+        tx.focus("composer-input", tx.by_keys());
+    }
+    fn model_name(&self, model: &opencode_kit::model::ModelRef) -> String {
+        let thread = self.canvas.sheet_thread().unwrap_or(&self.transcript);
+        thread
+            .models
+            .iter()
+            .find(|m| m.id == model.id && !m.name.trim().is_empty())
+            .map(|m| m.name.clone())
+            .unwrap_or_else(|| model.display())
+    }
+    fn shell_output(&self, shell: &str) -> Option<&str> {
+        if let Some(out) = self.transcript.shell_follow.get(shell) {
+            return Some(out.output.as_str());
+        }
+        self.canvas
+            .sessions
+            .threads
+            .values()
+            .find_map(|t| t.shell_follow.get(shell))
+            .map(|f| f.output.as_str())
+    }
+    fn shell_output_version(&self) -> u64 {
+        self.transcript
+            .shell_follow
+            .values()
+            .map(|f| f.cursor)
+            .sum::<u64>()
+            + self
+                .canvas
+                .sessions
+                .threads
+                .values()
+                .flat_map(|t| t.shell_follow.values())
+                .map(|f| f.cursor)
+                .sum::<u64>()
+    }
+    fn shell_running(&self, shell: &str) -> bool {
+        self.transcript
+            .shell_follow
+            .get(shell)
+            .is_some_and(|f| f.running)
+            || self
+                .canvas
+                .sessions
+                .threads
+                .values()
+                .any(|t| t.shell_follow.get(shell).is_some_and(|f| f.running))
+    }
+    fn shell_job_running(&self, job: &str) -> bool {
+        self.shell_running(job)
+    }
     fn open_link(&mut self, url: &str, tx: &mut Tx) {
         open_link_shared(url, tx);
     }
@@ -456,6 +631,13 @@ impl ShellState {
             return Some(&self.transcript);
         }
         thread_by_chat_id(&self.canvas.sessions.threads, session)
+    }
+
+    fn shell_thread_mut(&mut self, session: &str) -> Option<&mut RuneTranscriptState> {
+        if session == self.transcript.chat_id.as_str() {
+            return Some(&mut self.transcript);
+        }
+        thread_mut_by_chat_id(&mut self.canvas.sessions.threads, session)
     }
 
     fn shell_thread_and_which(
@@ -562,6 +744,45 @@ impl SvTimelineHost for CanvasState {
     fn subagent_waiting(&self, child: &str) -> bool {
         thread_by_chat_id(&self.sessions.threads, child).is_some_and(subagent_waiting_in)
     }
+    fn user_menu(
+        &self,
+        p: &session_view::palette::Pal,
+        session: &str,
+        id: &str,
+        body: &str,
+        pending: bool,
+    ) -> Option<rune::El> {
+        let Some(thread) = thread_by_chat_id(&self.sessions.threads, session) else {
+            return session_view::timeline::default_user_menu(self, p, id, body);
+        };
+        user_menu_impl(
+            self,
+            p,
+            UserMenuRequest {
+                session,
+                id,
+                body,
+                pending,
+                latest: latest_user_is(thread, id),
+                fork_enabled: fork_enabled_in(thread),
+            },
+            MenuActions {
+                fork: |s: &mut CanvasState, sid, mid| {
+                    if let Some(t) = thread_mut_by_chat_id(&mut s.sessions.threads, sid) {
+                        crate::session_history::start_fork(t, mid.to_string());
+                    }
+                },
+                rewind: |s: &mut CanvasState, sid, mid| {
+                    if let Some(t) = thread_mut_by_chat_id(&mut s.sessions.threads, sid) {
+                        rewind_thread(t, mid);
+                    }
+                },
+            },
+        )
+    }
+    fn user_menu_open_on(&self, id: &str) -> bool {
+        self.popup.open_at(&format!("user-menu-{id}"))
+    }
     fn session_waiting(&self, session: &str) -> Option<session_view::working::Waiting> {
         thread_by_chat_id(&self.sessions.threads, session).and_then(session_waiting_in)
     }
@@ -588,6 +809,57 @@ impl SvTimelineHost for CanvasState {
             .iter()
             .find(|w| w.id == thread.workspace_id)
             .map(|w| w.path.as_str())
+    }
+    fn can_switch_model(&self) -> bool {
+        self.sheet_thread()
+            .map(|t| t.active_subagent.is_none())
+            .unwrap_or(true)
+    }
+    fn switch_model(&mut self, _tx: &mut Tx) {
+        if let Some(thread) = self.sheet_thread_mut() {
+            thread.model_open = true;
+        }
+    }
+    fn focus_composer(&mut self, tx: &mut Tx) {
+        if let Some(thread) = self.sheet_thread_mut() {
+            thread.edit.focused = true;
+        }
+        tx.focus("composer-input", tx.by_keys());
+    }
+    fn model_name(&self, model: &opencode_kit::model::ModelRef) -> String {
+        self.sheet_thread()
+            .and_then(|thread| {
+                thread
+                    .models
+                    .iter()
+                    .find(|m| m.id == model.id && !m.name.trim().is_empty())
+                    .map(|m| m.name.clone())
+            })
+            .unwrap_or_else(|| model.display())
+    }
+    fn shell_output(&self, shell: &str) -> Option<&str> {
+        self.sessions
+            .threads
+            .values()
+            .find_map(|t| t.shell_follow.get(shell))
+            .map(|f| f.output.as_str())
+    }
+    fn shell_output_version(&self) -> u64 {
+        self.sessions
+            .threads
+            .values()
+            .flat_map(|t| t.shell_follow.values())
+            .map(|f| f.cursor)
+            .sum()
+    }
+    fn shell_running(&self, shell: &str) -> bool {
+        self.sessions
+            .threads
+            .values()
+            .any(|t| t.shell_follow.get(shell).is_some_and(|f| f.running))
+    }
+    fn shell_job_running(&self, job: &str) -> bool {
+        self.shell_running(job)
     }
     fn open_link(&mut self, url: &str, tx: &mut Tx) {
         open_link_shared(url, tx);
@@ -622,6 +894,183 @@ impl SvTimelineHost for CanvasState {
 }
 
 // ---------------------------------------------------------------------------
+// User-message menu (Copy / Fork / Revert), following Desktop's rewind menu
+// (`features/history/src/rewind`): corner chevron button opening a drawn
+// popup menu whose items run Stark's existing fork/rewind flows.
+// ---------------------------------------------------------------------------
+
+struct MenuActions<S> {
+    fork: fn(&mut S, &str, &str),
+    rewind: fn(&mut S, &str, &str),
+}
+
+struct UserMenuRequest<'a> {
+    session: &'a str,
+    id: &'a str,
+    body: &'a str,
+    pending: bool,
+    latest: bool,
+    fork_enabled: bool,
+}
+
+fn user_menu_impl<S>(
+    host: &S,
+    p: &session_view::palette::Pal,
+    req: UserMenuRequest<'_>,
+    actions: MenuActions<S>,
+) -> Option<rune::El>
+where
+    S: opencode_ui::popup::PopupHost + 'static,
+{
+    let UserMenuRequest {
+        session,
+        id,
+        body,
+        pending,
+        latest,
+        fork_enabled,
+    } = req;
+    use opencode_ui::popup::MenuButton as _;
+    let key = format!("user-menu-{id}");
+    let open = host.popup().open_at(&key);
+    let glyph_color = if open { p.icon } else { p.icon_muted };
+    let button = session_view::timeline::user_menu_button(
+        p,
+        key.clone(),
+        opencode_i18n::t!("ui.message.moreActions"),
+        open,
+    )
+    .expanded(open)
+    .child(rune::el().size(16.0, 16.0).inert().shape(
+        crate::rune_transcript::activity::chevron(16.0, true, glyph_color),
+    ));
+    let (sid, mid, body_owned) = (session.to_string(), id.to_string(), body.to_string());
+    let fork = actions.fork;
+    let rewind = actions.rewind;
+    Some(
+        button.menu_button(key.clone(), move |s: &mut S, tx: &mut Tx| {
+            if s.popup().open_at(&key) {
+                opencode_ui::popup::dismiss(s, tx);
+                return;
+            }
+            let mut menu =
+                opencode_ui::popup::Menu::new(opencode_i18n::t!("ui.message.moreActions"))
+                    .above()
+                    .align(opencode_ui::popup::Align::End)
+                    .min_width(160.0);
+            menu = menu.item(
+                opencode_ui::popup::Item::new("copy", opencode_i18n::t!("ui.message.copyMessage"))
+                    .enabled(!body_owned.trim().is_empty()),
+            );
+            if !pending {
+                menu = menu.item(
+                    opencode_ui::popup::Item::new(
+                        "fork",
+                        opencode_i18n::t!("ui.message.forkMessage"),
+                    )
+                    .enabled(fork_enabled),
+                );
+                let revert = if latest {
+                    opencode_ui::popup::Item::new(
+                        "revert",
+                        opencode_i18n::t!("ui.message.undoMessage"),
+                    )
+                } else {
+                    opencode_ui::popup::Item::new(
+                        "revert",
+                        opencode_i18n::t!("ui.message.revertMessage"),
+                    )
+                };
+                menu = menu.separator().item(revert);
+            }
+            let (sid, mid, body_owned) = (sid.clone(), mid.clone(), body_owned.clone());
+            opencode_ui::popup::open(
+                s,
+                menu,
+                key.clone(),
+                tx,
+                move |s: &mut S, picked: Option<&str>, tx: &mut Tx| match picked {
+                    Some("copy") => {
+                        tx.copy(body_owned.clone());
+                    }
+                    Some("fork") => fork(s, &sid, &mid),
+                    Some("revert") => rewind(s, &sid, &mid),
+                    _ => {}
+                },
+            );
+        }),
+    )
+}
+
+fn latest_user_is(thread: &RuneTranscriptState, id: &str) -> bool {
+    thread
+        .rows
+        .iter()
+        .rev()
+        .find(|r| r.role == "user")
+        .is_some_and(|r| r.key == id)
+}
+
+fn fork_enabled_in(thread: &RuneTranscriptState) -> bool {
+    thread.chat_ready && thread.fork_inbox.is_none() && thread.fork_busy.is_none()
+}
+
+fn rewind_thread(thread: &mut RuneTranscriptState, mid: &str) {
+    let attachments = thread
+        .rows
+        .iter()
+        .find(|r| r.key == mid)
+        .map(|r| r.attachments.clone())
+        .unwrap_or_default();
+    crate::rune_transcript::rewind_row(thread, mid, attachments);
+}
+
+impl opencode_ui::popup::PopupHost for RuneTranscriptState {
+    fn popup(&self) -> &opencode_ui::popup::Popup<Self> {
+        &self.popup
+    }
+    fn popup_mut(&mut self) -> &mut opencode_ui::popup::Popup<Self> {
+        &mut self.popup
+    }
+    fn knobs(&self) -> &rune_knobs::Knobs {
+        &self.canonical_knobs
+    }
+    fn clock(&self) -> f64 {
+        frame_clock_secs()
+    }
+}
+
+impl opencode_ui::popup::PopupHost for ShellState {
+    fn popup(&self) -> &opencode_ui::popup::Popup<Self> {
+        &self.popup
+    }
+    fn popup_mut(&mut self) -> &mut opencode_ui::popup::Popup<Self> {
+        &mut self.popup
+    }
+    fn knobs(&self) -> &rune_knobs::Knobs {
+        &self.canonical_knobs
+    }
+    fn clock(&self) -> f64 {
+        frame_clock_secs()
+    }
+}
+
+impl opencode_ui::popup::PopupHost for CanvasState {
+    fn popup(&self) -> &opencode_ui::popup::Popup<Self> {
+        &self.popup
+    }
+    fn popup_mut(&mut self) -> &mut opencode_ui::popup::Popup<Self> {
+        &mut self.popup
+    }
+    fn knobs(&self) -> &rune_knobs::Knobs {
+        &self.canonical_knobs
+    }
+    fn clock(&self) -> f64 {
+        frame_clock_secs()
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Wiring helpers (AppSpec setup + per-frame poll)
 // ---------------------------------------------------------------------------
 
@@ -646,15 +1095,15 @@ pub fn setup_canvas(s: &mut CanvasState, waker: Waker) {
 
 /// Advance canonical timeline animations/timers for one shell frame.
 pub fn poll_shell(s: &mut ShellState, now: f64, tx: &mut Tx) -> bool {
-    session_view::poll(s, now, tx)
+    opencode_ui::popup::poll(s, tx) | session_view::poll(s, now, tx)
 }
 
 /// Advance canonical timeline animations/timers for one canvas frame.
 pub fn poll_canvas(s: &mut CanvasState, now: f64, tx: &mut Tx) -> bool {
-    session_view::poll(s, now, tx)
+    opencode_ui::popup::poll(s, tx) | session_view::poll(s, now, tx)
 }
 
 /// Advance canonical timeline animations/timers for one transcript frame.
 pub fn poll_transcript(s: &mut RuneTranscriptState, now: f64, tx: &mut Tx) -> bool {
-    session_view::poll(s, now, tx)
+    opencode_ui::popup::poll(s, tx) | session_view::poll(s, now, tx)
 }

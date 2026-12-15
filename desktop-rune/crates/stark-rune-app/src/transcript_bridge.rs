@@ -944,6 +944,15 @@ fn tool_part_with(
             }
         }
     }
+    // Question answers: Stark's backend returns answers only as the
+    // `[USER ANSWERS]` text block (no structured metadata yet — ledgered
+    // backend gap). Synthesize canonical `metadata.answers` (one string
+    // list per question, in order) so settled question rows show answers.
+    if name == "question" && metadata.get("answers").is_none() {
+        if let Some(answers) = parse_question_answers(&output) {
+            metadata["answers"] = json!(answers);
+        }
+    }
     // Canonical shell summaries read `exit`; Stark's shell metadata also
     // carries `exitCode` — mirror it so ended shells show their exit.
     if metadata.get("exit").is_none() {
@@ -994,6 +1003,31 @@ fn tool_part_with(
         "state": state,
         "time": { "created": at, "ran": at + ev.ms.map(|ms| ms as i64).unwrap_or(0) },
     })
+}
+
+/// Parse Stark's `[USER ANSWERS]` block (`- {id}: {selected|custom: x|(no answer)}`
+/// lines, backend `ask_user_question`) into canonical per-question answer lists.
+fn parse_question_answers(text: &str) -> Option<Vec<Value>> {
+    let mut answers: Vec<Value> = Vec::new();
+    let mut seen = false;
+    for line in text.lines() {
+        if line.trim() == "[USER ANSWERS]" {
+            seen = true;
+            continue;
+        }
+        if !seen {
+            continue;
+        }
+        let Some(rest) = line.trim().strip_prefix("- ") else {
+            continue;
+        };
+        let answer = rest
+            .split_once(": ")
+            .map(|(_, value)| value.trim())
+            .unwrap_or_else(|| rest.trim());
+        answers.push(json!([answer]));
+    }
+    (!answers.is_empty()).then_some(answers)
 }
 
 fn normalize_input(name: &str, ev: &LiveToolEvent) -> Value {
@@ -1343,6 +1377,30 @@ mod tests {
             tools[1].payload.summary().agent_non_empty(),
             Some("Reviewer")
         );
+    }
+
+    #[test]
+    fn question_answers_synthesized_from_user_answers_block() {
+        let mut ev = tool_event("ask_user_question");
+        ev.args = Some(
+            r#"{"questions":[{"question":"Pick?","options":[{"label":"A"},{"label":"B"}]}]}"#
+                .to_string(),
+        );
+        ev.preview = Some("[USER ANSWERS]\n- q1: A\n- q2: custom: free text".to_string());
+        ev.metadata = None;
+        let mut state = RuneTranscriptState::new_empty();
+        state.rows = vec![agent_row(vec![segment_tool(ev)])];
+        let transcript = build_transcript(&state);
+        let opencode_kit::model::Message::Assistant(assistant) = &transcript.messages[0] else {
+            panic!("assistant step");
+        };
+        let opencode_kit::model::Part::Tool(tool) = &assistant.parts[0] else {
+            panic!("tool part");
+        };
+        assert_eq!(tool.name.as_str(), "question");
+        let raw = tool.payload.raw_metadata();
+        assert!(raw.contains("\"answers\""), "answers synthesized: {raw}");
+        assert!(raw.contains("free text"), "custom answer preserved: {raw}");
     }
 
     #[test]

@@ -85,8 +85,13 @@ const SSE_HEARTBEAT: Duration = Duration::from_secs(15);
 
 type RegistryCache = Arc<Mutex<Option<(u64, Arc<AgentRegistry>)>>>;
 
-/// Single-use persistent-PTY connect tickets (upstream `PtyTicket`
-/// cache: TTL 60s, capacity 10_000, atomic consume scoped to one PTY).
+/// Single-use PTY connect tickets (upstream `PtyTicket` cache: TTL
+/// 60s, capacity 10_000). Stored target is `{kind}:{ptyID}` like
+/// upstream's `pty:{id}`/`mcp:{name}` discriminator, so a ticket
+/// minted for one connect service cannot be presented at the other.
+/// `consume` mirrors `Cache.invalidateWhen`: the entry is removed
+/// only when the scope predicate matches (a wrong-scope presentation
+/// does not burn the ticket); expired matching entries are dropped.
 #[derive(Default)]
 struct PtyTickets {
     map: Mutex<std::collections::HashMap<String, (String, std::time::Instant)>>,
@@ -94,9 +99,11 @@ struct PtyTickets {
 
 const PTY_TICKET_TTL: Duration = Duration::from_secs(60);
 const PTY_TICKET_CAPACITY: usize = 10_000;
+const PTY_TICKET_KIND_EPHEMERAL: &str = "pty";
+const PTY_TICKET_KIND_PERSISTENT: &str = "persistent-pty";
 
 impl PtyTickets {
-    fn issue(&self, pty_id: &str) -> String {
+    fn issue_for(&self, kind: &str, pty_id: &str) -> String {
         let ticket = format!("ptyt_{}", uuid::Uuid::new_v4().simple());
         let mut map = self.map.lock().unwrap_or_else(|poison| poison.into_inner());
         if map.len() >= PTY_TICKET_CAPACITY {
@@ -106,20 +113,83 @@ impl PtyTickets {
         map.insert(
             ticket.clone(),
             (
-                pty_id.to_string(),
+                format!("{kind}:{pty_id}"),
                 std::time::Instant::now() + PTY_TICKET_TTL,
             ),
         );
         ticket
     }
 
-    fn consume(&self, ticket: &str, pty_id: &str) -> bool {
+    fn consume_for(&self, kind: &str, ticket: &str, pty_id: &str) -> bool {
+        let target = format!("{kind}:{pty_id}");
         let mut map = self.map.lock().unwrap_or_else(|poison| poison.into_inner());
-        match map.remove(ticket) {
-            Some((target, expiry)) => target == pty_id && expiry > std::time::Instant::now(),
-            None => false,
+        match map.get(ticket) {
+            Some((stored, expiry)) if *stored == target => {
+                let live = *expiry > std::time::Instant::now();
+                map.remove(ticket);
+                live
+            }
+            _ => false,
         }
     }
+}
+
+/// Upstream `singleSearchParam`: a query param is present only when
+/// it appears exactly once with a non-empty value (absent, empty, or
+/// duplicated all count as undefined).
+fn single_search_param(query: Option<&str>, key: &str) -> Option<String> {
+    let query = query?;
+    let mut found: Option<String> = None;
+    for (name, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        if name == key {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(value.into_owned());
+        }
+    }
+    found.filter(|value| !value.is_empty())
+}
+
+/// Upstream PTY connect cursor parse: JS `Number()` followed by
+/// `Number.isSafeInteger` and `>= -1` (hex/binary/octal literals,
+/// exponents, surrounding whitespace; beyond 2^53-1 is undefined).
+fn parse_pty_cursor(raw: &str) -> Option<i64> {
+    const MAX_SAFE: f64 = 9_007_199_254_740_991.0;
+    let text = raw.trim();
+    if text.is_empty() {
+        return Some(0);
+    }
+    let unsigned_radix = |digits: &str, radix: u32| -> Option<i64> {
+        let value = u64::from_str_radix(digits, radix).ok()?;
+        ((value as f64) <= MAX_SAFE).then_some(value as i64)
+    };
+    if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        return unsigned_radix(hex, 16);
+    }
+    if let Some(bin) = text.strip_prefix("0b").or_else(|| text.strip_prefix("0B")) {
+        return unsigned_radix(bin, 2);
+    }
+    if let Some(oct) = text.strip_prefix("0o").or_else(|| text.strip_prefix("0O")) {
+        return unsigned_radix(oct, 8);
+    }
+    let number: f64 = text.parse().ok()?;
+    if number.is_finite() && number.fract() == 0.0 && (-1.0..=MAX_SAFE).contains(&number) {
+        Some(number as i64)
+    } else {
+        None
+    }
+}
+
+/// Whether `path` is a PTY websocket connect route (ephemeral or
+/// persistent), for the ticket bypass in `auth_middleware`.
+fn is_pty_connect_path(path: &str) -> bool {
+    fn shaped(prefix: &str, path: &str) -> bool {
+        path.strip_prefix(prefix)
+            .and_then(|rest| rest.strip_suffix("/connect"))
+            .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+    }
+    shaped("/api/pty/", path) || shaped("/api/experimental/persistent-pty/", path)
 }
 
 fn persistent_pty_service(
@@ -1309,6 +1379,11 @@ async fn main() -> anyhow::Result<()> {
                 .put(pty_update_handler)
                 .delete(pty_remove_handler),
         )
+        .route(
+            "/api/pty/{id}/connect-token",
+            post(pty_connect_token_handler),
+        )
+        .route("/api/pty/{id}/connect", get(pty_connect_handler))
         .route("/api/pty/{id}/write", post(pty_write_handler))
         .route("/api/pty/{id}/output", get(pty_output_handler))
         .route(
@@ -5874,7 +5949,9 @@ async fn persistent_pty_connect_token_handler(
     if let Err(error) = state.persistent_ptys.get(&pty_id).await {
         return pty_error_response(error);
     }
-    let ticket = state.pty_tickets.issue(&pty_id);
+    let ticket = state
+        .pty_tickets
+        .issue_for(PTY_TICKET_KIND_PERSISTENT, &pty_id);
     Json(json!({
         "data": {"ticket": ticket, "expires_in": PTY_TICKET_TTL.as_secs()}
     }))
@@ -5885,6 +5962,7 @@ async fn persistent_pty_connect_handler(
     State(state): State<ServerState>,
     Path(pty_id): Path<String>,
     Query(params): Query<std::collections::HashMap<String, String>>,
+    axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
     headers: HeaderMap,
     ws: axum::extract::ws::WebSocketUpgrade,
 ) -> Response {
@@ -5892,8 +5970,10 @@ async fn persistent_pty_connect_handler(
     if !pty_origin_allowed(&headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    if let Some(ticket) = params.get("ticket")
-        && !state.pty_tickets.consume(ticket, &pty_id)
+    if let Some(ticket) = single_search_param(raw_query.as_deref(), "ticket")
+        && !state
+            .pty_tickets
+            .consume_for(PTY_TICKET_KIND_PERSISTENT, &ticket, &pty_id)
     {
         return StatusCode::FORBIDDEN.into_response();
     }
@@ -16894,6 +16974,202 @@ async fn pty_output_handler(
     Ok(Json(body))
 }
 
+/// `POST /api/pty/:ptyID/connect-token` (upstream
+/// `pty.connectToken`): mint a single-use ticket. The custom header
+/// forces a CORS preflight so browser pages cannot mint tickets
+/// without passing origin policy.
+async fn pty_connect_token_handler(
+    State(state): State<ServerState>,
+    Path(pty_id): Path<String>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    let header_ok = headers
+        .get("x-opencode-ticket")
+        .and_then(|value| value.to_str().ok())
+        == Some("1");
+    if !header_ok || !pty_origin_allowed(&headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "_tag": "ForbiddenError",
+                "message": "Invalid PTY connect token request",
+            })),
+        )
+            .into_response();
+    }
+    if state.ptys.get(&pty_id).is_err() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "_tag": "PtyNotFoundError",
+                "ptyID": pty_id,
+                "message": format!("PTY session not found: {pty_id}"),
+            })),
+        )
+            .into_response();
+    }
+    let directory = aliases::query_directory(&state, &query);
+    if !std::path::Path::new(&directory).is_dir() {
+        return permissions::location_not_found(&directory);
+    }
+    let project = permissions::location_project(&state, &directory);
+    let ticket = state
+        .pty_tickets
+        .issue_for(PTY_TICKET_KIND_EPHEMERAL, &pty_id);
+    Json(json!({
+        "location": {"directory": directory, "project": project},
+        "data": {"ticket": ticket, "expires_in": PTY_TICKET_TTL.as_secs()},
+    }))
+    .into_response()
+}
+
+fn pty_replay_chunks(text: &str) -> Vec<String> {
+    // Upstream chunks replay by UTF-16 code units (64Ki); char
+    // chunks keep Rust strings valid at the same bound scale.
+    const REPLAY_CHUNK: usize = 64 * 1024;
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    let mut count = 0usize;
+    for ch in text.chars() {
+        current.push(ch);
+        count += 1;
+        if count >= REPLAY_CHUNK {
+            chunks.push(std::mem::take(&mut current));
+            count = 0;
+        }
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+/// `GET /api/pty/:ptyID/connect` (upstream `pty.connect`): websocket
+/// streaming PTY output and accepting terminal input. Outbound
+/// frames are raw text chunks plus one binary meta frame carrying
+/// the absolute cursor after replay.
+async fn pty_connect_handler(
+    State(state): State<ServerState>,
+    Path(pty_id): Path<String>,
+    axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
+    headers: HeaderMap,
+    ws: axum::extract::ws::WebSocketUpgrade,
+) -> Response {
+    if !pty_origin_allowed(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if let Some(ticket) = single_search_param(raw_query.as_deref(), "ticket")
+        && !state
+            .pty_tickets
+            .consume_for(PTY_TICKET_KIND_EPHEMERAL, &ticket, &pty_id)
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    // Upstream 404s a missing PTY before the upgrade (an exited but
+    // retained session still upgrades, then 4404s at attach).
+    if state.ptys.get(&pty_id).is_err() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let cursor: Option<i64> =
+        single_search_param(raw_query.as_deref(), "cursor").and_then(|raw| parse_pty_cursor(&raw));
+    let manager = state.ptys.clone();
+    ws.on_upgrade(move |socket| async move {
+        use axum::extract::ws::{CloseFrame, Message};
+        use futures_util::{SinkExt, StreamExt};
+
+        let (mut sender, mut receiver) = socket.split();
+        let (attach, mut rx) = match manager.attach(&pty_id, cursor) {
+            Ok(pair) => pair,
+            Err(stark_tools::pty::PtyError::NotFound(_)) => {
+                let _ = sender
+                    .send(Message::Close(Some(CloseFrame {
+                        code: 4404,
+                        reason: "session not found".into(),
+                    })))
+                    .await;
+                return;
+            }
+            Err(stark_tools::pty::PtyError::Exited(_)) => {
+                let _ = sender
+                    .send(Message::Close(Some(CloseFrame {
+                        code: 4404,
+                        reason: "session exited".into(),
+                    })))
+                    .await;
+                return;
+            }
+            Err(_) => {
+                let _ = sender
+                    .send(Message::Close(Some(CloseFrame {
+                        code: 1011,
+                        reason: "pty attach failed".into(),
+                    })))
+                    .await;
+                return;
+            }
+        };
+        let token = attach.token.clone();
+        for chunk in pty_replay_chunks(&attach.replay) {
+            if sender.send(Message::Text(chunk.into())).await.is_err() {
+                manager.detach(&pty_id, &token);
+                return;
+            }
+        }
+        let mut meta = vec![0u8];
+        meta.extend_from_slice(json!({"cursor": attach.cursor}).to_string().as_bytes());
+        if sender.send(Message::Binary(meta.into())).await.is_err() {
+            manager.detach(&pty_id, &token);
+            return;
+        }
+        loop {
+            tokio::select! {
+                incoming = receiver.next() => {
+                    match incoming {
+                        Some(Ok(Message::Text(text))) => {
+                            let _ = manager.write(&pty_id, &text).await;
+                        }
+                        Some(Ok(Message::Binary(bytes))) => {
+                            if let Ok(text) = std::str::from_utf8(&bytes) {
+                                let _ = manager.write(&pty_id, text).await;
+                            }
+                        }
+                        Some(Ok(Message::Ping(payload))) => {
+                            let _ = sender.send(Message::Pong(payload)).await;
+                        }
+                        Some(Ok(Message::Close(_))) | None => break,
+                        Some(Err(_)) => break,
+                        _ => {}
+                    }
+                }
+                chunk = rx.recv() => {
+                    match chunk {
+                        Some(text) => {
+                            if sender.send(Message::Text(text.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        // Subscriber channel closed: the process
+                        // exited or the session was removed while
+                        // attached (upstream `onEnd` -> Close(1000)).
+                        None => {
+                            let _ = sender
+                                .send(Message::Close(Some(CloseFrame {
+                                    code: 1000,
+                                    reason: "".into(),
+                                })))
+                                .await;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        manager.detach(&pty_id, &token);
+    })
+    .into_response()
+}
+
 // ---------------------------------------------------------------------------
 // Shell commands (upstream `Shell` service handlers).
 // ---------------------------------------------------------------------------
@@ -17320,6 +17596,15 @@ async fn auth_middleware(
             .uri()
             .query()
             .is_some_and(|q| q.split('&').any(|pair| pair.starts_with("ticket=")))
+    {
+        return next.run(request).await;
+    }
+    // PTY connect sockets (ephemeral + persistent) authorize by
+    // single-use ticket in the query (upstream authorization layer
+    // bypasses credentials the same way; handler consumes it).
+    if request.method() == axum::http::Method::GET
+        && is_pty_connect_path(path)
+        && single_search_param(request.uri().query(), "ticket").is_some()
     {
         return next.run(request).await;
     }
@@ -18433,9 +18718,17 @@ mod tests {
         let token_body: Value = serde_json::from_str(&body_text(token).await).unwrap();
         let ticket = token_body["data"]["ticket"].as_str().unwrap().to_string();
         assert!(!ticket.is_empty());
-        assert!(state.pty_tickets.consume(&ticket, &pty_id));
+        assert!(
+            state
+                .pty_tickets
+                .consume_for(PTY_TICKET_KIND_PERSISTENT, &ticket, &pty_id)
+        );
         // Single-use: second consume fails.
-        assert!(!state.pty_tickets.consume(&ticket, &pty_id));
+        assert!(
+            !state
+                .pty_tickets
+                .consume_for(PTY_TICKET_KIND_PERSISTENT, &ticket, &pty_id)
+        );
 
         let removed =
             persistent_pty_remove_handler(State(state.clone()), Path(pty_id.clone())).await;
@@ -20449,6 +20742,292 @@ mod tests {
             .unwrap();
         let value: Value = serde_json::from_slice(&body).unwrap();
         assert!(value["data"].as_array().unwrap().is_empty(), "{value}");
+    }
+
+    #[tokio::test]
+    async fn pty_connect_token_and_websocket_round_trip() {
+        use axum::http::HeaderMap;
+        use futures_util::{SinkExt, StreamExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
+        let info = state
+            .ptys
+            .create(stark_tools::pty::CreatePtyInput {
+                command: None,
+                args: None,
+                cwd: Some(work.clone()),
+                title: None,
+                env: Vec::new(),
+                cols: Some(80),
+                rows: Some(24),
+            })
+            .await
+            .unwrap();
+        let pty_id = info.id.clone();
+
+        // Token mint without the custom header is refused.
+        let mut headers = HeaderMap::new();
+        headers.insert("origin", "http://127.0.0.1:9999".parse().unwrap());
+        headers.insert("host", "127.0.0.1:9999".parse().unwrap());
+        let denied = pty_connect_token_handler(
+            State(state.clone()),
+            Path(pty_id.clone()),
+            Query(std::collections::HashMap::new()),
+            headers.clone(),
+        )
+        .await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+        headers.insert("x-opencode-ticket", "1".parse().unwrap());
+        let minted = pty_connect_token_handler(
+            State(state.clone()),
+            Path(pty_id.clone()),
+            Query(std::collections::HashMap::from([(
+                "directory".to_string(),
+                work.to_string_lossy().to_string(),
+            )])),
+            headers,
+        )
+        .await;
+        assert_eq!(minted.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(minted.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            value["location"]["directory"],
+            json!(work.to_string_lossy())
+        );
+        let ticket = value["data"]["ticket"].as_str().unwrap().to_string();
+        assert_eq!(value["data"]["expires_in"], 60);
+
+        // Serve only the connect route and drive it with a real client.
+        let app = Router::new()
+            .route("/api/pty/{id}/connect", get(pty_connect_handler))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let url = format!("ws://127.0.0.1:{port}/api/pty/{pty_id}/connect?ticket={ticket}");
+        let (mut socket, _response) = tokio_tungstenite::connect_async(&url)
+            .await
+            .expect("websocket connects with ticket");
+
+        // Type a command; expect its echo output back, sharing the
+        // stream with the replay meta frame (binary 0x00-prefixed).
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                "echo echoed-marker\r\n".into(),
+            ))
+            .await
+            .unwrap();
+        let mut saw_meta = false;
+        let mut saw_echo = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline && !(saw_meta && saw_echo) {
+            let frame =
+                tokio::time::timeout(std::time::Duration::from_millis(500), socket.next()).await;
+            let Ok(Some(Ok(message))) = frame else {
+                continue;
+            };
+            match message {
+                tokio_tungstenite::tungstenite::Message::Binary(bytes)
+                    if bytes.first() == Some(&0) =>
+                {
+                    let meta: Value = serde_json::from_slice(&bytes[1..]).expect("meta frame JSON");
+                    assert!(meta["cursor"].as_i64().is_some(), "{meta}");
+                    // Replay + meta precede any live frame (upstream
+                    // sends them before `activate()`).
+                    assert!(!saw_echo, "meta frame must precede live output");
+                    saw_meta = true;
+                }
+                tokio_tungstenite::tungstenite::Message::Text(text)
+                    if text.contains("echoed-marker") =>
+                {
+                    saw_echo = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_meta, "meta frame received");
+        assert!(saw_echo, "echo output received");
+        let _ = socket.close(None).await;
+
+        // Tickets are single-use: the same ticket now gets a 403.
+        let reused = tokio_tungstenite::connect_async(&url).await;
+        assert!(reused.is_err(), "reused ticket must be refused");
+    }
+
+    #[test]
+    fn pty_cursor_parser_mirrors_js_number() {
+        assert_eq!(parse_pty_cursor("0"), Some(0));
+        assert_eq!(parse_pty_cursor("42"), Some(42));
+        assert_eq!(parse_pty_cursor("-1"), Some(-1));
+        assert_eq!(parse_pty_cursor("-2"), None);
+        assert_eq!(parse_pty_cursor(" 7 "), Some(7));
+        assert_eq!(parse_pty_cursor("0x10"), Some(16));
+        assert_eq!(parse_pty_cursor("0b101"), Some(5));
+        assert_eq!(parse_pty_cursor("1e3"), Some(1000));
+        assert_eq!(parse_pty_cursor("5.0"), Some(5));
+        assert_eq!(parse_pty_cursor("5.5"), None);
+        assert_eq!(parse_pty_cursor("abc"), None);
+        assert_eq!(parse_pty_cursor("Infinity"), None);
+        assert_eq!(parse_pty_cursor("9007199254740991"), Some(9007199254740991));
+        assert_eq!(parse_pty_cursor("9007199254740993"), None);
+        assert_eq!(parse_pty_cursor("-0x10"), None);
+    }
+
+    #[test]
+    fn pty_ticket_scope_mismatch_does_not_burn() {
+        let tickets = PtyTickets::default();
+        let ticket = tickets.issue_for(PTY_TICKET_KIND_EPHEMERAL, "pty_a");
+        // Wrong PTY: refused, ticket retained for the correct scope.
+        assert!(!tickets.consume_for(PTY_TICKET_KIND_EPHEMERAL, &ticket, "pty_b"));
+        // Wrong kind: refused, still retained.
+        assert!(!tickets.consume_for(PTY_TICKET_KIND_PERSISTENT, &ticket, "pty_a"));
+        assert!(tickets.consume_for(PTY_TICKET_KIND_EPHEMERAL, &ticket, "pty_a"));
+        // Single-use after a successful consume.
+        assert!(!tickets.consume_for(PTY_TICKET_KIND_EPHEMERAL, &ticket, "pty_a"));
+    }
+
+    #[test]
+    fn pty_connect_path_shaping() {
+        assert!(is_pty_connect_path("/api/pty/pty_abc/connect"));
+        assert!(is_pty_connect_path(
+            "/api/experimental/persistent-pty/pty_persistent_1/connect"
+        ));
+        // Spoofs and near-misses must not earn the auth bypass.
+        assert!(!is_pty_connect_path("/api/pty/pty_abc"));
+        assert!(!is_pty_connect_path("/api/pty/pty_abc/connect-token"));
+        assert!(!is_pty_connect_path("/api/pty//connect"));
+        assert!(!is_pty_connect_path("/api/pty/a/b/connect"));
+        assert!(!is_pty_connect_path("/api/pty/pty_abc/connect/extra"));
+        assert!(!is_pty_connect_path("/api/experimental/persistent-pty/x"));
+        assert!(!is_pty_connect_path("/api/session/ses_1/context"));
+    }
+
+    #[test]
+    fn pty_single_search_param_semantics() {
+        assert_eq!(
+            single_search_param(Some("ticket=abc&cursor=1"), "ticket").as_deref(),
+            Some("abc")
+        );
+        assert_eq!(single_search_param(Some("ticket="), "ticket"), None);
+        assert_eq!(
+            single_search_param(Some("ticket=a&ticket=b"), "ticket"),
+            None
+        );
+        assert_eq!(single_search_param(Some("cursor=1"), "ticket"), None);
+        assert_eq!(single_search_param(None, "ticket"), None);
+    }
+
+    #[tokio::test]
+    async fn pty_connect_missing_exited_and_exit_close_codes() {
+        use futures_util::StreamExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
+        let app = Router::new()
+            .route("/api/pty/{id}/connect", get(pty_connect_handler))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        // Missing PTY: HTTP 404 before the upgrade (upstream parity).
+        let missing_url = format!("ws://127.0.0.1:{port}/api/pty/pty_missing/connect");
+        match tokio_tungstenite::connect_async(&missing_url).await {
+            Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+                assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            }
+            other => panic!("missing PTY must 404 pre-upgrade, got {other:?}"),
+        }
+
+        let info = state
+            .ptys
+            .create(stark_tools::pty::CreatePtyInput {
+                command: None,
+                args: None,
+                cwd: Some(work.clone()),
+                title: None,
+                env: Vec::new(),
+                cols: Some(80),
+                rows: Some(24),
+            })
+            .await
+            .unwrap();
+        let pty_id = info.id.clone();
+
+        // cursor=-1 attaches at the tail: first frame is the meta.
+        let tail_url = format!("ws://127.0.0.1:{port}/api/pty/{pty_id}/connect?cursor=-1");
+        let (mut socket, _) = tokio_tungstenite::connect_async(&tail_url)
+            .await
+            .expect("tail attach connects");
+        let first = tokio::time::timeout(std::time::Duration::from_secs(10), socket.next())
+            .await
+            .expect("meta frame within deadline")
+            .expect("socket open")
+            .expect("frame ok");
+        match first {
+            tokio_tungstenite::tungstenite::Message::Binary(bytes) if bytes.first() == Some(&0) => {
+                let meta: Value = serde_json::from_slice(&bytes[1..]).unwrap();
+                assert!(meta["cursor"].as_i64().is_some(), "{meta}");
+            }
+            other => panic!("cursor=-1 first frame must be the meta frame, got {other:?}"),
+        }
+
+        // Exit while attached: Close(1000) (upstream `onEnd`).
+        state.ptys.processes().kill(&pty_id).unwrap();
+        let mut close_code = None;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline && close_code.is_none() {
+            if let Ok(Some(Ok(message))) =
+                tokio::time::timeout(std::time::Duration::from_millis(500), socket.next()).await
+                && let tokio_tungstenite::tungstenite::Message::Close(Some(frame)) = message
+            {
+                close_code = Some(u16::from(frame.code));
+            }
+        }
+        assert_eq!(close_code, Some(1000), "exit must close with 1000");
+        let _ = socket.close(None).await;
+
+        // Exited but retained: upgrade succeeds, then Close(4404).
+        let exited_url = format!("ws://127.0.0.1:{port}/api/pty/{pty_id}/connect");
+        let (mut socket, _) = tokio_tungstenite::connect_async(&exited_url)
+            .await
+            .expect("exited PTY still upgrades");
+        let mut close_code = None;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline && close_code.is_none() {
+            if let Ok(Some(Ok(message))) =
+                tokio::time::timeout(std::time::Duration::from_millis(500), socket.next()).await
+                && let tokio_tungstenite::tungstenite::Message::Close(Some(frame)) = message
+            {
+                close_code = Some(u16::from(frame.code));
+            }
+        }
+        assert_eq!(close_code, Some(4404), "exited PTY must close 4404");
+        let _ = socket.close(None).await;
     }
 
     #[tokio::test]

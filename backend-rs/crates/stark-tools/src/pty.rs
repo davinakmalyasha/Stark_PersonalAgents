@@ -98,6 +98,9 @@ pub struct AttachOutput {
     pub cursor: i64,
     pub status: String,
     pub exit_code: Option<i64>,
+    /// Subscriber token from `attach` (for `detach`); empty for the
+    /// poll-friendly `output_since` path.
+    pub token: String,
 }
 
 struct Ring {
@@ -146,7 +149,11 @@ struct Session {
 
 impl Session {
     fn append(&self, chunk: &[u8]) {
-        self.ring.lock().unwrap().append(chunk);
+        // Ring append and subscriber fan-out under one lock hold so
+        // `attach` (insert + snapshot under the same lock) can never
+        // deliver a chunk both in replay and as a live frame.
+        let mut ring = self.ring.lock().unwrap();
+        ring.append(chunk);
         let text = String::from_utf8_lossy(chunk).into_owned();
         for entry in self.subscribers.iter() {
             let _ = entry.value().send(text.clone());
@@ -181,8 +188,10 @@ impl PtyManager {
 
     fn refresh(&self, session: &Session) {
         let id = session.info.lock().unwrap().id.clone();
+        // Killed processes never transition to Exited in the process
+        // manager, but upstream counts them as exited sessions.
         if let Ok(status) = self.processes.status(&id)
-            && matches!(status, ProcessStatus::Exited(_))
+            && matches!(status, ProcessStatus::Exited(_) | ProcessStatus::Killed)
         {
             let mut info = session.info.lock().unwrap();
             if info.status == "running" {
@@ -290,6 +299,10 @@ impl PtyManager {
             return;
         };
         self.refresh(&session);
+        // End every attachment (upstream `notifyEnd`): dropping the
+        // senders closes each subscriber channel, which the connect
+        // handler turns into Close(1000).
+        session.subscribers.clear();
         {
             let mut order = self.exit_order.lock().unwrap();
             if !order.iter().any(|existing| existing == id) {
@@ -369,15 +382,34 @@ impl PtyManager {
         }
         let token = format!("sub-{}", uuid::Uuid::new_v4().simple());
         let (tx, rx) = mpsc::unbounded_channel();
-        session.subscribers.insert(token, tx);
         let from = cursor.unwrap_or(0);
-        let (replay, end) = session.ring.lock().unwrap().read_from(from);
+        // Insert + snapshot under the ring lock (see `Session::append`):
+        // no chunk can land in both the replay and the live stream.
+        let (replay, end) = {
+            let ring = session.ring.lock().unwrap();
+            // Recheck under the lock: an exit/remove landing between
+            // the status check above and this insert would orphan
+            // the subscriber (its channel would never close).
+            if session.info.lock().unwrap().status != "running" {
+                return Err(PtyError::Exited(id.to_string()));
+            }
+            if !self
+                .sessions
+                .get(id)
+                .is_some_and(|entry| Arc::ptr_eq(entry.value(), &session))
+            {
+                return Err(PtyError::NotFound(id.to_string()));
+            }
+            session.subscribers.insert(token.clone(), tx);
+            ring.read_from(from)
+        };
         Ok((
             AttachOutput {
                 replay,
                 cursor: end,
                 status: info.status,
                 exit_code: info.exit_code,
+                token,
             },
             rx,
         ))
@@ -400,6 +432,7 @@ impl PtyManager {
             cursor: end,
             status: info.status,
             exit_code: info.exit_code,
+            token: String::new(),
         })
     }
 

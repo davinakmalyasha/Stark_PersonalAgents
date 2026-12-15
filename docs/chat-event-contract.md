@@ -1327,6 +1327,35 @@ Stark's flat `directory=` parameter (not upstream's canonical
 `project` in the location envelope; an explicitly named
 nonexistent directory 404s.
 
+## PTY websocket (canonical)
+
+`POST /api/pty/{ptyID}/connect-token` (custom
+`x-opencode-ticket: 1` header + origin policy, else tagged 403)
+mints a single-use 60s ticket in the location envelope;
+`GET /api/pty/{ptyID}/connect` upgrades to a websocket speaking
+upstream's ephemeral protocol: raw text replay chunks (64Ki
+char bounds) followed by one binary meta frame (`0x00` + JSON
+`{cursor}`), live output as text frames, client text/binary
+input written to the process (invalid UTF-8 binary dropped).
+A missing PTY 404s before the upgrade; an exited-but-retained
+PTY upgrades then closes 4404 (`session exited`); process exit
+or removal while attached closes 1000. The `cursor` query
+(single occurrence, JS `Number()` + safe-integer parse) resumes
+replay (`-1` = current end). Tickets are scoped to
+`{kind}:{ptyID}` only (Stark's single-location server; no
+directory/workspace scoping) and are consumed only on a scope
+match (wrong-scope presentation does not burn the ticket); a
+ticketed connect bypasses Stark's pairing auth like upstream's
+authorization layer. Divergences: the mint route takes Stark's
+flat `directory=` parameter, echoes an extra `project` field in
+the location envelope, and checks location after the PTY; the
+ring cursor counts bytes, not UTF-16 units (ASCII-identical);
+replay chunks bound chars, not UTF-16 units; `pty_origin_allowed`
+compares port-stripped hosts; non-upgrade requests get Axum's
+426 before handler checks run; no location-hold 1012 shutdown
+close. The divergent REST write/output routes remain for
+existing Stark clients.
+
 ## Upstream sync notes (f3fc5c1)
 
 The vendor pin moved from `c02cfe4` to canonical `f3fc5c1`

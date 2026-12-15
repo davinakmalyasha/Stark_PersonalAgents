@@ -38,7 +38,7 @@ pub(crate) fn build_permission_service(
     (service, rx)
 }
 
-fn location_not_found(directory: &str) -> Response {
+pub(crate) fn location_not_found(directory: &str) -> Response {
     (
         StatusCode::NOT_FOUND,
         Json(json!({
@@ -134,7 +134,7 @@ fn saved_info(row: &stark_store::SavedPermission) -> Value {
     })
 }
 
-fn location_project(state: &ServerState, directory: &str) -> Value {
+pub(crate) fn location_project(state: &ServerState, directory: &str) -> Value {
     match state.registry.find_by_path(directory) {
         Some(record) => json!({
             "id": record.id,

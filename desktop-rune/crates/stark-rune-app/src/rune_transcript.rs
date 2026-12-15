@@ -1181,6 +1181,11 @@ pub struct RuneTranscriptState {
         std::collections::HashMap<String, Vec<session_view::turn_diff::TurnDiffFile>>,
     /// Bridge fingerprint `turn_diff_cache` was built from.
     pub turn_diff_fp: u64,
+    /// Canonical message-navigation state (prev/next prompt stepping).
+    pub message_nav: opencode_feature_history::MessageNav,
+    /// Canonical Jump-to-message dialog state (standalone window; the
+    /// shell window keeps its own on `ShellState`).
+    pub jump: opencode_feature_history::message_nav::JumpState,
 }
 
 impl std::fmt::Debug for RuneTranscriptState {
@@ -1330,6 +1335,8 @@ impl Clone for RuneTranscriptState {
             todo_ticks: opencode_feature_timeline_extras::todos::Ticks::default(),
             turn_diff_cache: std::collections::HashMap::new(),
             turn_diff_fp: 0,
+            message_nav: opencode_feature_history::MessageNav::default(),
+            jump: opencode_feature_history::message_nav::JumpState::default(),
             canonical_inbox: None,
             inbox_sig: Vec::new(),
         }
@@ -1497,6 +1504,8 @@ impl RuneTranscriptState {
             todo_ticks: opencode_feature_timeline_extras::todos::Ticks::default(),
             turn_diff_cache: std::collections::HashMap::new(),
             turn_diff_fp: 0,
+            message_nav: opencode_feature_history::MessageNav::default(),
+            jump: opencode_feature_history::message_nav::JumpState::default(),
             canonical_inbox: None,
             inbox_sig: Vec::new(),
         }
@@ -1611,6 +1620,8 @@ impl RuneTranscriptState {
             todo_ticks: opencode_feature_timeline_extras::todos::Ticks::default(),
             turn_diff_cache: std::collections::HashMap::new(),
             turn_diff_fp: 0,
+            message_nav: opencode_feature_history::MessageNav::default(),
+            jump: opencode_feature_history::message_nav::JumpState::default(),
             canonical_inbox: None,
             inbox_sig: Vec::new(),
         }
@@ -1730,6 +1741,8 @@ impl RuneTranscriptState {
             todo_ticks: opencode_feature_timeline_extras::todos::Ticks::default(),
             turn_diff_cache: std::collections::HashMap::new(),
             turn_diff_fp: 0,
+            message_nav: opencode_feature_history::MessageNav::default(),
+            jump: opencode_feature_history::message_nav::JumpState::default(),
             canonical_inbox: None,
             inbox_sig: Vec::new(),
         }
@@ -3841,10 +3854,28 @@ pub fn transcript_view(s: &RuneTranscriptState, cx: &mut Cx<RuneTranscriptState>
     let pal = session_view::palette::pal(true);
     root = root.children(session_view::overlays(s, &pal, cx));
     root = root.children(opencode_ui::popup::view(s, &pal));
+    if s.jump.open() {
+        let [scrim, card] = opencode_feature_history::message_nav::jump::view(s, &pal, cx);
+        root = root.child(scrim).child(card);
+    }
     // Canonical Find shortcuts + question keys (arrows/Enter/digits)
     // while a question shows.
     root.on_key(
         |s: &mut RuneTranscriptState, key: &rune::KeyEvent, tx: &mut rune::Tx| {
+            if s.jump.open() && opencode_feature_history::message_nav::jump::key(s, key, tx) {
+                return true;
+            }
+            if opencode_ui::keymap::Bind::JumpToMessage.matches_tx(key, tx) {
+                return opencode_feature_history::message_nav::jump::open(s, tx);
+            }
+            if opencode_ui::keymap::Bind::MessagePrev.matches_tx(key, tx) {
+                opencode_feature_history::message_nav::navigate(s, -1, tx);
+                return true;
+            }
+            if opencode_ui::keymap::Bind::MessageNext.matches_tx(key, tx) {
+                opencode_feature_history::message_nav::navigate(s, 1, tx);
+                return true;
+            }
             if opencode_ui::keymap::Bind::AutoAccept.matches_tx(key, tx) {
                 let next = !s.settings.live.auto_accept_permissions;
                 s.settings.set_auto_accept_permissions(next);
@@ -9099,6 +9130,46 @@ mod tests {
             rt.find("ask-panel").is_some(),
             "child ask panel mounted in the drill dock"
         );
+    }
+
+    #[test]
+    fn jump_dialog_mounts_over_the_transcript_when_open() {
+        use rune::{Env, Runtime};
+        let mut s = RuneTranscriptState::screenshot();
+        s.chat_id = "chat-x".to_string();
+        s.sync_find_transcript();
+        let env = Env::new(true, 2.0);
+        let mut rt = Runtime::new(s, transcript_view, (468.0, 720.0), env);
+        rt.frame(0.0);
+        assert!(
+            rt.find("jump-dialog").is_none(),
+            "no jump dialog while closed"
+        );
+        // Open directly, then invalidate: the retained tree does not
+        // rebuild on untracked field mutation alone (in prod the key
+        // handler + poll-dirty path does this).
+        let mut tx0 = rune::Tx::default();
+        assert!(
+            opencode_feature_history::message_nav::jump::open(&mut rt.state, &mut tx0),
+            "jump opens"
+        );
+        rt.invalidate();
+        // The dialog machine settles Opening -> Open on poll cycles.
+        let mut tx = rune::Tx::default();
+        for _ in 0..30 {
+            opencode_feature_history::message_nav::poll(&mut rt.state, &mut tx);
+            rt.invalidate();
+            rt.frame(0.0);
+            if rt.find("jump-input").is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(
+            rt.find("jump-scrim").is_some(),
+            "jump dialog scrim mounted over the transcript"
+        );
+        assert!(rt.find("jump-input").is_some(), "jump search field mounted");
     }
 
     fn artifact_row(key: &str, run_id: &str) -> RowData {

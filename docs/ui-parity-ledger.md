@@ -33,6 +33,10 @@ inside the pinned submodule:
 - `vendor/opencode/packages/desktop/features/timeline-extras`
   (`opencode-feature-timeline-extras`) — canonical todo pill/panel
   (`todos` over `TodosHost`).
+- `vendor/opencode/packages/desktop/features/history`
+  (`opencode-feature-history`) — canonical message navigation +
+  Jump-to-message dialog (`message_nav` over `MessageNavHost`). Its
+  rewind/fork surfaces are not adopted (backend gap 11).
 - `vendor/opencode/packages/desktop/crates/opencode-kernel` — host traits
   (`AppEnv`) the feature crates build on.
 

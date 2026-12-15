@@ -1049,6 +1049,105 @@ impl opencode_feature_timeline_extras::TodosHost for ShellState {
 }
 
 // ---------------------------------------------------------------------------
+// Canonical message navigation (`opencode-feature-history::message_nav`):
+// prev/next prompt stepping + Jump-to-message dialog. Stark history loads
+// in full, so the older-page fetch hooks keep their defaults.
+// ---------------------------------------------------------------------------
+
+// Overlay open/close notifications are no-ops for Stark hosts: the jump
+// dialog mounts directly by `jump.is_open()` in the root views.
+impl opencode_kernel::AppOverlays for RuneTranscriptState {}
+impl opencode_kernel::AppOverlays for ShellState {}
+
+impl opencode_feature_history::MessageNavHost for RuneTranscriptState {
+    fn message_nav(&self) -> &opencode_feature_history::MessageNav {
+        &self.message_nav
+    }
+    fn message_nav_mut(&mut self) -> &mut opencode_feature_history::MessageNav {
+        &mut self.message_nav
+    }
+    fn jump(&self) -> &opencode_feature_history::message_nav::JumpState {
+        &self.jump
+    }
+    fn jump_mut(&mut self) -> &mut opencode_feature_history::message_nav::JumpState {
+        &mut self.jump
+    }
+    fn transcript(&self, session: &str) -> Option<&opencode_kit::model::Transcript> {
+        self.find_thread_transcript(session)
+    }
+    fn timeline_rows(
+        &self,
+        session: &str,
+    ) -> Option<std::rc::Rc<session_view::timeline::Projection>> {
+        self.find_thread_transcript(session)
+            .map(|transcript| session_view::timeline::rows(self, transcript))
+    }
+    fn timeline_at_end(&self, session: &str) -> bool {
+        SvTimelineHost::ends(self).at_end(session)
+    }
+    fn timeline_scroll_offset(&self, session: &str) -> f32 {
+        SvTimelineHost::ends(self)
+            .recall
+            .scroll_offset(session)
+            .unwrap_or(0.0)
+    }
+    fn before_jump_open(&mut self) -> bool {
+        let focused = self.edit.focused;
+        self.edit.focused = false;
+        focused
+    }
+    fn restore_composer_focus(&mut self, focused: bool) {
+        self.edit.focused = focused;
+    }
+}
+
+impl opencode_feature_history::MessageNavHost for ShellState {
+    fn message_nav(&self) -> &opencode_feature_history::MessageNav {
+        &self.message_nav
+    }
+    fn message_nav_mut(&mut self) -> &mut opencode_feature_history::MessageNav {
+        &mut self.message_nav
+    }
+    fn jump(&self) -> &opencode_feature_history::message_nav::JumpState {
+        &self.jump
+    }
+    fn jump_mut(&mut self) -> &mut opencode_feature_history::message_nav::JumpState {
+        &mut self.jump
+    }
+    fn transcript(&self, session: &str) -> Option<&opencode_kit::model::Transcript> {
+        self.shell_thread(session)
+            .and_then(|thread| thread.find_thread_transcript(session))
+    }
+    fn timeline_rows(
+        &self,
+        session: &str,
+    ) -> Option<std::rc::Rc<session_view::timeline::Projection>> {
+        <ShellState as opencode_feature_history::MessageNavHost>::transcript(self, session)
+            .map(|transcript| session_view::timeline::rows(self, transcript))
+    }
+    fn timeline_at_end(&self, session: &str) -> bool {
+        SvTimelineHost::ends(self).at_end(session)
+    }
+    fn timeline_scroll_offset(&self, session: &str) -> f32 {
+        SvTimelineHost::ends(self)
+            .recall
+            .scroll_offset(session)
+            .unwrap_or(0.0)
+    }
+    fn before_jump_open(&mut self) -> bool {
+        self.palette.close();
+        crate::shell::close_canonical_find(self);
+        let thread = shell_dock_thread_mut(self);
+        let focused = thread.edit.focused;
+        thread.edit.focused = false;
+        focused
+    }
+    fn restore_composer_focus(&mut self, focused: bool) {
+        shell_dock_thread_mut(self).edit.focused = focused;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Shell state (the real app window: home thread + canvas card threads)
 // ---------------------------------------------------------------------------
 
@@ -2215,6 +2314,7 @@ pub fn poll_transcript(s: &mut RuneTranscriptState, now: f64, tx: &mut Tx) -> bo
     crate::permission_prompt::answer_auto_accepted_with(s, s.settings.live.auto_accept_permissions);
     opencode_feature_find::poll(s, tx);
     opencode_feature_timeline_extras::todos::sync(s, now, tx);
+    opencode_feature_history::message_nav::poll(s, tx);
     crate::permission_prompt::poll_permission_ask(s, now, tx);
     session_view::dock::permission::sync(s);
     if session_view::dock::shown(s) != shown_before {
@@ -2297,6 +2397,33 @@ mod tests {
             timeline_content_width("focused", 1200.0),
             opencode_ui::style::Width::Focused.content()
         );
+    }
+
+    #[test]
+    fn jump_dialog_opens_and_navigate_selects_prompts() {
+        let mut s = RuneTranscriptState::screenshot();
+        s.chat_id = "chat-x".to_string();
+        s.sync_find_transcript();
+        let mut tx = Tx::default();
+        assert!(
+            opencode_feature_history::message_nav::jump::open(&mut s, &mut tx),
+            "jump opens on a loaded session"
+        );
+        assert!(s.jump.open());
+        let ids = opencode_feature_history::message_nav::prompt_ids(&s, "chat-x");
+        assert!(
+            ids.iter().any(|id| id == "msg-0"),
+            "seeded user prompt listed: {ids:?}"
+        );
+        opencode_feature_history::message_nav::jump::close(&mut s, true);
+        assert!(!s.jump.open(), "escape-path close dismisses");
+        opencode_feature_history::message_nav::navigate(&mut s, -1, &mut tx);
+        match &s.message_nav.cursor {
+            opencode_feature_history::message_nav::Cursor::Selected { prompt, .. } => {
+                assert_eq!(prompt, "msg-0", "stepping back lands on the prompt")
+            }
+            other => panic!("expected a selected cursor, got {other:?}"),
+        }
     }
 
     #[test]

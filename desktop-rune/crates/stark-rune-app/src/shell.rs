@@ -294,6 +294,9 @@ pub struct ShellState {
     /// Ctrl+F find bar over the active transcript (canonical
     /// `opencode-feature-find` state, one per window).
     pub canonical_find: opencode_feature_find::Find,
+    /// Canonical message-navigation + Jump-to-message state (one per window).
+    pub message_nav: opencode_feature_history::MessageNav,
+    pub jump: opencode_feature_history::message_nav::JumpState,
     /// Canonical todo pill/panel state (one per window, like the
     /// reference TODO_OPEN/TODO_TICKS slots).
     pub todo_open: bool,
@@ -382,6 +385,8 @@ impl Clone for ShellState {
             settings: self.settings.clone(),
             palette: self.palette.clone(),
             canonical_find: opencode_feature_find::Find::default(),
+            message_nav: opencode_feature_history::MessageNav::default(),
+            jump: opencode_feature_history::message_nav::JumpState::default(),
             todo_open: false,
             todo_ticks: opencode_feature_timeline_extras::todos::Ticks::default(),
             history: self.history.clone(),
@@ -424,6 +429,8 @@ impl Default for ShellState {
             settings: crate::settings::SettingsState::default(),
             palette: CommandPaletteState::default(),
             canonical_find: opencode_feature_find::Find::default(),
+            message_nav: opencode_feature_history::MessageNav::default(),
+            jump: opencode_feature_history::message_nav::JumpState::default(),
             todo_open: false,
             todo_ticks: opencode_feature_timeline_extras::todos::Ticks::default(),
             history: crate::session_history::SessionHistoryState::default(),
@@ -2319,6 +2326,10 @@ pub fn shell_view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
         let pal = session_view::palette::pal(true);
         root = root.children(session_view::overlays(s, &pal, cx));
         root = root.children(opencode_ui::popup::view(s, &pal));
+        if s.jump.open() {
+            let [scrim, card] = opencode_feature_history::message_nav::jump::view(s, &pal, cx);
+            root = root.child(scrim).child(card);
+        }
     }
     root
 }
@@ -2566,6 +2577,7 @@ pub fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
         thread.sync_turn_diffs();
         changed |= opencode_feature_find::poll(s, tx);
         changed |= opencode_feature_timeline_extras::todos::sync(s, clock, tx);
+        changed |= opencode_feature_history::message_nav::poll(s, tx);
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -4221,7 +4233,7 @@ const SHELL_FONTS: &[&[u8]] = &[include_bytes!("../assets/InterVariable.ttf")];
 /// Close canonical Find without a `Tx` (server-switch reset path):
 /// step the machine and retire the released pipeline, as upstream
 /// `apply_event(Close)` does minus focus effects.
-fn close_canonical_find(s: &mut ShellState) {
+pub(crate) fn close_canonical_find(s: &mut ShellState) {
     // No live `Tx` on this path (server-switch reset); upstream `close`
     // only threads it into focus effects, inert on a default Tx.
     opencode_feature_find::close(s, &mut rune::Tx::default());
@@ -4238,6 +4250,22 @@ fn shell_key(s: &mut ShellState, key: &rune::KeyEvent, tx: &mut rune::Tx) -> boo
         if !palette_was && s.palette.open {
             opencode_feature_find::close(s, tx);
         }
+        return true;
+    }
+    // Jump-to-message dialog keys while it is open, then its open bind
+    // and prev/next prompt stepping (upstream `message_nav`).
+    if s.jump.open() && opencode_feature_history::message_nav::jump::key(s, key, tx) {
+        return true;
+    }
+    if opencode_ui::keymap::Bind::JumpToMessage.matches_tx(key, tx) {
+        return opencode_feature_history::message_nav::jump::open(s, tx);
+    }
+    if opencode_ui::keymap::Bind::MessagePrev.matches_tx(key, tx) {
+        opencode_feature_history::message_nav::navigate(s, -1, tx);
+        return true;
+    }
+    if opencode_ui::keymap::Bind::MessageNext.matches_tx(key, tx) {
+        opencode_feature_history::message_nav::navigate(s, 1, tx);
         return true;
     }
     // Canonical Find shortcuts (⌘F open/refocus, ⌘G/⇧⌘G step) and

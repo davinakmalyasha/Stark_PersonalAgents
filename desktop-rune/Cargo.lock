@@ -2480,6 +2480,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "opencode-feature-history"
+version = "0.0.1"
+dependencies = [
+ "opencode-i18n",
+ "opencode-kernel",
+ "opencode-kit",
+ "opencode-runtime",
+ "opencode-search",
+ "opencode-ui",
+ "rune",
+ "rune-kit-core",
+ "rune-theme-opencode",
+ "serde_json",
+ "session-view",
+]
+
+[[package]]
 name = "opencode-feature-timeline-extras"
 version = "0.0.1"
 dependencies = [
@@ -4275,6 +4292,7 @@ dependencies = [
  "js-sys",
  "minisign-verify",
  "opencode-feature-find",
+ "opencode-feature-history",
  "opencode-feature-timeline-extras",
  "opencode-i18n",
  "opencode-kernel",

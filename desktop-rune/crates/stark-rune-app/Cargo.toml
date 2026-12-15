@@ -94,7 +94,7 @@ web-sys = { version = "=0.3.106", features = [
 default = ["native-file-dialog", "native-audio"]
 # GPU-free and offline. Run tests with the real Rune dependency:
 # `cargo test -p stark-rune-app --features rune-real`
-rune-real = ["dep:rune", "dep:rune-kit", "dep:rune-mermaid", "dep:rune-knobs", "dep:session-view", "dep:opencode-kit", "dep:opencode-ui", "dep:opencode-i18n", "dep:opencode-feature-find", "dep:opencode-kernel", "dep:opencode-feature-timeline-extras"]
+rune-real = ["dep:rune", "dep:rune-kit", "dep:rune-mermaid", "dep:rune-knobs", "dep:session-view", "dep:opencode-kit", "dep:opencode-ui", "dep:opencode-i18n", "dep:opencode-feature-find", "dep:opencode-kernel", "dep:opencode-feature-timeline-extras", "dep:opencode-feature-history"]
 # Headless snap scenes only (`--snap` fixtures). Production binaries must
 # never register demo scenes; this feature gates them (plus `cfg(test)`).
 rune-snap = []
@@ -190,6 +190,13 @@ optional = true
 # future permission/question host boundaries), also in place from the pin.
 [dependencies.opencode-feature-timeline-extras]
 path = "../../../vendor/opencode/packages/desktop/features/timeline-extras"
+optional = true
+
+# Canonical session history surfaces (message navigation + Jump-to-message
+# dialog adopted; rewind/fork await the staged-revert backend contract),
+# also in place from the pin.
+[dependencies.opencode-feature-history]
+path = "../../../vendor/opencode/packages/desktop/features/history"
 optional = true
 
 [target.'cfg(windows)'.dependencies]

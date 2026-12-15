@@ -89,7 +89,7 @@ foreach ($crate in @("session-view", "opencode-kit", "opencode-ui", "opencode-ke
         Fail "stark-rune-app must path-dep $crate at $want (see docs/ui-parity-ledger.md)"
     }
 }
-foreach ($crate in @("opencode-feature-find", "opencode-feature-timeline-extras")) {
+foreach ($crate in @("opencode-feature-find", "opencode-feature-timeline-extras", "opencode-feature-history")) {
     $feat = $crate -replace "^opencode-feature-", ""
     $want = "../../../vendor/opencode/packages/desktop/features/$feat"
     if ((Get-Content $appCargo -Raw) -match "path = `"$([regex]::Escape($want))`"") {

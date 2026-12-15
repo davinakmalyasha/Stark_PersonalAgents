@@ -13,7 +13,9 @@ pub mod id;
 pub mod recovery;
 pub mod state;
 
-pub use api::{ApiError, ApiErrorCode, Delivery, RunAccepted, RunCommand, RunConflict, RunInput};
+pub use api::{
+    ApiError, ApiErrorCode, Delivery, RunAccepted, RunCommand, RunConflict, RunImage, RunInput,
+};
 pub use canvas::{
     CANVAS_SCHEMA_VERSION, CanvasAddon, CanvasChat, CanvasDocument, CanvasItem, CanvasItemId,
     CanvasProject,

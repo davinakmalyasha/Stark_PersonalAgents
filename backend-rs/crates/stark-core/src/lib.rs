@@ -2106,6 +2106,7 @@ async fn run_agent_inner(
         &crate::history::Boundary::Model(model_ref_now.clone()),
         epoch_start,
     );
+    crate::history::hydrate_entry_images(&ctx.store, &mut entries).await;
     // Tool surface at run start: names drive the default prompt's tool
     // guidance, and the specs seed compaction's unchanged-request prefix.
     let initial_tool_specs = filter_generate_specs(
@@ -2518,6 +2519,7 @@ async fn run_agent_inner(
                 .ok()
                 .flatten()
                 .is_some();
+            let input_images = run_input_images(&input);
             if delivered {
                 let _ = ctx
                     .store
@@ -2538,7 +2540,7 @@ async fn run_agent_inner(
                     &mut rollout,
                     &mut entries,
                     &input.text,
-                    Vec::new(),
+                    input_images.clone(),
                     &delivered,
                 )
                 .await;
@@ -2547,7 +2549,11 @@ async fn run_agent_inner(
                     json!({"chat_id": ctx.chat_id, "inbox_id": input.id, "delivery": "steer"}),
                 );
             }
-            messages.push(ChatMessage::user(&input.text));
+            if input_images.is_empty() {
+                messages.push(ChatMessage::user(&input.text));
+            } else {
+                messages.push(ChatMessage::user_with_images(&input.text, input_images));
+            }
         }
 
         // Recompute per turn so `tool_search` can enable deferred MCP tools.
@@ -3585,7 +3591,11 @@ async fn run_agent_inner(
                 // synthetic input continues this same execution.
                 match plugins::goal_idle_hook(&ctx, &entries, &messages, &affinity).await {
                     plugins::IdleOutcome::Continue { input_id, text } => {
-                        next_follow_up = Some(RunInput { id: input_id, text });
+                        next_follow_up = Some(RunInput {
+                            id: input_id,
+                            text,
+                            images: Vec::new(),
+                        });
                     }
                     plugins::IdleOutcome::Compact => {
                         // Judge overflow: compact once, then re-enter
@@ -3645,6 +3655,7 @@ async fn run_agent_inner(
                         .flatten()
                         .is_some()
                 };
+                let input_images = run_input_images(&input);
                 if delivered && !internal {
                     ctx.store
                         .append_session_entry_for(
@@ -3660,7 +3671,7 @@ async fn run_agent_inner(
                         &mut rollout,
                         &mut entries,
                         &input.text,
-                        Vec::new(),
+                        input_images.clone(),
                         &delivered,
                     )
                     .await;
@@ -3669,7 +3680,11 @@ async fn run_agent_inner(
                         json!({"chat_id": ctx.chat_id, "inbox_id": input.id, "delivery": "queue"}),
                     );
                 }
-                messages.push(ChatMessage::user(&input.text));
+                if input_images.is_empty() {
+                    messages.push(ChatMessage::user(&input.text));
+                } else {
+                    messages.push(ChatMessage::user_with_images(&input.text, input_images));
+                }
                 state.active_node = "agent".to_string();
                 state.outputs = json!({});
                 state.state_version += 1;
@@ -4563,13 +4578,24 @@ async fn run_agent_inner(
 
         let images = stark_tools::drain_images(&ctx.chat_id);
         if !images.is_empty() {
-            let images = images
+            let images: Vec<ImagePart> = images
                 .into_iter()
                 .map(|image| ImagePart {
                     url: image.url,
                     note: image.note,
                 })
                 .collect();
+            // Durable record (externalized like user images) so tool
+            // images survive restart/compaction rebuild.
+            record_delivered_message(
+                &ctx,
+                &mut rollout,
+                &mut entries,
+                "[Inline image(s) from tool result]",
+                images.clone(),
+                &DeliveredKind::User,
+            )
+            .await;
             messages.push(ChatMessage::user_with_images(
                 "[Inline image(s) from tool result]",
                 images,
@@ -5050,6 +5076,106 @@ fn synthetic_paths(metadata: &Option<Value>) -> Vec<String> {
 /// (discovery/REPL/output-limit); the synthetic message derives
 /// from the inbox delivery itself. Synthetic/skill entries ignore
 /// images (upstream payloads have none).
+/// Externalizes inline user images into the blob store when the
+/// media_blob flag is on (upstream `SessionBlob.externalize`):
+/// data URLs become `media:{hash}` refs; text/plain and directory
+/// mimes stay inline. Returns stored parts + blob hashes to record
+/// as refs once the message ordinal exists.
+async fn externalize_user_images(
+    store: &ChatStore,
+    images: &[ImagePart],
+) -> (Vec<Value>, Vec<String>) {
+    let part = |url: &str, mime: Option<&str>, note: &str| {
+        let mut part = json!({"type": "image", "url": url, "note": note});
+        if let Some(mime) = mime {
+            part["mime"] = json!(mime);
+        }
+        part
+    };
+    if images.is_empty() || !stark_config::flags::enabled("media_blob") {
+        return (
+            images
+                .iter()
+                .map(|image| {
+                    let mime = image.url.strip_prefix("data:").and_then(|rest| {
+                        let header = rest.split_once(',')?.0;
+                        Some(
+                            header
+                                .trim_end_matches(";base64")
+                                .split(';')
+                                .next()
+                                .unwrap_or_default(),
+                        )
+                    });
+                    part(&image.url, mime, &image.note)
+                })
+                .collect(),
+            Vec::new(),
+        );
+    }
+    use base64::Engine;
+    let mut stored: Vec<Value> = Vec::with_capacity(images.len());
+    let mut hashes: Vec<String> = Vec::new();
+    for image in images {
+        // Pre-existing refs pass through and still record (upstream
+        // recordRefs links carried refs at write time).
+        if let Some(hash) = image.url.strip_prefix("media:")
+            && hash.len() == 64
+            && hash
+                .chars()
+                .all(|ch| ch.is_ascii_digit() || ('a'..='f').contains(&ch))
+        {
+            hashes.push(hash.to_string());
+            stored.push(part(&image.url, None, &image.note));
+            continue;
+        }
+        let parsed = image.url.strip_prefix("data:").and_then(|rest| {
+            let (header, data) = rest.split_once(',')?;
+            header
+                .ends_with(";base64")
+                .then(|| (header.trim_end_matches(";base64"), data))
+        });
+        let Some((mime, data)) = parsed else {
+            stored.push(part(&image.url, None, &image.note));
+            continue;
+        };
+        if matches!(mime, "text/plain" | "application/x-directory") {
+            stored.push(part(&image.url, Some(mime), &image.note));
+            continue;
+        }
+        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) else {
+            stored.push(part(&image.url, Some(mime), &image.note));
+            continue;
+        };
+        match store.put_blob(&bytes, Some(mime)).await {
+            Ok(info) => {
+                hashes.push(info.hash.clone());
+                stored.push(part(
+                    &format!("media:{}", info.hash),
+                    Some(info.mime.as_str()),
+                    &image.note,
+                ));
+            }
+            Err(error) => {
+                tracing::warn!("media externalize failed: {error}");
+                stored.push(part(&image.url, Some(mime), &image.note));
+            }
+        }
+    }
+    (stored, hashes)
+}
+
+fn run_input_images(input: &RunInput) -> Vec<ImagePart> {
+    input
+        .images
+        .iter()
+        .map(|image| ImagePart {
+            url: image.url.clone(),
+            note: image.note.clone(),
+        })
+        .collect()
+}
+
 async fn record_delivered_message(
     ctx: &RunContext,
     rollout: &mut Option<stark_store::rollout::RolloutWriter>,
@@ -5143,8 +5269,19 @@ async fn record_delivered_message(
             );
         }
         DeliveredKind::User => {
+            let (stored_images, hashes) = externalize_user_images(&ctx.store, &images).await;
             let seq =
-                rollout_trace::record_user(&ctx.store, writer, &ctx.chat_id, text).await as i64;
+                rollout_trace::record_user(&ctx.store, writer, &ctx.chat_id, text, &stored_images)
+                    .await as i64;
+            if seq > 0
+                && !hashes.is_empty()
+                && let Err(error) = ctx
+                    .store
+                    .record_blob_refs(&ctx.chat_id, &format!("m{seq}"), Some(seq), &hashes)
+                    .await
+            {
+                tracing::warn!("blob ref record failed for {}: {error}", ctx.chat_id);
+            }
             entries.push(crate::history::Entry {
                 id: format!("m{seq}"),
                 seq,
@@ -7494,6 +7631,111 @@ return await tools.read({ file_path: "a.txt" })"#;
     }
 
     #[tokio::test]
+    async fn user_images_externalize_and_hydrate() {
+        use base64::Engine;
+        use stark_store::rollout::{ResponseItemPayload, RolloutItem};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route("/chat/completions", post(mock_text_provider))
+            .with_state(TextState {
+                requests: Arc::new(Mutex::new(Vec::new())),
+            });
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChatStore::open(dir.path()).await.unwrap();
+        let provider = Provider::new(ProviderConfig {
+            mode: "deepseek".to_string(),
+            base_url: format!("http://{address}"),
+            api_key: "test".to_string(),
+            model: "mock".to_string(),
+        })
+        .unwrap();
+        let png_bytes = [137u8, 80, 78, 71, 13, 10, 26, 10];
+        let data_url = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(png_bytes)
+        );
+        let (tx, _rx) = broadcast::channel(512);
+        let ctx = RunContext {
+            group: None,
+            chat_id: "media-chat".to_string(),
+            workspace_id: "ws-harness".to_string(),
+            workspace: dir.path().to_path_buf(),
+            role: Some("General".to_string()),
+            scope: "general".to_string(),
+            depth: 0,
+            file_access: crate::FileAccess::Write,
+            model: "mock".to_string(),
+            temperature: 0.0,
+            images: vec![ImagePart {
+                url: data_url.clone(),
+                note: "shot".to_string(),
+            }],
+            provider,
+            store: store.clone(),
+            questions: Arc::new(QuestionBroker::new()),
+            tx,
+            latest: Arc::new(Mutex::new(None)),
+            steering: Arc::new(Mutex::new(VecDeque::new())),
+            follow_up: Arc::new(Mutex::new(VecDeque::new())),
+            checkpoint: None,
+            cancel: CancellationToken::new(),
+            config: None,
+            on_job_done: None,
+            permission_asker: None,
+        };
+        run_agent(ctx, "look at this".to_string()).await.unwrap();
+
+        let harness = store.harness_root().to_path_buf();
+        let path = stark_store::rollout::find_rollout(&harness, "media-chat").expect("rollout");
+        let lines = stark_store::rollout::read_rollout(&path);
+        let mut media_url: Option<String> = None;
+        for line in &lines {
+            if let RolloutItem::ResponseItem {
+                payload: ResponseItemPayload::Message { role, content, .. },
+                ..
+            } = &line.item
+                && role == "user"
+                && let Value::Array(blocks) = content
+            {
+                for block in blocks {
+                    if block.get("type").and_then(Value::as_str) == Some("image") {
+                        media_url = block.get("url").and_then(Value::as_str).map(str::to_string);
+                    }
+                }
+            }
+        }
+        let media_url = media_url.expect("externalized image part in rollout");
+        let hash = media_url
+            .strip_prefix("media:")
+            .expect("media: ref")
+            .to_string();
+        assert_eq!(hash.len(), 64, "{hash}");
+        assert!(store.blob_is_referenced(&hash).await.unwrap());
+
+        // Reload + hydrate restores the inline data URL.
+        let mut entries =
+            crate::history::load_entries(&lines, &crate::history::Boundary::Latest, None);
+        crate::history::hydrate_entry_images(&store, &mut entries).await;
+        let user_images: Vec<&ImagePart> = entries
+            .iter()
+            .filter_map(|entry| match &entry.kind {
+                crate::history::EntryKind::User { images, .. } => Some(images),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(user_images.len(), 1, "{entries:?}");
+        assert_eq!(user_images[0].url, data_url);
+        assert_eq!(user_images[0].note, "shot");
+    }
+
+    #[tokio::test]
     async fn title_generates_on_first_run_and_compaction_model_overrides() {
         use stark_store::rollout::RolloutItem;
 
@@ -7858,10 +8100,12 @@ return await tools.read({ file_path: "a.txt" })"#;
                 RunInput {
                     id: "syn-1".to_string(),
                     text: "remember this note".to_string(),
+                    images: Vec::new(),
                 },
                 RunInput {
                     id: "syn-2".to_string(),
                     text: "flat note".to_string(),
+                    images: Vec::new(),
                 },
             ]))),
             checkpoint: None,
@@ -7995,6 +8239,7 @@ return await tools.read({ file_path: "a.txt" })"#;
             steering: Arc::new(Mutex::new(VecDeque::from([RunInput {
                 id: "syn-steer".to_string(),
                 text: "steered note".to_string(),
+                images: Vec::new(),
             }]))),
             follow_up: Arc::new(Mutex::new(VecDeque::new())),
             checkpoint: None,
@@ -8098,6 +8343,7 @@ return await tools.read({ file_path: "a.txt" })"#;
             follow_up: Arc::new(Mutex::new(VecDeque::from([RunInput {
                 id: "skill-1".to_string(),
                 text: skill_text.to_string(),
+                images: Vec::new(),
             }]))),
             checkpoint: None,
             cancel: CancellationToken::new(),

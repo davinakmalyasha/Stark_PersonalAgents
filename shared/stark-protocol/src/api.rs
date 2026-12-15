@@ -48,6 +48,16 @@ impl Delivery {
 pub struct RunInput {
     pub id: String,
     pub text: String,
+    #[serde(default)]
+    pub images: Vec<RunImage>,
+}
+
+/// One inline image riding a run input (data URL + display note).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunImage {
+    pub url: String,
+    #[serde(default)]
+    pub note: String,
 }
 
 /// `POST /api/chats/{chat_id}/run` body.

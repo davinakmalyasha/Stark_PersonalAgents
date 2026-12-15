@@ -208,6 +208,77 @@ fn is_internal_followup_text(text: &str) -> bool {
         || trimmed.starts_with("[GROUP RESULT]")
 }
 
+/// Image parts of a rollout user message content array (externalized
+/// `media:{hash}` refs or inline data URLs, optionally with mime).
+fn content_image_parts(content: &Value) -> Vec<ImagePart> {
+    let Value::Array(blocks) = content else {
+        return Vec::new();
+    };
+    blocks
+        .iter()
+        .filter_map(|block| {
+            if block.get("type").and_then(Value::as_str) != Some("image") {
+                return None;
+            }
+            Some(ImagePart {
+                url: block
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                // Label fallback carries the mime so unavailable-media
+                // text matches upstream's no-name form.
+                note: block
+                    .get("note")
+                    .and_then(Value::as_str)
+                    .filter(|note| !note.is_empty())
+                    .or_else(|| block.get("mime").and_then(Value::as_str))
+                    .unwrap_or_default()
+                    .to_string(),
+            })
+        })
+        .collect()
+}
+
+/// Restores inline media for externalized user images (upstream
+/// `SessionBlob.hydrate`): `media:{hash}` urls become data URLs from
+/// the blob store; missing blobs read as `[media unavailable: …]`
+/// text (upstream unavailableFile semantics, name from the part note).
+pub async fn hydrate_entry_images(store: &stark_store::ChatStore, entries: &mut [Entry]) {
+    use base64::Engine;
+    for entry in entries.iter_mut() {
+        let EntryKind::User { images, .. } = &mut entry.kind else {
+            continue;
+        };
+        for image in images.iter_mut() {
+            let Some(hash) = image.url.strip_prefix("media:").map(str::to_string) else {
+                continue;
+            };
+            match store.get_blob(&hash).await {
+                Ok(Some(blob)) => {
+                    image.url = format!(
+                        "data:{};base64,{}",
+                        blob.mime,
+                        base64::engine::general_purpose::STANDARD.encode(&blob.data)
+                    );
+                }
+                _ => {
+                    let label = if image.note.is_empty() {
+                        "media".to_string()
+                    } else {
+                        image.note.clone()
+                    };
+                    image.url = format!(
+                        "data:text/plain;base64,{}",
+                        base64::engine::general_purpose::STANDARD
+                            .encode(format!("[media unavailable: {label}]").as_bytes())
+                    );
+                }
+            }
+        }
+    }
+}
+
 fn content_text(content: &Value) -> String {
     match content {
         Value::String(text) => text.clone(),
@@ -474,7 +545,7 @@ pub fn entries_from_rollout(lines: &[RolloutLine]) -> Vec<Entry> {
                                     time_ms,
                                     kind: EntryKind::User {
                                         text,
-                                        images: Vec::new(),
+                                        images: content_image_parts(content),
                                     },
                                 });
                             }

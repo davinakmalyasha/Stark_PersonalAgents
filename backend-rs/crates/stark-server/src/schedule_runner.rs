@@ -392,6 +392,7 @@ async fn deliver_prompt(
             record.next_run_at.replace([':', '.', '+'], "-")
         ),
         text: prompt_text.to_string(),
+        images: Vec::new(),
     };
     let metadata = json!({
         "schedule_id": record.id,

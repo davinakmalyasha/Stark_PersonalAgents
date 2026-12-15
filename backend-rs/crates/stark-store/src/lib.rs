@@ -32,7 +32,7 @@ mod workspaces;
 pub use agents::{AgentRecord, AgentStore};
 pub use artifacts::ArtifactRecord;
 pub use blob_store::{
-    BlobData, BlobInfo, LIST_DEFAULT_LIMIT, LIST_MAX_LIMIT, MAX_BLOB_BYTES, blob_hash,
+    BlobData, BlobDelete, BlobInfo, LIST_DEFAULT_LIMIT, LIST_MAX_LIMIT, MAX_BLOB_BYTES, blob_hash,
     detect_media_type,
 };
 pub use canvas::CanvasStore;
@@ -2578,8 +2578,54 @@ impl ChatStore {
         blob_store::blob_info(&self.pool, hash).await
     }
 
+    /// Records session->blob references for one message (upstream
+    /// `recordRefs`); idempotent per (session, message, hash).
+    pub async fn record_blob_refs(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        seq: Option<i64>,
+        hashes: &[String],
+    ) -> Result<(), StoreError> {
+        blob_store::record_blob_refs(&self.pool, session_id, message_id, seq, hashes).await
+    }
+
+    /// Whether any session message still references `hash`.
+    pub async fn blob_is_referenced(&self, hash: &str) -> Result<bool, StoreError> {
+        blob_store::blob_is_referenced(&self.pool, hash).await
+    }
+
+    /// Drops every reference owned by `session_id`.
+    pub async fn release_blob_refs_session(&self, session_id: &str) -> Result<(), StoreError> {
+        blob_store::release_blob_refs_session(&self.pool, session_id).await
+    }
+
+    /// Drops references at or after rollout ordinal `seq`.
+    pub async fn release_blob_refs_from(
+        &self,
+        session_id: &str,
+        seq: i64,
+    ) -> Result<(), StoreError> {
+        blob_store::release_blob_refs_from(&self.pool, session_id, seq).await
+    }
+
+    /// Rebuilds a session's references from its rollout file
+    /// (fork/import resync).
+    pub async fn sync_blob_refs_from_rollout(&self, session_id: &str) -> Result<(), StoreError> {
+        blob_store::sync_blob_refs_from_rollout(&self.pool, self.harness_root(), session_id).await
+    }
+
+    /// Deletes `hash` only when unreferenced, atomically (upstream
+    /// `remove` InUseError inside the write transaction).
+    pub async fn delete_blob_if_unreferenced(
+        &self,
+        hash: &str,
+    ) -> Result<blob_store::BlobDelete, StoreError> {
+        blob_store::delete_blob_if_unreferenced(&self.pool, hash).await
+    }
+
     /// Deletes the blob named `hash`; returns whether a row was removed.
-    /// Unconditional: there is no in-use check yet (see `blob_store`).
+    /// Callers gate on `blob_is_referenced` for the in-use refusal.
     pub async fn delete_blob(&self, hash: &str) -> Result<bool, StoreError> {
         blob_store::delete_blob(&self.pool, hash).await
     }

@@ -594,7 +594,7 @@ pub(crate) async fn session_prompt_handler(
     let id = requested_id.unwrap_or_else(next_input_id);
     let mut prompt_payload = json!({"text": text});
     if !files_json.is_empty() {
-        prompt_payload["files"] = json!(files_json);
+        prompt_payload["files"] = json!(files_json.clone());
     }
     if let Some(agents) = &agents {
         prompt_payload["agents"] = agents.clone();
@@ -649,6 +649,24 @@ pub(crate) async fn session_prompt_handler(
         let input = RunInput {
             id: id.clone(),
             text: body.clone(),
+            images: files_json
+                .iter()
+                .filter_map(|file| {
+                    let data = file.get("data").and_then(Value::as_str)?;
+                    let mime = file
+                        .get("mime")
+                        .and_then(Value::as_str)
+                        .unwrap_or("application/octet-stream");
+                    Some(stark_contract::RunImage {
+                        url: format!("data:{mime};base64,{data}"),
+                        note: file
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                    })
+                })
+                .collect(),
         };
         let live = match delivery {
             Delivery::Steer => state.runs.steer(&session_id, input),

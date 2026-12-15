@@ -1718,6 +1718,7 @@ async fn notify_group_origin(
     let input = RunInput {
         id: format!("group:{project_id}:{item_id}:{status}"),
         text: message,
+        images: Vec::new(),
     };
     let outcome = enqueue_follow_up(
         state,

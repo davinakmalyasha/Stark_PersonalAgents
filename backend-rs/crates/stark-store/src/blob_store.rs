@@ -19,12 +19,12 @@
 //!   a fallback. A repeated put therefore dedups the row as well as the
 //!   bytes: it returns the existing row with `deduplicated: true` and the
 //!   first writer's mime/`created_at` win.
-//! - `delete_blob` is unconditional. Upstream `remove` refuses with
-//!   `InUseError` while a `blob_ref` row links the blob to a session;
-//!   Stark has no ref table yet, so callers that own message attachments
-//!   must not delete blobs a message still references (the GET-media
-//!   route surface likewise serves any stored hash here, where upstream
-//!   `SessionBlob.read` only serves referenced blobs).
+//! - `blob_ref` rows link blobs to session messages (recorded when
+//!   user images externalize, rebuilt on fork/import by rollout scan,
+//!   released on session delete/revert). The media content route
+//!   serves only referenced blobs and blob delete refuses while
+//!   referenced (upstream `SessionBlob.read` / `InUseError` parity at
+//!   the handler layer); `delete_blob` itself stays unconditional.
 //! - Listing uses `limit`/`offset` instead of upstream's opaque
 //!   base64-JSON cursor (`ListCursor` in `packages/schema/src/
 //!   blob-store.ts`, carrying its filter plus a time/id anchor and
@@ -163,6 +163,28 @@ pub(crate) async fn ensure_schema(pool: &SqlitePool) -> Result<(), StoreError> {
     )
     .execute(pool)
     .await?;
+    // Session media references (upstream `blob_ref`): which session
+    // messages name each blob, for release-on-delete/revert and for
+    // gating the media content route to referenced blobs only.
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS blob_ref (
+            session_id TEXT NOT NULL,
+            message_id TEXT NOT NULL,
+            blob_hash TEXT NOT NULL,
+            seq INTEGER,
+            PRIMARY KEY (session_id, message_id, blob_hash)
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_blob_ref_hash ON blob_ref(blob_hash)")
+        .execute(pool)
+        .await?;
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_blob_ref_session_seq ON blob_ref(session_id, seq)")
+        .execute(pool)
+        .await?;
     // Name/metadata columns for pre-existing tables (duplicate-column
     // errors are the already-migrated signal).
     let _ = sqlx::query("ALTER TABLE media_blob ADD COLUMN name TEXT")
@@ -302,9 +324,131 @@ pub(crate) async fn blob_info(
     Ok(row.as_ref().map(info_from_row))
 }
 
+/// Records that `session_id`'s `message_id` references each hash
+/// (upstream `recordRefs`). Idempotent per (session, message, hash).
+pub(crate) async fn record_blob_refs(
+    pool: &SqlitePool,
+    session_id: &str,
+    message_id: &str,
+    seq: Option<i64>,
+    hashes: &[String],
+) -> Result<(), StoreError> {
+    if hashes.is_empty() {
+        return Ok(());
+    }
+    ensure_schema(pool).await?;
+    for hash in hashes {
+        sqlx::query(
+            "INSERT OR IGNORE INTO blob_ref (session_id, message_id, blob_hash, seq) VALUES (?, ?, ?, ?)",
+        )
+        .bind(session_id)
+        .bind(message_id)
+        .bind(hash)
+        .bind(seq)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Whether any session message still references `hash` (upstream
+/// `referenced` exists-check gating media reads and blob deletes).
+pub(crate) async fn blob_is_referenced(pool: &SqlitePool, hash: &str) -> Result<bool, StoreError> {
+    validate_hash(hash)?;
+    ensure_schema(pool).await?;
+    let row = sqlx::query("SELECT 1 AS found FROM blob_ref WHERE blob_hash = ? LIMIT 1")
+        .bind(hash)
+        .fetch_optional(pool)
+        .await?;
+    Ok(row.is_some())
+}
+
+/// Drops every reference owned by `session_id` (session delete).
+pub(crate) async fn release_blob_refs_session(
+    pool: &SqlitePool,
+    session_id: &str,
+) -> Result<(), StoreError> {
+    ensure_schema(pool).await?;
+    sqlx::query("DELETE FROM blob_ref WHERE session_id = ?")
+        .bind(session_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Drops references at or after rollout ordinal `seq` (revert).
+pub(crate) async fn release_blob_refs_from(
+    pool: &SqlitePool,
+    session_id: &str,
+    seq: i64,
+) -> Result<(), StoreError> {
+    ensure_schema(pool).await?;
+    sqlx::query("DELETE FROM blob_ref WHERE session_id = ? AND seq IS NOT NULL AND seq >= ?")
+        .bind(session_id)
+        .bind(seq)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Rebuilds `session_id`'s references from its rollout file
+/// (fork/import resync): scans user message image parts naming
+/// `media:{hash}` refs and records them under their message ids.
+pub(crate) async fn sync_blob_refs_from_rollout(
+    pool: &SqlitePool,
+    harness_root: &std::path::Path,
+    session_id: &str,
+) -> Result<(), StoreError> {
+    ensure_schema(pool).await?;
+    sqlx::query("DELETE FROM blob_ref WHERE session_id = ?")
+        .bind(session_id)
+        .execute(pool)
+        .await?;
+    let Some(path) = crate::rollout::find_rollout(harness_root, session_id) else {
+        return Ok(());
+    };
+    let lines = crate::rollout::read_rollout(&path);
+    for (index, line) in lines.iter().enumerate() {
+        let ordinal = line.ordinal.unwrap_or(index as u64 + 1) as i64;
+        let crate::rollout::RolloutItem::ResponseItem { payload, .. } = &line.item else {
+            continue;
+        };
+        let crate::rollout::ResponseItemPayload::Message {
+            id, role, content, ..
+        } = payload
+        else {
+            continue;
+        };
+        if role != "user" {
+            continue;
+        }
+        let mut hashes: Vec<String> = Vec::new();
+        if let serde_json::Value::Array(blocks) = content {
+            for block in blocks {
+                if block.get("type").and_then(serde_json::Value::as_str) != Some("image") {
+                    continue;
+                }
+                if let Some(hash) = block
+                    .get("url")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|url| url.strip_prefix("media:"))
+                {
+                    hashes.push(hash.to_string());
+                }
+            }
+        }
+        if hashes.is_empty() {
+            continue;
+        }
+        let message_id = id.clone().unwrap_or_else(|| format!("m{ordinal}"));
+        record_blob_refs(pool, session_id, &message_id, Some(ordinal), &hashes).await?;
+    }
+    Ok(())
+}
+
 /// Deletes the blob named `hash`. Returns whether a row was removed.
-/// Unconditional — there is no upstream-style in-use check (see module
-/// docs).
+/// Callers gate on [`blob_is_referenced`] for the upstream in-use
+/// refusal (see module docs).
 pub(crate) async fn delete_blob(pool: &SqlitePool, hash: &str) -> Result<bool, StoreError> {
     validate_hash(hash)?;
     ensure_schema(pool).await?;
@@ -313,6 +457,44 @@ pub(crate) async fn delete_blob(pool: &SqlitePool, hash: &str) -> Result<bool, S
         .execute(pool)
         .await?;
     Ok(removed.rows_affected() > 0)
+}
+
+/// Outcome of [`delete_blob_if_unreferenced`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlobDelete {
+    Deleted,
+    NotFound,
+    Referenced,
+}
+
+/// Deletes `hash` only when no `blob_ref` row references it,
+/// atomically in one immediate transaction (upstream `remove`
+/// InUseError check inside the write transaction).
+pub(crate) async fn delete_blob_if_unreferenced(
+    pool: &SqlitePool,
+    hash: &str,
+) -> Result<BlobDelete, StoreError> {
+    validate_hash(hash)?;
+    ensure_schema(pool).await?;
+    let mut tx = crate::begin_immediate(pool).await?;
+    let referenced = sqlx::query("SELECT 1 AS found FROM blob_ref WHERE blob_hash = ? LIMIT 1")
+        .bind(hash)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if referenced.is_some() {
+        tx.rollback().await?;
+        return Ok(BlobDelete::Referenced);
+    }
+    let removed = sqlx::query("DELETE FROM media_blob WHERE hash = ?")
+        .bind(hash)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(if removed.rows_affected() > 0 {
+        BlobDelete::Deleted
+    } else {
+        BlobDelete::NotFound
+    })
 }
 
 /// Newest-first page of blobs, optionally filtered to a literal

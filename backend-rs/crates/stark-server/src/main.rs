@@ -2303,6 +2303,7 @@ async fn canvas_loop(state: ServerState, shutdown: CancellationToken) {
             let input = RunInput {
                 id: format!("wake-{id}"),
                 text,
+                images: Vec::new(),
             };
             let outcome = enqueue_follow_up(
                 &state,
@@ -2849,6 +2850,7 @@ Attached files:
                     let input = RunInput {
                         id: input_id,
                         text: prompt,
+                        images: Vec::new(),
                     };
                     match delivery {
                         Delivery::Steer => {
@@ -3283,6 +3285,7 @@ async fn deliver_code_mode_notice(state: &ServerState, job_id: &str, chat_id: &s
     let input = RunInput {
         id: stark_tools::code_mode_notice_id(job_id),
         text: message.to_string(),
+        images: Vec::new(),
     };
     let outcome = enqueue_follow_up(
         state,
@@ -3396,6 +3399,7 @@ async fn spawn_follow_up_run(
     let input = RunInput {
         id: next_input_id(),
         text: message,
+        images: Vec::new(),
     };
     enqueue_follow_up(&state, &target, input, "notice", Delivery::Queue, json!({})).await
 }
@@ -3494,7 +3498,14 @@ fn spawn_follow_up_run_input(
         file_access: follow_access,
         model: target.model.clone(),
         temperature: target.temperature,
-        images: Vec::new(),
+        images: input
+            .images
+            .iter()
+            .map(|image| ImagePart {
+                url: image.url.clone(),
+                note: image.note.clone(),
+            })
+            .collect(),
         provider: state.provider_for(&target.effective),
         store: state.store.clone(),
         questions: state.questions.clone(),
@@ -7265,6 +7276,7 @@ async fn session_remove_handler(
         state.permissions.reject_session(id).await;
         state.forms.cancel_session(id).await;
         let _ = state.store.delete_chat(id).await;
+        let _ = state.store.release_blob_refs_session(id).await;
         let _ = state.store.remove_session_search(id).await;
         state.runs.forget(id);
         push_watcher::push_on_deleted(&state, id).await;
@@ -7337,6 +7349,7 @@ async fn session_fork_handler(
             }
             if let Some(id) = info_row.get("id").and_then(Value::as_str) {
                 stark_core::plugins::admit_fork_notice(&state.store, id).await;
+                let _ = state.store.sync_blob_refs_from_rollout(id).await;
             }
             Json(json!({
                 "data": session_info(&state.harness_root, &info_row, None, &active_provider)
@@ -7358,6 +7371,37 @@ async fn session_wait_handler(
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     StatusCode::NO_CONTENT.into_response()
+}
+
+/// Client-facing user files from rollout image parts (upstream
+/// `describe`): blob refs expose `{mime, uri, source}` without
+/// bytes; inline data URLs expose `{mime, data, source}`.
+fn rollout_user_files(content: &Value) -> Vec<Value> {
+    let Value::Array(blocks) = content else {
+        return Vec::new();
+    };
+    blocks
+        .iter()
+        .filter_map(|block| {
+            if block.get("type").and_then(Value::as_str) != Some("image") {
+                return None;
+            }
+            let url = block.get("url").and_then(Value::as_str).unwrap_or_default();
+            let mime = block
+                .get("mime")
+                .and_then(Value::as_str)
+                .unwrap_or("application/octet-stream");
+            if let Some(rest) = url.strip_prefix("data:") {
+                let data = rest
+                    .split_once(',')
+                    .map(|(_, data)| data)
+                    .unwrap_or_default();
+                Some(json!({"mime": mime, "data": data, "source": {"type": "inline"}}))
+            } else {
+                Some(json!({"mime": mime, "uri": url, "source": {"type": "inline"}}))
+            }
+        })
+        .collect()
 }
 
 fn rollout_content_text(content: &Value) -> String {
@@ -7452,7 +7496,7 @@ fn map_rollout_messages_from_lines(
                         let mut message = base;
                         message["type"] = json!("user");
                         message["text"] = json!(rollout_content_text(content));
-                        message["files"] = json!([]);
+                        message["files"] = json!(rollout_user_files(content));
                         messages.push(message);
                         last_assistant = None;
                     }
@@ -8349,6 +8393,7 @@ async fn session_generate_handler(
         &stark_core::history::Boundary::Model(boundary_model),
         epoch,
     );
+    stark_core::history::hydrate_entry_images(&state.store, &mut entries).await;
     let unsettled_tail = matches!(
         entries.last().map(|entry| &entry.kind),
         Some(stark_core::history::EntryKind::Assistant {
@@ -9160,6 +9205,7 @@ async fn session_import_handler(
         }
     }
     drop(writer);
+    let _ = state.store.sync_blob_refs_from_rollout(&session_id).await;
     if stark_config::flags::enabled("sqlite_fts") {
         let _ = state.store.index_session(&session_id).await;
     }
@@ -9187,9 +9233,9 @@ async fn session_import_handler(
 // hash (upstream ids are random `blob_…` rows sharing one file per
 // hash; Stark collapses to one row per hash), image/video dimensions
 // and durations are not probed, list cursors are offsets carrying no
-// filter (upstream anchors carry filter+direction), delete has no
-// in-use check yet (no blob_ref table), and the media route serves any
-// stored hash (upstream serves only referenced blobs).
+// filter (upstream anchors carry filter+direction). Media routes and
+// delete are reference-gated via blob_ref (recorded at user-message
+// externalization, synced on fork/import, released on delete/revert).
 
 fn blob_info_json(info: &stark_store::BlobInfo) -> Value {
     let ty = if info.mime.starts_with("image/") {
@@ -9503,12 +9549,42 @@ async fn blob_content_handler(
     blob_content_response(&state, &blob_id, &headers).await
 }
 
+fn media_not_found(hash: &str) -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({
+            "_tag": "FileNotFoundError",
+            "path": format!("/api/experimental/media/{hash}"),
+            "message": format!("Media blob not found: {hash}"),
+        })),
+    )
+        .into_response()
+}
+
 async fn media_get_handler(
     State(state): State<ServerState>,
     Path(hash): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    blob_content_response(&state, &hash, &headers).await
+    // Upstream media.get serves only blobs a message still references.
+    match state.store.blob_is_referenced(&hash).await {
+        Ok(true) => match state.store.blob_info(&hash).await {
+            Ok(Some(_)) => blob_content_response(&state, &hash, &headers).await,
+            Ok(None) => media_not_found(&hash),
+            Err(error) => blob_http_error(error),
+        },
+        Ok(false) => media_not_found(&hash),
+        Err(stark_store::StoreError::Invalid(_)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "_tag": "InvalidRequestError",
+                "message": format!("Invalid media hash: {hash}"),
+                "field": "hash",
+            })),
+        )
+            .into_response(),
+        Err(error) => blob_http_error(error),
+    }
 }
 
 async fn blob_update_handler(
@@ -9550,9 +9626,22 @@ async fn blob_remove_handler(
     State(state): State<ServerState>,
     Path(blob_id): Path<String>,
 ) -> Response {
-    match state.store.delete_blob(&blob_id).await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => not_found(format!("blob not found: {blob_id}")).into_response(),
+    // Upstream remove refuses while a blob_ref links the blob to a
+    // session (ConflictError), checked atomically with the delete.
+    match state.store.delete_blob_if_unreferenced(&blob_id).await {
+        Ok(stark_store::BlobDelete::Deleted) => StatusCode::NO_CONTENT.into_response(),
+        Ok(stark_store::BlobDelete::NotFound) => {
+            not_found(format!("blob not found: {blob_id}")).into_response()
+        }
+        Ok(stark_store::BlobDelete::Referenced) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "_tag": "ConflictError",
+                "message": format!("Blob {blob_id} is still referenced by a session"),
+                "resource": blob_id,
+            })),
+        )
+            .into_response(),
         Err(error) => blob_http_error(error),
     }
 }
@@ -10366,6 +10455,7 @@ async fn session_command_handler(
                 let input = RunInput {
                     id: next_input_id(),
                     text: text.clone(),
+                    images: Vec::new(),
                 };
                 let delivery = if request.get("delivery").and_then(Value::as_str) == Some("queue") {
                     Delivery::Queue
@@ -10711,6 +10801,7 @@ async fn session_skill_handler(
                 let input = RunInput {
                     id: wake_id,
                     text: content.clone(),
+                    images: Vec::new(),
                 };
                 if state.runs.follow_up(&session_id, input.clone()) {
                     state.runs.emit(
@@ -10782,6 +10873,7 @@ async fn session_synthetic_handler(
             .map(str::to_string)
             .unwrap_or_else(next_input_id),
         text: text.to_string(),
+        images: Vec::new(),
     };
     let outcome = enqueue_follow_up(
         &state,
@@ -11020,6 +11112,7 @@ async fn session_shell_handler(
                 RunInput {
                     id: format!("shell-{notify_id}"),
                     text: rendered,
+                    images: Vec::new(),
                 },
                 "notice",
                 Delivery::Queue,
@@ -11270,6 +11363,7 @@ async fn agent_message_handler(
             RunInput {
                 id: id.clone(),
                 text: body.clone(),
+                images: Vec::new(),
             },
         );
         if steered && !id.is_empty() {
@@ -16065,6 +16159,7 @@ async fn group_message_handler(
             RunInput {
                 id: format!("group-live-{seq}-{chat_id}"),
                 text: format!("[Group message from owner → {}]\n{body}", to.join(", ")),
+                images: Vec::new(),
             },
         );
     }
@@ -17044,6 +17139,7 @@ async fn fork_chat_handler(
         .and_then(Value::as_str)
     {
         stark_core::plugins::admit_fork_notice(&state.store, id).await;
+        let _ = state.store.sync_blob_refs_from_rollout(id).await;
     }
     Ok(Json(chat))
 }
@@ -17246,6 +17342,7 @@ async fn admit_chat_input(
         let input = RunInput {
             id: id.clone(),
             text: text.to_string(),
+            images: Vec::new(),
         };
         let live = match delivery {
             Delivery::Steer => state.runs.steer(chat_id, input),
@@ -22164,6 +22261,116 @@ mod tests {
             .unwrap();
         let value: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(value["_tag"], "LocationNotFoundError");
+    }
+
+    #[tokio::test]
+    async fn media_route_and_blob_delete_gate_on_references() {
+        use axum::http::HeaderMap;
+        use stark_store::rollout::{ResponseItemPayload, RolloutItem};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
+        let info = state
+            .store
+            .put_blob(b"hello-media", Some("image/png"))
+            .await
+            .unwrap();
+        let hash = info.hash.clone();
+
+        // Unreferenced: media route answers tagged FileNotFoundError.
+        let denied =
+            media_get_handler(State(state.clone()), Path(hash.clone()), HeaderMap::new()).await;
+        assert_eq!(denied.status(), StatusCode::NOT_FOUND);
+        let body = axum::body::to_bytes(denied.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["_tag"], "FileNotFoundError");
+        assert_eq!(value["path"], format!("/api/experimental/media/{hash}"));
+
+        // Referenced: served; delete conflicts while referenced.
+        state
+            .store
+            .record_blob_refs("ses-x", "m1", Some(1), std::slice::from_ref(&hash))
+            .await
+            .unwrap();
+        let served =
+            media_get_handler(State(state.clone()), Path(hash.clone()), HeaderMap::new()).await;
+        assert_eq!(served.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(served.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(&bytes[..], b"hello-media");
+        let conflict = blob_remove_handler(State(state.clone()), Path(hash.clone())).await;
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(conflict.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["_tag"], "ConflictError");
+        assert_eq!(value["resource"], hash);
+
+        // After release, delete succeeds.
+        state
+            .store
+            .release_blob_refs_session("ses-x")
+            .await
+            .unwrap();
+        let removed = blob_remove_handler(State(state.clone()), Path(hash.clone())).await;
+        assert_eq!(removed.status(), StatusCode::NO_CONTENT);
+
+        // Rollout sync rebuilds refs (fork/import path).
+        let row = state
+            .store
+            .create_chat(
+                "ws-harness",
+                dir.path().to_string_lossy().as_ref(),
+                "Sync",
+                "mock",
+            )
+            .await
+            .unwrap();
+        let chat_id = row["id"].as_str().unwrap().to_string();
+        let second = state
+            .store
+            .put_blob(b"second-media", Some("image/png"))
+            .await
+            .unwrap();
+        {
+            let mut writer = stark_store::rollout::RolloutWriter::open(
+                dir.path(),
+                &chat_id,
+                "ws-harness",
+                dir.path(),
+                "mock",
+            )
+            .await
+            .unwrap();
+            writer
+                .append(RolloutItem::ResponseItem {
+                    payload: ResponseItemPayload::Message {
+                        id: None,
+                        role: "user".to_string(),
+                        content: json!([
+                            {"type": "text", "text": "see"},
+                            {"type": "image", "url": format!("media:{}", second.hash), "mime": "image/png", "note": ""},
+                        ]),
+                        provider: None,
+                        model: None,
+                        stop_reason: None,
+                    },
+                    metadata: None,
+                })
+                .await
+                .unwrap();
+        }
+        assert!(!state.store.blob_is_referenced(&second.hash).await.unwrap());
+        state
+            .store
+            .sync_blob_refs_from_rollout(&chat_id)
+            .await
+            .unwrap();
+        assert!(state.store.blob_is_referenced(&second.hash).await.unwrap());
     }
 
     #[test]

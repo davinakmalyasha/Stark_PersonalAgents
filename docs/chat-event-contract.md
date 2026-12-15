@@ -1439,6 +1439,25 @@ upstream on config change — Stark emits none of them yet (the
 watcher emitting only `config.updated` matches upstream's
 reload; the domain projections are a separate gap).
 
+## Media blobs
+
+User images externalize at record time when the `media_blob`
+flag is on (upstream `SessionBlob.externalize`): inline data
+URLs become `media:{sha256}` refs in the rollout (text/plain
+and directory mimes stay inline), with `blob_ref` rows linking
+session/message/ordinal to the hash. Loads hydrate refs back to
+inline data for the model (missing blobs read as
+`[media unavailable: …]` text); message projection describes
+files without bytes (`{mime, uri, source}` for refs, `{mime,
+data, source}` inline). The media content route serves only
+referenced blobs (tagged `FileNotFoundError` 404 otherwise) and
+blob delete refuses while referenced (tagged `ConflictError`
+409); refs release on session delete and revert, and rebuild
+from the rollout on fork/import. Divergences: blob ids are the
+hash (no per-blob row id), hydration has no byte cache, and
+tool-result media externalizes only through the user-message
+image path (Stark tool outcomes are text-only).
+
 ## Plugin routes
 
 `GET /api/plugin` lists Stark's compiled builtin plugins

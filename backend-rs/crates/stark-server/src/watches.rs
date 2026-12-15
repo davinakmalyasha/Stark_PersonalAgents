@@ -476,6 +476,7 @@ async fn wake_session(state: &ServerState, session_id: &str, events: &[Value]) -
         RunInput {
             id: message_id,
             text,
+            images: Vec::new(),
         },
         "synthetic",
         Delivery::Steer,
@@ -1228,6 +1229,7 @@ pub async fn after_shell_completed(
                                 "OpenCode Console didn't watch a pull request or push from this session, so its updates won't wake the session: {}",
                                 outcome.content
                             ),
+                            images: Vec::new(),
                         },
                         "synthetic",
                         Delivery::Steer,

@@ -517,6 +517,21 @@ pub async fn commit_revert(state: &ServerState, chat_id: &str) -> Result<(), Rev
         .map_err(|error| RevertError::Invalid(error.to_string()))?;
     if let Some(since) = &since {
         let _ = state.store.delete_queued_inbox_since(chat_id, since).await;
+        // Release blob refs at/after the boundary (upstream
+        // releaseFrom). Staged boundary ids are DB stub ids, so the
+        // ordinal resolves by the boundary row's timestamp: first
+        // rollout line at/after it.
+        if let Some(path) = stark_store::rollout::find_rollout(&state.harness_root, chat_id) {
+            let lines = stark_store::rollout::read_rollout(&path);
+            if let Some((index, _)) = lines
+                .iter()
+                .enumerate()
+                .find(|(_, line)| line.timestamp.as_str() >= since.as_str())
+            {
+                let ordinal = lines[index].ordinal.unwrap_or(index as u64 + 1) as i64;
+                let _ = state.store.release_blob_refs_from(chat_id, ordinal).await;
+            }
+        }
     }
     let workspace = workspace_of_chat(state, chat_id).await;
     Checkpoint::staging_clear(&workspace, chat_id);

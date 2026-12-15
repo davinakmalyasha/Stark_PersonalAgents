@@ -43,12 +43,26 @@ pub async fn record(
     ordinal
 }
 
+/// Records a user message; with images the content becomes a part
+/// array (`text` + pre-built `image` parts, already externalized
+/// by the caller when the media_blob flag is on).
 pub async fn record_user(
     store: &stark_store::ChatStore,
     writer: &mut RolloutWriter,
     chat_id: &str,
     content: &str,
+    image_parts: &[Value],
 ) -> u64 {
+    let content = if image_parts.is_empty() {
+        Value::String(content.to_string())
+    } else {
+        let mut parts: Vec<Value> = Vec::new();
+        if !content.is_empty() {
+            parts.push(json!({"type": "text", "text": content}));
+        }
+        parts.extend(image_parts.iter().cloned());
+        Value::Array(parts)
+    };
     record(
         store,
         writer,
@@ -57,7 +71,7 @@ pub async fn record_user(
             payload: ResponseItemPayload::Message {
                 id: None,
                 role: "user".to_string(),
-                content: Value::String(content.to_string()),
+                content,
                 provider: None,
                 model: None,
                 stop_reason: None,

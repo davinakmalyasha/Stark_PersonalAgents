@@ -1352,7 +1352,8 @@ async fn load_prepared(
         id: model_id.to_string(),
         variant: None,
     };
-    let entries = load_entries(&lines, &crate::history::Boundary::Model(model), epoch);
+    let mut entries = load_entries(&lines, &crate::history::Boundary::Model(model), epoch);
+    crate::history::hydrate_entry_images(store, &mut entries).await;
     prepare(
         store,
         chat_id,

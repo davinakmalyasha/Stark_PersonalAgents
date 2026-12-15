@@ -66,6 +66,12 @@ pub struct ForkOk {
 pub struct QueueItem {
     pub kind: String,
     pub text: String,
+    /// Server inbox id (the client-minted id the admission carries);
+    /// empty for demo rows. The canonical inbox mirrors these ids so a
+    /// pending prompt keeps its row when delivered as a user message.
+    pub id: String,
+    /// Wire delivery (`steer` | `queue`); empty when unknown.
+    pub delivery: String,
 }
 
 /// Per-thread queue poll and the composer's steer request.
@@ -565,6 +571,8 @@ pub fn start_queue_send_with_delivery(
     thread.queue.items.push(QueueItem {
         kind: queued_kind.to_string(),
         text: prompt.clone(),
+        id: id.clone(),
+        delivery: delivery.to_string(),
     });
     let delivery_owned = delivery.to_string();
     #[cfg(not(target_arch = "wasm32"))]
@@ -756,6 +764,12 @@ fn parse_queue(value: &serde_json::Value) -> Vec<QueueItem> {
                     Some(QueueItem {
                         kind: kind.to_string(),
                         text,
+                        id: item
+                            .get("id")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        delivery: delivery.to_string(),
                     })
                 })
                 .collect()
@@ -1702,6 +1716,8 @@ mod tests {
         thread.queue.items.push(QueueItem {
             kind: "steering".to_string(),
             text: "go on".to_string(),
+            id: String::new(),
+            delivery: "steer".to_string(),
         });
         assert!(queue_panel(&thread).is_some());
     }

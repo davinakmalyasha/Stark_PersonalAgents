@@ -2655,6 +2655,7 @@ pub fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
     changed |= crate::rune_transcript::poll_drill_live(&mut s.transcript);
     changed |= crate::rune_transcript::poll_child_runs(&mut s.transcript);
     changed |= crate::rune_transcript::poll_shell_follow(&mut s.transcript);
+    crate::rune_transcript::sync_canonical_inbox(&mut s.transcript);
     // Ensure child card threads for open drills so the drill composer and
     // live rows have a thread to bind to, even when the child is not a tab.
     // opencode-rune keeps subagents as background sessions; Stark keeps the
@@ -2731,6 +2732,7 @@ pub fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
             changed |= crate::rune_transcript::poll_drill_live(thread);
             changed |= crate::rune_transcript::poll_child_runs(thread);
             changed |= crate::rune_transcript::poll_shell_follow(thread);
+            crate::rune_transcript::sync_canonical_inbox(thread);
             let live = thread.live;
             if let Some(card) = s.canvas.cards.iter_mut().find(|c| c.id == *id) {
                 if card.running != live {
@@ -4106,14 +4108,20 @@ fn apply_queue(s: &mut ShellState) {
         crate::session_history::QueueItem {
             kind: "steering".to_string(),
             text: "Keep the redirect on refresh.".to_string(),
+            id: String::new(),
+            delivery: "steer".to_string(),
         },
         crate::session_history::QueueItem {
             kind: "steering".to_string(),
             text: "Add the migration checkpoint next.".to_string(),
+            id: String::new(),
+            delivery: "steer".to_string(),
         },
         crate::session_history::QueueItem {
             kind: "follow_up".to_string(),
             text: "Run the auth tests.".to_string(),
+            id: String::new(),
+            delivery: "queue".to_string(),
         },
     ];
 }

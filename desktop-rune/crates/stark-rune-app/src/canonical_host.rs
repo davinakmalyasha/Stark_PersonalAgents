@@ -140,6 +140,7 @@ fn thread_mut_by_chat_id<'a>(
 /// upstream plugins use for `session.message.footer` slots.
 fn artifacts_footer<S>(
     host: &S,
+    p: &session_view::palette::Pal,
     which: crate::rune_transcript::Thread,
     thread: &RuneTranscriptState,
     message_id: &str,
@@ -147,23 +148,73 @@ fn artifacts_footer<S>(
 where
     S: crate::rune_transcript::TranscriptHost + 'static,
 {
-    let Some(row) = thread.rows.iter().find(|r| r.key == message_id) else {
+    let Some((index, row)) = thread
+        .rows
+        .iter()
+        .enumerate()
+        .find(|(_, r)| r.key == message_id)
+    else {
         return Vec::new();
     };
+    let mut footer: Vec<rune::El> = Vec::new();
     let artifacts = row
         .accum
         .as_ref()
         .and_then(|acc| acc.artifacts.as_ref())
         .and_then(crate::chats::RunArtifacts::from_json)
         .or_else(|| row.artifacts.clone());
-    match artifacts {
-        Some(art) if !art.is_empty() => {
-            vec![crate::rune_transcript::artifact_panel::<S>(
-                host, which, &row.key, &art,
-            )]
-        }
-        _ => Vec::new(),
+    if let Some(art) = artifacts.filter(|art| !art.is_empty()) {
+        footer.push(crate::rune_transcript::artifact_panel::<S>(
+            host, which, &row.key, &art,
+        ));
     }
+    // Error rows keep Stark's one-tap retry (replay the last prompt)
+    // through the same footer hook — canonical error cards have no retry.
+    if row.role == "error" {
+        if let Some(prompt) = thread.rows[..index]
+            .iter()
+            .rev()
+            .find(|r| r.role == "user")
+            .map(|r| {
+                let text = if !r.body.trim().is_empty() {
+                    r.body.clone()
+                } else {
+                    r.raw_body.clone()
+                };
+                text
+            })
+            .filter(|text| !text.trim().is_empty())
+        {
+            let retry_key = row.key.clone();
+            footer.push(
+                rune::row()
+                    .key(format!("{retry_key}-retry"))
+                    .role("button")
+                    .focusable(true)
+                    .label("Retry")
+                    .items_center()
+                    .gap(6.0)
+                    .px(12.0)
+                    .py(6.0)
+                    .radius(999.0)
+                    .fill(p.layer1)
+                    .hover(p.hover)
+                    .press(p.pressed)
+                    .on_press(move |s: &mut S, _tx: &mut Tx| {
+                        crate::rune_transcript::stage_send_prompt(
+                            s.thread_mut(which),
+                            prompt.clone(),
+                        );
+                    })
+                    .child(
+                        rune::text("Retry")
+                            .font(rune::TextStyle::new(11.5, 600.0))
+                            .color(p.text),
+                    ),
+            );
+        }
+    }
+    footer
 }
 
 fn artifacts_version(thread: &RuneTranscriptState) -> u64 {
@@ -325,6 +376,22 @@ impl SvTimelineHost for RuneTranscriptState {
             .map(|m| m.name.clone())
             .unwrap_or_else(|| model.display())
     }
+    fn tool_row_action(
+        &self,
+        p: &session_view::palette::Pal,
+        _session: &str,
+        call: &session_view::tools::Call<'_>,
+    ) -> Option<rune::El> {
+        tool_row_action_for::<RuneTranscriptState>(p, call, None)
+    }
+    fn code_links(
+        &self,
+        _session: &str,
+        _body: &str,
+        _live: bool,
+    ) -> Option<std::rc::Rc<std::collections::HashMap<String, Option<String>>>> {
+        None // standalone host has no session directory to resolve against
+    }
     fn shell_output(&self, shell: &str) -> Option<&str> {
         self.shell_follow.get(shell).map(|f| f.output.as_str())
     }
@@ -358,11 +425,12 @@ impl SvTimelineHost for RuneTranscriptState {
     }
     fn message_footer(
         &self,
-        _p: &session_view::palette::Pal,
+        p: &session_view::palette::Pal,
         info: &session_view::timeline::MessageFooterInfo<'_>,
     ) -> Vec<rune::El> {
         artifacts_footer::<RuneTranscriptState>(
             self,
+            p,
             crate::rune_transcript::Thread::Main,
             self,
             info.message_id,
@@ -370,6 +438,11 @@ impl SvTimelineHost for RuneTranscriptState {
     }
     fn message_footer_version(&self) -> u64 {
         artifacts_version(self)
+    }
+    fn inbox_for(&self, session: &str) -> Option<&opencode_kit::model::Inbox> {
+        (session == self.chat_id.as_str())
+            .then_some(self.canonical_inbox.as_ref())
+            .flatten()
     }
     session_view::delegate_view_state!(canonical_view);
 }
@@ -559,6 +632,85 @@ impl SvTimelineHost for ShellState {
             .map(|m| m.name.clone())
             .unwrap_or_else(|| model.display())
     }
+    fn tool_row_action(
+        &self,
+        p: &session_view::palette::Pal,
+        session: &str,
+        call: &session_view::tools::Call<'_>,
+    ) -> Option<rune::El> {
+        tool_row_action_for::<ShellState>(p, call, self.session_directory(session))
+    }
+    fn code_links(
+        &self,
+        session: &str,
+        body: &str,
+        live: bool,
+    ) -> Option<std::rc::Rc<std::collections::HashMap<String, Option<String>>>> {
+        code_links_for(self.session_directory(session), body, live)
+    }
+    fn find_row_version(&self, row_key: &str) -> u64 {
+        if !self.find.open {
+            return 0;
+        }
+        let Some(id) = row_key.strip_prefix("u-") else {
+            return 0;
+        };
+        let hits = self.find.matches.iter().filter(|m| m.key == id).count();
+        if hits == 0 {
+            return 0;
+        }
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for b in self.find.matches_query.bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h = h.wrapping_add(hits as u64 * 131);
+        if let Some(active) = self.find.matches.get(
+            self.find
+                .active
+                .min(self.find.matches.len().saturating_sub(1)),
+        ) {
+            if active.key == id {
+                h = h.wrapping_add(999_983);
+            }
+        }
+        h
+    }
+    fn find_text_highlights(
+        &self,
+        p: &session_view::palette::Pal,
+        row_key: &str,
+    ) -> Vec<rune::TextHighlight> {
+        if !self.find.open {
+            return Vec::new();
+        }
+        let Some(id) = row_key.strip_prefix("u-") else {
+            return Vec::new();
+        };
+        let query = self.find.query.text.trim().to_lowercase();
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let thread = self.canvas.sheet_thread().unwrap_or(&self.transcript);
+        let Some(row) = thread.rows.iter().find(|r| r.key == id) else {
+            return Vec::new();
+        };
+        let active = (!self.find.matches.is_empty()).then(|| {
+            self.find
+                .matches
+                .get(self.find.active.min(self.find.matches.len() - 1))
+        });
+        let lower = row.body.to_lowercase();
+        lower
+            .match_indices(query.as_str())
+            .enumerate()
+            .map(|(i, (at, _))| {
+                let is_active =
+                    active.is_some_and(|m| m.is_some_and(|m| m.key == id && m.occurrence == i));
+                opencode_ui::style::text_mark(p, at..at + query.len(), i, is_active)
+            })
+            .collect()
+    }
     fn shell_output(&self, shell: &str) -> Option<&str> {
         if let Some(out) = self.transcript.shell_follow.get(shell) {
             return Some(out.output.as_str());
@@ -605,12 +757,12 @@ impl SvTimelineHost for ShellState {
     }
     fn message_footer(
         &self,
-        _p: &session_view::palette::Pal,
+        p: &session_view::palette::Pal,
         info: &session_view::timeline::MessageFooterInfo<'_>,
     ) -> Vec<rune::El> {
         match self.shell_thread_and_which(info.session_id) {
             Some((thread, which)) => {
-                artifacts_footer::<ShellState>(self, which, thread, info.message_id)
+                artifacts_footer::<ShellState>(self, p, which, thread, info.message_id)
             }
             None => Vec::new(),
         }
@@ -621,6 +773,10 @@ impl SvTimelineHost for ShellState {
             version = version.wrapping_add(artifacts_version(thread));
         }
         version
+    }
+    fn inbox_for(&self, session: &str) -> Option<&opencode_kit::model::Inbox> {
+        self.shell_thread(session)
+            .and_then(|thread| thread.canonical_inbox.as_ref())
     }
     session_view::delegate_view_state!(canonical_view);
 }
@@ -837,6 +993,22 @@ impl SvTimelineHost for CanvasState {
             })
             .unwrap_or_else(|| model.display())
     }
+    fn tool_row_action(
+        &self,
+        p: &session_view::palette::Pal,
+        session: &str,
+        call: &session_view::tools::Call<'_>,
+    ) -> Option<rune::El> {
+        tool_row_action_for::<CanvasState>(p, call, self.session_directory(session))
+    }
+    fn code_links(
+        &self,
+        session: &str,
+        body: &str,
+        live: bool,
+    ) -> Option<std::rc::Rc<std::collections::HashMap<String, Option<String>>>> {
+        code_links_for(self.session_directory(session), body, live)
+    }
     fn shell_output(&self, shell: &str) -> Option<&str> {
         self.sessions
             .threads
@@ -866,7 +1038,7 @@ impl SvTimelineHost for CanvasState {
     }
     fn message_footer(
         &self,
-        _p: &session_view::palette::Pal,
+        p: &session_view::palette::Pal,
         info: &session_view::timeline::MessageFooterInfo<'_>,
     ) -> Vec<rune::El> {
         use crate::rune_transcript::Thread;
@@ -882,13 +1054,17 @@ impl SvTimelineHost for CanvasState {
             .iter()
             .position(|id| id == &key)
             .map_or(Thread::Main, Thread::Card);
-        artifacts_footer::<CanvasState>(self, which, thread, info.message_id)
+        artifacts_footer::<CanvasState>(self, p, which, thread, info.message_id)
     }
     fn message_footer_version(&self) -> u64 {
         self.sessions
             .threads
             .values()
             .fold(0u64, |acc, t| acc.wrapping_add(artifacts_version(t)))
+    }
+    fn inbox_for(&self, session: &str) -> Option<&opencode_kit::model::Inbox> {
+        thread_by_chat_id(&self.sessions.threads, session)
+            .and_then(|thread| thread.canonical_inbox.as_ref())
     }
     session_view::delegate_view_state!(canonical_view);
 }
@@ -898,6 +1074,133 @@ impl SvTimelineHost for CanvasState {
 // (`features/history/src/rewind`): corner chevron button opening a drawn
 // popup menu whose items run Stark's existing fork/rewind flows.
 // ---------------------------------------------------------------------------
+
+/// The hover button beside a file-touching tool row: opens the touched
+/// file (Stark's viewer path is the system open via the canonical
+/// `open_file` hook; Desktop opens its sidebar Changes/Files instead —
+/// ledgered adaptation, same affordance).
+#[allow(unreachable_code)] // wasm32 returns None above the native body
+fn tool_row_action_for<S>(
+    p: &session_view::palette::Pal,
+    call: &session_view::tools::Call<'_>,
+    directory: Option<&str>,
+) -> Option<rune::El>
+where
+    S: SvTimelineHost + 'static,
+{
+    if !matches!(call.name, "read" | "write" | "edit" | "patch") {
+        return None;
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (p, directory);
+        return None;
+    }
+    let summary = call.payload.summary();
+    let input = call.payload.input();
+    let raw_path = input["filePath"]
+        .as_str()
+        .or_else(|| input["path"].as_str())
+        .map(str::to_string)
+        .or_else(|| summary.files().first().map(|f| f.file.to_string()))?;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let resolved = {
+            let path = std::path::Path::new(&raw_path);
+            if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                std::path::Path::new(directory?).join(path)
+            }
+        };
+        if !resolved.exists() {
+            return None;
+        }
+        Some(
+            rune::el()
+                .key(format!("tool-open-{}", call.id))
+                .role("button")
+                .label("Open file")
+                .size(22.0, 22.0)
+                .radius(6.0)
+                .center()
+                .hover(p.hover)
+                .press(p.pressed)
+                .group_opacity(0.0, 1.0)
+                .on_press(move |s: &mut S, _tx: &mut Tx| {
+                    s.open_file(resolved.clone());
+                })
+                .child(rune::el().size(13.0, 13.0).inert().shape(
+                    crate::rune_transcript::activity::tool_icon(
+                        crate::tool_labels::IconKind::File,
+                        13.0,
+                        p.icon_muted,
+                    ),
+                )),
+        )
+    }
+}
+
+/// Inline-code spans in `body` that resolve to existing files under the
+/// session directory, mapped to a differing tooltip (canonical
+/// `code_links`: `markInlineCode` hrefs).
+fn code_links_for(
+    directory: Option<&str>,
+    body: &str,
+    live: bool,
+) -> Option<std::rc::Rc<std::collections::HashMap<String, Option<String>>>> {
+    if live {
+        return None;
+    }
+    let directory = directory?;
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (directory, body);
+        return None;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut map: std::collections::HashMap<String, Option<String>> =
+            std::collections::HashMap::new();
+        let mut span = String::new();
+        let mut in_span = false;
+        for ch in body.chars() {
+            if ch == '`' {
+                if in_span {
+                    let candidate = span.trim();
+                    if !candidate.is_empty()
+                        && candidate.len() <= 300
+                        && !candidate.contains("://")
+                        && !candidate.contains('\n')
+                        && !map.contains_key(candidate)
+                    {
+                        let resolved = {
+                            let path = std::path::Path::new(candidate);
+                            if path.is_absolute() {
+                                path.to_path_buf()
+                            } else {
+                                std::path::Path::new(directory).join(path)
+                            }
+                        };
+                        if resolved.exists() {
+                            let tip = resolved
+                                .strip_prefix(directory)
+                                .ok()
+                                .map(|rel| rel.to_string_lossy().into_owned())
+                                .filter(|rel| rel != candidate);
+                            map.insert(candidate.to_string(), tip);
+                        }
+                    }
+                    span.clear();
+                }
+                in_span = !in_span;
+            } else if in_span {
+                span.push(ch);
+            }
+        }
+        (!map.is_empty()).then(|| std::rc::Rc::new(map))
+    }
+}
 
 struct MenuActions<S> {
     fork: fn(&mut S, &str, &str),
@@ -1100,10 +1403,14 @@ pub fn poll_shell(s: &mut ShellState, now: f64, tx: &mut Tx) -> bool {
 
 /// Advance canonical timeline animations/timers for one canvas frame.
 pub fn poll_canvas(s: &mut CanvasState, now: f64, tx: &mut Tx) -> bool {
+    if let Some(thread) = s.sheet_thread_mut() {
+        crate::rune_transcript::sync_canonical_inbox(thread);
+    }
     opencode_ui::popup::poll(s, tx) | session_view::poll(s, now, tx)
 }
 
 /// Advance canonical timeline animations/timers for one transcript frame.
 pub fn poll_transcript(s: &mut RuneTranscriptState, now: f64, tx: &mut Tx) -> bool {
+    crate::rune_transcript::sync_canonical_inbox(s);
     opencode_ui::popup::poll(s, tx) | session_view::poll(s, now, tx)
 }

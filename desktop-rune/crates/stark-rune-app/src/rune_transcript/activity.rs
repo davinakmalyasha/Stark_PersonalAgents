@@ -107,7 +107,7 @@ pub(crate) fn chevron(size: f32, down: bool, color: rune::Color) -> rune::Shape 
         .view_box(24.0, 24.0)
 }
 
-fn tool_icon(kind: tool_labels::IconKind, size: f32, color: rune::Color) -> rune::Shape {
+pub(crate) fn tool_icon(kind: tool_labels::IconKind, size: f32, color: rune::Color) -> rune::Shape {
     // Lucide geometry per tool family, so the trace reads like the action
     // instead of a generic wrench for everything.
     let paths: &[&str] = match kind {

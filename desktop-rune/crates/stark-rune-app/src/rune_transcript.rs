@@ -121,6 +121,9 @@ pub struct RowData {
     /// Every run in this user turn, in order. Only the turn owner carries
     /// them; one run is left empty and built from this row's activity/text.
     pub turn_runs: Vec<TurnRun>,
+    /// Raw persisted `metadata` (mentions/secrets/quotes for canonical
+    /// user parse); `Null` for live/demo rows that never carried it.
+    pub metadata: serde_json::Value,
 }
 
 /// One run's work inside a turn, kept whole so commentary and the answer stay
@@ -1269,6 +1272,11 @@ pub struct RuneTranscriptState {
     /// Background-shell follow cache (shell id -> paged output + running),
     /// refreshed by `poll_shell_follow` for the canonical console follow.
     pub shell_follow: std::collections::HashMap<String, ShellFollow>,
+    /// Canonical inbox mirror of `queue.items` (pending steer/queue rows
+    /// render in-timeline); rebuilt by `sync_canonical_inbox` on change.
+    pub canonical_inbox: Option<opencode_kit::model::Inbox>,
+    /// Signature of the queue items the mirror was built from.
+    pub inbox_sig: Vec<(String, String, String)>,
     /// Wall-clock seconds of the last shell-follow fetch (poll throttle).
     pub shell_fetched_at: f64,
 }
@@ -1406,6 +1414,8 @@ impl Clone for RuneTranscriptState {
             popup: Default::default(),
             shell_follow: std::collections::HashMap::new(),
             shell_fetched_at: 0.0,
+            canonical_inbox: None,
+            inbox_sig: Vec::new(),
         }
     }
 }
@@ -1557,6 +1567,8 @@ impl RuneTranscriptState {
             popup: Default::default(),
             shell_follow: std::collections::HashMap::new(),
             shell_fetched_at: 0.0,
+            canonical_inbox: None,
+            inbox_sig: Vec::new(),
         }
     }
 
@@ -1655,6 +1667,8 @@ impl RuneTranscriptState {
             popup: Default::default(),
             shell_follow: std::collections::HashMap::new(),
             shell_fetched_at: 0.0,
+            canonical_inbox: None,
+            inbox_sig: Vec::new(),
         }
     }
 
@@ -1758,6 +1772,8 @@ impl RuneTranscriptState {
             popup: Default::default(),
             shell_follow: std::collections::HashMap::new(),
             shell_fetched_at: 0.0,
+            canonical_inbox: None,
+            inbox_sig: Vec::new(),
         }
     }
 
@@ -4866,6 +4882,7 @@ fn drill_row_from_msg(r: &ChatMsgRow) -> RowData {
         run_usage: r.run_usage.clone(),
         artifacts: r.artifacts.clone(),
         attachments: r.attachments.clone(),
+        metadata: r.metadata.clone(),
         ..RowData::default()
     }
 }
@@ -5117,6 +5134,58 @@ pub fn poll_shell_follow(s: &mut RuneTranscriptState) -> bool {
         }
         changed
     }
+}
+
+/// Mirror the Stark queue (`queue.items`) into the canonical inbox the
+/// timeline renders pending prompts from. Rebuilt only when the queue
+/// signature changes; ids are the client-minted admission ids the server
+/// keeps, so delivery lands on the same canonical row.
+pub fn sync_canonical_inbox(s: &mut RuneTranscriptState) {
+    let sig: Vec<(String, String, String)> = s
+        .queue
+        .items
+        .iter()
+        .map(|item| (item.id.clone(), item.text.clone(), item.delivery.clone()))
+        .collect();
+    if s.inbox_sig == sig {
+        return;
+    }
+    s.inbox_sig = sig;
+    if s.queue.items.is_empty() {
+        s.canonical_inbox = None;
+        return;
+    }
+    let mut inbox = opencode_kit::model::Inbox::default();
+    inbox.synced = true;
+    inbox.items = s
+        .queue
+        .items
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| {
+            let id = if item.id.is_empty() {
+                format!("queue-{index}")
+            } else {
+                item.id.clone()
+            };
+            let delivery = if item.delivery.is_empty() {
+                if item.kind == "follow_up" {
+                    "queue"
+                } else {
+                    "steer"
+                }
+            } else {
+                item.delivery.as_str()
+            };
+            opencode_kit::model::parse_inbox_item(&serde_json::json!({
+                "id": id,
+                "type": "user",
+                "delivery": delivery,
+                "payload": { "text": item.text },
+            }))
+        })
+        .collect();
+    s.canonical_inbox = Some(inbox);
 }
 
 /// Refresh parent delegation map from the subagents endpoint. Called from the
@@ -7099,7 +7168,9 @@ fn conversation_rail<S: TranscriptHost + 'static>(
         } else {
             0.28
         };
-        let jump_key = msg.key.clone();
+        // Canonical user rows key `u-{id}` (the rail only rides canonical
+        // viewports now; the legacy stack is empty-state only).
+        let jump_key = format!("u-{}", msg.key);
         let mut tick = row()
             .key(format!("conversation-mark-{slot}"))
             .w(24.0)
@@ -8395,12 +8466,11 @@ fn transcript_body_with<
         .grow(1.0)
         .min_h(0.0)
         .child(viewport);
-    // The canonical timeline owns its rail/jump/scrollbar; Stark's turn
-    // rail + jump lane only ride the legacy (empty-state) stack.
-    if !canonical {
-        if let Some(rail) = conversation_rail::<S>(s, which) {
-            view = view.child(rail);
-        }
+    // Stark's conversation rail rides beside the canonical viewport too
+    // (its ticks jump by canonical user-row key); only the jump lane is
+    // legacy-only (canonical owns jump-to-latest inside `jump::over`).
+    if let Some(rail) = conversation_rail::<S>(s, which) {
+        view = view.child(rail);
     }
     // Jump-to-latest lane (opencode-rune `jump-lane`): a reserved row under
     // the viewport, above the composer, so the pill never covers the last
@@ -9315,6 +9385,40 @@ mod tests {
             rt.state.fork_busy.as_deref(),
             Some("short-user"),
             "fork starts from the menu"
+        );
+    }
+
+    #[test]
+    fn conversation_rail_rides_the_canonical_viewport() {
+        use super::*;
+        use rune::{Env, Runtime};
+        let mut init = RuneTranscriptState::screenshot();
+        init.live = false;
+        init.rows = (0..8)
+            .map(|i| RowData {
+                key: format!("u{i}"),
+                role: "user",
+                body: format!("message {i}"),
+                at: "2026-11-24T10:00:00Z".to_string(),
+                ..RowData::default()
+            })
+            .collect();
+        fn home_view(s: &RuneTranscriptState, _cx: &mut Cx<RuneTranscriptState>) -> El {
+            home_transcript_body::<RuneTranscriptState>(s, Thread::Main, 468.0, 720.0, false)
+        }
+        let mut rt = Runtime::new(init, home_view, (900.0, 700.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        for slot in 0..6 {
+            assert!(
+                rt.find(&format!("conversation-mark-{slot}")).is_some(),
+                "six newest ticks mount (slot {slot})"
+            );
+        }
+        assert!(
+            rt.find("conversation-mark-6").is_none(),
+            "only the newest six ticks mount"
         );
     }
 
@@ -10539,6 +10643,93 @@ mod tests {
         ] {
             assert!(rt.find(stale).is_none(), "{stale} is the old placeholder");
         }
+    }
+
+    #[test]
+    fn canonical_inbox_mirrors_queue_items() {
+        let mut s = RuneTranscriptState::empty_home();
+        s.queue.items = vec![
+            crate::session_history::QueueItem {
+                kind: "steering".to_string(),
+                text: "go on".to_string(),
+                id: "msg-queue-1".to_string(),
+                delivery: "steer".to_string(),
+            },
+            crate::session_history::QueueItem {
+                kind: "follow_up".to_string(),
+                text: "later".to_string(),
+                id: "msg-queue-2".to_string(),
+                delivery: "queue".to_string(),
+            },
+        ];
+        sync_canonical_inbox(&mut s);
+        let inbox = s.canonical_inbox.as_ref().expect("inbox synced");
+        assert_eq!(inbox.items.len(), 2);
+        assert_eq!(inbox.items[0].id, "msg-queue-1");
+        assert_eq!(inbox.items[0].text, "go on");
+        assert_eq!(
+            inbox.items[0].delivery,
+            opencode_kit::model::Delivery::Steer
+        );
+        assert_eq!(
+            inbox.items[1].delivery,
+            opencode_kit::model::Delivery::Queue
+        );
+        // Unchanged queue: sync is a no-op (same rebuilt inbox retained).
+        let before = s.canonical_inbox.as_ref().map(|i| i.revision());
+        sync_canonical_inbox(&mut s);
+        assert_eq!(s.canonical_inbox.as_ref().map(|i| i.revision()), before);
+    }
+
+    #[test]
+    fn error_row_retry_replays_last_prompt() {
+        use super::*;
+        use rune::{Env, Runtime};
+        let mut init = RuneTranscriptState::screenshot();
+        init.live = false;
+        init.api_port = 1; // closed port: staging never reaches a server
+        init.rows = vec![
+            RowData {
+                key: "u1".to_string(),
+                role: "user",
+                body: "do it".to_string(),
+                at: "2026-11-24T10:00:00Z".to_string(),
+                ..RowData::default()
+            },
+            RowData {
+                key: "e1".to_string(),
+                role: "error",
+                body: "boom".to_string(),
+                at: "2026-11-24T10:00:01Z".to_string(),
+                ..RowData::default()
+            },
+        ];
+        fn home_view(s: &RuneTranscriptState, _cx: &mut Cx<RuneTranscriptState>) -> El {
+            home_transcript_body::<RuneTranscriptState>(s, Thread::Main, 468.0, 720.0, false)
+        }
+        let mut rt = Runtime::new(init, home_view, (468.0, 720.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let (x, y) = rt
+            .find("e1-retry")
+            .expect("retry button in the turn footer");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(
+            rt.state
+                .rows
+                .iter()
+                .rev()
+                .any(|r| r.role == "user" && r.body == "do it" && r.key != "u1"),
+            "retry replays the last prompt as a new user row: {:?}",
+            rt.state
+                .rows
+                .iter()
+                .map(|r| (r.key.as_str(), r.role))
+                .collect::<Vec<_>>()
+        );
     }
 
     fn artifact_row(key: &str, run_id: &str) -> RowData {

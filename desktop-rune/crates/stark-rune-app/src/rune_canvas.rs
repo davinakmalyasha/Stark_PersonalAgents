@@ -251,6 +251,7 @@ pub(crate) fn row_from_chat(r: &crate::chats::ChatMsgRow) -> crate::rune_transcr
         run_usage: r.run_usage.clone(),
         artifacts: r.artifacts.clone(),
         attachments: r.attachments.clone(),
+        metadata: r.metadata.clone(),
         ..crate::rune_transcript::RowData::default()
     }
 }

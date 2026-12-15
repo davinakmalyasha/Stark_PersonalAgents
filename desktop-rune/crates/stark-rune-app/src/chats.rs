@@ -481,6 +481,9 @@ pub struct ChatMsgRow {
     pub artifacts: Option<RunArtifacts>,
     /// `metadata.attachments` (`MessageBubble`'s user file cards).
     pub attachments: Vec<ChatAttachment>,
+    /// Raw message `metadata` (mentions/secrets/quotes canonical parse
+    /// reads), retained verbatim for the canonical transcript bridge.
+    pub metadata: serde_json::Value,
 }
 
 /// One message ready for `POST …/messages` (assistant completion, partial
@@ -857,6 +860,7 @@ pub(crate) fn parse_messages(v: &serde_json::Value) -> Vec<ChatMsgRow> {
                             .and_then(|x| x.as_array())
                             .map(|files| files.iter().map(ChatAttachment::from_json).collect())
                             .unwrap_or_default(),
+                        metadata: meta.cloned().unwrap_or(serde_json::Value::Null),
                     }
                 })
                 .collect()

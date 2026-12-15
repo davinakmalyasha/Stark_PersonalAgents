@@ -188,6 +188,18 @@ pub fn fingerprint(state: &RuneTranscriptState) -> u64 {
             }
         }
         mix(&mut h, row.attachments.len() as u64);
+        if row.metadata.is_object() {
+            mix(&mut h, 77);
+            for key in ["agents", "skills", "files", "attachments"] {
+                mix(
+                    &mut h,
+                    row.metadata[key]
+                        .as_array()
+                        .map(|a| a.len() as u64)
+                        .unwrap_or(0),
+                );
+            }
+        }
         for att in &row.attachments {
             mix_str(&mut h, &att.id);
             mix_str(&mut h, &att.path);
@@ -219,6 +231,10 @@ pub fn build_transcript(state: &RuneTranscriptState) -> opencode_kit::model::Tra
             "aborted" => {
                 let created = next(&row.at, &mut cursor);
                 wire.push(aborted_message(row, created));
+            }
+            _ if is_background_result(row) => {
+                let created = next(&row.at, &mut cursor);
+                wire.push(synthetic_message(row, created));
             }
             _ if row.role == "user" => {
                 let created = next(&row.at, &mut cursor);
@@ -354,7 +370,47 @@ fn user_message(row: &RowData, created: i64) -> Value {
     if !files.is_empty() {
         message["files"] = json!(files);
     }
+    // Canonical user parse reads mentions/secrets/quotes/path-attachments
+    // from `metadata` — pass Stark's persisted object through verbatim.
+    if row.metadata.is_object() {
+        message["metadata"] = row.metadata.clone();
+    }
     message
+}
+
+/// Background shell/subagent/script completions arrive in Stark histories
+/// as `<background-result …>` text rows; canonical parse turns the same
+/// text into Finished/Job notices when the message type is `synthetic`.
+fn is_background_result(row: &RowData) -> bool {
+    first_nonempty(&[&row.body, &row.raw_body])
+        .trim_start()
+        .starts_with("<background-result")
+}
+
+fn synthetic_message(row: &RowData, created: i64) -> Value {
+    let text = first_nonempty(&[&row.body, &row.raw_body]);
+    let head = text.split('>').next().unwrap_or(text);
+    let attr = |name: &str| -> Option<String> {
+        let needle = format!("{name}=\"");
+        let start = head.find(&needle)? + needle.len();
+        let rest = &head[start..];
+        let end = rest.find('"')?;
+        Some(rest[..end].to_string())
+    };
+    let mut metadata = json!({});
+    if let Some(kind) = attr("kind") {
+        metadata["source"] = json!(kind);
+    }
+    if let Some(state) = attr("state") {
+        metadata["state"] = json!(state);
+    }
+    json!({
+        "id": row.key,
+        "type": "synthetic",
+        "text": text,
+        "metadata": metadata,
+        "time": { "created": created },
+    })
 }
 
 /// Inline data URI for one Stark attachment, when one is honestly

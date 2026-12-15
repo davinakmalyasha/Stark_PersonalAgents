@@ -516,22 +516,27 @@ preview composition rather than stored instruction state.
 `after` sequence, then the `log.synced` marker (`seq` = replay
 target), then live appends with `follow=true`; missing sessions
 get the tagged `SessionNotFoundError` 404 before streaming.
-The canonical route applies upstream's durable filter
-(allowlist: synthetic, skill.activated, instructions.updated
-at v2, moved, shell started/ended, compaction
-started/ended/failed, execution succeeded/failed) over the
-chat-log rollout mapping (`{id, type, created, durable:
-{aggregateID, seq, version}, data}` envelope).
-Divergences: message-content lines have no upstream durable
-counterpart in Stark's mapping and are excluded rather than
-replayed as `session.message.updated` (projector-level
-remapping queued; ids are `evt_{sessionID}_{seq}`);
-`session.execution.interrupted` is excluded (Stark stores no
-interrupt reason); shell events from imported records may carry
-fallback shapes lacking required `Shell.Info` fields;
-execution events carry an extra `outcome` key; instruction
+The canonical route applies upstream's durable filter over
+read-side remapped rollout lines (`{id, type, created, durable:
+{aggregateID, seq, version}, data}` envelope, `seq` =
+ordinal*1000 + per-line subindex): `session.created`, execution
+events, step/text/reasoning/tool sequences reconstructed from
+projected assistant messages, and `session.usage.recorded` for
+tagged usage lines (instructions.updated at v2, tool
+success/failed at v2).
+Divergences: step reconstruction collapses inter-part
+interleaving; tool-only steps report `finish:"unknown"` (no
+stored finish); user messages/inbox items have no durable
+events; shell events from imported records may carry fallback
+shapes lacking required `Shell.Info` fields; instruction
 deltas are unchecked against upstream's hash/`removed` record
-shape. Tier-2: interrupt
+shape; ids are `evt_{sessionID}_{seq}`; seq space changed with
+remapping (pre-upgrade ordinal cursors undershoot and replay
+duplicates once; synced marker reports the max mapped seq);
+`session.created` slug is the session id, version is `"v2"`,
+and location is Stark's portable cwd (never an absolute path).
+Rename/metadata/archived/inbox/revert events have no rollout
+lines and are absent from replay. Tier-2: interrupt
 (stop-tree; `resume=true` cancels only the run), agent/model switch,
 move, view watermark, `PUT` per-session environment overlay (merged
 under per-spawn shell env), compact (steers a `/compact` prompt),

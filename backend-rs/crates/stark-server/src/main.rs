@@ -4136,6 +4136,8 @@ fn log_sse_response(
     query: &ChatLogQuery,
     types: Option<Arc<HashSet<String>>>,
     lifecycle_exempt: bool,
+    canonical: bool,
+    session_title: Option<String>,
 ) -> Response {
     let values = spawn_log_values(
         state.harness_root.clone(),
@@ -4144,6 +4146,8 @@ fn log_sse_response(
         query_flag(query.follow.as_deref()),
         types,
         lifecycle_exempt,
+        canonical,
+        session_title,
     );
     let stream: SseStream =
         Box::pin(ReceiverStream::new(values).map(|value| Ok(opencode_frame(value))));
@@ -4156,26 +4160,45 @@ async fn chat_log_handler(
     Query(query): Query<ChatLogQuery>,
 ) -> Response {
     let types = parse_types(query.types.as_deref());
-    log_sse_response(&state, chat_id, &query, types, true)
+    log_sse_response(&state, chat_id, &query, types, true, false, None)
 }
 
 /// Upstream durable session event types the canonical log emits
-/// (its `isDurableSessionEvent` filter). Stark rollout lines
-/// without an upstream-shaped durable counterpart (message
-/// content `delta`s, turn records, `session.execution.interrupted`
-/// with no stored reason, `session.created`) are excluded.
+/// (its `isDurableSessionEvent` filter over read-side remapped
+/// rollout lines). Ephemeral deltas and user-message records have
+/// no durable counterpart and are excluded.
 const CANONICAL_DURABLE_TYPES: &[&str] = &[
+    "session.created",
+    "session.agent.selected",
+    "session.model.selected",
+    "session.moved",
+    "session.execution.started",
+    "session.execution.succeeded",
+    "session.execution.failed",
+    "session.execution.interrupted",
+    "session.step.started",
+    "session.step.first-token",
+    "session.step.streamed",
+    "session.step.ended",
+    "session.step.failed",
+    "session.text.started",
+    "session.text.ended",
+    "session.reasoning.started",
+    "session.reasoning.ended",
+    "session.tool.input.started",
+    "session.tool.input.ended",
+    "session.tool.called",
+    "session.tool.success",
+    "session.tool.failed",
+    "session.usage.recorded",
+    "session.instructions.updated",
     "session.synthetic",
     "session.skill.activated",
-    "session.instructions.updated",
-    "session.moved",
     "session.shell.started",
     "session.shell.ended",
     "session.compaction.started",
     "session.compaction.ended",
     "session.compaction.failed",
-    "session.execution.succeeded",
-    "session.execution.failed",
 ];
 
 /// `GET /api/experimental/session/:sessionID/log` (upstream
@@ -4186,21 +4209,32 @@ async fn session_log_handler(
     Path(session_id): Path<String>,
     Query(query): Query<ChatLogQuery>,
 ) -> Response {
-    if let Err(response) = tagged_session_row(&state, &session_id).await {
-        return *response;
-    }
+    let row = match tagged_session_row(&state, &session_id).await {
+        Ok(row) => row,
+        Err(response) => return *response,
+    };
     let types = Arc::new(
         CANONICAL_DURABLE_TYPES
             .iter()
             .map(|kind| kind.to_string())
             .collect::<HashSet<String>>(),
     );
-    log_sse_response(&state, session_id, &query, Some(types), false)
+    let session_title = row["title"].as_str().map(str::to_string);
+    log_sse_response(
+        &state,
+        session_id,
+        &query,
+        Some(types),
+        false,
+        true,
+        session_title,
+    )
 }
 
 /// Returns the event values in order: replay, `log.synced`, then live appends
 /// when `follow` is set. Keeping this as values makes the replay/live handoff
 /// testable without going through HTTP.
+#[allow(clippy::too_many_arguments)]
 fn spawn_log_values(
     harness_root: std::path::PathBuf,
     chat_id: String,
@@ -4208,6 +4242,8 @@ fn spawn_log_values(
     follow: bool,
     types: Option<Arc<HashSet<String>>>,
     lifecycle_exempt: bool,
+    canonical: bool,
+    session_title: Option<String>,
 ) -> mpsc::Receiver<Value> {
     let (tx, rx) = mpsc::channel::<Value>(64);
     let mut appends = stark_store::rollout::subscribe_appends();
@@ -4215,8 +4251,18 @@ fn spawn_log_values(
         let mut path = stark_store::rollout::find_rollout(&harness_root, &chat_id);
         let mut cursor = after;
         let lines = load_rollout_lines(path.as_ref()).await;
-        let target = max_ordinal(&lines);
-        if !send_log_values(&tx, &chat_id, &mut cursor, lines, &types, lifecycle_exempt).await {
+        let (sent, target) = send_log_values(
+            &tx,
+            &chat_id,
+            &mut cursor,
+            lines,
+            &types,
+            lifecycle_exempt,
+            canonical,
+            session_title.as_deref(),
+        )
+        .await;
+        if !sent {
             return;
         }
         if tx.send(log_synced_value(&chat_id, target)).await.is_err() {
@@ -4236,8 +4282,18 @@ fn spawn_log_values(
                         path = stark_store::rollout::find_rollout(&harness_root, &chat_id);
                     }
                     let lines = load_rollout_lines(path.as_ref()).await;
-                    if !send_log_values(&tx, &chat_id, &mut cursor, lines, &types, lifecycle_exempt)
-                        .await
+                    if !send_log_values(
+                        &tx,
+                        &chat_id,
+                        &mut cursor,
+                        lines,
+                        &types,
+                        lifecycle_exempt,
+                        canonical,
+                        session_title.as_deref(),
+                    )
+                    .await
+                    .0
                     {
                         return;
                     }
@@ -4253,8 +4309,18 @@ fn spawn_log_values(
                         path = stark_store::rollout::find_rollout(&harness_root, &chat_id);
                     }
                     let lines = load_rollout_lines(path.as_ref()).await;
-                    if !send_log_values(&tx, &chat_id, &mut cursor, lines, &types, lifecycle_exempt)
-                        .await
+                    if !send_log_values(
+                        &tx,
+                        &chat_id,
+                        &mut cursor,
+                        lines,
+                        &types,
+                        lifecycle_exempt,
+                        canonical,
+                        session_title.as_deref(),
+                    )
+                    .await
+                    .0
                     {
                         return;
                     }
@@ -4281,6 +4347,7 @@ fn max_ordinal(lines: &[stark_store::rollout::RolloutLine]) -> Option<u64> {
     lines.iter().filter_map(|line| line.ordinal).max()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_log_values(
     tx: &mpsc::Sender<Value>,
     chat_id: &str,
@@ -4288,13 +4355,25 @@ async fn send_log_values(
     lines: Vec<stark_store::rollout::RolloutLine>,
     types: &Option<Arc<HashSet<String>>>,
     lifecycle_exempt: bool,
-) -> bool {
+    canonical: bool,
+    session_title: Option<&str>,
+) -> (bool, Option<u64>) {
+    if canonical {
+        let (values, target) = canonical_log_values(chat_id, cursor, &lines, types, session_title);
+        for value in values {
+            if tx.send(value).await.is_err() {
+                return (false, target);
+            }
+        }
+        return (true, target);
+    }
+    let target = max_ordinal(&lines);
     for value in log_values(chat_id, cursor, lines, types, lifecycle_exempt) {
         if tx.send(value).await.is_err() {
-            return false;
+            return (false, target);
         }
     }
-    true
+    (true, target)
 }
 
 fn log_values(
@@ -4350,6 +4429,650 @@ fn durable_event_value(chat_id: &str, line: &stark_store::rollout::RolloutLine) 
         },
         "data": data,
     }))
+}
+
+fn canonical_event_value(
+    chat_id: &str,
+    seq: u64,
+    created: i64,
+    event_type: &str,
+    version: u32,
+    mut data: Value,
+) -> Value {
+    if let Some(object) = data.as_object_mut() {
+        object
+            .entry("sessionID".to_string())
+            .or_insert_with(|| json!(chat_id));
+    }
+    json!({
+        "id": format!("evt_{chat_id}_{seq}"),
+        "type": event_type,
+        "created": created,
+        "durable": {
+            "aggregateID": chat_id,
+            "seq": seq,
+            "version": version,
+        },
+        "data": data,
+    })
+}
+
+fn canonical_finish_value(raw: Option<&str>) -> (Value, Option<Value>) {
+    let raw_value = raw.map(|value| json!(value));
+    match raw {
+        Some("stop" | "end") => (json!("stop"), raw_value),
+        Some("length" | "model_context_window_exceeded") => (json!("length"), raw_value),
+        Some("tool_calls" | "function_call") => (json!("tool-calls"), raw_value),
+        Some("content_filter" | "sensitive") => (json!("content-filter"), raw_value),
+        Some(_) => (json!("unknown"), raw_value),
+        None => (json!("unknown"), None),
+    }
+}
+
+fn canonical_model_ref(model: &str, previous: &Option<String>) -> (Value, Option<Value>) {
+    let convert = |value: &str| {
+        session_model_ref(value, "").unwrap_or_else(|| json!({"providerID": "", "id": value}))
+    };
+    (convert(model), previous.as_ref().map(|prev| convert(prev)))
+}
+
+/// Reconstructs one assistant step's durable event sequence from
+/// its projected final message (started/first-token, per-part
+/// started+ended, streamed, tool called+terminal, ended). Deltas
+/// are ephemeral upstream and absent from the durable log.
+#[derive(Default)]
+struct CanonicalLogState {
+    current_agent: Option<String>,
+    last_model: Option<Value>,
+    pending_reasoning: Vec<Value>,
+    emitted_steps: std::collections::HashSet<String>,
+    usage_queue: std::collections::VecDeque<(u64, u64, u64, u64, f64)>,
+    in_compaction: bool,
+    compaction_usage: Option<(u64, u64, u64, u64, f64)>,
+    pending_ended: Option<(u64, i64, String, u32, Value)>,
+}
+
+/// Reconstructs one assistant step's durable event sequence from
+/// its projected final message (started/first-token, per-part
+/// started+ended, streamed, tool called+terminal, ended/failed).
+/// Deltas are ephemeral upstream and absent from the durable log.
+/// `usage` is the queued run-step usage tuple (miss, visible
+/// output, reasoning, cache-read, cost) when one preceded the
+/// assistant record; otherwise projected tokens are converted.
+fn canonical_step_for_message(
+    message: &Value,
+    stop_reason: Option<&str>,
+    agent: Option<&str>,
+    model: Option<&Value>,
+    prefix_reasoning: Vec<Value>,
+    usage: Option<(u64, u64, u64, u64, f64)>,
+) -> Vec<(String, u32, Value)> {
+    let mut events: Vec<(String, u32, Value)> = Vec::new();
+    let message_id = message["id"].as_str().unwrap_or_default().to_string();
+    let mut started = json!({"assistantMessageID": message_id});
+    let agent_value = agent
+        .map(str::to_string)
+        .or_else(|| message["agent"].as_str().map(str::to_string));
+    if let Some(agent) = agent_value {
+        started["agent"] = json!(agent);
+    }
+    if let Some(model) = model {
+        started["model"] = model.clone();
+    }
+    started["started"] = json!(message["time"]["created"].as_i64().unwrap_or(0));
+    events.push(("session.step.started".into(), 1, started));
+    let mut content: Vec<Value> = prefix_reasoning;
+    if let Some(parts) = message["content"].as_array() {
+        content.extend(parts.iter().cloned());
+    }
+    if !content.is_empty() {
+        events.push((
+            "session.step.first-token".into(),
+            1,
+            json!({"assistantMessageID": message_id}),
+        ));
+    }
+    let mut tool_parts: Vec<Value> = Vec::new();
+    for (ordinal, part) in content.iter().enumerate() {
+        match part["type"].as_str() {
+            Some("text") => {
+                events.push((
+                    "session.text.started".into(),
+                    1,
+                    json!({"assistantMessageID": message_id, "ordinal": ordinal}),
+                ));
+                events.push((
+                    "session.text.ended".into(),
+                    1,
+                    json!({"assistantMessageID": message_id, "ordinal": ordinal, "text": part["text"].as_str().unwrap_or_default()}),
+                ));
+            }
+            Some("reasoning") => {
+                events.push((
+                    "session.reasoning.started".into(),
+                    1,
+                    json!({"assistantMessageID": message_id, "ordinal": ordinal}),
+                ));
+                events.push((
+                    "session.reasoning.ended".into(),
+                    1,
+                    json!({"assistantMessageID": message_id, "ordinal": ordinal, "text": part["text"].as_str().unwrap_or_default()}),
+                ));
+            }
+            Some("tool") => tool_parts.push(part.clone()),
+            _ => {}
+        }
+    }
+    for part in &tool_parts {
+        let call_id = part["id"].as_str().unwrap_or_default();
+        let name = part["name"].as_str().unwrap_or_default();
+        let input = &part["state"]["input"];
+        events.push((
+            "session.tool.input.started".into(),
+            1,
+            json!({"assistantMessageID": message_id, "id": call_id, "name": name}),
+        ));
+        events.push((
+            "session.tool.input.ended".into(),
+            1,
+            json!({"assistantMessageID": message_id, "id": call_id, "text": serde_json::to_string(input).unwrap_or_default()}),
+        ));
+    }
+    events.push((
+        "session.step.streamed".into(),
+        1,
+        json!({"assistantMessageID": message_id}),
+    ));
+    for part in &tool_parts {
+        let call_id = part["id"].as_str().unwrap_or_default();
+        let state = &part["state"];
+        let input = &state["input"];
+        let input_value = if input.is_object() {
+            input.clone()
+        } else {
+            json!({"value": input})
+        };
+        events.push((
+            "session.tool.called".into(),
+            1,
+            json!({"assistantMessageID": message_id, "id": call_id, "input": input_value, "executed": false}),
+        ));
+        match state["status"].as_str() {
+            Some("completed") => events.push((
+                "session.tool.success".into(),
+                2,
+                json!({"assistantMessageID": message_id, "id": call_id, "content": [{"type": "text", "text": state["output"].as_str().unwrap_or_default()}], "executed": false}),
+            )),
+            Some("error") => events.push((
+                "session.tool.failed".into(),
+                2,
+                json!({"assistantMessageID": message_id, "id": call_id, "error": {"type": "tool.execution", "message": state["error"].as_str().unwrap_or_default()}, "executed": false}),
+            )),
+            _ => {}
+        }
+    }
+    let (finish, raw_finish) = canonical_finish_value(stop_reason);
+    let (tokens_json, cost) = match &usage {
+        Some((miss, visible, reasoning, cache_read, usage_cost)) => (
+            json!({
+                "input": miss,
+                "output": visible,
+                "reasoning": reasoning,
+                "cache": {"read": cache_read, "write": 0},
+            }),
+            *usage_cost,
+        ),
+        None => {
+            let tokens = message.get("tokens").cloned().unwrap_or_else(|| {
+                json!({"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}})
+            });
+            let reasoning = tokens["reasoning"].as_u64().unwrap_or(0);
+            let cache_read = tokens["cache"]["read"].as_u64().unwrap_or(0);
+            let input_raw = tokens["input"].as_u64().unwrap_or(0);
+            (
+                json!({
+                    "input": input_raw.saturating_sub(cache_read),
+                    "output": tokens["output"]
+                        .as_u64()
+                        .unwrap_or(0)
+                        .saturating_sub(reasoning),
+                    "reasoning": reasoning,
+                    "cache": {"read": cache_read, "write": tokens["cache"]["write"].as_u64().unwrap_or(0)},
+                }),
+                message["cost"].as_f64().unwrap_or(0.0),
+            )
+        }
+    };
+    if finish == json!("content-filter") {
+        let mut failed = json!({
+            "assistantMessageID": message_id,
+            "finish": finish,
+            "error": {"type": "provider.content-filter", "message": ""},
+        });
+        if let Some(raw) = raw_finish {
+            failed["rawFinish"] = raw;
+        }
+        if usage.is_some() {
+            failed["cost"] = json!(cost);
+            failed["tokens"] = tokens_json;
+        }
+        events.push(("session.step.failed".into(), 1, failed));
+        return events;
+    }
+    let mut ended = json!({
+        "assistantMessageID": message_id,
+        "finish": finish,
+        "cost": cost,
+        "tokens": tokens_json,
+    });
+    if let Some(raw) = raw_finish {
+        ended["rawFinish"] = raw;
+    }
+    events.push(("session.step.ended".into(), 1, ended));
+    events
+}
+
+/// Maps one rollout line to canonical durable events
+/// (type, durable version, data without sessionID).
+#[allow(clippy::too_many_arguments)]
+fn canonical_line_events(
+    line: &stark_store::rollout::RolloutLine,
+    ordinal: u64,
+    projected: &std::collections::HashMap<String, Value>,
+    call_to_message: &std::collections::HashMap<String, String>,
+    message_line_ids: &std::collections::HashSet<String>,
+    session_title: Option<&str>,
+    state: &mut CanonicalLogState,
+) -> Vec<(String, u32, Value)> {
+    use stark_store::rollout::{EventMsgPayload, ResponseItemPayload, RolloutItem};
+    let reuse_rollout_event =
+        |line: &stark_store::rollout::RolloutLine| -> Vec<(String, u32, Value)> {
+            let (event_type, data) = rollout_event(line);
+            let version = if event_type == "session.instructions.updated" {
+                2
+            } else {
+                1
+            };
+            let data = serde_json::from_str(&data).unwrap_or(Value::String(data));
+            vec![(event_type.to_string(), version, data)]
+        };
+    match &line.item {
+        RolloutItem::SessionMeta { payload } => {
+            let mut data = json!({
+                "projectID": payload.workspace_id,
+                "location": {"directory": payload.cwd},
+                "slug": payload.session_id,
+                "version": "v2",
+            });
+            if let Some(title) = session_title.filter(|title| !title.is_empty()) {
+                data["title"] = json!(title);
+            }
+            if let (Some(model), Some(provider)) = (&payload.model, &payload.provider)
+                && let Some(reference) = session_model_ref(&format!("{provider}/{model}"), provider)
+            {
+                data["model"] = reference;
+            }
+            vec![("session.created".into(), 1, data)]
+        }
+        RolloutItem::EventMsg { payload } => match payload {
+            EventMsgPayload::TurnStarted { .. } => {
+                vec![("session.execution.started".into(), 1, json!({}))]
+            }
+            EventMsgPayload::AgentContext { agent_key, .. } => {
+                state.current_agent = Some(agent_key.clone());
+                Vec::new()
+            }
+            EventMsgPayload::Idle { outcome, error } => {
+                use stark_store::rollout::IdleOutcome;
+                match outcome {
+                    IdleOutcome::Succeeded => {
+                        vec![("session.execution.succeeded".into(), 1, json!({}))]
+                    }
+                    IdleOutcome::Failed => vec![(
+                        "session.execution.failed".into(),
+                        1,
+                        json!({"error": error.as_ref().map_or_else(
+                            || json!({"type": "unknown", "message": ""}),
+                            |value| stark_store::rollout::session_error_value(value),
+                        )}),
+                    )],
+                    IdleOutcome::Interrupted => vec![(
+                        "session.execution.interrupted".into(),
+                        1,
+                        json!({"reason": "user"}),
+                    )],
+                }
+            }
+            EventMsgPayload::AgentSwitched { agent, previous } => {
+                state.current_agent = Some(agent.clone());
+                let mut data = json!({"agent": agent});
+                if let Some(previous) = previous {
+                    data["previous"] = json!(previous);
+                }
+                vec![("session.agent.selected".into(), 1, data)]
+            }
+            EventMsgPayload::ModelSwitched { model, previous } => {
+                let (model_ref, previous_ref) = canonical_model_ref(model, previous);
+                state.last_model = Some(model_ref.clone());
+                let mut data = json!({"model": model_ref});
+                if let Some(previous) = previous_ref {
+                    data["previous"] = previous;
+                }
+                vec![("session.model.selected".into(), 1, data)]
+            }
+            EventMsgPayload::TurnComplete { .. }
+            | EventMsgPayload::TurnAborted { .. }
+            | EventMsgPayload::Error { .. }
+            | EventMsgPayload::Warning { .. } => Vec::new(),
+            _ => reuse_rollout_event(line),
+        },
+        RolloutItem::ResponseItem {
+            payload:
+                ResponseItemPayload::Message {
+                    id: payload_id,
+                    role,
+                    provider,
+                    model,
+                    stop_reason,
+                    ..
+                },
+            ..
+        } => {
+            if role == "assistant" {
+                if let (Some(provider), Some(model)) = (provider, model)
+                    && let Some(reference) =
+                        session_model_ref(&format!("{provider}/{model}"), provider)
+                {
+                    state.last_model = Some(reference);
+                }
+                let key = payload_id.clone().unwrap_or_else(|| format!("m{ordinal}"));
+                if state.emitted_steps.insert(key.clone())
+                    && let Some(message) = projected.get(&key)
+                {
+                    let prefix = std::mem::take(&mut state.pending_reasoning);
+                    let usage = state.usage_queue.pop_front();
+                    let agent = state.current_agent.clone();
+                    return canonical_step_for_message(
+                        message,
+                        stop_reason.as_deref(),
+                        agent.as_deref(),
+                        state.last_model.as_ref(),
+                        prefix,
+                        usage,
+                    );
+                }
+                Vec::new()
+            } else if role == "system" {
+                reuse_rollout_event(line)
+            } else {
+                Vec::new()
+            }
+        }
+        RolloutItem::ResponseItem {
+            payload: ResponseItemPayload::FunctionCall { call_id, .. },
+            ..
+        } => {
+            if let Some(key) = call_to_message.get(call_id.as_str())
+                && !message_line_ids.contains(key)
+                && state.emitted_steps.insert(key.clone())
+                && let Some(message) = projected.get(key)
+            {
+                let prefix = std::mem::take(&mut state.pending_reasoning);
+                let usage = state.usage_queue.pop_front();
+                let agent = state.current_agent.clone();
+                return canonical_step_for_message(
+                    message,
+                    None,
+                    agent.as_deref(),
+                    state.last_model.as_ref(),
+                    prefix,
+                    usage,
+                );
+            }
+            Vec::new()
+        }
+        RolloutItem::ResponseItem {
+            payload: ResponseItemPayload::Reasoning { summary, .. },
+            ..
+        } => {
+            let text: String = summary.iter().map(|entry| entry.text.as_str()).collect();
+            if !text.is_empty() {
+                state
+                    .pending_reasoning
+                    .push(json!({"type": "reasoning", "text": text}));
+            }
+            Vec::new()
+        }
+        RolloutItem::TokenUsageRecord { payload } => {
+            let cached = payload.cached_tokens.unwrap_or(0).min(payload.input_tokens);
+            let reasoning = payload.reasoning_tokens.unwrap_or(0);
+            let tuple = (
+                payload.input_tokens - cached,
+                payload.output_tokens.saturating_sub(reasoning),
+                reasoning,
+                cached,
+                payload.cost.unwrap_or(0.0),
+            );
+            match payload.source.as_deref() {
+                Some(source @ ("generate" | "title" | "compaction")) => {
+                    vec![(
+                        "session.usage.recorded".into(),
+                        1,
+                        json!({
+                            "source": source,
+                            "cost": tuple.4,
+                            "tokens": {
+                                "input": tuple.0,
+                                "output": tuple.1,
+                                "reasoning": tuple.2,
+                                "cache": {"read": tuple.3, "write": 0},
+                            },
+                        }),
+                    )]
+                }
+                _ => {
+                    if state.in_compaction {
+                        state.compaction_usage = Some(tuple);
+                    } else {
+                        state.usage_queue.push_back(tuple);
+                    }
+                    Vec::new()
+                }
+            }
+        }
+        RolloutItem::Compacted { payload } => {
+            let mut events: Vec<(String, u32, Value)> = Vec::new();
+            match payload.status.as_str() {
+                "running" => {
+                    state.in_compaction = true;
+                    state.compaction_usage = None;
+                }
+                "completed" | "failed" => {
+                    if let Some((miss, visible, reasoning, cache_read, cost)) =
+                        state.compaction_usage.take()
+                    {
+                        events.push((
+                            "session.usage.recorded".into(),
+                            1,
+                            json!({
+                                "source": "compaction",
+                                "cost": cost,
+                                "tokens": {
+                                    "input": miss,
+                                    "output": visible,
+                                    "reasoning": reasoning,
+                                    "cache": {"read": cache_read, "write": 0},
+                                },
+                            }),
+                        ));
+                    }
+                    state.in_compaction = false;
+                }
+                _ => {}
+            }
+            events.extend(reuse_rollout_event(line));
+            events
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Canonical durable replay values + max mapped seq over all lines
+/// (upstream `bus.log` + durable filter, read-side remapped).
+/// `session.step.ended` is held pending so a following error line
+/// can settle the step as `session.step.failed` instead.
+fn canonical_log_values(
+    chat_id: &str,
+    cursor: &mut Option<u64>,
+    lines: &[stark_store::rollout::RolloutLine],
+    types: &Option<Arc<HashSet<String>>>,
+    session_title: Option<&str>,
+) -> (Vec<Value>, Option<u64>) {
+    use stark_store::rollout::{EventMsgPayload, ResponseItemPayload, RolloutItem};
+    let projected_messages = map_rollout_messages_from_lines(lines, chat_id);
+    let mut projected: std::collections::HashMap<String, Value> = Default::default();
+    let mut call_to_message: std::collections::HashMap<String, String> = Default::default();
+    for message in &projected_messages {
+        let Some(id) = message["id"].as_str() else {
+            continue;
+        };
+        if let Some(content) = message["content"].as_array() {
+            for part in content {
+                if part["type"] == "tool"
+                    && let Some(call_id) = part["id"].as_str()
+                {
+                    call_to_message.insert(call_id.to_string(), id.to_string());
+                }
+            }
+        }
+        projected.insert(id.to_string(), message.clone());
+    }
+    let mut message_line_ids: std::collections::HashSet<String> = Default::default();
+    for (index, line) in lines.iter().enumerate() {
+        if let RolloutItem::ResponseItem {
+            payload: ResponseItemPayload::Message { id, role, .. },
+            ..
+        } = &line.item
+            && role == "assistant"
+        {
+            let ordinal = line.ordinal.unwrap_or(index as u64 + 1);
+            message_line_ids.insert(id.clone().unwrap_or_else(|| format!("m{ordinal}")));
+        }
+    }
+    let mut state = CanonicalLogState::default();
+    let mut max_seq: Option<u64> = None;
+    let mut values: Vec<Value> = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        let ordinal = line.ordinal.unwrap_or(index as u64 + 1);
+        let created = line_created(line);
+        let error_message: Option<String> = match &line.item {
+            RolloutItem::EventMsg {
+                payload: EventMsgPayload::Error { message, .. },
+            } => Some(message.clone()),
+            RolloutItem::EventMsg {
+                payload: EventMsgPayload::TurnAborted { reason, .. },
+            } => Some(if reason.is_empty() {
+                "aborted".to_string()
+            } else {
+                reason.clone()
+            }),
+            _ => None,
+        };
+        if error_message.is_some() {
+            if let Some((seq, pending_created, _, _, mut ended_data)) = state.pending_ended.take() {
+                let error_type = if matches!(
+                    &line.item,
+                    RolloutItem::EventMsg {
+                        payload: EventMsgPayload::TurnAborted { .. },
+                        ..
+                    }
+                ) {
+                    "aborted"
+                } else {
+                    "unknown"
+                };
+                ended_data["error"] = json!({
+                    "type": error_type,
+                    "message": error_message.clone().unwrap_or_default(),
+                });
+                *cursor = Some(cursor.map_or(seq, |current| current.max(seq)));
+                if types
+                    .as_ref()
+                    .is_none_or(|allowed| allowed.contains("session.step.failed"))
+                {
+                    values.push(canonical_event_value(
+                        chat_id,
+                        seq,
+                        pending_created,
+                        "session.step.failed",
+                        1,
+                        ended_data,
+                    ));
+                }
+                let _ = created;
+            }
+            continue;
+        }
+        let events = canonical_line_events(
+            line,
+            ordinal,
+            &projected,
+            &call_to_message,
+            &message_line_ids,
+            session_title,
+            &mut state,
+        );
+        for (sub, (event_type, version, data)) in events.into_iter().enumerate() {
+            let seq = ordinal * 1_000_000 + sub as u64;
+            max_seq = Some(max_seq.map_or(seq, |current| current.max(seq)));
+            if event_type == "session.step.started"
+                && let Some((pseq, pcreated, ptype, pversion, pdata)) = state.pending_ended.take()
+            {
+                *cursor = Some(cursor.map_or(pseq, |current| current.max(pseq)));
+                if types
+                    .as_ref()
+                    .is_none_or(|allowed| allowed.contains(&ptype))
+                {
+                    values.push(canonical_event_value(
+                        chat_id, pseq, pcreated, &ptype, pversion, pdata,
+                    ));
+                }
+            }
+            if event_type == "session.step.ended" {
+                state.pending_ended = Some((seq, created, event_type, version, data));
+                continue;
+            }
+            if cursor.is_some_and(|current| seq <= current) {
+                continue;
+            }
+            *cursor = Some(cursor.map_or(seq, |current| current.max(seq)));
+            if let Some(types) = types
+                && !types.contains(&event_type)
+            {
+                continue;
+            }
+            values.push(canonical_event_value(
+                chat_id,
+                seq,
+                created,
+                &event_type,
+                version,
+                data,
+            ));
+        }
+    }
+    if let Some((pseq, pcreated, ptype, pversion, pdata)) = state.pending_ended.take() {
+        *cursor = Some(cursor.map_or(pseq, |current| current.max(pseq)));
+        if types
+            .as_ref()
+            .is_none_or(|allowed| allowed.contains(&ptype))
+        {
+            values.push(canonical_event_value(
+                chat_id, pseq, pcreated, &ptype, pversion, pdata,
+            ));
+        }
+    }
+    (values, max_seq)
 }
 
 fn line_created(line: &stark_store::rollout::RolloutLine) -> i64 {
@@ -22047,6 +22770,20 @@ mod tests {
                 })
                 .await
                 .unwrap();
+            writer
+                .append(RolloutItem::ResponseItem {
+                    payload: ResponseItemPayload::Message {
+                        id: None,
+                        role: "assistant".to_string(),
+                        content: json!("hi there"),
+                        provider: Some("stark-rs".to_string()),
+                        model: Some("mock".to_string()),
+                        stop_reason: Some("stop".to_string()),
+                    },
+                    metadata: None,
+                })
+                .await
+                .unwrap();
         }
 
         let collect = |response: Response| async move {
@@ -22077,6 +22814,13 @@ mod tests {
         // for the user message is filtered out upstream-style.
         assert!(body.contains("synthetic probe"), "{body}");
         assert!(!body.contains("log probe"), "{body}");
+        // Read-side durable remapping: created + step reconstruction.
+        assert!(body.contains("\"session.created\""), "{body}");
+        assert!(body.contains("\"session.step.started\""), "{body}");
+        assert!(body.contains("\"session.text.ended\""), "{body}");
+        assert!(body.contains("\"session.step.streamed\""), "{body}");
+        assert!(body.contains("\"session.step.ended\""), "{body}");
+        assert!(body.contains("hi there"), "{body}");
         assert!(body.contains("\"log.synced\""), "{body}");
         assert!(body.contains(&chat_id), "{body}");
 
@@ -23988,6 +24732,8 @@ mod tests {
             true,
             None,
             true,
+            false,
+            None,
         );
         let replayed = tokio::time::timeout(std::time::Duration::from_secs(2), values.recv())
             .await
@@ -24423,6 +25169,8 @@ mod tests {
             false,
             None,
             true,
+            false,
+            None,
         );
         let mut saw_assistant = false;
         loop {

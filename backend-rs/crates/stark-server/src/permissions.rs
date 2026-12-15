@@ -114,7 +114,7 @@ fn service_unavailable(message: String, service: &str) -> Response {
 /// Resolves the plugin routes' location (upstream location
 /// middleware runs before handlers): directory + project envelope
 /// parts, or the tagged LocationNotFoundError response.
-fn plugin_location(
+pub(crate) fn plugin_location(
     state: &ServerState,
     query: &std::collections::HashMap<String, String>,
 ) -> Result<(String, Value), Box<Response>> {

@@ -1467,14 +1467,28 @@ image path (Stark tool outcomes are text-only).
 
 `GET /api/experimental/browser/tunnel` runs upstream's check
 order (origin, WS upgrade, ticket-not-in-query, ticket header,
-session/connection/protocol headers, attachment binding) and
-answers empty 403s throughout: Stark has no browser attachment
-registry or ticket minting yet, so no ticket can bind (the
-auth layer bypasses pairing for ticketed upgrades like
-upstream). Non-upgrade requests get Axum's 426 from the
+session/connection/protocol headers, ticket consume) with
+empty 403s on failure (the auth layer bypasses pairing for
+ticketed upgrades like upstream). Tickets are single-use,
+30s-TTL (2048 pending max), bound to
+location/session/connection/protocol/generation in the
+process-global gateway (`browser_tunnel` module, producer API
+for the attachment owner), resolved like upstream
+(`location[directory]` query, else percent-decoded
+`x-opencode-directory` header, else cwd; Stark's `?directory=`
+remains a fallback) with lexical directory normalization on
+both sides. A consumed ticket upgrades the WebSocket (frame
+cap 66570 bytes) and hands it to the binding's upgrade
+callback, with location validity checked after consumption
+like upstream. Stark does not enforce upstream's `ses` session
+id prefix (Stark session ids differ; mismatches still fail
+closed without burning the ticket).
+Non-upgrade requests get Axum's 426 from the
 `WebSocketUpgrade` extractor before handler checks (upstream
-answers empty 400/403). The multiplexed attachment gateway
-lands with the desktop browser attachment subsystem.
+answers empty 400/403). The attachment owner itself (desktop
+browser machine connection + StreamMux endpoint) lands with
+the desktop browser attachment subsystem; no Stark producer
+registers bindings yet, so unminted tickets still 403.
 
 ## Voice routes (canonical)
 

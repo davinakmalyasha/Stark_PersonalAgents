@@ -45,6 +45,7 @@ use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
 mod aliases;
+mod browser_tunnel;
 mod client_mcp;
 mod cloud;
 mod data_transfer;
@@ -18577,19 +18578,64 @@ async fn pty_connect_handler(
     .into_response()
 }
 
+/// First-value query param (upstream `URLSearchParams.get`
+/// semantics) with trimming, for tunnel identity fallbacks.
+fn tunnel_query_param(raw_query: Option<&str>, key: &str) -> Option<String> {
+    let query = raw_query?;
+    url::form_urlencoded::parse(query.as_bytes())
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value.trim().to_string())
+}
+
+fn decode_uri_component(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                out.push(byte);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// JS `Number()` for the protocol header/query: decimal, hex,
+/// empty (0), and Infinity spellings.
+fn tunnel_js_number(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Some(0.0);
+    }
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        return i64::from_str_radix(hex, 16).ok().map(|v| v as f64);
+    }
+    trimmed.parse::<f64>().ok()
+}
+
 /// `GET /api/experimental/browser/tunnel` (upstream
 /// `browser.tunnel`): binary WebSocket multiplexing one live
 /// desktop browser attachment, authorized by a single-use
-/// attachment-bound ticket header minted via browser RPC. Stark
-/// has no browser attachment registry or ticket minting yet, so
-/// no ticket can bind and every well-formed upgrade answers the
-/// upstream 403 (checks run in upstream order).
+/// attachment-bound ticket header. Checks run in upstream order;
+/// a consumed ticket hands the socket to the binding's upgrade
+/// callback (the attachment owner registers bindings via
+/// `browser_tunnel::gateway().issue_ticket`).
 async fn browser_tunnel_handler(
+    State(state): State<ServerState>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
     axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
     headers: HeaderMap,
     ws: axum::extract::ws::WebSocketUpgrade,
 ) -> Response {
-    let _ = ws;
     if !pty_origin_allowed(&headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
@@ -18599,45 +18645,76 @@ async fn browser_tunnel_handler(
     if query_ticket {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let header = |name: &str| {
+    // Upstream reads `header?.trim() ?? query`: a present-but-blank
+    // header yields "" (no query fallback, fails the gates below);
+    // only an absent header falls back to the query string.
+    let header = |name: &str| -> Option<String> {
         headers
             .get(name)
             .and_then(|value| value.to_str().ok())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
+            .map(|value| value.trim().to_string())
+    };
+    let query_header = |name: &str, query_key: &str| -> Option<String> {
+        match header(name) {
+            Some(value) => Some(value),
+            None => tunnel_query_param(raw_query.as_deref(), query_key),
+        }
     };
     if header("x-opencode-browser-ticket").is_none() {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let session_id = header("x-opencode-browser-session")
-        .map(str::to_string)
-        .or_else(|| {
-            raw_query
-                .as_deref()
-                .and_then(|query| single_search_param(Some(query), "sessionID"))
-        });
-    let connection_id = header("x-opencode-browser-connection")
-        .map(str::to_string)
-        .or_else(|| {
-            raw_query
-                .as_deref()
-                .and_then(|query| single_search_param(Some(query), "connectionID"))
-        });
-    let protocol_raw = header("x-opencode-browser-protocol")
-        .map(str::to_string)
-        .or_else(|| {
-            raw_query
-                .as_deref()
-                .and_then(|query| single_search_param(Some(query), "protocol"))
-        });
+    let ticket = header("x-opencode-browser-ticket").unwrap_or_default();
+    // NOTE: upstream additionally decodes Session.ID (must start
+    // with "ses"); Stark session ids have no such prefix, so any
+    // non-empty id reaches consume (binding mismatch still 403s
+    // fail-closed without burning the ticket).
+    let session_id =
+        query_header("x-opencode-browser-session", "sessionID").filter(|value| !value.is_empty());
+    let connection_id = query_header("x-opencode-browser-connection", "connectionID")
+        .filter(|value| !value.is_empty());
+    let protocol_raw = query_header("x-opencode-browser-protocol", "protocol");
     let protocol_ok = protocol_raw
-        .and_then(|raw| raw.parse::<f64>().ok())
+        .and_then(|raw| tunnel_js_number(&raw))
         .is_some_and(|value| value == 1.0);
-    if session_id.is_none() || connection_id.is_none() || !protocol_ok {
+    let (Some(session_id), Some(connection_id)) = (session_id, connection_id) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    if !protocol_ok {
         return StatusCode::FORBIDDEN.into_response();
     }
-    // No live attachment can bind a ticket in Stark yet.
-    StatusCode::FORBIDDEN.into_response()
+    // Upstream requestRef: `location[directory]` query, else the
+    // percent-decoded `x-opencode-directory` header, else cwd.
+    // Stark's `?directory=` dialect remains as the last fallback.
+    let directory = tunnel_query_param(raw_query.as_deref(), "location[directory]")
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            header("x-opencode-directory")
+                .filter(|value| !value.is_empty())
+                .map(|value| decode_uri_component(&value))
+        })
+        .unwrap_or_else(|| aliases::query_directory(&state, &query));
+    let Some(binding) = browser_tunnel::gateway().consume_ticket(browser_tunnel::ConsumeInput {
+        ticket,
+        directory: directory.clone(),
+        session_id,
+        connection_id,
+        protocol: browser_tunnel::BROWSER_TUNNEL_PROTOCOL_VERSION,
+    }) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    // Upstream resolves the location services only after a ticket
+    // binds; an unknown directory still fails tagged 404 here (the
+    // ticket is already consumed, as upstream).
+    let mut validation_query = query.clone();
+    validation_query.insert("directory".to_string(), directory);
+    if let Err(response) = permissions::plugin_location(&state, &validation_query) {
+        return *response;
+    }
+    ws.max_message_size(browser_tunnel::MAX_WS_FRAME_BYTES)
+        .max_frame_size(browser_tunnel::MAX_WS_FRAME_BYTES)
+        .on_upgrade(move |socket| async move {
+            (binding.on_upgrade)(socket).await;
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -23383,6 +23460,92 @@ mod tests {
         )
         .await;
         assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+    }
+
+    #[tokio::test]
+    async fn browser_tunnel_upgrades_with_minted_ticket() {
+        use futures_util::StreamExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
+        let app = Router::new()
+            .route(
+                "/api/experimental/browser/tunnel",
+                get(browser_tunnel_handler),
+            )
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        // Mint a ticket bound to dir.path() + session/connection; the
+        // binding's upgrade callback greets the socket with a binary frame.
+        let upgraded: Arc<std::sync::Mutex<bool>> = Default::default();
+        let upgraded_clone = upgraded.clone();
+        let issued = browser_tunnel::gateway()
+            .issue_ticket(browser_tunnel::TicketBinding {
+                directory: dir.path().to_string_lossy().to_string(),
+                session_id: "ses_tunnel".to_string(),
+                connection_id: "conn-9".to_string(),
+                generation: 1,
+                protocol: browser_tunnel::BROWSER_TUNNEL_PROTOCOL_VERSION,
+                on_upgrade: Arc::new(move |mut socket| {
+                    let upgraded = upgraded_clone.clone();
+                    Box::pin(async move {
+                        *upgraded.lock().unwrap() = true;
+                        use axum::extract::ws::Message;
+                        let _ = socket.send(Message::Binary(vec![1, 2, 3].into())).await;
+                    })
+                }),
+            })
+            .expect("issue ticket");
+        let url = format!(
+            "ws://127.0.0.1:{port}/api/experimental/browser/tunnel?location[directory]={}",
+            dir.path().to_string_lossy()
+        );
+        let request =
+            tokio_tungstenite::tungstenite::client::ClientRequestBuilder::new(url.parse().unwrap())
+                .with_header("x-opencode-browser-ticket", issued.ticket.clone())
+                .with_header("x-opencode-browser-session", "ses_tunnel")
+                .with_header("x-opencode-browser-connection", "conn-9")
+                .with_header("x-opencode-browser-protocol", "1");
+        let (mut socket, _response) = tokio_tungstenite::connect_async(request)
+            .await
+            .expect("upgrade with ticket");
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), socket.next())
+            .await
+            .expect("frame within deadline")
+            .expect("frame present")
+            .expect("frame ok");
+        match frame {
+            tokio_tungstenite::tungstenite::Message::Binary(bytes) => {
+                assert_eq!(&bytes[..], &[1, 2, 3]);
+            }
+            other => panic!("expected binary greeting, got {other:?}"),
+        }
+        assert!(*upgraded.lock().unwrap());
+        let _ = socket.close(None).await;
+
+        // The same ticket cannot be replayed.
+        let replay_url = format!(
+            "ws://127.0.0.1:{port}/api/experimental/browser/tunnel?location[directory]={}",
+            dir.path().to_string_lossy()
+        );
+        let replay = tokio_tungstenite::tungstenite::client::ClientRequestBuilder::new(
+            replay_url.parse().unwrap(),
+        )
+        .with_header("x-opencode-browser-ticket", issued.ticket.clone())
+        .with_header("x-opencode-browser-session", "ses_tunnel")
+        .with_header("x-opencode-browser-connection", "conn-9")
+        .with_header("x-opencode-browser-protocol", "1");
+        let reused = tokio_tungstenite::connect_async(replay).await;
+        match reused {
+            Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+                assert_eq!(response.status(), 403);
+            }
+            other => panic!("replayed ticket must be refused, got {other:?}"),
+        }
     }
 
     #[tokio::test]

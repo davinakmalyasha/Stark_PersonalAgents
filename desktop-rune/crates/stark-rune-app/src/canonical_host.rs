@@ -282,10 +282,18 @@ impl SvTimelineHost for RuneTranscriptState {
         session: &str,
         f: impl FnOnce(&opencode_kit::model::Transcript) -> R,
     ) -> Option<R> {
-        with_thread_transcript(self, session, f)
+        if session == self.chat_id.as_str() {
+            return with_thread_transcript(self, session, f);
+        }
+        self.drill_canonical(session)
+            .map(|(transcript, _)| f(&transcript))
     }
     fn transcript_version(&self, session: &str) -> Option<u64> {
-        (session == self.chat_id.as_str()).then(|| transcript_bridge::fingerprint(self))
+        if session == self.chat_id.as_str() {
+            Some(transcript_bridge::fingerprint(self))
+        } else {
+            self.drill_canonical(session).map(|(_, fp)| fp)
+        }
     }
     fn transcript_source_id(&self) -> u64 {
         source_id_for(self)
@@ -490,11 +498,14 @@ impl SvTimelineHost for ShellState {
         if let Some(thread) = self.shell_thread(session) {
             return with_thread_transcript(thread, session, f);
         }
-        None
+        self.shell_drill_canonical(session)
+            .map(|(transcript, _)| f(&transcript))
     }
     fn transcript_version(&self, session: &str) -> Option<u64> {
-        self.shell_thread(session)
-            .map(transcript_bridge::fingerprint)
+        if let Some(thread) = self.shell_thread(session) {
+            return Some(transcript_bridge::fingerprint(thread));
+        }
+        self.shell_drill_canonical(session).map(|(_, fp)| fp)
     }
     fn transcript_source_id(&self) -> u64 {
         source_id_for(&self.transcript)
@@ -844,6 +855,20 @@ impl ShellState {
         thread_mut_by_chat_id(&mut self.canvas.sessions.threads, session)
     }
 
+    fn shell_drill_canonical(
+        &self,
+        session: &str,
+    ) -> Option<(std::rc::Rc<opencode_kit::model::Transcript>, u64)> {
+        if let Some(found) = self.transcript.drill_canonical(session) {
+            return Some(found);
+        }
+        self.canvas
+            .sessions
+            .threads
+            .values()
+            .find_map(|thread| thread.drill_canonical(session))
+    }
+
     fn shell_thread_and_which(
         &self,
         session: &str,
@@ -907,11 +932,25 @@ impl SvTimelineHost for CanvasState {
         session: &str,
         f: impl FnOnce(&opencode_kit::model::Transcript) -> R,
     ) -> Option<R> {
-        thread_by_chat_id(&self.sessions.threads, session)
-            .and_then(|thread| with_thread_transcript(thread, session, f))
+        if let Some(thread) = thread_by_chat_id(&self.sessions.threads, session) {
+            return with_thread_transcript(thread, session, f);
+        }
+        self.sessions
+            .threads
+            .values()
+            .find_map(|thread| thread.drill_canonical(session))
+            .map(|(transcript, _)| f(&transcript))
     }
     fn transcript_version(&self, session: &str) -> Option<u64> {
-        thread_by_chat_id(&self.sessions.threads, session).map(transcript_bridge::fingerprint)
+        match thread_by_chat_id(&self.sessions.threads, session) {
+            Some(thread) => Some(transcript_bridge::fingerprint(thread)),
+            None => self
+                .sessions
+                .threads
+                .values()
+                .find_map(|thread| thread.drill_canonical(session))
+                .map(|(_, fp)| fp),
+        }
     }
     fn transcript_source_id(&self) -> u64 {
         self.sheet_thread().map(source_id_for).unwrap_or(0)

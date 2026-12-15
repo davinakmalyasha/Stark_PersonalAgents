@@ -2189,6 +2189,7 @@ pub fn shell_view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     main = main.child(stage);
     if let Some(thread) = drill_thread {
         if let Some(panel) = crate::rune_transcript::subagent_panel::<ShellState>(
+            s,
             thread,
             Thread::Open,
             drill_chat,

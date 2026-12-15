@@ -1292,6 +1292,11 @@ pub struct RuneTranscriptState {
     pub permission_inbox: Option<
         std::sync::mpsc::Receiver<Result<Option<crate::permission_prompt::PermissionAsk>, String>>,
     >,
+    /// Synthetic child thread backing the canonical drill timeline
+    /// (rows mirrored from the open drill; see `sync_drill_canonical`).
+    pub drill_canonical: std::cell::RefCell<Option<Box<RuneTranscriptState>>>,
+    /// Signature of the rows the synthetic drill thread was synced from.
+    pub drill_canonical_sig: std::cell::Cell<u64>,
 }
 
 impl std::fmt::Debug for RuneTranscriptState {
@@ -1431,6 +1436,8 @@ impl Clone for RuneTranscriptState {
             permission_ask: self.permission_ask.clone(),
             permission_fetched_at: 0.0,
             permission_inbox: None,
+            drill_canonical: std::cell::RefCell::new(None),
+            drill_canonical_sig: std::cell::Cell::new(0),
             canonical_inbox: None,
             inbox_sig: Vec::new(),
         }
@@ -1588,6 +1595,8 @@ impl RuneTranscriptState {
             permission_ask: None,
             permission_fetched_at: 0.0,
             permission_inbox: None,
+            drill_canonical: std::cell::RefCell::new(None),
+            drill_canonical_sig: std::cell::Cell::new(0),
             canonical_inbox: None,
             inbox_sig: Vec::new(),
         }
@@ -1692,6 +1701,8 @@ impl RuneTranscriptState {
             permission_ask: None,
             permission_fetched_at: 0.0,
             permission_inbox: None,
+            drill_canonical: std::cell::RefCell::new(None),
+            drill_canonical_sig: std::cell::Cell::new(0),
             canonical_inbox: None,
             inbox_sig: Vec::new(),
         }
@@ -1801,6 +1812,8 @@ impl RuneTranscriptState {
             permission_ask: None,
             permission_fetched_at: 0.0,
             permission_inbox: None,
+            drill_canonical: std::cell::RefCell::new(None),
+            drill_canonical_sig: std::cell::Cell::new(0),
             canonical_inbox: None,
             inbox_sig: Vec::new(),
         }
@@ -3976,7 +3989,7 @@ pub fn transcript_view_body<
     // a Rune layout store bug (taffy index panic in growth computation).
     // The shell docks the same panel beside its sheet without the panic
     // (different composition); the standalone window is a dev surface.
-    if let Some(panel) = subagent_panel::<S>(s, which, None, 420.0) {
+    if let Some(panel) = subagent_panel::<S>(host, s, which, None, 420.0) {
         root = panel;
     }
     root
@@ -4913,6 +4926,90 @@ fn drill_row_from_msg(r: &ChatMsgRow) -> RowData {
         attachments: r.attachments.clone(),
         metadata: r.metadata.clone(),
         ..RowData::default()
+    }
+}
+
+/// Cheap signature over drill rows + identity (sync guard for the
+/// synthetic canonical drill thread).
+fn drill_rows_sig(rows: &[RowData], child_id: &str, live: bool) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut mix = |v: u64| {
+        h ^= v.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    for b in child_id.bytes() {
+        mix(u64::from(b));
+    }
+    mix(rows.len() as u64);
+    mix(live as u64);
+    let mut total = 0u64;
+    for row in rows {
+        total = total.wrapping_add(row.body.len() as u64);
+        total = total.wrapping_add(row.timeline.len() as u64);
+    }
+    mix(total);
+    if let Some(last) = rows.last() {
+        for b in last.key.bytes() {
+            mix(u64::from(b));
+        }
+        mix(last.body.len() as u64);
+    }
+    h
+}
+
+impl RuneTranscriptState {
+    /// Sync the synthetic drill thread from `rows` (child history) and
+    /// return its bridged canonical transcript. Interior-mutable so the
+    /// drill view (which only has `&self`) can maintain it per frame.
+    pub fn sync_drill_canonical(
+        &self,
+        rows: &[RowData],
+        child_id: &str,
+        workspace_id: &str,
+        model: &str,
+        live: bool,
+    ) -> std::rc::Rc<opencode_kit::model::Transcript> {
+        let sig = drill_rows_sig(rows, child_id, live);
+        let mut slot = self.drill_canonical.borrow_mut();
+        let thread = slot.get_or_insert_with(|| Box::new(RuneTranscriptState::new_empty()));
+        if self.drill_canonical_sig.get() != sig {
+            thread.rows = rows.to_vec();
+            thread.chat_id = child_id.to_string();
+            thread.workspace_id = workspace_id.to_string();
+            thread.model = model.to_string();
+            thread.live = live;
+            // The synthetic thread's own caches start clean per sync.
+            *thread.canonical_cache.borrow_mut() = None;
+            self.drill_canonical_sig.set(sig);
+        }
+        crate::transcript_bridge::canonical_transcript(thread)
+    }
+
+    /// The open drill's canonical transcript + fingerprint, when `session`
+    /// is the drill's child (host `with_transcript` fallback).
+    pub fn drill_canonical(
+        &self,
+        session: &str,
+    ) -> Option<(std::rc::Rc<opencode_kit::model::Transcript>, u64)> {
+        let drill = self.active_subagent.as_ref()?;
+        if drill.child_id != session {
+            return None;
+        }
+        let rows = drill.rows.clone();
+        let transcript = self.sync_drill_canonical(
+            &rows,
+            &drill.child_id,
+            &drill.workspace_id,
+            &self.model.clone(),
+            drill.child_running,
+        );
+        let fingerprint = self
+            .drill_canonical
+            .borrow()
+            .as_ref()
+            .map(|thread| crate::transcript_bridge::fingerprint(thread))
+            .unwrap_or(0);
+        Some((transcript, fingerprint))
     }
 }
 
@@ -7585,11 +7682,14 @@ fn drill_rows<S: TranscriptHost + 'static>(
 /// notice. Stark visuals (same bubbles as the parent); Rune builds it like
 /// `collapsible`/`dialog` conditional content — open state mounts the layer,
 /// no height animation.
-fn subagent_drill_view<S: TranscriptHost + crate::settings::SettingsHost + 'static>(
+fn subagent_drill_view<
+    S: TranscriptHost + crate::settings::SettingsHost + session_view::TimelineHost + 'static,
+>(
+    host: &S,
     s: &RuneTranscriptState,
     which: Thread,
     chat: Option<Thread>,
-    max_w: f32,
+    _max_w: f32,
     panel: bool,
 ) -> El {
     let Some(drill) = s.active_subagent.as_ref() else {
@@ -7605,7 +7705,8 @@ fn subagent_drill_view<S: TranscriptHost + crate::settings::SettingsHost + 'stat
     let retry_label = drill.label.clone();
     let retry_ws = drill.workspace_id.clone();
     let loading = drill.loading;
-    let row_count = drill_rows::<RuneTranscriptState>(s, which, chat).map_or(0, <[RowData]>::len);
+    let source_rows: &[RowData] = drill_rows::<S>(host, which, chat).unwrap_or(&[]);
+    let row_count = source_rows.len();
     let has_error = drill.error.is_some();
     // Header (`.subagent-session-view-header`): 52pt, 14px sides, hairline.
     let mut header = row()
@@ -7794,48 +7895,30 @@ fn subagent_drill_view<S: TranscriptHost + crate::settings::SettingsHost + 'stat
                     .color(home_ink("#70727b")),
             )
     } else {
+        // Canonical child transcript: the same upstream timeline as the
+        // main surface, fed by the synthetic drill thread synced from
+        // these rows (see `sync_drill_canonical`).
+        let pal = session_view::palette::pal(true);
+        let transcript = s.sync_drill_canonical(
+            source_rows,
+            &drill.child_id,
+            &drill.workspace_id,
+            &s.model,
+            drill.child_running,
+        );
         col()
             .key("subagent-view-rows")
             .w_full()
-            .pl(if panel { 16.0 } else { 32.0 })
-            .pr(16.0)
-            .pt(12.0)
-            .pb(12.0)
-            .growth(GrowthSpec::default())
-            .selection_group(true)
-            .virtual_rows(
-                row_count,
-                ESTIMATED_ROW_H,
-                move |s: &S, i| {
-                    let key = drill_rows::<S>(s, which, chat)
-                        .and_then(|rows| rows.get(i))
-                        .map(|r| r.key.clone())
-                        .unwrap_or_default();
-                    Cow::Owned(key)
-                },
-                move |s: &S, i| {
-                    let Some(r) = drill_rows::<S>(s, which, chat).and_then(|rows| rows.get(i))
-                    else {
-                        return col().key(format!("subagent-row-missing-{i}"));
-                    };
-                    // Same builders as the parent body (Stark bubbles); drill
-                    // tool toggles resolve through `toggle_tool`'s drill-row
-                    // search (see `activity.rs`).
-                    let group = match r.role {
-                        "user" => home_user_row::<S>(s, which, r, max_w),
-                        "error" => {
-                            let retry = String::new();
-                            home_error_row::<S>(s, which, r, &retry)
-                        }
-                        "system" => home_system_row(r),
-                        _ => home_agent_row::<S>(s, which, r, false, ""),
-                    };
-                    col()
-                        .key(format!("subagent-row-{}", r.key))
-                        .w_full()
-                        .child(group)
-                },
-            )
+            .grow(1.0)
+            .min_h(0.0)
+            .child(session_view::timeline_area(
+                host,
+                &pal,
+                &drill.child_id,
+                Some(&transcript),
+                Vec::new(),
+                None,
+            ))
     };
     // Child prompt dock: the same composer as the main chat, bound to the
     // child's card thread so sends stream into this panel.
@@ -7882,13 +7965,19 @@ fn subagent_drill_view<S: TranscriptHost + crate::settings::SettingsHost + 'stat
         .fill(home_ink("#0b0b0b"))
         .child(header)
         .child(
-            col()
-                .key("subagent-view-body")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec { stick_bottom: true })
-                .child(body),
+            // Canonical rows carry their own scroll viewport; the legacy
+            // loading/error/empty states keep Stark's stick-bottom wrapper.
+            if !(loading && row_count == 0) && !has_error && row_count > 0 {
+                body
+            } else {
+                col()
+                    .key("subagent-view-body")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec { stick_bottom: true })
+                    .child(body)
+            },
         )
         .child(dock)
 }
@@ -7896,7 +7985,10 @@ fn subagent_drill_view<S: TranscriptHost + crate::settings::SettingsHost + 'stat
 /// Right-hand subagent session panel (`SubagentSessionView` docked like the
 /// reference split view): the main chat stays visible and the child session
 /// slides in beside it. Desktop only; phones keep the full-width drill.
-pub fn subagent_panel<S: TranscriptHost + crate::settings::SettingsHost + 'static>(
+pub fn subagent_panel<
+    S: TranscriptHost + crate::settings::SettingsHost + session_view::TimelineHost + 'static,
+>(
+    host: &S,
     s: &RuneTranscriptState,
     which: Thread,
     chat: Option<Thread>,
@@ -7914,6 +8006,7 @@ pub fn subagent_panel<S: TranscriptHost + crate::settings::SettingsHost + 'stati
             .border_sides([1.0, 0.0, 0.0, 0.0], home_rgba(255.0, 255.0, 255.0, 0.10))
             .border_layout()
             .child(subagent_drill_view::<S>(
+                host,
                 s,
                 which,
                 chat,
@@ -10435,7 +10528,10 @@ mod tests {
     fn tapping_delegation_card_opens_drill() {
         use crate::stream_accum::{ChildRef, LiveToolEvent, StreamSegment, ToolStatus};
         fn home_view(s: &RuneTranscriptState, _cx: &mut Cx<RuneTranscriptState>) -> El {
-            let mut root = col().key("test-home").w_full().h_full();
+            // Shell composition: canonical main transcript with the drill
+            // panel docked beside it in a row (guards the dual-scroll
+            // layout composition the standalone pin used to panic on).
+            let mut root = row().key("test-home").w_full().h_full().min_h(0.0);
             root = root.child(home_transcript_body::<RuneTranscriptState>(
                 s,
                 Thread::Main,
@@ -10443,7 +10539,8 @@ mod tests {
                 720.0,
                 false,
             ));
-            if let Some(panel) = subagent_panel::<RuneTranscriptState>(s, Thread::Main, None, 420.0)
+            if let Some(panel) =
+                subagent_panel::<RuneTranscriptState>(s, s, Thread::Main, None, 420.0)
             {
                 root = root.child(panel);
             }

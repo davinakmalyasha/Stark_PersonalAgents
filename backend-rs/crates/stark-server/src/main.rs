@@ -1889,6 +1889,14 @@ async fn main() -> anyhow::Result<()> {
         shutdown.clone(),
     )));
     fs_routes::init_file_watch(state.event_feed.clone());
+    // MCP bus publishing: lifecycle + experimental event hooks in
+    // stark-tools republish onto the global event feed.
+    {
+        let feed = state.event_feed.clone();
+        stark_tools::set_mcp_bus_hook(Arc::new(move |event_type, data| {
+            feed.publish(&ServerEvent::new(&event_type, data));
+        }));
+    }
     // Global event feed relay: RunManager tap -> EventFeed publish.
     {
         let feed = state.event_feed.clone();
@@ -1905,6 +1913,13 @@ async fn main() -> anyhow::Result<()> {
             }
         }));
     }
+    // Config watcher (upstream fs watcher + debounced reload):
+    // publish `config.updated` when the config signature changes.
+    background.push(spawn_config_watcher(
+        state.config.clone(),
+        state.event_feed.clone(),
+        shutdown.clone(),
+    ));
     // Permission/form service events relay onto session streams + feed.
     background.push(spawn_session_relay(
         state.clone(),
@@ -6989,6 +7004,32 @@ fn emit_session_event(state: &ServerState, chat_id: &str, event: ServerEvent) {
         state.event_feed.publish(&event);
     }
     state.spaces.emit(chat_id, event);
+}
+
+/// Watches the config signature (providers file, provider keys,
+/// agent files) and publishes upstream's `config.updated` on
+/// change. Polling `revision()` also reloads config state via
+/// `ensure_fresh`, mirroring upstream's reload-on-watch.
+fn spawn_config_watcher(
+    config: Arc<stark_config::ConfigStore>,
+    feed: Arc<event_feed::EventFeed>,
+    shutdown: tokio_util::sync::CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut revision = config.revision();
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => break,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {
+                    let next = config.revision();
+                    if next != revision {
+                        revision = next;
+                        feed.publish(&ServerEvent::new("config.updated", json!({})));
+                    }
+                }
+            }
+        }
+    })
 }
 
 /// Relays service-broadcast events (permissions/forms) onto the
@@ -21862,6 +21903,45 @@ mod tests {
         let value: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(value["_tag"], "SessionNotFoundError");
         assert_eq!(value["sessionID"], "ses-missing");
+    }
+
+    #[tokio::test]
+    async fn config_watcher_publishes_on_signature_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
+        let (_id, mut rx) = state
+            .event_feed
+            .subscribe(Some(HashSet::from(["config.updated".to_string()])));
+        let shutdown = CancellationToken::new();
+        let watcher = spawn_config_watcher(
+            state.config.clone(),
+            state.event_feed.clone(),
+            shutdown.clone(),
+        );
+
+        // Baseline: no event without a config change.
+        let early = tokio::time::timeout(std::time::Duration::from_millis(700), rx.recv()).await;
+        assert!(early.is_err(), "unexpected early frame: {early:?}");
+
+        // Change providers.json content (different length bumps the
+        // signature stamp deterministically).
+        let providers_path = dir
+            .path()
+            .join(".deep_agents")
+            .join("config")
+            .join("providers.json");
+        let original = std::fs::read_to_string(&providers_path).unwrap();
+        std::fs::write(&providers_path, format!("{original}\n")).unwrap();
+
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+            .await
+            .expect("config.updated within deadline")
+            .expect("feed open");
+        assert!(frame.contains("config.updated"), "{frame}");
+        assert!(frame.contains("\"data\":{}"), "{frame}");
+
+        shutdown.cancel();
+        let _ = watcher.await;
     }
 
     #[test]

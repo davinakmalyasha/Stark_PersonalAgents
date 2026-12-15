@@ -802,6 +802,13 @@ struct Signature {
     providers: Option<(u64, u128)>,
     agents: BTreeMap<String, (u64, u128)>,
     keys: Option<(u64, u128)>,
+    /// Global config documents (opencode.json/.jsonc) + explicit
+    /// OPENCODE_CONFIG file, in candidate order. These drive the
+    /// process-global experimental flags layer.
+    documents: Vec<Option<(u64, u128)>>,
+    /// `.deep_agents/mcp_servers.json` stamp (MCP config reload
+    /// signal; the MCP manager itself re-reads per use).
+    mcp: Option<(u64, u128)>,
 }
 
 impl Signature {
@@ -810,6 +817,8 @@ impl Signature {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         self.providers.hash(&mut hasher);
         self.keys.hash(&mut hasher);
+        self.documents.hash(&mut hasher);
+        self.mcp.hash(&mut hasher);
         self.agents.len().hash(&mut hasher);
         for (key, stamp) in &self.agents {
             key.hash(&mut hasher);
@@ -822,6 +831,16 @@ impl Signature {
         let dir = root.join(".deep_agents").join("config");
         let providers = file_stamp(&dir.join("providers.json"));
         let keys = file_stamp(&provider_keys_path(root));
+        let mut documents: Vec<Option<(u64, u128)>> = document::global_candidates(root)
+            .iter()
+            .map(|path| file_stamp(path))
+            .collect();
+        if let Ok(explicit) = std::env::var("OPENCODE_CONFIG")
+            && !explicit.is_empty()
+        {
+            documents.push(file_stamp(&PathBuf::from(explicit)));
+        }
+        let mcp = file_stamp(&root.join(".deep_agents").join("mcp_servers.json"));
         let mut agents = BTreeMap::new();
         if let Ok(entries) = std::fs::read_dir(dir.join("agents")) {
             for entry in entries.flatten() {
@@ -841,6 +860,8 @@ impl Signature {
             providers,
             agents,
             keys,
+            documents,
+            mcp,
         }
     }
 }
@@ -1149,6 +1170,9 @@ impl ConfigStore {
         if let Ok(mut current) = self.signature.lock() {
             *current = signature;
         }
+        // Global documents feed the process flags layer; refresh
+        // on every reload path (mirrors `reload()`).
+        document::refresh_global(&self.root);
     }
 
     pub fn providers(&self) -> ProvidersFile {

@@ -478,11 +478,17 @@ impl McpServer {
     }
 
     fn set_status(&self, status: &str, error: &str) {
+        let previous = self.status();
         if let Ok(mut value) = self.status.write() {
             *value = status.to_string();
         }
         if let Ok(mut value) = self.error.write() {
             *value = error.to_string();
+        }
+        // Upstream publishes `mcp.status.changed` when status
+        // settles (connected/failed/disabled), not mid-transition.
+        if previous != status && matches!(status, "connected" | "failed" | "disabled") {
+            emit_mcp_bus("mcp.status.changed", json!({"server": self.name}));
         }
     }
 
@@ -663,6 +669,35 @@ pub struct OpenEventStream {
     pub queue: tokio::sync::mpsc::UnboundedSender<crate::mcp_events::EventMessage>,
     pub heard: Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
     pub silence: std::sync::Mutex<Duration>,
+    /// Owning server (for bus publishing).
+    pub server: String,
+}
+
+/// Bus publish hook (upstream `bus.publish` for MCP lifecycle and
+/// experimental event events). The server registers one that
+/// republishes onto the global event feed; tools stays
+/// transport-agnostic (layering: stark-tools < stark-server).
+pub type McpBusHook = Arc<dyn Fn(String, Value) + Send + Sync>;
+
+fn mcp_bus_hook() -> &'static std::sync::Mutex<Option<McpBusHook>> {
+    static HOOK: OnceLock<std::sync::Mutex<Option<McpBusHook>>> = OnceLock::new();
+    HOOK.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+pub fn set_mcp_bus_hook(hook: McpBusHook) {
+    if let Ok(mut slot) = mcp_bus_hook().lock() {
+        *slot = Some(hook);
+    }
+}
+
+pub(crate) fn emit_mcp_bus(event_type: &str, data: Value) {
+    let hook = mcp_bus_hook()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone();
+    if let Some(hook) = hook {
+        hook(event_type.to_string(), data);
+    }
 }
 
 pub(crate) fn event_streams()
@@ -2334,6 +2369,8 @@ impl McpManager {
                 }
                 server.resources_changed.store(false, Ordering::Release);
                 server.prompts_changed.store(false, Ordering::Release);
+                emit_mcp_bus("mcp.resources.changed", json!({"server": name}));
+                emit_mcp_bus("mcp.prompts.changed", json!({"server": name}));
             }
             tools
         };
@@ -2350,6 +2387,9 @@ impl McpManager {
                 *current = tools.into_iter().take(MAX_TOOLS_PER_SERVER).collect();
             }
             server.bump_revision();
+            // Upstream retainedChanged publishes tools + skills together.
+            emit_mcp_bus("mcp.tools.changed", json!({"server": name}));
+            emit_mcp_bus("mcp.skills.changed", json!({"server": name}));
         }
         {
             let mut last = server.last_refresh.lock().await;
@@ -4468,6 +4508,70 @@ fn truncate(value: &str, cap: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bus_hook_publishes_status_and_experimental_events() {
+        let captured = Arc::new(std::sync::Mutex::new(Vec::<(String, Value)>::new()));
+        let sink = captured.clone();
+        set_mcp_bus_hook(Arc::new(move |event_type, data| {
+            sink.lock().unwrap().push((event_type, data));
+        }));
+
+        // Settled transitions publish; transient/no-op do not.
+        let server = McpServer::new("bus-srv".to_string(), ServerConfig::default());
+        server.set_status("starting", "");
+        server.set_status("connected", "");
+        server.set_status("connected", "");
+
+        // Routed experimental events publish with stream identity.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let stream = Arc::new(OpenEventStream {
+            queue: tx,
+            heard: Arc::new(std::sync::Mutex::new(None)),
+            silence: std::sync::Mutex::new(std::time::Duration::from_secs(60)),
+            server: "bus-srv".to_string(),
+        });
+        event_streams()
+            .lock()
+            .unwrap()
+            .insert("sub-bus-1".to_string(), stream);
+        let notification = rmcp::model::CustomNotification {
+            extensions: rmcp::model::Extensions::default(),
+            method: "notifications/events/event".to_string(),
+            params: Some(json!({
+                "eventId": "ev-1",
+                "name": "thing",
+                "timestamp": "2026-01-01T00:00:00Z",
+                "data": {"a": 1},
+                "cursor": "c-9",
+                "_meta": {"io.modelcontextprotocol/subscriptionId": "sub-bus-1"},
+            })),
+        };
+        crate::mcp_events::route_event_notification(&notification);
+        let message = rx.try_recv().expect("stream receives event");
+        assert!(matches!(
+            message,
+            crate::mcp_events::EventMessage::Event { .. }
+        ));
+        event_streams().lock().unwrap().remove("sub-bus-1");
+
+        let events = captured.lock().unwrap();
+        let status: Vec<&Value> = events
+            .iter()
+            .filter(|(kind, data)| kind == "mcp.status.changed" && data["server"] == "bus-srv")
+            .map(|(_, data)| data)
+            .collect();
+        assert_eq!(status.len(), 1, "{events:?}");
+        let experimental: Vec<&Value> = events
+            .iter()
+            .filter(|(kind, data)| kind == "experimental.mcp.event" && data["id"] == "sub-bus-1")
+            .map(|(_, data)| data)
+            .collect();
+        assert_eq!(experimental.len(), 1, "{events:?}");
+        assert_eq!(experimental[0]["server"], "bus-srv");
+        assert_eq!(experimental[0]["eventId"], "ev-1");
+        assert_eq!(experimental[0]["cursor"], "c-9");
+    }
 
     #[test]
     fn codemode_mcp_partition_respects_server_config() {

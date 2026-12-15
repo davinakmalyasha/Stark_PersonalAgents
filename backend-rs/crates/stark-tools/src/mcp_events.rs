@@ -189,6 +189,27 @@ pub fn route_event_notification(notification: &rmcp::model::CustomNotification) 
         },
         _ => return,
     };
+    if let EventMessage::Event {
+        event_id,
+        name,
+        timestamp,
+        data,
+        cursor,
+    } = &message
+    {
+        crate::mcp::emit_mcp_bus(
+            "experimental.mcp.event",
+            json!({
+                "id": sub_id,
+                "server": stream.server,
+                "name": name,
+                "eventId": event_id,
+                "timestamp": timestamp,
+                "data": data,
+                "cursor": cursor,
+            }),
+        );
+    }
     let _ = stream.queue.send(message);
     pulse_event_stream(&sub_id);
 }
@@ -477,6 +498,7 @@ pub async fn open_event_stream(
         queue: tx.clone(),
         heard: Arc::new(std::sync::Mutex::new(None)),
         silence: std::sync::Mutex::new(UNGRANTED_SILENCE),
+        server: server_name.to_string(),
     });
     let mut params = json!({"name": event_name});
     if let Some(arguments) = &arguments {
@@ -537,14 +559,20 @@ pub async fn open_event_stream(
                 message,
             })
             .and_then(|result| result);
+        let mut opened_id: Option<String> = None;
         let result = match handle {
             Ok(handle) => {
                 let request_id = handle.id.to_string();
                 {
                     let mut streams = event_streams().lock().unwrap_or_else(|p| p.into_inner());
                     streams.retain(|_, open| !Arc::ptr_eq(open, &stream_owned));
-                    streams.insert(request_id, stream_owned.clone());
+                    streams.insert(request_id.clone(), stream_owned.clone());
                 }
+                opened_id = Some(request_id.clone());
+                crate::mcp::emit_mcp_bus(
+                    "experimental.mcp.subscription.changed",
+                    json!({"id": request_id}),
+                );
                 await_stream_response(handle, &stream_owned, &server_owned).await
             }
             Err(error) => Err(error),
@@ -554,6 +582,9 @@ pub async fn open_event_stream(
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .retain(|_, open| !Arc::ptr_eq(open, &stream_owned));
+        if let Some(id) = opened_id {
+            crate::mcp::emit_mcp_bus("experimental.mcp.subscription.changed", json!({"id": id}));
+        }
         match result {
             Ok(()) => {}
             Err(error) => {

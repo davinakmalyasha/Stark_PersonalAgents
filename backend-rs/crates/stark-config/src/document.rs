@@ -33,7 +33,7 @@ pub struct ConfigEntry {
     pub value: Value,
 }
 
-fn global_candidates(harness_root: &Path) -> Vec<PathBuf> {
+pub(crate) fn global_candidates(harness_root: &Path) -> Vec<PathBuf> {
     let dir = harness_root.join(".deep_agents").join("config");
     vec![dir.join("opencode.json"), dir.join("opencode.jsonc")]
 }

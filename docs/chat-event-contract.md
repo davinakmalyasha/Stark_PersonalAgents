@@ -905,6 +905,26 @@ the internal plugin list); the API reference section appends
 only under the `opencode_api` flag, listing Stark's implemented
 route groups.
 
+## MCP bus events
+
+MCP lifecycle publishes onto the global event feed via a
+stark-tools bus hook registered at server startup:
+`mcp.status.changed` `{server}` when a server's status settles
+(connected/failed/disabled; transient states do not publish),
+`mcp.tools.changed` + `mcp.skills.changed` `{server}` when a
+refresh changes the retained tool set, `mcp.resources.changed`
++ `mcp.prompts.changed` `{server}` after a catalog refresh,
+`experimental.mcp.event` `{id, server, name, eventId,
+timestamp, data, cursor}` for each routed subscription event,
+and `experimental.mcp.subscription.changed` `{id}` when a
+followed stream opens and closes. Divergences: experimental
+events publish at route ingress for every open stream
+(upstream publishes at follow delivery with position gating;
+at-least-once dedupe on `id`/`eventId` is the consumer
+contract either way), and subscription ids are the ephemeral
+JSON-RPC request ids rather than upstream's persistent
+subscription registry ids.
+
 ## Integrations and credentials
 
 `GET /api/integration` and `GET /api/integration/{id}` list
@@ -1353,6 +1373,27 @@ from filesystem markers per request instead of stored
 resolve-time state; rows seed lazily at list/create instead of at
 resolve; project ids are Stark per-folder workspace ids, so clones
 do not merge into one upstream project.
+
+## Config watcher
+
+A background task polls the config signature (providers file,
+provider keys, agent files, global documents + explicit config
+file, and the MCP servers file under the harness root) and
+publishes `config.updated` (`{}` data) to the global event feed
+on change; polling `revision()` also reloads config state and
+the global flags layer. Upstream uses filesystem watches with
+100ms debounce and deep-equal publish gating over a larger
+discovery set; Stark's stamp-based signature can publish on
+content-identical rewrites/touches and can miss
+mtime-preserved same-length edits. Excluded layers: per-workspace
+project documents (read fresh per request) and skills/commands
+directories. Credential switches land in the keys file and are
+covered by the signature. Granular
+`agent.updated`/`provider.updated`/`model.updated`/
+`command.updated` events are published by their owning domains
+upstream on config change — Stark emits none of them yet (the
+watcher emitting only `config.updated` matches upstream's
+reload; the domain projections are a separate gap).
 
 ## Forms
 

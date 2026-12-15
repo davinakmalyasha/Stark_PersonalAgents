@@ -540,7 +540,16 @@ fn error_message(row: &RowData, created: i64) -> Value {
 /// One Stark agent row → one canonical assistant message per run (a turn's
 /// earlier runs are carried on the owner row by `coalesce_agent_turns`).
 fn agent_messages(state: &RuneTranscriptState, row: &RowData, cursor: &mut i64) -> Vec<Value> {
-    let created_row = iso_ms(&row.at).unwrap_or(0).max(*cursor);
+    // Persisted agent timestamps stamp the END of the run (finalize writes
+    // `now`): recover the step start by subtracting the recorded duration
+    // so canonical elapsed/hover clocks read like the server's.
+    let total_duration_ms = duration_ms(&row.duration).unwrap_or(0);
+    let end_ms = iso_ms(&row.at).unwrap_or(0);
+    let created_row = if row.is_streaming || end_ms == 0 {
+        end_ms.max(*cursor)
+    } else {
+        (end_ms - total_duration_ms).max(*cursor)
+    };
     let runs = crate::rune_transcript::turn_runs_of(row);
     // Live rows carry their segments on the accumulator, which
     // `turn_runs_of`'s activity/timeline/steps projections never read —
@@ -612,12 +621,24 @@ fn agent_messages(state: &RuneTranscriptState, row: &RowData, cursor: &mut i64) 
         if !agent.is_empty() {
             message["agent"] = json!(agent);
         }
-        if last
-            && row.is_streaming
-            && !state.model.trim().is_empty()
-            && state.model != "Automatic Fallback"
-        {
-            message["model"] = json!({ "id": state.model, "providerID": "", "variant": "" });
+        if last {
+            // Settled rows carry their model in persisted metadata when the
+            // backend recorded it; live rows fall back to the dock model.
+            let meta_model = match row.metadata.get("model") {
+                Some(m @ Value::Object(_)) => Some(m.clone()),
+                Some(Value::String(s)) if !s.trim().is_empty() => {
+                    Some(json!({ "id": s, "providerID": "", "variant": "" }))
+                }
+                _ => None,
+            };
+            if let Some(model) = meta_model {
+                message["model"] = model;
+            } else if row.is_streaming
+                && !state.model.trim().is_empty()
+                && state.model != "Automatic Fallback"
+            {
+                message["model"] = json!({ "id": state.model, "providerID": "", "variant": "" });
+            }
         }
         if last && (row.has_usage || row.tokens_in > 0 || row.tokens_out > 0) {
             let (input, output, cache_read) = match &row.run_usage {
@@ -937,7 +958,7 @@ fn tool_part_with(
         None => (ev.id.clone(), normalize_input(&name, ev)),
     };
     let output = if include_output {
-        first_nonempty(&[
+        let text = first_nonempty(&[
             ev.metadata
                 .as_ref()
                 .and_then(|m| m.get("output"))
@@ -950,7 +971,23 @@ fn tool_part_with(
                 .and_then(Value::as_str)
                 .unwrap_or(""),
         ])
-        .to_string()
+        .to_string();
+        if text.is_empty() {
+            // Structured MCP/custom outputs ride metadata as JSON values;
+            // serialize them as the card body instead of losing them to
+            // the 300-char preview.
+            match ev
+                .metadata
+                .as_ref()
+                .and_then(|m| m.get("output"))
+                .filter(|value| !value.is_null() && !value.is_string())
+            {
+                Some(value) => serde_json::to_string(value).unwrap_or_default(),
+                None => text,
+            }
+        } else {
+            text
+        }
     } else {
         String::new()
     };
@@ -1457,6 +1494,27 @@ mod tests {
         let raw = tool.payload.raw_metadata();
         assert!(raw.contains("\"answers\""), "answers synthesized: {raw}");
         assert!(raw.contains("free text"), "custom answer preserved: {raw}");
+    }
+
+    #[test]
+    fn background_result_rows_become_synthetic_notices() {
+        let mut state = RuneTranscriptState::new_empty();
+        state.rows = vec![RowData {
+            key: "wake-1".to_string(),
+            role: "user",
+            body: "<background-result kind=\"shell\" id=\"sh_9\" state=\"completed\" command=\"make build\">\nbuild ok\n</background-result>".to_string(),
+            at: "2026-12-15T00:00:00Z".to_string(),
+            ..RowData::default()
+        }];
+        let transcript = build_transcript(&state);
+        let opencode_kit::model::Message::Notice(notice) = &transcript.messages[0] else {
+            panic!("synthetic notice, got {:?}", transcript.messages[0]);
+        };
+        assert!(
+            matches!(&notice.kind, opencode_kit::model::NoticeKind::Finished(f) if !f.subagent),
+            "shell finish notice: {:?}",
+            notice.kind
+        );
     }
 
     #[test]

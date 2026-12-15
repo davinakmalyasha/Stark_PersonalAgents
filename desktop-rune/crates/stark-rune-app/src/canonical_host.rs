@@ -711,6 +711,14 @@ impl SvTimelineHost for ShellState {
             })
             .collect()
     }
+    fn for_each_tracked_session(&self, mut f: impl FnMut(&str)) {
+        f(&self.transcript.chat_id);
+        for thread in self.canvas.sessions.threads.values() {
+            if thread.chat_id != self.transcript.chat_id {
+                f(&thread.chat_id);
+            }
+        }
+    }
     fn shell_output(&self, shell: &str) -> Option<&str> {
         if let Some(out) = self.transcript.shell_follow.get(shell) {
             return Some(out.output.as_str());
@@ -777,6 +785,35 @@ impl SvTimelineHost for ShellState {
     fn inbox_for(&self, session: &str) -> Option<&opencode_kit::model::Inbox> {
         self.shell_thread(session)
             .and_then(|thread| thread.canonical_inbox.as_ref())
+    }
+    fn reply_media_sources(
+        &self,
+        session: &str,
+        files: &[(&str, Option<&str>)],
+        lookup: bool,
+    ) -> Vec<Option<String>> {
+        reply_media_sources_for(self.session_directory(session), files, lookup)
+    }
+    fn reply_media_version(&self, session: &str) -> u64 {
+        reply_media_version_for(self.session_directory(session))
+    }
+    fn load_reply_media(
+        &mut self,
+        _kind: session_view::media::ClipKind,
+        _key: &session_view::media::ClipKey,
+        _token: u64,
+        path: &str,
+        folder: Option<&str>,
+        _lookup: bool,
+        _tx: &mut Tx,
+    ) -> session_view::media::ReplyMediaLoad {
+        let directory = self
+            .active_session_id()
+            .and_then(|session| self.session_directory(session));
+        match resolve_reply_media(directory, path, folder) {
+            Some(resolved) => session_view::media::ReplyMediaLoad::Ready(resolved),
+            None => session_view::media::ReplyMediaLoad::Failed,
+        }
     }
     session_view::delegate_view_state!(canonical_view);
 }
@@ -1009,6 +1046,11 @@ impl SvTimelineHost for CanvasState {
     ) -> Option<std::rc::Rc<std::collections::HashMap<String, Option<String>>>> {
         code_links_for(self.session_directory(session), body, live)
     }
+    fn for_each_tracked_session(&self, mut f: impl FnMut(&str)) {
+        for thread in self.sessions.threads.values() {
+            f(&thread.chat_id);
+        }
+    }
     fn shell_output(&self, shell: &str) -> Option<&str> {
         self.sessions
             .threads
@@ -1065,6 +1107,35 @@ impl SvTimelineHost for CanvasState {
     fn inbox_for(&self, session: &str) -> Option<&opencode_kit::model::Inbox> {
         thread_by_chat_id(&self.sessions.threads, session)
             .and_then(|thread| thread.canonical_inbox.as_ref())
+    }
+    fn reply_media_sources(
+        &self,
+        session: &str,
+        files: &[(&str, Option<&str>)],
+        lookup: bool,
+    ) -> Vec<Option<String>> {
+        reply_media_sources_for(self.session_directory(session), files, lookup)
+    }
+    fn reply_media_version(&self, session: &str) -> u64 {
+        reply_media_version_for(self.session_directory(session))
+    }
+    fn load_reply_media(
+        &mut self,
+        _kind: session_view::media::ClipKind,
+        _key: &session_view::media::ClipKey,
+        _token: u64,
+        path: &str,
+        folder: Option<&str>,
+        _lookup: bool,
+        _tx: &mut Tx,
+    ) -> session_view::media::ReplyMediaLoad {
+        let directory = self
+            .active_session_id()
+            .and_then(|session| self.session_directory(session));
+        match resolve_reply_media(directory, path, folder) {
+            Some(resolved) => session_view::media::ReplyMediaLoad::Ready(resolved),
+            None => session_view::media::ReplyMediaLoad::Failed,
+        }
     }
     session_view::delegate_view_state!(canonical_view);
 }
@@ -1200,6 +1271,77 @@ fn code_links_for(
         }
         (!map.is_empty()).then(|| std::rc::Rc::new(map))
     }
+}
+
+/// Resolve one reply-media reference to a verified local path inside the
+/// session directory (native only; the browser build has no local files).
+fn resolve_reply_media(
+    directory: Option<&str>,
+    path: &str,
+    folder: Option<&str>,
+) -> Option<String> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (directory, path, folder);
+        None
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let raw = std::path::Path::new(path);
+        let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+        if raw.is_absolute() {
+            candidates.push(raw.to_path_buf());
+        } else {
+            if let Some(folder) = folder {
+                let folder_path = std::path::Path::new(folder);
+                candidates.push(if folder_path.is_absolute() {
+                    folder_path.join(raw)
+                } else if let Some(dir) = directory {
+                    std::path::Path::new(dir).join(folder_path).join(raw)
+                } else {
+                    folder_path.join(raw)
+                });
+            }
+            if let Some(dir) = directory {
+                candidates.push(std::path::Path::new(dir).join(raw));
+            }
+            candidates.push(raw.to_path_buf());
+        }
+        let root = directory
+            .map(std::path::Path::new)
+            .and_then(|dir| std::fs::canonicalize(dir).ok());
+        for candidate in candidates {
+            let Ok(resolved) = std::fs::canonicalize(&candidate) else {
+                continue;
+            };
+            if let Some(root) = &root {
+                if !resolved.starts_with(root) {
+                    continue;
+                }
+            }
+            if resolved.is_file() {
+                return Some(resolved.to_string_lossy().into_owned());
+            }
+        }
+        None
+    }
+}
+
+fn reply_media_sources_for(
+    directory: Option<&str>,
+    files: &[(&str, Option<&str>)],
+    _lookup: bool,
+) -> Vec<Option<String>> {
+    files
+        .iter()
+        .map(|(path, folder)| resolve_reply_media(directory, path, *folder))
+        .collect()
+}
+
+fn reply_media_version_for(directory: Option<&str>) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    directory.hash(&mut hasher);
+    hasher.finish()
 }
 
 struct MenuActions<S> {
@@ -1413,4 +1555,36 @@ pub fn poll_canvas(s: &mut CanvasState, now: f64, tx: &mut Tx) -> bool {
 pub fn poll_transcript(s: &mut RuneTranscriptState, now: f64, tx: &mut Tx) -> bool {
     crate::rune_transcript::sync_canonical_inbox(s);
     opencode_ui::popup::poll(s, tx) | session_view::poll(s, now, tx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_reply_media_verifies_inside_session_dir() {
+        #[cfg(target_arch = "wasm32")]
+        {
+            assert!(resolve_reply_media(None, "x.png", None).is_none());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let dir = std::env::temp_dir()
+                .join(format!("stark-reply-media-{}", crate::clock::now_millis()));
+            std::fs::create_dir_all(dir.join("shots")).expect("temp dir");
+            let inside = dir.join("shots").join("a.png");
+            std::fs::write(&inside, b"png").expect("write fixture");
+            let dir_str = dir.to_string_lossy().into_owned();
+            // Relative to session dir, and via a folder hint.
+            assert!(resolve_reply_media(Some(&dir_str), "shots/a.png", None).is_some());
+            assert!(
+                resolve_reply_media(Some(&dir_str), "a.png", Some("shots")).is_some(),
+                "folder hint resolves inside the session dir"
+            );
+            // Missing files and escapes outside the session dir refuse.
+            assert!(resolve_reply_media(Some(&dir_str), "shots/missing.png", None).is_none());
+            assert!(resolve_reply_media(Some(&dir_str), "../escape.png", None).is_none());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 }

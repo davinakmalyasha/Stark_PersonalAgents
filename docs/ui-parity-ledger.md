@@ -95,11 +95,10 @@ each gap is tracked until the backend supplies the field.
 3. **Reasoning timing.** Persist per-thought `started`/`completed` (the
    client stamps `ms` from its own clock; backend rollout backfill exists)
    so `Thought Ns` survives reload exactly.
-4. **Edit/patch diff metadata shape.** Canonical cards read
-   `metadata.files[*].{filePath,before,after}` / diffs; Stark emits
-   `{file,status,additions,deletions,patch}`. Either emit the canonical
-   shape or the bridge keeps translating (today: patch text rides in the
-   tool output/metadata and the canonical fallback renders it).
+4. **Edit/patch diff depth.** Stark's `{file,status,additions,deletions,patch}`
+   already matches canonical `FilesScan` (cards + counts render). Including
+   `before`/`after` per file would deepen the canonical diff view; without
+   them the card shows counts + patch text only.
 5. **Subagent linkage.** Keep `children` refs (`chatId/agentName/label/
    workspaceId/jobId`) + call→child `sessionID` + child status/latest-step/
    result/error so canonical subagent rows and the background panel are exact.
@@ -107,6 +106,31 @@ each gap is tracked until the backend supplies the field.
    `data`/`uri` media; Stark attachments reference server URLs/paths. The
    host media fetch path is the long-term fix; until then canonical bubbles
    show name/type chips without decoded previews for those rows.
+   (UI side now inlines on-disk native attachments as data URIs at bridge
+   time, capped at 16 MiB; wasm/server-URL attachments still need this.)
+7. **Rollout replay loses tool metadata.** `/log` replay deltas carry only
+   `{kind,tool,id,ok,preview}` — no `metadata`, `ms`, `children`, or
+   child-session linkage — so a row rebuilt from replay loses diff cards,
+   shell/subagent linkage, and durations vs the `liveTimeline` path
+   (three renderings of one call today: live / liveTimeline / replay).
+   Replay should carry the same fields as live `tool_finished`.
+8. **Full tool output in deltas.** Live `tool_finished.text` is a 300-char
+   preview (`stark-core`), so expanded read/grep/error bodies truncate
+   mid-line wherever metadata doesn't independently carry full output
+   (shell/edit are exempt via metadata). Send full output (or a paged
+   reference) in the delta and persist it in `liveTimeline`.
+9. **Structured tool facts.** Emit canonical metadata the cards read:
+   read `loaded[]`, grep `matches`, glob `count` (backend currently
+   returns plain text outcomes); execute inner `toolCalls[*]` rows need
+   `output` + `metadata` per inner call (today input-only);
+   `ask_user_question` should return `metadata.answers` (UI synthesizes
+   from the `[USER ANSWERS]` text meanwhile); persist `model` in message
+   metadata (bridge reads it when present — settled footers currently
+   lack model names); cancelled outcomes should carry an interrupted
+   error type/wording canonical `stopped_summary` recognizes.
+10. **Server-side reasoning stamps.** Per-thought `started`/`completed`
+    from the server clock (the client stamps `ms` from its own arrival
+    clock, and snapshot rebuilds stamp nothing).
 
 ## Deviation ledger
 
@@ -116,13 +140,14 @@ Status after slices 0–2 (Rune pin alignment, bridge, canonical wiring):
 |---|---|---|---|
 | 1 | Legacy Stark transcript stack is still *built* (but never mounted) on canonical surfaces; empty-home state still uses it. | Keeps the empty-home surface byte-stable while the canonical path lands. | Delete `rune_transcript` row rendering once parity scenes pass (slice 4 cleanup). |
 | 2 | Subagent drill panel, group-chat transcript, and canvas-card mini bubbles still render through Stark's old code. | Stark-owned surfaces; their full-chat views are canonical. | Migrate drill/group transcripts to `session_view` (slice 4–5). |
-| 3 | Stark find (Ctrl+F) highlights do not yet flow into canonical rows (host `find_*` hooks default empty). | Find state is Stark-owned; canonical find is host-plumbed. | Wire `find_row_version/find_*_highlights` to Stark find state (slice 6). |
-| 4 | `turn_diffs` (canonical Changed-files footer) off — Stark's artifacts panel (counts/Review/Undo) renders through the canonical `message_footer` hook instead, so no duplicate files list. `shell_output` host hook unset (shell output rides the tool payload instead). | Checkpoint-diff endpoint wiring would duplicate the artifacts surface. | Revisit when panes migrate (slice 4/6). |
+| 3 | Find highlights: user-row text highlights implemented (`find_row_version`/`find_text_highlights` on ShellState find state); assistant markdown highlights (`find_row_hits`/`find_markdown_highlights`) still default empty. | Markdown hits need exact TurnRow projection mapping (upstream computes them in its find feature crate's scan). | Embed/replicate the find feature scan, or map via `timeline::rows` RowSpecs (slice 6). |
+| 4 | `turn_diffs` (canonical Changed-files footer) off — Stark's artifacts panel (counts/Review/Undo) renders through the canonical `message_footer` hook instead, so no duplicate files list. Background-shell follow IS wired (`shell_output` paged cache). | Checkpoint-diff endpoint wiring would duplicate the artifacts surface. | Revisit when panes migrate (slice 4/6). |
 | 5 | `content_width` comes from the measured viewport rect (previous frame), not a user timeline-width setting. | Stark has no timeline-width setting yet. | Add setting or keep measured width (slice 6). |
 | 6 | Stark scroll-place restore (`scroll_key_to` by Stark row key) is a no-op under canonical row keys; canonical recall/jump handles place itself. | Different row-key space. | Map restore through canonical ends/recall if regressed (slice 3 QA). |
 | 7 | User-menu is Desktop-shaped (chevron → Copy/Fork/Undo-or-Revert popup via `opencode_ui::popup`), wired to Stark's `start_fork`/`rewind_row`. Remaining deltas vs upstream history feature: no sent-at group header, no Move-to-queue/Delete pending items, no revert-state staging/toast (Stark rewinds immediately, menu press = confirm). | Upstream history feature crate (staging, toasts, queue ops) is slice-4+ scope. | Port upstream history feature behaviors as needed (slice 4+). |
 | 9 | Retired-renderer tests deleted (rail ticks, scroll-place/rebuild counts, trace accordion animation, quote-well padding, selection survival, old lightbox/audio-player mounts). Canonical equivalents are upstream-verified behavior; feature tests were rewritten to canonical text/role assertions. | Those tests asserted Stark-internal keys/mechanics of the removed renderer. | Covered by canonical parity scenes (slice 3 QA). |
 | 8 | Patch warnings for `wgpu`/`sctk-adwaita` on Windows host graphs (unused there; used on macOS/Linux graphs, mirrored from the reference workspace). | Same patch set upstream carries. | None — intentional mirror. |
+| 10 | `todowrite` rows are hidden by canonical rules (Desktop shows todos in its side panel; Stark's chat surface has no equivalent panel yet). Day dividers from the legacy renderer are gone — canonical Rune has none either. | Upstream behavior on both. | Revisit only with a Stark-owned todos/day surface decision. |
 
 ## Stark-owned surfaces (intentionally not canonical)
 

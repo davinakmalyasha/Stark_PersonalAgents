@@ -1439,6 +1439,26 @@ upstream on config change — Stark emits none of them yet (the
 watcher emitting only `config.updated` matches upstream's
 reload; the domain projections are a separate gap).
 
+## Plugin routes
+
+`GET /api/plugin` lists Stark's compiled builtin plugins
+(`opencode.home-memory`, `opencode.goal` — both always listed
+active; the home-memory flag gates its maintenance loop, not
+its listing) in upstream `Plugin.Info` shape inside the
+location envelope (bad directories 404 with
+`LocationNotFoundError` before the handler).
+`GET /api/plugin/gui?id=` answers the tagged
+`PluginNotFoundError` 404 for any id (including empty) — no
+Stark builtin exports a `./gui-experimental` manifest; a missing
+`id` parameter is a plain 400. `POST /api/plugin/check` returns
+the inventory unchanged (no package plugins exist to be outdated;
+payload decode, then location, then a named target answers
+tagged `InvalidRequestError` field `target`), and
+`POST /api/plugin/update` applies the same ordering and rejects
+every named target as not in the package-free inventory (field
+`targets`; empty list is a 204 no-op once location resolves).
+External JS plugin hosts are Phase 11.
+
 ## Forms
 
 `FormService` ports upstream `Form.Service`: create/ask/get/list/

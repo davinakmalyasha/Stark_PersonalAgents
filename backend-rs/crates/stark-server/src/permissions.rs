@@ -88,6 +88,171 @@ pub(crate) async fn form_list_handler(
     .into_response()
 }
 
+fn invalid_request(message: String, field: &str) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "_tag": "InvalidRequestError",
+            "message": message,
+            "field": field,
+        })),
+    )
+        .into_response()
+}
+
+/// Resolves the plugin routes' location (upstream location
+/// middleware runs before handlers): directory + project envelope
+/// parts, or the tagged LocationNotFoundError response.
+fn plugin_location(
+    state: &ServerState,
+    query: &std::collections::HashMap<String, String>,
+) -> Result<(String, Value), Box<Response>> {
+    let directory = aliases::query_directory(state, query);
+    if !std::path::Path::new(&directory).is_dir() {
+        return Err(Box::new(location_not_found(&directory)));
+    }
+    let project = location_project(state, &directory);
+    Ok((directory, project))
+}
+
+fn plugin_envelope(
+    state: &ServerState,
+    query: &std::collections::HashMap<String, String>,
+    data: Value,
+) -> Response {
+    match plugin_location(state, query) {
+        Ok((directory, project)) => Json(json!({
+            "location": {"directory": directory, "project": project},
+            "data": data,
+        }))
+        .into_response(),
+        Err(response) => *response,
+    }
+}
+
+/// Stark's plugin inventory in the upstream `Plugin.Info` shape:
+/// compiled builtins only (no package/local/sdk plugins exist in
+/// Stark yet — external JS hosts are Phase 11).
+fn plugin_inventory() -> Vec<Value> {
+    // Upstream internal generations are unconditional (the
+    // home-memory flag gates its effect, not its listing).
+    vec![
+        json!({
+            "id": stark_core::plugins::HOME_MEMORY_PLUGIN_ID,
+            "source": {"type": "builtin"},
+            "features": {"server": true},
+            "state": {"status": "active"},
+        }),
+        json!({
+            "id": stark_core::plugins::GOAL_PLUGIN_ID,
+            "source": {"type": "builtin"},
+            "features": {"server": true, "rpc": true},
+            "state": {"status": "active"},
+        }),
+    ]
+}
+
+/// `GET /api/plugin` (upstream `plugin.list`).
+pub(crate) async fn plugin_list_handler(
+    State(state): State<ServerState>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    plugin_envelope(&state, &query, Value::Array(plugin_inventory()))
+}
+
+/// `GET /api/plugin/gui` (upstream `plugin.gui`): no Stark builtin
+/// exports a `./gui-experimental` manifest, so every id 404s with
+/// the upstream not-found shape.
+pub(crate) async fn plugin_gui_handler(
+    State(state): State<ServerState>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let Some(id) = query.get("id") else {
+        return bad_request("id is required".to_string()).into_response();
+    };
+    if let Err(response) = plugin_location(&state, &query) {
+        return *response;
+    }
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({
+            "_tag": "PluginNotFoundError",
+            "pluginID": id,
+            "message": format!("No active plugin with a ./gui-experimental manifest: {id}"),
+        })),
+    )
+        .into_response()
+}
+
+/// `POST /api/plugin/check` (upstream `plugin.check`): with no
+/// package plugins in the inventory, a named target is not in the
+/// current inventory; unnamed checks return the inventory as-is.
+pub(crate) async fn plugin_check_handler(
+    State(state): State<ServerState>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+    Json(request): Json<Value>,
+) -> Response {
+    // Payload decode first (non-string target), then location
+    // resolution, then the inventory check (upstream order).
+    let target = match request.get("target") {
+        None => None,
+        Some(value) => match value.as_str() {
+            Some(target) => Some(target.to_string()),
+            None => return bad_request("target must be a string".to_string()).into_response(),
+        },
+    };
+    let (directory, project) = match plugin_location(&state, &query) {
+        Ok(resolved) => resolved,
+        Err(response) => return *response,
+    };
+    if let Some(target) = target {
+        return invalid_request(
+            format!("Plugin package is not in the current server inventory: {target}"),
+            "target",
+        );
+    }
+    Json(json!({
+        "location": {"directory": directory, "project": project},
+        "data": Value::Array(plugin_inventory()),
+    }))
+    .into_response()
+}
+
+/// `POST /api/plugin/update` (upstream `plugin.update`): payload
+/// decode, then location resolution, then the unknown-target
+/// check; an empty target list is a no-op 204 once location
+/// resolves. With no package plugins every named target is
+/// unknown.
+pub(crate) async fn plugin_update_handler(
+    State(state): State<ServerState>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+    Json(request): Json<Value>,
+) -> Response {
+    let Some(items) = request.get("targets").and_then(Value::as_array) else {
+        return bad_request("targets must be an array".to_string()).into_response();
+    };
+    let mut targets: Vec<String> = Vec::new();
+    for item in items {
+        let Some(target) = item.as_str() else {
+            return bad_request("targets must be an array of strings".to_string()).into_response();
+        };
+        targets.push(target.to_string());
+    }
+    if let Err(response) = plugin_location(&state, &query) {
+        return *response;
+    }
+    if !targets.is_empty() {
+        return invalid_request(
+            format!(
+                "Plugin packages are not in the current server inventory: {}",
+                targets.join(", ")
+            ),
+            "targets",
+        );
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
 fn permission_not_found(request_id: &str) -> Response {
     (
         StatusCode::NOT_FOUND,

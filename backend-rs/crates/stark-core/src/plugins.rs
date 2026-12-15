@@ -1498,7 +1498,7 @@ pub fn ensure_home_memory_dirs(harness_root: &Path) {
     }
 }
 
-const HOME_MEMORY_PLUGIN_ID: &str = "opencode.home-memory";
+pub const HOME_MEMORY_PLUGIN_ID: &str = "opencode.home-memory";
 const HOME_MEMORY_STATE_KEY: &str = "state/global";
 const HOME_MEMORY_DAY_MS: i64 = 24 * 60 * 60 * 1000;
 const HOME_MEMORY_MESSAGE_LIMIT: usize = 4_000;

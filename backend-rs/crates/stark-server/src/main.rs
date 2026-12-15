@@ -1184,6 +1184,13 @@ async fn main() -> anyhow::Result<()> {
             axum::routing::put(session_environment_handler),
         )
         .route("/api/form", get(permissions::form_list_handler))
+        .route("/api/plugin", get(permissions::plugin_list_handler))
+        .route("/api/plugin/gui", get(permissions::plugin_gui_handler))
+        .route("/api/plugin/check", post(permissions::plugin_check_handler))
+        .route(
+            "/api/plugin/update",
+            post(permissions::plugin_update_handler),
+        )
         .route(
             "/api/permission/request",
             get(permissions::permission_request_list_handler),
@@ -22009,6 +22016,154 @@ mod tests {
         // by the time the PATCH responds.
         let row = state.store.get_chat(&chat_id).await.unwrap().unwrap();
         assert_eq!(row["title"], "Group item complete");
+    }
+
+    #[tokio::test]
+    async fn plugin_routes_list_gui_check_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
+        let no_query: std::collections::HashMap<String, String> = Default::default();
+
+        // List: goal builtin present with upstream shape, location envelope.
+        let listed =
+            permissions::plugin_list_handler(State(state.clone()), Query(no_query.clone())).await;
+        assert_eq!(listed.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(listed.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert!(value["location"]["directory"].as_str().is_some(), "{value}");
+        let plugins = value["data"].as_array().unwrap();
+        let goal = plugins
+            .iter()
+            .find(|plugin| plugin["id"] == "opencode.goal")
+            .expect("goal plugin listed");
+        assert_eq!(goal["source"]["type"], "builtin");
+        assert_eq!(goal["state"]["status"], "active");
+        assert_eq!(goal["features"]["rpc"], true);
+        assert!(
+            plugins
+                .iter()
+                .all(|plugin| plugin["source"]["type"] == "builtin"),
+            "{plugins:?}"
+        );
+
+        // GUI: no builtin exports a manifest -> tagged 404.
+        let gui = permissions::plugin_gui_handler(
+            State(state.clone()),
+            Query(std::collections::HashMap::from([(
+                "id".to_string(),
+                "opencode.goal".to_string(),
+            )])),
+        )
+        .await;
+        assert_eq!(gui.status(), StatusCode::NOT_FOUND);
+        let body = axum::body::to_bytes(gui.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["_tag"], "PluginNotFoundError");
+        assert_eq!(value["pluginID"], "opencode.goal");
+
+        // Check with unknown target -> tagged 400 field=target; without -> inventory.
+        let checked = permissions::plugin_check_handler(
+            State(state.clone()),
+            Query(no_query.clone()),
+            Json(json!({"target": "some-package"})),
+        )
+        .await;
+        assert_eq!(checked.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(checked.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["_tag"], "InvalidRequestError");
+        assert_eq!(value["field"], "target");
+
+        let checked_all = permissions::plugin_check_handler(
+            State(state.clone()),
+            Query(no_query.clone()),
+            Json(json!({})),
+        )
+        .await;
+        assert_eq!(checked_all.status(), StatusCode::OK);
+
+        // Update: unknown targets -> tagged 400 field=targets; empty -> 204.
+        let updated = permissions::plugin_update_handler(
+            State(state.clone()),
+            Query(no_query.clone()),
+            Json(json!({"targets": ["nope"]})),
+        )
+        .await;
+        assert_eq!(updated.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(updated.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["field"], "targets");
+        let updated_empty = permissions::plugin_update_handler(
+            State(state.clone()),
+            Query(no_query.clone()),
+            Json(json!({"targets": []})),
+        )
+        .await;
+        assert_eq!(updated_empty.status(), StatusCode::NO_CONTENT);
+
+        // Location precedes the check target validation (upstream order).
+        let bad_check = permissions::plugin_check_handler(
+            State(state.clone()),
+            Query(std::collections::HashMap::from([(
+                "directory".to_string(),
+                dir.path()
+                    .join("missing-subdir")
+                    .to_string_lossy()
+                    .to_string(),
+            )])),
+            Json(json!({"target": "some-package"})),
+        )
+        .await;
+        assert_eq!(bad_check.status(), StatusCode::NOT_FOUND);
+        let body = axum::body::to_bytes(bad_check.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["_tag"], "LocationNotFoundError");
+
+        // Empty gui id decodes (any string) -> tagged 404 with empty pluginID.
+        let empty_gui = permissions::plugin_gui_handler(
+            State(state.clone()),
+            Query(std::collections::HashMap::from([(
+                "id".to_string(),
+                String::new(),
+            )])),
+        )
+        .await;
+        assert_eq!(empty_gui.status(), StatusCode::NOT_FOUND);
+        let body = axum::body::to_bytes(empty_gui.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["_tag"], "PluginNotFoundError");
+        assert_eq!(value["pluginID"], "");
+
+        // Bad directory -> tagged location 404 before inventory.
+        let bad_dir = permissions::plugin_list_handler(
+            State(state.clone()),
+            Query(std::collections::HashMap::from([(
+                "directory".to_string(),
+                dir.path()
+                    .join("missing-subdir")
+                    .to_string_lossy()
+                    .to_string(),
+            )])),
+        )
+        .await;
+        assert_eq!(bad_dir.status(), StatusCode::NOT_FOUND);
+        let body = axum::body::to_bytes(bad_dir.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["_tag"], "LocationNotFoundError");
     }
 
     #[test]

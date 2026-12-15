@@ -1175,6 +1175,12 @@ pub struct RuneTranscriptState {
     pub todo_open: bool,
     /// Canonical todo completion-fill animation state.
     pub todo_ticks: opencode_feature_timeline_extras::todos::Ticks,
+    /// Synthesized canonical turn-diff files by run-start message id
+    /// (rebuilt from run artifacts; see `sync_turn_diffs`).
+    pub turn_diff_cache:
+        std::collections::HashMap<String, Vec<session_view::turn_diff::TurnDiffFile>>,
+    /// Bridge fingerprint `turn_diff_cache` was built from.
+    pub turn_diff_fp: u64,
 }
 
 impl std::fmt::Debug for RuneTranscriptState {
@@ -1322,6 +1328,8 @@ impl Clone for RuneTranscriptState {
             find_transcript_fp: 0,
             todo_open: false,
             todo_ticks: opencode_feature_timeline_extras::todos::Ticks::default(),
+            turn_diff_cache: std::collections::HashMap::new(),
+            turn_diff_fp: 0,
             canonical_inbox: None,
             inbox_sig: Vec::new(),
         }
@@ -1487,6 +1495,8 @@ impl RuneTranscriptState {
             find_transcript_fp: 0,
             todo_open: false,
             todo_ticks: opencode_feature_timeline_extras::todos::Ticks::default(),
+            turn_diff_cache: std::collections::HashMap::new(),
+            turn_diff_fp: 0,
             canonical_inbox: None,
             inbox_sig: Vec::new(),
         }
@@ -1599,6 +1609,8 @@ impl RuneTranscriptState {
             find_transcript_fp: 0,
             todo_open: false,
             todo_ticks: opencode_feature_timeline_extras::todos::Ticks::default(),
+            turn_diff_cache: std::collections::HashMap::new(),
+            turn_diff_fp: 0,
             canonical_inbox: None,
             inbox_sig: Vec::new(),
         }
@@ -1716,6 +1728,8 @@ impl RuneTranscriptState {
             find_transcript_fp: 0,
             todo_open: false,
             todo_ticks: opencode_feature_timeline_extras::todos::Ticks::default(),
+            turn_diff_cache: std::collections::HashMap::new(),
+            turn_diff_fp: 0,
             canonical_inbox: None,
             inbox_sig: Vec::new(),
         }
@@ -5008,6 +5022,9 @@ pub(crate) fn artifact_panel<S: TranscriptHost + 'static>(
     art: &crate::chats::RunArtifacts,
 ) -> El {
     let t = s.thread(which);
+    // With canonical turn diffs on, the TurnDiff row owns counts + file
+    // list; this panel keeps only the icon/actions chrome.
+    let turn_diffs_on = t.settings.live.show_turn_diffs;
     let expanded = t.expanded_artifacts.contains(row_key);
     let undo = t
         .artifact_undo
@@ -5176,16 +5193,16 @@ pub(crate) fn artifact_panel<S: TranscriptHost + 'static>(
                         .grow(1.0)
                         .min_w(0.0)
                         .gap(6.0)
-                        .child(
+                        .children((!turn_diffs_on).then(|| {
                             text(format!(
                                 "Edited {} file{}",
                                 art.files.len(),
                                 if art.files.len() == 1 { "" } else { "s" }
                             ))
                             .font(rune::tok::TextStyle::new(17.0, 600.0))
-                            .color(home_ink("#f1f1f2")),
-                        )
-                        .child({
+                            .color(home_ink("#f1f1f2"))
+                        }))
+                        .children((!turn_diffs_on).then(|| {
                             let mut totals = row().items_center().gap(7.0);
                             totals = totals
                                 .child(
@@ -5215,7 +5232,7 @@ pub(crate) fn artifact_panel<S: TranscriptHost + 'static>(
                                 );
                             }
                             totals
-                        }),
+                        })),
                 )
                 .child(
                     row()
@@ -5242,8 +5259,8 @@ pub(crate) fn artifact_panel<S: TranscriptHost + 'static>(
                         ),
                 ),
         )
-        .child(list);
-    if !art.files.is_empty() && art.files.len() > 3 {
+        .children((!turn_diffs_on).then_some(list));
+    if !turn_diffs_on && !art.files.is_empty() && art.files.len() > 3 {
         let more_key = row_key.to_string();
         card = card.child(
             row()
@@ -9114,6 +9131,63 @@ mod tests {
             }),
             ..RowData::default()
         }
+    }
+
+    #[test]
+    fn turn_diffs_project_when_enabled_and_gate_the_artifacts_panel() {
+        use rune::{Env, Runtime};
+        use session_view::TimelineHost as _;
+        let mut s = RuneTranscriptState::screenshot();
+        s.chat_id = "chat-x".to_string();
+        s.rows = vec![
+            RowData {
+                key: "u1".to_string(),
+                role: "user",
+                body: "edit it".to_string(),
+                raw_body: "edit it".to_string(),
+                ..RowData::default()
+            },
+            artifact_row("a1", "run-1"),
+        ];
+        s.sync_turn_diffs();
+        // Provider: synthesized files keyed by the run's first user id.
+        match s.turn_diff("chat-x", "u1") {
+            session_view::turn_diff::State::Ready(files) => {
+                assert_eq!(files.len(), 4);
+                assert_eq!(
+                    files[0].file.as_deref(),
+                    Some("src/main.rs"),
+                    "artifact synthesized to canonical turn-diff file"
+                );
+            }
+            _ => panic!("turn diff ready from artifacts"),
+        }
+        assert!(
+            matches!(
+                s.turn_diff("chat-x", "nope"),
+                session_view::turn_diff::State::Failed
+            ),
+            "unknown run fails (retry surface)"
+        );
+        // Pref drives projection + panel gating.
+        assert!(!s.turn_diffs(), "upstream default is off");
+        s.settings.live.show_turn_diffs = true;
+        assert!(s.turn_diffs());
+        let env = Env::new(true, 2.0);
+        let mut rt = Runtime::new(s, home_attachments_view, (468.0, 720.0), env);
+        rt.frame(0.0);
+        assert!(
+            rt.find("td-a1-idle").is_some(),
+            "canonical TurnDiff row projected at the idle notice"
+        );
+        assert!(
+            rt.find("a1-artifact-files").is_none(),
+            "artifacts panel file list gated off when turn diffs own it"
+        );
+        assert!(
+            rt.find("a1-artifact-undo").is_some(),
+            "undo action retained on the gated panel"
+        );
     }
 
     #[test]

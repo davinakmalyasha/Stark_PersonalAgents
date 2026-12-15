@@ -313,6 +313,17 @@ impl SvTimelineHost for RuneTranscriptState {
     fn transcript_source_id(&self) -> u64 {
         source_id_for(self)
     }
+    fn turn_diffs(&self) -> bool {
+        self.settings.live.show_turn_diffs
+    }
+    fn turn_diff(&self, session: &str, from: &str) -> session_view::turn_diff::State<'_> {
+        if session == self.chat_id.as_str() {
+            if let Some(files) = self.turn_diff_cache.get(from) {
+                return session_view::turn_diff::State::Ready(files);
+            }
+        }
+        session_view::turn_diff::State::Failed
+    }
     fn find_row_version(&self, row_key: &str) -> u64 {
         self.canonical_find.row_version(row_key)
     }
@@ -628,6 +639,52 @@ impl RuneTranscriptState {
         (session == self.chat_id.as_str())
             .then_some(self.find_transcript.as_ref())
             .flatten()
+    }
+
+    /// Rebuild synthesized canonical turn-diff files from run artifacts
+    /// (keyed by the run's first user message id, the `from` the timeline
+    /// projects). Called from polls beside `sync_find_transcript`.
+    pub fn sync_turn_diffs(&mut self) {
+        let fp = transcript_bridge::fingerprint(self);
+        if fp != 0 && self.turn_diff_fp == fp {
+            return;
+        }
+        let mut cache: std::collections::HashMap<
+            String,
+            Vec<session_view::turn_diff::TurnDiffFile>,
+        > = std::collections::HashMap::new();
+        let mut last_user: Option<String> = None;
+        for row in &self.rows {
+            if row.role == "user" {
+                last_user = Some(row.key.clone());
+                continue;
+            }
+            let Some(artifacts) = &row.artifacts else {
+                continue;
+            };
+            if artifacts.files.is_empty() {
+                continue;
+            }
+            let from = last_user.clone().unwrap_or_else(|| row.key.clone());
+            let entry = cache.entry(from).or_default();
+            for file in &artifacts.files {
+                entry.push(session_view::turn_diff::TurnDiffFile::from_value(
+                    serde_json::json!({
+                        "file": file.path,
+                        "patch": file.diff,
+                        "additions": file.additions,
+                        "deletions": file.deletions,
+                        "status": match file.status {
+                            crate::chats::ArtifactStatus::Added => "added",
+                            crate::chats::ArtifactStatus::Modified => "modified",
+                            crate::chats::ArtifactStatus::Deleted => "deleted",
+                        },
+                    }),
+                ));
+            }
+        }
+        self.turn_diff_cache = cache;
+        self.turn_diff_fp = fp;
     }
 }
 
@@ -1030,6 +1087,18 @@ impl SvTimelineHost for ShellState {
     fn transcript_source_id(&self) -> u64 {
         source_id_for(&self.transcript)
     }
+    fn turn_diffs(&self) -> bool {
+        self.settings.live.show_turn_diffs
+    }
+    fn turn_diff(&self, session: &str, from: &str) -> session_view::turn_diff::State<'_> {
+        match self
+            .shell_thread(session)
+            .and_then(|thread| thread.turn_diff_cache.get(from))
+        {
+            Some(files) => session_view::turn_diff::State::Ready(files),
+            None => session_view::turn_diff::State::Failed,
+        }
+    }
     fn is_session_live(&self, session: &str) -> bool {
         self.shell_thread(session).is_some_and(|t| t.live)
     }
@@ -1430,6 +1499,20 @@ impl SvTimelineHost for CanvasState {
     }
     fn transcript_source_id(&self) -> u64 {
         self.sheet_thread().map(source_id_for).unwrap_or(0)
+    }
+    fn turn_diffs(&self) -> bool {
+        self.sheet_thread()
+            .is_some_and(|thread| thread.settings.live.show_turn_diffs)
+    }
+    fn turn_diff(&self, session: &str, from: &str) -> session_view::turn_diff::State<'_> {
+        match self
+            .sheet_thread()
+            .filter(|thread| thread.chat_id == session)
+            .and_then(|thread| thread.turn_diff_cache.get(from))
+        {
+            Some(files) => session_view::turn_diff::State::Ready(files),
+            None => session_view::turn_diff::State::Failed,
+        }
     }
     fn find_row_version(&self, row_key: &str) -> u64 {
         self.sheet_thread()
@@ -2109,6 +2192,7 @@ pub fn poll_shell(s: &mut ShellState, now: f64, tx: &mut Tx) -> bool {
 pub fn poll_canvas(s: &mut CanvasState, now: f64, tx: &mut Tx) -> bool {
     if let Some(thread) = s.sheet_thread_mut() {
         crate::rune_transcript::sync_canonical_inbox(thread);
+        thread.sync_turn_diffs();
         crate::permission_prompt::poll_permission_ask(thread, now, tx);
         session_view::dock::permission::sync(thread);
     }
@@ -2120,6 +2204,7 @@ pub fn poll_transcript(s: &mut RuneTranscriptState, now: f64, tx: &mut Tx) -> bo
     let shown_before = session_view::dock::shown(s);
     crate::rune_transcript::sync_canonical_inbox(s);
     s.sync_find_transcript();
+    s.sync_turn_diffs();
     opencode_feature_find::poll(s, tx);
     opencode_feature_timeline_extras::todos::sync(s, now, tx);
     crate::permission_prompt::poll_permission_ask(s, now, tx);

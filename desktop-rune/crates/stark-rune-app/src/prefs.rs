@@ -101,6 +101,10 @@ pub struct LivePrefs {
     /// upstream `timelineWidth`); unknown names fall back to comfortable.
     #[serde(default)]
     pub timeline_width: String,
+    /// Canonical "Changed files" turn footer (`showTurnDiffs`); upstream
+    /// default is off, and Stark's artifacts panel owns the footer then.
+    #[serde(default)]
+    pub show_turn_diffs: bool,
 }
 
 fn default_vocabulary() -> Vec<VocabularyEntry> {
@@ -123,6 +127,7 @@ impl Default for LivePrefs {
             input_device: String::new(),
             post_processing: PostProcessing::default(),
             timeline_width: "comfortable".to_string(),
+            show_turn_diffs: false,
         }
     }
 }

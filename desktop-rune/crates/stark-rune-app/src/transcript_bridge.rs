@@ -673,6 +673,28 @@ fn agent_messages(state: &RuneTranscriptState, row: &RowData, cursor: &mut i64) 
             }
         }
         messages.push(message);
+        // Upstream wires a run's end with an `idle` notice; the canonical
+        // TurnDiff row projects at it when the run changed files (and the
+        // host enables turn diffs). Emitted only for artifact-carrying
+        // settled runs so plain turns project exactly as before.
+        if last
+            && !streaming
+            && row
+                .artifacts
+                .as_ref()
+                .is_some_and(|artifacts| !artifacts.files.is_empty())
+        {
+            let created = messages
+                .last()
+                .and_then(|m| m["time"]["completed"].as_i64())
+                .unwrap_or(*cursor);
+            messages.push(json!({
+                "id": format!("{}-idle", row.key),
+                "type": "idle",
+                "time": { "created": created },
+            }));
+            *cursor = (*cursor).max(created + 1);
+        }
     }
     // Live compaction notices ride the accumulator, not a persisted row:
     // emit the canonical compaction message the run currently reports so
@@ -1544,5 +1566,60 @@ mod tests {
             "run_in_background renamed to canonical background"
         );
         assert_eq!(tool.payload.summary().meta_background, Some(true));
+    }
+
+    #[test]
+    fn artifact_run_emits_snapshot_files_and_idle_notice() {
+        use crate::chats::{ArtifactFile, ArtifactStatus, RunArtifacts};
+        let mut agent = agent_row(vec![]);
+        agent.artifacts = Some(RunArtifacts {
+            run_id: "run-1".to_string(),
+            files: vec![ArtifactFile {
+                path: "src/main.rs".to_string(),
+                status: ArtifactStatus::Modified,
+                additions: 3,
+                deletions: 1,
+                diff: "@@ -1 +1 @@\n-a\n+b\n".to_string(),
+            }],
+            total_additions: Some(3),
+            total_deletions: Some(1),
+            tests_passing: false,
+        });
+        let mut state = RuneTranscriptState::new_empty();
+        state.rows = vec![
+            RowData {
+                key: "u1".to_string(),
+                role: "user",
+                body: "edit it".to_string(),
+                ..RowData::default()
+            },
+            agent,
+        ];
+        let transcript = build_transcript(&state);
+        let changed: Vec<&str> = transcript
+            .messages
+            .iter()
+            .filter_map(|m| match m {
+                opencode_kit::model::Message::Assistant(a) => Some(a.changed()),
+                _ => None,
+            })
+            .flatten()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(changed, vec!["src/main.rs"], "snapshot.files carried");
+        let idle_at = transcript.messages.iter().position(|m| {
+            matches!(
+                m,
+                opencode_kit::model::Message::Notice(n)
+                    if n.kind == opencode_kit::model::NoticeKind::Idle
+            )
+        });
+        let assistant_at = transcript.messages.iter().position(
+            |m| matches!(m, opencode_kit::model::Message::Assistant(a) if !a.changed().is_empty()),
+        );
+        assert!(
+            idle_at.is_some_and(|idle| assistant_at.is_some_and(|a| idle > a)),
+            "idle notice closes the artifact run"
+        );
     }
 }

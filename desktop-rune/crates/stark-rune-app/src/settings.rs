@@ -386,6 +386,12 @@ impl SettingsState {
         crate::prefs::save(&self.live);
     }
 
+    /// Toggle canonical "Changed files" turn footers and persist.
+    pub fn set_show_turn_diffs(&mut self, on: bool) {
+        self.live.show_turn_diffs = on;
+        crate::prefs::save(&self.live);
+    }
+
     /// Save the Settings vocabulary field. Parsing is cheap, and an unchanged
     /// field is not written again.
     pub fn save_vocabulary_text(&mut self) {
@@ -1644,6 +1650,16 @@ pub fn settings_sheet<S: SettingsHost + 'static>(s: &SettingsState, width: f32, 
             "wide",
             opencode_i18n::t!("settings.timeline.row.width.wide").to_string(),
             s.live.timeline_width == "wide",
+        ))
+        .child(toggle_row::<S>(
+            "settings-turn-diffs",
+            opencode_i18n::t!("settings.timeline.row.turnDiffs.title"),
+            opencode_i18n::t!("settings.timeline.row.turnDiffs.description"),
+            s.live.show_turn_diffs,
+            |s: &mut S, _tx: &mut rune::Tx| {
+                let next = !s.settings().live.show_turn_diffs;
+                s.settings_mut().set_show_turn_diffs(next);
+            },
         ));
     #[cfg(not(target_arch = "wasm32"))]
     {

@@ -2563,6 +2563,7 @@ pub fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
         // then land index/match workers (upstream `poll`).
         let thread = s.canvas.sheet_thread_mut().unwrap_or(&mut s.transcript);
         thread.sync_find_transcript();
+        thread.sync_turn_diffs();
         changed |= opencode_feature_find::poll(s, tx);
         changed |= opencode_feature_timeline_extras::todos::sync(s, clock, tx);
     }

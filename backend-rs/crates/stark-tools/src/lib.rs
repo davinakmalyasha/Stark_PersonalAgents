@@ -1024,12 +1024,16 @@ fn visible_specs_for_run(
         });
     }
     specs.extend(mcp_specs);
-    specs
+    specs.extend(dynamic_tool_specs(agent_allowed.as_ref()));
+    dedupe_specs_last_wins(specs)
 }
 
 /// Program eligibility for built-ins and MCP tools. MCP servers opt out with
 /// `"codemode": false`.
 pub(crate) fn is_program_tool(name: &str) -> bool {
+    if let Some(tool) = dynamic_tool(name) {
+        return tool.codemode;
+    }
     if name.starts_with("mcp__") {
         mcp::is_codemode_tool(name)
     } else {
@@ -1072,6 +1076,450 @@ fn spec_name(spec: &Value) -> &str {
         .and_then(|function| function.get("name"))
         .and_then(Value::as_str)
         .unwrap_or("")
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic plugin tools (Phase 11 JS host, `stark-js-host`).
+//
+// External JS plugins register tools through the host's
+// `tool.transform((editor) => editor.add(...))`; the host converts each
+// registration into a `DynamicToolDef` here. Dynamic tools join the
+// advertised specs after the frozen contract + MCP surface and dispatch
+// ahead of the contract checks (they are not in the frozen 56-tool
+// contract — `backend-rs/specs/tool-specs.json` is unchanged).
+// ---------------------------------------------------------------------------
+
+/// Handler future for a dynamic plugin tool: `(input, call_context)`
+/// JSON in, upstream `Tool.Result` JSON out (or an error message).
+pub type DynamicToolFuture = std::pin::Pin<Box<dyn Future<Output = Result<Value, String>> + Send>>;
+pub type DynamicToolHandler = Arc<dyn Fn(Value, Value) -> DynamicToolFuture + Send + Sync>;
+/// Hooks receive the full event object and return it (possibly
+/// mutated in place by the JS hook); the host bridge always returns
+/// the event object, mirroring upstream copying mutated
+/// `tool`/`input`/`result`/`error` back after the hook runs.
+pub type DynamicHookHandler = Arc<dyn Fn(Value) -> DynamicToolFuture + Send + Sync>;
+
+#[derive(Clone)]
+pub struct DynamicToolDef {
+    pub name: String,
+    pub description: String,
+    pub parameters: Value,
+    pub plugin_id: String,
+    pub handler: DynamicToolHandler,
+    /// Upstream `options.codemode !== false` (default program-callable).
+    pub codemode: bool,
+    /// Upstream `options.permission` action, when declared.
+    pub permission: Option<String>,
+    /// Declared JSON-Schema output (`tool.output`), when provided as a
+    /// plain schema object.
+    pub output_schema: Option<Value>,
+}
+
+struct DynamicState {
+    tools: Vec<DynamicToolDef>,
+    before_hooks: Vec<(String, DynamicHookHandler)>,
+    after_hooks: Vec<(String, DynamicHookHandler)>,
+}
+
+static DYNAMIC_STATE: Mutex<DynamicState> = Mutex::new(DynamicState {
+    tools: Vec::new(),
+    before_hooks: Vec::new(),
+    after_hooks: Vec::new(),
+});
+
+/// Replaces all registrations for `plugin_id` (used on (re)load),
+/// keeping the plugin's position in every list (upstream Map
+/// position retention) and replacing same-named tools from other
+/// plugins (latest registration wins in one registry).
+pub fn register_plugin_tools(
+    plugin_id: &str,
+    tools: Vec<DynamicToolDef>,
+    before_hooks: Vec<(String, DynamicHookHandler)>,
+    after_hooks: Vec<(String, DynamicHookHandler)>,
+) {
+    fn splice_hooks(
+        hooks: &mut Vec<(String, DynamicHookHandler)>,
+        plugin_id: &str,
+        new_hooks: Vec<(String, DynamicHookHandler)>,
+    ) {
+        let pos = hooks.iter().position(|(owner, _)| owner == plugin_id);
+        hooks.retain(|(owner, _)| owner != plugin_id);
+        let at = pos.unwrap_or(hooks.len()).min(hooks.len());
+        for (offset, hook) in new_hooks.into_iter().enumerate() {
+            hooks.insert(at + offset, (plugin_id.to_string(), hook.1));
+        }
+    }
+    let mut state = DYNAMIC_STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let new_names: HashSet<String> = tools.iter().map(|tool| tool.name.clone()).collect();
+    let pos = state
+        .tools
+        .iter()
+        .position(|tool| tool.plugin_id == plugin_id || new_names.contains(&tool.name));
+    state
+        .tools
+        .retain(|tool| tool.plugin_id != plugin_id && !new_names.contains(&tool.name));
+    let at = pos.unwrap_or(state.tools.len()).min(state.tools.len());
+    for (offset, tool) in tools.into_iter().enumerate() {
+        state.tools.insert(at + offset, tool);
+    }
+    splice_hooks(&mut state.before_hooks, plugin_id, before_hooks);
+    splice_hooks(&mut state.after_hooks, plugin_id, after_hooks);
+}
+
+pub fn unregister_plugin_tools(plugin_id: &str) {
+    register_plugin_tools(plugin_id, Vec::new(), Vec::new(), Vec::new());
+}
+
+fn dynamic_tool(name: &str) -> Option<DynamicToolDef> {
+    DYNAMIC_STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .tools
+        .iter()
+        .find(|tool| tool.name == name)
+        .cloned()
+}
+
+fn dynamic_hooks(before: bool) -> Vec<DynamicHookHandler> {
+    let state = DYNAMIC_STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if before {
+        state
+            .before_hooks
+            .iter()
+            .map(|(_, hook)| hook.clone())
+            .collect()
+    } else {
+        state
+            .after_hooks
+            .iter()
+            .map(|(_, hook)| hook.clone())
+            .collect()
+    }
+}
+
+/// Provider specs for registered plugin tools, honoring an explicit
+/// agent allowlist when present. With `codemode_only`, only
+/// program-callable tools (`options.codemode !== false`) appear.
+pub fn dynamic_tool_specs(allowed: Option<&HashSet<String>>) -> Vec<Value> {
+    dynamic_tool_specs_filtered(allowed, false)
+}
+
+pub fn dynamic_tool_specs_filtered(
+    allowed: Option<&HashSet<String>>,
+    codemode_only: bool,
+) -> Vec<Value> {
+    let state = DYNAMIC_STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    state
+        .tools
+        .iter()
+        .filter(|tool| {
+            allowed.is_none_or(|allowed| allowed.contains(&tool.name.to_ascii_lowercase()))
+                && (!codemode_only || tool.codemode)
+        })
+        .map(|tool| {
+            json!({
+                "type": "function",
+                "function": {
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": tool.parameters,
+                },
+            })
+        })
+        .collect()
+}
+
+/// Dedupes provider specs by tool name: later registrations win at
+/// the first occurrence's position (upstream single-entry registry,
+/// so a plugin tool named like a builtin replaces its spec).
+fn dedupe_specs_last_wins(specs: Vec<Value>) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    let mut index: std::collections::HashMap<String, usize> = Default::default();
+    for spec in specs {
+        let name = spec_name(&spec).to_string();
+        if name.is_empty() {
+            out.push(spec);
+        } else if let Some(&at) = index.get(&name) {
+            out[at] = spec;
+        } else {
+            index.insert(name, out.len());
+            out.push(spec);
+        }
+    }
+    out
+}
+
+fn hook_event(tool: &str, input: Value, ctx: &ToolContext) -> Value {
+    json!({
+        "tool": tool,
+        "sessionID": ctx.chat_id,
+        "agent": ctx.mode,
+        "messageID": "",
+        "id": "",
+        "codemode": ctx.in_program,
+        "info": Value::Null,
+        "input": input,
+    })
+}
+
+/// Applies the `execute.before` chain to an event, returning the
+/// (possibly renamed) tool name and (possibly mutated) input.
+/// The bridge returns the full event object; hook return values
+/// other than the event itself are ignored (upstream semantics).
+#[allow(clippy::result_large_err)]
+async fn run_before_hooks(
+    name: &str,
+    input: &mut Value,
+    ctx: &ToolContext,
+) -> Result<String, ToolOutcome> {
+    let mut current = name.to_string();
+    for hook in dynamic_hooks(true) {
+        let event = hook_event(&current, input.clone(), ctx);
+        match hook(event).await {
+            Ok(returned) => {
+                if let Some(new_input) = returned.get("input") {
+                    *input = new_input.clone();
+                }
+                if let Some(renamed) = returned
+                    .get("tool")
+                    .and_then(Value::as_str)
+                    .filter(|renamed| *renamed != current)
+                {
+                    current = renamed.to_string();
+                }
+            }
+            Err(message) => return Err(ToolOutcome::err(message)),
+        }
+    }
+    Ok(current)
+}
+
+/// Minimal declared-schema input validation for plugin tools
+/// (object type, required fields, primitive property types, enums).
+/// Full JSON Schema validation is out of scope for the JS host;
+/// repairs for contract tools happen before this in `dispatch`.
+fn validate_tool_input(args: &Value, schema: &Value) -> Option<String> {
+    let schema = schema.as_object()?;
+    if schema.get("type").and_then(Value::as_str) == Some("object") && !args.is_object() {
+        return Some("Invalid arguments: expected an object".to_string());
+    }
+    if let Some(required) = schema.get("required").and_then(Value::as_array) {
+        for field in required.iter().filter_map(Value::as_str) {
+            if args.get(field).is_none_or(Value::is_null) {
+                return Some(format!("Invalid arguments: missing required \"{field}\""));
+            }
+        }
+    }
+    if let Some(properties) = schema.get("properties").and_then(Value::as_object)
+        && let Some(args) = args.as_object()
+    {
+        for (field, value) in args {
+            let Some(property_schema) = properties.get(field).and_then(Value::as_object) else {
+                continue;
+            };
+            if let Some(kind) = property_schema.get("type").and_then(Value::as_str)
+                && !argument_matches(value, kind)
+            {
+                return Some(format!("Invalid arguments: \"{field}\" must be {kind}"));
+            }
+            if let Some(variants) = property_schema.get("enum").and_then(Value::as_array)
+                && !variants.contains(value)
+            {
+                return Some(format!(
+                    "Invalid arguments: \"{field}\" is not an allowed value"
+                ));
+            }
+        }
+    }
+    None
+}
+
+fn output_string(result: &Value) -> String {
+    match result.get("output") {
+        Some(Value::String(text)) => text.clone(),
+        Some(other) => other.to_string(),
+        None => String::new(),
+    }
+}
+
+/// Maps an upstream `Tool.Result` to a `ToolOutcome` with upstream
+/// precedence: string content, then non-empty content array, then
+/// stringified output. Non-text content parts ride along as
+/// children (Stark's structured-data channel).
+fn outcome_from_result(result: &Value, tool: &DynamicToolDef) -> ToolOutcome {
+    let mut children: Vec<Value> = Vec::new();
+    let content = match result.get("content") {
+        Some(Value::String(text)) if !text.is_empty() => text.clone(),
+        Some(Value::Array(parts)) if !parts.is_empty() => {
+            let mut text = String::new();
+            for part in parts {
+                match part {
+                    Value::String(part) => text.push_str(part),
+                    other => {
+                        if let Some(part_text) = other["text"].as_str() {
+                            text.push_str(part_text);
+                        } else if other.get("type").is_some() {
+                            children.push(other.clone());
+                        }
+                    }
+                }
+            }
+            if text.is_empty() && children.is_empty() {
+                output_string(result)
+            } else {
+                text
+            }
+        }
+        _ => output_string(result),
+    };
+    if tool.output_schema.is_some()
+        && result.get("output").is_none()
+        && result.get("content").is_none()
+    {
+        return ToolOutcome::err(
+            "Plugin tool returned no output but declares an output schema".to_string(),
+        );
+    }
+    let mut outcome = ToolOutcome::ok(content);
+    outcome.children = children;
+    if let Some(metadata) = result.get("metadata") {
+        outcome = outcome.with_metadata(metadata.clone());
+    }
+    outcome
+}
+
+/// Runs one dynamic plugin tool call with its `execute.before` /
+/// `execute.after` hooks (upstream `ToolHooks`): before-hooks may
+/// mutate input or rename the tool; after-hooks may mutate the
+/// settled result/error. Hook failures fail the call.
+async fn dispatch_dynamic_tool(
+    tool: &DynamicToolDef,
+    name: &str,
+    args: &Value,
+    ctx: &ToolContext,
+) -> ToolOutcome {
+    let mut input = args.clone();
+    let current_name = match run_before_hooks(name, &mut input, ctx).await {
+        Ok(current) => current,
+        Err(outcome) => return outcome,
+    };
+    let current = if current_name == name {
+        tool.clone()
+    } else {
+        match dynamic_tool(&current_name) {
+            Some(next) => next,
+            None => {
+                return ToolOutcome::err(format!(
+                    "No tool named {current_name} currently available"
+                ));
+            }
+        }
+    };
+    if let Some(action) = &current.permission
+        && let Some(blocked) = crate::permissions::gate(
+            ctx,
+            action,
+            std::slice::from_ref(&current_name),
+            &current_name,
+        )
+        .await
+    {
+        return blocked;
+    }
+    if let Some(message) = validate_tool_input(&input, &current.parameters) {
+        return ToolOutcome::err(message);
+    }
+    let call_context = json!({
+        "sessionID": ctx.chat_id,
+        "agent": ctx.mode,
+        "messageID": "",
+        "id": "",
+        "codemode": ctx.in_program,
+        "cwd": ctx.current_dir().to_string_lossy(),
+        "workspaceID": ctx.workspace_id,
+    });
+    let result_or_error = (current.handler)(input.clone(), call_context).await;
+    let mut outcome = match &result_or_error {
+        Ok(result) => outcome_from_result(result, &current),
+        Err(message) => ToolOutcome::err(message.clone()),
+    };
+    for hook in dynamic_hooks(false) {
+        let mut event = hook_event(&current_name, input.clone(), ctx);
+        if outcome.is_error {
+            event["status"] = json!("error");
+            event["error"] = json!({"message": outcome.content});
+        } else {
+            event["status"] = json!("completed");
+            if let Ok(result) = &result_or_error {
+                event["result"] = result.clone();
+            }
+        }
+        match hook(event).await {
+            Ok(returned) => {
+                if outcome.is_error {
+                    if let Some(message) = returned["error"]["message"].as_str() {
+                        outcome.content = message.to_string();
+                    }
+                } else if let Some(result) = returned.get("result").filter(|v| v.is_object()) {
+                    outcome = outcome_from_result(result, &current);
+                }
+            }
+            Err(message) => return ToolOutcome::err(message),
+        }
+    }
+    outcome
+}
+
+/// Wraps a built-in dispatch with plugin `execute.before`/`after`
+/// hooks (upstream hooks wrap every tool execution). Only used for
+/// direct (non-program) calls; nested program calls of dynamic
+/// tools run their hooks inside `dispatch_dynamic_tool`, and the
+/// Code Mode repair path must not double-fire hooks.
+async fn dispatch_with_plugin_hooks(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcome {
+    if dynamic_hooks(true).is_empty() && dynamic_hooks(false).is_empty() {
+        return dispatch_inner(name, args, ctx).await;
+    }
+    let mut input = args.clone();
+    let current = match run_before_hooks(name, &mut input, ctx).await {
+        Ok(current) => current,
+        Err(outcome) => return outcome,
+    };
+    let mut outcome = dispatch_inner(&current, &input, ctx).await;
+    for hook in dynamic_hooks(false) {
+        let mut event = hook_event(&current, input.clone(), ctx);
+        if outcome.is_error {
+            event["status"] = json!("error");
+            event["error"] = json!({"message": outcome.content});
+        } else {
+            event["status"] = json!("completed");
+            event["result"] = json!({"content": outcome.content, "metadata": outcome.metadata});
+        }
+        match hook(event).await {
+            Ok(returned) => {
+                if outcome.is_error {
+                    if let Some(message) = returned["error"]["message"].as_str() {
+                        outcome.content = message.to_string();
+                    }
+                } else {
+                    if let Some(content) = returned["result"]["content"].as_str() {
+                        outcome.content = content.to_string();
+                    }
+                    let metadata = returned["result"]["metadata"].clone();
+                    if !metadata.is_null() {
+                        outcome.metadata = Some(metadata);
+                    }
+                }
+            }
+            Err(message) => return ToolOutcome::err(message),
+        }
+    }
+    outcome
 }
 
 /// Direct provider surface. `Off` removes `execute`; `Only` hides every
@@ -1229,6 +1677,25 @@ pub fn program_specs_for_run_full(
             .iter()
             .any(|existing| spec_name(existing) == spec_name(&spec))
         {
+            specs.push(spec);
+        }
+    }
+    // JS plugin tools are program-callable too (dispatch goes through
+    // the same dynamic path).
+    let dynamic_allowed: Option<HashSet<String>> = allowed_tools.map(|names| {
+        names
+            .iter()
+            .map(|name| name.trim().to_ascii_lowercase())
+            .filter(|name| !name.is_empty())
+            .collect()
+    });
+    for spec in dynamic_tool_specs_filtered(dynamic_allowed.as_ref(), true) {
+        if let Some(existing) = specs
+            .iter_mut()
+            .find(|existing| spec_name(existing) == spec_name(&spec))
+        {
+            *existing = spec;
+        } else {
             specs.push(spec);
         }
     }
@@ -1582,7 +2049,11 @@ pub async fn dispatch(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcom
             repaired = tool_repair::rename_shell_cwd(&repaired);
         }
     }
-    let outcome = dispatch_inner(effective, &repaired, ctx).await;
+    let outcome = if dynamic_tool(effective).is_some() || effective == "execute" || ctx.in_program {
+        dispatch_inner(effective, &repaired, ctx).await
+    } else {
+        dispatch_with_plugin_hooks(effective, &repaired, ctx).await
+    };
     if let Some(target) = aliased {
         let note = if ctx.in_program {
             format!(
@@ -1638,6 +2109,11 @@ async fn dispatch_inner(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutc
             format!("[BLOCKED] Tool '{legacy}' was removed. Use '{replacement}' instead."),
         );
     }
+    // JS plugin tools (Phase 11 host) are not in the frozen contract;
+    // they remain subject to the agent allowlist, scope-exempt only
+    // from the contract check below, and dispatch after the
+    // plan/read-only/codemode gates (see the dynamic dispatch site).
+    let is_dynamic_tool = dynamic_tool(name).is_some();
     if !ctx.tool_allowed(name) {
         ctx.audit_event(
             "acl_denied",
@@ -1654,7 +2130,7 @@ async fn dispatch_inner(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutc
     // Enforce the frozen scope contract at dispatch, not only when
     // advertising. Without this a hallucinated legacy name (read_file,
     // run_command, ...) skipped the v2 permission gates.
-    if !name.starts_with("mcp__") {
+    if !name.starts_with("mcp__") && !is_dynamic_tool {
         let contract_scope = canonical_code_mode_scope(&ctx.scope).to_ascii_lowercase();
         if let Some(allowed) = contract().scope_map.get(&contract_scope) {
             if !allowed.iter().any(|tool| tool == name) {
@@ -1810,6 +2286,9 @@ async fn dispatch_inner(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutc
         && codemode_tool_is_catalog(name, ctx.codemode_full())
     {
         return repair_direct_program_call(name, args, ctx).await;
+    }
+    if let Some(tool) = dynamic_tool(name) {
+        return dispatch_dynamic_tool(&tool, name, args, ctx).await;
     }
     if name.starts_with("mcp__") {
         if ctx.access == "read" {

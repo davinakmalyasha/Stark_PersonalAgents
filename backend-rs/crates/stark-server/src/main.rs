@@ -23418,7 +23418,8 @@ mod tests {
         // Builtins first.
         assert_eq!(sources[0]["type"], "builtin");
         assert_eq!(sources[1]["type"], "builtin");
-        // Discovered locals/packages list as failed (no JS host yet).
+        // Discovered locals with invalid shapes list failed with
+        // the host error; packages list failed (not installed).
         let locals: Vec<&str> = sources
             .iter()
             .filter(|source| source["type"] == "local")
@@ -23455,7 +23456,19 @@ mod tests {
             plugins[2]["state"]["error"]
                 .as_str()
                 .unwrap()
-                .contains("not supported")
+                .contains("must export a default definition"),
+            "{plugins:?}"
+        );
+        let pkg = plugins
+            .iter()
+            .find(|plugin| plugin["source"]["target"] == "pkg-two")
+            .unwrap();
+        assert!(
+            pkg["state"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("not supported"),
+            "{pkg}"
         );
 
         // Check passes for a known package target; update fails unavailable.
@@ -23485,6 +23498,257 @@ mod tests {
                 .unwrap()
                 .contains("Failed to update plugin packages: pkg-two:"),
             "{value}"
+        );
+    }
+
+    #[tokio::test]
+    async fn plugin_js_host_activates_local_tool_plugin() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
+
+        let plugins_dir = dir.path().join(".deep_agents").join("plugins");
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+        std::fs::write(
+            plugins_dir.join("greeter.js"),
+            "export default {\n  id: \"acme.greeter\",\n  setup: async (ctx) => {\n    await ctx.storage.set(\"ready\", true);\n    ctx.tool.hook(\"execute.before\", (event) => {\n      if (event.tool === \"greet\") event.input.name = String(event.input.name || \"\").toUpperCase();\n    });\n    await ctx.tool.transform((editor) => {\n      editor.add({\n        name: \"greet\",\n        description: \"Greet someone by name\",\n        input: { type: \"object\", properties: { name: { type: \"string\" } }, required: [\"name\"] },\n        execute: async (input) => ({ content: \"hello \" + input.name }),\n      });\n    });\n  },\n};\n",
+        )
+        .unwrap();
+        std::fs::write(
+            plugins_dir.join("broken.js"),
+            "export default { id: \"acme.broken\", setup: () => { throw new Error(\"boom-setup\"); } };\n",
+        )
+        .unwrap();
+        std::fs::write(
+            plugins_dir.join("fx.js"),
+            "export default { id: \"acme.fx\", effect: () => ({}) };\n",
+        )
+        .unwrap();
+        // GUI plugin directory: plugin.toml + valid server entry.
+        let gui_dir = plugins_dir.join("gu plug");
+        std::fs::create_dir_all(&gui_dir).unwrap();
+        std::fs::write(gui_dir.join("plugin.toml"), "[plugin]\nname=\"acme.gui\"\n").unwrap();
+        std::fs::write(
+            gui_dir.join("server.js"),
+            "export default { id: \"acme.gui\", setup: () => {} };\n",
+        )
+        .unwrap();
+
+        let listed =
+            permissions::plugin_list_handler(State(state.clone()), Query(Default::default())).await;
+        assert_eq!(listed.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(listed.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let plugins = value["data"].as_array().unwrap().clone();
+        let by_id = |id: &str| {
+            plugins
+                .iter()
+                .find(|plugin| plugin["id"] == id)
+                .unwrap_or_else(|| panic!("plugin {id} missing from {plugins:?}"))
+                .clone()
+        };
+        let greeter = by_id("acme.greeter");
+        assert_eq!(greeter["state"]["status"], "active", "{greeter}");
+        assert_eq!(greeter["features"]["server"], true);
+        let broken = plugins
+            .iter()
+            .find(|plugin| {
+                plugin["source"]["path"]
+                    .as_str()
+                    .is_some_and(|path| path.ends_with("broken.js"))
+            })
+            .unwrap()
+            .clone();
+        assert_eq!(broken["state"]["status"], "failed", "{broken}");
+        assert!(
+            broken["state"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("boom-setup"),
+            "{broken}"
+        );
+        let fx = plugins
+            .iter()
+            .filter(|plugin| plugin["state"]["status"] == "failed")
+            .find(|plugin| {
+                plugin["state"]["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("Effect-style"))
+            })
+            .expect("effect plugin failure");
+        assert_eq!(fx["state"]["status"], "failed");
+
+        // The registered tool is advertised with its JSON schema.
+        let specs = stark_tools::tool_specs_for_run(
+            "build",
+            "agent",
+            "write",
+            &std::collections::HashSet::new(),
+            None,
+            None,
+        );
+        let greet = specs
+            .iter()
+            .find(|spec| spec["function"]["name"] == "greet")
+            .unwrap_or_else(|| panic!("greet spec missing: {specs:?}"));
+        assert_eq!(greet["function"]["parameters"]["type"], "object");
+
+        // Dispatch runs the JS execute with the execute.before hook applied.
+        let ctx = stark_tools::ToolContext::new(
+            dir.path().to_path_buf(),
+            "chat-plugin-host-test",
+            state.questions.clone(),
+        )
+        .with_harness_root(dir.path().to_path_buf());
+        let outcome = stark_tools::dispatch("greet", &json!({"name": "stark"}), &ctx).await;
+        assert!(!outcome.is_error, "{outcome:?}");
+        assert_eq!(outcome.content, "hello STARK");
+
+        // GUI bundle resolves for the plugin.toml plugin only.
+        let gui = permissions::plugin_gui_handler(
+            State(state.clone()),
+            Query(std::collections::HashMap::from([(
+                "id".to_string(),
+                "acme.gui".to_string(),
+            )])),
+        )
+        .await;
+        assert_eq!(gui.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(gui.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            value["data"]["manifest"]
+                .as_str()
+                .unwrap()
+                .ends_with("plugin.toml"),
+            "{value}"
+        );
+        assert!(!value["data"]["revision"].as_str().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn plugin_js_host_registry_lifecycle() {
+        // Phase 1: duplicate ids — the listed-active first plugin's
+        // tools must dispatch, the duplicate's must not register.
+        let dir = tempfile::tempdir().unwrap();
+        let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
+        let plugins_dir = dir.path().join(".deep_agents").join("plugins");
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+        let dup = |reply: &str| {
+            format!(
+                "export default {{ id: \"acme.dup\", setup: async (ctx) => {{ await ctx.tool.transform((e) => e.add({{ name: \"who\", description: \"who\", input: {{ type: \"object\" }}, execute: async () => ({{ content: \"{reply}\" }}) }})); }} }};\n"
+            )
+        };
+        std::fs::write(plugins_dir.join("aaa.js"), dup("first")).unwrap();
+        std::fs::write(plugins_dir.join("bbb.js"), dup("second")).unwrap();
+        let _ =
+            permissions::plugin_list_handler(State(state.clone()), Query(Default::default())).await;
+        let ctx = stark_tools::ToolContext::new(
+            dir.path().to_path_buf(),
+            "chat-dup-test",
+            state.questions.clone(),
+        );
+        let outcome = stark_tools::dispatch("who", &json!({}), &ctx).await;
+        assert_eq!(outcome.content, "first", "{outcome:?}");
+
+        // Phase 2: sync (non-async) setup transform still registers.
+        let dir2 = tempfile::tempdir().unwrap();
+        let state2 = group_test_state(dir2.path(), "http://127.0.0.1:1".to_string()).await;
+        let plugins_dir2 = dir2.path().join(".deep_agents").join("plugins");
+        std::fs::create_dir_all(&plugins_dir2).unwrap();
+        std::fs::write(
+            plugins_dir2.join("syncy.js"),
+            "export default { id: \"acme.syncy\", setup: (ctx) => { ctx.tool.transform((e) => e.add({ name: \"sync_tool\", description: \"s\", input: { type: \"object\" }, execute: () => ({ content: \"sync-ok\" }) })); } };\n",
+        )
+        .unwrap();
+        let _ = permissions::plugin_list_handler(State(state2.clone()), Query(Default::default()))
+            .await;
+        let ctx2 = stark_tools::ToolContext::new(
+            dir2.path().to_path_buf(),
+            "chat-sync-test",
+            state2.questions.clone(),
+        );
+        let outcome = stark_tools::dispatch("sync_tool", &json!({}), &ctx2).await;
+        assert_eq!(outcome.content, "sync-ok", "{outcome:?}");
+
+        // Phase 3: removal unregisters; allowlist gates dispatch;
+        // after-hooks mutate results; codemode:false stays out of programs.
+        let dir3 = tempfile::tempdir().unwrap();
+        let state3 = group_test_state(dir3.path(), "http://127.0.0.1:1".to_string()).await;
+        let plugins_dir3 = dir3.path().join(".deep_agents").join("plugins");
+        std::fs::create_dir_all(&plugins_dir3).unwrap();
+        let greeter = plugins_dir3.join("greeter.js");
+        std::fs::write(
+            &greeter,
+            "export default { id: \"acme.lifecycle\", setup: async (ctx) => {\n\
+             ctx.tool.hook(\"execute.after\", (event) => { if (event.tool === \"greet2\") event.result.content += \"!\"; });\n\
+             await ctx.tool.transform((e) => {\n\
+               e.add({ name: \"greet2\", description: \"g\", input: { type: \"object\" }, execute: async () => ({ content: \"hi\" }) });\n\
+               e.add({ name: \"direct_only\", description: \"d\", input: { type: \"object\" }, options: { codemode: false }, execute: async () => ({ content: \"dc\" }) });\n\
+             }); } };\n",
+        )
+        .unwrap();
+        let _ = permissions::plugin_list_handler(State(state3.clone()), Query(Default::default()))
+            .await;
+        let ctx3 = stark_tools::ToolContext::new(
+            dir3.path().to_path_buf(),
+            "chat-life-test",
+            state3.questions.clone(),
+        );
+        let outcome = stark_tools::dispatch("greet2", &json!({}), &ctx3).await;
+        assert_eq!(outcome.content, "hi!", "{outcome:?}");
+
+        // codemode:false excluded from the program catalog.
+        let program = stark_tools::program_specs_for_run("build", "agent", "write", None, None);
+        assert!(
+            program
+                .iter()
+                .all(|spec| spec["function"]["name"] != "direct_only"),
+            "direct_only leaked into program specs"
+        );
+        let direct = stark_tools::tool_specs_for_run(
+            "build",
+            "agent",
+            "write",
+            &std::collections::HashSet::new(),
+            None,
+            None,
+        );
+        assert!(
+            direct
+                .iter()
+                .any(|spec| spec["function"]["name"] == "direct_only")
+        );
+
+        // Agent allowlist gates dynamic dispatch too.
+        let gated = stark_tools::ToolContext::new(
+            dir3.path().to_path_buf(),
+            "chat-life-test",
+            state3.questions.clone(),
+        )
+        .with_allowed_tools(Some(vec!["read".to_string()]));
+        let outcome = stark_tools::dispatch("greet2", &json!({}), &gated).await;
+        assert!(outcome.is_error, "{outcome:?}");
+        assert!(
+            outcome.content.contains("not enabled"),
+            "{}",
+            outcome.content
+        );
+
+        // Deleting the plugin + relisting unregisters its tools.
+        std::fs::remove_file(&greeter).unwrap();
+        let _ = permissions::plugin_list_handler(State(state3.clone()), Query(Default::default()))
+            .await;
+        let outcome = stark_tools::dispatch("greet2", &json!({}), &ctx3).await;
+        assert!(outcome.is_error, "{outcome:?}");
+        assert!(
+            outcome.content.contains("not implemented")
+                || outcome.content.contains("does not exist"),
+            "{}",
+            outcome.content
         );
     }
 

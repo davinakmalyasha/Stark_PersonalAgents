@@ -12,6 +12,7 @@ members = [
     "crates/stark-orchestration",
     "crates/stark-server",
     "crates/stark-voice",
+    "crates/stark-js-host",
 ]
 
 [workspace.package]

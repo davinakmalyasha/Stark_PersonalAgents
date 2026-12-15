@@ -33,6 +33,7 @@ stark-sandbox = { path = "../stark-sandbox" }
 stark-store = { path = "../stark-store" }
 stark-tools = { path = "../stark-tools" }
 stark-voice = { path = "../stark-voice" }
+stark-js-host = { path = "../stark-js-host" }
 tokio.workspace = true
 tokio-stream.workspace = true
 reqwest.workspace = true

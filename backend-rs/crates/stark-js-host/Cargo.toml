@@ -1,0 +1,16 @@
+[package]
+name = "stark-js-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+
+[dependencies]
+rquickjs-core = { version = "0.14", features = ["loader"] }
+serde_json.workspace = true
+stark-tools = { path = "../stark-tools" }
+tokio.workspace = true
+tracing.workspace = true

@@ -1,0 +1,1631 @@
+//! Stark JS plugin host (Phase 11).
+//!
+//! Embeds QuickJS (via `rquickjs`) and loads external promise-style
+//! plugins (`export default { id, setup }`, upstream
+//! `@opencode/plugin/promise` shape) discovered by
+//! `stark-server`'s plugin inventory. A plugin's `setup(ctx)` runs
+//! against a host context with a real `tool` domain
+//! (`transform`/`list`/`hook`), `storage`, `options`, and `location`;
+//! other upstream domains are explicit throwing stubs. Registered
+//! tools join the `stark-tools` dynamic-tool registry so they are
+//! advertised to models and dispatch like built-ins.
+//!
+//! Scope boundaries (documented divergences from upstream's
+//! Effect/Bun host):
+//! - Effect-style plugins (`{ id, effect }`) fail to load with a
+//!   clear message; only promise-style `setup` plugins activate.
+//! - TypeScript type syntax is not transpiled (QuickJS parses plain
+//!   JS; annotation-free `.ts` files work). Package (npm) plugins are
+//!   not installed by this host.
+//! - Tool `input` schemas are accepted as plain JSON Schema objects
+//!   (`input` or `parameters`); Effect Schema values degrade to an
+//!   open object schema.
+//! - JS has no Node/Bun APIs: `node:*` and unknown bare imports fail
+//!   module resolution. `@opencode/plugin*` imports resolve to a
+//!   `Plugin.define` identity shim; `effect` imports resolve to a
+//!   throwing stub so Effect-style plugins fail truthfully.
+//! - The tool editor is per-plugin for `update`/`remove` (foreign
+//!   tools list/get but cannot be wrapped); `namespace()` records
+//!   but feeds no Code Mode catalog; `ctx.location.project` is
+//!   Stark's harness-root invention (global inventory model);
+//!   plugin-hook wrapping of built-ins applies to direct calls
+//!   only (nested program calls of plugin tools still hook).
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use rquickjs::{
+    Ctx, Error as JsError, Function, Module, Object, Promise, Result as JsResult, Runtime,
+    Value as JsValue,
+    loader::{ImportAttributes, Loader, Resolver},
+};
+use rquickjs_core as rquickjs;
+use serde_json::{Value, json};
+
+/// What to load: a local plugin file or directory source.
+pub struct LocalTarget {
+    /// Upstream `Plugin.Source` (`{"type":"local","path":...}`) key.
+    pub source_key: String,
+    /// Resolved server entrypoint file.
+    pub entrypoint: PathBuf,
+    /// Plugin root directory (entrypoint's directory for files).
+    pub directory: PathBuf,
+    /// `ctx.location.directory` for the plugin host context.
+    pub location_directory: String,
+    /// Configured plugin options (`ctx.options`).
+    pub options: Value,
+    /// Directory holding the per-plugin storage JSON files.
+    pub storage_dir: PathBuf,
+}
+
+#[derive(Clone, Debug)]
+pub struct GuiBundle {
+    pub directory: String,
+    pub manifest: String,
+    pub revision: String,
+    pub options: Value,
+}
+
+pub struct LoadedPlugin {
+    pub id: String,
+    pub source_key: String,
+    pub options: Value,
+    pub gui: Option<GuiBundle>,
+    pub instance: Arc<PluginInstance>,
+    /// Tool definitions collected during setup; registered into the
+    /// dynamic registry by `activate` (after the inventory's
+    /// duplicate-id check, so a duplicate never clobbers the
+    /// listed-active plugin's tools).
+    pub(crate) defs: Vec<stark_tools::DynamicToolDef>,
+    pub(crate) before_hooks: usize,
+    pub(crate) after_hooks: usize,
+}
+
+struct InstanceState {
+    // The Context owns a clone of the Runtime handle internally, so
+    // no separate runtime field is needed to keep it alive.
+    context: rquickjs::Context,
+}
+
+/// # Safety invariant
+/// `PluginInstance` is `Send`/`Sync` only because every access to
+/// the QuickJS runtime/context happens under `state`'s mutex, so no
+/// two threads ever enter the runtime concurrently; the runtime may
+/// migrate between threads between calls (QuickJS itself has no
+/// thread affinity, rquickjs's `Rc` handles are conservative).
+pub struct PluginInstance {
+    state: Mutex<InstanceState>,
+}
+
+unsafe impl Send for PluginInstance {}
+unsafe impl Sync for PluginInstance {}
+
+#[derive(Clone)]
+struct CollectedTool {
+    id: String,
+    description: String,
+    parameters: Value,
+    codemode: bool,
+    permission: Option<String>,
+    output_schema: Option<Value>,
+}
+
+#[derive(Default)]
+struct Collected {
+    tools: Vec<CollectedTool>,
+    before_hooks: usize,
+    after_hooks: usize,
+}
+
+// ---------------------------------------------------------------------------
+// Entrypoint resolution (upstream `Host.resolve` approximation)
+// ---------------------------------------------------------------------------
+
+const ENTRYPOINT_STEMS: &[&str] = &["server", "index"];
+const ENTRYPOINT_EXTS: &[&str] = &["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"];
+
+fn read_manifest(dir: &Path) -> Option<Value> {
+    let text = std::fs::read_to_string(dir.join("package.json")).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn export_condition_target(value: &Value) -> Option<String> {
+    match value {
+        Value::String(target) => Some(target.clone()),
+        Value::Array(items) => items.iter().find_map(export_condition_target),
+        Value::Object(conditions) => {
+            for cond in ["bun", "node", "import", "default", "require"] {
+                if let Some(found) = conditions.get(cond).and_then(export_condition_target) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn export_target(exports: &Value, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Some(found) = exports.get(*key).and_then(export_condition_target) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Resolves the server entrypoint for a local source (standalone
+/// file, or a directory via package.json exports / conventional
+/// `server.*` then `index.*` files).
+pub fn resolve_server_entrypoint(source: &Path) -> Option<PathBuf> {
+    if source.is_file() {
+        return Some(source.to_path_buf());
+    }
+    if !source.is_dir() {
+        return None;
+    }
+    if let Some(manifest) = read_manifest(source)
+        && let Some(exports) = manifest.get("exports")
+    {
+        // Declared exports are authoritative (upstream Host.resolve
+        // tries "./server" before "."): a declared-but-missing
+        // target is "not found", never a conventional-file fallback.
+        let target = match exports {
+            Value::String(text) => Some(text.clone()),
+            object => export_target(object, &["./server", "."]),
+        };
+        let target = target?;
+        let path = source.join(target.trim_start_matches("./"));
+        return path.is_file().then_some(path);
+    }
+    for stem in ENTRYPOINT_STEMS {
+        for ext in ENTRYPOINT_EXTS {
+            let candidate = source.join(format!("{stem}.{ext}"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Feature flags for a loaded local plugin (upstream `Features`):
+/// server when a server entrypoint loaded, rpc only alongside
+/// server (upstream module.ts gates it), tui/gui from sibling
+/// entrypoints.
+pub fn entrypoint_features(source: &Path, gui: Option<&GuiBundle>, has_server: bool) -> Value {
+    let mut features = json!({});
+    if has_server {
+        features["server"] = json!(true);
+    }
+    if source.is_dir() {
+        if ENTRYPOINT_EXTS
+            .iter()
+            .any(|ext| source.join(format!("tui.{ext}")).is_file())
+        {
+            features["tui"] = json!(true);
+        }
+        if has_server
+            && ENTRYPOINT_EXTS
+                .iter()
+                .any(|ext| source.join(format!("rpc.{ext}")).is_file())
+        {
+            features["rpc"] = json!(true);
+        }
+    }
+    if gui.is_some() {
+        features["gui"] = json!(true);
+    }
+    features
+}
+
+/// Upstream `Host.packageID`: package.json `name`, else the
+/// directory's basename.
+pub fn package_id_for_dir(dir: &Path) -> String {
+    if let Some(name) = read_manifest(dir).and_then(|manifest| {
+        manifest
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    }) && !name.is_empty()
+    {
+        return name;
+    }
+    dir.file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default()
+}
+
+/// Builds a GUI bundle for a `plugin.toml` manifest (upstream
+/// revision embeds the full operation incl. options). Returns
+/// None when options are not a JSON object (upstream GuiBundle
+/// schema rejects the load otherwise; here the GUI part drops).
+pub fn make_gui_bundle(
+    dir: &Path,
+    manifest: &Path,
+    plugin_id: &str,
+    options: &Value,
+    entrypoint_bytes: &[u8],
+) -> Option<GuiBundle> {
+    if !options.is_object() {
+        tracing::warn!(
+            target: "stark_js_plugin",
+            "ignoring ./gui-experimental for {plugin_id}: plugin options must be a JSON object"
+        );
+        return None;
+    }
+    let manifest_bytes = std::fs::read(manifest).ok()?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(&manifest_bytes, &mut hasher);
+    std::hash::Hash::hash(&entrypoint_bytes, &mut hasher);
+    std::hash::Hash::hash(&plugin_id, &mut hasher);
+    std::hash::Hash::hash(&options.to_string(), &mut hasher);
+    Some(GuiBundle {
+        directory: dir.to_string_lossy().to_string(),
+        manifest: manifest.to_string_lossy().to_string(),
+        revision: format!("{:x}", std::hash::Hasher::finish(&hasher)),
+        options: options.clone(),
+    })
+}
+
+fn gui_bundle_for(target: &LocalTarget, plugin_id: &str) -> Option<GuiBundle> {
+    let dir = &target.directory;
+    let manifest = dir.join("plugin.toml");
+    if !manifest.is_file() {
+        return None;
+    }
+    let entrypoint_bytes = std::fs::read(&target.entrypoint).unwrap_or_default();
+    make_gui_bundle(
+        dir,
+        &manifest,
+        plugin_id,
+        &target.options,
+        &entrypoint_bytes,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Module resolution: relative files + `@opencode/*` / `effect` shims
+// ---------------------------------------------------------------------------
+
+fn is_shim_specifier(name: &str) -> bool {
+    name == "effect" || name.starts_with("effect/") || name.starts_with("@opencode/")
+}
+
+fn shim_source(specifier: &str) -> String {
+    if specifier == "effect" || specifier.starts_with("effect/") {
+        return "const fail = () => { throw new Error(\"effect is not available in the Stark JS host; use the promise plugin API ({ id, setup })\"); };\n\
+export const Effect = new Proxy({}, { get: () => fail });\n\
+export const Schema = new Proxy({}, { get: () => fail });\n\
+export const Layer = new Proxy({}, { get: () => fail });\n\
+export const Context = new Proxy({}, { get: () => fail });\n\
+export default { Effect, Schema, Layer, Context };\n"
+            .to_string();
+    }
+    if specifier.starts_with("@opencode/schema/") {
+        return "export const Tool = { Error: class ToolError extends Error { constructor(opts) { super((opts && opts.message) || \"tool error\"); this.opts = opts; } } };\n\
+export default { Tool };\n"
+            .to_string();
+    }
+    // @opencode/plugin, @opencode/plugin/promise, @opencode/plugin/effect
+    "export const Plugin = { define: (definition) => definition };\n\
+export function define(definition) { return definition; }\n\
+export default Plugin;\n"
+        .to_string()
+}
+
+fn normalize_path_string(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    let joined = parts.join("/");
+    if path.starts_with('/') {
+        format!("/{joined}")
+    } else {
+        joined
+    }
+}
+
+struct PluginResolver;
+
+impl Resolver for PluginResolver {
+    fn resolve<'js>(
+        &mut self,
+        _ctx: &Ctx<'js>,
+        base: &str,
+        name: &str,
+        _attributes: Option<ImportAttributes<'js>>,
+    ) -> JsResult<String> {
+        if is_shim_specifier(name) {
+            return Ok(format!("stark-shim:{name}"));
+        }
+        if name.starts_with("./") || name.starts_with("../") {
+            let base_dir = match base.rsplit_once('/') {
+                Some((dir, _)) => dir,
+                None => "",
+            };
+            let joined = normalize_path_string(&format!("{base_dir}/{name}"));
+            let mut candidates = vec![joined.clone()];
+            for ext in ["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"] {
+                candidates.push(format!("{joined}.{ext}"));
+            }
+            for ext in ["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"] {
+                candidates.push(format!("{joined}/index.{ext}"));
+            }
+            for candidate in candidates {
+                if Path::new(&candidate).is_file() {
+                    // Windows drive paths keep their colon; QuickJS
+                    // module names are opaque strings here.
+                    return Ok(candidate.replace('\\', "/"));
+                }
+            }
+            return Ok(joined.replace('\\', "/"));
+        }
+        Ok(name.replace('\\', "/"))
+    }
+}
+
+struct PluginLoader;
+
+impl Loader for PluginLoader {
+    fn load<'js>(
+        &mut self,
+        ctx: &Ctx<'js>,
+        name: &str,
+        _attributes: Option<ImportAttributes<'js>>,
+    ) -> JsResult<Module<'js, rquickjs::module::Declared>> {
+        if let Some(specifier) = name.strip_prefix("stark-shim:") {
+            Module::declare(ctx.clone(), name, shim_source(specifier))
+        } else {
+            match std::fs::read_to_string(name) {
+                Ok(source) => Module::declare(ctx.clone(), name, source),
+                Err(error) => Err(JsError::new_loading(format!(
+                    "Cannot load plugin module {name}: {error}"
+                ))),
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JS <-> JSON bridges
+// ---------------------------------------------------------------------------
+
+fn json_to_js<'js>(ctx: &Ctx<'js>, value: &Value) -> JsResult<JsValue<'js>> {
+    let literal = serde_json::to_string(&value.to_string()).unwrap_or_else(|_| "\"null\"".into());
+    ctx.eval(format!("JSON.parse({literal})"))
+}
+
+fn js_to_json<'js>(ctx: &Ctx<'js>, value: &JsValue<'js>) -> JsResult<Value> {
+    ctx.globals().set("__starkTmp", value.clone())?;
+    let text: Option<String> = ctx.eval("JSON.stringify(globalThis.__starkTmp)")?;
+    match text {
+        Some(text) => Ok(serde_json::from_str(&text).unwrap_or(Value::Null)),
+        None => Ok(Value::Null),
+    }
+}
+
+fn settle(ctx: &Ctx, promise: &Promise) -> Result<(), String> {
+    for _ in 0..100_000 {
+        match promise.state() {
+            rquickjs::promise::PromiseState::Resolved => return Ok(()),
+            rquickjs::promise::PromiseState::Rejected => {
+                // Extract the JS rejection (message + stack) instead
+                // of discarding it behind a generic string.
+                return match promise.result::<JsValue>() {
+                    Some(Err(error)) => Err(caught_message(ctx, error)),
+                    _ => Err("promise rejected".to_string()),
+                };
+            }
+            rquickjs::promise::PromiseState::Pending => {}
+        }
+        if !ctx.execute_pending_job() {
+            break;
+        }
+    }
+    match promise.state() {
+        rquickjs::promise::PromiseState::Resolved => Ok(()),
+        rquickjs::promise::PromiseState::Rejected => match promise.result::<JsValue>() {
+            Some(Err(error)) => Err(caught_message(ctx, error)),
+            _ => Err("promise rejected".to_string()),
+        },
+        _ => Err("plugin promise did not settle".to_string()),
+    }
+}
+
+/// Drains pending microtasks/jobs (sync `setup` bodies may queue
+/// `tool.transform` callbacks that must land before snapshotting).
+fn drain_jobs(ctx: &Ctx) {
+    for _ in 0..100_000 {
+        if !ctx.execute_pending_job() {
+            break;
+        }
+    }
+}
+
+fn msg_error(ctx: &Ctx, text: &str) -> JsError {
+    rquickjs::Exception::throw_message(ctx, text)
+}
+
+fn promise_value<'js, T: rquickjs::FromJs<'js>>(promise: &Promise<'js>) -> JsResult<T> {
+    match promise.result::<T>() {
+        Some(Ok(value)) => Ok(value),
+        Some(Err(error)) => Err(error),
+        None => Err(JsError::new_from_js_message(
+            "Promise",
+            "value",
+            "promise not settled",
+        )),
+    }
+}
+
+fn caught_message(ctx: &Ctx, error: JsError) -> String {
+    use rquickjs::CatchResultExt;
+    match Err::<(), JsError>(error).catch(ctx) {
+        Err(caught) => caught.to_string(),
+        Ok(()) => "plugin failed".to_string(),
+    }
+}
+
+fn error_text(error: &JsError) -> String {
+    let text = error.to_string();
+    if text.trim().is_empty() {
+        format!("{error:?}")
+    } else {
+        text
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Prelude: host context construction (tool/storage domains)
+// ---------------------------------------------------------------------------
+
+const PRELUDE: &str = r#"
+globalThis.__starkToolFns = {};
+globalThis.__starkHooks = { "execute.before": [], "execute.after": [] };
+globalThis.__starkMakeToolContext = (call) => ({
+  sessionID: call.sessionID || "",
+  agent: call.agent || "",
+  messageID: call.messageID || "",
+  id: call.id || "",
+  codemode: !!call.codemode,
+  cwd: call.cwd || "",
+  signal: { aborted: false, addEventListener() {}, removeEventListener() {} },
+  progress: async () => {},
+  tool: { call: async () => { throw new Error("ctx.tool.call is not available in the Stark JS host yet"); } },
+});
+globalThis.__starkCallTool = async (name, input, call) => {
+  const fn = globalThis.__starkToolFns[name];
+  if (!fn) throw new Error("unknown plugin tool: " + name);
+  const result = await fn(input, globalThis.__starkMakeToolContext(call));
+  return result === undefined ? {} : result;
+};
+globalThis.__starkCallHook = async (kind, index, event) => {
+  const fn = (globalThis.__starkHooks[kind] || [])[index];
+  if (!fn) return event;
+  await fn(event);
+  return event;
+};
+globalThis.__starkMakeContext = (options, location) => {
+  const host = globalThis.__starkHost;
+  const stub = (path) => new Proxy(function () {}, {
+    get(_target, prop) {
+      if (prop === "then" || typeof prop === "symbol") return undefined;
+      return stub(path + "." + String(prop));
+    },
+    apply() { throw new Error("ctx." + path + " is not available in the Stark JS host yet"); },
+  });
+  const normalizeName = (name) => String(name).replace(/[^a-zA-Z0-9_-]/g, "_");
+  const effectiveId = (tool) => {
+    const ns = tool.options && tool.options.namespace;
+    return ns === undefined || ns === null
+      ? normalizeName(tool.name)
+      : String(ns).replaceAll(".", "_") + "_" + normalizeName(tool.name);
+  };
+  const metaOf = (tool, id) => JSON.stringify({
+    id,
+    name: tool.name,
+    description: typeof tool.description === "string" ? tool.description : "",
+    parameters: tool.parameters !== undefined ? tool.parameters : (tool.input !== undefined ? tool.input : { type: "object" }),
+    output: tool.output !== undefined ? tool.output : null,
+    options: tool.options !== undefined ? tool.options : null,
+  });
+  const builtins = () => { try { return JSON.parse(host.builtinTools()); } catch { return []; } };
+  const tools = [];
+  const editor = {
+    list: () => {
+      const ownIds = new Set(tools.map((tool) => tool.id));
+      return [...builtins().filter((builtin) => !ownIds.has(builtin.id)), ...tools.slice()];
+    },
+    get: (id) => tools.find((tool) => tool.id === id) || builtins().find((tool) => tool.id === id),
+    namespace: (ns) => {
+      const record = typeof ns === "string" ? { name: ns } : ns;
+      host.namespace(record && record.name ? String(record.name) : "");
+    },
+    add: (tool) => {
+      if (!tool || typeof tool.name !== "string" || tool.name.length === 0) {
+        host.invalidTool("plugin tool registration requires a name");
+        return;
+      }
+      const id = effectiveId(tool);
+      let meta;
+      try { meta = metaOf(tool, id); } catch (error) {
+        host.invalidTool(id + ": " + String((error && error.message) || error));
+        return;
+      }
+      const entry = { ...tool, id };
+      const at = tools.findIndex((candidate) => candidate.id === id);
+      if (at >= 0) tools[at] = entry; else tools.push(entry);
+      globalThis.__starkToolFns[id] = tool.execute;
+      host.registerTool(entry, meta);
+    },
+    update: (id, update) => {
+      const at = tools.findIndex((tool) => tool.id === id);
+      if (at < 0) return;
+      const original = tools[at];
+      let optionsClone;
+      try { optionsClone = original.options === undefined ? undefined : JSON.parse(JSON.stringify(original.options)); } catch { optionsClone = original.options; }
+      const draft = { ...original, options: optionsClone };
+      update(draft);
+      draft.id = id;
+      draft.name = original.name;
+      if (draft.options && original.options) draft.options.namespace = original.options.namespace;
+      let meta;
+      try { meta = metaOf(draft, id); } catch (error) {
+        host.invalidTool(id + ": " + String((error && error.message) || error));
+        return;
+      }
+      tools[at] = draft;
+      globalThis.__starkToolFns[id] = draft.execute;
+      host.registerTool(draft, meta);
+    },
+    remove: (id) => {
+      const at = tools.findIndex((tool) => tool.id === id);
+      if (at >= 0) tools.splice(at, 1);
+      delete globalThis.__starkToolFns[id];
+      host.removeTool(id);
+    },
+  };
+  const ctx = {
+    app: stub("app"),
+    location,
+    options: options || {},
+    tool: {
+      transform: (callback) => Promise.resolve().then(() => callback(editor)),
+      reload: async () => {},
+      list: async () => editor.list(),
+      hook: (name, callback) => {
+        (globalThis.__starkHooks[name] ||= []).push(callback);
+        host.hook(name);
+      },
+    },
+    storage: {
+      get: async (key) => { const text = host.storageGet(key); return text == null ? undefined : JSON.parse(text); },
+      set: async (key, value) => { host.storageSet(key, JSON.stringify(value === undefined ? null : value)); },
+      remove: async (key) => { host.storageRemove(key); },
+      scan: async (opts) => JSON.parse(host.storageScan(JSON.stringify(opts || {}))),
+    },
+    plugin: { list: async () => ({ location, data: JSON.parse(host.pluginList()) }) },
+    event: stub("event"),
+    agent: stub("agent"),
+    command: stub("command"),
+    session: stub("session"),
+    model: stub("model"),
+    provider: stub("provider"),
+    mcp: stub("mcp"),
+    permission: stub("permission"),
+    shell: stub("shell"),
+    skill: stub("skill"),
+    reference: stub("reference"),
+    rpc: stub("rpc"),
+    worktree: stub("worktree"),
+    vcs: stub("vcs"),
+    websearch: stub("websearch"),
+    integration: stub("integration"),
+    aisdk: stub("aisdk"),
+    credential: stub("credential"),
+    experimental: stub("experimental"),
+    generate: stub("generate"),
+  };
+  return ctx;
+};
+"#;
+
+// ---------------------------------------------------------------------------
+// Instance execution
+// ---------------------------------------------------------------------------
+
+fn sanitize_storage_name(id: &str) -> String {
+    id.chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn load_storage_file(path: &Path) -> BTreeMap<String, Value> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return BTreeMap::new();
+    };
+    match serde_json::from_str::<BTreeMap<String, Value>>(&text) {
+        Ok(map) => map,
+        Err(error) => {
+            // Preserve the corrupt file for inspection instead of
+            // silently wiping plugin storage.
+            let corrupt = path.with_extension("json.corrupt");
+            let _ = std::fs::rename(path, &corrupt);
+            tracing::warn!(
+                target: "stark_js_plugin",
+                "plugin storage {path:?} was corrupt ({error}); moved to {corrupt:?}"
+            );
+            BTreeMap::new()
+        }
+    }
+}
+
+fn storage_file_name(source_key: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    source_key.hash(&mut hasher);
+    // Hash suffix keeps distinct source paths from colliding after
+    // sanitization (`a/b.js` vs `a_b.js`).
+    format!(
+        "{}_{:x}.json",
+        sanitize_storage_name(source_key),
+        hasher.finish()
+    )
+}
+
+fn persist_storage(storage: &Arc<Mutex<BTreeMap<String, Value>>>, file: &Path) {
+    let text = {
+        let guard = storage
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        serde_json::to_string(&*guard).unwrap_or_else(|_| "{}".to_string())
+    };
+    if let Some(parent) = file.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = file.with_extension("json.tmp");
+    if std::fs::write(&tmp, text).is_ok() {
+        let _ = std::fs::rename(&tmp, file);
+    }
+}
+
+impl PluginInstance {
+    fn call_promise(
+        &self,
+        build: impl for<'js> FnOnce(&Ctx<'js>) -> JsResult<Promise<'js>>,
+    ) -> Result<Value, String> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.context.with(|ctx| -> Result<Value, String> {
+            let attempt = || -> JsResult<Value> {
+                let promise = build(&ctx)?;
+                settle(&ctx, &promise).map_err(|message| msg_error(&ctx, &message))?;
+                let value: JsValue = promise_value(&promise)?;
+                js_to_json(&ctx, &value)
+            };
+            match attempt() {
+                Ok(value) => Ok(value),
+                Err(error) => Err(caught_message(&ctx, error)),
+            }
+        })
+    }
+
+    pub fn call_tool(&self, name: &str, input: Value, call: Value) -> Result<Value, String> {
+        let name = name.to_string();
+        self.call_promise(move |ctx| {
+            ctx.globals().set("__starkArgs", json_to_js(ctx, &input)?)?;
+            ctx.globals().set("__starkCall", json_to_js(ctx, &call)?)?;
+            ctx.eval(format!(
+                "__starkCallTool({}, globalThis.__starkArgs, globalThis.__starkCall)",
+                serde_json::to_string(&name).unwrap_or_else(|_| "\"\"".into())
+            ))
+        })
+    }
+
+    pub fn call_hook(&self, kind: &str, index: usize, event: Value) -> Result<Value, String> {
+        let kind = kind.to_string();
+        self.call_promise(move |ctx| {
+            ctx.globals()
+                .set("__starkEvent", json_to_js(ctx, &event)?)?;
+            ctx.eval(format!(
+                "__starkCallHook({}, {index}, globalThis.__starkEvent)",
+                serde_json::to_string(&kind).unwrap_or_else(|_| "\"\"".into())
+            ))
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Loading + activation
+// ---------------------------------------------------------------------------
+
+fn parameters_or_open(value: &Value) -> Value {
+    let looks_like_schema = value.get("type").is_some()
+        || value.get("properties").is_some()
+        || value.get("required").is_some()
+        || value.get("items").is_some()
+        || value.get("enum").is_some()
+        || value.get("additionalProperties").is_some()
+        || value.get("$schema").is_some()
+        || value.get("anyOf").is_some()
+        || value.get("oneOf").is_some()
+        || value.get("allOf").is_some();
+    if looks_like_schema {
+        // Effect Schema objects stringified by JSON.stringify here are
+        // usually `{}`; a real JSON Schema keeps its shape.
+        if value.as_object().is_some_and(|object| object.is_empty()) {
+            json!({"type": "object"})
+        } else {
+            value.clone()
+        }
+    } else {
+        json!({"type": "object"})
+    }
+}
+
+/// Loads and activates one local plugin: evaluates its entrypoint,
+/// runs `setup(ctx)`, registers its tools/hooks with `stark-tools`.
+/// Returns the loaded plugin id on success.
+pub fn load_local(target: &LocalTarget) -> Result<LoadedPlugin, String> {
+    let collected = Arc::new(Mutex::new(Collected::default()));
+    let storage_file = target
+        .storage_dir
+        .join(storage_file_name(&target.source_key));
+    let storage: Arc<Mutex<BTreeMap<String, Value>>> =
+        Arc::new(Mutex::new(load_storage_file(&storage_file)));
+
+    let runtime = Runtime::new().map_err(|error| error_text(&error))?;
+    // QuickJS measures stack usage from the first-entry stack base;
+    // entering JS from deep async Rust call chains (hooks wrapping
+    // other plugins' calls) can otherwise spuriously trip the
+    // default limit. 32 MiB mirrors embedder practice for
+    // plugin hosts; plugin JS recursion depth is bounded by the
+    // host thread's real stack in release builds.
+    runtime.set_max_stack_size(32 * 1024 * 1024);
+    runtime.set_loader(PluginResolver, PluginLoader);
+    let context = rquickjs::Context::full(&runtime).map_err(|error| error_text(&error))?;
+    let instance = Arc::new(PluginInstance {
+        state: Mutex::new(InstanceState {
+            context: context.clone(),
+        }),
+    });
+
+    let (plugin_id, gui) = {
+        let state = instance
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let outcome = state.context.with(|ctx| -> Result<(String, Option<GuiBundle>), String> {
+            let attempt = || -> JsResult<(String, Option<GuiBundle>)> {
+            install_host(ctx.clone(), &collected, &storage, &storage_file)?;
+            let _: JsValue = ctx.eval(PRELUDE)?;
+            let module_name = target.entrypoint.to_string_lossy().replace('\\', "/");
+            let module_source = std::fs::read_to_string(&target.entrypoint)
+                .map_err(|io| msg_error(&ctx, &io.to_string()))?;
+            let declared = Module::declare(ctx.clone(), module_name.as_str(), module_source)?;
+            let (module, promise) = declared.eval()?;
+            settle(&ctx, &promise).map_err(|message| msg_error(&ctx, &message))?;
+            let namespace: Object = module.namespace()?;
+            let default: Object = namespace
+                .get("default")
+                .map_err(|_| msg_error(&ctx, MODULE_SHAPE_ERROR))?;
+            let id: String = default
+                .get("id")
+                .map_err(|_| msg_error(&ctx, MODULE_SHAPE_ERROR))?;
+            if id.is_empty() {
+                return Err(msg_error(&ctx, MODULE_SHAPE_ERROR));
+            }
+            // Upstream's module union prefers `effect` when both are
+            // present; mirroring that precedence here means an
+            // effect-bearing definition is unsupported even with a
+            // setup function alongside.
+            if default.get::<_, Function>("effect").is_ok() {
+                return Err(msg_error(
+                    &ctx,
+                    "Effect-style plugins are not supported by this host; export a promise-style definition with a setup function.",
+                ));
+            }
+            let setup: Option<Function> = default.get("setup")?;
+            let Some(setup) = setup else {
+                return Err(msg_error(&ctx, MODULE_SHAPE_ERROR));
+            };
+            let make_context: Function = ctx.globals().get("__starkMakeContext")?;
+            let location = json!({
+                "directory": target.location_directory,
+                "project": {
+                    "id": "stark-harness",
+                    "directory": target.location_directory,
+                    "canonical": target.location_directory,
+                },
+            });
+            let plugin_context: JsValue = make_context.call((
+                json_to_js(&ctx, &target.options)?,
+                json_to_js(&ctx, &location)?,
+            ))?;
+            let setup_result: JsValue = setup.call((plugin_context,))?;
+            if setup_result.is_function() {
+                // Upstream runs a function return as the plugin's
+                // cleanup on unload; keep it reachable by name.
+                ctx.globals().set("__starkCleanup", setup_result)?;
+            } else if let Some(promise) = setup_result.into_promise() {
+                settle(&ctx, &promise).map_err(|message| msg_error(&ctx, &message))?;
+            }
+            // A sync setup may queue tool.transform callbacks as
+            // microtasks; drain them before snapshotting tools.
+            drain_jobs(&ctx);
+            Ok((id.clone(), gui_bundle_for(target, &id)))
+            };
+            match attempt() {
+                Ok(value) => Ok(value),
+                Err(error) => Err(caught_message(&ctx, error)),
+            }
+        });
+        outcome?
+    };
+
+    let collected = collected
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    let mut defs = Vec::new();
+    for tool in &collected.tools {
+        let tool_instance = instance.clone();
+        let tool_name = tool.id.clone();
+        defs.push(stark_tools::DynamicToolDef {
+            name: tool.id.clone(),
+            description: tool.description.clone(),
+            parameters: tool.parameters.clone(),
+            plugin_id: plugin_id.clone(),
+            codemode: tool.codemode,
+            permission: tool.permission.clone(),
+            output_schema: tool.output_schema.clone(),
+            handler: Arc::new(move |input, call| {
+                let tool_instance = tool_instance.clone();
+                let tool_name = tool_name.clone();
+                Box::pin(async move {
+                    // JS execution is synchronous CPU work; keep it
+                    // off the async executor's worker threads.
+                    match tokio::task::spawn_blocking(move || {
+                        tool_instance.call_tool(&tool_name, input, call)
+                    })
+                    .await
+                    {
+                        Ok(result) => result,
+                        Err(error) => Err(format!("plugin tool task failed: {error}")),
+                    }
+                })
+            }),
+        });
+    }
+
+    Ok(LoadedPlugin {
+        id: plugin_id.clone(),
+        source_key: target.source_key.clone(),
+        options: target.options.clone(),
+        gui: gui.clone(),
+        instance: instance.clone(),
+        defs,
+        before_hooks: collected.before_hooks,
+        after_hooks: collected.after_hooks,
+    })
+}
+
+fn hook_handlers(
+    kind: &'static str,
+    count: usize,
+    instance: &Arc<PluginInstance>,
+    plugin_id: &str,
+) -> Vec<(String, stark_tools::DynamicHookHandler)> {
+    (0..count)
+        .map(|index| {
+            let hook_instance = instance.clone();
+            (
+                plugin_id.to_string(),
+                Arc::new(move |event: Value| {
+                    let hook_instance = hook_instance.clone();
+                    Box::pin(async move {
+                        match tokio::task::spawn_blocking(move || {
+                            hook_instance.call_hook(kind, index, event)
+                        })
+                        .await
+                        {
+                            Ok(result) => result,
+                            Err(error) => Err(format!("plugin hook task failed: {error}")),
+                        }
+                    }) as stark_tools::DynamicToolFuture
+                }) as stark_tools::DynamicHookHandler,
+            )
+        })
+        .collect()
+}
+
+/// Registers a loaded plugin's tools/hooks into the dynamic
+/// registry. Callers must run their duplicate-id check first.
+pub fn activate(plugin: &LoadedPlugin) {
+    stark_tools::register_plugin_tools(
+        &plugin.id,
+        plugin.defs.clone(),
+        hook_handlers(
+            "execute.before",
+            plugin.before_hooks,
+            &plugin.instance,
+            &plugin.id,
+        ),
+        hook_handlers(
+            "execute.after",
+            plugin.after_hooks,
+            &plugin.instance,
+            &plugin.id,
+        ),
+    );
+}
+
+impl PluginInstance {
+    /// Runs the plugin's setup cleanup (if it returned one), best
+    /// effort — cleanup failures are logged, never propagated.
+    pub fn run_cleanup(&self) {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.context.with(|ctx| {
+            if let Ok(promise) = ctx.eval::<Promise, _>(
+                "Promise.resolve().then(() => { const f = globalThis.__starkCleanup; return typeof f === \"function\" ? f() : undefined; })",
+            ) {
+                // The promise may reject; settle's error is ignored
+                // (cleanup is best-effort) but jobs are pumped.
+                let _ = settle(&ctx, &promise);
+            }
+        });
+    }
+}
+
+const MODULE_SHAPE_ERROR: &str =
+    "Plugin must export a default definition with an id and an effect or setup function.";
+
+fn install_host<'js>(
+    ctx: Ctx<'js>,
+    collected: &Arc<Mutex<Collected>>,
+    storage: &Arc<Mutex<BTreeMap<String, Value>>>,
+    storage_file: &Path,
+) -> JsResult<()> {
+    let host_obj = Object::new(ctx.clone())?;
+    {
+        let collected = collected.clone();
+        host_obj.set(
+            "registerTool",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx, _tool: Object, meta: String| -> JsResult<()> {
+                    let parsed: Value = serde_json::from_str(&meta)
+                        .map_err(|_| msg_error(&ctx, "invalid tool metadata"))?;
+                    let parameters = parsed
+                        .get("parameters")
+                        .map(parameters_or_open)
+                        .unwrap_or_else(|| json!({"type": "object"}));
+                    let options = parsed.get("options");
+                    let tool = CollectedTool {
+                        id: parsed["id"].as_str().unwrap_or_default().to_string(),
+                        description: parsed["description"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string(),
+                        parameters,
+                        codemode: options.and_then(|value| value.get("codemode"))
+                            != Some(&Value::Bool(false)),
+                        permission: options
+                            .and_then(|value| value.get("permission"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        output_schema: parsed
+                            .get("output")
+                            .filter(|value| !value.is_null())
+                            .map(parameters_or_open),
+                    };
+                    if tool.id.is_empty() {
+                        return Err(msg_error(&ctx, "plugin tool registration requires a name"));
+                    }
+                    let mut guard = collected
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if let Some(existing) = guard
+                        .tools
+                        .iter_mut()
+                        .find(|existing| existing.id == tool.id)
+                    {
+                        *existing = tool;
+                    } else {
+                        guard.tools.push(tool);
+                    }
+                    Ok(())
+                },
+            )?,
+        )?;
+    }
+    {
+        let collected = collected.clone();
+        host_obj.set(
+            "removeTool",
+            Function::new(ctx.clone(), move |id: String| -> JsResult<()> {
+                collected
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .tools
+                    .retain(|tool| tool.id != id);
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let collected = collected.clone();
+        host_obj.set(
+            "hook",
+            Function::new(ctx.clone(), move |kind: String| -> JsResult<()> {
+                let mut guard = collected
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                match kind.as_str() {
+                    "execute.before" => guard.before_hooks += 1,
+                    "execute.after" => guard.after_hooks += 1,
+                    _ => {}
+                }
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let storage = storage.clone();
+        host_obj.set(
+            "storageGet",
+            Function::new(
+                ctx.clone(),
+                move |key: String| -> JsResult<Option<String>> {
+                    let guard = storage
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    Ok(guard.get(&key).map(|value| {
+                        serde_json::to_string(value).unwrap_or_else(|_| "null".into())
+                    }))
+                },
+            )?,
+        )?;
+    }
+    {
+        let storage = storage.clone();
+        let storage_file = storage_file.to_path_buf();
+        host_obj.set(
+            "storageSet",
+            Function::new(
+                ctx.clone(),
+                // NOTE: never capture a `Ctx` in a JS callback's
+                // userdata — it cycles Context -> global -> function
+                // -> userdata -> Ctx and the context can never be
+                // freed (JS_FreeRuntime gc-list assert on drop).
+                move |key: String, value_text: String| -> JsResult<()> {
+                    let value: Value = serde_json::from_str(&value_text).map_err(|_| {
+                        JsError::new_from_js_message(
+                            "string",
+                            "value",
+                            "storage value must be JSON",
+                        )
+                    })?;
+                    {
+                        let mut guard = storage
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.insert(key, value);
+                    }
+                    persist_storage(&storage, &storage_file);
+                    Ok(())
+                },
+            )?,
+        )?;
+    }
+    {
+        let storage = storage.clone();
+        let storage_file = storage_file.to_path_buf();
+        host_obj.set(
+            "storageRemove",
+            Function::new(ctx.clone(), move |key: String| -> JsResult<()> {
+                storage
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(&key);
+                persist_storage(&storage, &storage_file);
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let storage = storage.clone();
+        host_obj.set(
+            "storageScan",
+            Function::new(ctx.clone(), move |opts_text: String| -> JsResult<String> {
+                let opts: Value = serde_json::from_str(&opts_text).unwrap_or_else(|_| json!({}));
+                let prefix = opts["prefix"].as_str().unwrap_or_default().to_string();
+                let after = opts["after"].as_str().unwrap_or_default().to_string();
+                // Upstream KV.scan: floor, NaN -> 100, clamp 1..=1000.
+                let raw_limit = opts["limit"].as_f64().unwrap_or(100.0);
+                let limit = if raw_limit.is_nan() {
+                    100
+                } else {
+                    (raw_limit.floor() as i64).clamp(1, 1000) as usize
+                };
+                let guard = storage
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut rows: Vec<(String, Value)> = Vec::new();
+                for (key, value) in guard.iter() {
+                    if !key.starts_with(&prefix) || key.as_str() <= after.as_str() {
+                        continue;
+                    }
+                    rows.push((key.clone(), value.clone()));
+                    if rows.len() > limit {
+                        break;
+                    }
+                }
+                let has_more = rows.len() > limit;
+                let entries: Vec<Value> = rows
+                    .into_iter()
+                    .take(limit)
+                    .map(|(key, value)| json!({"key": key, "value": value}))
+                    .collect();
+                let mut result = json!({"entries": entries});
+                if has_more && let Some(last) = result["entries"].as_array().and_then(|a| a.last())
+                {
+                    result["next"] = last["key"].clone();
+                }
+                Ok(serde_json::to_string(&result).unwrap_or_else(|_| "{}".into()))
+            })?,
+        )?;
+    }
+    {
+        host_obj.set(
+            "namespace",
+            Function::new(ctx.clone(), move |name: String| -> JsResult<()> {
+                // Codemode namespace descriptions are recorded for
+                // parity of registration order; catalogs themselves
+                // are not materialized in this host.
+                tracing::debug!(target: "stark_js_plugin", "plugin tool namespace registered: {name}");
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        host_obj.set(
+            "invalidTool",
+            Function::new(ctx.clone(), move |message: String| -> JsResult<()> {
+                tracing::warn!(target: "stark_js_plugin", "skipping invalid plugin tool registration: {message}");
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        host_obj.set(
+            "builtinTools",
+            Function::new(ctx.clone(), move || -> JsResult<String> {
+                let builtins: Vec<Value> = stark_tools::tool_specs()
+                    .iter()
+                    .filter_map(|spec| {
+                        let function = spec.get("function")?;
+                        Some(json!({
+                            "id": function.get("name")?.as_str()?,
+                            "name": function.get("name")?.as_str()?,
+                            "description": function.get("description").and_then(Value::as_str).unwrap_or_default(),
+                            "input": function.get("parameters").cloned().unwrap_or_else(|| json!({"type": "object"})),
+                        }))
+                    })
+                    .collect();
+                Ok(serde_json::to_string(&builtins).unwrap_or_else(|_| "[]".to_string()))
+            })?,
+        )?;
+    }
+    {
+        host_obj.set(
+            "pluginList",
+            Function::new(ctx.clone(), move || -> JsResult<String> {
+                Ok(serde_json::to_string(&plugins_snapshot()).unwrap_or_else(|_| "[]".to_string()))
+            })?,
+        )?;
+    }
+    {
+        host_obj.set(
+            "log",
+            Function::new(
+                ctx.clone(),
+                |level: String, message: String| -> JsResult<()> {
+                    tracing::info!(target: "stark_js_plugin", level = %level, "{message}");
+                    Ok(())
+                },
+            )?,
+        )?;
+    }
+    ctx.globals().set("__starkHost", host_obj)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Cache (fingerprint-validated; failed reloads retain the old generation)
+// ---------------------------------------------------------------------------
+
+struct CacheEntry {
+    fingerprint: u64,
+    plugin: Arc<LoadedPlugin>,
+}
+
+static CACHE: Mutex<Option<HashMap<String, CacheEntry>>> = Mutex::new(None);
+
+fn fingerprint(target: &LocalTarget) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    target.entrypoint.to_string_lossy().hash(&mut hasher);
+    fn hash_file(hasher: &mut std::collections::hash_map::DefaultHasher, path: &Path) {
+        use std::hash::Hash;
+        if let Ok(metadata) = std::fs::metadata(path) {
+            metadata.len().hash(hasher);
+            if let Ok(modified) = metadata.modified()
+                && let Ok(duration) = modified.duration_since(std::time::UNIX_EPOCH)
+            {
+                duration.as_nanos().hash(hasher);
+            }
+        }
+    }
+    hash_file(&mut hasher, &target.entrypoint);
+    hash_file(&mut hasher, &target.directory.join("plugin.toml"));
+    hash_file(&mut hasher, &target.directory.join("package.json"));
+    // Walk the plugin directory so edits to imported sibling modules
+    // invalidate the cache (upstream watches the import graph).
+    // Bounded: first 1000 source files in sorted order.
+    let root = target.directory.clone();
+    let mut stack: Vec<PathBuf> = vec![root.clone()];
+    let mut files: Vec<PathBuf> = Vec::new();
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut children: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+        children.sort();
+        for child in children {
+            let name = child
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if name == "node_modules" || name == ".git" {
+                continue;
+            }
+            if child.is_dir() {
+                stack.push(child);
+            } else if child
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ENTRYPOINT_EXTS.contains(&ext))
+            {
+                files.push(child);
+            }
+        }
+        if files.len() >= 1000 {
+            break;
+        }
+    }
+    files.sort();
+    for file in files.iter().take(1000) {
+        if let Ok(relative) = file.strip_prefix(&root) {
+            relative.to_string_lossy().hash(&mut hasher);
+        }
+        hash_file(&mut hasher, file);
+    }
+    target.options.to_string().hash(&mut hasher);
+    target.location_directory.hash(&mut hasher);
+    hasher.finish()
+}
+
+static LOAD_LOCK: Mutex<()> = Mutex::new(());
+
+fn cached_plugin(key: &str, print: u64) -> Option<Arc<LoadedPlugin>> {
+    let guard = CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let entry = guard.as_ref()?.get(key)?;
+    (entry.fingerprint == print).then(|| entry.plugin.clone())
+}
+
+/// Loads a local plugin through the fingerprint cache; a failed
+/// reload keeps the previously running generation (upstream
+/// registry retention). Registration is separate (`activate`) so
+/// duplicate-id plugins never clobber the registry; replacing a
+/// generation unregisters a changed id and runs the old cleanup.
+pub fn load_cached(target: LocalTarget) -> Result<Arc<LoadedPlugin>, String> {
+    let key = target.source_key.clone();
+    let print = fingerprint(&target);
+    if let Some(plugin) = cached_plugin(&key, print) {
+        return Ok(plugin);
+    }
+    // Serialize cold loads: JS setup side effects must run once.
+    let _load_guard = LOAD_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(plugin) = cached_plugin(&key, print) {
+        return Ok(plugin);
+    }
+    match load_local(&target) {
+        Ok(plugin) => {
+            let plugin = Arc::new(plugin);
+            let old = {
+                let guard = CACHE
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard
+                    .as_ref()
+                    .and_then(|map| map.get(&key))
+                    .map(|entry| entry.plugin.clone())
+            };
+            if let Some(old) = old {
+                if old.id != plugin.id {
+                    stark_tools::unregister_plugin_tools(&old.id);
+                }
+                old.instance.run_cleanup();
+            }
+            let mut guard = CACHE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.get_or_insert_with(HashMap::new).insert(
+                key,
+                CacheEntry {
+                    fingerprint: print,
+                    plugin: plugin.clone(),
+                },
+            );
+            Ok(plugin)
+        }
+        Err(error) => {
+            let guard = CACHE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(map) = guard.as_ref()
+                && let Some(entry) = map.get(&key)
+            {
+                tracing::warn!(
+                    target: "stark_js_plugin",
+                    "plugin reload failed, keeping previous generation: {error}"
+                );
+                return Ok(entry.plugin.clone());
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Drops cached generations under `harness_root` whose source key
+/// is no longer in the enabled inventory (config `-target`,
+/// removal from disk): unregisters their tools/hooks and runs
+/// their cleanups. Scoped to the harness so concurrent inventories
+/// for other roots (tests) never evict each other's plugins.
+pub fn retain_loaded(active_source_keys: &std::collections::HashSet<String>, harness_root: &Path) {
+    let prefix = harness_root.to_string_lossy().to_string();
+    let removed: Vec<Arc<LoadedPlugin>> = {
+        let mut guard = CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(map) = guard.as_mut() else {
+            return;
+        };
+        let removed_keys: Vec<String> = map
+            .keys()
+            .filter(|key| key.starts_with(&prefix) && !active_source_keys.contains(*key))
+            .cloned()
+            .collect();
+        removed_keys
+            .iter()
+            .filter_map(|key| map.remove(key))
+            .map(|entry| entry.plugin)
+            .collect()
+    };
+    for plugin in removed {
+        stark_tools::unregister_plugin_tools(&plugin.id);
+        plugin.instance.run_cleanup();
+    }
+}
+
+/// Snapshot of loaded plugins for `ctx.plugin.list()`, in cache-key
+/// order (upstream returns the live inventory).
+fn plugins_snapshot() -> Vec<Value> {
+    let guard = CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(map) = guard.as_ref() else {
+        return Vec::new();
+    };
+    let mut entries: Vec<&CacheEntry> = map.values().collect();
+    entries.sort_by(|a, b| a.plugin.source_key.cmp(&b.plugin.source_key));
+    entries
+        .iter()
+        .map(|entry| {
+            json!({
+                "id": entry.plugin.id,
+                "source": {"type": "local", "path": entry.plugin.source_key},
+                "features": {"server": true},
+                "state": {"status": "active"},
+            })
+        })
+        .collect()
+}
+
+/// Looks up a loaded plugin's GUI bundle by plugin id.
+pub fn lookup_gui_bundle(plugin_id: &str) -> Option<GuiBundle> {
+    let guard = CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.as_ref()?.values().find_map(|entry| {
+        (entry.plugin.id == plugin_id)
+            .then(|| entry.plugin.gui.clone())
+            .flatten()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn target_for(dir: &Path, entrypoint: PathBuf) -> LocalTarget {
+        LocalTarget {
+            source_key: entrypoint.to_string_lossy().to_string(),
+            directory: entrypoint
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| dir.to_path_buf()),
+            entrypoint,
+            location_directory: dir.to_string_lossy().to_string(),
+            options: json!({}),
+            storage_dir: dir.join("plugin-storage"),
+        }
+    }
+
+    #[test]
+    fn bare_runtime_context_drop() {
+        let runtime = Runtime::new().unwrap();
+        let context = rquickjs::Context::full(&runtime).unwrap();
+        drop(context);
+        drop(runtime);
+    }
+
+    #[test]
+    fn module_evaluate_and_drop() {
+        let runtime = Runtime::new().unwrap();
+        runtime.set_loader(PluginResolver, PluginLoader);
+        let context = rquickjs::Context::full(&runtime).unwrap();
+        context.with(|ctx| {
+            let declared =
+                Module::declare(ctx.clone(), "mod.js", "export default { id: \"x\" };").unwrap();
+            let (module, promise) = declared.eval().unwrap();
+            settle(&ctx, &promise).unwrap();
+            let ns: Object = module.namespace().unwrap();
+            let default: Object = ns.get("default").unwrap();
+            let id: String = default.get("id").unwrap();
+            assert_eq!(id, "x");
+        });
+        drop(context);
+        drop(runtime);
+    }
+
+    #[test]
+    fn load_and_drop_tool_plugin() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("p.js");
+        std::fs::write(
+            &entry,
+            "export default { id: \"acme.t\", setup: async (ctx) => { await ctx.tool.transform((e) => e.add({ name: \"ping\", description: \"Ping\", input: { type: \"object\" }, execute: async () => ({ content: \"pong\" }) })); } };",
+        )
+        .unwrap();
+        let loaded = load_local(&target_for(dir.path(), entry)).expect("load");
+        let result = loaded
+            .instance
+            .call_tool("ping", json!({}), json!({}))
+            .expect("call");
+        assert_eq!(result["content"], "pong");
+        drop(loaded);
+    }
+
+    #[test]
+    fn async_setup_rejection_preserves_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("p.js");
+        std::fs::write(
+            &entry,
+            "export default { id: \"acme.asyncbad\", setup: async () => { throw new Error(\"async-boom\"); } };",
+        )
+        .unwrap();
+        let error = load_local(&target_for(dir.path(), entry))
+            .err()
+            .expect("err");
+        assert!(error.contains("async-boom"), "{error}");
+    }
+
+    #[test]
+    fn storage_remove_persists_across_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("p.js");
+        std::fs::write(
+            &entry,
+            "export default { id: \"acme.store\", setup: async (ctx) => {\n\
+             await ctx.storage.set(\"k\", \"v1\");\n\
+             await ctx.storage.remove(\"k\");\n\
+             await ctx.tool.transform((e) => e.add({ name: \"probe\", description: \"p\", input: { type: \"object\" }, execute: async () => ({ content: String(await ctx.storage.get(\"k\")) }) }));\n\
+             } };",
+        )
+        .unwrap();
+        let loaded = load_local(&target_for(dir.path(), entry.clone())).expect("load");
+        let result = loaded
+            .instance
+            .call_tool("probe", json!({}), json!({}))
+            .expect("call");
+        assert_eq!(result["content"], "undefined");
+        drop(loaded);
+        // Fresh runtime, same storage dir: the removed key stays gone.
+        let loaded = load_local(&target_for(dir.path(), entry)).expect("reload");
+        let result = loaded
+            .instance
+            .call_tool("probe", json!({}), json!({}))
+            .expect("call");
+        assert_eq!(result["content"], "undefined");
+    }
+
+    #[tokio::test]
+    async fn cross_plugin_hook_invocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry_a = dir.path().join("a.js");
+        std::fs::write(
+            &entry_a,
+            "export default { id: \"acme.a\", setup: async (ctx) => { ctx.tool.hook(\"execute.before\", (event) => { if (event.tool === \"greet\") event.input.name = \"x\"; }); } };",
+        )
+        .unwrap();
+        let entry_b = dir.path().join("b.js");
+        std::fs::write(
+            &entry_b,
+            "export default { id: \"acme.b\", setup: async (ctx) => { await ctx.tool.transform((e) => e.add({ name: \"who\", description: \"w\", input: { type: \"object\" }, execute: async () => ({ content: \"first\" }) })); } };",
+        )
+        .unwrap();
+        let a = load_local(&target_for(dir.path(), entry_a)).expect("load a");
+        let b = load_local(&target_for(dir.path(), entry_b)).expect("load b");
+        activate(&a);
+        activate(&b);
+        let ctx = stark_tools::ToolContext::new(
+            dir.path().to_path_buf(),
+            "chat-x",
+            std::sync::Arc::new(stark_tools::QuestionBroker::default()),
+        );
+        let outcome = stark_tools::dispatch("who", &json!({}), &ctx).await;
+        assert_eq!(outcome.content, "first", "{outcome:?}");
+    }
+
+    #[test]
+    fn load_and_drop_failing_plugin() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("p.js");
+        std::fs::write(
+            &entry,
+            "export default { id: \"acme.bad\", setup: () => { throw new Error(\"boom\"); } };",
+        )
+        .unwrap();
+        let error = load_local(&target_for(dir.path(), entry))
+            .err()
+            .expect("err");
+        assert!(error.contains("boom"), "{error}");
+    }
+}

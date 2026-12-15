@@ -144,9 +144,11 @@ fn plugin_envelope(
 /// Stark's plugin inventory in the upstream `Plugin.Info` shape:
 /// compiled builtins (always listed active — the home-memory flag
 /// gates its effect, not its listing) followed by discovered
-/// external plugins, which list as `failed` until the Phase 11
-/// JS host lands (no runtime exists to activate them).
-fn plugin_inventory(state: &ServerState) -> Vec<Value> {
+/// external plugins. Local JS plugins activate through the
+/// `stark-js-host` (Phase 11); load failures list as `failed`
+/// with the host's error, and package plugins list as `failed`
+/// (no npm installer in this host yet).
+fn plugin_inventory_harness(harness: &std::path::Path) -> Vec<Value> {
     let mut plugins = vec![
         json!({
             "id": stark_core::plugins::HOME_MEMORY_PLUGIN_ID,
@@ -161,20 +163,21 @@ fn plugin_inventory(state: &ServerState) -> Vec<Value> {
             "state": {"status": "active"},
         }),
     ];
-    plugins.extend(discovered_plugins(state));
+    plugins.extend(discovered_plugins_harness(harness));
     plugins
 }
 
-const PLUGIN_UNSUPPORTED_ERROR: &str = "External JS plugins are not supported by this server yet";
+const PLUGIN_PACKAGE_UNSUPPORTED_ERROR: &str =
+    "Package plugins are not supported by this server yet";
 
-fn discovered_plugin_failed(source: Value) -> Value {
-    let digest = stark_store::blob_hash(format!("{source}").as_bytes());
+fn discovered_plugin_failed(source: Value, error: &str) -> Value {
+    let digest = stark_store::blob_hash(format!("{source}:{error}").as_bytes());
     json!({
         "source": source,
         "features": {"server": true},
         "state": {
             "status": "failed",
-            "error": PLUGIN_UNSUPPORTED_ERROR,
+            "error": error,
             "ref": format!("err_{}", &digest[..8]),
         },
     })
@@ -274,28 +277,36 @@ fn file_url_to_path(target: &str) -> String {
 /// (upstream requires directories), bare specs are package
 /// targets, selectors (`*`, `prefix.*`) are no-ops until the JS
 /// host exists, and `-target` entries disable earlier ones in
-/// place. External plugins list as failed until the JS host lands.
-fn discovered_plugins(state: &ServerState) -> Vec<Value> {
-    // (key, source json, enabled) in operation order; removes
-    // disable in place (upstream Map position retention).
-    let mut ops: Vec<(String, Value, bool)> = Vec::new();
-    fn apply_add(ops: &mut Vec<(String, Value, bool)>, key: String, source: Value) {
-        if let Some(existing) = ops.iter_mut().find(|(k, _, _)| *k == key) {
+/// place. Local plugins then activate through the JS host;
+/// failures list with the host error. Package plugins list failed
+/// (no npm installer yet).
+fn discovered_plugins_harness(harness_root: &std::path::Path) -> Vec<Value> {
+    // (key, source json, enabled, options) in operation order;
+    // removes disable in place (upstream Map position retention).
+    let mut ops: Vec<(String, Value, bool, Value)> = Vec::new();
+    fn apply_add(
+        ops: &mut Vec<(String, Value, bool, Value)>,
+        key: String,
+        source: Value,
+        options: Value,
+    ) {
+        if let Some(existing) = ops.iter_mut().find(|(k, _, _, _)| *k == key) {
             existing.1 = source;
             existing.2 = true;
+            existing.3 = options;
         } else {
-            ops.push((key, source, true));
+            ops.push((key, source, true, options));
         }
     }
-    fn apply_remove(ops: &mut [(String, Value, bool)], key: &str) {
-        for (k, _, enabled) in ops.iter_mut() {
+    fn apply_remove(ops: &mut [(String, Value, bool, Value)], key: &str) {
+        for (k, _, enabled, _) in ops.iter_mut() {
             if k == key {
                 *enabled = false;
             }
         }
     }
 
-    let harness = state.harness_root.clone();
+    let harness = harness_root.to_path_buf();
     for dir_name in ["plugin", "plugins"] {
         let dir = harness.join(".deep_agents").join(dir_name);
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -326,6 +337,7 @@ fn discovered_plugins(state: &ServerState) -> Vec<Value> {
                 &mut ops,
                 key,
                 json!({"type": "local", "path": target.to_string_lossy()}),
+                json!({}),
             );
         }
     }
@@ -344,15 +356,23 @@ fn discovered_plugins(state: &ServerState) -> Vec<Value> {
             specs.extend(plugins.iter().cloned());
         }
         for spec in specs {
-            // (raw target, is_tuple_form)
-            let (raw, from_tuple) = match &spec {
-                Value::String(text) => (text.clone(), false),
+            // (raw target, is_tuple_form, configured options)
+            let (raw, from_tuple, spec_options) = match &spec {
+                Value::String(text) => (text.clone(), false, json!({})),
                 Value::Array(items) => match items.first().and_then(Value::as_str) {
-                    Some(target) => (target.to_string(), true),
+                    Some(target) => (
+                        target.to_string(),
+                        true,
+                        items.get(1).cloned().unwrap_or_else(|| json!({})),
+                    ),
                     None => continue,
                 },
                 Value::Object(object) => match object.get("package").and_then(Value::as_str) {
-                    Some(target) => (target.to_string(), false),
+                    Some(target) => (
+                        target.to_string(),
+                        false,
+                        object.get("options").cloned().unwrap_or_else(|| json!({})),
+                    ),
                     None => continue,
                 },
                 _ => continue,
@@ -402,20 +422,110 @@ fn discovered_plugins(state: &ServerState) -> Vec<Value> {
                     &mut ops,
                     resolved.clone(),
                     json!({"type": "local", "path": resolved}),
+                    spec_options,
                 );
             } else {
                 apply_add(
                     &mut ops,
                     resolved.clone(),
                     json!({"type": "package", "target": resolved}),
+                    spec_options,
                 );
             }
         }
     }
 
+    // Unregister/cleanup generations no longer enabled (config
+    // `-target` or removal): their tools must stop dispatching.
+    let active_keys: std::collections::HashSet<String> = ops
+        .iter()
+        .filter(|(_, _, enabled, _)| *enabled)
+        .filter(|(_, source, _, _)| source["type"] == "local")
+        .filter_map(|(_, source, _, _)| source["path"].as_str().map(str::to_string))
+        .collect();
+    stark_js_host::retain_loaded(&active_keys, &harness);
+    let mut seen_ids: std::collections::HashSet<String> = [
+        stark_core::plugins::HOME_MEMORY_PLUGIN_ID,
+        stark_core::plugins::GOAL_PLUGIN_ID,
+    ]
+    .iter()
+    .map(|id| id.to_string())
+    .collect();
     ops.into_iter()
-        .filter(|(_, _, enabled)| *enabled)
-        .map(|(_, source, _)| discovered_plugin_failed(source))
+        .filter(|(_, _, enabled, _)| *enabled)
+        .map(|(_, source, _, options)| {
+            if source["type"] != "local" {
+                return discovered_plugin_failed(source, PLUGIN_PACKAGE_UNSUPPORTED_ERROR);
+            }
+            let path = source["path"].as_str().unwrap_or_default().to_string();
+            let source_path = std::path::Path::new(&path);
+            let Some(entrypoint) = stark_js_host::resolve_server_entrypoint(source_path) else {
+                // GUI-only plugin (upstream loads it active with its
+                // package id and no server part).
+                let manifest = source_path.join("plugin.toml");
+                if source_path.is_dir() && manifest.is_file() {
+                    let id = stark_js_host::package_id_for_dir(source_path);
+                    if let Some(bundle) =
+                        stark_js_host::make_gui_bundle(source_path, &manifest, &id, &options, &[])
+                    {
+                        if !seen_ids.insert(id.clone()) {
+                            return discovered_plugin_failed(
+                                source,
+                                &format!("Duplicate plugin ID: {id}"),
+                            );
+                        }
+                        return json!({
+                            "id": id,
+                            "source": source,
+                            "features": stark_js_host::entrypoint_features(
+                                source_path,
+                                Some(&bundle),
+                                false,
+                            ),
+                            "state": {"status": "active"},
+                        });
+                    }
+                }
+                return discovered_plugin_failed(
+                    source,
+                    &format!("Plugin entrypoint not found: {path}"),
+                );
+            };
+            let directory = entrypoint
+                .parent()
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or_else(|| source_path.to_path_buf());
+            let target = stark_js_host::LocalTarget {
+                source_key: path.clone(),
+                entrypoint,
+                directory,
+                location_directory: harness.to_string_lossy().to_string(),
+                options,
+                storage_dir: harness.join(".deep_agents").join("plugin-storage"),
+            };
+            match stark_js_host::load_cached(target) {
+                Ok(loaded) => {
+                    if !seen_ids.insert(loaded.id.clone()) {
+                        return discovered_plugin_failed(
+                            source,
+                            &format!("Duplicate plugin ID: {}", loaded.id),
+                        );
+                    }
+                    stark_js_host::activate(&loaded);
+                    json!({
+                        "id": loaded.id,
+                        "source": source,
+                        "features": stark_js_host::entrypoint_features(
+                            source_path,
+                            loaded.gui.as_ref(),
+                            true,
+                        ),
+                        "state": {"status": "active"},
+                    })
+                }
+                Err(error) => discovered_plugin_failed(source, &error),
+            }
+        })
         .collect()
 }
 
@@ -435,12 +545,16 @@ pub(crate) async fn plugin_list_handler(
     State(state): State<ServerState>,
     Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    plugin_envelope(&state, &query, Value::Array(plugin_inventory(&state)))
+    let harness = state.harness_root.clone();
+    let inventory = tokio::task::spawn_blocking(move || plugin_inventory_harness(&harness))
+        .await
+        .unwrap_or_default();
+    plugin_envelope(&state, &query, Value::Array(inventory))
 }
 
-/// `GET /api/plugin/gui` (upstream `plugin.gui`): no Stark builtin
-/// exports a `./gui-experimental` manifest, so every id 404s with
-/// the upstream not-found shape.
+/// `GET /api/plugin/gui` (upstream `plugin.gui`): serves the GUI
+/// bundle of an activated local plugin with a `plugin.toml`
+/// manifest; anything else 404s with the upstream not-found shape.
 pub(crate) async fn plugin_gui_handler(
     State(state): State<ServerState>,
     Query(query): Query<std::collections::HashMap<String, String>>,
@@ -448,8 +562,25 @@ pub(crate) async fn plugin_gui_handler(
     let Some(id) = query.get("id") else {
         return bad_request("id is required".to_string()).into_response();
     };
-    if let Err(response) = plugin_location(&state, &query) {
-        return *response;
+    let (directory, project) = match plugin_location(&state, &query) {
+        Ok(resolved) => resolved,
+        Err(response) => return *response,
+    };
+    // Loading the inventory activates local plugins (cached), so a
+    // GUI bundle exists exactly when the plugin lists active.
+    let harness = state.harness_root.clone();
+    let _ = tokio::task::spawn_blocking(move || plugin_inventory_harness(&harness)).await;
+    if let Some(bundle) = stark_js_host::lookup_gui_bundle(id) {
+        return Json(json!({
+            "location": {"directory": directory, "project": project},
+            "data": {
+                "directory": bundle.directory,
+                "manifest": bundle.manifest,
+                "revision": bundle.revision,
+                "options": bundle.options,
+            },
+        }))
+        .into_response();
     }
     (
         StatusCode::NOT_FOUND,
@@ -484,7 +615,10 @@ pub(crate) async fn plugin_check_handler(
         Ok(resolved) => resolved,
         Err(response) => return *response,
     };
-    let inventory = plugin_inventory(&state);
+    let harness = state.harness_root.clone();
+    let inventory = tokio::task::spawn_blocking(move || plugin_inventory_harness(&harness))
+        .await
+        .unwrap_or_default();
     if let Some(target) = &target
         && !plugin_package_targets(&inventory).contains(target)
     {
@@ -523,7 +657,11 @@ pub(crate) async fn plugin_update_handler(
     if let Err(response) = plugin_location(&state, &query) {
         return *response;
     }
-    let known = plugin_package_targets(&plugin_inventory(&state));
+    let harness = state.harness_root.clone();
+    let inventory = tokio::task::spawn_blocking(move || plugin_inventory_harness(&harness))
+        .await
+        .unwrap_or_default();
+    let known = plugin_package_targets(&inventory);
     let unknown: Vec<String> = targets
         .iter()
         .filter(|target| !known.contains(*target))

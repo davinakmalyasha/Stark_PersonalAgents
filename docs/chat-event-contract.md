@@ -1512,12 +1512,32 @@ documents' `plugins` entries (legacy `plugin` first, tuple and
 `{package}` object forms accepted, relative/`file://` targets
 resolve against the document directory, absolute file targets
 drop, selectors are no-ops, `-target` disables earlier entries
-in place); discovered locals/packages list as `failed` ("not
-supported") until the Phase 11 JS host lands. Per-workspace
-plugin roots are not scanned (global inventory model). `GET /api/plugin/gui?id=` answers the
-tagged `PluginNotFoundError` 404 for any id (including empty) —
-no Stark plugin exports a `./gui-experimental` manifest; a
-missing `id` parameter is a plain 400.
+in place). Per-workspace plugin roots are not scanned (global
+inventory model). Local plugins activate through the Stark JS
+host (`stark-js-host`, QuickJS): promise-style
+`export default {id, setup}` definitions run with a host context
+(`tool.transform`/`list`/`hook` with `execute.before`/
+`execute.after`, `storage`, `options`, `location`; other
+upstream domains throw "not available"), their tools join the
+model tool surface and dispatch like built-ins, and failures
+(invalid shape, setup throws, Effect-style definitions,
+unparseable TypeScript) list as `failed` with the host error.
+Package plugins list `failed` (no npm installer in this host),
+and duplicate plugin ids list the later one failed (and never
+register). Plugin tools dispatch through the same gates as
+built-ins (agent allowlist, plan/read-only, Code Mode
+partition), honor `options.codemode: false` (excluded from
+programs) and `options.permission` (permission gate), and
+`execute.before`/`execute.after` hooks wrap built-in calls too
+(before: input mutation/tool rename; after: result/error
+mutation). Removing or disabling a plugin unregisters its
+tools/hooks and runs its setup cleanup. Loads are
+fingerprint-cached (including imported sibling files); a failed
+reload retains the previous generation. `GET /api/plugin/gui?id=` serves the bundle
+(`directory`, `manifest`, `revision`, `options`) of an active
+plugin with a `plugin.toml` manifest, otherwise answers the
+tagged `PluginNotFoundError` 404 for any id (including empty);
+a missing `id` parameter is a plain 400.
 `POST /api/plugin/check` returns the inventory unchanged for
 known package targets (no registry client, so nothing is ever
 outdated; payload decode, then location, then a named unknown
@@ -1526,8 +1546,7 @@ and `POST /api/plugin/update` applies the same ordering:
 unknown targets are field-`targets` invalid requests, known
 package targets fail aggregated as tagged
 `ServiceUnavailableError` (no updater exists), and an empty
-list is a 204 no-op once location resolves. External JS plugin
-hosts are Phase 11 (slice 2+).
+list is a 204 no-op once location resolves.
 
 ## Forms
 

@@ -1040,6 +1040,10 @@ async fn main() -> anyhow::Result<()> {
             get(session_message_get_handler),
         )
         .route(
+            "/api/session/{session_id}/context",
+            get(session_context_handler),
+        )
+        .route(
             "/api/session/{session_id}/revert/stage",
             post(revert_stage_handler),
         )
@@ -7243,13 +7247,20 @@ fn rollout_content_text(content: &Value) -> String {
 /// tokens/cost there too. Simplified ToolState shapes (completed
 /// {input, output}, error {input, error}) — see module divergence note.
 fn map_rollout_messages(harness_root: &std::path::Path, chat_id: &str) -> Vec<Value> {
-    use stark_store::rollout::{ResponseItemPayload, RolloutItem};
     let Some(path) = stark_store::rollout::find_rollout(harness_root, chat_id) else {
         return Vec::new();
     };
     let lines = stark_store::rollout::read_rollout(&path);
+    map_rollout_messages_from_lines(&lines, chat_id)
+}
+
+fn map_rollout_messages_from_lines(
+    lines: &[stark_store::rollout::RolloutLine],
+    chat_id: &str,
+) -> Vec<Value> {
+    use stark_store::rollout::{ResponseItemPayload, RolloutItem};
     let mut outputs: std::collections::HashMap<String, (bool, String)> = Default::default();
-    for line in &lines {
+    for line in lines {
         if let RolloutItem::ResponseItem {
             payload:
                 ResponseItemPayload::FunctionCallOutput {
@@ -7510,6 +7521,17 @@ fn map_rollout_messages(harness_root: &std::path::Path, chat_id: &str) -> Vec<Va
                         }
                         if let Some(metadata) = &payload.metadata {
                             message["metadata"] = json!(metadata);
+                        }
+                        // Upstream compaction messages carry the kept
+                        // tail reference in metadata (`keepID`); the
+                        // recent text itself is rebuilt on load.
+                        if let Some(keep_id) =
+                            payload.keep_id.as_deref().filter(|value| !value.is_empty())
+                        {
+                            if !message["metadata"].is_object() {
+                                message["metadata"] = json!({});
+                            }
+                            message["metadata"]["keepID"] = json!(keep_id);
                         }
                         if let Some(native) = &payload.native {
                             message["native"] = json!(native);
@@ -7954,6 +7976,137 @@ async fn session_message_get_handler(
         Some(message) => Json(json!({"data": message})).into_response(),
         None => not_found(format!("message not found: {message_id}")).into_response(),
     }
+}
+
+/// Rebuilt recent text for `session.context`, via the core
+/// history loader (upstream `SessionHistory.load(.., "latest")`
+/// and its `withRecentText` rebuild). Present only when the
+/// loader actually rebuilt it (valid `keepID`); otherwise
+/// upstream leaves the compaction message unchanged.
+fn session_context_recent(
+    lines: &[stark_store::rollout::RolloutLine],
+    epoch: Option<i64>,
+) -> Option<String> {
+    let all = stark_core::history::entries_from_rollout(lines);
+    let entries =
+        stark_core::history::load_entries_from(&all, &stark_core::history::Boundary::Latest, epoch);
+    entries
+        .first()
+        .and_then(|entry| entry.compaction())
+        .filter(|compaction| compaction.status == "completed")
+        .and_then(|compaction| compaction.recent.clone())
+}
+
+/// Slices projected messages to the active context (upstream
+/// `Session.context`): from the latest completed compaction on,
+/// recent text rebuilt into its metadata, system messages before
+/// a native compaction and superseded instruction notices dropped.
+fn session_context_slice(
+    messages: Vec<Value>,
+    recent: Option<String>,
+    epoch: Option<i64>,
+    seq_by_id: &std::collections::HashMap<String, i64>,
+) -> Vec<Value> {
+    let start = messages
+        .iter()
+        .rposition(|message| {
+            message.get("type").and_then(Value::as_str) == Some("compaction")
+                && message.get("status").and_then(Value::as_str) == Some("completed")
+        })
+        .unwrap_or(0);
+    let mut slice: Vec<Value> = messages.into_iter().skip(start).collect();
+    if let Some(recent) = recent
+        && let Some(first) = slice.first_mut()
+        && first.get("type").and_then(Value::as_str) == Some("compaction")
+        && first.get("status").and_then(Value::as_str) == Some("completed")
+    {
+        if !first["metadata"].is_object() {
+            first["metadata"] = json!({});
+        }
+        first["metadata"]["recent"] = json!(recent);
+    }
+    let native_index = slice.iter().rposition(|message| {
+        message.get("type").and_then(Value::as_str) == Some("compaction")
+            && message.get("native").is_some()
+    });
+    let epoch = epoch.unwrap_or(i64::MAX);
+    slice
+        .into_iter()
+        .enumerate()
+        .filter(|(index, message)| {
+            if message.get("type").and_then(Value::as_str) != Some("system") {
+                return true;
+            }
+            if native_index.is_some_and(|native| *index < native) {
+                return false;
+            }
+            if message["metadata"]["notice"].as_str() == Some("instructions") {
+                // Resolve seq from the line-derived id map first
+                // (imported payload ids), falling back to the
+                // canonical `m{seq}` wire id form.
+                let seq = message.get("id").and_then(Value::as_str).and_then(|id| {
+                    seq_by_id
+                        .get(id)
+                        .copied()
+                        .or_else(|| stark_core::history::parse_entry_seq(id))
+                });
+                if seq.is_some_and(|seq| seq < epoch) {
+                    return false;
+                }
+            }
+            true
+        })
+        .map(|(_, message)| message)
+        .collect()
+}
+
+/// `GET /api/session/:sessionID/context` (upstream
+/// `session.context`): the active context messages (all messages
+/// from the latest completed compaction on).
+async fn session_context_handler(
+    State(state): State<ServerState>,
+    Path(session_id): Path<String>,
+) -> Response {
+    match state.store.get_chat(&session_id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({
+                    "_tag": "SessionNotFoundError",
+                    "sessionID": session_id,
+                    "message": format!("Session not found: {session_id}"),
+                })),
+            )
+                .into_response();
+        }
+        Err(error) => return bad_request(error.to_string()).into_response(),
+    }
+    let epoch = match state.store.instruction_epoch_start(&session_id).await {
+        Ok(epoch) => epoch,
+        Err(error) => return bad_request(error.to_string()).into_response(),
+    };
+    // Single rollout read shared by projection and recent rebuild.
+    let lines = stark_store::rollout::find_rollout(&state.harness_root, &session_id)
+        .map(|path| stark_store::rollout::read_rollout(&path))
+        .unwrap_or_default();
+    let messages = map_rollout_messages_from_lines(&lines, &session_id);
+    let recent = session_context_recent(&lines, epoch);
+    // Payload-id → rollout ordinal, for imported transcripts whose
+    // message ids are not the canonical `m{seq}` form.
+    let mut seq_by_id: std::collections::HashMap<String, i64> = Default::default();
+    for (index, line) in lines.iter().enumerate() {
+        if let stark_store::rollout::RolloutItem::ResponseItem {
+            payload: stark_store::rollout::ResponseItemPayload::Message { id: Some(id), .. },
+            ..
+        } = &line.item
+        {
+            let seq = line.ordinal.unwrap_or(index as u64 + 1) as i64;
+            seq_by_id.insert(id.clone(), seq);
+        }
+    }
+    let data = session_context_slice(messages, recent, epoch, &seq_by_id);
+    Json(json!({"data": data})).into_response()
 }
 
 fn session_sanitize(value: &mut Value) {
@@ -20867,6 +21020,176 @@ mod tests {
         // Tickets are single-use: the same ticket now gets a 403.
         let reused = tokio_tungstenite::connect_async(&url).await;
         assert!(reused.is_err(), "reused ticket must be refused");
+    }
+
+    #[tokio::test]
+    async fn session_context_slices_from_latest_completed_compaction() {
+        use stark_store::rollout::{ResponseItemPayload, RolloutItem};
+
+        async fn append_user(writer: &mut stark_store::rollout::RolloutWriter, text: &str) {
+            writer
+                .append(RolloutItem::ResponseItem {
+                    payload: ResponseItemPayload::Message {
+                        id: None,
+                        role: "user".to_string(),
+                        content: json!(text),
+                        provider: None,
+                        model: None,
+                        stop_reason: None,
+                    },
+                    metadata: None,
+                })
+                .await
+                .unwrap();
+        }
+
+        async fn append_compaction(
+            writer: &mut stark_store::rollout::RolloutWriter,
+            status: &str,
+            keep_id: Option<&str>,
+        ) {
+            writer
+                .append(RolloutItem::Compacted {
+                    payload: stark_store::rollout::CompactedPayload {
+                        summary: if status == "completed" {
+                            "summary text".to_string()
+                        } else {
+                            String::new()
+                        },
+                        retained_tail: Vec::new(),
+                        status: status.to_string(),
+                        reason: "auto".to_string(),
+                        keep_id: keep_id.map(str::to_string),
+                        recent: None,
+                        model: (status == "completed").then(|| "mock/m1".to_string()),
+                        input_tokens: None,
+                        output_tokens: None,
+                        reasoning_tokens: None,
+                        cache_read_tokens: None,
+                        cache_write_tokens: None,
+                        error: None,
+                        metadata: None,
+                        native: None,
+                        input_id: None,
+                        credential_id: None,
+                        cost: None,
+                    },
+                })
+                .await
+                .unwrap();
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
+        let row = state
+            .store
+            .create_chat(
+                "ws-harness",
+                dir.path().to_string_lossy().as_ref(),
+                "Context",
+                "mock",
+            )
+            .await
+            .unwrap();
+        let chat_id = row["id"].as_str().unwrap().to_string();
+
+        let mut writer = stark_store::rollout::RolloutWriter::open(
+            dir.path(),
+            &chat_id,
+            "ws-harness",
+            dir.path(),
+            "mock",
+        )
+        .await
+        .unwrap();
+        append_user(&mut writer, "before").await;
+        append_user(&mut writer, "keep me").await;
+        append_compaction(&mut writer, "running", None).await;
+        append_compaction(&mut writer, "completed", Some("m2")).await;
+        append_user(&mut writer, "after").await;
+        drop(writer);
+
+        let response = session_context_handler(State(state.clone()), Path(chat_id.clone())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let data = value["data"].as_array().unwrap();
+        assert_eq!(data.len(), 2, "{value:?}");
+        assert_eq!(data[0]["type"], "compaction");
+        assert_eq!(data[0]["status"], "completed");
+        // Running→completed fold keeps the running message id.
+        assert_eq!(data[0]["id"], "m3");
+        assert_eq!(data[0]["metadata"]["keepID"], "m2");
+        assert_eq!(data[0]["metadata"]["recent"], "[User]: keep me");
+        assert_eq!(data[1]["type"], "user");
+        assert!(data[1].to_string().contains("after"), "{value:?}");
+
+        // Missing session: upstream tagged SessionNotFoundError 404.
+        let missing =
+            session_context_handler(State(state.clone()), Path("ses-missing".to_string())).await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        let body = axum::body::to_bytes(missing.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["_tag"], "SessionNotFoundError");
+        assert_eq!(value["sessionID"], "ses-missing");
+        assert_eq!(value["message"], "Session not found: ses-missing");
+    }
+
+    #[test]
+    fn session_context_slice_applies_system_filters() {
+        // No compaction: everything kept, recent not injected.
+        let plain = vec![
+            json!({"id": "m1", "type": "user"}),
+            json!({"id": "m2", "type": "system", "metadata": {"notice": "instructions"}}),
+        ];
+        // Epoch 2 retires the m1-era... notice at seq2 is not < 2: kept.
+        let kept = session_context_slice(
+            plain.clone(),
+            Some("ignored".into()),
+            Some(2),
+            &Default::default(),
+        );
+        assert_eq!(kept.len(), 2);
+        assert!(kept[0].get("metadata").is_none());
+        // Epoch 3 retires the seq-2 notice.
+        let dropped = session_context_slice(plain, None, Some(3), &Default::default());
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(dropped[0]["id"], "m1");
+
+        // Native compaction retires earlier system messages in-slice.
+        let native = vec![
+            json!({"id": "m1", "type": "system"}),
+            json!({"id": "m2", "type": "compaction", "status": "completed", "native": {"messages": []}}),
+            json!({"id": "m3", "type": "system"}),
+            json!({"id": "m4", "type": "user"}),
+        ];
+        let sliced = session_context_slice(native, None, None, &Default::default());
+        let ids: Vec<&str> = sliced.iter().map(|m| m["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, vec!["m2", "m3", "m4"]);
+
+        // Failed compaction after a completed one stays in context.
+        let failed_tail = vec![
+            json!({"id": "m1", "type": "user"}),
+            json!({"id": "m2", "type": "compaction", "status": "completed"}),
+            json!({"id": "m5", "type": "compaction", "status": "failed"}),
+        ];
+        let sliced = session_context_slice(failed_tail, None, None, &Default::default());
+        assert_eq!(sliced.len(), 2);
+        assert_eq!(sliced[1]["status"], "failed");
+
+        // Imported payload-id notice resolves seq via the id map.
+        let imported = vec![
+            json!({"id": "msg_keep", "type": "user"}),
+            json!({"id": "msg_notice", "type": "system", "metadata": {"notice": "instructions"}}),
+        ];
+        let seq_by_id = std::collections::HashMap::from([("msg_notice".to_string(), 2i64)]);
+        let sliced = session_context_slice(imported, None, Some(3), &seq_by_id);
+        assert_eq!(sliced.len(), 1);
+        assert_eq!(sliced[0]["id"], "msg_keep");
     }
 
     #[test]

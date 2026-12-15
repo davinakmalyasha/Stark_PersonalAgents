@@ -440,7 +440,19 @@ LIKE search, anchor cursors), idempotent create, get, recursive
 delete, active, fork, message list/get over the canonical rollout
 (tools attached to their assistant message; token records attributed
 to the preceding assistant message), experimental wait, and
-export/import (rollout projection both ways). Tier-2: interrupt
+export/import (rollout projection both ways).
+`GET /api/session/{id}/context` (upstream `session.context`)
+returns `{data}` with the active context: projected messages
+from the latest completed compaction on, its `metadata.keepID`
+reference plus `metadata.recent` rebuilt from the kept tail via
+the core history loader, system messages before a native
+compaction and superseded instruction notices dropped; missing
+sessions get the tagged `SessionNotFoundError` 404. Divergences:
+projection is lossy/infallible (upstream can 500 `UnknownError`
+on an undecodable row); the core recent rebuild ranges to the
+terminal compaction seq rather than the running seq (only
+reachable when a sequential import interleaves messages between
+running and terminal records; Stark writes the pair back-to-back). Tier-2: interrupt
 (stop-tree; `resume=true` cancels only the run), agent/model switch,
 move, view watermark, `PUT` per-session environment overlay (merged
 under per-spawn shell env), compact (steers a `/compact` prompt),

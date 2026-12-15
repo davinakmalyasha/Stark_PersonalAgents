@@ -300,6 +300,29 @@ impl SvTimelineHost for RuneTranscriptState {
     fn transcript_source_id(&self) -> u64 {
         source_id_for(self)
     }
+    fn find_row_version(&self, row_key: &str) -> u64 {
+        self.canonical_find.row_version(row_key)
+    }
+    fn find_text_highlights(
+        &self,
+        p: &session_view::palette::Pal,
+        row_key: &str,
+    ) -> Vec<rune::TextHighlight> {
+        self.canonical_find.text_highlights(p, row_key)
+    }
+    fn find_markdown_highlights(
+        &self,
+        p: &session_view::palette::Pal,
+        row_key: &str,
+    ) -> Vec<(&[std::ops::Range<usize>], rune_kit::Highlight)> {
+        self.canonical_find.markdown_highlights(p, row_key)
+    }
+    fn find_row_hits(
+        &self,
+        row_key: &str,
+    ) -> Option<(&[Vec<std::ops::Range<usize>>], Option<usize>)> {
+        self.canonical_find.row_hits(row_key)
+    }
     fn is_session_live(&self, session: &str) -> bool {
         session == self.chat_id.as_str() && self.live
     }
@@ -575,6 +598,26 @@ impl RuneTranscriptState {
     }
 }
 
+impl RuneTranscriptState {
+    /// Rebuild the owned bridged transcript `FindHost::transcript` hands
+    /// out, when the bridge fingerprint moved since the last build.
+    /// Called from polls/`prepare_full_transcript` (both `&mut`); views
+    /// only read the owned copy.
+    pub fn sync_find_transcript(&mut self) {
+        let fp = transcript_bridge::fingerprint(self);
+        if self.find_transcript.is_none() || self.find_transcript_fp != fp {
+            self.find_transcript = Some((*transcript_bridge::canonical_transcript(self)).clone());
+            self.find_transcript_fp = fp;
+        }
+    }
+
+    fn find_thread_transcript(&self, session: &str) -> Option<&opencode_kit::model::Transcript> {
+        (session == self.chat_id.as_str())
+            .then_some(self.find_transcript.as_ref())
+            .flatten()
+    }
+}
+
 impl session_view::composer::ComposerHost for RuneTranscriptState {
     fn composer_edit(&self) -> &rune::TextEdit {
         &self.edit
@@ -732,6 +775,200 @@ impl session_view::dock::DockHost for ShellState {
                 .ask
                 .visible_batch(&thread.chat_id)
                 .is_some_and(|b| b.batch_id == id)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Canonical session Find host (`opencode-feature-find`): bar, incremental
+// index, and match highlights are upstream; Stark supplies the bridged
+// transcript per thread and the thread's disclosure/end state.
+// ---------------------------------------------------------------------------
+
+impl opencode_kernel::AppEnv for RuneTranscriptState {
+    fn active_session_id(&self) -> Option<&str> {
+        SvTimelineHost::active_session_id(self)
+    }
+    fn clock(&self) -> f64 {
+        SvTimelineHost::clock(self)
+    }
+    fn now_ms(&self) -> i64 {
+        SvTimelineHost::now_ms(self)
+    }
+}
+
+impl opencode_feature_find::FindHost for RuneTranscriptState {
+    fn find(&self) -> &opencode_feature_find::Find {
+        &self.canonical_find
+    }
+    fn find_mut(&mut self) -> &mut opencode_feature_find::Find {
+        &mut self.canonical_find
+    }
+    fn transcript(&self, session: &str) -> Option<&opencode_kit::model::Transcript> {
+        self.find_thread_transcript(session)
+    }
+    fn prepare_full_transcript(&mut self, session: &str) {
+        if session == self.chat_id.as_str() {
+            self.sync_find_transcript();
+        }
+    }
+    fn transcript_version(&self, session: &str) -> u64 {
+        if session == self.chat_id.as_str() {
+            self.find_transcript_fp
+        } else {
+            0
+        }
+    }
+    fn is_session_stopped(&self, session: &str) -> bool {
+        session == self.chat_id.as_str() && self.aborting
+    }
+    fn expanded(&self) -> &session_view::disclosure::Disclosures {
+        SvTimelineHost::expanded(self)
+    }
+    fn expanded_mut(&mut self) -> &mut session_view::disclosure::Disclosures {
+        SvTimelineHost::expanded_mut(self)
+    }
+    fn composer_focused_mut(&mut self) -> &mut bool {
+        &mut self.edit.focused
+    }
+    fn visible_timeline_rows(&self, session: &str) -> Vec<String> {
+        SvTimelineHost::ends(self).recall.marks(session).visible()
+    }
+    fn settings_open(&self) -> bool {
+        self.settings.open
+    }
+}
+
+impl opencode_kernel::AppEnv for ShellState {
+    fn active_session_id(&self) -> Option<&str> {
+        SvTimelineHost::active_session_id(self)
+    }
+    fn clock(&self) -> f64 {
+        SvTimelineHost::clock(self)
+    }
+    fn now_ms(&self) -> i64 {
+        SvTimelineHost::now_ms(self)
+    }
+}
+
+impl opencode_feature_find::FindHost for ShellState {
+    fn find(&self) -> &opencode_feature_find::Find {
+        &self.canonical_find
+    }
+    fn find_mut(&mut self) -> &mut opencode_feature_find::Find {
+        &mut self.canonical_find
+    }
+    fn transcript(&self, session: &str) -> Option<&opencode_kit::model::Transcript> {
+        self.shell_thread(session)
+            .and_then(|thread| thread.find_thread_transcript(session))
+    }
+    fn prepare_full_transcript(&mut self, session: &str) {
+        if let Some(thread) = self.shell_thread_mut(session) {
+            thread.sync_find_transcript();
+        }
+    }
+    fn transcript_version(&self, session: &str) -> u64 {
+        self.shell_thread(session)
+            .map(|thread| thread.find_transcript_fp)
+            .unwrap_or(0)
+    }
+    fn is_session_stopped(&self, session: &str) -> bool {
+        self.shell_thread(session)
+            .is_some_and(|thread| thread.aborting)
+    }
+    fn expanded(&self) -> &session_view::disclosure::Disclosures {
+        SvTimelineHost::expanded(self)
+    }
+    fn expanded_mut(&mut self) -> &mut session_view::disclosure::Disclosures {
+        SvTimelineHost::expanded_mut(self)
+    }
+    fn composer_focused_mut(&mut self) -> &mut bool {
+        &mut shell_dock_thread_mut(self).edit.focused
+    }
+    fn visible_timeline_rows(&self, session: &str) -> Vec<String> {
+        SvTimelineHost::ends(self).recall.marks(session).visible()
+    }
+    fn settings_open(&self) -> bool {
+        // Stark's former find-blocked modals, preserved as the gate.
+        self.settings.open
+            || self.canvas.projects.dialog.open
+            || self.canvas.projects.group.is_open()
+            || self.canvas.agents.selected.is_some()
+            || self.pairing.locked
+            || self.palette.open
+            || self.transcript.attachment_preview.is_some()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Canonical todos (`opencode-feature-timeline-extras::todos`): plan pill +
+// panel over the bridged transcript; the timeline hides `todowrite` calls
+// upstream, and the pill is where the plan lives.
+// ---------------------------------------------------------------------------
+
+impl opencode_feature_timeline_extras::TodosHost for RuneTranscriptState {
+    fn is_session_running(&self, id: &str) -> bool {
+        id == self.chat_id.as_str() && self.live
+    }
+    fn transcript(&self, id: &str) -> Option<&opencode_kit::model::Transcript> {
+        self.find_thread_transcript(id)
+    }
+    fn transcript_version(&self, id: &str) -> u64 {
+        if id == self.chat_id.as_str() {
+            self.find_transcript_fp
+        } else {
+            0
+        }
+    }
+    fn session_revert(&self, _id: &str) -> Option<&str> {
+        None
+    }
+    fn knobs(&self) -> &rune_knobs::Knobs {
+        SvTimelineHost::knobs(self)
+    }
+    fn todo_open(&self) -> bool {
+        self.todo_open
+    }
+    fn set_todo_open(&mut self, open: bool) {
+        self.todo_open = open;
+    }
+    fn todo_ticks(&self) -> &opencode_feature_timeline_extras::todos::Ticks {
+        &self.todo_ticks
+    }
+    fn todo_ticks_mut(&mut self) -> &mut opencode_feature_timeline_extras::todos::Ticks {
+        &mut self.todo_ticks
+    }
+}
+
+impl opencode_feature_timeline_extras::TodosHost for ShellState {
+    fn is_session_running(&self, id: &str) -> bool {
+        self.shell_thread(id).is_some_and(|thread| thread.live)
+    }
+    fn transcript(&self, id: &str) -> Option<&opencode_kit::model::Transcript> {
+        self.shell_thread(id)
+            .and_then(|thread| thread.find_thread_transcript(id))
+    }
+    fn transcript_version(&self, id: &str) -> u64 {
+        self.shell_thread(id)
+            .map(|thread| thread.find_transcript_fp)
+            .unwrap_or(0)
+    }
+    fn session_revert(&self, _id: &str) -> Option<&str> {
+        None
+    }
+    fn knobs(&self) -> &rune_knobs::Knobs {
+        SvTimelineHost::knobs(self)
+    }
+    fn todo_open(&self) -> bool {
+        self.todo_open
+    }
+    fn set_todo_open(&mut self, open: bool) {
+        self.todo_open = open;
+    }
+    fn todo_ticks(&self) -> &opencode_feature_timeline_extras::todos::Ticks {
+        &self.todo_ticks
+    }
+    fn todo_ticks_mut(&mut self) -> &mut opencode_feature_timeline_extras::todos::Ticks {
+        &mut self.todo_ticks
     }
 }
 
@@ -940,67 +1177,27 @@ impl SvTimelineHost for ShellState {
         code_links_for(self.session_directory(session), body, live)
     }
     fn find_row_version(&self, row_key: &str) -> u64 {
-        if !self.find.open {
-            return 0;
-        }
-        let Some(id) = row_key.strip_prefix("u-") else {
-            return 0;
-        };
-        let hits = self.find.matches.iter().filter(|m| m.key == id).count();
-        if hits == 0 {
-            return 0;
-        }
-        let mut h = 0xcbf2_9ce4_8422_2325u64;
-        for b in self.find.matches_query.bytes() {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        h = h.wrapping_add(hits as u64 * 131);
-        if let Some(active) = self.find.matches.get(
-            self.find
-                .active
-                .min(self.find.matches.len().saturating_sub(1)),
-        ) {
-            if active.key == id {
-                h = h.wrapping_add(999_983);
-            }
-        }
-        h
+        self.canonical_find.row_version(row_key)
     }
     fn find_text_highlights(
         &self,
         p: &session_view::palette::Pal,
         row_key: &str,
     ) -> Vec<rune::TextHighlight> {
-        if !self.find.open {
-            return Vec::new();
-        }
-        let Some(id) = row_key.strip_prefix("u-") else {
-            return Vec::new();
-        };
-        let query = self.find.query.text.trim().to_lowercase();
-        if query.is_empty() {
-            return Vec::new();
-        }
-        let thread = self.canvas.sheet_thread().unwrap_or(&self.transcript);
-        let Some(row) = thread.rows.iter().find(|r| r.key == id) else {
-            return Vec::new();
-        };
-        let active = (!self.find.matches.is_empty()).then(|| {
-            self.find
-                .matches
-                .get(self.find.active.min(self.find.matches.len() - 1))
-        });
-        let lower = row.body.to_lowercase();
-        lower
-            .match_indices(query.as_str())
-            .enumerate()
-            .map(|(i, (at, _))| {
-                let is_active =
-                    active.is_some_and(|m| m.is_some_and(|m| m.key == id && m.occurrence == i));
-                opencode_ui::style::text_mark(p, at..at + query.len(), i, is_active)
-            })
-            .collect()
+        self.canonical_find.text_highlights(p, row_key)
+    }
+    fn find_markdown_highlights(
+        &self,
+        p: &session_view::palette::Pal,
+        row_key: &str,
+    ) -> Vec<(&[std::ops::Range<usize>], rune_kit::Highlight)> {
+        self.canonical_find.markdown_highlights(p, row_key)
+    }
+    fn find_row_hits(
+        &self,
+        row_key: &str,
+    ) -> Option<(&[Vec<std::ops::Range<usize>>], Option<usize>)> {
+        self.canonical_find.row_hits(row_key)
     }
     fn for_each_tracked_session(&self, mut f: impl FnMut(&str)) {
         f(&self.transcript.chat_id);
@@ -1228,6 +1425,35 @@ impl SvTimelineHost for CanvasState {
     }
     fn transcript_source_id(&self) -> u64 {
         self.sheet_thread().map(source_id_for).unwrap_or(0)
+    }
+    fn find_row_version(&self, row_key: &str) -> u64 {
+        self.sheet_thread()
+            .map_or(0, |thread| thread.canonical_find.row_version(row_key))
+    }
+    fn find_text_highlights(
+        &self,
+        p: &session_view::palette::Pal,
+        row_key: &str,
+    ) -> Vec<rune::TextHighlight> {
+        self.sheet_thread().map_or_else(Vec::new, |thread| {
+            thread.canonical_find.text_highlights(p, row_key)
+        })
+    }
+    fn find_markdown_highlights(
+        &self,
+        p: &session_view::palette::Pal,
+        row_key: &str,
+    ) -> Vec<(&[std::ops::Range<usize>], rune_kit::Highlight)> {
+        self.sheet_thread().map_or_else(Vec::new, |thread| {
+            thread.canonical_find.markdown_highlights(p, row_key)
+        })
+    }
+    fn find_row_hits(
+        &self,
+        row_key: &str,
+    ) -> Option<(&[Vec<std::ops::Range<usize>>], Option<usize>)> {
+        self.sheet_thread()
+            .and_then(|thread| thread.canonical_find.row_hits(row_key))
     }
     fn is_session_live(&self, session: &str) -> bool {
         thread_by_chat_id(&self.sessions.threads, session).is_some_and(|t| t.live)
@@ -1852,12 +2078,14 @@ impl opencode_ui::popup::PopupHost for CanvasState {
 /// timeline media/math wakers.
 pub fn setup_shell(s: &mut ShellState, waker: Waker) {
     crate::image_cache::install(waker.clone());
+    opencode_feature_find::setup(s, waker.clone());
     s.canonical_view.setup(waker, rune::is_headless());
 }
 
 /// `AppSpec::setup` for the standalone transcript state.
 pub fn setup_transcript(s: &mut RuneTranscriptState, waker: Waker) {
     crate::image_cache::install(waker.clone());
+    opencode_feature_find::setup(s, waker.clone());
     s.canonical_view.setup(waker, rune::is_headless());
 }
 
@@ -1886,6 +2114,9 @@ pub fn poll_canvas(s: &mut CanvasState, now: f64, tx: &mut Tx) -> bool {
 pub fn poll_transcript(s: &mut RuneTranscriptState, now: f64, tx: &mut Tx) -> bool {
     let shown_before = session_view::dock::shown(s);
     crate::rune_transcript::sync_canonical_inbox(s);
+    s.sync_find_transcript();
+    opencode_feature_find::poll(s, tx);
+    opencode_feature_timeline_extras::todos::sync(s, now, tx);
     crate::permission_prompt::poll_permission_ask(s, now, tx);
     session_view::dock::permission::sync(s);
     if session_view::dock::shown(s) != shown_before {

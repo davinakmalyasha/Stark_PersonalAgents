@@ -27,6 +27,14 @@ inside the pinned submodule:
   `Transcript`/`Message`/`Assistant`/`Part`/`ToolPayload` model + wire parsers.
 - `vendor/opencode/packages/desktop/crates/opencode-ui` — palette/themes/icons
   and UI primitives the timeline is built from.
+- `vendor/opencode/packages/desktop/features/find` (`opencode-feature-find`)
+  — canonical session Find (⌘F bar, incremental transcript index, match
+  highlights for user bubbles and assistant markdown).
+- `vendor/opencode/packages/desktop/features/timeline-extras`
+  (`opencode-feature-timeline-extras`) — canonical todo pill/panel
+  (`todos` over `TodosHost`).
+- `vendor/opencode/packages/desktop/crates/opencode-kernel` — host traits
+  (`AppEnv`) the feature crates build on.
 
 Their own path deps (`opencode-runtime`, `opencode-i18n`, `opencode-search`,
 `rune-parts`, `browser-policy`, `harness-log`, `net-trust`, `ureq-web`) close
@@ -142,14 +150,14 @@ Status after slices 0–2 (Rune pin alignment, bridge, canonical wiring):
 |---|---|---|---|
 | 1 | Legacy Stark transcript stack is still *built* (but never mounted) on canonical surfaces; only the empty-home surface mounts it. | Keeps the empty-home surface byte-stable while the canonical path lands. | Delete `rune_transcript` row rendering once parity scenes pass (slice 4 cleanup). |
 | 2 | Group-chat transcript and canvas-card mini bubbles still render through Stark's old code (drill panel migrated to canonical `timeline_area` over a synthetic child thread). | Group surfaces are Stark-owned; canvas minis are map previews by design. | Migrate group transcript to `session_view` when its message model is bridged (slice 5). |
-| 3 | Find highlights: user-row text highlights implemented (`find_row_version`/`find_text_highlights` on ShellState find state); assistant markdown highlights (`find_row_hits`/`find_markdown_highlights`) still default empty. | Markdown hits need exact TurnRow projection mapping (upstream computes them in its find feature crate's scan). | Embed/replicate the find feature scan, or map via `timeline::rows` RowSpecs (slice 6). |
+| 3 | **Resolved:** canonical Find adopted in place (`opencode-feature-find`): upstream scanner/index/highlights for both user text and assistant markdown rows, upstream bar + shortcuts, Stark's `find.rs` scanner deleted. Stark supplies bridged transcripts via owned per-thread copies synced on poll (`sync_find_transcript`); drill-child sessions and unloaded older pages are not indexed (Stark loads full history; drill find unsupported). | — | — |
 | 4 | `turn_diffs` (canonical Changed-files footer) off — Stark's artifacts panel (counts/Review/Undo) renders through the canonical `message_footer` hook instead, so no duplicate files list. Background-shell follow IS wired (`shell_output` paged cache). | Checkpoint-diff endpoint wiring would duplicate the artifacts surface. | Revisit when panes migrate (slice 4/6). |
 | 5 | `content_width` comes from the measured viewport rect (previous frame), not a user timeline-width setting. | Stark has no timeline-width setting yet. | Add setting or keep measured width (slice 6). |
 | 6 | Stark scroll-place restore (`scroll_key_to` by Stark row key) is a no-op under canonical row keys; canonical recall/jump handles place itself. | Different row-key space. | Map restore through canonical ends/recall if regressed (slice 3 QA). |
 | 7 | User-menu is Desktop-shaped (chevron → Copy/Fork/Undo-or-Revert popup via `opencode_ui::popup`), wired to Stark's `start_fork`/`rewind_row`. Remaining deltas vs upstream history feature: no sent-at group header, no Move-to-queue/Delete pending items, no revert-state staging/toast (Stark rewinds immediately, menu press = confirm). | Upstream history feature crate (staging, toasts, queue ops) is slice-4+ scope. | Port upstream history feature behaviors as needed (slice 4+). |
 | 9 | Retired-renderer tests deleted (rail ticks, scroll-place/rebuild counts, trace accordion animation, quote-well padding, selection survival, old lightbox/audio-player mounts). Canonical equivalents are upstream-verified behavior; feature tests were rewritten to canonical text/role assertions. | Those tests asserted Stark-internal keys/mechanics of the removed renderer. | Covered by canonical parity scenes (slice 3 QA). |
 | 8 | Patch warnings for `wgpu`/`sctk-adwaita` on Windows host graphs (unused there; used on macOS/Linux graphs, mirrored from the reference workspace). | Same patch set upstream carries. | None — intentional mirror. |
-| 10 | `todowrite` rows are hidden by canonical rules (Desktop shows todos in its side panel; Stark's chat surface has no equivalent panel yet). Day dividers from the legacy renderer are gone — canonical Rune has none either. | Upstream behavior on both. | Revisit only with a Stark-owned todos/day surface decision. |
+| 10 | `todowrite` rows are hidden by canonical rules; the plan lives in the canonical todo pill + panel over the composer (`opencode-feature-timeline-extras::todos`, adopted — pill shows while the session runs with unfinished items). Day dividers from the legacy renderer are gone — canonical Rune has none either. | Upstream behavior on both. | — |
 | 11 | Canonical dock (`session_view::dock`) adopted on primary surfaces (standalone, shell main/sheet): question + permission faces, FIFO queue, morph/focus, `question::key` routing, composer-integrated question UI (reference default). Canvas-card compact ask panel and the drill panel's child dock still use Stark's bespoke `ask_panel` (drill child pending asks are not surfaced yet). Dock container insets remain Stark's; the normal composer stays Stark's bespoke card, so face swaps cut instead of springing inside a canonical composer box. `dock_pane_h` is overridden from the transcript window height (upstream probes layout memos Stark does not publish). | Canonical handlers resolve one `active_session_id` per window host; Stark mounts cards/drill simultaneously. Full motion parity needs canonical `composer()` (phase 2 product decision). | Per-surface adapter hosts for cards/drill; canonical composer adoption decision. |
 
 ## Stark-owned surfaces (intentionally not canonical)

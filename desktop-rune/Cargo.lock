@@ -2464,6 +2464,35 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
+name = "opencode-feature-find"
+version = "0.0.1"
+dependencies = [
+ "memchr",
+ "opencode-i18n",
+ "opencode-kernel",
+ "opencode-kit",
+ "opencode-search",
+ "opencode-ui",
+ "rune",
+ "rune-kit-core",
+ "rune-theme-opencode",
+ "session-view",
+]
+
+[[package]]
+name = "opencode-feature-timeline-extras"
+version = "0.0.1"
+dependencies = [
+ "opencode-i18n",
+ "opencode-kernel",
+ "opencode-kit",
+ "rune",
+ "rune-knobs",
+ "serde_json",
+ "session-view",
+]
+
+[[package]]
 name = "opencode-i18n"
 version = "0.0.1"
 dependencies = [
@@ -2471,6 +2500,14 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+]
+
+[[package]]
+name = "opencode-kernel"
+version = "0.0.1"
+dependencies = [
+ "opencode-i18n",
+ "rune",
 ]
 
 [[package]]
@@ -4237,7 +4274,10 @@ dependencies = [
  "image",
  "js-sys",
  "minisign-verify",
+ "opencode-feature-find",
+ "opencode-feature-timeline-extras",
  "opencode-i18n",
+ "opencode-kernel",
  "opencode-kit",
  "opencode-ui",
  "regex",

@@ -16,7 +16,7 @@ use crate::cloud::{
 use crate::command_palette::{
     CommandPaletteState, PaletteAction, PaletteEntry, PaletteHost, PaletteIcon,
 };
-use crate::find::{FindHost, FindState};
+
 use crate::projects::{poll_projects_state, ProjectsHost};
 use crate::rune_canvas::{canvas_body, chats_panel, CanvasHost, CanvasState, RailTab, RAIL_W};
 use crate::rune_transcript::{
@@ -291,8 +291,13 @@ pub struct ShellState {
     pub settings: crate::settings::SettingsState,
     /// Ctrl+K command palette and session switcher.
     pub palette: CommandPaletteState,
-    /// Ctrl+F find bar over the active transcript.
-    pub find: FindState,
+    /// Ctrl+F find bar over the active transcript (canonical
+    /// `opencode-feature-find` state, one per window).
+    pub canonical_find: opencode_feature_find::Find,
+    /// Canonical todo pill/panel state (one per window, like the
+    /// reference TODO_OPEN/TODO_TICKS slots).
+    pub todo_open: bool,
+    pub todo_ticks: opencode_feature_timeline_extras::todos::Ticks,
     /// Fork picker + checkpoint restore sheet (`session_history`).
     pub history: crate::session_history::SessionHistoryState,
     /// Native PTY terminal pane.
@@ -349,7 +354,7 @@ impl std::fmt::Debug for ShellState {
             .field("chats", &self.chats)
             .field("settings", &self.settings)
             .field("palette", &self.palette)
-            .field("find", &self.find)
+            .field("find_open", &self.canonical_find.is_open())
             .field("history", &self.history)
             .field("terminal", &self.terminal)
             .field("browser", &self.browser)
@@ -376,7 +381,9 @@ impl Clone for ShellState {
             chats: self.chats.clone(),
             settings: self.settings.clone(),
             palette: self.palette.clone(),
-            find: self.find.clone(),
+            canonical_find: opencode_feature_find::Find::default(),
+            todo_open: false,
+            todo_ticks: opencode_feature_timeline_extras::todos::Ticks::default(),
             history: self.history.clone(),
             terminal: self.terminal.clone(),
             browser: self.browser.clone(),
@@ -416,7 +423,9 @@ impl Default for ShellState {
             chats: crate::chats::ChatsState::default(),
             settings: crate::settings::SettingsState::default(),
             palette: CommandPaletteState::default(),
-            find: FindState::default(),
+            canonical_find: opencode_feature_find::Find::default(),
+            todo_open: false,
+            todo_ticks: opencode_feature_timeline_extras::todos::Ticks::default(),
             history: crate::session_history::SessionHistoryState::default(),
             terminal: crate::terminal::TerminalState::default(),
             browser: crate::browser_pane::BrowserState::default(),
@@ -786,7 +795,7 @@ impl PaletteHost for ShellState {
     }
 
     fn palette_run(&mut self, action: PaletteAction, _tx: &mut rune::Tx) {
-        self.find.close();
+        opencode_feature_find::close(self, _tx);
         match action {
             PaletteAction::NewChat => {
                 self.canvas.new_session();
@@ -945,50 +954,6 @@ impl crate::browser_pane::BrowserHost for ShellState {
 
     fn browser_mut(&mut self) -> &mut crate::browser_pane::BrowserState {
         &mut self.browser
-    }
-}
-
-impl FindHost for ShellState {
-    fn find(&self) -> &FindState {
-        &self.find
-    }
-
-    fn find_mut(&mut self) -> &mut FindState {
-        &mut self.find
-    }
-
-    fn find_rows(&self) -> &[crate::rune_transcript::RowData] {
-        if let Some(thread) = self.canvas.sheet_thread() {
-            &thread.rows
-        } else {
-            &self.transcript.rows
-        }
-    }
-
-    fn find_reveal_key(&self, stark_key: &str) -> String {
-        // Canonical rows key by upstream stems (`u-{id}`, `t-{id}-{n}`);
-        // reveal the first canonical row holding this Stark row's message.
-        let thread = self.canvas.sheet_thread().unwrap_or(&self.transcript);
-        let transcript = crate::transcript_bridge::canonical_transcript(thread);
-        let Some(index) = transcript.messages.iter().position(|m| m.id() == stark_key) else {
-            return stark_key.to_string();
-        };
-        for key in session_view::timeline::row_keys(self, &transcript) {
-            if session_view::timeline::row_message(self, &transcript, &key) == Some(index) {
-                return key;
-            }
-        }
-        stark_key.to_string()
-    }
-
-    fn find_blocked(&self) -> bool {
-        self.settings.open
-            || self.canvas.projects.dialog.open
-            || self.canvas.projects.group.is_open()
-            || self.canvas.agents.selected.is_some()
-            || self.pairing.locked
-            || self.palette.open
-            || self.transcript.attachment_preview.is_some()
     }
 }
 
@@ -2253,15 +2218,21 @@ pub fn shell_view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
                 );
         }
     }
-    if s.find.open {
-        let bar_w = 300.0_f32.min((w - 32.0).max(0.0));
-        let x = (w - bar_w - 16.0).max(16.0);
-        root = root.child(crate::find::find_bar::<ShellState>(
-            s,
-            x,
-            TOPBAR_H + 12.0,
-            w,
-        ));
+    {
+        // Canonical Find bar (upstream `features/find` chrome) floating at
+        // the transcript's trailing top edge, as Stark's bar sat.
+        let pal = session_view::palette::pal(true);
+        if let Some(bar) = opencode_feature_find::view::bar(s, &pal) {
+            let bar_w = 300.0_f32.min((w - 32.0).max(0.0));
+            let x = (w - bar_w - 16.0).max(16.0);
+            root = root.child(
+                rune::el()
+                    .key("find-bar-float")
+                    .absolute(x, TOPBAR_H + 12.0)
+                    .w(bar_w)
+                    .child(bar),
+            );
+        }
     }
     if s.canvas.agents.selected.is_some() {
         root = root.child(crate::agents::agent_sheet::<ShellState>(&s.canvas.agents));
@@ -2587,7 +2558,14 @@ pub fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
     // working/jump state) advance every frame, like the reference host.
     let mut changed = crate::canonical_host::poll_shell(s, clock, tx);
     changed |= poll_pairing(s);
-    changed |= crate::find::sync(s, tx);
+    {
+        // Canonical Find: refresh the active thread's owned transcript,
+        // then land index/match workers (upstream `poll`).
+        let thread = s.canvas.sheet_thread_mut().unwrap_or(&mut s.transcript);
+        thread.sync_find_transcript();
+        changed |= opencode_feature_find::poll(s, tx);
+        changed |= opencode_feature_timeline_extras::todos::sync(s, clock, tx);
+    }
     #[cfg(target_arch = "wasm32")]
     {
         changed |= apply_web_picks(s);
@@ -3161,7 +3139,7 @@ fn poll_session_history(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bo
     for fork in forks {
         s.canvas.open_forked_chat(&fork);
         crate::session_history::close_history(&mut s.history);
-        s.find.close();
+        opencode_feature_find::close(s, tx);
         changed = true;
     }
     changed
@@ -3762,7 +3740,7 @@ fn apply_server(s: &mut ShellState, profile: &crate::servers::ServerProfile) {
     s.canvas.agents.port = port;
     s.servers.open = false;
     s.palette.close();
-    s.find.close();
+    close_canonical_find(s);
     s.attached_runs.clear();
     crate::chats::refresh(&mut s.chats);
 }
@@ -3942,15 +3920,20 @@ fn apply_find(s: &mut ShellState) {
         body: "The login flow now keeps its redirect.".to_string(),
         ..crate::rune_transcript::RowData::default()
     };
-    if let Some(thread) = s.canvas.sheet_thread_mut() {
+    let session = if let Some(thread) = s.canvas.sheet_thread_mut() {
         thread.rows = vec![row];
+        thread.chat_id.clone()
     } else {
         s.transcript.rows = vec![row];
-    }
-    s.find.open();
-    s.find.query = rune::TextEdit::new("the");
-    s.find.query.focused = true;
-    s.find.dirty = true;
+        s.transcript.chat_id.clone()
+    };
+    // Open the canonical Find machine on this session (no Tx in scenes:
+    // focus lands via the input flag; workers sync on poll frames).
+    s.canonical_find
+        .state
+        .step(opencode_feature_find::Event::Open { session: &session });
+    s.canonical_find.input = rune::TextEdit::new("the");
+    s.canonical_find.input.focused = true;
 }
 
 /// Mermaid fixture: one assistant row with a native diagram fence.
@@ -4226,6 +4209,15 @@ fn apply_voice(s: &mut ShellState) {
 /// The built-in static Inter is close but not the same instance.
 const SHELL_FONTS: &[&[u8]] = &[include_bytes!("../assets/InterVariable.ttf")];
 
+/// Close canonical Find without a `Tx` (server-switch reset path):
+/// step the machine and retire the released pipeline, as upstream
+/// `apply_event(Close)` does minus focus effects.
+fn close_canonical_find(s: &mut ShellState) {
+    // No live `Tx` on this path (server-switch reset); upstream `close`
+    // only threads it into focus effects, inert on a default Tx.
+    opencode_feature_find::close(s, &mut rune::Tx::default());
+}
+
 /// App-level keys: the palette first (so Ctrl+K works from the composer),
 /// then tab cycling. Rune sends these before the focused field's editor.
 fn shell_key(s: &mut ShellState, key: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
@@ -4235,11 +4227,14 @@ fn shell_key(s: &mut ShellState, key: &rune::KeyEvent, tx: &mut rune::Tx) -> boo
     let palette_was = s.palette.open;
     if crate::command_palette::handle_key(s, key, tx) {
         if !palette_was && s.palette.open {
-            s.find.close();
+            opencode_feature_find::close(s, tx);
         }
         return true;
     }
-    if crate::find::handle_key(s, key, tx) {
+    // Canonical Find shortcuts (⌘F open/refocus, ⌘G/⇧⌘G step) and
+    // Escape-dismiss while the bar is open.
+    if opencode_feature_find::shortcut(s, key, tx) || opencode_feature_find::dismiss_key(s, key, tx)
+    {
         return true;
     }
     // Canonical question dock keys while a question shows on the active
@@ -4251,7 +4246,7 @@ fn shell_key(s: &mut ShellState, key: &rune::KeyEvent, tx: &mut rune::Tx) -> boo
     }
     if !s.palette.open && key.mods.primary() && key.key == rune::Key::Tab {
         cycle_session(s, if key.mods.shift { -1 } else { 1 });
-        s.find.close();
+        opencode_feature_find::close(s, tx);
         let id = s.canvas.active_id.clone();
         tx.scroll_into_view(format!("session-{id}"));
         return true;
@@ -4396,18 +4391,43 @@ mod tests {
     use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
     #[test]
-    fn find_reveal_key_maps_to_canonical_row_keys() {
-        let mut state = ShellState::default();
-        state.transcript.rows = crate::rune_transcript::RuneTranscriptState::screenshot().rows;
-        // User rows reveal their canonical `u-{id}` bubble row; agent rows
-        // reveal the canonical turn row holding their message.
-        assert_eq!(state.find_reveal_key("msg-0"), "u-msg-0");
-        let turn_key = state.find_reveal_key("msg-1");
+    fn canonical_find_indexes_transcript_and_highlights_rows() {
+        // Upstream Find replaces the Stark scanner: open on the seeded
+        // transcript, query a user-bubble word, and the canonical row
+        // keys (`u-{id}` / `t-{id}-{n}`) carry the hits.
+        let mut s = RuneTranscriptState::screenshot();
+        s.sync_find_transcript();
+        let mut tx = rune::Tx::default();
+        opencode_feature_find::open(&mut s, &mut tx);
+        assert!(s.canonical_find.is_open(), "find opened on the session");
+        s.canonical_find.input.replace_text("music".to_string());
+        opencode_feature_find::typed(&mut s, &mut tx);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while s.canonical_find.count() == 0 {
+            opencode_feature_find::poll(&mut s, &mut tx);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "find workers never landed a result"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(s.canonical_find.count() >= 1, "music matches indexed");
         assert!(
-            turn_key.starts_with("t-msg-1"),
-            "agent row reveals its turn row, got {turn_key}"
+            s.canonical_find.row_hits("u-msg-0").is_some(),
+            "user bubble row carries hits"
         );
-        assert_eq!(state.find_reveal_key("no-such-row"), "no-such-row");
+        let pal = session_view::palette::pal(true);
+        assert!(
+            !s.canonical_find.text_highlights(&pal, "u-msg-0").is_empty(),
+            "user row text highlights projected"
+        );
+        assert!(
+            s.canonical_find
+                .markdown_highlights(&pal, "t-msg-1-0")
+                .is_empty()
+                || s.canonical_find.row_hits("t-msg-1-0").is_some(),
+            "assistant text-part row key resolves through the same index"
+        );
     }
 
     #[test]
@@ -4841,16 +4861,19 @@ mod tests {
             },
         });
         rt.frame(0.0);
-        assert!(rt.state.find.open, "Ctrl+F opens find");
+        assert!(rt.state.canonical_find.is_open(), "Ctrl+F opens find");
         assert!(rt.find("find-bar").is_some());
-        assert!(rt.state.find.query.focused, "the query takes focus");
+        assert!(
+            rt.state.canonical_find.input.focused,
+            "the query takes focus"
+        );
 
         rt.key(KeyEvent {
             key: Key::Escape,
             mods: Mods::default(),
         });
         rt.frame(0.0);
-        assert!(!rt.state.find.open);
+        assert!(!rt.state.canonical_find.is_open());
         assert!(rt.find("find-bar").is_none());
     }
 

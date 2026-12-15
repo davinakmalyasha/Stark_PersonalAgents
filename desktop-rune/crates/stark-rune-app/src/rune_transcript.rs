@@ -1301,6 +1301,20 @@ pub struct RuneTranscriptState {
     /// permission FIFO pin, arrival guard) — `session_view::dock::Dock`,
     /// the same state the reference app keeps in its window slot.
     pub dock: session_view::dock::Dock,
+    /// Canonical session-Find state for standalone windows
+    /// (`opencode-feature-find`); the shell window keeps its own on
+    /// `ShellState` (one Find per window, like the reference slot).
+    pub canonical_find: opencode_feature_find::Find,
+    /// Owned bridged transcript for `FindHost::transcript` (rebuilt when
+    /// the bridge fingerprint moves; see `sync_find_transcript`).
+    pub find_transcript: Option<opencode_kit::model::Transcript>,
+    /// Bridge fingerprint `find_transcript` was built from.
+    pub find_transcript_fp: u64,
+    /// Canonical todo-panel open flag (standalone window; the shell
+    /// window keeps its own on `ShellState`).
+    pub todo_open: bool,
+    /// Canonical todo completion-fill animation state.
+    pub todo_ticks: opencode_feature_timeline_extras::todos::Ticks,
 }
 
 impl std::fmt::Debug for RuneTranscriptState {
@@ -1443,6 +1457,11 @@ impl Clone for RuneTranscriptState {
             drill_canonical: std::cell::RefCell::new(None),
             drill_canonical_sig: std::cell::Cell::new(0),
             dock: session_view::dock::Dock::default(),
+            canonical_find: opencode_feature_find::Find::default(),
+            find_transcript: None,
+            find_transcript_fp: 0,
+            todo_open: false,
+            todo_ticks: opencode_feature_timeline_extras::todos::Ticks::default(),
             canonical_inbox: None,
             inbox_sig: Vec::new(),
         }
@@ -1603,6 +1622,11 @@ impl RuneTranscriptState {
             drill_canonical: std::cell::RefCell::new(None),
             drill_canonical_sig: std::cell::Cell::new(0),
             dock: session_view::dock::Dock::default(),
+            canonical_find: opencode_feature_find::Find::default(),
+            find_transcript: None,
+            find_transcript_fp: 0,
+            todo_open: false,
+            todo_ticks: opencode_feature_timeline_extras::todos::Ticks::default(),
             canonical_inbox: None,
             inbox_sig: Vec::new(),
         }
@@ -1710,6 +1734,11 @@ impl RuneTranscriptState {
             drill_canonical: std::cell::RefCell::new(None),
             drill_canonical_sig: std::cell::Cell::new(0),
             dock: session_view::dock::Dock::default(),
+            canonical_find: opencode_feature_find::Find::default(),
+            find_transcript: None,
+            find_transcript_fp: 0,
+            todo_open: false,
+            todo_ticks: opencode_feature_timeline_extras::todos::Ticks::default(),
             canonical_inbox: None,
             inbox_sig: Vec::new(),
         }
@@ -1822,6 +1851,11 @@ impl RuneTranscriptState {
             drill_canonical: std::cell::RefCell::new(None),
             drill_canonical_sig: std::cell::Cell::new(0),
             dock: session_view::dock::Dock::default(),
+            canonical_find: opencode_feature_find::Find::default(),
+            find_transcript: None,
+            find_transcript_fp: 0,
+            todo_open: false,
+            todo_ticks: opencode_feature_timeline_extras::todos::Ticks::default(),
             canonical_inbox: None,
             inbox_sig: Vec::new(),
         }
@@ -3957,10 +3991,13 @@ pub fn transcript_view(s: &RuneTranscriptState, cx: &mut Cx<RuneTranscriptState>
     let pal = session_view::palette::pal(true);
     root = root.children(session_view::overlays(s, &pal, cx));
     root = root.children(opencode_ui::popup::view(s, &pal));
-    // Canonical question keys (arrows/Enter/digits) while a question shows.
+    // Canonical Find shortcuts + question keys (arrows/Enter/digits)
+    // while a question shows.
     root.on_key(
         |s: &mut RuneTranscriptState, key: &rune::KeyEvent, tx: &mut rune::Tx| {
-            session_view::dock::question::key(s, key, tx)
+            opencode_feature_find::shortcut(s, key, tx)
+                || opencode_feature_find::dismiss_key(s, key, tx)
+                || session_view::dock::question::key(s, key, tx)
         },
     )
 }
@@ -3972,6 +4009,7 @@ pub fn transcript_body<
         + crate::settings::SettingsHost
         + session_view::TimelineHost
         + session_view::dock::DockHost
+        + opencode_feature_timeline_extras::TodosHost
         + 'static,
 >(
     host: &S,
@@ -3998,6 +4036,7 @@ pub fn transcript_view_body<
         + crate::settings::SettingsHost
         + session_view::TimelineHost
         + session_view::dock::DockHost
+        + opencode_feature_timeline_extras::TodosHost
         + 'static,
 >(
     host: &S,
@@ -7416,6 +7455,7 @@ pub fn home_transcript_body<
         + crate::settings::SettingsHost
         + session_view::TimelineHost
         + session_view::dock::DockHost
+        + opencode_feature_timeline_extras::TodosHost
         + 'static,
 >(
     host: &S,
@@ -8188,6 +8228,7 @@ fn transcript_body_with<
         + crate::settings::SettingsHost
         + session_view::TimelineHost
         + session_view::dock::DockHost
+        + opencode_feature_timeline_extras::TodosHost
         + 'static,
 >(
     host: &S,
@@ -8713,7 +8754,8 @@ fn transcript_body_with<
     // active session (ShellState: sheet thread when open, else main), so
     // only the body that IS the active session mounts it.
     let dock_pal = session_view::palette::pal(true);
-    let is_active_body = host.active_session_id() == Some(s.chat_id.as_str());
+    let is_active_body =
+        <S as session_view::TimelineHost>::active_session_id(host) == Some(s.chat_id.as_str());
     let dock_face = if is_active_body {
         session_view::composer::request_dock(host, &dock_pal)
     } else {
@@ -8765,6 +8807,22 @@ fn transcript_body_with<
         let mut stack = col().key("composer-dock-stack").w_full();
         if let Some(panel) = super::session_history::queue_panel(s) {
             stack = stack.child(panel);
+        }
+        // Canonical plan pill/panel over the composer (upstream hides
+        // `todowrite` calls in the timeline; this is where the plan
+        // lives). Active body only, like the dock face.
+        if is_active_body {
+            let pal = session_view::palette::pal(true);
+            if let Some(panel) =
+                opencode_feature_timeline_extras::todos::panel::<S>(host, &pal, &s.chat_id)
+            {
+                stack = stack.child(panel);
+            }
+            if let Some(pill) =
+                opencode_feature_timeline_extras::todos::pill::<S>(host, &pal, &s.chat_id)
+            {
+                stack = stack.child(row().key("todo-pill-row").w_full().child(pill));
+            }
         }
         stack.child(dock_child)
     };
@@ -10980,6 +11038,60 @@ mod tests {
         assert!(
             rt.find("q-opt-0").is_some() || rt.find("q-options-0").is_some(),
             "canonical question face mounted (option rows present)"
+        );
+    }
+
+    #[test]
+    fn todo_pill_shows_plan_over_composer() {
+        use crate::stream_accum::{LiveToolEvent, StreamSegment, ToolStatus};
+        use rune::{Env, Runtime};
+        let mut init = RuneTranscriptState::screenshot();
+        init.live = true;
+        init.chat_id = "chat-a".to_string();
+        init.rows.push(RowData {
+            key: "todo-row".to_string(),
+            role: "assistant",
+            timeline: vec![StreamSegment::Tool {
+                ev: Box::new(LiveToolEvent {
+                    id: "todo-call".to_string(),
+                    name: "todowrite".to_string(),
+                    args: Some(
+                        r#"{"todos":[{"content":"Wire the thing","status":"in_progress","priority":"high"},{"content":"Ship it","status":"pending","priority":"low"}]}"#
+                            .to_string(),
+                    ),
+                    status: ToolStatus::Completed,
+                    ok: Some(true),
+                    ms: Some(5),
+                    preview: None,
+                    agent: None,
+                    children: Vec::new(),
+                    child_session: None,
+                    background_status: None,
+                    metadata: None,
+                }),
+            }],
+            ..RowData::default()
+        });
+        init.sync_find_transcript();
+        let shown = opencode_feature_timeline_extras::todos::shown_todos(&init, "chat-a");
+        assert_eq!(
+            shown.len(),
+            2,
+            "plan read from the todowrite call: {shown:?}"
+        );
+        assert_eq!(shown[0].content, "Wire the thing");
+        fn home_view(s: &RuneTranscriptState, _cx: &mut Cx<RuneTranscriptState>) -> El {
+            home_transcript_body::<RuneTranscriptState>(s, Thread::Main, 468.0, 720.0, false)
+        }
+        let mut rt = Runtime::new(init, home_view, (468.0, 720.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(
+            rt.find("todo-pill-chat-a").is_some(),
+            "canonical todo pill mounted over the composer while running"
+        );
+        assert!(
+            rt.find("composer-input").is_some(),
+            "composer still mounted under the pill"
         );
     }
 

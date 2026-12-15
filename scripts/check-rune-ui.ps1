@@ -81,8 +81,17 @@ if (-not $refRev) {
 
 # --- 3. Path deps point into the submodule ---------------------------------
 $appCargo = Join-Path $root "desktop-rune/crates/stark-rune-app/Cargo.toml"
-foreach ($crate in @("session-view", "opencode-kit", "opencode-ui")) {
+foreach ($crate in @("session-view", "opencode-kit", "opencode-ui", "opencode-kernel")) {
     $want = "../../../vendor/opencode/packages/desktop/crates/$crate"
+    if ((Get-Content $appCargo -Raw) -match "path = `"$([regex]::Escape($want))`"") {
+        Ok "$crate path dep -> vendor submodule"
+    } else {
+        Fail "stark-rune-app must path-dep $crate at $want (see docs/ui-parity-ledger.md)"
+    }
+}
+foreach ($crate in @("opencode-feature-find", "opencode-feature-timeline-extras")) {
+    $feat = $crate -replace "^opencode-feature-", ""
+    $want = "../../../vendor/opencode/packages/desktop/features/$feat"
     if ((Get-Content $appCargo -Raw) -match "path = `"$([regex]::Escape($want))`"") {
         Ok "$crate path dep -> vendor submodule"
     } else {

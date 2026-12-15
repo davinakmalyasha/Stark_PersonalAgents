@@ -43,9 +43,6 @@ pub mod dictation_text;
 #[path = "document_preview.rs"]
 pub mod document_preview;
 #[cfg(feature = "rune-real")]
-#[path = "find.rs"]
-pub mod find;
-#[cfg(feature = "rune-real")]
 #[path = "group/mod.rs"]
 pub mod group;
 #[cfg(feature = "rune-real")]

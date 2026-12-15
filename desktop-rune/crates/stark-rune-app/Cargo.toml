@@ -94,7 +94,7 @@ web-sys = { version = "=0.3.106", features = [
 default = ["native-file-dialog", "native-audio"]
 # GPU-free and offline. Run tests with the real Rune dependency:
 # `cargo test -p stark-rune-app --features rune-real`
-rune-real = ["dep:rune", "dep:rune-kit", "dep:rune-mermaid", "dep:rune-knobs", "dep:session-view", "dep:opencode-kit", "dep:opencode-ui", "dep:opencode-i18n"]
+rune-real = ["dep:rune", "dep:rune-kit", "dep:rune-mermaid", "dep:rune-knobs", "dep:session-view", "dep:opencode-kit", "dep:opencode-ui", "dep:opencode-i18n", "dep:opencode-feature-find", "dep:opencode-kernel", "dep:opencode-feature-timeline-extras"]
 # Headless snap scenes only (`--snap` fixtures). Production binaries must
 # never register demo scenes; this feature gates them (plus `cfg(test)`).
 rune-snap = []
@@ -171,6 +171,25 @@ optional = true
 
 [dependencies.opencode-i18n]
 path = "../../../vendor/opencode/packages/desktop/crates/opencode-i18n"
+optional = true
+
+# Canonical session Find (⌘F bar, incremental transcript index, match
+# highlights) from the reference `features/find`, in place like the
+# transcript crates above.
+[dependencies.opencode-feature-find]
+path = "../../../vendor/opencode/packages/desktop/features/find"
+optional = true
+
+# Kernel registries/traits the feature crates build on (`AppEnv` host
+# supertrait for Find/Todos/history hosts), also in place from the pin.
+[dependencies.opencode-kernel]
+path = "../../../vendor/opencode/packages/desktop/crates/opencode-kernel"
+optional = true
+
+# Canonical timeline extras (agent plan pill/panel over `TodosHost`, and
+# future permission/question host boundaries), also in place from the pin.
+[dependencies.opencode-feature-timeline-extras]
+path = "../../../vendor/opencode/packages/desktop/features/timeline-extras"
 optional = true
 
 [target.'cfg(windows)'.dependencies]

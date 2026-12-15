@@ -48,8 +48,6 @@ mod dictation_text;
 #[cfg(feature = "rune-real")]
 mod document_preview;
 #[cfg(feature = "rune-real")]
-mod find;
-#[cfg(feature = "rune-real")]
 #[path = "group/mod.rs"]
 mod group;
 #[cfg(feature = "rune-real")]

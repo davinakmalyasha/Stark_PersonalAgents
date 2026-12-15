@@ -3354,6 +3354,11 @@ fn card_view<S: CanvasHost + crate::rune_transcript::TranscriptHost + 'static>(
             .and_then(|t| t.ask.visible_batch(&t.chat_id).cloned())
             .zip(thread)
     };
+    let permission_thread = if active {
+        None
+    } else {
+        thread.filter(|t| !t.permission_pending.is_empty())
+    };
     let dock = if let Some((batch, t)) = ask_batch {
         col()
             .key(format!("{id}-dock"))
@@ -3367,6 +3372,17 @@ fn card_view<S: CanvasHost + crate::rune_transcript::TranscriptHost + 'static>(
                 crate::rune_transcript::Thread::Card(card_index),
                 true,
                 h,
+            ))
+    } else if let Some(t) = permission_thread {
+        col()
+            .key(format!("{id}-dock"))
+            .w_full()
+            .px(14.0)
+            .pt(4.0)
+            .pb(14.0)
+            .child(crate::permission_prompt::permission_panel::<S>(
+                t,
+                crate::rune_transcript::Thread::Card(card_index),
             ))
     } else {
         // Card dock (`canvas-card-dock`): 4/14/14 padding around the bordered
@@ -6516,6 +6532,52 @@ mod tests {
             rect[3] <= 250.5,
             "canvas ask panel respects its 250pt cap, got {}",
             rect[3]
+        );
+    }
+
+    #[test]
+    fn background_card_mounts_permission_panel() {
+        let mut s = CanvasState::map();
+        let background = s.cards[1].id.clone();
+        s.active_id = s.cards[0].id.clone();
+        s.sessions.sheet = Some(s.active_id.clone());
+        let chat_id = s.sessions.threads[&background].chat_id.clone();
+        let thread = s.sessions.threads.get_mut(&background).unwrap();
+        thread.api_port = 1; // closed: the reply POST never lands
+        thread.permission_pending =
+            vec![opencode_kit::model::parse_permission(&serde_json::json!({
+                "id": "perm-card",
+                "sessionID": chat_id,
+                "action": "edit",
+                "resources": ["src/main.rs"],
+                "message": "Allow editing this file?",
+                "save": ["src/**"],
+            }))
+            .expect("canonical permission parse")];
+        let env = Env::new(true, 1.0);
+        let mut rt = Runtime::new(s, canvas_view, (1280.0, 900.0), env);
+        rt.frame(0.0);
+        assert!(
+            rt.find("permission-panel").is_some(),
+            "background card permission panel mounted"
+        );
+        assert!(
+            rt.find("permission-allow-once").is_some(),
+            "allow once mounted"
+        );
+        let (x, y) = rt.find("permission-allow-once").expect("allow placed");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        let thread = rt
+            .state
+            .sessions
+            .threads
+            .get(&background)
+            .expect("background thread");
+        assert!(
+            thread.permission_pending.is_empty(),
+            "allow clears the card ask optimistically"
         );
     }
 

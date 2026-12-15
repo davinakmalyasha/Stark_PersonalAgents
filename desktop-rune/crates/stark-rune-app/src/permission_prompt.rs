@@ -15,8 +15,22 @@
 //! SSE, hence the list poll (throttled like the child-runs poll).
 
 use opencode_kit::model::Pending;
+use rune::{col, row, text, El};
 
-use crate::rune_transcript::RuneTranscriptState;
+use crate::rune_transcript::{RuneTranscriptState, Thread, TranscriptHost};
+
+fn ink(hex: &'static str) -> rune::Color {
+    rune::color::hex(hex).unwrap_or(rune::Color::BLACK)
+}
+
+fn rgba(r: f32, g: f32, b: f32, a: f32) -> rune::Color {
+    rune::Color {
+        r: r / 255.0,
+        g: g / 255.0,
+        b: b / 255.0,
+        a,
+    }
+}
 
 /// Parse a `{data:[…]}` permission-list response into canonical pendings.
 pub fn pending_from_list(v: &serde_json::Value) -> Vec<Pending> {
@@ -126,4 +140,121 @@ pub fn reply_permission(thread: &mut RuneTranscriptState, id: &str, decision: &s
             let _ = crate::transport::fetch_send("POST", &path, Some(&body)).await;
         });
     }
+}
+
+/// Functional permission panel for Stark-owned surfaces that cannot mount
+/// the canonical dock (drill panel, background canvas cards): the
+/// canonical permission face owns the primary surface, and upstream has
+/// no card/drill equivalent. Shows the FIFO head (the canonical queue
+/// drains through successive polls), with Allow once / Always (when
+/// saveable) / Reject replying over the same transport.
+pub fn permission_panel<S: TranscriptHost + 'static>(
+    thread: &RuneTranscriptState,
+    which: Thread,
+) -> El {
+    let Some(Pending::Permission {
+        id,
+        action,
+        resources,
+        message,
+        can_save,
+        ..
+    }) = thread.permission_pending.first()
+    else {
+        return col().key("permission-panel-empty");
+    };
+    let id = id.clone();
+    let title = if message.trim().is_empty() {
+        format!("Permission to {action}")
+    } else {
+        message.clone()
+    };
+    let mut panel = col()
+        .key("permission-panel")
+        .w_full()
+        .gap(8.0)
+        .px(14.0)
+        .py(12.0)
+        .radius(12.0)
+        .fill(ink("#111114"))
+        .border(1.0, rgba(255.0, 255.0, 255.0, 0.12))
+        .border_layout()
+        .child(
+            text(title)
+                .key("permission-title")
+                .font(rune::tok::TextStyle::new(13.0, 600.0))
+                .color(ink("#ececf1")),
+        );
+    if thread.permission_pending.len() > 1 {
+        panel = panel.child(
+            text(format!(
+                "{} more waiting",
+                thread.permission_pending.len() - 1
+            ))
+            .key("permission-queue-count")
+            .font(rune::tok::TextStyle::new(11.0, 400.0))
+            .color(ink("#9a9da8")),
+        );
+    }
+    if !resources.is_empty() {
+        let mut res = col().key("permission-resources").gap(2.0);
+        for resource in resources {
+            res = res.child(
+                text(resource.clone())
+                    .font(rune::tok::TextStyle::new(11.5, 400.0).mono())
+                    .color(ink("#9a9da8")),
+            );
+        }
+        panel = panel.child(res);
+    }
+    let button = |key: &'static str, label: &'static str, decision: &'static str, danger: bool| {
+        let ask_id = id.clone();
+        row()
+            .key(key)
+            .role("button")
+            .focusable(true)
+            .label(label)
+            .items_center()
+            .px(12.0)
+            .py(7.0)
+            .radius(999.0)
+            .fill(if danger {
+                ink("#3a2226")
+            } else {
+                rgba(255.0, 255.0, 255.0, 0.08)
+            })
+            .hover(if danger {
+                ink("#472a2f")
+            } else {
+                rgba(255.0, 255.0, 255.0, 0.14)
+            })
+            .on_press(move |s: &mut S, _tx: &mut rune::Tx| {
+                reply_permission(s.thread_mut(which), &ask_id, decision);
+            })
+            .child(
+                text(label.to_string())
+                    .font(rune::tok::TextStyle::new(12.0, 600.0))
+                    .color(if danger {
+                        ink("#f3b8c0")
+                    } else {
+                        ink("#ececf1")
+                    }),
+            )
+    };
+    let mut actions = row()
+        .key("permission-actions")
+        .w_full()
+        .gap(8.0)
+        .items_center()
+        .child(button("permission-allow-once", "Allow once", "once", false));
+    if *can_save {
+        actions = actions.child(button(
+            "permission-allow-always",
+            "Always allow",
+            "always",
+            false,
+        ));
+    }
+    actions = actions.child(button("permission-reject", "Reject", "reject", true));
+    panel.child(actions)
 }

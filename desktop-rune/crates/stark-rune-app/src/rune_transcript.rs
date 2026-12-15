@@ -6207,19 +6207,35 @@ fn subagent_drill_view<
             ))
     };
     // Child prompt dock: the same composer as the main chat, bound to the
-    // child's card thread so sends stream into this panel.
+    // child's card thread so sends stream into this panel. A pending
+    // question/permission on the child owns the dock instead (canonical
+    // precedence question > permission; these Stark surfaces cannot mount
+    // the canonical dock face, which resolves one active session).
     let dock = match chat {
-        Some(chat) => col()
-            .key("subagent-view-dock")
-            .w_full()
-            .border_sides([0.0, 1.0, 0.0, 0.0], home_rgba(255.0, 255.0, 255.0, 0.07))
-            .border_layout()
-            .fill(home_ink("#0b0b0b"))
-            .px(12.0)
-            .pt(8.0)
-            .pb(10.0)
-            .child(subagent_status_line::<S>(s, drill, Some(chat), which))
-            .child(subagent_composer::<S>(s, chat)),
+        Some(chat) => {
+            let child = host.thread(chat);
+            let ask_batch = child.ask.visible_batch(&child.chat_id).cloned();
+            let mut dock_col = col()
+                .key("subagent-view-dock")
+                .w_full()
+                .border_sides([0.0, 1.0, 0.0, 0.0], home_rgba(255.0, 255.0, 255.0, 0.07))
+                .border_layout()
+                .fill(home_ink("#0b0b0b"))
+                .px(12.0)
+                .pt(8.0)
+                .pb(10.0)
+                .child(subagent_status_line::<S>(s, drill, Some(chat), which));
+            dock_col = if let Some(batch) = ask_batch {
+                dock_col.child(crate::ask::ask_panel::<S>(
+                    &batch, &child.ask, chat, true, 720.0,
+                ))
+            } else if !child.permission_pending.is_empty() {
+                dock_col.child(crate::permission_prompt::permission_panel::<S>(child, chat))
+            } else {
+                dock_col.child(subagent_composer::<S>(s, chat))
+            };
+            dock_col
+        }
         None => col()
             .key("subagent-view-dock")
             .w_full()
@@ -8986,6 +9002,80 @@ mod tests {
         assert!(
             rt.find("composer-input").is_some(),
             "composer still mounted under the pill"
+        );
+    }
+
+    #[test]
+    fn drill_dock_shows_child_permission_and_ask_panels() {
+        use rune::{Env, Runtime};
+        fn drill_view(s: &RuneTranscriptState, _cx: &mut Cx<RuneTranscriptState>) -> El {
+            subagent_panel::<RuneTranscriptState>(s, s, Thread::Main, Some(Thread::Main), 420.0)
+                .unwrap_or_else(|| col().key("drill-none"))
+        }
+        fn drill_state() -> RuneTranscriptState {
+            let mut s = RuneTranscriptState::screenshot();
+            s.workspace_id = "ws-harness".to_string();
+            s.title = "Parent".to_string();
+            s.chat_id = "child-1".to_string();
+            s.api_port = 1;
+            open_subagent(&mut s, "child-1", "Worker", None);
+            s.drill_inbox = None;
+            let drill = s.active_subagent.as_mut().expect("drill");
+            drill.loading = false;
+            drill.rows = vec![RowData {
+                key: "c-a1".to_string(),
+                role: "agent",
+                body: "hello from child".to_string(),
+                raw_body: "hello from child".to_string(),
+                ..RowData::default()
+            }];
+            s
+        }
+        // Permission pending on the child owns the drill dock.
+        let mut s = drill_state();
+        s.permission_pending = vec![opencode_kit::model::parse_permission(&serde_json::json!({
+            "id": "perm-drill",
+            "sessionID": "child-1",
+            "action": "shell",
+            "resources": ["cargo test"],
+            "message": "Allow this command?",
+        }))
+        .expect("canonical permission parse")];
+        let mut rt = Runtime::new(s, drill_view, (468.0, 720.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(
+            rt.find("permission-panel").is_some(),
+            "child permission panel mounted in the drill dock"
+        );
+        let (x, y) = rt.find("permission-allow-once").expect("allow placed");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(
+            rt.state.permission_pending.is_empty(),
+            "allow clears the child ask"
+        );
+        // Question pending on the child owns the drill dock too.
+        let mut s = drill_state();
+        s.ask
+            .adopt(crate::ask::AskBatch::list_from_json(&serde_json::json!({
+                "batches": [{
+                    "batch_id": "b-drill",
+                    "chat_id": "child-1",
+                    "created": 1,
+                    "questions": [{
+                        "id": "q1",
+                        "question": "Which branch?",
+                        "options": ["main", "dev"]
+                    }]
+                }]
+            })));
+        assert!(s.ask.bind_visible("child-1"));
+        let mut rt = Runtime::new(s, drill_view, (468.0, 720.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(
+            rt.find("ask-panel").is_some(),
+            "child ask panel mounted in the drill dock"
         );
     }
 

@@ -1186,6 +1186,9 @@ pub struct RuneTranscriptState {
     /// Canonical Jump-to-message dialog state (standalone window; the
     /// shell window keeps its own on `ShellState`).
     pub jump: opencode_feature_history::message_nav::JumpState,
+    /// Canonical toast stack (standalone window; the shell window keeps
+    /// its own on `ShellState`).
+    pub toast_stack: opencode_ui::toast::StatusToast<crate::canonical_host::StarkToastAction>,
 }
 
 impl std::fmt::Debug for RuneTranscriptState {
@@ -1337,6 +1340,7 @@ impl Clone for RuneTranscriptState {
             turn_diff_fp: 0,
             message_nav: opencode_feature_history::MessageNav::default(),
             jump: opencode_feature_history::message_nav::JumpState::default(),
+            toast_stack: opencode_ui::toast::StatusToast::default(),
             canonical_inbox: None,
             inbox_sig: Vec::new(),
         }
@@ -1506,6 +1510,7 @@ impl RuneTranscriptState {
             turn_diff_fp: 0,
             message_nav: opencode_feature_history::MessageNav::default(),
             jump: opencode_feature_history::message_nav::JumpState::default(),
+            toast_stack: opencode_ui::toast::StatusToast::default(),
             canonical_inbox: None,
             inbox_sig: Vec::new(),
         }
@@ -1622,6 +1627,7 @@ impl RuneTranscriptState {
             turn_diff_fp: 0,
             message_nav: opencode_feature_history::MessageNav::default(),
             jump: opencode_feature_history::message_nav::JumpState::default(),
+            toast_stack: opencode_ui::toast::StatusToast::default(),
             canonical_inbox: None,
             inbox_sig: Vec::new(),
         }
@@ -1743,6 +1749,7 @@ impl RuneTranscriptState {
             turn_diff_fp: 0,
             message_nav: opencode_feature_history::MessageNav::default(),
             jump: opencode_feature_history::message_nav::JumpState::default(),
+            toast_stack: opencode_ui::toast::StatusToast::default(),
             canonical_inbox: None,
             inbox_sig: Vec::new(),
         }
@@ -3858,6 +3865,9 @@ pub fn transcript_view(s: &RuneTranscriptState, cx: &mut Cx<RuneTranscriptState>
         let [scrim, card] = opencode_feature_history::message_nav::jump::view(s, &pal, cx);
         root = root.child(scrim).child(card);
     }
+    if let Some(toast) = opencode_ui::toast::view(s, &pal) {
+        root = root.child(toast);
+    }
     // Canonical Find shortcuts + question keys (arrows/Enter/digits)
     // while a question shows.
     root.on_key(
@@ -3879,6 +3889,18 @@ pub fn transcript_view(s: &RuneTranscriptState, cx: &mut Cx<RuneTranscriptState>
             if opencode_ui::keymap::Bind::AutoAccept.matches_tx(key, tx) {
                 let next = !s.settings.live.auto_accept_permissions;
                 s.settings.set_auto_accept_permissions(next);
+                let (title, description) = if next {
+                    (
+                        opencode_i18n::t!("toast.permissions.autoaccept.on.title"),
+                        opencode_i18n::t!("toast.permissions.autoaccept.on.description"),
+                    )
+                } else {
+                    (
+                        opencode_i18n::t!("toast.permissions.autoaccept.off.title"),
+                        opencode_i18n::t!("toast.permissions.autoaccept.off.description"),
+                    )
+                };
+                opencode_ui::toast::say(s, title, description);
                 return true;
             }
             opencode_feature_find::shortcut(s, key, tx)
@@ -9170,6 +9192,20 @@ mod tests {
             "jump dialog scrim mounted over the transcript"
         );
         assert!(rt.find("jump-input").is_some(), "jump search field mounted");
+    }
+
+    #[test]
+    fn toast_mounts_over_the_transcript_when_shown() {
+        use rune::{Env, Runtime};
+        let mut s = RuneTranscriptState::screenshot();
+        opencode_ui::toast::say(&mut s, "Auto-accepting permissions", "");
+        let env = Env::new(true, 2.0);
+        let mut rt = Runtime::new(s, transcript_view, (468.0, 720.0), env);
+        rt.frame(0.0);
+        assert!(
+            rt.find("status-toast-1").is_some(),
+            "canonical toast mounted over the transcript"
+        );
     }
 
     fn artifact_row(key: &str, run_id: &str) -> RowData {

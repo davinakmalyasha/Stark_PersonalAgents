@@ -297,6 +297,8 @@ pub struct ShellState {
     /// Canonical message-navigation + Jump-to-message state (one per window).
     pub message_nav: opencode_feature_history::MessageNav,
     pub jump: opencode_feature_history::message_nav::JumpState,
+    /// Canonical toast stack (one per window).
+    pub toast_stack: opencode_ui::toast::StatusToast<crate::canonical_host::StarkToastAction>,
     /// Canonical todo pill/panel state (one per window, like the
     /// reference TODO_OPEN/TODO_TICKS slots).
     pub todo_open: bool,
@@ -387,6 +389,7 @@ impl Clone for ShellState {
             canonical_find: opencode_feature_find::Find::default(),
             message_nav: opencode_feature_history::MessageNav::default(),
             jump: opencode_feature_history::message_nav::JumpState::default(),
+            toast_stack: opencode_ui::toast::StatusToast::default(),
             todo_open: false,
             todo_ticks: opencode_feature_timeline_extras::todos::Ticks::default(),
             history: self.history.clone(),
@@ -431,6 +434,7 @@ impl Default for ShellState {
             canonical_find: opencode_feature_find::Find::default(),
             message_nav: opencode_feature_history::MessageNav::default(),
             jump: opencode_feature_history::message_nav::JumpState::default(),
+            toast_stack: opencode_ui::toast::StatusToast::default(),
             todo_open: false,
             todo_ticks: opencode_feature_timeline_extras::todos::Ticks::default(),
             history: crate::session_history::SessionHistoryState::default(),
@@ -2330,6 +2334,9 @@ pub fn shell_view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
             let [scrim, card] = opencode_feature_history::message_nav::jump::view(s, &pal, cx);
             root = root.child(scrim).child(card);
         }
+        if let Some(toast) = opencode_ui::toast::view(s, &pal) {
+            root = root.child(toast);
+        }
     }
     root
 }
@@ -2578,6 +2585,7 @@ pub fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
         changed |= opencode_feature_find::poll(s, tx);
         changed |= opencode_feature_timeline_extras::todos::sync(s, clock, tx);
         changed |= opencode_feature_history::message_nav::poll(s, tx);
+        changed |= opencode_ui::toast::poll(s, clock, tx);
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -4278,6 +4286,18 @@ fn shell_key(s: &mut ShellState, key: &rune::KeyEvent, tx: &mut rune::Tx) -> boo
     if opencode_ui::keymap::Bind::AutoAccept.matches_tx(key, tx) {
         let next = !s.settings.live.auto_accept_permissions;
         s.settings.set_auto_accept_permissions(next);
+        let (title, description) = if next {
+            (
+                opencode_i18n::t!("toast.permissions.autoaccept.on.title"),
+                opencode_i18n::t!("toast.permissions.autoaccept.on.description"),
+            )
+        } else {
+            (
+                opencode_i18n::t!("toast.permissions.autoaccept.off.title"),
+                opencode_i18n::t!("toast.permissions.autoaccept.off.description"),
+            )
+        };
+        opencode_ui::toast::say(s, title, description);
         return true;
     }
     // Canonical question dock keys while a question shows on the active

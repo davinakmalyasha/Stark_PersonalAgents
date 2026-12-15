@@ -1049,6 +1049,69 @@ impl opencode_feature_timeline_extras::TodosHost for ShellState {
 }
 
 // ---------------------------------------------------------------------------
+// Canonical toasts (`opencode-ui::toast`): one stack per window host,
+// mounted in the root views, polled with the shell/standalone polls.
+// ---------------------------------------------------------------------------
+
+/// Custom toast actions. `UndoRewind` is carried for the history slice
+/// (staged revert, backend gap 11); nothing constructs it yet.
+#[allow(dead_code)] // variant constructed by the future history adoption
+#[derive(Clone, Debug)]
+pub enum StarkToastAction {
+    UndoRewind(opencode_feature_history::UndoRewind),
+}
+
+impl opencode_ui::toast::ToastHost for RuneTranscriptState {
+    type CustomAction = StarkToastAction;
+    fn toast(&self) -> &opencode_ui::toast::StatusToast<StarkToastAction> {
+        &self.toast_stack
+    }
+    fn toast_mut(&mut self) -> &mut opencode_ui::toast::StatusToast<StarkToastAction> {
+        &mut self.toast_stack
+    }
+    fn clock(&self) -> f64 {
+        SvTimelineHost::clock(self)
+    }
+}
+
+impl opencode_ui::toast::ToastHost for ShellState {
+    type CustomAction = StarkToastAction;
+    fn toast(&self) -> &opencode_ui::toast::StatusToast<StarkToastAction> {
+        &self.toast_stack
+    }
+    fn toast_mut(&mut self) -> &mut opencode_ui::toast::StatusToast<StarkToastAction> {
+        &mut self.toast_stack
+    }
+    fn clock(&self) -> f64 {
+        SvTimelineHost::clock(self)
+    }
+}
+
+impl opencode_kernel::AppFeedback for RuneTranscriptState {
+    fn toast_say(&mut self, title: String, description: String) {
+        opencode_ui::toast::say(self, title, description);
+    }
+    fn toast_succeed(&mut self, title: String, description: String) {
+        opencode_ui::toast::succeed(self, title, description);
+    }
+    fn toast_fail(&mut self, title: String, description: String) {
+        opencode_ui::toast::fail(self, title, description);
+    }
+}
+
+impl opencode_kernel::AppFeedback for ShellState {
+    fn toast_say(&mut self, title: String, description: String) {
+        opencode_ui::toast::say(self, title, description);
+    }
+    fn toast_succeed(&mut self, title: String, description: String) {
+        opencode_ui::toast::succeed(self, title, description);
+    }
+    fn toast_fail(&mut self, title: String, description: String) {
+        opencode_ui::toast::fail(self, title, description);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Canonical message navigation (`opencode-feature-history::message_nav`):
 // prev/next prompt stepping + Jump-to-message dialog. Stark history loads
 // in full, so the older-page fetch hooks keep their defaults.
@@ -2315,6 +2378,7 @@ pub fn poll_transcript(s: &mut RuneTranscriptState, now: f64, tx: &mut Tx) -> bo
     opencode_feature_find::poll(s, tx);
     opencode_feature_timeline_extras::todos::sync(s, now, tx);
     opencode_feature_history::message_nav::poll(s, tx);
+    opencode_ui::toast::poll(s, now, tx);
     crate::permission_prompt::poll_permission_ask(s, now, tx);
     session_view::dock::permission::sync(s);
     if session_view::dock::shown(s) != shown_before {
@@ -2397,6 +2461,21 @@ mod tests {
             timeline_content_width("focused", 1200.0),
             opencode_ui::style::Width::Focused.content()
         );
+    }
+
+    #[test]
+    fn toast_stack_says_and_succeeds() {
+        use opencode_kernel::AppFeedback as _;
+        let mut s = RuneTranscriptState::screenshot();
+        assert!(s.toast_stack.current().is_none());
+        opencode_ui::toast::say(&mut s, "Title", "Body");
+        assert_eq!(s.toast_stack.stack.entries().len(), 1);
+        let entry = s.toast_stack.current().expect("front toast");
+        assert_eq!(entry.title, "Title");
+        s.toast_succeed("Done".to_string(), String::new());
+        assert_eq!(s.toast_stack.stack.entries().len(), 2);
+        s.toast_fail("Nope".to_string(), String::new());
+        assert_eq!(s.toast_stack.stack.entries().len(), 3);
     }
 
     #[test]

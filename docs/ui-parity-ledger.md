@@ -141,6 +141,17 @@ each gap is tracked until the backend supplies the field.
 10. **Server-side reasoning stamps.** Per-thought `started`/`completed`
     from the server clock (the client stamps `ms` from its own arrival
     clock, and snapshot rebuilds stamp nothing).
+11. **Staged revert (for upstream history adoption).** Upstream
+    `opencode-feature-history` stages revert client-side: optimistic
+    revert point + draft saved, `Write::RevertStage` to server, commit on
+    next send, cancel restores draft/rows, "Reverted" toast with Undo.
+    Stark rewind is immediate server truncate
+    (`POST /api/workspaces/{ws}/chats/{chat}/rewind` → prompt + fresh
+    page), so the upstream user menu (sent-at header, Move-to-queue,
+    Delete pending, staged Undo/Revert + toast) cannot be adopted without
+    breaking Undo. Contract needed: stage endpoint (mark revert point,
+    no truncate, returns staged state), commit-on-send, cancel; then the
+    UI adopts `features/history` wholesale (menu + machine + toasts).
 
 ## Deviation ledger
 
@@ -148,13 +159,13 @@ Status after slices 0–2 (Rune pin alignment, bridge, canonical wiring):
 
 | # | Deviation | Reason | Removal path |
 |---|---|---|---|
-| 1 | Legacy Stark transcript stack is still *built* (but never mounted) on canonical surfaces; only the empty-home surface mounts it. | Keeps the empty-home surface byte-stable while the canonical path lands. | Delete `rune_transcript` row rendering once parity scenes pass (slice 4 cleanup). |
+| 1 | **Resolved:** legacy row builders deleted (`home_*` rows, `virtual_rows` stack, activity turn/trace builders, `render_body` wrappers — ~6,300 lines with their audio/document cascades). Remaining Stark mounts in `transcript_body_with`: the empty-home greeting stack, jump lane (empty-home only), conversation rail, artifact panel/review, voice bubble overlay. | — | — |
 | 2 | Group-chat transcript and canvas-card mini bubbles still render through Stark's old code (drill panel migrated to canonical `timeline_area` over a synthetic child thread). | Group surfaces are Stark-owned; canvas minis are map previews by design. | Migrate group transcript to `session_view` when its message model is bridged (slice 5). |
 | 3 | **Resolved:** canonical Find adopted in place (`opencode-feature-find`): upstream scanner/index/highlights for both user text and assistant markdown rows, upstream bar + shortcuts, Stark's `find.rs` scanner deleted. Stark supplies bridged transcripts via owned per-thread copies synced on poll (`sync_find_transcript`); drill-child sessions and unloaded older pages are not indexed (Stark loads full history; drill find unsupported). | — | — |
 | 4 | `turn_diffs` (canonical Changed-files footer) off — Stark's artifacts panel (counts/Review/Undo) renders through the canonical `message_footer` hook instead, so no duplicate files list. Background-shell follow IS wired (`shell_output` paged cache). | Checkpoint-diff endpoint wiring would duplicate the artifacts surface. | Revisit when panes migrate (slice 4/6). |
 | 5 | `content_width` comes from the measured viewport rect (previous frame), not a user timeline-width setting. | Stark has no timeline-width setting yet. | Add setting or keep measured width (slice 6). |
-| 6 | Stark scroll-place restore (`scroll_key_to` by Stark row key) is a no-op under canonical row keys; canonical recall/jump handles place itself. | Different row-key space. | Map restore through canonical ends/recall if regressed (slice 3 QA). |
-| 7 | User-menu is Desktop-shaped (chevron → Copy/Fork/Undo-or-Revert popup via `opencode_ui::popup`), wired to Stark's `start_fork`/`rewind_row`. Remaining deltas vs upstream history feature: no sent-at group header, no Move-to-queue/Delete pending items, no revert-state staging/toast (Stark rewinds immediately, menu press = confirm). | Upstream history feature crate (staging, toasts, queue ops) is slice-4+ scope. | Port upstream history feature behaviors as needed (slice 4+). |
+| 6 | **Resolved:** Stark `ScrollPlace` capture/restore deleted (it keyed Stark row keys, a no-op under canonical keys); canonical `Ends::recall` owns scroll place. `ScrollPlace` keeps only the viewport rect (content-width host) and end/follow flags. | — | — |
+| 7 | User-menu is Desktop-shaped (chevron → Copy/Fork/Undo-or-Revert popup via `opencode_ui::popup`), wired to Stark's `start_fork`/`rewind_row`. Remaining deltas vs upstream `features/history`: no sent-at group header, no Move-to-queue/Delete pending items, no revert-state staging/toast (Stark rewinds immediately, menu press = confirm). Half-adopting the upstream menu alone would break Undo (its machine expects staged revert + cancel-restore), so adoption waits on backend gap 11. | Staged-revert backend contract (gap 11). | Adopt `features/history` wholesale once gap 11 lands. |
 | 9 | Retired-renderer tests deleted (rail ticks, scroll-place/rebuild counts, trace accordion animation, quote-well padding, selection survival, old lightbox/audio-player mounts). Canonical equivalents are upstream-verified behavior; feature tests were rewritten to canonical text/role assertions. | Those tests asserted Stark-internal keys/mechanics of the removed renderer. | Covered by canonical parity scenes (slice 3 QA). |
 | 8 | Patch warnings for `wgpu`/`sctk-adwaita` on Windows host graphs (unused there; used on macOS/Linux graphs, mirrored from the reference workspace). | Same patch set upstream carries. | None — intentional mirror. |
 | 10 | `todowrite` rows are hidden by canonical rules; the plan lives in the canonical todo pill + panel over the composer (`opencode-feature-timeline-extras::todos`, adopted — pill shows while the session runs with unfinished items). Day dividers from the legacy renderer are gone — canonical Rune has none either. | Upstream behavior on both. | — |
@@ -162,6 +173,10 @@ Status after slices 0–2 (Rune pin alignment, bridge, canonical wiring):
 
 ## Stark-owned surfaces (intentionally not canonical)
 
+| 12 | Document-preview fetch is unwired: the sheet renders fixtures (Docx/Unsupported) but nothing spawns the server preview request since the legacy attachment-click path retired — `parse()` and the Text/Xlsx/Pdf bodies were deleted with it as dead code. Attachment audio playback (`AudioEngine.play/snapshot`) went the same way; the engine keeps only lifecycle (`stop_all`/`has_active`/`revision`). | Canonical attachment handling owns these surfaces upstream; Stark wiring was legacy-only. | Wire canonical attachment-open → server preview fetch (and media playback hooks) if Stark re-adopts these surfaces. |
+
 Island/live mode, canvas map/cards/toolbar, cloud, group projects, agent
 builder chrome, launcher/updater: Stark layout and concepts stay. Their chat
-transcripts still render through the canonical timeline above.
+transcripts still render through the canonical timeline above. The empty-home
+greeting ("What to do Boss?") is also Stark-owned and remains mounted on the
+empty home surface.

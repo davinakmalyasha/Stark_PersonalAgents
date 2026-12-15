@@ -279,26 +279,6 @@ pub(crate) fn lucide_audio_lines(size: f32, color: rune::Color) -> rune::Shape {
         .view_box(24.0, 24.0)
 }
 
-/// Lucide `Download` (tray + arrow).
-#[cfg(feature = "rune-real")]
-pub(crate) fn lucide_download(size: f32, color: rune::Color) -> rune::Shape {
-    let p = rune::Path::new()
-        .move_to([21.0, 15.0])
-        .line_to([21.0, 19.0])
-        .cubic_to([21.0, 20.1], [20.1, 21.0], [19.0, 21.0])
-        .line_to([5.0, 21.0])
-        .cubic_to([3.9, 21.0], [3.0, 20.1], [3.0, 19.0])
-        .line_to([3.0, 15.0])
-        .move_to([7.0, 10.0])
-        .line_to([12.0, 15.0])
-        .line_to([17.0, 10.0])
-        .move_to([12.0, 15.0])
-        .line_to([12.0, 3.0]);
-    rune::Shape::new()
-        .stroke_path(&p, crate::lucide_stroke(size), rune::LineCap::Round, color)
-        .view_box(24.0, 24.0)
-}
-
 /// Base path. Desktop talks to `127.0.0.1:8124`; the browser build proxies
 /// `/api` from its own origin.
 pub const API_BASE: &str = "/api";

@@ -429,14 +429,6 @@ pub fn present_stream(
     }
 }
 
-/// Internal wake prompts are transport, never user content.
-pub fn is_internal_transport(text: &str) -> bool {
-    let trimmed = text.trim_start();
-    trimmed.starts_with("[DELEGATION RESULT]")
-        || trimmed.starts_with("[AGENT RESULT]")
-        || trimmed.starts_with("[GROUP RESULT]")
-}
-
 /// Drop mailbox envelopes (`[… from …]`, `[TASK] …`) from legacy text.
 pub fn strip_mailbox_envelope(text: &str) -> String {
     if text.is_empty() {
@@ -645,12 +637,6 @@ mod tests {
             format_final_sequence("Asked.✓ Done — ok"),
             "Asked.\n\n✓ Done — ok"
         );
-    }
-
-    #[test]
-    fn internal_transport_detected() {
-        assert!(is_internal_transport(" [DELEGATION RESULT] x"));
-        assert!(!is_internal_transport("hello"));
     }
 
     #[test]

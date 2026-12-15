@@ -1048,6 +1048,10 @@ async fn main() -> anyhow::Result<()> {
             post(session_generate_handler),
         )
         .route(
+            "/api/experimental/session/{session_id}/log",
+            get(session_log_handler),
+        )
+        .route(
             "/api/session/{session_id}/revert/stage",
             post(revert_stage_handler),
         )
@@ -3681,14 +3685,13 @@ fn rollout_event(line: &stark_store::rollout::RolloutLine) -> (&'static str, Str
                 project_id,
                 previous_directory: _,
                 previous_project_id: _,
-            } => (
-                "session.moved",
-                json!({
-                    "location": {"directory": directory},
-                    "projectID": project_id,
-                })
-                .to_string(),
-            ),
+            } => {
+                let mut data = json!({"location": {"directory": directory}});
+                if let Some(project_id) = project_id {
+                    data["projectID"] = json!(project_id);
+                }
+                ("session.moved", data.to_string())
+            }
             EventMsgPayload::Synthetic {
                 text,
                 description,
@@ -3758,16 +3761,22 @@ fn rollout_event(line: &stark_store::rollout::RolloutLine) -> (&'static str, Str
                 "session.instructions.updated",
                 json!({"delta": delta}).to_string(),
             ),
-            EventMsgPayload::Idle { outcome, error } => (
-                match outcome {
+            EventMsgPayload::Idle { outcome, error } => {
+                let event_type = match outcome {
                     stark_store::rollout::IdleOutcome::Succeeded => "session.execution.succeeded",
                     stark_store::rollout::IdleOutcome::Failed => "session.execution.failed",
                     stark_store::rollout::IdleOutcome::Interrupted => {
                         "session.execution.interrupted"
                     }
-                },
-                json!({"outcome": outcome, "error": error}).to_string(),
-            ),
+                };
+                let error_value = error
+                    .as_ref()
+                    .map(|error| stark_store::rollout::session_error_value(error));
+                (
+                    event_type,
+                    json!({"outcome": outcome, "error": error_value}).to_string(),
+                )
+            }
             EventMsgPayload::TurnStarted { turn_id, .. } => ("turn_started", json!({"turn_id": turn_id}).to_string()),
             EventMsgPayload::TurnComplete { turn_id, error, last_agent_message, .. } => (
                 "turn_complete",
@@ -4076,21 +4085,72 @@ struct ChatLogQuery {
     types: Option<String>,
 }
 
-async fn chat_log_handler(
-    State(state): State<ServerState>,
-    Path(chat_id): Path<String>,
-    Query(query): Query<ChatLogQuery>,
+fn log_sse_response(
+    state: &ServerState,
+    chat_id: String,
+    query: &ChatLogQuery,
+    types: Option<Arc<HashSet<String>>>,
+    lifecycle_exempt: bool,
 ) -> Response {
     let values = spawn_log_values(
         state.harness_root.clone(),
         chat_id,
         query.after,
         query_flag(query.follow.as_deref()),
-        parse_types(query.types.as_deref()),
+        types,
+        lifecycle_exempt,
     );
     let stream: SseStream =
         Box::pin(ReceiverStream::new(values).map(|value| Ok(opencode_frame(value))));
     opencode_sse_response(stream)
+}
+
+async fn chat_log_handler(
+    State(state): State<ServerState>,
+    Path(chat_id): Path<String>,
+    Query(query): Query<ChatLogQuery>,
+) -> Response {
+    let types = parse_types(query.types.as_deref());
+    log_sse_response(&state, chat_id, &query, types, true)
+}
+
+/// Upstream durable session event types the canonical log emits
+/// (its `isDurableSessionEvent` filter). Stark rollout lines
+/// without an upstream-shaped durable counterpart (message
+/// content `delta`s, turn records, `session.execution.interrupted`
+/// with no stored reason, `session.created`) are excluded.
+const CANONICAL_DURABLE_TYPES: &[&str] = &[
+    "session.synthetic",
+    "session.skill.activated",
+    "session.instructions.updated",
+    "session.moved",
+    "session.shell.started",
+    "session.shell.ended",
+    "session.compaction.started",
+    "session.compaction.ended",
+    "session.compaction.failed",
+    "session.execution.succeeded",
+    "session.execution.failed",
+];
+
+/// `GET /api/experimental/session/:sessionID/log` (upstream
+/// `session.log`): durable event replay after an exclusive
+/// sequence, `log.synced` marker, live follow when requested.
+async fn session_log_handler(
+    State(state): State<ServerState>,
+    Path(session_id): Path<String>,
+    Query(query): Query<ChatLogQuery>,
+) -> Response {
+    if let Err(response) = tagged_session_row(&state, &session_id).await {
+        return *response;
+    }
+    let types = Arc::new(
+        CANONICAL_DURABLE_TYPES
+            .iter()
+            .map(|kind| kind.to_string())
+            .collect::<HashSet<String>>(),
+    );
+    log_sse_response(&state, session_id, &query, Some(types), false)
 }
 
 /// Returns the event values in order: replay, `log.synced`, then live appends
@@ -4102,6 +4162,7 @@ fn spawn_log_values(
     after: Option<u64>,
     follow: bool,
     types: Option<Arc<HashSet<String>>>,
+    lifecycle_exempt: bool,
 ) -> mpsc::Receiver<Value> {
     let (tx, rx) = mpsc::channel::<Value>(64);
     let mut appends = stark_store::rollout::subscribe_appends();
@@ -4110,7 +4171,7 @@ fn spawn_log_values(
         let mut cursor = after;
         let lines = load_rollout_lines(path.as_ref()).await;
         let target = max_ordinal(&lines);
-        if !send_log_values(&tx, &chat_id, &mut cursor, lines, &types).await {
+        if !send_log_values(&tx, &chat_id, &mut cursor, lines, &types, lifecycle_exempt).await {
             return;
         }
         if tx.send(log_synced_value(&chat_id, target)).await.is_err() {
@@ -4130,7 +4191,9 @@ fn spawn_log_values(
                         path = stark_store::rollout::find_rollout(&harness_root, &chat_id);
                     }
                     let lines = load_rollout_lines(path.as_ref()).await;
-                    if !send_log_values(&tx, &chat_id, &mut cursor, lines, &types).await {
+                    if !send_log_values(&tx, &chat_id, &mut cursor, lines, &types, lifecycle_exempt)
+                        .await
+                    {
                         return;
                     }
                 }
@@ -4145,7 +4208,9 @@ fn spawn_log_values(
                         path = stark_store::rollout::find_rollout(&harness_root, &chat_id);
                     }
                     let lines = load_rollout_lines(path.as_ref()).await;
-                    if !send_log_values(&tx, &chat_id, &mut cursor, lines, &types).await {
+                    if !send_log_values(&tx, &chat_id, &mut cursor, lines, &types, lifecycle_exempt)
+                        .await
+                    {
                         return;
                     }
                 }
@@ -4177,8 +4242,9 @@ async fn send_log_values(
     cursor: &mut Option<u64>,
     lines: Vec<stark_store::rollout::RolloutLine>,
     types: &Option<Arc<HashSet<String>>>,
+    lifecycle_exempt: bool,
 ) -> bool {
-    for value in log_values(chat_id, cursor, lines, types) {
+    for value in log_values(chat_id, cursor, lines, types, lifecycle_exempt) {
         if tx.send(value).await.is_err() {
             return false;
         }
@@ -4191,6 +4257,7 @@ fn log_values(
     cursor: &mut Option<u64>,
     lines: Vec<stark_store::rollout::RolloutLine>,
     types: &Option<Arc<HashSet<String>>>,
+    lifecycle_exempt: bool,
 ) -> Vec<Value> {
     let mut values = Vec::new();
     for line in lines {
@@ -4207,7 +4274,7 @@ fn log_values(
         *cursor = Some(cursor.map_or(ordinal, |current| current.max(ordinal)));
         if let Some(types) = types
             && !types.contains(event_type)
-            && !is_lifecycle_event(event_type)
+            && !(lifecycle_exempt && is_lifecycle_event(event_type))
         {
             continue;
         }
@@ -4233,7 +4300,8 @@ fn durable_event_value(chat_id: &str, line: &stark_store::rollout::RolloutLine) 
         "durable": {
             "aggregateID": chat_id,
             "seq": ordinal,
-            "version": 1,
+            // Upstream instructions.updated is durable v2.
+            "version": if event_type == "session.instructions.updated" { 2 } else { 1 },
         },
         "data": data,
     }))
@@ -21681,6 +21749,121 @@ mod tests {
         assert_eq!(value["service"], "session generation");
     }
 
+    #[tokio::test]
+    async fn session_log_replays_synced_marker_and_404s() {
+        use stark_store::rollout::{EventMsgPayload, ResponseItemPayload, RolloutItem};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
+        let row = state
+            .store
+            .create_chat(
+                "ws-harness",
+                dir.path().to_string_lossy().as_ref(),
+                "Log",
+                "mock",
+            )
+            .await
+            .unwrap();
+        let chat_id = row["id"].as_str().unwrap().to_string();
+        {
+            let mut writer = stark_store::rollout::RolloutWriter::open(
+                dir.path(),
+                &chat_id,
+                "ws-harness",
+                dir.path(),
+                "mock",
+            )
+            .await
+            .unwrap();
+            writer
+                .append(RolloutItem::ResponseItem {
+                    payload: ResponseItemPayload::Message {
+                        id: None,
+                        role: "user".to_string(),
+                        content: json!("log probe"),
+                        provider: None,
+                        model: None,
+                        stop_reason: None,
+                    },
+                    metadata: None,
+                })
+                .await
+                .unwrap();
+            writer
+                .append(RolloutItem::EventMsg {
+                    payload: EventMsgPayload::Synthetic {
+                        text: "synthetic probe".to_string(),
+                        description: None,
+                        metadata: None,
+                    },
+                })
+                .await
+                .unwrap();
+        }
+
+        let collect = |response: Response| async move {
+            let bytes = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                axum::body::to_bytes(response.into_body(), 1024 * 1024),
+            )
+            .await
+            .expect("log stream terminates without follow")
+            .unwrap();
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
+
+        // Replay: durable value(s) then the log.synced marker.
+        let response = session_log_handler(
+            State(state.clone()),
+            Path(chat_id.clone()),
+            Query(ChatLogQuery {
+                after: None,
+                follow: None,
+                types: None,
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = collect(response).await;
+        // Allowlisted durable type replays; the `delta` pseudo-event
+        // for the user message is filtered out upstream-style.
+        assert!(body.contains("synthetic probe"), "{body}");
+        assert!(!body.contains("log probe"), "{body}");
+        assert!(body.contains("\"log.synced\""), "{body}");
+        assert!(body.contains(&chat_id), "{body}");
+
+        // After past the end: only the synced marker remains.
+        let response = session_log_handler(
+            State(state.clone()),
+            Path(chat_id.clone()),
+            Query(ChatLogQuery {
+                after: Some(999_999),
+                follow: None,
+                types: None,
+            }),
+        )
+        .await;
+        let body = collect(response).await;
+        assert!(!body.contains("log probe"), "{body}");
+        assert!(body.contains("\"log.synced\""), "{body}");
+
+        // Missing session: tagged 404 before streaming.
+        let missing = session_log_handler(
+            State(state.clone()),
+            Path("ses-missing".to_string()),
+            Query(ChatLogQuery::default()),
+        )
+        .await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        let body = axum::body::to_bytes(missing.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["_tag"], "SessionNotFoundError");
+        assert_eq!(value["sessionID"], "ses-missing");
+    }
+
     #[test]
     fn pty_cursor_parser_mirrors_js_number() {
         assert_eq!(parse_pty_cursor("0"), Some(0));
@@ -22981,7 +23164,7 @@ mod tests {
         ];
         let types = Some(Arc::new(HashSet::from(["warning".to_string()])));
         let mut cursor = Some(1);
-        let values = log_values("chat-log", &mut cursor, lines, &types);
+        let values = log_values("chat-log", &mut cursor, lines, &types, true);
         assert_eq!(values.len(), 2);
         assert_eq!(values[0]["durable"]["seq"], 2);
         assert_eq!(values[1]["durable"]["seq"], 3);
@@ -22993,7 +23176,7 @@ mod tests {
         let lines = vec![warning_line(1, "one"), warning_line(2, "two")];
         let types = Some(Arc::new(HashSet::from(["error".to_string()])));
         let mut cursor = None;
-        let values = log_values("chat-log", &mut cursor, lines, &types);
+        let values = log_values("chat-log", &mut cursor, lines, &types, true);
         assert!(values.is_empty());
         assert_eq!(cursor, Some(2));
     }
@@ -23032,6 +23215,7 @@ mod tests {
             Some(0),
             true,
             None,
+            true,
         );
         let replayed = tokio::time::timeout(std::time::Duration::from_secs(2), values.recv())
             .await
@@ -23105,7 +23289,7 @@ mod tests {
         let types = Some(Arc::new(HashSet::from(["delta".to_string()])));
         let lines = vec![warning_line(1, "hidden"), turn_complete_line(2)];
         let mut cursor = Some(0);
-        let values = log_values("chat-log", &mut cursor, lines, &types);
+        let values = log_values("chat-log", &mut cursor, lines, &types, true);
         assert_eq!(values.len(), 1);
         assert_eq!(values[0]["type"], "turn_complete");
         assert_eq!(values[0]["durable"]["seq"], 2);
@@ -23466,6 +23650,7 @@ mod tests {
             Some(after_seq),
             false,
             None,
+            true,
         );
         let mut saw_assistant = false;
         loop {

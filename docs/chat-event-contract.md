@@ -471,7 +471,28 @@ failures map to the tagged `ServiceUnavailableError` 503
 (`session generation`). Divergences: fixed temperature 0.0, no
 tools are offered (upstream offers session tools; text result
 ignores tool calls either way), and system assembly uses agent
-preview composition rather than stored instruction state. Tier-2: interrupt
+preview composition rather than stored instruction state.
+`GET /api/experimental/session/{id}/log` (upstream
+`session.log`) streams durable values after an exclusive
+`after` sequence, then the `log.synced` marker (`seq` = replay
+target), then live appends with `follow=true`; missing sessions
+get the tagged `SessionNotFoundError` 404 before streaming.
+The canonical route applies upstream's durable filter
+(allowlist: synthetic, skill.activated, instructions.updated
+at v2, moved, shell started/ended, compaction
+started/ended/failed, execution succeeded/failed) over the
+chat-log rollout mapping (`{id, type, created, durable:
+{aggregateID, seq, version}, data}` envelope).
+Divergences: message-content lines have no upstream durable
+counterpart in Stark's mapping and are excluded rather than
+replayed as `session.message.updated` (projector-level
+remapping queued; ids are `evt_{sessionID}_{seq}`);
+`session.execution.interrupted` is excluded (Stark stores no
+interrupt reason); shell events from imported records may carry
+fallback shapes lacking required `Shell.Info` fields;
+execution events carry an extra `outcome` key; instruction
+deltas are unchecked against upstream's hash/`removed` record
+shape. Tier-2: interrupt
 (stop-tree; `resume=true` cancels only the run), agent/model switch,
 move, view watermark, `PUT` per-session environment overlay (merged
 under per-spawn shell env), compact (steers a `/compact` prompt),

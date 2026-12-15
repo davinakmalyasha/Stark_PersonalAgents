@@ -1488,14 +1488,30 @@ requires an endpoint (engine-provider match or
 `settings.apiKey`, or provider key), available ones first with
 `default` set to the first available (upstream also merges
 builtin engine catalogs from models.dev — Stark has none, so
-unconfigured servers list none). Both routes resolve location
-first (tagged `LocationNotFoundError` on bad directories).
+unconfigured servers list none). `voice.models` resolves
+location first; `voice.session` validates payload, then
+location (tagged `LocationNotFoundError` on bad directories).
 `POST /api/experimental/voice/session` validates payload
-shape, then model support (`InvalidRequestError`: unsupported
-model / transport mismatch), then answers tagged
-`ServiceUnavailableError` — Stark has no realtime engine
-clients to broker WebRTC/WebSocket sessions. Stark's local
-TTS/ASR voice surface remains under `/api/voice/*`.
+shape and model support (`InvalidRequestError`: unsupported
+model / transport mismatch), resolves access (endpoint from
+`settings.baseURL` or the provider's `base_url`, required for
+non-engine providers; provider key first, `settings.apiKey`
+fallback, unless `realtime.auth: "none"`; model `headers` sent
+on negotiation requests; missing keys answer tagged
+`ServiceUnavailableError` with the upstream message), then
+brokers the session per engine mirroring upstream
+`Realtime.connect`: OpenAI Live `POST /live/sessions` (WebRTC
+SDP answer), OpenAI Realtime ephemeral `client_secrets` or
+direct WebSocket, WebRTC multipart SDP exchange at
+`/realtime/calls`, xAI ephemeral/direct WebSocket, Gemini
+`auth_tokens` (`x-goog-api-key`) issuing constrained WebSocket
+URLs. Upstream failures are classified like upstream's
+provider-error classifier (extracted provider message; rejected
+signals — invalid-request codes, remaining 4xx, payload/context
+limits, content policy — map to tagged `InvalidRequestError`;
+auth/quota/rate-limit/server signals to tagged
+`ServiceUnavailableError`, service = provider).
+Stark's local TTS/ASR voice surface remains under `/api/voice/*`.
 
 ## Plugin routes
 

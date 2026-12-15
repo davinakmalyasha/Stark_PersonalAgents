@@ -170,6 +170,10 @@ pub struct ModelSpec {
     /// Upstream model `settings` JSON (e.g. `{textVerbosity, cache}`).
     #[serde(default)]
     pub settings: Option<Value>,
+    /// Upstream top-level model `headers` overlay (sibling of
+    /// `settings`), sent on provider requests for this model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headers: Option<Value>,
     /// Upstream model variants with optional settings.
     #[serde(default)]
     pub variants: Vec<ModelVariantSpec>,
@@ -298,6 +302,7 @@ impl ProvidersFile {
                             ],
                             package: None,
                             settings: None,
+                            headers: None,
                             variants: Vec::new(),
                             model_type: None,
                             input_modalities: Vec::new(),
@@ -317,6 +322,7 @@ impl ProvidersFile {
                             ],
                             package: None,
                             settings: None,
+                            headers: None,
                             variants: Vec::new(),
                             model_type: None,
                             input_modalities: Vec::new(),
@@ -336,6 +342,7 @@ impl ProvidersFile {
                             ],
                             package: None,
                             settings: None,
+                            headers: None,
                             variants: Vec::new(),
                             model_type: None,
                             input_modalities: Vec::new(),
@@ -352,6 +359,7 @@ impl ProvidersFile {
                             aliases: vec!["meta/muse-spark-1.3-contributor".to_string()],
                             package: None,
                             settings: None,
+                            headers: None,
                             variants: Vec::new(),
                             model_type: None,
                             input_modalities: Vec::new(),
@@ -385,6 +393,7 @@ impl ProvidersFile {
                         ],
                         package: None,
                         settings: None,
+                        headers: None,
                         variants: Vec::new(),
                         model_type: None,
                         input_modalities: Vec::new(),
@@ -411,6 +420,7 @@ impl ProvidersFile {
                         aliases: vec![],
                         package: None,
                         settings: None,
+                        headers: None,
                         variants: Vec::new(),
                         model_type: None,
                         input_modalities: Vec::new(),
@@ -437,6 +447,7 @@ impl ProvidersFile {
                         aliases: vec!["deepseek-v4.1-flash".to_string()],
                         package: None,
                         settings: None,
+                        headers: None,
                         variants: Vec::new(),
                         model_type: None,
                         input_modalities: Vec::new(),

@@ -762,7 +762,8 @@ fn voice_models(state: &ServerState) -> Vec<Value> {
                 || settings
                     .get("baseURL")
                     .and_then(Value::as_str)
-                    .is_some_and(|url| !url.is_empty());
+                    .is_some_and(|url| !url.is_empty())
+                || !provider.base_url.trim().is_empty();
             let has_credential = realtime.get("auth").and_then(Value::as_str) == Some("none")
                 || settings
                     .get("apiKey")
@@ -789,6 +790,538 @@ fn voice_models(state: &ServerState) -> Vec<Value> {
     available_custom
 }
 
+enum VoiceConnectError {
+    Invalid(String),
+    Unavailable(String),
+}
+
+fn voice_setting_str(settings: &Value, key: &str) -> Option<String> {
+    settings
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn normalize_voice_base(url: &str) -> String {
+    url.trim_end_matches('/').to_string()
+}
+
+fn voice_ws_base(url: &str) -> String {
+    let base = normalize_voice_base(url);
+    if base.len() >= 4 && base[..4].eq_ignore_ascii_case("http") {
+        format!("ws{}", &base[4..])
+    } else {
+        base
+    }
+}
+
+fn voice_engine_base(engine_provider: &str, configured: Option<&str>) -> String {
+    match configured {
+        Some(url) => normalize_voice_base(url),
+        None => match engine_provider {
+            "xai" => "https://api.x.ai/v1".to_string(),
+            "google" => "https://generativelanguage.googleapis.com/v1beta".to_string(),
+            _ => "https://api.openai.com/v1".to_string(),
+        },
+    }
+}
+
+fn voice_direct_ws(
+    route: &str,
+    url: String,
+    auth: &str,
+    api_key: Option<&str>,
+) -> Result<Value, VoiceConnectError> {
+    let token = if auth == "none" {
+        String::new()
+    } else {
+        api_key.unwrap_or_default().to_string()
+    };
+    if auth == "direct" && token.is_empty() {
+        return Err(VoiceConnectError::Invalid(format!(
+            "{route} direct auth requires an API key"
+        )));
+    }
+    let expires_at = (chrono::Utc::now().timestamp_millis() + 3_600_000) / 1000;
+    Ok(json!({
+        "type": "websocket",
+        "url": url,
+        "token": token,
+        "expiresAt": expires_at,
+    }))
+}
+
+fn realtime_ws_url(base: &str, model: &str) -> String {
+    format!(
+        "{}/realtime?model={}",
+        voice_ws_base(base),
+        urlencoding(model)
+    )
+}
+
+fn urlencoding(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'-'
+            | b'_'
+            | b'.'
+            | b'!'
+            | b'~'
+            | b'*'
+            | b'\''
+            | b'('
+            | b')' => out.push(byte as char),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// Upstream `providerErrorMessage` (`ai/src/provider-error.ts`):
+/// extracts a human message from common error body layouts in
+/// priority order; only non-whitespace strings qualify.
+fn provider_error_message(body: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(body).ok()?;
+    let non_blank = |candidate: Option<&Value>| -> Option<String> {
+        candidate
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+            .map(str::to_string)
+    };
+    let from_envelope = |envelope: &Value| -> Option<String> {
+        non_blank(envelope.get("error").and_then(|error| error.get("message")))
+    };
+    if let Some(message) = from_envelope(&value) {
+        return Some(message);
+    }
+    if let Some(first) = value.as_array().and_then(|items| items.first())
+        && let Some(message) = from_envelope(first)
+    {
+        return Some(message);
+    }
+    if let Some(message) = non_blank(value.get("error")) {
+        return Some(message);
+    }
+    for key in ["message", "Message", "detail"] {
+        if let Some(message) = non_blank(value.get(key)) {
+            return Some(message);
+        }
+    }
+    if let Some(first) = value
+        .get("errors")
+        .and_then(Value::as_array)
+        .and_then(|items| items.first())
+        && let Some(message) = non_blank(first.get("message"))
+    {
+        return Some(message);
+    }
+    None
+}
+
+/// Upstream executor `providerMessage`: extracted message, else a
+/// status fallback carrying the raw body (≤2000 chars) or, for
+/// HTML/empty bodies, the request target.
+fn provider_failure_message(status: u16, method: &str, url: &str, body: &str) -> String {
+    let fallback = format!("Provider request failed with HTTP {status}");
+    let text = body.trim();
+    if let Some(message) = provider_error_message(text) {
+        return message;
+    }
+    let lower = text.to_lowercase();
+    if text.is_empty() || lower.starts_with("<!doctype") || lower.starts_with("<html") {
+        let target = url.split(['?', '#']).next().unwrap_or(url).to_string();
+        return format!("{fallback} ({method} {target})");
+    }
+    if text.len() > 2000 {
+        format!(
+            "{fallback}: {}…",
+            text.chars().take(2000).collect::<String>()
+        )
+    } else {
+        format!("{fallback}: {text}")
+    }
+}
+
+fn aws_error_type(value: &Value) -> Vec<String> {
+    match value.as_str() {
+        Some(text) => {
+            let without_suffix = text.split(':').next().unwrap_or(text);
+            let without_namespace = match without_suffix.rsplit_once('#') {
+                Some((_, shape)) => shape,
+                None => without_suffix,
+            };
+            vec![without_namespace.to_string()]
+        }
+        None => Vec::new(),
+    }
+}
+
+/// Upstream `providerCodes`: code fields across the known error
+/// envelopes, lowercased.
+fn provider_codes(raw: &str, message: &str) -> Vec<String> {
+    let mut codes: Vec<String> = Vec::new();
+    let push = |codes: &mut Vec<String>, value: Option<&Value>| {
+        if let Some(text) = value.and_then(Value::as_str) {
+            codes.push(text.to_lowercase());
+        }
+    };
+    if let Ok(value) = serde_json::from_str::<Value>(raw) {
+        let root = match &value {
+            Value::Array(items) => items.first().cloned().unwrap_or(Value::Null),
+            other => other.clone(),
+        };
+        let error = root.get("error");
+        push(&mut codes, root.get("code"));
+        codes.extend(
+            aws_error_type(root.get("__type").unwrap_or(&Value::Null))
+                .into_iter()
+                .map(|c| c.to_lowercase()),
+        );
+        if let Some(code) = root.get("code") {
+            codes.extend(aws_error_type(code).into_iter().map(|c| c.to_lowercase()));
+        }
+        push(&mut codes, root.get("error_type"));
+        if let Some(error) = error {
+            push(&mut codes, error.get("code"));
+            push(&mut codes, error.get("type"));
+            push(&mut codes, error.get("status"));
+            push(&mut codes, error.get("error_type"));
+            if let Some(details) = error.get("details").and_then(Value::as_array) {
+                for detail in details {
+                    push(&mut codes, detail.get("reason"));
+                }
+            }
+            if let Some(inner) = error.get("innererror") {
+                push(&mut codes, inner.get("code"));
+            }
+            if let Some(metadata) = error.get("metadata") {
+                push(&mut codes, metadata.get("error_type"));
+            }
+        }
+        if let Some(response_error) = root.get("response").and_then(|r| r.get("error")) {
+            push(&mut codes, response_error.get("code"));
+        }
+        if let Some(response) = root.get("response") {
+            push(&mut codes, response.get("error_type"));
+        }
+        if let Some(exception) = root.get("exception") {
+            push(&mut codes, exception.get("type"));
+        }
+    }
+    // Gateway code label: `prefix: [code] message`.
+    if let Some((_, rest)) = message.split_once(": [")
+        && let Some((label, _)) = rest.split_once(']')
+    {
+        codes.push(label.to_lowercase());
+    }
+    codes
+}
+
+fn voice_text_matches(patterns: &[&str], text: &str) -> bool {
+    patterns.iter().any(|pattern| {
+        regex::Regex::new(&format!("(?i){pattern}")).is_ok_and(|re| re.is_match(text))
+    })
+}
+
+const CONTEXT_OVERFLOW_PATTERNS: &[&str] = &[
+    "prompt is too long",
+    "input is too long for (?:the )?(?:requested|selected) model",
+    "too large for the model'?s configured input limit",
+    "input tokens exceeds? the model'?s? context limit",
+    "exceeded this model context window limit",
+    "exceeds the context window",
+    "exceeds (?:the )?(?:model'?s )?maximum context length(?: of [\\d,]+ tokens?|\\s*\\([\\d,]+\\))",
+    "input token count.*exceeds the maximum",
+    "number of input tokens exceeds maximum length",
+    "tokens in request more than max tokens allowed",
+    "maximum prompt length is \\d+",
+    "reduce the length of the messages",
+    "requested input length \\d+ exceeds maximum input length",
+    "maximum context length is \\d+ tokens",
+    "exceeds (?:the )?maximum allowed input length of [\\d,]+ tokens?",
+    "input(?: \\(\\d+ tokens\\))? is longer than the model'?s context length",
+    "exceeds the limit of \\d+",
+    "exceeds the available context size",
+    "greater than the context length",
+    "`inputs` tokens \\+ `max_new_tokens` must be <= \\d+",
+    "context window exceeds limit",
+    "context window exceeded",
+    "exceeded model token limit",
+    "context[_ ]length[_ ]exceeded",
+    "context length is only \\d+ tokens",
+    "input length.*exceeds.*context length",
+    "prompt (?:too long|exceeds max length|超长)",
+    "too large for model with \\d+ maximum context length",
+    "prompt has [\\d,]+ tokens?, but the configured context size is [\\d,]+ tokens?",
+    "model_context_window_exceeded",
+    "range of input length should be",
+    "too many tokens",
+    "token limit exceeded",
+];
+
+const CONTEXT_OVERFLOW_EXCLUSIONS: &[&str] = &[
+    "^(throttling error|service unavailable):",
+    "rate limit",
+    "too many requests",
+    "\\brequest size exceeds the limit of\\b",
+    "\\brequest bodies must be at most\\b",
+    "max[_ ]tokens must be less than",
+    "too many tokens(?: per day)?, please wait",
+];
+
+const PAYLOAD_PATTERNS: &[&str] = &[
+    "request entity too large",
+    "payload too large",
+    "request too large",
+    "\\bdecoded body exceeds \\d+ bytes\\b",
+    "\\brequest bodies must be at most \\d+(?:\\.\\d+)?\\s*(?:b|bytes|kb|kib|mb|mib|gb|gib)\\b",
+    "\\bmessage size \\(\\d+ bytes\\) exceeds [\\d.]+\\s*mb limit\\b",
+    "\\brequest body(?: is)? too large\\b",
+    "\\brequest size exceeds the limit of\\b",
+    "\\bexceeds the body size limit\\b",
+    "\\brequest exceeds the maximum (?:size|number of bytes)\\b",
+    "\\buse a smaller request size\\b",
+];
+
+const MEDIA_LIMIT_PATTERNS: &[&str] = &[
+    "\\btoo many (?:images?|pdfs?|videos?|audios?|media files?)\\b(?!\\s*(?:pages?|tokens?|pixels?|px|bytes?))",
+    "\\btoo much media\\b",
+    "\\b(?:image|pdf|video|audio) count exceeds (?:the )?(?:max(?:imum)?|limit)\\b",
+    "\\brequest contains \\d+ (?:images?|pdfs?|videos?|audios?),?\\s*exceeding (?:the )?(?:max(?:imum)?|limit)\\b",
+    "\\b(?:total )?number of (?:the )?(?:input )?(?:images?|pdfs?|videos?|audios?)\\b(?!\\s*(?:pages?|tokens?|pixels?|px|bytes?)).{0,20}\\bexceeds?\\b.{0,25}\\b(?:max(?:imum)?|limit)\\b",
+    "\\bexceed(?:s|ed|ing) (?:the )?max(?:imum)? (?:allowed )?(?:number|count) of (?:images?|pdfs?|videos?|audios?)\\b(?!\\s*(?:pages?|tokens?|pixels?|px|bytes?))",
+    "\\bat most \\d+ (?:new )?(?:image|pdf|video|audio)(?:s|\\(s\\))?\\b(?!\\s*(?:pixels?|px|mb|mib|kb|kib|gb|gib|bytes?|pages?|tokens?))",
+    "\\b(?:images?|pdfs?|videos?|audios?) exceed(?:s|ed)? the api limit\\b",
+    "\\ba request may include (?:one|\\d+) (?:images?|pdfs?|videos?|audios?)\\b",
+];
+
+const CONTENT_POLICY_TEXT: &str = "violating our usage policy|blocked by content filtering policy|content[-_\\s]?policy|rejected (?:as a result of our|by the) safety system|detected potentially unsafe or sensitive content|rejected in accordance with our terms of use|contains sensitive content";
+// Upstream's lookbehind exclusions (token_/rate_ prefixes) are
+// dropped: at the voice layer quota and rate-limit both classify
+// non-rejected, so the distinction is unobservable here.
+const QUOTA_TEXT: &str = "insufficient[-_\\s]?(?:quota|balance)|quota[-_\\s]?exceeded|budget exceeded|usage limit|limit exhausted|package has expired|plan does not yet include";
+const RATE_LIMIT_TEXT: &str =
+    "rate increased too quickly|rate[-_\\s]?limit|too[_\\s]?many[_\\s]?requests";
+const AUTH_TEXT: &str = "incorrect api key provided";
+const THINKING_SIGNATURE_TEXT: &str = "invalid \\W?signature\\W? in \\W?thinking\\W? block";
+const SERVER_ERROR_TEXT: &str = "\\b(?:try again|(?:please |you can )?retry (?:the |this |your )?request|try (?:the |this |your )?request again|(?:currently |temporarily )?at capacity|overloaded|temporarily unavailable|service[-_\\s]?unavailable|(?:server|internal)[-_\\s]?error|server (?:is )?busy|provider returned (?:an )?error|resource[-_\\s]?exhausted|upstream (?:connect|connection|request)|request buffer limit while retrying upstream)\\b";
+
+/// Upstream `classifyProviderFailure` reduced to the voice
+/// layer's question: does this failure classify into a REJECTED
+/// reason (InvalidRequest/ContextOverflow/PayloadTooLarge/
+/// MediaLimit/InvalidReasoning/Unsupported-family) or not?
+fn voice_failure_rejected(status: Option<u16>, message: &str, raw: &str) -> bool {
+    let codes = provider_codes(raw, message);
+    let has = |set: &[&str]| codes.iter().any(|code| set.contains(&code.as_str()));
+    let text = format!("{message}\n{raw}");
+    let client_scoped = status.is_none_or(|s| (400..500).contains(&s));
+    let throttling = codes.iter().any(|code| code == "throttlingexception");
+    let media_status = status.is_none_or(|s| s == 400 || s == 413 || s == 422);
+    if media_status
+        && !throttling
+        && (has(&[
+            "too_many_images",
+            "too_many_videos",
+            "too_many_pdfs",
+            "too_many_audios",
+        ]) || voice_text_matches(MEDIA_LIMIT_PATTERNS, &text))
+    {
+        return true;
+    }
+    if status != Some(429)
+        && !throttling
+        && (has(&["request_too_large", "user_request_timeout"])
+            || voice_text_matches(PAYLOAD_PATTERNS, &text))
+    {
+        return true;
+    }
+    let overflow_text = !voice_text_matches(CONTEXT_OVERFLOW_EXCLUSIONS, &text)
+        && (voice_text_matches(CONTEXT_OVERFLOW_PATTERNS, &text)
+            || regex::Regex::new(r"(?i)^4(?:00|13)\s*(status code)?\s*\(no body\)")
+                .is_ok_and(|re| re.is_match(message.trim())));
+    if client_scoped
+        && (has(&["context_length_exceeded", "model_context_window_exceeded"])
+            || (status != Some(429) && !throttling && overflow_text))
+    {
+        return true;
+    }
+    if status == Some(413) {
+        return true;
+    }
+    if client_scoped
+        && status != Some(429)
+        && voice_text_matches(&[THINKING_SIGNATURE_TEXT], message)
+    {
+        return true;
+    }
+    const CONTENT_POLICY_CODES: &[&str] = &[
+        "content_filter",
+        "content_moderation",
+        "responsibleaipolicyviolation",
+        "content_policy_violation",
+        "image_content_policy_violation",
+        "cyber_policy",
+        "refusal",
+        "datainspectionfailed",
+        "moderation_blocked",
+        "imagine:content-moderated",
+        "safety",
+        "prohibited_content",
+        "blocklist",
+        "image_safety",
+        "content_blocked",
+        "sensitive_words_detected",
+    ];
+    if has(CONTENT_POLICY_CODES)
+        || (client_scoped && voice_text_matches(&[CONTENT_POLICY_TEXT], message))
+    {
+        return true;
+    }
+    const QUOTA_CODES: &[&str] = &[
+        "insufficient_quota",
+        "usage_not_included",
+        "billing_error",
+        "gousagelimiterror",
+        "budgetlimiterror",
+        "freeusagelimiterror",
+        "freelimitgoactiveerror",
+        "creditlimitexceeded",
+    ];
+    if status == Some(402)
+        || has(QUOTA_CODES)
+        || (status == Some(429) && voice_text_matches(&[QUOTA_TEXT], &text))
+    {
+        return false;
+    }
+    const AUTH_CODES: &[&str] = &[
+        "authentication_error",
+        "permission_error",
+        "permission_denied",
+        "api_key_invalid",
+    ];
+    if matches!(status, Some(401 | 403))
+        || has(AUTH_CODES)
+        || (status == Some(400) && voice_text_matches(&[AUTH_TEXT], &text))
+    {
+        return false;
+    }
+    if status == Some(429)
+        || codes.iter().any(|code| {
+            code.contains("rate_limit")
+                || code == "too_many_requests"
+                || code == "throttlingexception"
+        })
+        || voice_text_matches(&[RATE_LIMIT_TEXT], &text)
+    {
+        return false;
+    }
+    const SERVER_CODES: &[&str] = &[
+        "api_error",
+        "internal_error",
+        "internalserverexception",
+        "modelstreamerrorexception",
+        "overloaded_error",
+        "server_error",
+        "server_is_overloaded",
+        "slow_down",
+        "serviceunavailableexception",
+    ];
+    if matches!(status, Some(408 | 409)) || status.is_some_and(|s| s >= 500) {
+        return false;
+    }
+    const INVALID_REQUEST_CODES: &[&str] = &[
+        "model_not_found",
+        "invalid_prompt",
+        "invalid_request",
+        "invalid_request_error",
+        "validationexception",
+    ];
+    let below_400 = status.is_none_or(|s| s < 400);
+    if below_400
+        && ((!has(INVALID_REQUEST_CODES) && voice_text_matches(&[SERVER_ERROR_TEXT], &text))
+            || codes.iter().any(|code| {
+                SERVER_CODES.contains(&code.as_str())
+                    || code.contains("exhausted")
+                    || code.contains("unavailable")
+            }))
+    {
+        return false;
+    }
+    if has(INVALID_REQUEST_CODES) {
+        return true;
+    }
+    status.is_some_and(|s| (400..500).contains(&s))
+}
+
+async fn voice_post(
+    client: &reqwest::Client,
+    url: &str,
+    api_key: Option<&str>,
+    auth_header: Option<&str>,
+    extra_headers: &Value,
+    body: reqwest::Body,
+    content_type: &str,
+) -> Result<String, VoiceConnectError> {
+    let mut request = client.post(url).header("content-type", content_type);
+    if let Some(headers) = extra_headers.as_object() {
+        for (key, value) in headers {
+            if let Some(value) = value.as_str() {
+                request = request.header(key.as_str(), value);
+            }
+        }
+    }
+    if let Some(key) = api_key.filter(|key| !key.is_empty()) {
+        request = match auth_header {
+            Some(header) => request.header(header, key),
+            None => request.bearer_auth(key),
+        };
+    }
+    let response = request
+        .body(body)
+        .send()
+        .await
+        .map_err(|error| VoiceConnectError::Unavailable(error.to_string()))?;
+    let status = response.status();
+    let text = response
+        .text()
+        .await
+        .map_err(|error| VoiceConnectError::Unavailable(error.to_string()))?;
+    if status.is_success() {
+        Ok(text)
+    } else {
+        let message = provider_failure_message(status.as_u16(), "POST", url, &text);
+        if voice_failure_rejected(Some(status.as_u16()), &message, &text) {
+            Err(VoiceConnectError::Invalid(message))
+        } else {
+            Err(VoiceConnectError::Unavailable(message))
+        }
+    }
+}
+
+fn voice_parse_json(text: &str, route: &str) -> Result<Value, VoiceConnectError> {
+    serde_json::from_str(text).map_err(|_| {
+        VoiceConnectError::Unavailable(format!("{route} returned an invalid response"))
+    })
+}
+
+fn voice_multipart_body(sdp: &str, session_json: &str) -> (String, Vec<u8>) {
+    let boundary = format!("----starkvoice{}", uuid::Uuid::new_v4().simple());
+    let body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"sdp\"\r\n\r\n{sdp}\r\n\
+         --{boundary}\r\nContent-Disposition: form-data; name=\"session\"\r\n\r\n{session_json}\r\n\
+         --{boundary}--\r\n"
+    );
+    (
+        format!("multipart/form-data; boundary={boundary}"),
+        body.into_bytes(),
+    )
+}
+
 /// `GET /api/experimental/voice/models` (upstream `voice.models`).
 pub(crate) async fn voice_models_handler(
     State(state): State<ServerState>,
@@ -811,8 +1344,9 @@ pub(crate) async fn voice_models_handler(
 
 /// `POST /api/experimental/voice/session` (upstream
 /// `voice.session`): validates against the offered models, then
-/// fails unavailable — Stark has no realtime engine clients to
-/// broker a WebRTC/WebSocket session with.
+/// brokers a realtime session with the engine's provider
+/// (ephemeral-token, direct-WebSocket, WebRTC SDP exchange, or
+/// Gemini auth-token flows mirroring upstream `Realtime.connect`).
 pub(crate) async fn voice_session_handler(
     State(state): State<ServerState>,
     Query(query): Query<std::collections::HashMap<String, String>>,
@@ -834,6 +1368,16 @@ pub(crate) async fn voice_session_handler(
     }
     if transport_type == "webrtc" && transport.get("sdp").and_then(Value::as_str).is_none() {
         return bad_request("sdp is required for webrtc transport".to_string()).into_response();
+    }
+    if let Some(dcid) = transport.get("dcid")
+        && !dcid.is_number()
+    {
+        return bad_request("dcid must be a number".to_string()).into_response();
+    }
+    if let Some(session) = request.get("session")
+        && !session.is_object()
+    {
+        return bad_request("session must be an object".to_string()).into_response();
     }
     if let Err(response) = plugin_location(&state, &query) {
         return *response;
@@ -871,11 +1415,369 @@ pub(crate) async fn voice_session_handler(
             None,
         );
     }
-    let provider = offer["provider"].as_str().unwrap_or_default();
-    service_unavailable(
-        "Voice realtime sessions are not supported by this server".to_string(),
-        provider,
+    let provider = offer["provider"].as_str().unwrap_or_default().to_string();
+    let engine = offer["engine"].as_str().unwrap_or_default().to_string();
+    let (engine_provider, _) = voice_engine(&engine).unwrap_or_default();
+    let Some((settings, upstream_model, realtime)) = voice_offer_details(&state, &provider, model)
+    else {
+        return service_unavailable(
+            format!("Voice model {model} is no longer configured"),
+            &provider,
+        );
+    };
+    let auth = realtime
+        .get("auth")
+        .and_then(Value::as_str)
+        .filter(|auth| matches!(*auth, "ephemeral" | "none" | "direct"))
+        .unwrap_or("ephemeral")
+        .to_string();
+    let configured_base =
+        voice_setting_str(&settings, "baseURL").or_else(|| provider_base_url(&state, &provider));
+    if provider != engine_provider && configured_base.is_none() {
+        return service_unavailable(
+            format!("Voice model {model} requires settings.baseURL on provider {provider}."),
+            &provider,
+        );
+    }
+    // Upstream resolveAccess: configured connection credential
+    // first, model settings.apiKey only as fallback.
+    let api_key: Option<String> = if auth == "none" {
+        None
+    } else {
+        let resolved = state.config.resolve_key(&provider);
+        (!resolved.is_empty())
+            .then_some(resolved)
+            .or_else(|| voice_setting_str(&settings, "apiKey"))
+    };
+    if auth != "none" && api_key.is_none() {
+        return service_unavailable(
+            format!(
+                "Voice needs an API key on the server for provider {provider} (or realtime.auth: \"none\" for keyless local endpoints)."
+            ),
+            &provider,
+        );
+    }
+    let headers = spec_headers(&state, &provider, model)
+        .or_else(|| settings.get("headers").cloned())
+        .unwrap_or_else(|| json!({}));
+    let base_url = voice_engine_base(engine_provider, configured_base.as_deref());
+    let session = request.get("session").cloned().unwrap_or_else(|| json!({}));
+    let sdp = transport
+        .get("sdp")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let transport_value = match voice_connect(voice_connect_input(
+        &engine,
+        &upstream_model,
+        api_key.as_deref(),
+        &base_url,
+        &headers,
+        auth.as_str(),
+        &session,
+        &transport_value(&request),
+        &sdp,
+    ))
+    .await
+    {
+        Ok(value) => value,
+        Err(VoiceConnectError::Invalid(message)) => return invalid_request(message, None),
+        Err(VoiceConnectError::Unavailable(message)) => {
+            return service_unavailable(message, &provider);
+        }
+    };
+    Json(json!({"data": {"transport": transport_value}})).into_response()
+}
+
+struct VoiceConnectInput {
+    engine: String,
+    upstream_model: String,
+    api_key: Option<String>,
+    base_url: String,
+    headers: Value,
+    auth: String,
+    session: Value,
+    transport: Value,
+    sdp: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn voice_connect_input(
+    engine: &str,
+    upstream_model: &str,
+    api_key: Option<&str>,
+    base_url: &str,
+    headers: &Value,
+    auth: &str,
+    session: &Value,
+    transport: &Value,
+    sdp: &str,
+) -> VoiceConnectInput {
+    VoiceConnectInput {
+        engine: engine.to_string(),
+        upstream_model: upstream_model.to_string(),
+        api_key: api_key.map(str::to_string),
+        base_url: base_url.to_string(),
+        headers: headers.clone(),
+        auth: auth.to_string(),
+        session: session.clone(),
+        transport: transport.clone(),
+        sdp: sdp.to_string(),
+    }
+}
+
+fn transport_value(request: &Value) -> Value {
+    request
+        .get("transport")
+        .cloned()
+        .unwrap_or_else(|| json!({}))
+}
+
+fn provider_base_url(state: &ServerState, provider_id: &str) -> Option<String> {
+    let file = state.config.providers();
+    file.providers.get(provider_id).and_then(|provider| {
+        (!provider.base_url.trim().is_empty()).then_some(provider.base_url.clone())
+    })
+}
+
+fn spec_headers(state: &ServerState, provider_id: &str, offered_model: &str) -> Option<Value> {
+    let model_key = offered_model
+        .split_once('/')
+        .map(|(_, rest)| rest)
+        .unwrap_or(offered_model);
+    let file = state.config.providers();
+    file.providers
+        .get(provider_id)?
+        .models
+        .get(model_key)?
+        .headers
+        .clone()
+}
+
+/// Resolves (settings, upstream model id, realtime config) for an
+/// offered voice model (`provider/modelKey`).
+fn voice_offer_details(
+    state: &ServerState,
+    provider_id: &str,
+    offered_model: &str,
+) -> Option<(Value, String, Value)> {
+    let model_key = offered_model
+        .split_once('/')
+        .map(|(_, rest)| rest)
+        .unwrap_or(offered_model);
+    let file = state.config.providers();
+    let provider = file.providers.get(provider_id)?;
+    let spec = provider.models.get(model_key)?;
+    let settings = spec.settings.clone().unwrap_or_else(|| json!({}));
+    let realtime = settings
+        .get("realtime")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let upstream_model = if spec.id.is_empty() {
+        model_key.to_string()
+    } else {
+        spec.id.clone()
+    };
+    Some((settings, upstream_model, realtime))
+}
+
+/// Upstream `Realtime.connect` (`packages/ai/src/experimental/
+/// realtime.ts`): brokers a session with the engine's provider.
+async fn voice_connect(input: VoiceConnectInput) -> Result<Value, VoiceConnectError> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(300))
+        .build()
+        .map_err(|error| VoiceConnectError::Unavailable(error.to_string()))?;
+    let mut session_with_model = input.session.clone();
+    if let Some(object) = session_with_model.as_object_mut() {
+        object.insert("model".to_string(), json!(input.upstream_model.clone()));
+    }
+    match input.engine.as_str() {
+        "openai-live" => {
+            let body = json!({"session": session_with_model, "transport": input.transport});
+            let text = voice_post(
+                &client,
+                &format!("{}/live/sessions", input.base_url),
+                input.api_key.as_deref(),
+                None,
+                &input.headers,
+                reqwest::Body::from(serde_json::to_string(&body).unwrap_or_default()),
+                "application/json",
+            )
+            .await?;
+            let data = voice_parse_json(&text, "openai-live")?;
+            let sdp = data["transport"]["sdp"]
+                .as_str()
+                .ok_or_else(|| {
+                    VoiceConnectError::Unavailable(
+                        "openai-live returned an invalid response".to_string(),
+                    )
+                })?
+                .to_string();
+            Ok(json!({"type": "webrtc", "sdp": sdp}))
+        }
+        "openai-realtime" => {
+            if input.transport["type"] == "websocket" {
+                if input.auth != "ephemeral" {
+                    return voice_direct_ws(
+                        "openai-realtime",
+                        realtime_ws_url(&input.base_url, &input.upstream_model),
+                        &input.auth,
+                        input.api_key.as_deref(),
+                    );
+                }
+                return voice_client_secret(
+                    &client,
+                    "openai-realtime",
+                    &input.base_url,
+                    &input.upstream_model,
+                    input.api_key.as_deref(),
+                    &input.headers,
+                    json!({
+                        "expires_after": {"anchor": "created_at", "seconds": 60},
+                        "session": session_with_model,
+                    }),
+                )
+                .await;
+            }
+            let session_json = serde_json::to_string(&session_with_model).unwrap_or_default();
+            let (content_type, body) = voice_multipart_body(&input.sdp, &session_json);
+            let query = match input.transport.get("dcid") {
+                Some(dcid @ Value::Number(_)) => format!("?dcid={dcid}"),
+                _ => String::new(),
+            };
+            let sdp = voice_post(
+                &client,
+                &format!("{}/realtime/calls{query}", input.base_url),
+                input.api_key.as_deref(),
+                None,
+                &input.headers,
+                reqwest::Body::from(body),
+                &content_type,
+            )
+            .await?;
+            Ok(json!({"type": "webrtc", "sdp": sdp}))
+        }
+        "xai-realtime" => {
+            if input.auth != "ephemeral" {
+                return voice_direct_ws(
+                    "xai-realtime",
+                    realtime_ws_url(&input.base_url, &input.upstream_model),
+                    &input.auth,
+                    input.api_key.as_deref(),
+                );
+            }
+            voice_client_secret(
+                &client,
+                "xai-realtime",
+                &input.base_url,
+                &input.upstream_model,
+                input.api_key.as_deref(),
+                &input.headers,
+                json!({"expires_after": {"seconds": 60}}),
+            )
+            .await
+        }
+        "gemini-live" => {
+            let ws_full = voice_ws_base(&input.base_url);
+            let ws_base = ws_full
+                .strip_suffix("/v1beta")
+                .or_else(|| ws_full.strip_suffix("/v1alpha"))
+                .unwrap_or(&ws_full)
+                .to_string();
+            if input.auth != "ephemeral" {
+                return voice_direct_ws(
+                    "gemini-live",
+                    format!(
+                        "{ws_base}/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+                    ),
+                    &input.auth,
+                    input.api_key.as_deref(),
+                );
+            }
+            let now = chrono::Utc::now();
+            let expires_at_ms = now.timestamp_millis() + 60_000;
+            let setup = {
+                let mut setup = input.session.clone();
+                if let Some(object) = setup.as_object_mut() {
+                    let model = format!("models/{}", input.upstream_model);
+                    object.insert("model".to_string(), json!(model));
+                }
+                setup
+            };
+            let body = json!({
+                "uses": 1,
+                "expireTime": (now + chrono::Duration::minutes(30)).format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
+                "newSessionExpireTime": (now + chrono::Duration::seconds(60)).format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
+                "bidiGenerateContentSetup": setup,
+            });
+            let text = voice_post(
+                &client,
+                &format!("{}/auth_tokens", input.base_url),
+                input.api_key.as_deref(),
+                Some("x-goog-api-key"),
+                &input.headers,
+                reqwest::Body::from(serde_json::to_string(&body).unwrap_or_default()),
+                "application/json",
+            )
+            .await?;
+            let data = voice_parse_json(&text, "gemini-live")?;
+            let token = data["name"].as_str().ok_or_else(|| {
+                VoiceConnectError::Unavailable(
+                    "gemini-live returned an invalid response".to_string(),
+                )
+            })?;
+            Ok(json!({
+                "type": "websocket",
+                "url": format!("{ws_base}/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained"),
+                "token": token,
+                "expiresAt": expires_at_ms / 1000,
+            }))
+        }
+        _ => Err(VoiceConnectError::Invalid(format!(
+            "Unsupported voice engine: {}",
+            input.engine
+        ))),
+    }
+}
+
+async fn voice_client_secret(
+    client: &reqwest::Client,
+    route: &str,
+    base_url: &str,
+    model: &str,
+    api_key: Option<&str>,
+    headers: &Value,
+    body: Value,
+) -> Result<Value, VoiceConnectError> {
+    let text = voice_post(
+        client,
+        &format!("{base_url}/realtime/client_secrets"),
+        api_key,
+        None,
+        headers,
+        reqwest::Body::from(serde_json::to_string(&body).unwrap_or_default()),
+        "application/json",
     )
+    .await?;
+    let data = voice_parse_json(&text, route)?;
+    let token = data["value"].as_str().ok_or_else(|| {
+        VoiceConnectError::Unavailable(format!("{route} returned an invalid response"))
+    })?;
+    let expires_at = data["expires_at"].as_f64().ok_or_else(|| {
+        VoiceConnectError::Unavailable(format!("{route} returned an invalid response"))
+    })?;
+    let expires_at = if expires_at.fract() == 0.0 {
+        json!(expires_at as i64)
+    } else {
+        json!(expires_at)
+    };
+    Ok(json!({
+        "type": "websocket",
+        "url": realtime_ws_url(base_url, model),
+        "token": token,
+        "expiresAt": expires_at,
+    }))
 }
 
 fn permission_not_found(request_id: &str) -> Response {

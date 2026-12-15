@@ -23293,8 +23293,10 @@ mod tests {
             "opencode/mock only supports websocket transport"
         );
 
-        // Matching transport -> tagged ServiceUnavailableError (no engine).
-        let unavailable = permissions::voice_session_handler(
+        // Matching transport with auth "none" -> direct WebSocket
+        // transport (no key, no upstream call; upstream
+        // `directWebSocket`).
+        let direct = permissions::voice_session_handler(
             State(state.clone()),
             Query(Default::default()),
             Json(json!({
@@ -23303,13 +23305,16 @@ mod tests {
             })),
         )
         .await;
-        assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
-        let body = axum::body::to_bytes(unavailable.into_body(), 1024 * 1024)
+        assert_eq!(direct.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(direct.into_body(), 1024 * 1024)
             .await
             .unwrap();
         let value: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(value["_tag"], "ServiceUnavailableError");
-        assert_eq!(value["service"], "opencode");
+        let transport = &value["data"]["transport"];
+        assert_eq!(transport["type"], "websocket", "{value}");
+        assert_eq!(transport["url"], "ws://127.0.0.1:9/realtime?model=mock");
+        assert_eq!(transport["token"], "");
+        assert!(transport["expiresAt"].as_i64().unwrap() > 0);
     }
 
     #[tokio::test]
@@ -23750,6 +23755,459 @@ mod tests {
             "{}",
             outcome.content
         );
+    }
+
+    /// Minimal HTTP/1.1 mock upstream: records each request and
+    /// answers from a queued list of (status, body) responses.
+    async fn spawn_mock_upstream(
+        responses: Vec<(u16, String)>,
+    ) -> (
+        String,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let captured: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let captured_clone = captured.clone();
+        let queue: Arc<std::sync::Mutex<std::collections::VecDeque<(u16, String)>>> =
+            Arc::new(std::sync::Mutex::new(responses.into()));
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let queue = queue.clone();
+                let captured = captured_clone.clone();
+                tokio::spawn(async move {
+                    let mut buf: Vec<u8> = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let header_end = loop {
+                        match socket.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(read) => {
+                                buf.extend_from_slice(&chunk[..read]);
+                                if let Some(position) =
+                                    buf.windows(4).position(|window| window == b"\r\n\r\n")
+                                {
+                                    break position + 4;
+                                }
+                            }
+                        }
+                    };
+                    let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let content_length: usize = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_length {
+                        match socket.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(read) => buf.extend_from_slice(&chunk[..read]),
+                        }
+                    }
+                    captured
+                        .lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&buf).to_string());
+                    let (status, body) = queue
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .unwrap_or((500, "no mock response queued".to_string()));
+                    let reason = match status {
+                        200 => "OK",
+                        400 => "Bad Request",
+                        _ => "Error",
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://{address}"), captured, handle)
+    }
+
+    async fn voice_test_state(dir: &std::path::Path, mock_base: &str) -> ServerState {
+        let state = group_test_state(dir, "http://127.0.0.1:1".to_string()).await;
+        let config_dir = dir.join(".deep_agents").join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let config = json!({
+            "version": 1,
+            "active": "opencode",
+            "providers": {
+                "opencode": {
+                    "label": "Mock", "base_url": "http://127.0.0.1:1",
+                    "key_env": "STARK_TEST_MOCK_KEY", "default_model": "mock",
+                    "models": {"mock": {"id": "mock", "label": "Mock"}}
+                },
+                "openai": {
+                    "label": "OpenAI", "key_env": "STARK_TEST_OPENAI_VOICE_KEY",
+                    "default_model": "gpt-realtime",
+                    "models": {
+                        "gpt-realtime": {"id": "gpt-realtime", "settings": {"baseURL": mock_base, "apiKey": "sk-test-openai", "realtime": {"protocol": "openai-realtime"}}},
+                        "gpt-live": {"id": "gpt-live", "settings": {"baseURL": mock_base, "apiKey": "sk-test-openai", "realtime": {"protocol": "openai-live"}}},
+                        "no-key": {"id": "no-key", "settings": {"baseURL": mock_base, "realtime": {"protocol": "openai-realtime"}}}
+                    }
+                },
+                "xai": {
+                    "label": "xAI", "key_env": "STARK_TEST_XAI_VOICE_KEY",
+                    "models": {
+                        "voice-xai": {"id": "voice-xai", "settings": {"baseURL": mock_base, "apiKey": "sk-test-xai", "realtime": {"protocol": "xai-realtime"}}}
+                    }
+                },
+                "google": {
+                    "label": "Google", "key_env": "STARK_TEST_GOOGLE_VOICE_KEY",
+                    "models": {
+                        "gemini-live-2": {"id": "gemini-live-2", "settings": {"baseURL": mock_base, "apiKey": "AIza-test", "realtime": {"protocol": "gemini-live"}}}
+                    }
+                }
+            },
+            "matrix": {
+                "opencode": {
+                    "orchestrator": {"model": "mock", "thinking": "none"},
+                    "workspace": {"model": "mock", "thinking": "none"},
+                    "specialist": {"model": "mock", "thinking": "none"}
+                }
+            }
+        });
+        std::fs::write(
+            config_dir.join("providers.json"),
+            serde_json::to_string_pretty(&config).unwrap(),
+        )
+        .unwrap();
+        state
+    }
+
+    #[tokio::test]
+    async fn voice_session_brokers_realtime_engines() {
+        // OpenAI Realtime over WebSocket: ephemeral client secret.
+        let (mock, captured, handle) = spawn_mock_upstream(vec![(
+            200,
+            "{\"value\":\"tok-1\",\"expires_at\":1700000000}".to_string(),
+        )])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = voice_test_state(dir.path(), &mock).await;
+        let response = permissions::voice_session_handler(
+            State(state.clone()),
+            Query(Default::default()),
+            Json(json!({"model": "openai/gpt-realtime", "transport": {"type": "websocket"}})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let transport = &value["data"]["transport"];
+        assert_eq!(transport["type"], "websocket", "{value}");
+        assert_eq!(transport["token"], "tok-1");
+        assert_eq!(transport["expiresAt"], 1700000000);
+        assert!(
+            transport["url"]
+                .as_str()
+                .unwrap()
+                .ends_with("/realtime?model=gpt-realtime"),
+            "{transport}"
+        );
+        let requests = captured.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        let request = &requests[0];
+        assert!(
+            request.starts_with("POST /realtime/client_secrets"),
+            "{request}"
+        );
+        assert!(
+            request
+                .to_lowercase()
+                .contains("authorization: bearer sk-test-openai"),
+            "{request}"
+        );
+        let payload: Value =
+            serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(payload["expires_after"]["anchor"], "created_at");
+        assert_eq!(payload["expires_after"]["seconds"], 60);
+        assert_eq!(payload["session"]["model"], "gpt-realtime");
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn voice_session_webrtc_and_engine_variants() {
+        // OpenAI Realtime WebRTC: multipart SDP exchange.
+        let (mock, captured, handle) =
+            spawn_mock_upstream(vec![(200, "v=0 answer-sdp".to_string())]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = voice_test_state(dir.path(), &mock).await;
+        let response = permissions::voice_session_handler(
+            State(state.clone()),
+            Query(Default::default()),
+            Json(json!({"model": "openai/gpt-realtime", "transport": {"type": "webrtc", "sdp": "v=0 offer-sdp", "dcid": 7}})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["data"]["transport"]["type"], "webrtc");
+        assert_eq!(value["data"]["transport"]["sdp"], "v=0 answer-sdp");
+        let requests = captured.lock().unwrap().clone();
+        assert!(
+            requests[0].starts_with("POST /realtime/calls?dcid=7"),
+            "{}",
+            requests[0]
+        );
+        assert!(
+            requests[0].contains("multipart/form-data"),
+            "{}",
+            requests[0]
+        );
+        assert!(requests[0].contains("v=0 offer-sdp"), "{}", requests[0]);
+        assert!(
+            requests[0].contains("\"model\":\"gpt-realtime\""),
+            "{}",
+            requests[0]
+        );
+        handle.abort();
+
+        // xAI ephemeral: body carries only expires_after (no session).
+        let (mock, captured, handle) = spawn_mock_upstream(vec![(
+            200,
+            "{\"value\":\"xai-tok\",\"expires_at\":1700000001}".to_string(),
+        )])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = voice_test_state(dir.path(), &mock).await;
+        let response = permissions::voice_session_handler(
+            State(state.clone()),
+            Query(Default::default()),
+            Json(json!({"model": "xai/voice-xai", "session": {"voice": "Ara"}, "transport": {"type": "websocket"}})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let requests = captured.lock().unwrap().clone();
+        let payload: Value =
+            serde_json::from_str(requests[0].split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(
+            payload,
+            json!({"expires_after": {"seconds": 60}}),
+            "{payload}"
+        );
+        handle.abort();
+
+        // Gemini Live: auth_tokens with x-goog-api-key header.
+        let (mock, captured, handle) =
+            spawn_mock_upstream(vec![(200, "{\"name\":\"auth-token-1\"}".to_string())]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = voice_test_state(dir.path(), &mock).await;
+        let before = chrono::Utc::now().timestamp();
+        let response = permissions::voice_session_handler(
+            State(state.clone()),
+            Query(Default::default()),
+            Json(json!({"model": "google/gemini-live-2", "transport": {"type": "websocket"}})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let transport = &value["data"]["transport"];
+        assert_eq!(transport["token"], "auth-token-1");
+        assert!(
+            transport["url"]
+                .as_str()
+                .unwrap()
+                .ends_with("BidiGenerateContentConstrained"),
+            "{transport}"
+        );
+        let expires = transport["expiresAt"].as_i64().unwrap();
+        assert!(
+            (55..=65).contains(&(expires - before)),
+            "{expires} vs {before}"
+        );
+        let requests = captured.lock().unwrap().clone();
+        assert!(
+            requests[0]
+                .to_lowercase()
+                .contains("x-goog-api-key: aiza-test"),
+            "{}",
+            requests[0]
+        );
+        assert!(
+            !requests[0].to_lowercase().contains("authorization:"),
+            "{}",
+            requests[0]
+        );
+        let payload: Value =
+            serde_json::from_str(requests[0].split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(payload["uses"], 1);
+        assert_eq!(
+            payload["bidiGenerateContentSetup"]["model"],
+            "models/gemini-live-2"
+        );
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn voice_session_missing_key_and_upstream_rejection() {
+        let (mock, _captured, handle) = spawn_mock_upstream(vec![]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = voice_test_state(dir.path(), &mock).await;
+        let response = permissions::voice_session_handler(
+            State(state.clone()),
+            Query(Default::default()),
+            Json(json!({"model": "openai/no-key", "transport": {"type": "websocket"}})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["_tag"], "ServiceUnavailableError");
+        assert_eq!(value["service"], "openai");
+        assert!(
+            value["message"]
+                .as_str()
+                .unwrap()
+                .contains("Voice needs an API key"),
+            "{value}"
+        );
+        handle.abort();
+
+        let (mock, _captured, handle) = spawn_mock_upstream(vec![(
+            400,
+            "{\"error\":{\"message\":\"bad model name\"}}".to_string(),
+        )])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = voice_test_state(dir.path(), &mock).await;
+        let response = permissions::voice_session_handler(
+            State(state),
+            Query(Default::default()),
+            Json(json!({"model": "openai/gpt-realtime", "transport": {"type": "websocket"}})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["_tag"], "InvalidRequestError");
+        assert_eq!(value["message"], "bad model name");
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn voice_session_live_and_error_classification() {
+        // OpenAI Live: POST /live/sessions returns the SDP answer.
+        let (mock, captured, handle) = spawn_mock_upstream(vec![(
+            200,
+            "{\"transport\":{\"sdp\":\"live-answer\"}}".to_string(),
+        )])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = voice_test_state(dir.path(), &mock).await;
+        let response = permissions::voice_session_handler(
+            State(state.clone()),
+            Query(Default::default()),
+            Json(json!({"model": "openai/gpt-live", "transport": {"type": "webrtc", "sdp": "live-offer"}})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["data"]["transport"]["sdp"], "live-answer");
+        let requests = captured.lock().unwrap().clone();
+        assert!(
+            requests[0].starts_with("POST /live/sessions"),
+            "{}",
+            requests[0]
+        );
+        let payload: Value =
+            serde_json::from_str(requests[0].split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(payload["transport"]["sdp"], "live-offer");
+        assert_eq!(payload["session"]["model"], "gpt-live");
+        handle.abort();
+
+        // 401 incorrect API key -> Unavailable (503), upstream classifier.
+        let (mock, _c, handle) = spawn_mock_upstream(vec![(
+            401,
+            "{\"error\":{\"message\":\"Incorrect API key provided\",\"code\":\"invalid_api_key\"}}"
+                .to_string(),
+        )])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = voice_test_state(dir.path(), &mock).await;
+        let response = permissions::voice_session_handler(
+            State(state.clone()),
+            Query(Default::default()),
+            Json(json!({"model": "openai/gpt-realtime", "transport": {"type": "websocket"}})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["_tag"], "ServiceUnavailableError");
+        assert_eq!(value["message"], "Incorrect API key provided");
+        handle.abort();
+
+        // 404 model_not_found -> InvalidRequest (400).
+        let (mock, _c, handle) = spawn_mock_upstream(vec![(
+            404,
+            "{\"error\":{\"message\":\"model not found\",\"code\":\"model_not_found\"}}"
+                .to_string(),
+        )])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = voice_test_state(dir.path(), &mock).await;
+        let response = permissions::voice_session_handler(
+            State(state.clone()),
+            Query(Default::default()),
+            Json(json!({"model": "openai/gpt-realtime", "transport": {"type": "websocket"}})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        handle.abort();
+
+        // Google invalid key: HTTP 400 with api_key_invalid reason -> 503.
+        let (mock, _c, handle) = spawn_mock_upstream(vec![(
+            400,
+            "{\"error\":{\"code\":400,\"message\":\"API key not valid. Please pass a valid API key.\",\"details\":[{\"reason\":\"API_KEY_INVALID\"}]}}"
+                .to_string(),
+        )])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = voice_test_state(dir.path(), &mock).await;
+        let response = permissions::voice_session_handler(
+            State(state),
+            Query(Default::default()),
+            Json(json!({"model": "google/gemini-live-2", "transport": {"type": "websocket"}})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["_tag"], "ServiceUnavailableError");
+        assert_eq!(value["service"], "google");
+        handle.abort();
     }
 
     #[test]

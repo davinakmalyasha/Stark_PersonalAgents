@@ -1192,6 +1192,14 @@ async fn main() -> anyhow::Result<()> {
             post(permissions::plugin_update_handler),
         )
         .route(
+            "/api/experimental/voice/models",
+            get(permissions::voice_models_handler),
+        )
+        .route(
+            "/api/experimental/voice/session",
+            post(permissions::voice_session_handler),
+        )
+        .route(
             "/api/permission/request",
             get(permissions::permission_request_list_handler),
         )
@@ -22371,6 +22379,109 @@ mod tests {
             .await
             .unwrap();
         assert!(state.store.blob_is_referenced(&second.hash).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn voice_models_and_session_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
+
+        // No realtime models configured: empty list, no default.
+        let listed =
+            permissions::voice_models_handler(State(state.clone()), Query(Default::default()))
+                .await;
+        assert_eq!(listed.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(listed.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["data"]["models"], json!([]));
+        assert!(value["data"].get("default").is_none(), "{value}");
+
+        // Unknown model: tagged InvalidRequestError listing none.
+        let denied = permissions::voice_session_handler(
+            State(state.clone()),
+            Query(Default::default()),
+            Json(json!({"model": "openai/gpt-realtime", "transport": {"type": "websocket"}})),
+        )
+        .await;
+        assert_eq!(denied.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(denied.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["_tag"], "InvalidRequestError");
+        assert_eq!(
+            value["message"],
+            "Unsupported voice model: openai/gpt-realtime. This server lists none."
+        );
+
+        // Configure a custom realtime model (auth none -> available).
+        let providers_path = dir
+            .path()
+            .join(".deep_agents")
+            .join("config")
+            .join("providers.json");
+        let mut providers: Value =
+            serde_json::from_str(&std::fs::read_to_string(&providers_path).unwrap()).unwrap();
+        providers["providers"]["opencode"]["models"]["mock"]["settings"] = json!({
+            "baseURL": "http://127.0.0.1:9",
+            "realtime": {"protocol": "openai-realtime", "transports": ["websocket"], "auth": "none"}
+        });
+        std::fs::write(&providers_path, providers.to_string()).unwrap();
+
+        let listed =
+            permissions::voice_models_handler(State(state.clone()), Query(Default::default()))
+                .await;
+        let body = axum::body::to_bytes(listed.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["data"]["default"], "opencode/mock", "{value}");
+        let model = &value["data"]["models"][0];
+        assert_eq!(model["model"], "opencode/mock");
+        assert_eq!(model["engine"], "openai-realtime");
+        assert_eq!(model["available"], true);
+        assert_eq!(model["transports"], json!(["websocket"]));
+
+        // Transport mismatch -> tagged InvalidRequestError.
+        let mismatched = permissions::voice_session_handler(
+            State(state.clone()),
+            Query(Default::default()),
+            Json(json!({
+                "model": "opencode/mock",
+                "transport": {"type": "webrtc", "sdp": "offer"}
+            })),
+        )
+        .await;
+        assert_eq!(mismatched.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(mismatched.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["_tag"], "InvalidRequestError");
+        assert_eq!(
+            value["message"],
+            "opencode/mock only supports websocket transport"
+        );
+
+        // Matching transport -> tagged ServiceUnavailableError (no engine).
+        let unavailable = permissions::voice_session_handler(
+            State(state.clone()),
+            Query(Default::default()),
+            Json(json!({
+                "model": "opencode/mock",
+                "transport": {"type": "websocket"}
+            })),
+        )
+        .await;
+        assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(unavailable.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["_tag"], "ServiceUnavailableError");
+        assert_eq!(value["service"], "opencode");
     }
 
     #[test]

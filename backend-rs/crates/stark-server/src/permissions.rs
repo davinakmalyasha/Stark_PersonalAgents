@@ -88,13 +88,24 @@ pub(crate) async fn form_list_handler(
     .into_response()
 }
 
-fn invalid_request(message: String, field: &str) -> Response {
+fn invalid_request(message: String, field: Option<&str>) -> Response {
+    let mut body = json!({
+        "_tag": "InvalidRequestError",
+        "message": message,
+    });
+    if let Some(field) = field {
+        body["field"] = json!(field);
+    }
+    (StatusCode::BAD_REQUEST, Json(body)).into_response()
+}
+
+fn service_unavailable(message: String, service: &str) -> Response {
     (
-        StatusCode::BAD_REQUEST,
+        StatusCode::SERVICE_UNAVAILABLE,
         Json(json!({
-            "_tag": "InvalidRequestError",
+            "_tag": "ServiceUnavailableError",
             "message": message,
-            "field": field,
+            "service": service,
         })),
     )
         .into_response()
@@ -208,7 +219,7 @@ pub(crate) async fn plugin_check_handler(
     if let Some(target) = target {
         return invalid_request(
             format!("Plugin package is not in the current server inventory: {target}"),
-            "target",
+            Some("target"),
         );
     }
     Json(json!({
@@ -247,10 +258,198 @@ pub(crate) async fn plugin_update_handler(
                 "Plugin packages are not in the current server inventory: {}",
                 targets.join(", ")
             ),
-            "targets",
+            Some("targets"),
         );
     }
     StatusCode::NO_CONTENT.into_response()
+}
+
+/// Upstream realtime engines (`packages/ai/src/experimental/
+/// realtime.ts`): protocol id -> (engine provider, transports).
+fn voice_engine(protocol: &str) -> Option<(&'static str, &'static [&'static str])> {
+    match protocol {
+        "openai-live" => Some(("openai", &["webrtc"])),
+        "openai-realtime" => Some(("openai", &["webrtc", "websocket"])),
+        "xai-realtime" => Some(("xai", &["websocket"])),
+        "gemini-live" => Some(("google", &["websocket"])),
+        _ => None,
+    }
+}
+
+/// Voice model offers from provider config (upstream
+/// `Voice.models`): custom realtime models configured via model
+/// `settings.realtime` whose protocol names a known engine.
+/// Transports default to the engine's and intersect with any
+/// configured list (empty result drops the model); availability
+/// needs an endpoint (engine provider match or settings.baseURL)
+/// and a credential (auth none, settings.apiKey, or provider key).
+/// Stark has no builtin realtime engines, so the list is exactly
+/// the configured customs, available ones first.
+fn voice_models(state: &ServerState) -> Vec<Value> {
+    let file = state.config.providers();
+    let mut available_custom: Vec<Value> = Vec::new();
+    let mut unavailable_custom: Vec<Value> = Vec::new();
+    for (provider_id, provider) in &file.providers {
+        for (model_key, spec) in &provider.models {
+            let Some(settings) = spec.settings.as_ref() else {
+                continue;
+            };
+            let Some(realtime) = settings.get("realtime").filter(|value| value.is_object()) else {
+                continue;
+            };
+            let Some(protocol) = realtime
+                .get("protocol")
+                .and_then(Value::as_str)
+                .filter(|protocol| !protocol.is_empty())
+            else {
+                continue;
+            };
+            let Some((engine_provider, engine_transports)) = voice_engine(protocol) else {
+                continue;
+            };
+            let configured: Vec<String> = realtime
+                .get("transports")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let transports: Vec<String> = if configured.is_empty() {
+                engine_transports
+                    .iter()
+                    .map(|kind| kind.to_string())
+                    .collect()
+            } else {
+                configured
+                    .into_iter()
+                    .filter(|kind| engine_transports.contains(&kind.as_str()))
+                    .collect()
+            };
+            if transports.is_empty() {
+                continue;
+            }
+            let has_endpoint = provider_id == engine_provider
+                || settings
+                    .get("baseURL")
+                    .and_then(Value::as_str)
+                    .is_some_and(|url| !url.is_empty());
+            let has_credential = realtime.get("auth").and_then(Value::as_str) == Some("none")
+                || settings
+                    .get("apiKey")
+                    .and_then(Value::as_str)
+                    .is_some_and(|key| !key.is_empty())
+                || !state.config.resolve_key(provider_id).is_empty();
+            let available = has_endpoint && has_credential;
+            let info = json!({
+                "model": format!("{provider_id}/{model_key}"),
+                "name": if spec.label.is_empty() { model_key.as_str() } else { spec.label.as_str() },
+                "engine": protocol,
+                "provider": provider_id,
+                "transports": transports,
+                "available": available,
+            });
+            if available {
+                available_custom.push(info);
+            } else {
+                unavailable_custom.push(info);
+            }
+        }
+    }
+    available_custom.extend(unavailable_custom);
+    available_custom
+}
+
+/// `GET /api/experimental/voice/models` (upstream `voice.models`).
+pub(crate) async fn voice_models_handler(
+    State(state): State<ServerState>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    if let Err(response) = plugin_location(&state, &query) {
+        return *response;
+    }
+    let models = voice_models(&state);
+    let default = models
+        .iter()
+        .find(|model| model["available"] == true)
+        .and_then(|model| model["model"].as_str().map(str::to_string));
+    let mut data = json!({"models": models});
+    if let Some(default) = default {
+        data["default"] = json!(default);
+    }
+    Json(json!({"data": data})).into_response()
+}
+
+/// `POST /api/experimental/voice/session` (upstream
+/// `voice.session`): validates against the offered models, then
+/// fails unavailable — Stark has no realtime engine clients to
+/// broker a WebRTC/WebSocket session with.
+pub(crate) async fn voice_session_handler(
+    State(state): State<ServerState>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+    Json(request): Json<Value>,
+) -> Response {
+    let Some(model) = request.get("model").and_then(Value::as_str) else {
+        return bad_request("model must be a string".to_string()).into_response();
+    };
+    let Some(transport) = request.get("transport").and_then(Value::as_object) else {
+        return bad_request("transport is required".to_string()).into_response();
+    };
+    let transport_type = transport
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !matches!(transport_type, "webrtc" | "websocket") {
+        return bad_request("transport type must be webrtc or websocket".to_string())
+            .into_response();
+    }
+    if transport_type == "webrtc" && transport.get("sdp").and_then(Value::as_str).is_none() {
+        return bad_request("sdp is required for webrtc transport".to_string()).into_response();
+    }
+    if let Err(response) = plugin_location(&state, &query) {
+        return *response;
+    }
+    let models = voice_models(&state);
+    let Some(offer) = models.iter().find(|item| item["model"] == model) else {
+        let listed = models
+            .iter()
+            .filter_map(|item| item["model"].as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let listed = if listed.is_empty() {
+            "none".to_string()
+        } else {
+            listed
+        };
+        return invalid_request(
+            format!("Unsupported voice model: {model}. This server lists {listed}."),
+            None,
+        );
+    };
+    let transports: Vec<String> = offer["transports"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    if !transports.iter().any(|kind| kind == transport_type) {
+        return invalid_request(
+            format!("{model} only supports {} transport", transports.join(", ")),
+            None,
+        );
+    }
+    let provider = offer["provider"].as_str().unwrap_or_default();
+    service_unavailable(
+        "Voice realtime sessions are not supported by this server".to_string(),
+        provider,
+    )
 }
 
 fn permission_not_found(request_id: &str) -> Response {

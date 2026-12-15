@@ -1458,6 +1458,27 @@ hash (no per-blob row id), hydration has no byte cache, and
 tool-result media externalizes only through the user-message
 image path (Stark tool outcomes are text-only).
 
+## Voice routes (canonical)
+
+`GET /api/experimental/voice/models` lists custom realtime
+models configured via model `settings.realtime` whose protocol
+names a known engine (`openai-live`, `openai-realtime`,
+`xai-realtime`, `gemini-live`); transports default to the
+engine's and intersect with configured lists, availability
+requires an endpoint (engine-provider match or
+`settings.baseURL`) and a credential (`auth: "none"`,
+`settings.apiKey`, or provider key), available ones first with
+`default` set to the first available (upstream also merges
+builtin engine catalogs from models.dev — Stark has none, so
+unconfigured servers list none). Both routes resolve location
+first (tagged `LocationNotFoundError` on bad directories).
+`POST /api/experimental/voice/session` validates payload
+shape, then model support (`InvalidRequestError`: unsupported
+model / transport mismatch), then answers tagged
+`ServiceUnavailableError` — Stark has no realtime engine
+clients to broker WebRTC/WebSocket sessions. Stark's local
+TTS/ASR voice surface remains under `/api/voice/*`.
+
 ## Plugin routes
 
 `GET /api/plugin` lists Stark's compiled builtin plugins

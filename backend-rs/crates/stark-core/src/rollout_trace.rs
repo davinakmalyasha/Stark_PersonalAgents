@@ -190,6 +190,25 @@ pub async fn record_usage(
     total: Option<u64>,
     cost: Option<f64>,
 ) {
+    record_usage_with_source(
+        store, writer, chat_id, input, output, cached, reasoning, total, cost, None,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn record_usage_with_source(
+    store: &stark_store::ChatStore,
+    writer: &mut RolloutWriter,
+    chat_id: &str,
+    input: u64,
+    output: u64,
+    cached: Option<u64>,
+    reasoning: Option<u64>,
+    total: Option<u64>,
+    cost: Option<f64>,
+    source: Option<&str>,
+) {
     record(
         store,
         writer,
@@ -202,6 +221,7 @@ pub async fn record_usage(
                 reasoning_tokens: reasoning,
                 total_tokens: total,
                 cost,
+                source: source.map(str::to_string),
             },
         },
     )

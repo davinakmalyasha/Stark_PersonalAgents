@@ -1243,6 +1243,7 @@ mod tests {
                     reasoning_tokens: Some(5),
                     total_tokens: None,
                     cost: None,
+                    source: None,
                 },
             }),
             call("c1"),             // 2

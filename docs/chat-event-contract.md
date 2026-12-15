@@ -452,7 +452,26 @@ projection is lossy/infallible (upstream can 500 `UnknownError`
 on an undecodable row); the core recent rebuild ranges to the
 terminal compaction seq rather than the running seq (only
 reachable when a sequential import interleaves messages between
-running and terminal records; Stark writes the pair back-to-back). Tier-2: interrupt
+running and terminal records; Stark writes the pair back-to-back).
+`POST /api/session/{id}/generate` (upstream `session.generate`)
+generates transient text from the settled session context (model
+boundary history; a trailing assistant with unresolved calls or
+no content is treated as the unsettled tail — Stark entries
+carry no completion marker) plus the preview system prompt,
+without mutating history; tokens/cost mirror a run step with
+visible-output semantics (`output` excludes `reasoning`;
+`cache.write` is 0 — Stark providers report no cache-write
+usage) and usage records to the rollout tagged
+`source:"generate"` (upstream's internal
+`session.usage.recorded` bus event feeds stats; Stark records
+the durable usage directly, folded into totals only, never
+attached to a preceding assistant's figures). Missing sessions
+get the tagged `SessionNotFoundError` 404; provider/model
+failures map to the tagged `ServiceUnavailableError` 503
+(`session generation`). Divergences: fixed temperature 0.0, no
+tools are offered (upstream offers session tools; text result
+ignores tool calls either way), and system assembly uses agent
+preview composition rather than stored instruction state. Tier-2: interrupt
 (stop-tree; `resume=true` cancels only the run), agent/model switch,
 move, view watermark, `PUT` per-session environment overlay (merged
 under per-spawn shell env), compact (steers a `/compact` prompt),

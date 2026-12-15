@@ -2082,15 +2082,39 @@ impl Provider {
             .await?;
         let mut text = String::new();
         let mut usage = Usage::default();
-        while let Some(event) = stream.next().await {
-            match event? {
-                ProviderEvent::Text(chunk) => text.push_str(&chunk),
-                ProviderEvent::Usage(value) => usage = value,
-                ProviderEvent::Done { .. } => break,
-                ProviderEvent::Reasoning(_)
-                | ProviderEvent::ToolCall { .. }
-                | ProviderEvent::CustomTool { .. }
-                | ProviderEvent::ToolCallFinal { .. } => {}
+        // Drain past Done with a short grace (like the run loop):
+        // usage frames arrive after the finish_reason chunk on
+        // OpenAI-compatible streams, but a gateway holding the
+        // connection open must not stall callers for minutes.
+        let mut done_at: Option<std::time::Instant> = None;
+        loop {
+            let next = match done_at {
+                Some(at) => {
+                    let remaining =
+                        std::time::Duration::from_millis(500).saturating_sub(at.elapsed());
+                    match tokio::time::timeout(remaining, stream.next()).await {
+                        Ok(Some(event)) => Some(event),
+                        _ => None,
+                    }
+                }
+                None => stream.next().await,
+            };
+            let Some(event) = next else { break };
+            match event {
+                Ok(ProviderEvent::Text(chunk)) => text.push_str(&chunk),
+                Ok(ProviderEvent::Usage(value)) => usage = value,
+                Ok(ProviderEvent::Done { .. }) => {
+                    if done_at.is_none() {
+                        done_at = Some(std::time::Instant::now());
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    if done_at.is_some() {
+                        break;
+                    }
+                    return Err(error);
+                }
             }
         }
         Ok(Completion {

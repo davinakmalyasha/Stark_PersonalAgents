@@ -49,7 +49,7 @@ mod prompt;
 pub mod push;
 pub mod references;
 mod rollout_trace;
-pub use rollout_trace::record_instructions_update;
+pub use rollout_trace::{record_instructions_update, record_usage, record_usage_with_source};
 mod schedules;
 mod status_budget;
 mod turn_timing;

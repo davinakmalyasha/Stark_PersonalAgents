@@ -1044,6 +1044,10 @@ async fn main() -> anyhow::Result<()> {
             get(session_context_handler),
         )
         .route(
+            "/api/session/{session_id}/generate",
+            post(session_generate_handler),
+        )
+        .route(
             "/api/session/{session_id}/revert/stage",
             post(revert_stage_handler),
         )
@@ -7462,7 +7466,12 @@ fn map_rollout_messages_from_lines(
                 }
             }
             RolloutItem::TokenUsageRecord { payload } => {
-                if let Some(idx) = last_assistant {
+                // Generate-sourced usage folds into session totals
+                // only (upstream UsageRecorded attributes to the
+                // session row); never onto a preceding assistant.
+                if payload.source.as_deref() == Some("generate") {
+                    // totals-only record: skip message attach
+                } else if let Some(idx) = last_assistant {
                     let message = &mut messages[idx];
                     message["tokens"] = json!({
                         "input": payload.input_tokens,
@@ -8060,17 +8069,13 @@ fn session_context_slice(
         .collect()
 }
 
-/// `GET /api/session/:sessionID/context` (upstream
-/// `session.context`): the active context messages (all messages
-/// from the latest completed compaction on).
-async fn session_context_handler(
-    State(state): State<ServerState>,
-    Path(session_id): Path<String>,
-) -> Response {
-    match state.store.get_chat(&session_id).await {
-        Ok(Some(_)) => {}
-        Ok(None) => {
-            return (
+/// Session row with the tagged upstream `SessionNotFoundError`
+/// shape (canonical routes: context/generate).
+async fn tagged_session_row(state: &ServerState, session_id: &str) -> Result<Value, Box<Response>> {
+    match state.store.get_chat(session_id).await {
+        Ok(Some(row)) => Ok(row),
+        Ok(None) => Err(Box::new(
+            (
                 StatusCode::NOT_FOUND,
                 Json(json!({
                     "_tag": "SessionNotFoundError",
@@ -8078,9 +8083,21 @@ async fn session_context_handler(
                     "message": format!("Session not found: {session_id}"),
                 })),
             )
-                .into_response();
-        }
-        Err(error) => return bad_request(error.to_string()).into_response(),
+                .into_response(),
+        )),
+        Err(error) => Err(Box::new(bad_request(error.to_string()).into_response())),
+    }
+}
+
+/// `GET /api/session/:sessionID/context` (upstream
+/// `session.context`): the active context messages (all messages
+/// from the latest completed compaction on).
+async fn session_context_handler(
+    State(state): State<ServerState>,
+    Path(session_id): Path<String>,
+) -> Response {
+    if let Err(response) = tagged_session_row(&state, &session_id).await {
+        return *response;
     }
     let epoch = match state.store.instruction_epoch_start(&session_id).await {
         Ok(epoch) => epoch,
@@ -8107,6 +8124,284 @@ async fn session_context_handler(
     }
     let data = session_context_slice(messages, recent, epoch, &seq_by_id);
     Json(json!({"data": data})).into_response()
+}
+
+fn session_generate_unavailable(message: String) -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({
+            "_tag": "ServiceUnavailableError",
+            "message": message,
+            "service": "session generation",
+        })),
+    )
+        .into_response()
+}
+
+/// `POST /api/session/:sessionID/generate` (upstream
+/// `session.generate`): transient text generation from the
+/// session's settled context. History is not mutated; the call's
+/// usage is recorded to the rollout (upstream publishes the
+/// internal `session.usage.recorded` event feeding session stats).
+async fn session_generate_handler(
+    State(state): State<ServerState>,
+    Path(session_id): Path<String>,
+    Json(request): Json<Value>,
+) -> Response {
+    // Upstream decodes the payload before resolving the session.
+    let Some(prompt) = request.get("prompt").and_then(Value::as_str) else {
+        return bad_request("prompt must be a string".to_string()).into_response();
+    };
+    let prompt = prompt.to_string();
+    let row = match tagged_session_row(&state, &session_id).await {
+        Ok(row) => row,
+        Err(response) => return *response,
+    };
+    let workspace = row
+        .get("workspacePath")
+        .or_else(|| row.get("workspace_path"))
+        .and_then(Value::as_str)
+        .filter(|path| !path.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| state.harness_root.clone());
+    let workspace_id = state
+        .store
+        .workspace_id_for_path(&workspace.to_string_lossy());
+    let active = state.config.active_provider();
+    let model_str = row
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let model_ref_json = session_model_ref(&model_str, &active);
+    let provider_id = model_ref_json
+        .as_ref()
+        .and_then(|reference| reference["providerID"].as_str())
+        .unwrap_or(active.as_str())
+        .to_string();
+    let model_id = model_ref_json
+        .as_ref()
+        .and_then(|reference| reference["id"].as_str())
+        .unwrap_or("")
+        .to_string();
+    let variant = model_ref_json
+        .as_ref()
+        .and_then(|reference| reference["variant"].as_str())
+        .map(str::to_string);
+    let Some(base_provider) = state.providers.get(&provider_id).cloned() else {
+        return session_generate_unavailable(format!("unknown provider '{provider_id}'"));
+    };
+    let provider = if model_id.is_empty() {
+        base_provider
+    } else {
+        match base_provider.with_model(&model_id) {
+            Ok(provider) => provider,
+            Err(error) => return session_generate_unavailable(error.to_string()),
+        }
+    };
+
+    // Settled history (upstream `SessionHistory.preview` with the
+    // model boundary): Stark entries carry no completion marker,
+    // so a trailing assistant with unresolved calls (or no content
+    // at all) is treated as the unsettled tail; a completed final
+    // reply is kept.
+    let epoch = match state.store.instruction_epoch_start(&session_id).await {
+        Ok(epoch) => epoch,
+        Err(error) => return bad_request(error.to_string()).into_response(),
+    };
+    let lines = stark_store::rollout::find_rollout(&state.harness_root, &session_id)
+        .map(|path| stark_store::rollout::read_rollout(&path))
+        .unwrap_or_default();
+    let all = stark_core::history::entries_from_rollout(&lines);
+    let boundary_model = stark_core::history::ModelRef {
+        provider_id: provider_id.clone(),
+        id: model_id.clone(),
+        variant,
+    };
+    let mut entries = stark_core::history::load_entries_from(
+        &all,
+        &stark_core::history::Boundary::Model(boundary_model),
+        epoch,
+    );
+    let unsettled_tail = matches!(
+        entries.last().map(|entry| &entry.kind),
+        Some(stark_core::history::EntryKind::Assistant {
+            text,
+            calls,
+            ..
+        }) if calls.iter().any(|call| call.output.is_none())
+            || (calls.is_empty() && text.is_empty())
+    );
+    if unsettled_tail {
+        entries.pop();
+    }
+
+    // System prompt via the same preview assembly the agent config
+    // preview uses (agent part + instruction text); an unresolvable
+    // agent degrades to no system part instead of failing.
+    let scope = row
+        .get("agentKey")
+        .and_then(Value::as_str)
+        .filter(|key| !key.is_empty())
+        .unwrap_or("agent")
+        .to_string();
+    let system = {
+        let registry = agent_registry(&state);
+        let canonical = registry
+            .canonical_key(&scope)
+            .unwrap_or_else(|| scope.clone());
+        let file = state
+            .config
+            .agent(&canonical)
+            .or_else(|| builtin_spec(&canonical).map(|_| AgentFile::default()));
+        match file
+            .as_ref()
+            .map(|file| resolve_definition(&state.config, &state.harness_root, &canonical, file))
+        {
+            Some(Ok(effective)) => {
+                preview_system_prompt(
+                    &effective,
+                    &workspace,
+                    &workspace_id,
+                    &state.harness_root,
+                    "build",
+                )
+                .await
+            }
+            Some(Err(error)) => {
+                tracing::warn!(
+                    "session generate: agent '{canonical}' failed to resolve for {session_id}: {error}"
+                );
+                String::new()
+            }
+            None => {
+                tracing::warn!(
+                    "session generate: unknown agent '{canonical}' for {session_id}; no system prompt"
+                );
+                String::new()
+            }
+        }
+    };
+
+    let mut messages: Vec<ChatMessage> = Vec::new();
+    if !system.trim().is_empty() {
+        messages.push(ChatMessage::system(system));
+    }
+    messages.extend(stark_core::history::to_llm_messages(&entries));
+    messages.push(ChatMessage::user(prompt));
+    let session = ProviderSession {
+        session_id: &session_id,
+        affinity: &session_id,
+        reasoning_effort: None,
+        max_tokens: None,
+        text_verbosity: None,
+    };
+    let completion = match provider
+        .complete_text_for_session(&messages, 0.0, session)
+        .await
+    {
+        Ok(completion) => completion,
+        Err(error) => return session_generate_unavailable(error.to_string()),
+    };
+    let usage = completion.usage;
+    let cached = usage.cached_tokens.min(usage.input_tokens);
+    let miss = usage.input_tokens.saturating_sub(cached);
+    let pricing = stark_providers::pricing_for(&model_str);
+    let cost = if usage.cost > 0.0 {
+        usage.cost
+    } else {
+        pricing.cost(&usage)
+    };
+    // Record usage like a run step (upstream `UsageRecorded` ->
+    // projector stats), tagged as generate-sourced so projection
+    // folds it into totals only, never onto a preceding assistant.
+    // History itself is untouched.
+    let usage_item = stark_store::rollout::RolloutItem::TokenUsageRecord {
+        payload: stark_store::rollout::TokenUsagePayload {
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            cached_tokens: Some(cached),
+            reasoning_tokens: Some(usage.reasoning_tokens),
+            total_tokens: Some(usage.total_tokens),
+            cost: Some(cost),
+            source: Some("generate".to_string()),
+        },
+    };
+    match stark_store::rollout::RolloutWriter::open(
+        &state.harness_root,
+        &session_id,
+        &workspace_id,
+        &workspace,
+        &model_str,
+    )
+    .await
+    {
+        Ok(mut writer) => {
+            stark_core::record_usage_with_source(
+                &state.store,
+                &mut writer,
+                &session_id,
+                usage.input_tokens,
+                usage.output_tokens,
+                Some(cached),
+                Some(usage.reasoning_tokens),
+                Some(usage.total_tokens),
+                Some(cost),
+                Some("generate"),
+            )
+            .await;
+        }
+        Err(stark_store::StoreError::Locked(_)) => {
+            // A live run holds the writer: append unlocked like the
+            // agent/model switch records (tail repair + rescan).
+            match stark_store::rollout::append_rollout_item_unlocked(
+                &state.harness_root,
+                &session_id,
+                usage_item,
+            )
+            .await
+            {
+                Ok(ordinal) => {
+                    if let Some(path) =
+                        stark_store::rollout::find_rollout(&state.harness_root, &session_id)
+                    {
+                        let relative = path
+                            .strip_prefix(&state.harness_root)
+                            .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+                            .unwrap_or_else(|_| path.to_string_lossy().to_string());
+                        let _ = state
+                            .store
+                            .record_rollout(&session_id, &relative, ordinal as i64, None)
+                            .await;
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        "session generate usage record failed for {session_id}: {error}"
+                    );
+                }
+            }
+        }
+        Err(error) => {
+            tracing::warn!("session generate usage record failed for {session_id}: {error}");
+        }
+    }
+    Json(json!({
+        "data": {
+            "text": completion.text,
+            "tokens": {
+                "input": miss,
+                // Upstream reports visible output (excludes reasoning).
+                "output": usage
+                    .output_tokens
+                    .saturating_sub(usage.reasoning_tokens),
+                "reasoning": usage.reasoning_tokens,
+                "cache": {"read": cached, "write": 0},
+            },
+            "cost": cost,
+        }
+    }))
+    .into_response()
 }
 
 fn session_sanitize(value: &mut Value) {
@@ -8465,6 +8760,7 @@ async fn session_import_handler(
                                 reasoning_tokens: tokens.get("reasoning").and_then(Value::as_u64),
                                 total_tokens: None,
                                 cost: message.get("cost").and_then(Value::as_f64),
+                                source: None,
                             },
                         })
                         .await;
@@ -18991,6 +19287,7 @@ mod tests {
                     reasoning_tokens: Some(3),
                     total_tokens: None,
                     cost: Some(0.5),
+                    source: None,
                 },
             })
             .await
@@ -21190,6 +21487,198 @@ mod tests {
         let sliced = session_context_slice(imported, None, Some(3), &seq_by_id);
         assert_eq!(sliced.len(), 1);
         assert_eq!(sliced[0]["id"], "msg_keep");
+    }
+
+    #[tokio::test]
+    async fn session_generate_uses_context_and_records_usage() {
+        use stark_store::rollout::{ResponseItemPayload, RolloutItem};
+
+        async fn generate_provider(
+            axum::extract::State(seen): axum::extract::State<Arc<Mutex<Vec<Value>>>>,
+            Json(body): Json<Value>,
+        ) -> axum::response::Response {
+            seen.lock().unwrap().push(body);
+            let sse = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"generated reply\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15,\"prompt_tokens_details\":{\"cached_tokens\":3},\"completion_tokens_details\":{\"reasoning_tokens\":2}}}\n\n",
+                "data: [DONE]\n\n"
+            );
+            axum::response::Response::builder()
+                .header(axum::http::header::CONTENT_TYPE, "text/event-stream")
+                .body(axum::body::Body::from(sse))
+                .unwrap()
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let captured = seen.clone();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/chat/completions", post(generate_provider))
+                    .with_state(captured),
+            )
+            .await
+            .unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = group_test_state(dir.path(), format!("http://{address}")).await;
+        let row = state
+            .store
+            .create_chat(
+                "ws-harness",
+                dir.path().to_string_lossy().as_ref(),
+                "Generate",
+                "mock",
+            )
+            .await
+            .unwrap();
+        let chat_id = row["id"].as_str().unwrap().to_string();
+        {
+            let mut writer = stark_store::rollout::RolloutWriter::open(
+                dir.path(),
+                &chat_id,
+                "ws-harness",
+                dir.path(),
+                "mock",
+            )
+            .await
+            .unwrap();
+            writer
+                .append(RolloutItem::ResponseItem {
+                    payload: ResponseItemPayload::Message {
+                        id: None,
+                        role: "user".to_string(),
+                        content: json!("history prompt"),
+                        provider: None,
+                        model: None,
+                        stop_reason: None,
+                    },
+                    metadata: None,
+                })
+                .await
+                .unwrap();
+            // Completed trailing assistant: settled, must be kept
+            // in the generate context (not popped).
+            writer
+                .append(RolloutItem::ResponseItem {
+                    payload: ResponseItemPayload::Message {
+                        id: None,
+                        role: "assistant".to_string(),
+                        content: json!("first reply"),
+                        provider: None,
+                        model: None,
+                        stop_reason: None,
+                    },
+                    metadata: None,
+                })
+                .await
+                .unwrap();
+        }
+
+        let response = session_generate_handler(
+            State(state.clone()),
+            Path(chat_id.clone()),
+            Json(json!({"prompt": "generate this"})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["data"]["text"], "generated reply", "{value:?}");
+        assert_eq!(value["data"]["tokens"]["input"], 7);
+        // Output excludes reasoning (upstream visible-output semantics).
+        assert_eq!(value["data"]["tokens"]["output"], 3);
+        assert_eq!(value["data"]["tokens"]["reasoning"], 2);
+        assert_eq!(value["data"]["tokens"]["cache"]["read"], 3);
+        assert_eq!(value["data"]["tokens"]["cache"]["write"], 0);
+        assert!(
+            value["data"]["cost"]
+                .as_f64()
+                .is_some_and(|cost| cost >= 0.0)
+        );
+
+        // Request carried history (incl. the completed trailing
+        // assistant) + the generate prompt.
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 1, "{seen:?}");
+            let request_text = seen[0].to_string();
+            assert!(request_text.contains("history prompt"), "{request_text}");
+            assert!(request_text.contains("first reply"), "{request_text}");
+            assert!(request_text.contains("generate this"), "{request_text}");
+        }
+
+        // Usage recorded once; history itself not mutated.
+        let path = stark_store::rollout::find_rollout(dir.path(), &chat_id).unwrap();
+        let lines = stark_store::rollout::read_rollout(&path);
+        let usages: Vec<&stark_store::rollout::TokenUsagePayload> = lines
+            .iter()
+            .filter_map(|line| {
+                if let RolloutItem::TokenUsageRecord { payload } = &line.item {
+                    Some(payload)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(usages.len(), 1, "{lines:?}");
+        assert_eq!(usages[0].input_tokens, 10);
+        assert_eq!(usages[0].total_tokens, Some(15));
+        assert_eq!(usages[0].source.as_deref(), Some("generate"));
+        let messages = map_rollout_messages(dir.path(), &chat_id);
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        // Generate usage never lands on the preceding assistant.
+        assert!(messages[1].get("tokens").is_none(), "{messages:?}");
+
+        // Missing session: tagged 404.
+        let missing = session_generate_handler(
+            State(state.clone()),
+            Path("ses-missing".to_string()),
+            Json(json!({"prompt": "x"})),
+        )
+        .await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        let body = axum::body::to_bytes(missing.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["_tag"], "SessionNotFoundError");
+        assert_eq!(value["sessionID"], "ses-missing");
+
+        // Provider failure: tagged 503 session generation.
+        let fail_dir = tempfile::tempdir().unwrap();
+        let fail_state = group_test_state(fail_dir.path(), group_provider(true).await).await;
+        let row = fail_state
+            .store
+            .create_chat(
+                "ws-harness",
+                fail_dir.path().to_string_lossy().as_ref(),
+                "GenerateFail",
+                "mock",
+            )
+            .await
+            .unwrap();
+        let fail_chat = row["id"].as_str().unwrap().to_string();
+        let failed = session_generate_handler(
+            State(fail_state),
+            Path(fail_chat),
+            Json(json!({"prompt": "x"})),
+        )
+        .await;
+        assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(failed.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["_tag"], "ServiceUnavailableError");
+        assert_eq!(value["service"], "session generation");
     }
 
     #[test]

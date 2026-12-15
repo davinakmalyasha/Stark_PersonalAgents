@@ -384,6 +384,10 @@ pub struct TokenUsagePayload {
     pub total_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<f64>,
+    /// Producer tag (`"generate"` for session.generate usage folded
+    /// into totals only, never attached to a preceding assistant).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 /// Canonical rollout item. Wire names match the reference implementation for

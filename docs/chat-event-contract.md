@@ -147,10 +147,30 @@ the durable assistant message; `started` is the dispatch time),
 `session.step.ended` (always terminated, zero tokens when no
 usage arrived) followed by `session.usage.updated` with
 session-cumulative totals seeded from durable usage records.
-Tool-call steps emit started/parts/streamed; their
-`session.tool.*` events and `session.step.ended` land with the
-tool taxonomy slice. Canonical events are live-only this slice
-(not yet in the durable replay). Stark `delta` events remain
+Tool events follow the same dual-emit: `session.tool.input.started`/
+`delta`/`ended` during/after streaming (started once call id+name
+are known, earlier fragments buffered and flushed as one delta;
+ended per call at its final fragment or at sampling-loop exit
+with the accumulated raw input), `session.tool.called` at
+dispatch (only for parseable input; `executed` is upstream's
+provider-hosted flag and always false for Stark's local tools),
+terminal `session.tool.success`/`session.tool.failed` (durable
+v2 shapes; success output as a single text content, failure
+carrying upstream session-error types — `tool.input-json` for
+malformed input, `tool.input-incomplete` for length-truncated
+calls, `permission.rejected` for doom-blocked, `tool.execution`
+otherwise — and object metadata passthrough on both),
+`session.step.ended` after tool settlement, and
+`session.retry.scheduled` at acquisition/mid-stream retries
+(shared per-step attempt counter starting at 2, resume-at,
+SessionError shape with upstream provider type mapping).
+Terminal stream failures and cancellations emit
+`session.step.failed`. Deferred: `session.tool.progress`
+ephemeral metadata and `session.tool.durable` takeover data are
+not emitted; parallel-batch terminals emit in call order (not
+completion order); retry delay policy is Stark's providers
+backoff (no jitter/floor). Canonical events are live-only (not
+yet in the durable replay). Stark `delta` events remain
 byte-identical for existing clients.
 
 Both streams use the same envelope:

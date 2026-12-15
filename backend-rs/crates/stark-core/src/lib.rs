@@ -9,8 +9,8 @@ use futures_util::StreamExt;
 use serde_json::{Value, json};
 use stark_contract::{AppState, Delta, RunInput, ServerEvent};
 use stark_providers::{
-    ChatMessage, EventStream, ImagePart, Provider, ProviderEvent, ProviderSession, ToolCall,
-    pricing_for,
+    ChatMessage, EventStream, ImagePart, Provider, ProviderError, ProviderEvent, ProviderSession,
+    ToolCall, pricing_for,
 };
 use stark_store::{AgentStore, ChatStore, StoreError};
 use stark_tools::{Checkpoint, QuestionBroker, ToolContext, ToolOutcome};
@@ -386,6 +386,106 @@ fn canonical_finish(raw: Option<&str>) -> (Value, Option<Value>) {
     }
 }
 
+/// Maps a provider error onto upstream's SessionError shape
+/// (via the compaction payload dialect session_error_value emits).
+fn provider_session_error(error: &ProviderError) -> Value {
+    use stark_providers::RetryAfter;
+    use stark_store::rollout::{CompactionErrorPayload, session_error_value};
+    let retry_ms = |retry_after: &Option<RetryAfter>| {
+        retry_after
+            .as_ref()
+            .map(|r| r.remaining().as_millis() as u64)
+    };
+    // Type mapping follows upstream legacyNames (kind → session type).
+    let payload = match error {
+        ProviderError::MissingApiKey => CompactionErrorPayload {
+            ty: "unknown".to_string(),
+            message: error.to_string(),
+            status: None,
+            response_body: None,
+            retry_after_ms: None,
+        },
+        ProviderError::HttpStatus {
+            status,
+            body,
+            retry_after,
+        } => {
+            let ty = match *status {
+                429 => "provider.rate-limit",
+                401 | 403 => "provider.auth",
+                400..=499 => "provider.invalid-request",
+                _ => "provider.internal",
+            };
+            CompactionErrorPayload {
+                ty: ty.to_string(),
+                message: body.clone(),
+                status: Some(*status),
+                response_body: (!body.is_empty()).then(|| body.clone()),
+                retry_after_ms: retry_ms(retry_after),
+            }
+        }
+        ProviderError::UsageLimit(message) => CompactionErrorPayload {
+            ty: "provider.quota".to_string(),
+            message: message.clone(),
+            status: None,
+            response_body: None,
+            retry_after_ms: None,
+        },
+        ProviderError::Request(_) | ProviderError::Transport(_) => CompactionErrorPayload {
+            ty: "provider.transport".to_string(),
+            message: error.to_string(),
+            status: None,
+            response_body: None,
+            retry_after_ms: None,
+        },
+        ProviderError::Json(_) => CompactionErrorPayload {
+            ty: "provider.invalid-output".to_string(),
+            message: error.to_string(),
+            status: None,
+            response_body: None,
+            retry_after_ms: None,
+        },
+        ProviderError::Stream {
+            message,
+            retry_after,
+        } => CompactionErrorPayload {
+            ty: "provider.transport".to_string(),
+            message: message.clone(),
+            status: None,
+            response_body: None,
+            retry_after_ms: retry_ms(retry_after),
+        },
+        ProviderError::ContentFilter(message) => CompactionErrorPayload {
+            ty: "provider.content-filter".to_string(),
+            message: message.clone(),
+            status: None,
+            response_body: None,
+            retry_after_ms: None,
+        },
+    };
+    session_error_value(&payload)
+}
+
+/// Upstream wraps non-record tool input as `{value}` for Called.
+fn canonical_tool_input_value(args: &Value) -> Value {
+    if args.is_object() {
+        args.clone()
+    } else {
+        json!({"value": args})
+    }
+}
+
+fn tool_error_type(class: Option<&stark_tools::ToolErrorClass>) -> &'static str {
+    // Upstream session-error types for tool failures (to-session-error):
+    // local execution failures collapse to tool.execution; permission
+    // blocks keep their own type; cancellation is `aborted`.
+    match class {
+        Some(stark_tools::ToolErrorClass::Blocked) => "permission.rejected",
+        Some(stark_tools::ToolErrorClass::Cancelled) => "aborted",
+        _ => "tool.execution",
+    }
+}
+
 /// Session-cumulative usage totals seeded from durable usage
 /// records (upstream projector sums), as
 /// (input-miss, visible-output, reasoning, cache-read, cost).
@@ -575,6 +675,100 @@ impl RunContext {
                     "reasoning": totals.2,
                     "cache": {"read": totals.3, "write": 0},
                 },
+            }),
+        );
+    }
+
+    fn canonical_step_failed(
+        &self,
+        message_id: &str,
+        error: Value,
+        finish: Option<&str>,
+        raw_finish: Option<&str>,
+        tokens: Option<&crate::history::Tokens>,
+        cost: f64,
+    ) {
+        let mut data = json!({
+            "sessionID": self.chat_id,
+            "assistantMessageID": message_id,
+            "error": error,
+        });
+        if let Some(finish) = finish {
+            data["finish"] = json!(finish);
+        }
+        if let Some(raw) = raw_finish {
+            data["rawFinish"] = json!(raw);
+        }
+        if let Some(tokens) = tokens {
+            data["cost"] = json!(cost);
+            data["tokens"] = json!({
+                "input": tokens.input,
+                "output": tokens.output.saturating_sub(tokens.reasoning),
+                "reasoning": tokens.reasoning,
+                "cache": {"read": tokens.cache_read, "write": tokens.cache_write},
+            });
+        }
+        self.emit("session.step.failed", data);
+    }
+
+    /// Canonical tool-input streaming for one provider fragment:
+    /// started once id+name are both known, delta per fragment.
+    #[allow(clippy::too_many_arguments)]
+    fn canonical_tool_input_fragment(
+        &self,
+        message_id: &str,
+        index: usize,
+        started: &mut std::collections::HashSet<usize>,
+        pending: &mut std::collections::HashMap<usize, String>,
+        call_id: &Option<String>,
+        call_name: &Option<String>,
+        delta: Option<&str>,
+    ) {
+        if let (Some(cid), Some(cname)) = (call_id, call_name)
+            && started.insert(index)
+        {
+            self.emit(
+                "session.tool.input.started",
+                json!({"sessionID": self.chat_id, "assistantMessageID": message_id, "id": cid, "name": cname}),
+            );
+            // Flush any fragments that arrived before id+name were known.
+            if let Some(buffered) = pending.remove(&index)
+                && !buffered.is_empty()
+            {
+                self.emit(
+                    "session.tool.input.delta",
+                    json!({"sessionID": self.chat_id, "assistantMessageID": message_id, "id": cid, "delta": buffered}),
+                );
+            }
+        }
+        if started.contains(&index)
+            && let (Some(cid), Some(fragment)) = (call_id, delta)
+        {
+            self.emit(
+                "session.tool.input.delta",
+                json!({"sessionID": self.chat_id, "assistantMessageID": message_id, "id": cid, "delta": fragment}),
+            );
+        } else if let Some(fragment) = delta {
+            pending.entry(index).or_default().push_str(fragment);
+        }
+    }
+
+    fn canonical_retry_scheduled(
+        &self,
+        message_id: &str,
+        attempt: u64,
+        delay: Duration,
+        error: &ProviderError,
+    ) {
+        let at = chrono::Utc::now().timestamp_millis() + delay.as_millis() as i64;
+        self.emit(
+            "session.retry.scheduled",
+            json!({
+                "sessionID": self.chat_id,
+                "assistantMessageID": message_id,
+                "attempt": attempt,
+                "at": at,
+                "error": provider_session_error(error),
             }),
         );
     }
@@ -2059,6 +2253,36 @@ async fn run_agent_inner(
         };
 
         let step_dispatched_at = chrono::Utc::now().timestamp_millis();
+        // Shared retry policy counter for this step (upstream
+        // ModelRetry: init 1, increment before scheduling → first = 2).
+        let mut step_retry_attempt: u64 = 1;
+        // Canonical step identity minted at dispatch so retries and
+        // the started event share one assistant id (upstream
+        // publishes Step.Started lazily with the dispatch time).
+        let step_message_id = format!("msg_{}", uuid::Uuid::new_v4().simple());
+        let mut recordable_id: Option<String> = Some(step_message_id.clone());
+        {
+            let parts = crate::plugins::parse_model_ref(&ctx.model);
+            let provider_id = if parts.provider_id.is_empty() {
+                ctx.provider.config().mode.clone()
+            } else {
+                parts.provider_id.clone()
+            };
+            let mut model_json = json!({"providerID": provider_id, "id": parts.id});
+            if let Some(variant) = parts.variant {
+                model_json["variant"] = json!(variant);
+            }
+            ctx.emit(
+                "session.step.started",
+                json!({
+                    "sessionID": ctx.chat_id,
+                    "assistantMessageID": &step_message_id,
+                    "agent": ctx.scope,
+                    "model": model_json,
+                    "started": step_dispatched_at,
+                }),
+            );
+        }
         let mut stream: EventStream = {
             let max_attempts = stark_providers::stream_max_retries();
             let mut attempt = 0u64;
@@ -2139,6 +2363,13 @@ async fn run_agent_inner(
                                 Delta::text(format!("_Reconnecting ({attempt}/{max_attempts})…_"))
                                     .with_agent(agent_label.clone()),
                             );
+                            step_retry_attempt += 1;
+                            ctx.canonical_retry_scheduled(
+                                &step_message_id,
+                                step_retry_attempt,
+                                delay,
+                                &error,
+                            );
                             tokio::time::sleep(delay).await;
                             continue;
                         }
@@ -2158,6 +2389,14 @@ async fn run_agent_inner(
                             fail(&ctx, &mut state, error.to_string()).await;
                         }
                         timing.end_phase(turn_timing::Phase::Sampling);
+                        ctx.canonical_step_failed(
+                            &step_message_id,
+                            provider_session_error(&error),
+                            None,
+                            None,
+                            None,
+                            0.0,
+                        );
                         return Err(RunError::Provider(error));
                     }
                 }
@@ -2177,13 +2416,9 @@ async fn run_agent_inner(
         // still drained briefly for the trailing usage chunk, then endings
         // after this point are accepted instead of retried.
         let mut completion_seen = false;
-        // Canonical step identity + part tracking (session.step.* /
-        // session.text.* / session.reasoning.* alongside the Stark
-        // `delta` stream). The assistant id is minted up front so
-        // step.started can carry it; the record sites claim it via
-        // `recordable_id.take()`.
-        let step_message_id = format!("msg_{}", uuid::Uuid::new_v4().simple());
-        let mut recordable_id: Option<String> = Some(step_message_id.clone());
+        // Canonical part tracking (session.text.* / reasoning.*)
+        // alongside the Stark `delta` stream; step identity was
+        // minted at dispatch above.
         let mut step_first_token = false;
         let mut step_streamed = false;
         let mut step_cost = 0f64;
@@ -2191,30 +2426,11 @@ async fn run_agent_inner(
         let mut next_text_ordinal: usize = 0;
         let mut next_reasoning_ordinal: usize = 0;
         let mut step_ended_emitted = false;
+        let mut tool_inputs_started: std::collections::HashSet<usize> = Default::default();
+        let mut tool_inputs_ended: std::collections::HashSet<usize> = Default::default();
+        let mut tool_input_pending: std::collections::HashMap<usize, String> = Default::default();
         let mut text_part_buffer = String::new();
         let mut reasoning_part_buffer = String::new();
-        {
-            let parts = crate::plugins::parse_model_ref(&ctx.model);
-            let provider_id = if parts.provider_id.is_empty() {
-                ctx.provider.config().mode.clone()
-            } else {
-                parts.provider_id.clone()
-            };
-            let mut model_json = json!({"providerID": provider_id, "id": parts.id});
-            if let Some(variant) = parts.variant {
-                model_json["variant"] = json!(variant);
-            }
-            ctx.emit(
-                "session.step.started",
-                json!({
-                    "sessionID": ctx.chat_id,
-                    "assistantMessageID": &step_message_id,
-                    "agent": ctx.scope,
-                    "model": model_json,
-                    "started": step_dispatched_at,
-                }),
-            );
-        }
         // Watchdog: a provider that stops emitting (dead socket, stalled
         // gateway) must not hang a run forever and burn wall-clock. Reset on
         // every event; 0 disables it.
@@ -2227,6 +2443,14 @@ async fn run_agent_inner(
             let event = tokio::select! {
                 _ = ctx.cancel.cancelled() => {
                     timing.end_phase(turn_timing::Phase::Sampling);
+                    ctx.canonical_step_failed(
+                        &step_message_id,
+                        json!({"type": "aborted", "message": "Run aborted."}),
+                        None,
+                        None,
+                        step_tokens.as_ref(),
+                        step_cost,
+                    );
                     finish_aborted(&ctx, &mut state, rollout.as_mut(), &text, &reasoning, Some(&turn_id)).await;
                     return Ok(());
                 }
@@ -2241,6 +2465,14 @@ async fn run_agent_inner(
                     } else {
                         fail(&ctx, &mut state, message.clone()).await;
                     }
+                    ctx.canonical_step_failed(
+                        &step_message_id,
+                        json!({"type": "provider.transport", "message": message}),
+                        None,
+                        None,
+                        step_tokens.as_ref(),
+                        step_cost,
+                    );
                     return Err(RunError::Message(message));
                 }
                 _ = tokio::time::sleep(STREAM_DRAIN_GRACE), if completion_seen => {
@@ -2370,7 +2602,12 @@ async fn run_agent_inner(
                     usage_totals.3 += cached;
                     usage_totals.4 += cost;
                 }
-                Ok(ProviderEvent::CustomTool { .. }) => {
+                Ok(ProviderEvent::CustomTool {
+                    index,
+                    id,
+                    name,
+                    input,
+                }) => {
                     if !step_first_token {
                         step_first_token = true;
                         ctx.emit(
@@ -2383,6 +2620,26 @@ async fn run_agent_inner(
                         &mut open_part,
                         &mut text_part_buffer,
                         &mut reasoning_part_buffer,
+                    );
+                    let fragment = input.clone();
+                    let call = calls.entry(index).or_default();
+                    if let Some(id) = id {
+                        call.id = Some(id);
+                    }
+                    if let Some(name) = name {
+                        call.name = Some(name);
+                    }
+                    if let Some(fragment_text) = &fragment {
+                        call.arguments.push_str(fragment_text);
+                    }
+                    ctx.canonical_tool_input_fragment(
+                        &step_message_id,
+                        index,
+                        &mut tool_inputs_started,
+                        &mut tool_input_pending,
+                        &call.id,
+                        &call.name,
+                        fragment.as_deref(),
                     );
                 }
                 Ok(ProviderEvent::ToolCallFinal {
@@ -2417,6 +2674,24 @@ async fn run_agent_inner(
                     if header.is_some() {
                         call.custom_header = header;
                     }
+                    ctx.canonical_tool_input_fragment(
+                        &step_message_id,
+                        index,
+                        &mut tool_inputs_started,
+                        &mut tool_input_pending,
+                        &call.id,
+                        &call.name,
+                        None,
+                    );
+                    if tool_inputs_started.contains(&index)
+                        && tool_inputs_ended.insert(index)
+                        && let Some(cid) = &call.id
+                    {
+                        ctx.emit(
+                            "session.tool.input.ended",
+                            json!({"sessionID": ctx.chat_id, "assistantMessageID": &step_message_id, "id": cid, "text": call.arguments}),
+                        );
+                    }
                 }
                 Ok(ProviderEvent::ToolCall {
                     index,
@@ -2438,6 +2713,7 @@ async fn run_agent_inner(
                         &mut text_part_buffer,
                         &mut reasoning_part_buffer,
                     );
+                    let fragment = arguments.clone();
                     let call = calls.entry(index).or_default();
                     if let Some(id) = id {
                         call.id = Some(id);
@@ -2445,9 +2721,18 @@ async fn run_agent_inner(
                     if let Some(name) = name {
                         call.name = Some(name);
                     }
-                    if let Some(arguments) = arguments {
-                        call.arguments.push_str(&arguments);
+                    if let Some(arguments) = &fragment {
+                        call.arguments.push_str(arguments);
                     }
+                    ctx.canonical_tool_input_fragment(
+                        &step_message_id,
+                        index,
+                        &mut tool_inputs_started,
+                        &mut tool_input_pending,
+                        &call.id,
+                        &call.name,
+                        fragment.as_deref(),
+                    );
                 }
                 Ok(ProviderEvent::Done {
                     finish_reason: reason,
@@ -2521,6 +2806,13 @@ async fn run_agent_inner(
                             ))
                             .with_agent(agent_label.clone()),
                         );
+                        step_retry_attempt += 1;
+                        ctx.canonical_retry_scheduled(
+                            &step_message_id,
+                            step_retry_attempt,
+                            delay,
+                            &error,
+                        );
                         tokio::time::sleep(delay).await;
                         // Discard this attempt and restart the turn. The
                         // per-turn locals are dropped; the next iteration
@@ -2544,6 +2836,16 @@ async fn run_agent_inner(
                         fail(&ctx, &mut state, error.to_string()).await;
                     }
                     timing.end_phase(turn_timing::Phase::Sampling);
+                    ctx.canonical_step_failed(
+                        &step_message_id,
+                        provider_session_error(&error),
+                        matches!(error, ProviderError::ContentFilter(_))
+                            .then_some("content-filter"),
+                        matches!(error, ProviderError::ContentFilter(_))
+                            .then_some("content_filter"),
+                        step_tokens.as_ref(),
+                        step_cost,
+                    );
                     return Err(RunError::Provider(error));
                 }
             }
@@ -2628,6 +2930,27 @@ async fn run_agent_inner(
         // This sampling attempt completed: it consumes one step of the
         // allowance (upstream `step++` per attempt outcome).
         step += 1;
+
+        // Tool input settlement for every accumulated call (the
+        // text-final path below only runs when calls is empty).
+        for (index, call) in &calls {
+            if tool_inputs_ended.contains(index) {
+                continue;
+            }
+            let (Some(cid), Some(cname)) = (&call.id, &call.name) else {
+                continue;
+            };
+            if tool_inputs_started.insert(*index) {
+                ctx.emit(
+                    "session.tool.input.started",
+                    json!({"sessionID": ctx.chat_id, "assistantMessageID": &step_message_id, "id": cid, "name": cname}),
+                );
+            }
+            ctx.emit(
+                "session.tool.input.ended",
+                json!({"sessionID": ctx.chat_id, "assistantMessageID": &step_message_id, "id": cid, "text": call.arguments}),
+            );
+        }
 
         if calls.is_empty() {
             // `finish_reason: tool_calls` with no delivered call is a broken
@@ -3166,7 +3489,19 @@ async fn run_agent_inner(
                     Delta::tool_finished(&call.function.name, "{}", false, 0, notice)
                         .with_agent(agent_label.clone()),
                 );
+                ctx.emit(
+                    "session.tool.failed",
+                    json!({"sessionID": ctx.chat_id, "assistantMessageID": &step_message_id, "id": &call.id, "error": {"type": "tool.input-incomplete", "message": notice}, "executed": false}),
+                );
             }
+            ctx.canonical_finish_step(
+                &step_message_id,
+                finish_reason.as_deref(),
+                step_tokens.as_ref(),
+                step_cost,
+                &usage_totals,
+                &mut step_ended_emitted,
+            );
             continue;
         }
 
@@ -3202,6 +3537,12 @@ async fn run_agent_inner(
                 ctx.emit_delta(
                     Delta::tool_started(&call.function.name, &args_text)
                         .with_agent(agent_label.clone()),
+                );
+                // Called publishes before dispatch (upstream order);
+                // the main loop skips ready calls.
+                ctx.emit(
+                    "session.tool.called",
+                    json!({"sessionID": ctx.chat_id, "assistantMessageID": &step_message_id, "id": &call.id, "input": canonical_tool_input_value(args), "executed": false}),
                 );
                 groups
                     .entry(resource_key(&call.function.name, args, index))
@@ -3239,6 +3580,14 @@ async fn run_agent_inner(
         for (call_index, call) in tool_calls.into_iter().enumerate() {
             if ctx.cancel.is_cancelled() {
                 timing.end_phase(turn_timing::Phase::ToolBlocking);
+                ctx.canonical_step_failed(
+                    &step_message_id,
+                    json!({"type": "aborted", "message": "Run aborted."}),
+                    None,
+                    None,
+                    step_tokens.as_ref(),
+                    step_cost,
+                );
                 finish_aborted(&ctx, &mut state, rollout.as_mut(), "", "", Some(&turn_id)).await;
                 return Ok(());
             }
@@ -3278,8 +3627,11 @@ async fn run_agent_inner(
                 if count >= limit && !doom_allowed.contains(&call.function.name) {
                     // The doom_loop rule decides: deny blocks, ask prompts, allow
                     // lets the repeat through for the rest of this run.
-                    if let Some(blocked) =
-                        stark_tools::doom_loop_gate(&tools, &call.function.name).await
+                    // Precomputed (parallel) calls already dispatched;
+                    // blocking them here would misreport execution.
+                    if !ready
+                        && let Some(blocked) =
+                            stark_tools::doom_loop_gate(&tools, &call.function.name).await
                     {
                         let notice = blocked.content;
                         messages.push(ChatMessage::tool(&call.id, &notice));
@@ -3310,12 +3662,30 @@ async fn run_agent_inner(
                             )
                             .with_agent(agent_label.clone()),
                         );
+                        ctx.emit(
+                            "session.tool.called",
+                            json!({"sessionID": ctx.chat_id, "assistantMessageID": &step_message_id, "id": &call.id, "input": canonical_tool_input_value(&args), "executed": false}),
+                        );
+                        ctx.emit(
+                            "session.tool.failed",
+                            json!({"sessionID": ctx.chat_id, "assistantMessageID": &step_message_id, "id": &call.id, "error": {"type": "permission.rejected", "message": notice}, "executed": false}),
+                        );
                         continue;
                     }
                     doom_allowed.insert(call.function.name.clone());
                 }
             }
 
+            // Upstream `executed` marks provider-hosted tools; Stark
+            // tools always run locally. Malformed input never reaches
+            // Called (it fails terminally as tool.input-json below).
+            let args_ok = args_result.is_ok();
+            if args_ok && !ready {
+                ctx.emit(
+                    "session.tool.called",
+                    json!({"sessionID": ctx.chat_id, "assistantMessageID": &step_message_id, "id": &call.id, "input": canonical_tool_input_value(&args), "executed": false}),
+                );
+            }
             let started = Instant::now();
             let mut outcome = if let Err(error) = args_result {
                 ToolOutcome::err_class(
@@ -3606,6 +3976,23 @@ async fn run_agent_inner(
                 delta = delta.with_metadata(metadata.clone());
             }
             ctx.emit_delta(delta);
+            if outcome.is_error {
+                let mut data = json!({"sessionID": ctx.chat_id, "assistantMessageID": &step_message_id, "id": &call.id, "error": {"type": if args_ok { tool_error_type(outcome.class.as_ref()) } else { "tool.input-json" }, "message": outcome.content}, "executed": false});
+                if let Some(metadata) = &outcome.metadata
+                    && metadata.is_object()
+                {
+                    data["metadata"] = metadata.clone();
+                }
+                ctx.emit("session.tool.failed", data);
+            } else {
+                let mut data = json!({"sessionID": ctx.chat_id, "assistantMessageID": &step_message_id, "id": &call.id, "content": [{"type": "text", "text": outcome.content}], "executed": false});
+                if let Some(metadata) = &outcome.metadata
+                    && metadata.is_object()
+                {
+                    data["metadata"] = metadata.clone();
+                }
+                ctx.emit("session.tool.success", data);
+            }
             if let Some(plan) = &outcome.plan {
                 state.plan = Some(plan.clone());
                 ctx.emit_state(&mut state);
@@ -3692,6 +4079,14 @@ async fn run_agent_inner(
                 return Err(RunError::Message(message));
             }
         }
+        ctx.canonical_finish_step(
+            &step_message_id,
+            finish_reason.as_deref(),
+            ended_tokens.as_ref(),
+            step_cost,
+            &usage_totals,
+            &mut step_ended_emitted,
+        );
         timing.end_phase(turn_timing::Phase::ToolBlocking);
 
         if last_step {
@@ -5971,6 +6366,35 @@ return await tools.read({ file_path: "a.txt" })"#;
             .unwrap()
     }
 
+    async fn mock_canonical_tool_provider(
+        axum::extract::State(counter): axum::extract::State<Arc<AtomicUsize>>,
+        Json(_body): Json<Value>,
+    ) -> Response {
+        let turn = counter.fetch_add(1, Ordering::SeqCst);
+        let payload = if turn == 0 {
+            vec![
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"todowrite","arguments":"{\"todos\":"}}]}}]}),
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"[{\"content\":\"x\",\"status\":\"pending\"}] }"}}]}}]}),
+                json!({"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}),
+                json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+            ]
+        } else {
+            vec![
+                json!({"choices":[{"delta":{"content":"Planned"}}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+            ]
+        };
+        let mut body = String::new();
+        for item in payload {
+            body.push_str(&format!("data: {item}\n\n"));
+        }
+        body.push_str("data: [DONE]\n\n");
+        Response::builder()
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .body(Body::from(body))
+            .unwrap()
+    }
+
     async fn mock_plan_provider(
         axum::extract::State(counter): axum::extract::State<Arc<AtomicUsize>>,
         Json(_body): Json<Value>,
@@ -6490,6 +6914,135 @@ return await tools.read({ file_path: "a.txt" })"#;
                 .any(|id| id.as_deref() == Some(step_id)),
             "{assistant_ids:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn canonical_tool_events_stream_in_upstream_order() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let counter = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route("/chat/completions", post(mock_canonical_tool_provider))
+            .with_state(counter);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChatStore::open(dir.path()).await.unwrap();
+        let provider = Provider::new(ProviderConfig {
+            mode: "deepseek".to_string(),
+            base_url: format!("http://{address}"),
+            api_key: "test".to_string(),
+            model: "mock".to_string(),
+        })
+        .unwrap();
+        let (tx, _rx) = broadcast::channel(512);
+        let mut events = tx.subscribe();
+        let ctx = RunContext {
+            group: None,
+            chat_id: "canonical-tool-chat".to_string(),
+            workspace_id: "ws-harness".to_string(),
+            workspace: dir.path().to_path_buf(),
+            role: Some("General".to_string()),
+            scope: "general".to_string(),
+            depth: 0,
+            file_access: crate::FileAccess::Write,
+            model: "mock".to_string(),
+            temperature: 0.0,
+            images: Vec::new(),
+            provider,
+            store: store.clone(),
+            questions: Arc::new(QuestionBroker::new()),
+            tx,
+            latest: Arc::new(Mutex::new(None)),
+            steering: Arc::new(Mutex::new(VecDeque::new())),
+            follow_up: Arc::new(Mutex::new(VecDeque::new())),
+            checkpoint: None,
+            cancel: CancellationToken::new(),
+            config: None,
+            on_job_done: None,
+            permission_asker: None,
+        };
+        run_agent(ctx, "plan it".to_string()).await.unwrap();
+
+        let mut collected = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            collected.push(event);
+        }
+        let canonical: Vec<ServerEvent> = collected
+            .iter()
+            .filter(|event| {
+                event.event.starts_with("session.step.")
+                    || event.event.starts_with("session.text.")
+                    || event.event.starts_with("session.reasoning.")
+                    || event.event.starts_with("session.tool.")
+                    || event.event == "session.usage.updated"
+            })
+            .cloned()
+            .collect();
+        let kinds: Vec<&str> = canonical.iter().map(|event| event.event.as_str()).collect();
+        assert_eq!(
+            &kinds[..9],
+            vec![
+                "session.step.started",
+                "session.step.first-token",
+                "session.tool.input.started",
+                "session.tool.input.delta",
+                "session.tool.input.delta",
+                "session.step.streamed",
+                "session.tool.input.ended",
+                "session.tool.called",
+                "session.tool.success",
+            ],
+            "{kinds:?}\n{collected:?}"
+        );
+        let step_id = canonical[0].data["assistantMessageID"].as_str().unwrap();
+        let input_ended = canonical
+            .iter()
+            .find(|event| event.event == "session.tool.input.ended")
+            .expect("input.ended");
+        assert_eq!(input_ended.data["id"], "c1");
+        assert!(
+            input_ended.data["text"].as_str().unwrap().contains("todos"),
+            "{input_ended:?}"
+        );
+        let called = canonical
+            .iter()
+            .find(|event| event.event == "session.tool.called")
+            .expect("tool.called");
+        assert_eq!(called.data["id"], "c1");
+        assert_eq!(called.data["executed"], false);
+        assert!(called.data["input"]["todos"].is_array(), "{called:?}");
+        let success = canonical
+            .iter()
+            .find(|event| event.event == "session.tool.success")
+            .expect("tool.success");
+        assert_eq!(success.data["executed"], false);
+        assert_eq!(success.data["content"][0]["type"], "text");
+        let ended = canonical
+            .iter()
+            .find(|event| event.event == "session.step.ended")
+            .expect("step.ended for tool step");
+        assert_eq!(ended.data["assistantMessageID"].as_str(), Some(step_id));
+        assert_eq!(ended.data["finish"], "tool-calls");
+        assert_eq!(ended.data["rawFinish"], "tool_calls");
+        // Second sampling step starts fresh and ends with stop.
+        let second_started: Vec<&ServerEvent> = canonical
+            .iter()
+            .filter(|event| event.event == "session.step.started")
+            .collect();
+        assert_eq!(second_started.len(), 2, "{kinds:?}");
+        assert_ne!(
+            second_started[1].data["assistantMessageID"].as_str(),
+            Some(step_id)
+        );
+        let stop_ended = canonical
+            .iter()
+            .filter(|event| event.event == "session.step.ended")
+            .nth(1)
+            .expect("second step.ended");
+        assert_eq!(stop_ended.data["finish"], "stop");
     }
 
     #[tokio::test]

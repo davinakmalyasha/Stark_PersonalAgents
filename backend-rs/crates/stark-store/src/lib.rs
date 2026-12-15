@@ -2488,6 +2488,26 @@ impl ChatStore {
         Ok(result.rows_affected() > 0)
     }
 
+    /// Conditional rename: applies only when the stored title still
+    /// equals `expected` (title-generation race guard).
+    pub async fn update_chat_title_if_current(
+        &self,
+        chat_id: &str,
+        title: &str,
+        expected: &str,
+    ) -> Result<bool, StoreError> {
+        validate_chat_id(chat_id)?;
+        let result =
+            sqlx::query("UPDATE chats SET title = ?, updated_at = ? WHERE id = ? AND title = ?")
+                .bind(title)
+                .bind(now_iso())
+                .bind(chat_id)
+                .bind(expected)
+                .execute(&self.pool)
+                .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     pub async fn update_chat_title(&self, chat_id: &str, title: &str) -> Result<bool, StoreError> {
         validate_chat_id(chat_id)?;
         let result = sqlx::query("UPDATE chats SET title = ?, updated_at = ? WHERE id = ?")

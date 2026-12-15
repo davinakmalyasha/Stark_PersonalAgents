@@ -927,6 +927,7 @@ fn tokens_from_usage(usage: &Usage) -> Tokens {
 #[allow(clippy::too_many_arguments)]
 async fn stream_summary(
     provider: &Provider,
+    model: &str,
     cancel: &CancellationToken,
     messages: &[ChatMessage],
     tools: &[Value],
@@ -937,6 +938,11 @@ async fn stream_summary(
     spend: &mut Tokens,
     sink: &Option<Arc<Mutex<Vec<Tokens>>>>,
 ) -> Result<String, SendError> {
+    // The compaction agent's model rides the session provider client
+    // (upstream resolves provider+model; Stark applies the model id).
+    let effective = provider
+        .with_model(model)
+        .unwrap_or_else(|_| provider.clone());
     let session = ProviderSession {
         session_id,
         affinity,
@@ -944,7 +950,7 @@ async fn stream_summary(
         max_tokens,
         text_verbosity,
     };
-    let mut stream = match provider
+    let mut stream = match effective
         .stream_chat_for_session(messages, tools, 0.0, session)
         .await
     {
@@ -1290,6 +1296,7 @@ async fn send_prompted(
     );
     let reply = stream_summary(
         provider,
+        &loaded.model.ref_id,
         cancel,
         &messages,
         &base.tools,
@@ -1318,6 +1325,7 @@ async fn send_prompted(
     );
     let retry = stream_summary(
         provider,
+        &loaded.model.ref_id,
         cancel,
         &nudged_messages,
         &base.tools,

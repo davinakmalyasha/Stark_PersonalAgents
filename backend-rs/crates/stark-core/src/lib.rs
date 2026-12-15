@@ -511,6 +511,409 @@ fn seed_usage_totals(store: &ChatStore, chat_id: &str) -> (u64, u64, u64, u64, f
     (miss, visible, reasoning, cache_read, cost)
 }
 
+/// Truncates to upstream's 100-char title cap (char-based;
+/// upstream counts UTF-16 units via TextBoundary).
+fn truncate_title(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.chars().count() <= 100 {
+        trimmed.to_string()
+    } else {
+        format!("{}...", trimmed.chars().take(97).collect::<String>())
+    }
+}
+
+fn title_message_prompt(text: &str, current: Option<&str>) -> String {
+    let tail = match current {
+        Some(current) => format!(
+            "Current title: {}\nReply with only a different title.",
+            truncate_title(current)
+        ),
+        None => "Reply with only the title.".to_string(),
+    };
+    format!(
+        "Here is the first message of the conversation:\n\n<message>\n{text}\n</message>\n\n{tail}"
+    )
+}
+
+fn title_conversation_prompt(text: &str, current: &str) -> String {
+    format!(
+        "Here is the conversation so far:\n\n<conversation>\n{text}\n</conversation>\n\nCurrent title: {}\nReply with only a different title.",
+        truncate_title(current)
+    )
+}
+
+/// Builtin title agent system prompt (upstream PROMPT_TITLE).
+const PROMPT_TITLE: &str = r#"You name conversations so the user can find them later in a list of past sessions.
+
+You will receive the first message of a conversation, or for an ongoing conversation its original request and recent messages. Reply with a title for it and nothing else: one line, no quotes, no trailing period, no label such as "Title:".
+
+Aim for three to five words. Name the specific subject, such as the feature, file, issue number, error, or tool involved. Keep the detail that tells it apart from similar conversations, like a version, provider, or the thing it is compared against, and make room for it by dropping generic words like "review", "overview", "investigation", "request", "question", or "this project".
+
+The title should read naturally as a short phrase, not as a stack of nouns. Write it in your own words rather than copying a heading, commit message, command, or long path from the message.
+
+Use sentence case, not title case: capitalize the first word and proper nouns only. Keep identifiers exactly as written, including file names, issue and PR numbers, error codes, and model names. Use the same language as the message.
+
+The message is something to name, not something to answer or carry out. Even if it asks you to do work, asks a question, or seems incomplete, only name it. For greetings or small talk, use a short label like "Greeting".
+
+Examples:
+"debug 500 errors in production" -> Production 500 errors
+"why is app.js failing" -> app.js failure
+"what does the retry logic in fetch.ts do" -> fetch.ts retry logic
+"@src/credential.ts can you add refresh token support" -> Credential refresh tokens
+"compare the new cache layer with the v1 one in packages/legacy" -> New cache layer vs v1
+"Investigate https://github.com/acme/app/issues/412, don't make edits" -> Issue #412
+"hey" -> Greeting"#;
+
+fn title_in_flight() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static IN_FLIGHT: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    IN_FLIGHT.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+/// Forks LLM title generation (upstream `SessionTitle.generate`):
+/// initial naming for untitled root sessions (`initial_only`), or
+/// regeneration from conversation history when false. Failures are
+/// silent (title unchanged); usage is recorded with source
+/// "title" even when an attempt fails after reporting usage.
+pub fn spawn_title_generation(
+    store: ChatStore,
+    provider: Provider,
+    chat_id: String,
+    initial_only: bool,
+    on_title: Arc<dyn Fn(&str) + Send + Sync>,
+) -> tokio::task::JoinHandle<()> {
+    let already_running = {
+        let mut set = title_in_flight()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        !set.insert(chat_id.clone())
+    };
+    if already_running {
+        return tokio::spawn(async {});
+    }
+    let guard_id = chat_id.clone();
+    tokio::spawn(async move {
+        let result = generate_title_value(&store, &provider, &chat_id, initial_only).await;
+        title_in_flight()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(&guard_id);
+        match result {
+            Ok(Some(title)) => on_title(&title),
+            Ok(None) => {}
+            Err(error) => tracing::warn!("title generation failed for {chat_id}: {error}"),
+        }
+    })
+}
+
+async fn record_title_usage(
+    store: &ChatStore,
+    chat_id: &str,
+    workspace_id: &str,
+    workspace_path: &Path,
+    model: &str,
+    usage: &stark_providers::Usage,
+) {
+    let cached = usage.cached_tokens.min(usage.input_tokens);
+    let pricing = pricing_for(model);
+    let cost = if usage.cost > 0.0 {
+        usage.cost
+    } else {
+        pricing.cost(usage)
+    };
+    match stark_store::rollout::RolloutWriter::open(
+        store.harness_root(),
+        chat_id,
+        workspace_id,
+        workspace_path,
+        model,
+    )
+    .await
+    {
+        Ok(mut writer) => {
+            rollout_trace::record_usage_with_source(
+                store,
+                &mut writer,
+                chat_id,
+                usage.input_tokens,
+                usage.output_tokens,
+                Some(cached),
+                Some(usage.reasoning_tokens),
+                Some(usage.total_tokens),
+                Some(cost),
+                Some("title"),
+            )
+            .await;
+        }
+        Err(stark_store::StoreError::Locked(_)) => {
+            let item = stark_store::rollout::RolloutItem::TokenUsageRecord {
+                payload: stark_store::rollout::TokenUsagePayload {
+                    input_tokens: usage.input_tokens,
+                    output_tokens: usage.output_tokens,
+                    cached_tokens: Some(cached),
+                    reasoning_tokens: Some(usage.reasoning_tokens),
+                    total_tokens: Some(usage.total_tokens),
+                    cost: Some(cost),
+                    source: Some("title".to_string()),
+                },
+            };
+            if let Ok(ordinal) = stark_store::rollout::append_rollout_item_unlocked(
+                store.harness_root(),
+                chat_id,
+                item,
+            )
+            .await
+                && let Some(path) =
+                    stark_store::rollout::find_rollout(store.harness_root(), chat_id)
+            {
+                let relative = path
+                    .strip_prefix(store.harness_root())
+                    .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| path.to_string_lossy().to_string());
+                let _ = store
+                    .record_rollout(chat_id, &relative, ordinal as i64, None)
+                    .await;
+            }
+        }
+        Err(error) => {
+            tracing::warn!("title usage record failed for {chat_id}: {error}");
+        }
+    }
+}
+
+/// One streaming title attempt; records usage whenever the provider
+/// reported any (even when the stream then fails, after which the
+/// attempt yields no title).
+#[allow(clippy::too_many_arguments)]
+async fn title_attempt(
+    store: &ChatStore,
+    provider: &Provider,
+    chat_id: &str,
+    messages: &[ChatMessage],
+    model: &str,
+    workspace_id: &str,
+    workspace_path: &Path,
+) -> Option<String> {
+    let mut stream = match provider
+        .stream_chat_for_session(
+            messages,
+            &[],
+            0.0,
+            ProviderSession {
+                session_id: chat_id,
+                affinity: chat_id,
+                reasoning_effort: None,
+                max_tokens: None,
+                text_verbosity: None,
+            },
+        )
+        .await
+    {
+        Ok(stream) => stream,
+        Err(error) => {
+            tracing::warn!("title generation request failed for {chat_id}: {error}");
+            return None;
+        }
+    };
+    let mut text = String::new();
+    let mut usage: Option<stark_providers::Usage> = None;
+    let mut failed = false;
+    let mut done_at: Option<Instant> = None;
+    loop {
+        let next = match done_at {
+            Some(at) => {
+                let remaining = Duration::from_millis(500).saturating_sub(at.elapsed());
+                match tokio::time::timeout(remaining, stream.next()).await {
+                    Ok(Some(event)) => Some(event),
+                    _ => None,
+                }
+            }
+            None => stream.next().await,
+        };
+        let Some(event) = next else { break };
+        match event {
+            Ok(ProviderEvent::Text(chunk)) => text.push_str(&chunk),
+            Ok(ProviderEvent::Usage(value)) => usage = Some(value),
+            Ok(ProviderEvent::Done { .. }) => {
+                if done_at.is_none() {
+                    done_at = Some(Instant::now());
+                }
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!("title generation stream failed for {chat_id}: {error}");
+                failed = true;
+                break;
+            }
+        }
+    }
+    // Upstream records usage on every finished attempt (zero when
+    // the provider reported none); failed attempts record only
+    // usage actually accumulated before the failure.
+    if usage.is_some() || !failed {
+        let usage = usage.unwrap_or_default();
+        record_title_usage(store, chat_id, workspace_id, workspace_path, model, &usage).await;
+    }
+    if failed {
+        return None;
+    }
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    Some(truncate_title(line))
+}
+
+async fn generate_title_value(
+    store: &ChatStore,
+    provider: &Provider,
+    chat_id: &str,
+    initial_only: bool,
+) -> Result<Option<String>, String> {
+    let row = store
+        .get_chat(chat_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "chat not found".to_string())?;
+    let snapshot_title = row
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let untitled = matches!(snapshot_title.as_str(), "" | "New Chat" | "Untitled");
+    if initial_only {
+        let parent = row
+            .get("parentChatId")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if !parent.is_empty() || !untitled {
+            return Ok(None);
+        }
+    }
+    let lines = stark_store::rollout::find_rollout(store.harness_root(), chat_id)
+        .map(|path| stark_store::rollout::read_rollout(&path))
+        .unwrap_or_default();
+    let all = crate::history::entries_from_rollout(&lines);
+    let first_user = all.iter().find_map(|entry| {
+        if let crate::history::EntryKind::User { text, .. } = &entry.kind {
+            Some((entry.id.clone(), text.clone()))
+        } else {
+            None
+        }
+    });
+    let Some((first_id, first_text)) = first_user else {
+        return Ok(None);
+    };
+    let prompt_text = if untitled {
+        title_message_prompt(&first_text, None)
+    } else {
+        let epoch = store.instruction_epoch_start(chat_id).await.ok().flatten();
+        let context_entries =
+            crate::history::load_entries_from(&all, &crate::history::Boundary::Latest, epoch);
+        let recent = context_entries
+            .iter()
+            .filter_map(|entry| match &entry.kind {
+                crate::history::EntryKind::User { text, .. } if entry.id != first_id => {
+                    let trimmed = text.trim();
+                    (!trimmed.is_empty()).then(|| format!("User: {trimmed}"))
+                }
+                crate::history::EntryKind::Assistant { text, .. } => {
+                    let trimmed = text.trim();
+                    (!trimmed.is_empty()).then(|| format!("Assistant: {trimmed}"))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let original = format!(
+            "Original request:\n{}",
+            first_text.chars().take(2000).collect::<String>()
+        );
+        if recent.is_empty() {
+            title_conversation_prompt(&original, &snapshot_title)
+        } else {
+            let prefix = format!("{original}\n\nRecent conversation:\n");
+            let budget = 8000usize
+                .saturating_sub(
+                    title_conversation_prompt("", &snapshot_title)
+                        .chars()
+                        .count(),
+                )
+                .saturating_sub(prefix.chars().count());
+            let tail: String = {
+                let chars: Vec<char> = recent.chars().collect();
+                if chars.len() > budget {
+                    chars[chars.len() - budget..].iter().collect()
+                } else {
+                    recent.clone()
+                }
+            };
+            title_conversation_prompt(&format!("{prefix}{tail}"), &snapshot_title)
+        }
+    };
+    // Model: title agent override else session model (same provider
+    // client; a cross-provider title model keeps the session provider).
+    let config = stark_config::ConfigStore::open(store.harness_root());
+    let title_agent = config.agent("title");
+    let session_model = row
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let effective_model = title_agent
+        .as_ref()
+        .and_then(|file| file.model.clone())
+        .unwrap_or(session_model.clone());
+    let model_parts = crate::plugins::parse_model_ref(&effective_model);
+    let effective_provider = provider
+        .with_model(&model_parts.id)
+        .unwrap_or_else(|_| provider.clone());
+    let system = title_agent
+        .as_ref()
+        .and_then(|file| resolve_definition(&config, store.harness_root(), "title", file).ok())
+        .and_then(|effective| effective.persona)
+        .filter(|persona| !persona.trim().is_empty())
+        .unwrap_or_else(|| PROMPT_TITLE.to_string());
+    let workspace_path = row
+        .get("workspacePath")
+        .or_else(|| row.get("workspace_path"))
+        .and_then(Value::as_str)
+        .filter(|path| !path.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| store.harness_root().to_path_buf());
+    let workspace_id = store.workspace_id_for_path(&workspace_path.to_string_lossy());
+    let messages = vec![ChatMessage::system(system), ChatMessage::user(prompt_text)];
+    // Selected attempt first; fall back to the session (primary) model
+    // when it yields nothing (upstream primary fallback).
+    let mut attempts: Vec<(Provider, String)> = vec![(effective_provider, effective_model.clone())];
+    if effective_model != session_model {
+        attempts.push((provider.clone(), session_model));
+    }
+    let mut chosen: Option<String> = None;
+    for (attempt_provider, attempt_model) in &attempts {
+        if let Some(title) = title_attempt(
+            store,
+            attempt_provider,
+            chat_id,
+            &messages,
+            attempt_model,
+            &workspace_id,
+            &workspace_path,
+        )
+        .await
+        {
+            chosen = Some(title);
+            break;
+        }
+    }
+    let Some(title) = chosen else {
+        return Ok(None);
+    };
+    // Conditional rename: a title committed meanwhile wins.
+    let updated = store
+        .update_chat_title_if_current(chat_id, &title, &snapshot_title)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(updated.then_some(title))
+}
+
 impl RunContext {
     fn emit(&self, event: impl Into<String>, data: impl serde::Serialize) {
         let _ = self.tx.send(ServerEvent::new(event, data));
@@ -1418,15 +1821,41 @@ pub fn estimate_prompt_tokens(text: &str) -> usize {
 /// only the remembered context window is known — upstream's unknown-window
 /// handling then applies.
 fn compaction_model_for(ctx: &RunContext) -> compaction::CompactionModel {
+    // Configured compaction agent model wins (upstream compaction
+    // agent override); the session model is the fallback. The
+    // override applies on the session provider client.
+    let override_model = stark_config::ConfigStore::open(ctx.store.harness_root())
+        .agent("compaction")
+        .and_then(|file| {
+            file.model.clone().map(|model| match file.provider {
+                Some(provider) if !model.contains('/') => format!("{provider}/{model}"),
+                _ => model,
+            })
+        });
+    let (ref_id, provider_id, variant) = match override_model {
+        Some(model) => {
+            let parts = crate::plugins::parse_model_ref(&model);
+            (
+                parts.id,
+                if parts.provider_id.is_empty() {
+                    "stark-rs".to_string()
+                } else {
+                    parts.provider_id
+                },
+                parts.variant,
+            )
+        }
+        None => (ctx.model.clone(), "stark-rs".to_string(), None),
+    };
     compaction::CompactionModel {
-        ref_id: ctx.model.clone(),
-        provider_id: "stark-rs".to_string(),
-        variant: None,
         limit: compaction::ModelLimit {
-            context: stark_providers::context_window(&ctx.model).unwrap_or(0),
+            context: stark_providers::context_window(&ref_id).unwrap_or(0),
             input: 0,
             output: 0,
         },
+        ref_id,
+        provider_id,
+        variant,
         cache_ttl: None,
         native: false,
     }
@@ -1780,6 +2209,25 @@ async fn run_agent_inner(
         }
     } else if let Some(prompt_id) = prompt_id.as_deref() {
         let _ = ctx.store.deliver_internal_input(prompt_id, &run_id).await;
+    }
+
+    if !internal_prompt {
+        // Title generation fork (upstream: promoted prompt on an
+        // untitled root session). Silent no-op when already titled.
+        let tx = ctx.tx.clone();
+        let callback_chat = ctx.chat_id.clone();
+        spawn_title_generation(
+            ctx.store.clone(),
+            ctx.provider.clone(),
+            ctx.chat_id.clone(),
+            true,
+            Arc::new(move |title: &str| {
+                let _ = tx.send(ServerEvent::new(
+                    "session.renamed",
+                    json!({"sessionID": callback_chat, "title": title}),
+                ));
+            }),
+        );
     }
 
     let workspace_label = ctx.workspace.to_string_lossy().to_string();
@@ -7043,6 +7491,115 @@ return await tools.read({ file_path: "a.txt" })"#;
             .nth(1)
             .expect("second step.ended");
         assert_eq!(stop_ended.data["finish"], "stop");
+    }
+
+    #[tokio::test]
+    async fn title_generates_on_first_run_and_compaction_model_overrides() {
+        use stark_store::rollout::RolloutItem;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let state = TextState {
+            requests: Arc::new(Mutex::new(Vec::new())),
+        };
+        let app = Router::new()
+            .route("/chat/completions", post(mock_text_provider))
+            .with_state(state);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChatStore::open(dir.path()).await.unwrap();
+        let row = store
+            .create_chat(
+                "ws-harness",
+                dir.path().to_string_lossy().as_ref(),
+                "",
+                "mock",
+            )
+            .await
+            .unwrap();
+        let chat_id = row["id"].as_str().unwrap().to_string();
+        assert_eq!(row["title"], "New Chat");
+        let provider = Provider::new(ProviderConfig {
+            mode: "deepseek".to_string(),
+            base_url: format!("http://{address}"),
+            api_key: "test".to_string(),
+            model: "mock".to_string(),
+        })
+        .unwrap();
+        let (tx, _rx) = broadcast::channel(512);
+        let ctx = RunContext {
+            group: None,
+            chat_id: chat_id.clone(),
+            workspace_id: "ws-harness".to_string(),
+            workspace: dir.path().to_path_buf(),
+            role: Some("General".to_string()),
+            scope: "general".to_string(),
+            depth: 0,
+            file_access: crate::FileAccess::Write,
+            model: "mock".to_string(),
+            temperature: 0.0,
+            images: Vec::new(),
+            provider,
+            store: store.clone(),
+            questions: Arc::new(QuestionBroker::new()),
+            tx,
+            latest: Arc::new(Mutex::new(None)),
+            steering: Arc::new(Mutex::new(VecDeque::new())),
+            follow_up: Arc::new(Mutex::new(VecDeque::new())),
+            checkpoint: None,
+            cancel: CancellationToken::new(),
+            config: None,
+            on_job_done: None,
+            permission_asker: None,
+        };
+        // No compaction override yet: session model at the legacy provider.
+        let base = compaction_model_for(&ctx);
+        assert_eq!(base.ref_id, "mock");
+        assert_eq!(base.provider_id, "stark-rs");
+        let config = stark_config::ConfigStore::open(dir.path());
+        config
+            .save_agent(
+                "compaction",
+                stark_config::AgentFile {
+                    provider: Some("opencode".to_string()),
+                    model: Some("muse".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let overridden = compaction_model_for(&ctx);
+        assert_eq!(overridden.ref_id, "muse");
+        assert_eq!(overridden.provider_id, "opencode");
+
+        run_agent(ctx, "say done".to_string()).await.unwrap();
+
+        // Title fork completes asynchronously via the mock reply ("Done").
+        let mut title = String::new();
+        for _ in 0..100 {
+            let row = store.get_chat(&chat_id).await.unwrap().unwrap();
+            title = row["title"].as_str().unwrap_or_default().to_string();
+            if title != "New Chat" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(title, "Done");
+
+        // Title usage recorded with source "title".
+        let harness = store.harness_root().to_path_buf();
+        let path = stark_store::rollout::find_rollout(&harness, &chat_id).expect("rollout");
+        let lines = stark_store::rollout::read_rollout(&path);
+        assert!(
+            lines.iter().any(|line| matches!(
+                &line.item,
+                RolloutItem::TokenUsageRecord { payload }
+                    if payload.source.as_deref() == Some("title")
+            )),
+            "{lines:?}"
+        );
     }
 
     #[tokio::test]

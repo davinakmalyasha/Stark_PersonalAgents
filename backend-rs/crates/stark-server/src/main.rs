@@ -7077,8 +7077,7 @@ fn spawn_session_relay(
 }
 
 /// `PATCH /api/session/:id` (upstream `session.update`): title
-/// (empty string regenerates — Stark derives from the first user
-/// message instead of upstream's LLM title service), metadata,
+/// (empty string regenerates via the LLM title service), metadata,
 /// permissions, archived; each applied in upstream order with its
 /// durable event emitted on the chat stream.
 async fn session_update_handler(
@@ -7094,48 +7093,59 @@ async fn session_update_handler(
         let Some(title) = title_value.as_str() else {
             return bad_request("title must be a string".to_string()).into_response();
         };
-        let title = if title.is_empty() {
-            // DIVERGES FROM vendor/opencode (handlers/session.ts):
-            // empty title regenerates via the LLM title service
-            // upstream; Stark derives from the first user message.
-            row.get("messages")
-                .and_then(Value::as_array)
-                .and_then(|messages| {
-                    messages.iter().find_map(|message| {
-                        (message["role"] == "user")
-                            .then(|| message["content"].as_str().unwrap_or_default().to_string())
-                    })
-                })
-                .map(|content| {
-                    let first: String = content
-                        .lines()
-                        .next()
-                        .unwrap_or_default()
-                        .chars()
-                        .take(80)
-                        .collect();
-                    let first = first.trim().to_string();
-                    if first.is_empty() {
-                        "Untitled".to_string()
-                    } else {
-                        first
-                    }
-                })
-                .unwrap_or_else(|| "Untitled".to_string())
+        if title.is_empty() {
+            // Regenerate via the LLM title service (async; the
+            // title updates when generation completes).
+            let active = state.config.active_provider();
+            let model_str = row.get("model").and_then(Value::as_str).unwrap_or_default();
+            let provider_id = session_model_ref(model_str, &active)
+                .and_then(|reference| reference["providerID"].as_str().map(str::to_string))
+                .unwrap_or_else(|| active.clone());
+            let provider = state
+                .providers
+                .get(&provider_id)
+                .cloned()
+                .unwrap_or_else(|| state.provider.clone());
+            let callback_state = state.clone();
+            let callback_id = session_id.clone();
+            let title_handle = stark_core::spawn_title_generation(
+                state.store.clone(),
+                provider,
+                session_id.clone(),
+                false,
+                Arc::new(move |new_title: &str| {
+                    let callback_state = callback_state.clone();
+                    let sid = callback_id.clone();
+                    let owned = new_title.to_string();
+                    tokio::spawn(async move {
+                        emit_session_event(
+                            &callback_state,
+                            &sid,
+                            ServerEvent::new(
+                                "session.renamed",
+                                json!({"sessionID": sid, "title": owned}),
+                            ),
+                        );
+                    });
+                }),
+            );
+            // Upstream awaits generation before later PATCH fields
+            // apply (session.renamed fires during the request).
+            let _ = title_handle.await;
         } else {
-            title.to_string()
-        };
-        if let Err(error) = state.store.update_chat_title(&session_id, &title).await {
-            return bad_request(error.to_string()).into_response();
+            let title = title.to_string();
+            if let Err(error) = state.store.update_chat_title(&session_id, &title).await {
+                return bad_request(error.to_string()).into_response();
+            }
+            emit_session_event(
+                &state,
+                &session_id,
+                ServerEvent::new(
+                    "session.renamed",
+                    json!({"sessionID": session_id, "title": title}),
+                ),
+            );
         }
-        emit_session_event(
-            &state,
-            &session_id,
-            ServerEvent::new(
-                "session.renamed",
-                json!({"sessionID": session_id, "title": title}),
-            ),
-        );
     }
     if let Some(metadata) = request.get("metadata") {
         if !metadata.is_object() {
@@ -21942,6 +21952,63 @@ mod tests {
 
         shutdown.cancel();
         let _ = watcher.await;
+    }
+
+    #[tokio::test]
+    async fn session_update_empty_title_regenerates_via_llm() {
+        use stark_store::rollout::{ResponseItemPayload, RolloutItem};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = group_test_state(dir.path(), group_provider(false).await).await;
+        let row = state
+            .store
+            .create_chat(
+                "ws-harness",
+                dir.path().to_string_lossy().as_ref(),
+                "",
+                "mock",
+            )
+            .await
+            .unwrap();
+        let chat_id = row["id"].as_str().unwrap().to_string();
+        {
+            let mut writer = stark_store::rollout::RolloutWriter::open(
+                dir.path(),
+                &chat_id,
+                "ws-harness",
+                dir.path(),
+                "mock",
+            )
+            .await
+            .unwrap();
+            writer
+                .append(RolloutItem::ResponseItem {
+                    payload: ResponseItemPayload::Message {
+                        id: None,
+                        role: "user".to_string(),
+                        content: json!("hello there"),
+                        provider: None,
+                        model: None,
+                        stop_reason: None,
+                    },
+                    metadata: None,
+                })
+                .await
+                .unwrap();
+        }
+
+        let response = session_update_handler(
+            State(state.clone()),
+            Path(chat_id.clone()),
+            Json(json!({"title": ""})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        // Upstream awaits generation: the title is already updated
+        // by the time the PATCH responds.
+        let row = state.store.get_chat(&chat_id).await.unwrap().unwrap();
+        assert_eq!(row["title"], "Group item complete");
     }
 
     #[test]

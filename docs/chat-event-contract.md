@@ -287,9 +287,10 @@ Compaction follows upstream `session/compaction.ts`:
   upstream quiet-compaction row: "Compacting" → "Compacted" (expandable
   summary, `{{input}} in · {{output}} out`), failures name cancelled /
   interrupted / failed with an error card.
-- Divergences: no compaction-agent model override (the session model
-  writes the summary), native provider compaction unsupported (boundary
-  handling ported). The epoch advance rebaselines every instruction
+- Divergences: a configured `compaction` agent model overrides the
+  summary model id on the session provider client (cross-provider
+  overrides keep the session provider); native provider compaction
+  unsupported (boundary handling ported). The epoch advance rebaselines every instruction
   source, `core/codemode` included, exactly like upstream instruction
   state. Context hooks do run on compaction requests: the goal
   reminder splice reaches the summary call (and background precompute)
@@ -545,8 +546,13 @@ durable `instruction_entry` store (256 KiB cap, 413 on overflow).
 
 `PATCH /api/session/{id}` (upstream `session.update`) applies
 title/metadata/permissions/archived in upstream order: non-empty
-title renames (`session.renamed`; empty regenerates — Stark derives
-from the first user message instead of upstream's LLM title service),
+title renames (`session.renamed`; empty regenerates via the LLM
+title service — PATCH awaits generation, run-loop forks it only
+while the session is untitled, 100-char truncation,
+conditional-update race guard, usage recorded with source
+`title` even on failed attempts, builtin title system prompt,
+primary-model fallback attempt; title agent model override from
+agent config, same provider client),
 metadata replaces wholesale (`session.metadata.updated`), permissions
 validate as `{action,resource,effect}` rules and replace
 (`session.permissions`; enforcement rides the permission-service

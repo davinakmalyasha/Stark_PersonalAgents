@@ -220,7 +220,7 @@ enum StepView<'a> {
     Tool(&'a LiveToolEvent),
 }
 
-/// Follows `vendor/opencode-rune/crates/session-view/src/subagent_card.rs`.
+/// Follows `vendor/opencode/packages/desktop/crates/session-view/src/subagent_card.rs`.
 /// Client-only derivation: server never writes `Steered`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SubagentState {
@@ -1693,7 +1693,7 @@ pub(super) fn project_steps(steps: &[TraceStep]) -> Vec<StreamSegment> {
         }
         if matches!(step.kind.as_str(), "tool" | "command") {
             out.push(StreamSegment::Tool {
-                ev: LiveToolEvent {
+                ev: Box::new(LiveToolEvent {
                     id: if step.id.is_empty() {
                         format!("step-{index}")
                     } else {
@@ -1713,7 +1713,8 @@ pub(super) fn project_steps(steps: &[TraceStep]) -> Vec<StreamSegment> {
                     children: Vec::new(),
                     child_session: None,
                     background_status: None,
-                },
+                    metadata: None,
+                }),
             });
         } else if !step.content.trim().is_empty() {
             out.push(StreamSegment::Text {
@@ -1788,6 +1789,7 @@ fn delegation_step_card<S: TranscriptHost + 'static>(
         children: child.iter().cloned().collect(),
         child_session: None,
         background_status: None,
+        metadata: None,
     };
     subagent_row::<S>(s, which, &event, child.as_ref(), false, 0)
 }
@@ -2206,7 +2208,7 @@ mod tests {
 
     fn tool(id: &str, name: &str) -> StreamSegment {
         StreamSegment::Tool {
-            ev: LiveToolEvent {
+            ev: Box::new(LiveToolEvent {
                 id: id.to_string(),
                 name: name.to_string(),
                 args: None,
@@ -2218,7 +2220,8 @@ mod tests {
                 children: Vec::new(),
                 child_session: None,
                 background_status: None,
-            },
+                metadata: None,
+            }),
         }
     }
 
@@ -2344,7 +2347,7 @@ mod status_tests {
         assert_eq!(live_words(&row(acc.clone())), "Thinking");
 
         acc.segments.push(StreamSegment::Tool {
-            ev: LiveToolEvent {
+            ev: Box::new(LiveToolEvent {
                 id: "t".to_string(),
                 name: "bash".to_string(),
                 args: None,
@@ -2356,7 +2359,8 @@ mod status_tests {
                 children: Vec::new(),
                 child_session: None,
                 background_status: None,
-            },
+                metadata: None,
+            }),
         });
         assert_eq!(live_words(&row(acc.clone())), "Waiting for output");
 

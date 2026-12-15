@@ -518,6 +518,10 @@ pub struct CanvasState {
     /// `open_tabs` may not list yet. Snapshots keep them open and local UI
     /// state stays the source of truth until the tab is closed.
     pub manual_cards: std::collections::HashSet<String>,
+    /// Canonical OpenCode timeline window state + knobs for the standalone
+    /// canvas app host (`docs/ui-parity-ledger.md`).
+    pub canonical_view: session_view::ViewState,
+    pub canonical_knobs: rune_knobs::Knobs,
 }
 
 impl std::fmt::Debug for CanvasState {
@@ -578,6 +582,8 @@ impl Clone for CanvasState {
             card_attachment_errors: self.card_attachment_errors.clone(),
             card_drop: self.card_drop.clone(),
             card_menu: self.card_menu.clone(),
+            canonical_view: session_view::ViewState::default(),
+            canonical_knobs: self.canonical_knobs.clone(),
         }
     }
 }
@@ -635,6 +641,8 @@ impl CanvasState {
             card_attachment_errors: std::collections::HashMap::new(),
             card_drop: None,
             card_menu: None,
+            canonical_view: session_view::ViewState::default(),
+            canonical_knobs: rune_knobs::Knobs::default(),
         }
     }
 
@@ -737,6 +745,8 @@ impl CanvasState {
             card_attachment_errors: std::collections::HashMap::new(),
             card_drop: None,
             card_menu: None,
+            canonical_view: session_view::ViewState::default(),
+            canonical_knobs: rune_knobs::Knobs::default(),
         };
         state.seed_sessions();
         state
@@ -4171,7 +4181,8 @@ fn add_row<S: 'static>(
 
 pub fn canvas_view(s: &CanvasState, cx: &mut Cx<CanvasState>) -> El {
     cx.press_on_return();
-    canvas_body::<CanvasState>(s)
+    let pal = session_view::palette::pal(true);
+    canvas_body::<CanvasState>(s).children(session_view::overlays(s, &pal, cx))
 }
 
 /// Canvas body shared by the standalone view and the shell.
@@ -6342,7 +6353,8 @@ pub fn canvas_spec() -> AppSpec<CanvasState> {
     AppSpec {
         fonts: &[include_bytes!("../assets/InterVariable.ttf")],
         families: ("Inter", "ui-monospace"),
-        setup: Some(crate::image_cache::setup::<CanvasState>),
+        setup: Some(crate::canonical_host::setup_canvas),
+        poll: Some(crate::canonical_host::poll_canvas),
         ..AppSpec::new(
             "Stark Canvas",
             (MAP_W, MAP_H),

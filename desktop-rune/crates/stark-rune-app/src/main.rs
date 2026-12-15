@@ -30,6 +30,8 @@ mod audio;
 #[cfg(feature = "rune-real")]
 mod browser_pane;
 #[cfg(feature = "rune-real")]
+mod canonical_host;
+#[cfg(feature = "rune-real")]
 mod chats;
 #[cfg(feature = "rune-real")]
 mod clock;
@@ -106,6 +108,8 @@ mod terminal;
 mod token_stats;
 #[cfg(feature = "rune-real")]
 mod tool_labels;
+#[cfg(feature = "rune-real")]
+mod transcript_bridge;
 #[cfg(feature = "rune-real")]
 mod transport;
 #[cfg(all(feature = "rune-real", not(target_arch = "wasm32")))]
@@ -691,9 +695,9 @@ fn xml_escape(s: &str) -> String {
 
 /// Pinned Rune revision and app version, stamped into release builds.
 /// Tracks the single Rune rev in `vendor/VENDOR.md` (lockstep rule:
-/// every `[patch.crates-io]` rev in `desktop-rune/Cargo.toml` and
-/// `vendor/opencode-rune/Cargo.toml` equals this value).
-pub const RUNE_REV: &str = "3c6fb2a3f0a5a0d528fc260517f177b041e9f9fa";
+/// every `[patch.crates-io]` rev in `desktop-rune/Cargo.toml` and the
+/// reference `vendor/opencode/packages/desktop/Cargo.toml` equals this value).
+pub const RUNE_REV: &str = "a3d635d18b546e83f992b14a4a34e982c2214d51";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn print_usage() {

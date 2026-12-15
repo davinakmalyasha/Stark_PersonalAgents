@@ -21,6 +21,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: true
 
       - name: Rust toolchain (stable, per backend-rs/rust-toolchain.toml)
         uses: dtolnay/rust-toolchain@stable

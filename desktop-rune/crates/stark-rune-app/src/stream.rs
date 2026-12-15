@@ -42,13 +42,13 @@ pub struct RunRequest {
     /// Inbox delivery: `steer` joins the running turn at the next step
     /// boundary, `queue` waits for the turn to finish.
     /// Follows `vendor/opencode` `session/inbox.ts` (`Delivery`) and
-    /// `vendor/opencode-rune` `apps/desktop/src/session/inbox/send.rs:218-220`.
+    /// `vendor/opencode/packages/desktop` `apps/desktop/src/session/inbox/send.rs:218-220`.
     /// Stark-owned multi-agent/island/cloud/group concepts never change this.
     pub delivery: String,
 }
 
 /// How the user asked to submit the composer.
-/// Follows `vendor/opencode-rune/.../session/inbox/send.rs:9-22`.
+/// Follows `vendor/opencode/packages/desktop/.../session/inbox/send.rs:9-22`.
 /// `Alternate`/`QueueFirst`/`InPlace` are wired incrementally; `Default` is the
 /// only producer today, the rest are the byte-identical target for Mod/Alt+Enter.
 #[allow(dead_code)]

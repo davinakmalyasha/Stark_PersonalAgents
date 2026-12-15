@@ -213,6 +213,7 @@ pub(crate) fn connected_parts(frame: &SseFrame) -> (u64, bool) {
 /// `run_id` from a `server.connected` frame, when the server sent one.
 /// Stark's `chat_events_handler` sends `{chat_id, running, seq, run_id}`;
 /// attach drivers (no admission) learn the run here.
+#[allow(dead_code)] // native-only caller (wasm attach path is elsewhere)
 pub(crate) fn connected_run_id(frame: &SseFrame) -> Option<String> {
     frame
         .data

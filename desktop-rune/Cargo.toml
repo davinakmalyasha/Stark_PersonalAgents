@@ -20,19 +20,19 @@ edition = "2021"
 license = "MIT"
 version = "2.7.0"
 
-# Rune upgrade: track upstream `3c6fb2a3f0a5a0d528fc260517f177b041e9f9fa`
-# (the rev `vendor/opencode-rune` pins at `eb86c276`; see `vendor/VENDOR.md`).
-# Stark uses git deps like opencode-rune; a dependency's `[patch]` doesn't
-# apply to the workspace that depends on it, so re-patch here at the same rev.
-# Keep every fork rev equal to the `rune` rev.
+# Rune upgrade: track the rev the canonical reference pins
+# (`vendor/opencode/packages/desktop/Cargo.toml` at the `vendor/opencode`
+# gitlink; see `vendor/VENDOR.md`). Stark uses git deps like upstream; a
+# dependency's `[patch]` doesn't apply to the workspace that depends on it,
+# so re-patch here at the same rev. Keep every fork rev equal to the `rune`
+# rev. The patch set mirrors the reference workspace's `[patch.crates-io]`
+# (minus its local `libmimalloc-sys` path patch, which only its desktop app
+# allocator uses). AccessKit forks carry no patch lines at this rev upstream
+# either, so the `accessibility` feature resolves them from crates.io.
 [patch.crates-io]
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "3c6fb2a3f0a5a0d528fc260517f177b041e9f9fa" }
-winit = { git = "https://github.com/anomalyco/rune", rev = "3c6fb2a3f0a5a0d528fc260517f177b041e9f9fa" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "3c6fb2a3f0a5a0d528fc260517f177b041e9f9fa" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "3c6fb2a3f0a5a0d528fc260517f177b041e9f9fa" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "3c6fb2a3f0a5a0d528fc260517f177b041e9f9fa" }
-# No AccessKit fork patches at `3c6fb2a3`: upstream `vendor/opencode-rune`
-# dropped the `accesskit_windows`/`accesskit_macos`/`accesskit_atspi_common`
-# patch lines at this rev (those packages no longer exist in the Rune repo
-# at this rev), so the `accessibility` feature resolves them from crates.io
-# exactly as upstream does.
+wgpu = { git = "https://github.com/anomalyco/rune", rev = "a3d635d18b546e83f992b14a4a34e982c2214d51" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "a3d635d18b546e83f992b14a4a34e982c2214d51" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "a3d635d18b546e83f992b14a4a34e982c2214d51" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "a3d635d18b546e83f992b14a4a34e982c2214d51" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "a3d635d18b546e83f992b14a4a34e982c2214d51" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "a3d635d18b546e83f992b14a4a34e982c2214d51" }

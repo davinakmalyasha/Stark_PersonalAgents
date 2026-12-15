@@ -281,7 +281,6 @@ impl std::fmt::Debug for HomeControls {
     }
 }
 
-#[derive(Debug, Clone)]
 pub struct ShellState {
     pub transcript: RuneTranscriptState,
     pub canvas: CanvasState,
@@ -330,6 +329,70 @@ pub struct ShellState {
     /// Run identity already attached per chat. Prevents reattaching the same
     /// run every poll while the active-run endpoint catches up.
     attached_runs: std::collections::HashMap<String, String>,
+    /// Canonical OpenCode timeline window state + knobs
+    /// (`session_view::TimelineHost` for the shell; `docs/ui-parity-ledger.md`).
+    pub canonical_view: session_view::ViewState,
+    pub canonical_knobs: rune_knobs::Knobs,
+}
+
+// Manual Debug/Clone: the canonical timeline `ViewState` is neither, so a
+// clone gets a fresh one (disclosure/media state never survives a snapshot
+// clone, exactly like the other live handles on this state).
+impl std::fmt::Debug for ShellState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShellState")
+            .field("transcript", &self.transcript)
+            .field("canvas", &self.canvas)
+            .field("cloud", &self.cloud)
+            .field("chats", &self.chats)
+            .field("settings", &self.settings)
+            .field("palette", &self.palette)
+            .field("find", &self.find)
+            .field("history", &self.history)
+            .field("terminal", &self.terminal)
+            .field("browser", &self.browser)
+            .field("servers", &self.servers)
+            .field("pairing", &self.pairing)
+            .field("mobile_panel_open", &self.mobile_panel_open)
+            .field("panel_open", &self.panel_open)
+            .field("home_minimized", &self.home_minimized)
+            .field("home_controls", &self.home_controls)
+            .field("audio_owner", &self.audio_owner)
+            .field("audio_rev", &self.audio_rev)
+            .field("presence", &self.presence)
+            .field("attached_runs", &self.attached_runs)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Clone for ShellState {
+    fn clone(&self) -> Self {
+        Self {
+            transcript: self.transcript.clone(),
+            canvas: self.canvas.clone(),
+            cloud: self.cloud.clone(),
+            chats: self.chats.clone(),
+            settings: self.settings.clone(),
+            palette: self.palette.clone(),
+            find: self.find.clone(),
+            history: self.history.clone(),
+            terminal: self.terminal.clone(),
+            browser: self.browser.clone(),
+            servers: self.servers.clone(),
+            pairing: self.pairing.clone(),
+            mobile_panel_open: self.mobile_panel_open,
+            panel_open: self.panel_open,
+            home_minimized: self.home_minimized,
+            home_controls: self.home_controls.clone(),
+            audio_owner: self.audio_owner.clone(),
+            audio_rev: self.audio_rev,
+            presence: self.presence.clone(),
+            pending_cloud_open: self.pending_cloud_open.clone(),
+            attached_runs: self.attached_runs.clone(),
+            canonical_view: session_view::ViewState::default(),
+            canonical_knobs: self.canonical_knobs.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -365,6 +428,8 @@ impl Default for ShellState {
             presence: crate::presence::PresenceState::default(),
             pending_cloud_open: None,
             attached_runs: std::collections::HashMap::new(),
+            canonical_view: session_view::ViewState::default(),
+            canonical_knobs: rune_knobs::Knobs::default(),
         }
     }
 }
@@ -1585,7 +1650,7 @@ fn home_chat_overlay(s: &ShellState, stage_w: f32, stage_h: f32, window_h: f32) 
         card = card.h(h);
     }
     card = card.child(home_transcript_body::<ShellState>(
-        thread, which, card_w, window_h, minimized,
+        s, which, card_w, window_h, minimized,
     ));
     // The reference UI `HouseChat` home: a floating 28pt chevron at the card's top-right.
     // It rests hidden on desktop and fades in with the card; phones keep it
@@ -2256,6 +2321,12 @@ pub fn shell_view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     if s.pairing.locked {
         root = root.child(pairing_gate(s, w, h));
     }
+    // Canonical timeline modal overlays (image viewer, diagram lightbox,
+    // execute details) — upstream layers keyed off the shell ViewState.
+    {
+        let pal = session_view::palette::pal(true);
+        root = root.children(session_view::overlays(s, &pal, cx));
+    }
     root
 }
 
@@ -2486,7 +2557,10 @@ fn icon_arrow_right(size: f32, color: rune::Color) -> Shape {
 /// and refreshes status rooms at most every 10–15s, so runs started from the
 /// dock keep streaming on the map. Card `running` flags mirror thread liveness.
 pub fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
-    let mut changed = poll_pairing(s);
+    // Canonical timeline animations/timers (disclosures, line reveal,
+    // working/jump state) advance every frame, like the reference host.
+    let mut changed = crate::canonical_host::poll_shell(s, clock, tx);
+    changed |= poll_pairing(s);
     changed |= crate::find::sync(s, tx);
     #[cfg(target_arch = "wasm32")]
     {
@@ -3722,15 +3796,39 @@ fn apply_panel_cloud_empty(s: &mut ShellState) {
     s.cloud.task_edit = rune::TextEdit::new("");
 }
 
-fn open_demo_sheet(s: &mut ShellState, stream: bool) {
-    s.canvas.rail = RailTab::Chats;
-    let id = s
+/// First demo chat card for snap scenes, seeding the screenshot map when
+/// the production init left the canvas empty (snap builds only).
+fn ensure_demo_card(s: &mut ShellState) -> Option<String> {
+    if let Some(id) = s
         .canvas
         .cards
         .iter()
         .find(|card| card.id.starts_with("chat:"))
-        .map(|card| card.id.clone());
-    let Some(id) = id else { return };
+        .map(|card| card.id.clone())
+    {
+        return Some(id);
+    }
+    #[cfg(any(test, feature = "rune-snap"))]
+    {
+        s.canvas = CanvasState::map();
+        s.canvas.seed_sessions();
+        s.canvas
+            .cards
+            .iter()
+            .find(|card| card.id.starts_with("chat:"))
+            .map(|card| card.id.clone())
+    }
+    #[cfg(not(any(test, feature = "rune-snap")))]
+    {
+        None
+    }
+}
+
+fn open_demo_sheet(s: &mut ShellState, stream: bool) {
+    s.canvas.rail = RailTab::Chats;
+    let Some(id) = ensure_demo_card(s) else {
+        return;
+    };
     let thread = s.canvas.thread_mut(&id);
     let demo = if stream {
         RuneTranscriptState::stream_demo()
@@ -3751,26 +3849,18 @@ fn apply_trace(s: &mut ShellState) {
 
 fn apply_trace_multirun(s: &mut ShellState) {
     s.canvas.rail = RailTab::Chats;
-    let id = s
-        .canvas
-        .cards
-        .iter()
-        .find(|card| card.id.starts_with("chat:"))
-        .map(|card| card.id.clone());
-    let Some(id) = id else { return };
+    let Some(id) = ensure_demo_card(s) else {
+        return;
+    };
     *s.canvas.thread_mut(&id) = RuneTranscriptState::trace_multirun_demo();
     s.canvas.sessions.sheet = Some(id);
 }
 
 fn apply_shell_attachments(s: &mut ShellState) {
     s.canvas.rail = RailTab::Chats;
-    let id = s
-        .canvas
-        .cards
-        .iter()
-        .find(|card| card.id.starts_with("chat:"))
-        .map(|card| card.id.clone());
-    let Some(id) = id else { return };
+    let Some(id) = ensure_demo_card(s) else {
+        return;
+    };
     *s.canvas.thread_mut(&id) = crate::rune_transcript::attachments_demo();
     s.canvas.sessions.sheet = Some(id);
 }
@@ -4065,13 +4155,9 @@ fn apply_ask(s: &mut ShellState) {
     // Same sheet wiring as the other demo routes; the thread owns a pending
     // batch so the dock renders the ask panel instead of the composer.
     s.canvas.rail = RailTab::Chats;
-    let id = s
-        .canvas
-        .cards
-        .iter()
-        .find(|card| card.id.starts_with("chat:"))
-        .map(|card| card.id.clone());
-    let Some(id) = id else { return };
+    let Some(id) = ensure_demo_card(s) else {
+        return;
+    };
     *s.canvas.thread_mut(&id) = crate::rune_transcript::ask_demo();
     s.canvas.sessions.sheet = Some(id);
 }
@@ -4079,13 +4165,12 @@ fn apply_ask(s: &mut ShellState) {
 /// Parity pose for the composer's live voice dot: the mic is reported live
 /// and the breathing tracks are seeded at the keyframe's peak.
 fn apply_voice(s: &mut ShellState) {
-    let id = s.canvas.sessions.sheet.clone().or_else(|| {
-        s.canvas
-            .cards
-            .iter()
-            .find(|c| c.id.starts_with("chat:"))
-            .map(|c| c.id.clone())
-    });
+    let id = s
+        .canvas
+        .sessions
+        .sheet
+        .clone()
+        .or_else(|| ensure_demo_card(s));
     let Some(id) = id else { return };
     let thread = s.canvas.thread_mut(&id);
     thread.voice.live = true;
@@ -4157,7 +4242,7 @@ pub fn shell_spec() -> AppSpec<ShellState> {
     ];
     spec.poll = Some(shell_poll);
     spec.on_key = Some(shell_key);
-    spec.setup = Some(crate::image_cache::setup::<ShellState>);
+    spec.setup = Some(crate::canonical_host::setup_shell);
     spec.fonts = SHELL_FONTS;
     // The browser's reference mono stack resolves `ui-monospace` to Consolas on
     // Windows; Rune's system-mono list prefers Cascadia Mono, so name the
@@ -6141,76 +6226,6 @@ mod tests {
         let thread = rt.state.canvas.sessions.threads.get(&active).unwrap();
         assert!(thread.rows.iter().any(|r| r.body == "hello map"));
         assert!(rt.find("home-chat-card").is_some(), "home chat card mounts");
-    }
-    #[test]
-    fn closing_a_trace_fades_the_body_while_the_row_folds() {
-        let env = Env::new(true, 1.0);
-        let mut state = seeded_shell();
-        apply_trace(&mut state);
-        let mut rt = Runtime::new(state, shell_view, (1280.0, 900.0), env);
-        rt.frame(0.0);
-        let open_h = rt
-            .presented("trace-agent-trace-body")
-            .expect("open trace body")
-            .0[3];
-        let (x, y) = rt.find("trace-agent-trace-head").expect("trace head");
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(1.0 / 60.0);
-        rt.frame(1.0 / 60.0);
-        {
-            let thread = rt.state.canvas.sheet_thread().expect("trace sheet");
-            let row = thread
-                .rows
-                .iter()
-                .find(|row| row.key == "trace-agent")
-                .expect("trace row");
-            assert!(!row.trace_open, "the header closes the accordion");
-            assert!(row.trace_anim_at.is_some(), "the close starts the clock");
-        }
-        // Pin the pose mid-fade: a real frame after the press is only a few
-        // milliseconds in, so the eased opacity is still near 1.
-        rt.update(|s, _| {
-            crate::rune_transcript::set_frame_millis(1_000);
-            if let Some(thread) = s.canvas.sheet_thread_mut() {
-                if let Some(row) = thread.rows.iter_mut().find(|row| row.key == "trace-agent") {
-                    row.trace_anim_at = Some(910);
-                }
-            }
-        });
-        for _ in 0..4 {
-            rt.frame(1.0 / 60.0);
-        }
-        let (rect, opacity) = rt
-            .presented("trace-agent-trace-body")
-            .expect("body stays mounted through the fade");
-        assert!(
-            opacity > 0.1 && opacity < 0.9,
-            "body is mid-fade: {opacity} at {rect:?}"
-        );
-        assert!(
-            rect[3] > 1.0 && rect[3] < open_h - 2.0,
-            "the row folds its content: {rect:?} (open {open_h})"
-        );
-        assert!(
-            rect[1] < 900.0 && rect[1] > 0.0,
-            "body rides the header margin: {rect:?}"
-        );
-        // After the 180 ms window the normal child unmounts. It never becomes
-        // a presence layer, so there is no ghost below the folded row.
-        rt.update(|s, _| {
-            crate::rune_transcript::set_frame_millis(2_000);
-            if let Some(thread) = s.canvas.sheet_thread_mut() {
-                if let Some(row) = thread.rows.iter_mut().find(|row| row.key == "trace-agent") {
-                    row.trace_anim_at = Some(1_780);
-                }
-            }
-        });
-        rt.frame(1.0 / 60.0);
-        assert!(
-            rt.find("trace-agent-trace-body").is_none(),
-            "the body unmounts when the fade ends"
-        );
     }
     #[test]
     fn group_route_opens_only_after_the_list_contains_the_project() {

@@ -554,7 +554,7 @@ mod tests {
 
     fn tool(name: &str) -> StreamSegment {
         StreamSegment::Tool {
-            ev: LiveToolEvent {
+            ev: Box::new(LiveToolEvent {
                 id: name.to_string(),
                 name: name.to_string(),
                 args: None,
@@ -566,7 +566,8 @@ mod tests {
                 children: Vec::new(),
                 child_session: None,
                 background_status: None,
-            },
+                metadata: None,
+            }),
         }
     }
 

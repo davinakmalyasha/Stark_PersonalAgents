@@ -18,6 +18,9 @@ pub mod audio;
 #[path = "browser_pane.rs"]
 pub mod browser_pane;
 #[cfg(feature = "rune-real")]
+#[path = "canonical_host.rs"]
+pub mod canonical_host;
+#[cfg(feature = "rune-real")]
 #[path = "chats.rs"]
 pub mod chats;
 #[cfg(feature = "rune-real")]
@@ -120,6 +123,9 @@ pub mod token_stats;
 #[cfg(feature = "rune-real")]
 #[path = "tool_labels.rs"]
 pub mod tool_labels;
+#[cfg(feature = "rune-real")]
+#[path = "transcript_bridge.rs"]
+pub mod transcript_bridge;
 #[cfg(feature = "rune-real")]
 #[path = "transport.rs"]
 pub mod transport;

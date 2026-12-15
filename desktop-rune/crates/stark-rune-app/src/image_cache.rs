@@ -21,6 +21,7 @@ pub fn install(waker: rune::Waker) {
 
 /// `AppSpec::setup` adapter: each spec has its own state type, but the cache
 /// is process-wide.
+#[allow(dead_code)] // canonical setups call `install` directly; kept as the generic adapter
 pub fn setup<S>(_: &mut S, waker: rune::Waker) {
     install(waker);
 }

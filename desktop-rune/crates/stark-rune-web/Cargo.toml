@@ -12,7 +12,7 @@ stark-rune-app = { path = "../stark-rune-app", default-features = false, feature
 
 [dependencies.rune]
 git = "https://github.com/anomalyco/rune"
-rev = "3c6fb2a3f0a5a0d528fc260517f177b041e9f9fa"
+rev = "a3d635d18b546e83f992b14a4a34e982c2214d51"
 package = "rune"
 default-features = false
 # Web has no system-font discovery: bundle Inter + Plex Mono. `webgl` lets

@@ -94,7 +94,7 @@ web-sys = { version = "=0.3.106", features = [
 default = ["native-file-dialog", "native-audio"]
 # GPU-free and offline. Run tests with the real Rune dependency:
 # `cargo test -p stark-rune-app --features rune-real`
-rune-real = ["dep:rune", "dep:rune-kit", "dep:rune-mermaid"]
+rune-real = ["dep:rune", "dep:rune-kit", "dep:rune-mermaid", "dep:rune-knobs", "dep:session-view", "dep:opencode-kit", "dep:opencode-ui"]
 # Headless snap scenes only (`--snap` fixtures). Production binaries must
 # never register demo scenes; this feature gates them (plus `cfg(test)`).
 rune-snap = []
@@ -110,37 +110,63 @@ macos-desktop = ["rune?/metal-backend", "rune?/svg"]
 
 [dependencies.rune]
 git = "https://github.com/anomalyco/rune"
-rev = "3c6fb2a3f0a5a0d528fc260517f177b041e9f9fa"
+rev = "a3d635d18b546e83f992b14a4a34e982c2214d51"
 package = "rune"
 default-features = false
+# Features mirror the canonical reference workspace's `rune` dep
+# (`cpu-boot`, `devtools`, `hunspell`, `json`, `media`) plus Stark's:
 # embedded-fonts: web has no system-font discovery; bundle Inter + Plex Mono
 # so glyphs render in the browser (native keeps working unchanged).
 # accessibility: UIA/VoiceOver/AT-SPI trees for the whole shell.
 # Native audio decoding stays behind the `native-audio` feature.
 # Platform services stay behind the `linux-desktop` / `macos-desktop` features
 # below: `dbus` on Windows would compile zbus for nothing.
-features = ["embedded-fonts", "accessibility"]
+features = ["cpu-boot", "devtools", "hunspell", "json", "media", "embedded-fonts", "accessibility"]
 optional = true
 
-# OpenCode's syntax scanners, diff engine, find bar and date/time fields. Stark
-# still renders every transcript margin and line box itself.
+# OpenCode's syntax scanners, diff engine, find bar and date/time fields.
 [dependencies.rune-kit]
 git = "https://github.com/anomalyco/rune"
-rev = "3c6fb2a3f0a5a0d528fc260517f177b041e9f9fa"
+rev = "a3d635d18b546e83f992b14a4a34e982c2214d51"
 package = "rune-kit"
 default-features = false
 # Code fences, tool diffs and inline code draw with the same 80-language
 # highlighter Desktop uses. Without this feature `rune_kit::syntax::highlight`
-# is a no-op and every code block paints one flat grey.
-features = ["syntax"]
+# is a no-op and every code block paints one flat grey. `markdown`, `mermaid`
+# and `math` are what `session-view` enables on the same crate; feature
+# unification keeps one build.
+features = ["syntax", "markdown", "mermaid", "math"]
 optional = true
 
 # Native Mermaid diagrams: parsed and laid out in Rust, drawn with Rune shapes
 # and text. No JavaScript or web view; the transcript keeps its own surface.
 [dependencies.rune-mermaid]
 git = "https://github.com/anomalyco/rune"
-rev = "3c6fb2a3f0a5a0d528fc260517f177b041e9f9fa"
+rev = "a3d635d18b546e83f992b14a4a34e982c2214d51"
 package = "rune-mermaid"
+optional = true
+
+# Canonical OpenCode transcript UI, depended on in place from the pinned
+# reference (`vendor/opencode` gitlink) so the chat renderer is byte-identical
+# by construction — no copied fork to drift. `docs/ui-parity-ledger.md`
+# records the pin and the Stark host/bridge that feeds it. Path deps into the
+# submodule: run `git submodule update --init vendor/opencode` first.
+[dependencies.rune-knobs]
+git = "https://github.com/anomalyco/rune"
+rev = "a3d635d18b546e83f992b14a4a34e982c2214d51"
+package = "rune-knobs"
+optional = true
+
+[dependencies.session-view]
+path = "../../../vendor/opencode/packages/desktop/crates/session-view"
+optional = true
+
+[dependencies.opencode-kit]
+path = "../../../vendor/opencode/packages/desktop/crates/opencode-kit"
+optional = true
+
+[dependencies.opencode-ui]
+path = "../../../vendor/opencode/packages/desktop/crates/opencode-ui"
 optional = true
 
 [target.'cfg(windows)'.dependencies]

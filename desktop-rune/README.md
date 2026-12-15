@@ -11,26 +11,31 @@ port relies on, and the architecture. The code is the source of truth.
 Pinned upstream revision:
 
 ```
-3c6fb2a3f0a5a0d528fc260517f177b041e9f9fa
+a3d635d18b546e83f992b14a4a34e982c2214d51
 ```
 
 Pin table and update workflow live in [`vendor/VENDOR.md`](../vendor/VENDOR.md):
-`vendor/opencode-rune` and `vendor/opencode` are submodules on their `dev`
-branches — pull them with `.\scripts\vendor-pull.ps1`, then bump the Rune rev
-here in lockstep (the script prints both revs).
+`vendor/opencode` is the single canonical submodule on its `dev` branch —
+pull it with `.\scripts\vendor-pull.ps1`, then bump the Rune rev here in
+lockstep (the script prints both revs). `scripts/check-rune-ui.ps1` gates
+the pin, the lockstep revs, and the in-place path deps below.
 
 Stark consumes Rune as a git dependency, and the workspace `[patch.crates-io]`
-block pins the mandatory Rune forks (`wgpu-hal`, `winit`, `sctk-adwaita`,
-`parley_engine`, `naga`, `accesskit_*`) at the same rev. The implementation
+block pins the mandatory Rune forks (`wgpu`, `wgpu-hal`, `winit`,
+`sctk-adwaita`, `parley_engine`, `naga`) at the same rev. The implementation
 reference is the vendored tree, not this document:
 
 - Core UI behavior (session timeline, subagents, composer, pickers, menus) is
-  ported byte-identical from `vendor/opencode-rune` (`crates/session-view`,
-  `crates/opencode-ui`, `features/*`, `apps/desktop/src`). Backend behavior
-  (run lifecycle, stream, tool calling, shell, memory/context, codemode)
-  follows `vendor/opencode` byte-identical. Only Stark's visual design
-  (tokens, dark theme) and Stark-owned concepts (modular multi-level agents,
-  island/live mode, cloud, group projects) may differ.
+  byte-identical from `vendor/opencode/packages/desktop` (`crates/session-view`,
+  `crates/opencode-ui`, `features/*`, `apps/desktop/src`). The transcript is
+  not a port: `stark-rune-app` path-depends on the canonical `session-view` /
+  `opencode-kit` / `opencode-ui` crates in the pinned submodule and feeds
+  them through `transcript_bridge` + `canonical_host` (see
+  [`../docs/ui-parity-ledger.md`](../docs/ui-parity-ledger.md)). Backend
+  behavior (run lifecycle, stream, tool calling, shell, memory/context,
+  codemode) follows `vendor/opencode` byte-identical. Only Stark-owned
+  concepts (modular multi-level agents, island/live mode, cloud, group
+  projects) and their surrounding Stark chrome may differ.
 - The running-card ring is an inert full-size ring child whose `El::shader`
   WGSL draws the moving gradient from `u_rune.time`; the static
   `border_gradient` underneath is the CPU/shader-less fallback. The live-mode

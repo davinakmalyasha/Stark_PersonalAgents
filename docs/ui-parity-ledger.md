@@ -175,6 +175,8 @@ Status after slices 0–2 (Rune pin alignment, bridge, canonical wiring):
 
 | 12 | Document-preview fetch is unwired: the sheet renders fixtures (Docx/Unsupported) but nothing spawns the server preview request since the legacy attachment-click path retired — `parse()` and the Text/Xlsx/Pdf bodies were deleted with it as dead code. Attachment audio playback (`AudioEngine.play/snapshot`) went the same way; the engine keeps only lifecycle (`stop_all`/`has_active`/`revision`). | Canonical attachment handling owns these surfaces upstream; Stark wiring was legacy-only. | Wire canonical attachment-open → server preview fetch (and media playback hooks) if Stark re-adopts these surfaces. |
 
+| 13 | Auto-accept permissions adopted at the global-default level only (`LivePrefs.auto_accept_permissions`, Settings toggle, ⇧⌘A, host polls answer non-`required` asks "once", canonical `dock_auto_accept` filter). Upstream per-project overrides and the toggle toast are not modelled (Stark has no project-settings surface for it and no canonical toast host yet). Standalone canvas window threads do not load the pref (default off there). | Stark settings surface scope. | Per-project overrides with project settings; canonical toast host adoption (also needed by history UndoRewind). |
+
 Island/live mode, canvas map/cards/toolbar, cloud, group projects, agent
 builder chrome, launcher/updater: Stark layout and concepts stay. Their chat
 transcripts still render through the canonical timeline above. The empty-home

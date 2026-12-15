@@ -3845,6 +3845,11 @@ pub fn transcript_view(s: &RuneTranscriptState, cx: &mut Cx<RuneTranscriptState>
     // while a question shows.
     root.on_key(
         |s: &mut RuneTranscriptState, key: &rune::KeyEvent, tx: &mut rune::Tx| {
+            if opencode_ui::keymap::Bind::AutoAccept.matches_tx(key, tx) {
+                let next = !s.settings.live.auto_accept_permissions;
+                s.settings.set_auto_accept_permissions(next);
+                return true;
+            }
             opencode_feature_find::shortcut(s, key, tx)
                 || opencode_feature_find::dismiss_key(s, key, tx)
                 || session_view::dock::question::key(s, key, tx)

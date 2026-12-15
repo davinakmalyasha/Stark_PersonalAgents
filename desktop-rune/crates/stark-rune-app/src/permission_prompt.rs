@@ -142,6 +142,31 @@ pub fn reply_permission(thread: &mut RuneTranscriptState, id: &str, decision: &s
     }
 }
 
+/// Answer every non-`required` pending ask on this thread with "once"
+/// (upstream auto-accept semantics), when `on`. Called from host polls
+/// with the host's own pref value so the reply decision and the canonical
+/// dock's `dock_auto_accept` filter always read the same source.
+pub fn answer_auto_accepted_with(thread: &mut RuneTranscriptState, on: bool) {
+    if !on {
+        return;
+    }
+    let ids: Vec<String> = thread
+        .permission_pending
+        .iter()
+        .filter_map(|p| match p {
+            Pending::Permission {
+                id,
+                required: false,
+                ..
+            } => Some(id.clone()),
+            _ => None,
+        })
+        .collect();
+    for id in ids {
+        reply_permission(thread, &id, "once");
+    }
+}
+
 /// Functional permission panel for Stark-owned surfaces that cannot mount
 /// the canonical dock (drill panel, background canvas cards): the
 /// canonical permission face owns the primary surface, and upstream has

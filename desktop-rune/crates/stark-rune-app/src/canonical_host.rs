@@ -738,6 +738,9 @@ impl session_view::dock::DockHost for RuneTranscriptState {
         let (_, h) = crate::rune_transcript::transcript_window();
         (h > 0.0).then_some(h)
     }
+    fn dock_auto_accept(&self, _session: &str) -> bool {
+        self.settings.live.auto_accept_permissions
+    }
     fn dock_reply_permission(&mut self, id: &str, decision: &str) {
         crate::permission_prompt::reply_permission(self, id, decision);
     }
@@ -820,6 +823,9 @@ impl session_view::dock::DockHost for ShellState {
     fn dock_pane_h(&self) -> Option<f32> {
         let (_, h) = crate::rune_transcript::transcript_window();
         (h > 0.0).then_some(h)
+    }
+    fn dock_auto_accept(&self, _session: &str) -> bool {
+        self.settings.live.auto_accept_permissions
     }
     fn dock_reply_permission(&mut self, id: &str, decision: &str) {
         crate::permission_prompt::reply_permission(shell_dock_thread_mut(self), id, decision);
@@ -2174,6 +2180,7 @@ pub fn setup_shell(s: &mut ShellState, waker: Waker) {
 pub fn setup_transcript(s: &mut RuneTranscriptState, waker: Waker) {
     crate::image_cache::install(waker.clone());
     opencode_feature_find::setup(s, waker.clone());
+    s.settings.live = crate::prefs::load();
     s.canonical_view.setup(waker, rune::is_headless());
 }
 
@@ -2205,6 +2212,7 @@ pub fn poll_transcript(s: &mut RuneTranscriptState, now: f64, tx: &mut Tx) -> bo
     crate::rune_transcript::sync_canonical_inbox(s);
     s.sync_find_transcript();
     s.sync_turn_diffs();
+    crate::permission_prompt::answer_auto_accepted_with(s, s.settings.live.auto_accept_permissions);
     opencode_feature_find::poll(s, tx);
     opencode_feature_timeline_extras::todos::sync(s, now, tx);
     crate::permission_prompt::poll_permission_ask(s, now, tx);
@@ -2289,6 +2297,43 @@ mod tests {
             timeline_content_width("focused", 1200.0),
             opencode_ui::style::Width::Focused.content()
         );
+    }
+
+    #[test]
+    fn auto_accept_answers_non_required_once_only() {
+        use session_view::dock::DockHost as _;
+        let mut s = RuneTranscriptState::screenshot();
+        s.chat_id = "chat-a".to_string();
+        s.api_port = 1; // closed: reply POSTs never land, removal is optimistic
+        s.permission_pending = vec![
+            opencode_kit::model::parse_permission(&serde_json::json!({
+                "id": "perm-plain",
+                "sessionID": "chat-a",
+                "action": "edit",
+                "resources": ["src/main.rs"],
+            }))
+            .expect("parse"),
+            opencode_kit::model::parse_permission(&serde_json::json!({
+                "id": "perm-required",
+                "sessionID": "chat-a",
+                "action": "shell",
+                "resources": ["rm -rf /"],
+                "metadata": { "required": true },
+            }))
+            .expect("parse"),
+        ];
+        assert!(!s.dock_auto_accept("chat-a"), "upstream default is off");
+        crate::permission_prompt::answer_auto_accepted_with(&mut s, false);
+        assert_eq!(s.permission_pending.len(), 2, "off: nothing answered");
+        crate::permission_prompt::answer_auto_accepted_with(&mut s, true);
+        let remaining: Vec<&str> = s.permission_pending.iter().map(|p| p.id()).collect();
+        assert_eq!(
+            remaining,
+            vec!["perm-required"],
+            "only the required ask survives auto-accept"
+        );
+        s.settings.live.auto_accept_permissions = true;
+        assert!(s.dock_auto_accept("chat-a"), "dock hook reads the pref");
     }
 
     #[test]

@@ -2905,6 +2905,14 @@ pub fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
     if crate::presence::tick(s, clock, tx) {
         changed = true;
     }
+    // Auto-accept: answer covered asks "once" (required ones still
+    // surface in the canonical dock; see `dock_auto_accept`).
+    if s.settings.live.auto_accept_permissions {
+        crate::permission_prompt::answer_auto_accepted_with(&mut s.transcript, true);
+        for thread in s.canvas.sessions.threads.values_mut() {
+            crate::permission_prompt::answer_auto_accepted_with(thread, true);
+        }
+    }
     session_view::dock::permission::sync(s);
     if session_view::dock::shown(s) != dock_shown_before {
         session_view::dock::morph(s, tx);
@@ -4236,6 +4244,12 @@ fn shell_key(s: &mut ShellState, key: &rune::KeyEvent, tx: &mut rune::Tx) -> boo
     // Escape-dismiss while the bar is open.
     if opencode_feature_find::shortcut(s, key, tx) || opencode_feature_find::dismiss_key(s, key, tx)
     {
+        return true;
+    }
+    // ⇧⌘A toggles auto-accept permissions (upstream `permissions.autoaccept`).
+    if opencode_ui::keymap::Bind::AutoAccept.matches_tx(key, tx) {
+        let next = !s.settings.live.auto_accept_permissions;
+        s.settings.set_auto_accept_permissions(next);
         return true;
     }
     // Canonical question dock keys while a question shows on the active

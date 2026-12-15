@@ -105,6 +105,11 @@ pub struct LivePrefs {
     /// default is off, and Stark's artifacts panel owns the footer then.
     #[serde(default)]
     pub show_turn_diffs: bool,
+    /// Approve permission requests without asking (`permissions.autoApproves`
+    /// global default; upstream per-project overrides are not modelled).
+    /// Requests marked `required` always ask.
+    #[serde(default)]
+    pub auto_accept_permissions: bool,
 }
 
 fn default_vocabulary() -> Vec<VocabularyEntry> {
@@ -128,6 +133,7 @@ impl Default for LivePrefs {
             post_processing: PostProcessing::default(),
             timeline_width: "comfortable".to_string(),
             show_turn_diffs: false,
+            auto_accept_permissions: false,
         }
     }
 }

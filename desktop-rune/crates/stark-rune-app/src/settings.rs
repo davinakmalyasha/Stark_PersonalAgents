@@ -392,6 +392,13 @@ impl SettingsState {
         crate::prefs::save(&self.live);
     }
 
+    /// Toggle auto-accept permissions and persist (canonical reply is
+    /// "once" for every covered ask; `required` asks always surface).
+    pub fn set_auto_accept_permissions(&mut self, on: bool) {
+        self.live.auto_accept_permissions = on;
+        crate::prefs::save(&self.live);
+    }
+
     /// Save the Settings vocabulary field. Parsing is cheap, and an unchanged
     /// field is not written again.
     pub fn save_vocabulary_text(&mut self) {
@@ -1659,6 +1666,16 @@ pub fn settings_sheet<S: SettingsHost + 'static>(s: &SettingsState, width: f32, 
             |s: &mut S, _tx: &mut rune::Tx| {
                 let next = !s.settings().live.show_turn_diffs;
                 s.settings_mut().set_show_turn_diffs(next);
+            },
+        ))
+        .child(toggle_row::<S>(
+            "settings-auto-accept-permissions",
+            opencode_i18n::t!("command.permissions.autoaccept.enable"),
+            opencode_i18n::t!("settings.permissions.autoAccept.default.description"),
+            s.live.auto_accept_permissions,
+            |s: &mut S, _tx: &mut rune::Tx| {
+                let next = !s.settings().live.auto_accept_permissions;
+                s.settings_mut().set_auto_accept_permissions(next);
             },
         ));
     #[cfg(not(target_arch = "wasm32"))]

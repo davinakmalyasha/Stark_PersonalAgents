@@ -380,6 +380,12 @@ impl SettingsState {
         crate::prefs::save(&self.live);
     }
 
+    /// Set the canonical timeline width pref and persist immediately.
+    pub fn set_timeline_width(&mut self, width: &str) {
+        self.live.timeline_width = width.to_string();
+        crate::prefs::save(&self.live);
+    }
+
     /// Save the Settings vocabulary field. Parsing is cheap, and an unchanged
     /// field is not written again.
     pub fn save_vocabulary_text(&mut self) {
@@ -1156,6 +1162,55 @@ fn toggle_row<S: SettingsHost + 'static>(
         )
 }
 
+/// One timeline-width choice row (canonical `timelineWidth`): radio dot +
+/// label, the whole card is the hit target.
+fn timeline_width_choice<S: SettingsHost + 'static>(
+    name: &'static str,
+    label: String,
+    selected: bool,
+) -> El {
+    let dot = rune::el()
+        .size(14.0, 14.0)
+        .radius(7.0)
+        .border(
+            1.5,
+            if selected {
+                ink("#3ddc97")
+            } else {
+                rgba(1.0, 1.0, 1.0, 0.22)
+            },
+        )
+        .border_layout()
+        .items_center()
+        .justify_center()
+        .children(selected.then(|| {
+            rune::el()
+                .size(7.0, 7.0)
+                .radius(3.5)
+                .fill(ink("#3ddc97"))
+                .inert()
+        }));
+    let card = row_card(&format!("settings-timeline-width-{name}"))
+        .items_center()
+        .on_press(move |s: &mut S, _tx: &mut rune::Tx| {
+            s.settings_mut().set_timeline_width(name);
+        });
+    let card = if selected {
+        card.fill(rgba(61.0 / 255.0, 220.0 / 255.0, 151.0 / 255.0, 0.08))
+            .border(1.0, rgba(61.0 / 255.0, 220.0 / 255.0, 151.0 / 255.0, 0.35))
+    } else {
+        card
+    };
+    card.child(dot).child(
+        text(label)
+            .grow(1.0)
+            .min_w(0.0)
+            .truncate()
+            .font(text_style(11.0, 400.0))
+            .color(ink("#d4d4d8")),
+    )
+}
+
 /// One microphone row: system default or a named input device. The radio dot
 /// and the whole card are the hit target, like the toggle rows.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1568,6 +1623,27 @@ pub fn settings_sheet<S: SettingsHost + 'static>(s: &SettingsState, width: f32, 
                 let next = !s.settings().live.exclude_from_capture;
                 s.settings_mut().set_island_capture_exclusion(next);
             },
+        ))
+        .child(heading(opencode_i18n::t!(
+            "settings.timeline.row.width.title"
+        )))
+        .child(muted(opencode_i18n::t!(
+            "settings.timeline.row.width.description"
+        )))
+        .child(timeline_width_choice::<S>(
+            "focused",
+            opencode_i18n::t!("settings.timeline.row.width.focused").to_string(),
+            s.live.timeline_width == "focused",
+        ))
+        .child(timeline_width_choice::<S>(
+            "comfortable",
+            opencode_i18n::t!("settings.timeline.row.width.comfortable").to_string(),
+            s.live.timeline_width != "focused" && s.live.timeline_width != "wide",
+        ))
+        .child(timeline_width_choice::<S>(
+            "wide",
+            opencode_i18n::t!("settings.timeline.row.width.wide").to_string(),
+            s.live.timeline_width == "wide",
         ));
     #[cfg(not(target_arch = "wasm32"))]
     {

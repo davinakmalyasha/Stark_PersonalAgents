@@ -26,6 +26,23 @@ fn wall_now_ms() -> i64 {
     crate::clock::now_millis() as i64
 }
 
+/// Canonical timeline column width for a `timelineWidth` pref value,
+/// clamped by the measured viewport on narrow windows (upstream
+/// `settings.timeline_width.width().content()` + narrow clamp).
+fn timeline_content_width(name: &str, measured: f32) -> f32 {
+    let want = match name {
+        "focused" => opencode_ui::style::Width::Focused,
+        "wide" => opencode_ui::style::Width::Wide,
+        _ => opencode_ui::style::Width::Comfortable,
+    }
+    .content();
+    if measured > 200.0 {
+        measured.min(want)
+    } else {
+        want
+    }
+}
+
 fn source_id_for(thread: &RuneTranscriptState) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     thread.api_host.hash(&mut hasher);
@@ -273,11 +290,7 @@ impl SvTimelineHost for RuneTranscriptState {
     }
     fn content_width(&self) -> f32 {
         let w = self.scroll_place.viewport.get()[2];
-        if w > 200.0 {
-            w
-        } else {
-            696.0
-        }
+        timeline_content_width(&self.settings.live.timeline_width, w)
     }
     fn with_transcript<R>(
         &self,
@@ -995,11 +1008,7 @@ impl SvTimelineHost for ShellState {
     fn content_width(&self) -> f32 {
         let thread = self.canvas.sheet_thread().unwrap_or(&self.transcript);
         let w = thread.scroll_place.viewport.get()[2];
-        if w > 200.0 {
-            w
-        } else {
-            696.0
-        }
+        timeline_content_width(&self.settings.live.timeline_width, w)
     }
     fn with_transcript<R>(
         &self,
@@ -1389,13 +1398,9 @@ impl SvTimelineHost for CanvasState {
         match self.sheet_thread() {
             Some(thread) => {
                 let w = thread.scroll_place.viewport.get()[2];
-                if w > 200.0 {
-                    w
-                } else {
-                    696.0
-                }
+                timeline_content_width(&thread.settings.live.timeline_width, w)
             }
-            None => 696.0,
+            None => opencode_ui::style::Width::Comfortable.content(),
         }
     }
     fn with_transcript<R>(
@@ -2180,6 +2185,25 @@ mod tests {
         s.ask.adopt(batches);
         assert!(s.ask.bind_visible("chat-a"));
         s
+    }
+
+    #[test]
+    fn timeline_width_pref_maps_and_clamps() {
+        let comfortable = opencode_ui::style::Width::Comfortable.content();
+        // Unknown names fall back to Comfortable (upstream default).
+        assert_eq!(timeline_content_width("bogus", 0.0), comfortable);
+        assert_eq!(timeline_content_width("", 0.0), comfortable);
+        // Wide windows cap at the pref; narrow windows clamp to measured.
+        assert_eq!(timeline_content_width("comfortable", 1200.0), comfortable);
+        assert_eq!(timeline_content_width("comfortable", 500.0), 500.0);
+        assert_eq!(
+            timeline_content_width("wide", 1200.0),
+            opencode_ui::style::Width::Wide.content()
+        );
+        assert_eq!(
+            timeline_content_width("focused", 1200.0),
+            opencode_ui::style::Width::Focused.content()
+        );
     }
 
     #[test]

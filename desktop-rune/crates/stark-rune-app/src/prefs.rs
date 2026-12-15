@@ -97,6 +97,10 @@ pub struct LivePrefs {
     /// Optional cleanup applied after the transcript arrives.
     #[serde(default)]
     pub post_processing: PostProcessing,
+    /// Canonical timeline column width (`focused`/`comfortable`/`wide`,
+    /// upstream `timelineWidth`); unknown names fall back to comfortable.
+    #[serde(default)]
+    pub timeline_width: String,
 }
 
 fn default_vocabulary() -> Vec<VocabularyEntry> {
@@ -118,6 +122,7 @@ impl Default for LivePrefs {
             vocabulary_boost: VocabularyBoost::Normal,
             input_device: String::new(),
             post_processing: PostProcessing::default(),
+            timeline_width: "comfortable".to_string(),
         }
     }
 }

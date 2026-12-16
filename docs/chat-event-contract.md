@@ -1559,7 +1559,13 @@ host (`stark-js-host`, QuickJS): promise-style
 upstream domains throw "not available"), their tools join the
 model tool surface and dispatch like built-ins, and failures
 (invalid shape, setup throws, Effect-style definitions,
-unparseable TypeScript) list as `failed` with the host error.
+unsupported TypeScript syntax) list as `failed` with the host
+error. TypeScript sources (`.ts`/`.tsx`/`.mts`/`.cts`) are
+type-stripped before evaluation (annotations, interfaces,
+generics, `as`/`satisfies`/non-null unwraps, type-only
+imports, `implements`, modifier keywords removed via oxc AST
+span splicing, result must re-parse as JS); enums, namespaces,
+parameter properties, and decorators fail the load explicitly.
 Package plugins install through the npm CLI into a
 generationed cache under `.deep_agents/cache/npm` (upstream
 layout and spec parsing for registry/git shapes; installs are

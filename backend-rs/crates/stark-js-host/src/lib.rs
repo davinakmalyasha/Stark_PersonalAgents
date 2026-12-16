@@ -14,9 +14,13 @@
 //! Effect/Bun host):
 //! - Effect-style plugins (`{ id, effect }`) fail to load with a
 //!   clear message; only promise-style `setup` plugins activate.
-//! - TypeScript type syntax is not transpiled (QuickJS parses plain
-//!   JS; annotation-free `.ts` files work). Package (npm) plugins are
-//!   not installed by this host.
+//! - TypeScript sources are type-stripped by span splicing over
+//!   the oxc AST (`ts_strip`): annotations, interfaces, generics,
+//!   `as`/`satisfies`/non-null unwraps, type-only imports/exports,
+//!   `implements`, and modifier keywords are removed and the
+//!   result must re-parse as JS. Enums, namespaces, parameter
+//!   properties, and decorators fail the load with a clear
+//!   unsupported-syntax error (upstream Bun transpiles fully).
 //! - Tool `input` schemas are accepted as plain JSON Schema objects
 //!   (`input` or `parameters`); Effect Schema values degrade to an
 //!   open object schema.
@@ -28,6 +32,8 @@
 //!   tools list/get but cannot be wrapped); `namespace()` records
 //!   but feeds no Code Mode catalog; `ctx.location.project` is
 //!   Stark's harness-root invention (global inventory model).
+
+mod ts_strip;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -403,6 +409,20 @@ impl Resolver for PluginResolver {
     }
 }
 
+/// Transpiles TypeScript sources (by extension) before the
+/// engine sees them; plain JS passes through untouched.
+fn maybe_transpile(path: &str, source: String) -> Result<String, String> {
+    let is_ts = std::path::Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| matches!(ext, "ts" | "tsx" | "mts" | "cts"));
+    if is_ts {
+        ts_strip::transpile_ts(&source, std::path::Path::new(path))
+    } else {
+        Ok(source)
+    }
+}
+
 struct PluginLoader;
 
 impl Loader for PluginLoader {
@@ -416,7 +436,10 @@ impl Loader for PluginLoader {
             Module::declare(ctx.clone(), name, shim_source(specifier))
         } else {
             match std::fs::read_to_string(name) {
-                Ok(source) => Module::declare(ctx.clone(), name, source),
+                Ok(source) => match maybe_transpile(name, source) {
+                    Ok(source) => Module::declare(ctx.clone(), name, source),
+                    Err(message) => Err(JsError::new_loading_message(name, message)),
+                },
                 Err(error) => Err(JsError::new_loading(format!(
                     "Cannot load plugin module {name}: {error}"
                 ))),
@@ -849,6 +872,8 @@ pub fn load_local(target: &LocalTarget) -> Result<LoadedPlugin, String> {
             let module_name = target.entrypoint.to_string_lossy().replace('\\', "/");
             let module_source = std::fs::read_to_string(&target.entrypoint)
                 .map_err(|io| msg_error(&ctx, &io.to_string()))?;
+            let module_source = maybe_transpile(&module_name, module_source)
+                .map_err(|message| msg_error(&ctx, &message))?;
             let declared = Module::declare(ctx.clone(), module_name.as_str(), module_source)?;
             let (module, promise) = declared.eval()?;
             settle(&ctx, &promise).map_err(|message| msg_error(&ctx, &message))?;
@@ -1704,6 +1729,24 @@ mod tests {
         assert!(!nested.is_error, "{nested:?}");
         assert_eq!(nested.content.matches("!HOOKED").count(), 1, "{nested:?}");
         stark_tools::unregister_plugin_tools("acme.hook");
+    }
+
+    #[test]
+    fn typescript_plugin_loads_and_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("typed.ts");
+        std::fs::write(
+            &entry,
+            "import type { Cfg } from \"./cfg\";\ninterface PluginDef { id: string }\nconst def = {\n  id: \"acme.typed\",\n  setup: async (ctx: any): Promise<void> => {\n    const cfg: Cfg | null = null;\n    await ctx.tool.transform((editor: any) => {\n      editor.add({\n        name: \"typed_tool\",\n        description: \"t\",\n        input: { type: \"object\", properties: { who: { type: \"string\" } } },\n        execute: async (input: { who: string }) => ({ content: `typed:${input.who}:${cfg === null}` }),\n      } as any);\n    });\n  },\n} satisfies PluginDef;\nexport default def;\n",
+        )
+        .unwrap();
+        let loaded = load_local(&target_for(dir.path(), entry)).expect("load typed plugin");
+        assert_eq!(loaded.id, "acme.typed");
+        let result = loaded
+            .instance
+            .call_tool("typed_tool", json!({"who": "ts"}), json!({}))
+            .expect("call");
+        assert_eq!(result["content"], "typed:ts:true");
     }
 
     #[test]

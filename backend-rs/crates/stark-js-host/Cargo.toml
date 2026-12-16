@@ -9,6 +9,10 @@ rust-version.workspace = true
 tempfile = "3"
 
 [dependencies]
+oxc_allocator = "0.110"
+oxc_ast = "0.110"
+oxc_parser = "0.110"
+oxc_span = "0.110"
 rquickjs-core = { version = "0.14", features = ["loader"] }
 serde_json.workspace = true
 stark-tools = { path = "../stark-tools" }

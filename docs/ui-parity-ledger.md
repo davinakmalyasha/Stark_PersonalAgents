@@ -159,7 +159,7 @@ each gap is tracked until the backend supplies the field.
 
 ## Deviation ledger
 
-Status: canonical transcript, dock (question/permission), Find, todos pill, message navigation, fork, toasts, turn-diffs (pref-gated), auto-accept (global), and document preview are adopted; legacy Stark row stack deleted. Open: rewind staging (backend gap 11), per-project auto-accept overrides, canvas/drill canonical dock faces, canonical composer motion.
+Status: canonical transcript, dock (question/permission), Find, todos pill, message navigation, fork, toasts, turn-diffs (pref-gated), auto-accept (global + per-workspace), and document preview are adopted; legacy Stark row stack deleted. Open: rewind staging (backend gap 11), canvas/drill canonical dock faces and composers (Stark panels by recorded decision).
 
 | # | Deviation | Reason | Removal path |
 |---|---|---|---|
@@ -179,7 +179,7 @@ Status: canonical transcript, dock (question/permission), Find, todos pill, mess
 
 | 12 | Document preview rewired: bodies/`parse()` restored, canonical attachment cards reach the sheet via `TimelineHost::reveal_file` (previewable basename match → server preview fetch → sheet poll). Inline attachment audio playback retired with the legacy bubble — audio attachments now follow the canonical file-card path (reveal/preview/save); the engine keeps only lifecycle (`stop_all`/`has_active`/`revision`). | Canonical file-card handling owns attachments upstream. | Rewire inline audio only if Stark re-adopts it as a concept. |
 
-| 13 | Auto-accept permissions adopted at the global-default level only (`LivePrefs.auto_accept_permissions`, Settings toggle, ⇧⌘A with canonical toast feedback, host polls answer non-`required` asks "once", canonical `dock_auto_accept` filter). Upstream per-project overrides are not modelled (Stark has no project-settings surface for it). Standalone canvas window threads do not load the pref (default off there). Canonical toast host adopted (`ToastHost`/`AppFeedback` on both window hosts; `StarkToastAction::UndoRewind` carried for history). | Stark settings surface scope. | Per-project overrides with project settings. |
+| 13 | Auto-accept permissions adopted globally and per-workspace (`LivePrefs.auto_accept_permissions` + `auto_accept_by_workspace` overrides; Settings global toggle plus tri-state workspace rows — inherit/on/off with upstream `project.settings.autoAccept` copy — seeded from the chats snapshot at settings-open sites, standalone surface seeds its own workspace; ⇧⌘A with canonical toast feedback; host polls answer non-`required` asks "once"; canonical `dock_auto_accept` and both poll auto-replies resolve override → global per thread). Standalone canvas window threads do not load the pref (default off there). Canonical toast host adopted (`ToastHost`/`AppFeedback` on both window hosts; `StarkToastAction::UndoRewind` carried for history). | Overrides are frontend-local prefs (upstream project settings are server config); canvas-card/drill Stark panels keep their existing auto-reply path. | Server-owned per-project settings if the backend ever models them (gap-style swap). |
 
 Island/live mode, canvas map/cards/toolbar, cloud, group projects, agent
 builder chrome, launcher/updater: Stark layout and concepts stay. Their chat

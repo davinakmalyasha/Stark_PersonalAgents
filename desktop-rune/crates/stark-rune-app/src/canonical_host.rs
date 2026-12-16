@@ -785,7 +785,7 @@ impl session_view::dock::DockHost for RuneTranscriptState {
         (h > 0.0).then_some(h)
     }
     fn dock_auto_accept(&self, _session: &str) -> bool {
-        self.settings.live.auto_accept_permissions
+        self.settings.live.auto_accept_for(&self.workspace_id)
     }
     fn dock_reply_permission(&mut self, id: &str, decision: &str) {
         crate::permission_prompt::reply_permission(self, id, decision);
@@ -936,7 +936,9 @@ impl session_view::dock::DockHost for ShellState {
         (h > 0.0).then_some(h)
     }
     fn dock_auto_accept(&self, _session: &str) -> bool {
-        self.settings.live.auto_accept_permissions
+        self.settings
+            .live
+            .auto_accept_for(&shell_dock_thread(self).workspace_id)
     }
     fn dock_reply_permission(&mut self, id: &str, decision: &str) {
         crate::permission_prompt::reply_permission(shell_dock_thread_mut(self), id, decision);
@@ -3751,7 +3753,8 @@ pub fn poll_transcript(s: &mut RuneTranscriptState, now: f64, tx: &mut Tx) -> bo
     s.sync_find_transcript();
     s.sync_turn_diffs();
     s.sync_canonical_attachments();
-    crate::permission_prompt::answer_auto_accepted_with(s, s.settings.live.auto_accept_permissions);
+    let auto_accept = s.settings.live.auto_accept_for(&s.workspace_id);
+    crate::permission_prompt::answer_auto_accepted_with(s, auto_accept);
     opencode_feature_find::poll(s, tx);
     opencode_feature_timeline_extras::todos::sync(s, now, tx);
     opencode_feature_history::message_nav::poll(s, tx);
@@ -4047,6 +4050,25 @@ mod tests {
         );
         s.settings.live.auto_accept_permissions = true;
         assert!(s.dock_auto_accept("chat-a"), "dock hook reads the pref");
+        // Per-workspace override: this thread's workspace opted out.
+        s.workspace_id = "ws-a".to_string();
+        s.settings
+            .live
+            .auto_accept_by_workspace
+            .insert("ws-a".to_string(), false);
+        assert!(
+            !s.dock_auto_accept("chat-a"),
+            "workspace override wins over the global default"
+        );
+        s.settings
+            .live
+            .auto_accept_by_workspace
+            .insert("ws-a".to_string(), true);
+        s.settings.live.auto_accept_permissions = false;
+        assert!(
+            s.dock_auto_accept("chat-a"),
+            "workspace opt-in wins over a global off"
+        );
     }
 
     #[test]

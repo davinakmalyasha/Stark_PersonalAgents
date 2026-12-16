@@ -106,10 +106,15 @@ pub struct LivePrefs {
     #[serde(default)]
     pub show_turn_diffs: bool,
     /// Approve permission requests without asking (`permissions.autoApproves`
-    /// global default; upstream per-project overrides are not modelled).
-    /// Requests marked `required` always ask.
+    /// global default; per-workspace overrides live in
+    /// `auto_accept_by_workspace`). Requests marked `required` always ask.
     #[serde(default)]
     pub auto_accept_permissions: bool,
+    /// Per-workspace auto-accept overrides (upstream
+    /// `project.settings.autoAccept`): a present entry wins over the global
+    /// default for that workspace; an absent entry inherits it.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub auto_accept_by_workspace: std::collections::BTreeMap<String, bool>,
 }
 
 fn default_vocabulary() -> Vec<VocabularyEntry> {
@@ -134,11 +139,45 @@ impl Default for LivePrefs {
             timeline_width: "comfortable".to_string(),
             show_turn_diffs: false,
             auto_accept_permissions: false,
+            auto_accept_by_workspace: std::collections::BTreeMap::new(),
         }
     }
 }
 
 impl LivePrefs {
+    /// Effective auto-accept for one workspace: its override when present,
+    /// otherwise the global default. An empty workspace id always inherits.
+    pub fn auto_accept_for(&self, workspace_id: &str) -> bool {
+        if !workspace_id.is_empty() {
+            if let Some(on) = self.auto_accept_by_workspace.get(workspace_id) {
+                return *on;
+            }
+        }
+        self.auto_accept_permissions
+    }
+
+    /// Cycle one workspace's override through inherit → on → off → inherit
+    /// (upstream `project.settings.autoAccept` tri-state). Empty ids are a
+    /// no-op: they have no row to cycle.
+    pub fn cycle_auto_accept_workspace(&mut self, workspace_id: &str) {
+        if workspace_id.is_empty() {
+            return;
+        }
+        match self.auto_accept_by_workspace.get(workspace_id) {
+            None => {
+                self.auto_accept_by_workspace
+                    .insert(workspace_id.to_string(), true);
+            }
+            Some(true) => {
+                self.auto_accept_by_workspace
+                    .insert(workspace_id.to_string(), false);
+            }
+            Some(false) => {
+                self.auto_accept_by_workspace.remove(workspace_id);
+            }
+        }
+    }
+
     /// Normalize the list the way Hex and the server do: trimmed, unique
     /// terms in list order, at most 64 characters each, and up to 16 usable
     /// spellings per term.
@@ -178,6 +217,8 @@ impl LivePrefs {
         }
         self.vocabulary = entries;
         self.input_device = self.input_device.trim().to_string();
+        self.auto_accept_by_workspace
+            .retain(|workspace, _| !workspace.trim().is_empty());
         self
     }
 
@@ -487,5 +528,57 @@ mod tests {
         assert!(!defaults.post_processing.spoken_symbols);
         let parsed: LivePrefs = serde_json::from_str(r#"{"vocabulary":[]}"#).unwrap();
         assert!(!parsed.post_processing.filler_words);
+    }
+
+    #[test]
+    fn auto_accept_resolves_override_then_global() {
+        let mut prefs = LivePrefs::default();
+        assert!(!prefs.auto_accept_for("ws-a"), "global default off");
+        assert!(!prefs.auto_accept_for(""), "empty workspace inherits");
+        prefs.auto_accept_permissions = true;
+        assert!(prefs.auto_accept_for("ws-a"), "inherits the global");
+        prefs
+            .auto_accept_by_workspace
+            .insert("ws-a".to_string(), false);
+        assert!(!prefs.auto_accept_for("ws-a"), "override wins over global");
+        assert!(
+            prefs.auto_accept_for("ws-b"),
+            "other workspaces still inherit"
+        );
+        assert!(prefs.auto_accept_for(""), "empty workspace never overrides");
+    }
+
+    #[test]
+    fn auto_accept_workspace_cycles_inherit_on_off_inherit() {
+        let mut prefs = LivePrefs::default();
+        prefs.cycle_auto_accept_workspace("ws-a");
+        assert_eq!(prefs.auto_accept_by_workspace.get("ws-a"), Some(&true));
+        prefs.cycle_auto_accept_workspace("ws-a");
+        assert_eq!(prefs.auto_accept_by_workspace.get("ws-a"), Some(&false));
+        prefs.cycle_auto_accept_workspace("ws-a");
+        assert!(!prefs.auto_accept_by_workspace.contains_key("ws-a"));
+        prefs.cycle_auto_accept_workspace("");
+        assert!(
+            prefs.auto_accept_by_workspace.is_empty(),
+            "empty id is a no-op"
+        );
+    }
+
+    #[test]
+    fn auto_accept_overrides_round_trip_and_old_files_still_load() {
+        let mut prefs = LivePrefs::default();
+        prefs
+            .auto_accept_by_workspace
+            .insert("ws-a".to_string(), true);
+        let text = serde_json::to_string(&prefs).unwrap();
+        let parsed: LivePrefs = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            parsed.auto_accept_by_workspace,
+            prefs.auto_accept_by_workspace
+        );
+        let legacy: LivePrefs =
+            serde_json::from_str(r#"{"auto_accept_permissions":true}"#).unwrap();
+        assert!(legacy.auto_accept_permissions);
+        assert!(legacy.auto_accept_by_workspace.is_empty());
     }
 }

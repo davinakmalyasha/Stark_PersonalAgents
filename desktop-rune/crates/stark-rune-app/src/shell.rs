@@ -838,6 +838,7 @@ impl PaletteHost for ShellState {
             }
             PaletteAction::OpenSettings => {
                 let (host, port) = palette_endpoint(self);
+                seed_settings_workspaces(self);
                 self.settings.open(host, port);
             }
             PaletteAction::OpenProviderKeys => {
@@ -1441,6 +1442,19 @@ fn mobile_nav(s: &ShellState, safe_bottom: f32) -> El {
     nav
 }
 
+/// Seed Settings' per-workspace auto-accept rows from the chats snapshot
+/// before the sheet opens.
+fn seed_settings_workspaces(s: &mut ShellState) {
+    let workspaces = s
+        .chats
+        .snapshot
+        .workspaces
+        .iter()
+        .map(|w| (w.id.clone(), w.name.clone()))
+        .collect();
+    s.settings.set_workspaces(workspaces);
+}
+
 fn open_settings(s: &mut ShellState) {
     let (host, port) = s
         .canvas
@@ -1452,6 +1466,7 @@ fn open_settings(s: &mut ShellState) {
                 crate::rune_transcript::api_port(),
             )
         });
+    seed_settings_workspaces(s);
     s.settings.open(host, port);
 }
 
@@ -2094,6 +2109,7 @@ pub fn shell_view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
                                 crate::rune_transcript::api_port(),
                             )
                         });
+                    seed_settings_workspaces(s);
                     s.settings.open(host, port);
                 })
                 .press_scale(0.94)
@@ -2961,10 +2977,14 @@ pub fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
         changed = true;
     }
     // Auto-accept: answer covered asks "once" (required ones still
-    // surface in the canonical dock; see `dock_auto_accept`).
-    if s.settings.live.auto_accept_permissions {
+    // surface in the canonical dock; see `dock_auto_accept`). Resolved per
+    // workspace: an override wins over the global default.
+    let live = &s.settings.live;
+    if live.auto_accept_for(&s.transcript.workspace_id) {
         crate::permission_prompt::answer_auto_accepted_with(&mut s.transcript, true);
-        for thread in s.canvas.sessions.threads.values_mut() {
+    }
+    for thread in s.canvas.sessions.threads.values_mut() {
+        if live.auto_accept_for(&thread.workspace_id) {
             crate::permission_prompt::answer_auto_accepted_with(thread, true);
         }
     }

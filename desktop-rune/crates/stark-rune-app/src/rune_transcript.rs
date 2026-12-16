@@ -6708,6 +6708,14 @@ fn transcript_body_with<
                         .on_press(move |s: &mut S| {
                             let thread = s.thread_mut(which);
                             let (host, port) = (thread.api_host.clone(), thread.api_port);
+                            // No chats snapshot on this surface: seed the
+                            // auto-accept rows with this thread's workspace.
+                            let workspaces = if thread.workspace_id.is_empty() {
+                                Vec::new()
+                            } else {
+                                vec![(thread.workspace_id.clone(), thread.workspace_id.clone())]
+                            };
+                            thread.settings.set_workspaces(workspaces);
                             thread.settings.open(host, port);
                         }),
                 ),
@@ -8164,6 +8172,67 @@ mod tests {
         });
         rt.frame(0.0);
         assert!(!rt.state.settings.open, "Escape dismisses");
+    }
+
+    #[test]
+    fn settings_workspace_auto_accept_rows_cycle_overrides() {
+        let mut s = RuneTranscriptState::screenshot();
+        s.settings.open = true;
+        s.settings.live.auto_accept_permissions = true;
+        s.settings.set_workspaces(vec![
+            ("ws-a".to_string(), "Alpha".to_string()),
+            ("ws-b".to_string(), "Beta".to_string()),
+        ]);
+        s.settings
+            .live
+            .auto_accept_by_workspace
+            .insert("ws-a".to_string(), false);
+        let mut rt = Runtime::new(s, transcript_view, (468.0, 720.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        for key in [
+            "settings-auto-accept-ws-ws-a",
+            "settings-auto-accept-ws-ws-b",
+        ] {
+            assert!(rt.find(key).is_some(), "{key} mounted");
+        }
+        assert!(has_text(&rt, "Alpha"), "workspace name renders");
+        assert!(has_text(&rt, "Off"), "explicit-off state renders");
+        assert!(
+            has_text(&rt, "Use default (On)"),
+            "inheriting workspace names the global state"
+        );
+        // The rows sit below the sheet's fold in this harness (a coordinate
+        // press cannot reach them), so drive the same setter the row press
+        // calls and let the rebuild render the new state.
+        // ws-b inherits: first cycle pins explicit on, second flips off.
+        rt.state.settings.cycle_auto_accept_workspace("ws-b");
+        rt.invalidate();
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.settings.live.auto_accept_by_workspace.get("ws-b"),
+            Some(&true),
+            "inherit cycles to explicit on"
+        );
+        rt.state.settings.cycle_auto_accept_workspace("ws-b");
+        rt.invalidate();
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.settings.live.auto_accept_by_workspace.get("ws-b"),
+            Some(&false),
+            "explicit on cycles to off"
+        );
+        // ws-a was explicit off: one press returns it to inherit.
+        rt.state.settings.cycle_auto_accept_workspace("ws-a");
+        rt.invalidate();
+        rt.frame(0.0);
+        assert!(
+            !rt.state
+                .settings
+                .live
+                .auto_accept_by_workspace
+                .contains_key("ws-a"),
+            "explicit off cycles back to inherit"
+        );
     }
 
     #[test]

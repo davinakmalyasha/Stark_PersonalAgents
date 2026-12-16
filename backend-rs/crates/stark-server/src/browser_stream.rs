@@ -429,6 +429,16 @@ pub trait MuxSocket: Send + Sync + 'static {
     -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
     fn close(&self, code: u16, reason: String) -> Pin<Box<dyn Future<Output = ()> + Send>>;
     fn terminate(&self) -> Pin<Box<dyn Future<Output = ()> + Send>>;
+    /// Bytes queued in the WebSocket send buffer, used to pause DATA
+    /// frames while control frames stay deliverable (upstream
+    /// `socket.bufferedAmount`). Transports that await each send report 0.
+    fn buffered_amount(&self) -> usize {
+        0
+    }
+    /// Sends a WebSocket-level ping for keepalive (upstream `socket.ping?.()`).
+    fn ping(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        Box::pin(async {})
+    }
 }
 
 pub struct GlobalLimits {
@@ -505,6 +515,9 @@ pub struct ServerMuxOptions {
     pub max_attachment_buffered_bytes: usize,
     pub stream_outbound_high_water_bytes: usize,
     pub stream_outbound_low_water_bytes: usize,
+    /// WebSocket send-buffer cap before DATA frames pause (control
+    /// frames still transmit). Upstream `MAX_WS_BUFFERED_BYTES`.
+    pub max_ws_buffered_bytes: usize,
     pub heartbeat_interval_ms: u64,
     pub heartbeat_timeout_ms: u64,
     pub connect_timeout_ms: u64,
@@ -529,6 +542,7 @@ impl ServerMuxOptions {
             max_attachment_buffered_bytes: MAX_ATTACHMENT_BUFFERED_BYTES,
             stream_outbound_high_water_bytes: (256 * 1024).min(window as usize),
             stream_outbound_low_water_bytes: 0,
+            max_ws_buffered_bytes: MAX_WS_BUFFERED_BYTES,
             heartbeat_interval_ms: 25_000,
             heartbeat_timeout_ms: 60_000,
             connect_timeout_ms: 10_000,
@@ -560,6 +574,7 @@ impl ServerMuxOptions {
             max_attachment_buffered_bytes: cfg.max_attachment_buffered_bytes.max(window as usize),
             stream_outbound_high_water_bytes: high,
             stream_outbound_low_water_bytes: low,
+            max_ws_buffered_bytes: cfg.max_ws_buffered_bytes.max(frame_chunk),
             heartbeat_interval_ms: cfg.heartbeat_interval_ms,
             heartbeat_timeout_ms: cfg.heartbeat_timeout_ms,
             connect_timeout_ms: cfg.connect_timeout_ms,
@@ -793,9 +808,12 @@ impl MuxShared {
         });
     }
 
-    fn next_outbound_frame(&self, inner: &mut MuxInner) -> Option<Vec<u8>> {
+    fn next_outbound_frame(&self, inner: &mut MuxInner, allow_data: bool) -> Option<Vec<u8>> {
         if let Some(frame) = inner.control.pop_front() {
             return Some(frame);
+        }
+        if !allow_data {
+            return None;
         }
         let count = inner.round_robin.len();
         for _ in 0..count {
@@ -1351,7 +1369,7 @@ impl ServerMux {
                 let next_notified = writer_shared.writer_notify.notified();
                 tokio::pin!(next_notified);
                 next_notified.as_mut().enable();
-                let frame = {
+                let (frame, waiting_for_drain) = {
                     let mut inner = writer_shared
                         .inner
                         .lock()
@@ -1359,7 +1377,11 @@ impl ServerMux {
                     if inner.closed {
                         return;
                     }
-                    writer_shared.next_outbound_frame(&mut inner)
+                    let buffered = writer_shared.socket.buffered_amount();
+                    let allow_data = buffered < writer_shared.cfg.max_ws_buffered_bytes;
+                    let frame = writer_shared.next_outbound_frame(&mut inner, allow_data);
+                    let waiting = frame.is_none() && !allow_data && !inner.round_robin.is_empty();
+                    (frame, waiting)
                 };
                 if let Some(frame) = frame {
                     let result = {
@@ -1372,7 +1394,13 @@ impl ServerMux {
                     }
                     continue;
                 }
-                next_notified.await;
+                if waiting_for_drain {
+                    // Upstream re-checks the WebSocket buffer every 4ms
+                    // while DATA is paused.
+                    let _ = tokio::time::timeout(Duration::from_millis(4), next_notified).await;
+                } else {
+                    next_notified.await;
+                }
             }
         });
         if heartbeat_interval > 0 {
@@ -1393,6 +1421,10 @@ impl ServerMux {
                         heartbeat_shared.shutdown(1001, "heartbeat timeout".to_string(), true);
                         return;
                     }
+                    let socket = heartbeat_shared.socket.clone();
+                    tokio::spawn(async move {
+                        socket.ping().await;
+                    });
                     let token: [u8; 8] = uuid::Uuid::new_v4().as_bytes()[..8]
                         .try_into()
                         .expect("8-byte token");
@@ -1547,6 +1579,8 @@ mod tests {
         frames: StdMutex<Vec<Vec<u8>>>,
         close: StdMutex<Option<(u16, String)>>,
         notify: Notify,
+        buffered: std::sync::atomic::AtomicUsize,
+        pings: std::sync::atomic::AtomicUsize,
     }
 
     impl MockSocket {
@@ -1555,7 +1589,18 @@ mod tests {
                 frames: StdMutex::new(Vec::new()),
                 close: StdMutex::new(None),
                 notify: Notify::new(),
+                buffered: std::sync::atomic::AtomicUsize::new(0),
+                pings: std::sync::atomic::AtomicUsize::new(0),
             })
+        }
+
+        pub(super) fn set_buffered(&self, bytes: usize) {
+            self.buffered
+                .store(bytes, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        pub(super) fn ping_count(&self) -> usize {
+            self.pings.load(std::sync::atomic::Ordering::SeqCst)
         }
 
         pub(super) async fn next_frame(&self) -> Frame {
@@ -1626,6 +1671,15 @@ mod tests {
             self.notify.notify_waiters();
             Box::pin(async {})
         }
+
+        fn buffered_amount(&self) -> usize {
+            self.buffered.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn ping(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+            self.pings.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async {})
+        }
     }
 
     pub(super) fn test_policy() -> AttachmentPolicy {
@@ -1639,7 +1693,7 @@ mod tests {
         ServerMux::new(socket, test_policy(), options)
     }
 
-    async fn echo_server() -> u16 {
+    pub(super) async fn echo_server() -> u16 {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
@@ -2047,6 +2101,8 @@ mod heartbeat_tests {
             .await
             .expect("ping within deadline");
         assert!(matches!(frame, Frame::Ping { .. }), "{frame:?}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(socket.ping_count() >= 1, "heartbeat sends a WebSocket ping");
         let (code, reason) = tokio::time::timeout(Duration::from_secs(2), socket.wait_close())
             .await
             .expect("heartbeat timeout closes");
@@ -2057,6 +2113,71 @@ mod heartbeat_tests {
             .unwrap();
         assert_eq!(info.code, 1001);
         assert_eq!(info.reason, "heartbeat timeout");
+    }
+
+    #[tokio::test]
+    async fn slow_websocket_buffer_pauses_data_while_control_flows() {
+        use super::tests::echo_server;
+        let port = echo_server().await;
+        let socket = MockSocket::new();
+        socket.set_buffered(MAX_WS_BUFFERED_BYTES);
+        let mux = ServerMux::new(
+            socket.clone(),
+            test_policy(),
+            ServerMuxOptions {
+                heartbeat_interval_ms: 0,
+                ..Default::default()
+            },
+        );
+        // Control frames still flow while the WebSocket buffer is at/over cap.
+        send(
+            &mux,
+            Frame::Open {
+                stream_id: 1,
+                host: "127.0.0.1".into(),
+                port,
+                initial_window: 64 * 1024,
+            },
+        );
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), socket.next_frame())
+                .await
+                .expect("OPENED control frame"),
+            Frame::Opened { stream_id: 1, .. }
+        ));
+        send(&mux, Frame::Ping { token: [3; 8] });
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), socket.next_frame())
+                .await
+                .expect("PONG control frame"),
+            Frame::Pong { .. }
+        ));
+        // DATA is paused while buffered >= cap even when outbound data exists.
+        send(
+            &mux,
+            Frame::Data {
+                stream_id: 1,
+                data: vec![0xcd; 2000],
+            },
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            !matches!(
+                tokio::time::timeout(Duration::from_millis(60), socket.next_frame()).await,
+                Ok(Frame::Data { .. })
+            ),
+            "DATA must pause while socket buffer is over the cap"
+        );
+        // Once the peer drains the buffer, DATA resumes on the drain retry.
+        socket.set_buffered(0);
+        let mut echoed = 0usize;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while echoed < 2000 && tokio::time::Instant::now() < deadline {
+            if let Frame::Data { stream_id: 1, data } = socket.next_frame().await {
+                echoed += data.len();
+            }
+        }
+        assert_eq!(echoed, 2000);
     }
 
     #[tokio::test]

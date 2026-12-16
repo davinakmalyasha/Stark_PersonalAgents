@@ -1545,12 +1545,14 @@ grant rules unless the child has its own attachment. OS hosts-file
 loopback aliases load through a small identity/timestamp/size cache
 (16 paths) coalesced per path, matching upstream `loadHostsLoopbackSet`.
 The server's own bound HTTP port is registered as a reserved local
-port. The internal request API is not yet driven by Stark's native
+port. StreamMux bounds the WebSocket send buffer (default 256 KiB,
+`max_ws_buffered_bytes`): DATA pauses while control frames still flow,
+and the heartbeat sends both WebSocket pings and stream `PING` frames.
+The internal request API is not yet driven by Stark's native
 `browser_act` tool. Divergences: RPC input schema errors are surfaced
-as unavailable errors from manual validation, StreamMux lacks
-bufferedAmount/WS-ping slow-peer pausing (writer awaits each frame),
-and ticket bindings use the harness root as the single location.
-Browser tool automation remains Stark's native `browser_act` path.
+as unavailable errors from manual validation, and ticket bindings use
+the harness root as the single location. Browser tool automation
+remains Stark's native `browser_act` path.
 
 ## Voice routes (canonical)
 

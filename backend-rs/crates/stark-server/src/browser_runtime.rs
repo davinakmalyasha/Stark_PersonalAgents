@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -1191,6 +1191,18 @@ fn input_str(input: &Value, key: &str) -> Option<String> {
 
 struct AxumMuxSocket {
     sink: Arc<tokio::sync::Mutex<futures_util::stream::SplitSink<WebSocket, Message>>>,
+    buffered: Arc<AtomicUsize>,
+}
+
+struct BufferedBytesGuard {
+    counter: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl Drop for BufferedBytesGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(self.bytes, Ordering::SeqCst);
+    }
 }
 
 impl MuxSocket for AxumMuxSocket {
@@ -1198,13 +1210,32 @@ impl MuxSocket for AxumMuxSocket {
         &self,
         data: Vec<u8>,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> {
+        let bytes = data.len();
+        let buffered = self.buffered.clone();
         let data = data.into();
         let sink = self.sink.clone();
         Box::pin(async move {
+            buffered.fetch_add(bytes, Ordering::SeqCst);
+            let _guard = BufferedBytesGuard {
+                counter: buffered,
+                bytes,
+            };
             let mut sink = sink.lock().await;
             sink.send(Message::Binary(data))
                 .await
                 .map_err(|error| error.to_string())
+        })
+    }
+
+    fn buffered_amount(&self) -> usize {
+        self.buffered.load(Ordering::SeqCst)
+    }
+
+    fn ping(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        let sink = self.sink.clone();
+        Box::pin(async move {
+            let mut sink = sink.lock().await;
+            let _ = sink.send(Message::Ping(Vec::new().into())).await;
         })
     }
 
@@ -1423,6 +1454,7 @@ pub(crate) fn register(state: crate::ServerState) -> Arc<BrowserRuntime> {
                                     let transport: Arc<dyn MuxSocket> =
                                         Arc::new(AxumMuxSocket {
                                             sink: Arc::new(tokio::sync::Mutex::new(sink)),
+                                            buffered: Arc::new(AtomicUsize::new(0)),
                                         });
                                     let mux = ServerMux::new(
                                         transport,
@@ -1472,6 +1504,9 @@ pub(crate) fn register(state: crate::ServerState) -> Arc<BrowserRuntime> {
                                                 Some(Ok(Message::Pong(_))) => {
                                                     mux_reader.heard();
                                                 }
+                                                Some(Ok(Message::Ping(_))) => {
+                                                    mux_reader.heard();
+                                                }
                                                 Some(Ok(Message::Close(Some(frame)))) => {
                                                     close_code = frame.code;
                                                     if !frame.reason.is_empty() {
@@ -1480,7 +1515,6 @@ pub(crate) fn register(state: crate::ServerState) -> Arc<BrowserRuntime> {
                                                     break;
                                                 }
                                                 Some(Ok(Message::Close(None))) => break,
-                                                Some(Ok(_)) => {}
                                                 Some(Err(_)) | None => {
                                                     close_code = 1006;
                                                     break;

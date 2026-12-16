@@ -106,6 +106,12 @@ each gap is tracked until the backend supplies the field.
    `tool_started/tool_progress/tool_finished`, step boundaries (assistant
    message id, created/completed, model, agent) so live and reloaded rows
    fold identically.
+   (Partially landed backend-side on the canonical channel: `session.step.started`
+   carries `assistantMessageID` + `model` + `agent`, `session.tool.*` carries the
+   call `id` — all riding the same SSE stream behind their Stark deltas. The
+   frontend accumulator now captures the call id and step model live; the Stark
+   `Delta` wire itself still has no `id`, so pure-Stark replay still mints
+   fallback ids.)
 3. **Reasoning timing.** Persist per-thought `started`/`completed` (the
    client stamps `ms` from its own clock; backend rollout backfill exists)
    so `Thought Ns` survives reload exactly.
@@ -128,11 +134,21 @@ each gap is tracked until the backend supplies the field.
    shell/subagent linkage, and durations vs the `liveTimeline` path
    (three renderings of one call today: live / liveTimeline / replay).
    Replay should carry the same fields as live `tool_finished`.
+   (Backend-side status: a canonical `GET /api/experimental/session/{id}/log`
+   stream plus a durable projector now replay the canonical events coherently.
+   The frontend still replays the Stark `/log`; adopting the canonical log as
+   the history transport is a transport swap, not done — live enrichment below
+   covers the streaming path only.)
 8. **Full tool output in deltas.** Live `tool_finished.text` is a 300-char
    preview (`stark-core`), so expanded read/grep/error bodies truncate
    mid-line wherever metadata doesn't independently carry full output
    (shell/edit are exempt via metadata). Send full output (or a paged
    reference) in the delta and persist it in `liveTimeline`.
+   (Partially landed: canonical `session.tool.success`/`session.tool.failed`
+   carry the full output on the same stream; the frontend accumulator now
+   enriches the settled tool event (preview → full, persisted via
+   `liveTimeline`) before finalize. Stark delta text is still a 300-char
+   preview, so Stark-protocol replay remains truncated.)
 9. **Structured tool facts.** Emit canonical metadata the cards read:
    read `loaded[]`, grep `matches`, glob `count` (backend currently
    returns plain text outcomes); execute inner `toolCalls[*]` rows need
@@ -142,9 +158,15 @@ each gap is tracked until the backend supplies the field.
    metadata (bridge reads it when present — settled footers currently
    lack model names); cancelled outcomes should carry an interrupted
    error type/wording canonical `stopped_summary` recognizes.
+   (Model part landed: `session.step.started` carries the step model and the
+   frontend stamps it into row `metadata.model` live. `loaded[]`/`matches`/
+   `count`/`metadata.answers` emission by tools is unchanged backend-side.)
 10. **Server-side reasoning stamps.** Per-thought `started`/`completed`
     from the server clock (the client stamps `ms` from its own arrival
     clock, and snapshot rebuilds stamp nothing).
+    (Canonical `session.reasoning.started/ended` events now exist but carry
+    no timestamps, and the envelope `created` is dropped on the legacy SSE
+    surface — still open.)
 11. **Staged revert (for upstream history adoption).** Upstream
     `opencode-feature-history` stages revert client-side: optimistic
     revert point + draft saved, `Write::RevertStage` to server, commit on

@@ -230,6 +230,11 @@ pub struct StreamAccum {
     /// next tool, commentary, or final answer arrives.
     pub reasoning_since: Option<u64>,
     pub agent: String,
+    /// Canonical step model (`session.step.started`'s `model` object:
+    /// `{providerID, id, variant?}`), stamped onto the row metadata at
+    /// sync so settled footers name the model that actually ran (ledger
+    /// gap 9; Stark deltas carry no model identity).
+    pub model: Option<Value>,
     pub segments: Vec<StreamSegment>,
     pub tool_events: Vec<LiveToolEvent>,
     pub retry: Option<RetryNotice>,
@@ -492,6 +497,73 @@ impl StreamAccum {
         }
         self.segments.push(StreamSegment::Tool { ev: Box::new(ev) });
         self.cap_segments();
+    }
+
+    /// Record a canonical `session.step.started` identity (model + scope
+    /// agent). Later steps win, matching the wire order.
+    pub fn note_step_model(&mut self, model: Option<Value>, agent: Option<String>) {
+        if model.is_some() {
+            self.model = model;
+        }
+        if let Some(agent) = agent.filter(|a| !a.is_empty()) {
+            self.agent = agent;
+        }
+    }
+
+    /// Enrich a settled tool event from its canonical
+    /// `session.tool.success`/`session.tool.failed` counterpart, which
+    /// arrives right after the Stark `tool_finished` delta on the same
+    /// stream carrying the call id and the *full* output (the delta's
+    /// text is a 300-char preview — ledger gap 8). Matching is by call id
+    /// when the delta carried one, else the last settled event whose
+    /// preview is a prefix of the full text (arrival order is sequential
+    /// per call, so that is the same call).
+    pub fn enrich_tool(&mut self, call_id: &str, full_text: &str, metadata: Option<Value>) {
+        let by_id = (!call_id.is_empty())
+            .then(|| self.tool_events.iter().rposition(|ev| ev.id == call_id))
+            .flatten();
+        let index = by_id.or_else(|| {
+            self.tool_events.iter().rposition(|ev| {
+                ev.status.is_done()
+                    && ev
+                        .preview
+                        .as_deref()
+                        .is_some_and(|p| p.is_empty() || full_text.starts_with(p))
+            })
+        });
+        let Some(index) = index else { return };
+        let old_id = self.tool_events[index].id.clone();
+        {
+            let ev = &mut self.tool_events[index];
+            if !call_id.is_empty() {
+                ev.id = call_id.to_string();
+            }
+            if full_text.len() > ev.preview.as_deref().map_or(0, str::len) {
+                ev.preview = Some(full_text.to_string());
+            }
+            match (&mut ev.metadata, metadata) {
+                (slot @ None, incoming) => *slot = incoming,
+                (Some(current), Some(incoming)) => {
+                    if let (Value::Object(cur), Value::Object(inc)) = (&mut *current, &incoming) {
+                        for (key, value) in inc {
+                            cur.entry(key.clone()).or_insert_with(|| value.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // The segment copy still carries the pre-enrichment id; re-sync by
+        // either id so the timeline segment picks up the enrichment.
+        let updated = self.tool_events[index].clone();
+        for segment in &mut self.segments {
+            if let StreamSegment::Tool { ev } = segment {
+                if ev.id == old_id || ev.id == updated.id {
+                    **ev = updated.clone();
+                    break;
+                }
+            }
+        }
     }
 
     fn sync_tool(&mut self, id: &str) {

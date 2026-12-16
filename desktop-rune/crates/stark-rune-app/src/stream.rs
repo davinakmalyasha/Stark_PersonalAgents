@@ -222,6 +222,15 @@ fn sync_live(row: &mut RowData) {
     if !acc.agent.is_empty() {
         row.agent_name = acc.agent.clone();
     }
+    // Canonical step model (gap 9): stamp it where the bridge reads settled
+    // row models (`metadata.model`), so footers name the running model
+    // after reload too.
+    if let Some(model) = &acc.model {
+        if !row.metadata.is_object() {
+            row.metadata = serde_json::json!({});
+        }
+        row.metadata["model"] = model.clone();
+    }
 }
 
 /// Apply one frame to the transcript. Returns a short human status for tests.
@@ -431,6 +440,60 @@ pub fn apply_frame(state: &mut RuneTranscriptState, frame: &SseFrame) -> &'stati
             };
             crate::rune_transcript::finalize_run(state, Some(msg.to_string()), false);
             "failed"
+        }
+        // Canonical companions ride the same stream right behind their
+        // Stark deltas (backend `session.*` events): step identity/model
+        // and full tool outputs the preview-truncated delta cannot carry
+        // (ledger gaps 2/8/9, partial — the Stark delta wire is unchanged).
+        "session.step.started" => {
+            if !state.live {
+                return "ignored";
+            }
+            let model = frame.data.get("model").cloned();
+            let agent = frame
+                .data
+                .get("agent")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            live_accum(state).note_step_model(model, agent);
+            if let Some(row) = state.rows.last_mut() {
+                sync_live(row);
+            }
+            "step"
+        }
+        "session.tool.success" | "session.tool.failed" => {
+            if !state.live {
+                return "ignored";
+            }
+            let call_id = frame.data.get("id").and_then(Value::as_str).unwrap_or("");
+            let full_text = if frame.event == "session.tool.failed" {
+                frame
+                    .data
+                    .get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string()
+            } else {
+                frame
+                    .data
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .map(|parts| {
+                        parts
+                            .iter()
+                            .filter_map(|p| p.get("text").and_then(Value::as_str))
+                            .collect::<Vec<_>>()
+                            .join("")
+                    })
+                    .unwrap_or_default()
+            };
+            let metadata = frame.data.get("metadata").cloned();
+            live_accum(state).enrich_tool(call_id, &full_text, metadata);
+            if let Some(row) = state.rows.last_mut() {
+                sync_live(row);
+            }
+            "tool"
         }
         "warning" | "turn_started" | "turn_complete" | "turn_aborted" | "item_started"
         | "item_completed" => "noted",
@@ -673,6 +736,46 @@ mod tests {
         assert_eq!(acc.reasoning, "think");
         // text, reasoning, then text again: order is preserved.
         assert_eq!(acc.segments.len(), 3);
+    }
+
+    #[test]
+    fn canonical_step_and_tool_events_enrich_the_accumulator() {
+        // Backend companion events (`session.*`) ride the same stream right
+        // behind their Stark deltas: step identity/model, then the full
+        // tool output + call id the 300-char delta preview truncates.
+        let mut s = state();
+        s.live = true;
+        let full = "a".repeat(400);
+        let preview = "a".repeat(300);
+        let sse = format!(
+            "event: session.step.started\ndata: {{\"sessionID\":\"c1\",\"assistantMessageID\":\"step-1\",\"agent\":\"dev\",\"model\":{{\"providerID\":\"anthropic\",\"id\":\"claude-sonnet-4-5\"}},\"started\":1700000000000}}\n\n\
+             event: delta\ndata: {{\"kind\":\"tool_started\",\"tool\":\"read_file\",\"args\":\"{{\\\"path\\\":\\\"x\\\"}}\"}}\n\n\
+             event: delta\ndata: {{\"kind\":\"tool_finished\",\"tool\":\"read_file\",\"ok\":true,\"ms\":42,\"text\":\"{preview}\"}}\n\n\
+             event: session.tool.success\ndata: {{\"sessionID\":\"c1\",\"assistantMessageID\":\"step-1\",\"id\":\"call-42\",\"content\":[{{\"type\":\"text\",\"text\":\"{full}\"}}],\"metadata\":{{\"extra\":1}}}}\n\n"
+        );
+        let statuses = replay(&mut s, &sse);
+        assert_eq!(statuses, vec!["step", "tool", "tool", "tool"]);
+        let row = s.rows.last().unwrap();
+        assert_eq!(row.metadata["model"]["id"], "claude-sonnet-4-5");
+        assert_eq!(row.agent_name, "dev");
+        let acc = row.accum.as_ref().unwrap();
+        assert_eq!(acc.tool_events.len(), 1);
+        let ev = &acc.tool_events[0];
+        assert_eq!(ev.id, "call-42", "canonical call id replaces the minted id");
+        assert_eq!(
+            ev.preview.as_deref(),
+            Some(full.as_str()),
+            "full output wins over the preview"
+        );
+        assert_eq!(ev.metadata.as_ref().unwrap()["extra"], 1);
+        // The timeline segment copy picks up the enrichment too.
+        let segment_full = acc.segments.iter().any(|seg| match seg {
+            crate::stream_accum::StreamSegment::Tool { ev } => {
+                ev.id == "call-42" && ev.preview.as_deref() == Some(full.as_str())
+            }
+            _ => false,
+        });
+        assert!(segment_full, "segment carries the enriched tool event");
     }
 
     #[test]

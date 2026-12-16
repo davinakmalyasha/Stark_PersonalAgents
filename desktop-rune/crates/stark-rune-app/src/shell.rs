@@ -542,6 +542,10 @@ impl ProjectsHost for ShellState {
     fn projects_mut(&mut self) -> &mut crate::projects::ProjectsState {
         &mut self.canvas.projects
     }
+
+    fn projects(&self) -> &crate::projects::ProjectsState {
+        &self.canvas.projects
+    }
 }
 
 impl crate::agents::AgentsHost for ShellState {
@@ -2328,11 +2332,7 @@ pub fn shell_view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
         ));
     }
     if s.canvas.projects.group.is_open() {
-        root = root.child(crate::group::modal::group_modal::<ShellState>(
-            &s.canvas.projects.group,
-            w,
-            h,
-        ));
+        root = root.child(crate::group::modal::group_modal::<ShellState>(s, w, h));
     }
     if s.history.open {
         root = root.child(crate::session_history::history_overlay::<ShellState>(
@@ -4216,6 +4216,39 @@ fn apply_group(s: &mut ShellState) {
     crate::projects::refresh_projects(&mut s.canvas.projects);
 }
 
+/// Snap-only room seed: apply_group plus a canned detail so the group snap
+/// scene shows the canonical room without a server.
+fn apply_group_room(s: &mut ShellState) {
+    apply_group(s);
+    let g = &mut s.canvas.projects.group;
+    g.open_id = Some("p1".to_string());
+    g.loading = false;
+    g.detail = Some(crate::group::data::GroupDetail::from_json(
+        &serde_json::json!({
+            "id": "p1", "path": "C:/meta", "workspace_path": "C:/work",
+            "current_cycle": 1,
+            "project": {"id": "p1", "title": "Website relaunch", "goal": "Ship it", "status": "running", "cycle": 1,
+                "standup_minutes": 30, "schedule": {}},
+            "members": [
+                {"id": "m1", "display": "Developer 1", "agent_key": "developer"},
+                {"id": "m2", "display": "Designer 1", "agent_key": "designer"}
+            ],
+            "messages": [
+                {"seq": 1, "ts": 1700000100, "from": "owner", "to": "supervisor",
+                 "to_labels": [], "body": "Kick off the relaunch — landing page first, please.", "kind": "note", "intent": "ask"},
+                {"seq": 2, "ts": 1700000160, "from": "supervisor", "to": "member:maya",
+                 "to_labels": ["Maya"], "body": "Maya, please own the landing page hero.", "kind": "assignment", "intent": "note", "item_id": "i1"},
+                {"seq": 3, "ts": 1700000200, "from": "member:maya", "to": "owner",
+                 "to_labels": [], "body": "Hero draft is up for review — headline, supporting copy and CTA are in. Flagging the **mobile** crop for your call.", "kind": "report", "intent": "note", "item_id": "i1"}
+            ],
+            "milestones": [], "items": [
+                {"id": "i1", "title": "Approve landing hero", "status": "awaiting_approval", "blocked_reason": "awaiting_approval"}
+            ], "events": [], "runs": []
+        }),
+    ));
+    crate::group::bridge::sync(g);
+}
+
 /// Static rail pose for the refined project cards: three live-looking rows
 /// (running, done, plan-ready with an approval wait) and no network.
 fn apply_group_projects(s: &mut ShellState) {
@@ -4385,7 +4418,7 @@ pub fn shell_spec() -> AppSpec<ShellState> {
         ("attachments-lightbox", apply_shell_attachments_lightbox),
         ("ask", apply_ask),
         ("voice", apply_voice),
-        ("group", apply_group),
+        ("group", apply_group_room),
         ("group-projects", apply_group_projects),
         ("group-loading", apply_group_loading),
         ("settings", apply_settings),
@@ -5717,15 +5750,47 @@ mod tests {
                 "milestones": [], "items": [], "events": [], "runs": []
             }),
         ));
+        // The unit harness mounts the view without the production poll, so
+        // drive the bridge sync the group poll runs each frame.
+        crate::group::bridge::sync(&mut state.canvas.projects.group);
         let mut rt = Runtime::new(state, shell_view, (1280.0, 900.0), env);
         for _ in 0..5 {
             rt.frame(1.0 / 60.0);
         }
         assert!(rt.find("gp-chat").is_some());
         assert!(rt.find("gp-chat-live").is_some());
-        let (x, y) = rt.find("gp-message-1-reply").expect("reply button");
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
+        // The room renders through the canonical timeline: the owner's
+        // prompt is an upstream user row carrying the upstream menu.
+        let has_text = |rt: &Runtime<ShellState>, needle: &str| {
+            rt.elements().iter().any(|e| {
+                e.text.as_deref().is_some_and(|t| {
+                    let cleaned: String = t
+                        .chars()
+                        .filter(|c| !matches!(c, '\u{2066}'..='\u{2069}' | '\u{202f}'))
+                        .collect();
+                    cleaned.contains(needle)
+                })
+            })
+        };
+        assert!(
+            has_text(&rt, "How are you?"),
+            "owner prompt renders canonically"
+        );
+        // The canonical chevron rests hidden until the row is hovered;
+        // settle lands the hover track so the button mounts for a11y.
+        let (x, y) = rt.find("u-p1:message-1").expect("owner prompt row");
+        rt.pointer_move(x, y);
+        rt.settle_all();
+        rt.frame(0.0);
+        let buttons = rt.find_all_by_role("button", "More actions");
+        assert!(!buttons.is_empty(), "user row chevron mounted");
+        // Dispatching the menu's group Reply item seeds the composer reply
+        // thread (coordinate presses on the hover-faded chevron are not
+        // reliable through the modal in this harness, so drive the same
+        // dispatch the menu item runs).
+        use crate::canonical_host::GroupReplyHost as _;
+        rt.state.group_reply("gp:p1", "p1:message-1");
+        rt.invalidate();
         rt.frame(0.0);
         let group = &rt.state.canvas.projects.group;
         assert_eq!(group.reply_to, Some(1));

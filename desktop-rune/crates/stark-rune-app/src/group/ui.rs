@@ -342,14 +342,6 @@ pub fn iso_from_secs(secs: i64) -> String {
     )
 }
 
-/// `shortTime`: the browser's local 12-hour clock (`02:44 PM`).
-pub fn short_time(seconds: i64) -> String {
-    if seconds <= 0 {
-        return String::new();
-    }
-    crate::rune_transcript::clock(&iso_from_secs(seconds))
-}
-
 /// Project deadline (`new Date(deadline * 1000).toLocaleString()`), rendered
 /// as the ISO day plus the same 12-hour clock.
 pub fn deadline_label(seconds: f64) -> String {
@@ -375,12 +367,6 @@ pub struct ChatEntry {
     pub reply_to: Option<i64>,
     pub error: Option<String>,
     pub derived: bool,
-}
-
-impl ChatEntry {
-    pub fn is_message(&self) -> bool {
-        self.kind == "message"
-    }
 }
 
 fn event_result(event: &GroupEvent) -> String {
@@ -568,6 +554,18 @@ pub fn chat_entries(detail: Option<&GroupDetail>) -> Vec<ChatEntry> {
             .collect()
     } else {
         derive_chat_entries(&detail.events, &detail.items)
+    }
+}
+
+/// Whether `entry` passes the participant filter tab (`everyone` / `you` /
+/// `orchestrator` / a member name). Shared by the chat panel chrome and the
+/// canonical transcript bridge so both restraint the same rows.
+pub fn entry_visible(filter: &str, entry: &ChatEntry) -> bool {
+    match filter {
+        "everyone" => true,
+        "you" => is_owner(&entry.from) || is_owner(&entry.to),
+        "orchestrator" => is_supervisor(&entry.from) || is_supervisor(&entry.to),
+        name => same_actor(&entry.from, name) || same_actor(&entry.to, name),
     }
 }
 

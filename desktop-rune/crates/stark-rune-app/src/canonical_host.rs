@@ -2050,6 +2050,9 @@ impl opencode_feature_history::ForkHost for ShellState {
         self.fork_sessions.insert(0, info);
     }
     fn transcript(&self, session: &str) -> Option<&opencode_kit::model::Transcript> {
+        if let Some(transcript) = self.canvas.projects.group.canonical_for(session) {
+            return Some(transcript);
+        }
         self.shell_thread(session)
             .and_then(|thread| thread.find_thread_transcript(session))
     }
@@ -2188,6 +2191,9 @@ impl opencode_feature_history::ForkHost for CanvasState {
         self.fork_sessions.insert(0, info);
     }
     fn transcript(&self, session: &str) -> Option<&opencode_kit::model::Transcript> {
+        if let Some(transcript) = self.projects.group.canonical_for(session) {
+            return Some(transcript);
+        }
         thread_by_chat_id(&self.sessions.threads, session)
             .and_then(|thread| thread.find_thread_transcript(session))
     }
@@ -2417,6 +2423,14 @@ impl opencode_feature_history::RewindHost for RuneTranscriptState {
         }
     }
     fn fork_from_message(&mut self, session: &str, mid: &str, tx: &mut Tx) {
+        if session.starts_with("gp:") {
+            <Self as opencode_kernel::AppFeedback>::toast_say(
+                self,
+                "Fork isn't available in group chats.".to_string(),
+                String::new(),
+            );
+            return;
+        }
         opencode_feature_history::fork::fork_from(self, session, mid, tx);
     }
 }
@@ -2538,6 +2552,14 @@ impl opencode_feature_history::RewindHost for ShellState {
         }
     }
     fn fork_from_message(&mut self, session: &str, mid: &str, tx: &mut Tx) {
+        if session.starts_with("gp:") {
+            <Self as opencode_kernel::AppFeedback>::toast_say(
+                self,
+                "Fork isn't available in group chats.".to_string(),
+                String::new(),
+            );
+            return;
+        }
         opencode_feature_history::fork::fork_from(self, session, mid, tx);
     }
 }
@@ -2662,6 +2684,14 @@ impl opencode_feature_history::RewindHost for CanvasState {
         }
     }
     fn fork_from_message(&mut self, session: &str, mid: &str, tx: &mut Tx) {
+        if session.starts_with("gp:") {
+            <Self as opencode_kernel::AppFeedback>::toast_say(
+                self,
+                "Fork isn't available in group chats.".to_string(),
+                String::new(),
+            );
+            return;
+        }
         opencode_feature_history::fork::fork_from(self, session, mid, tx);
     }
 }
@@ -2696,6 +2726,9 @@ impl SvTimelineHost for ShellState {
         session: &str,
         f: impl FnOnce(&opencode_kit::model::Transcript) -> R,
     ) -> Option<R> {
+        if let Some(transcript) = self.canvas.projects.group.canonical_for(session) {
+            return Some(f(transcript));
+        }
         if let Some(thread) = self.shell_thread(session) {
             return with_thread_transcript(thread, session, f);
         }
@@ -2703,6 +2736,10 @@ impl SvTimelineHost for ShellState {
             .map(|(transcript, _)| f(&transcript))
     }
     fn transcript_version(&self, session: &str) -> Option<u64> {
+        let group = &self.canvas.projects.group;
+        if group.canonical_for(session).is_some() {
+            return Some(group.canonical_fp);
+        }
         if let Some(thread) = self.shell_thread(session) {
             return Some(transcript_bridge::fingerprint(thread));
         }
@@ -2773,9 +2810,11 @@ impl SvTimelineHost for ShellState {
         body: &str,
         _pending: bool,
     ) -> Option<rune::El> {
-        let Some(_thread) = self.shell_thread(session) else {
+        // Group rooms (`gp:` sessions) ride Stark's menu impl too: it adds
+        // the group Reply item and intercepts fork/revert for the room.
+        if !session.starts_with("gp:") && self.shell_thread(session).is_none() {
             return session_view::timeline::default_user_menu(self, p, id, body);
-        };
+        }
         user_menu_impl(self, p, UserMenuRequest { session, id })
     }
     fn user_menu_open_on(&self, id: &str) -> bool {
@@ -3086,6 +3125,9 @@ impl SvTimelineHost for CanvasState {
         session: &str,
         f: impl FnOnce(&opencode_kit::model::Transcript) -> R,
     ) -> Option<R> {
+        if let Some(transcript) = self.projects.group.canonical_for(session) {
+            return Some(f(transcript));
+        }
         if let Some(thread) = thread_by_chat_id(&self.sessions.threads, session) {
             return with_thread_transcript(thread, session, f);
         }
@@ -3096,6 +3138,10 @@ impl SvTimelineHost for CanvasState {
             .map(|(transcript, _)| f(&transcript))
     }
     fn transcript_version(&self, session: &str) -> Option<u64> {
+        let group = &self.projects.group;
+        if group.canonical_for(session).is_some() {
+            return Some(group.canonical_fp);
+        }
         match thread_by_chat_id(&self.sessions.threads, session) {
             Some(thread) => Some(transcript_bridge::fingerprint(thread)),
             None => self
@@ -3202,9 +3248,13 @@ impl SvTimelineHost for CanvasState {
         body: &str,
         _pending: bool,
     ) -> Option<rune::El> {
-        let Some(_thread) = thread_by_chat_id(&self.sessions.threads, session) else {
+        // Group rooms (`gp:` sessions) ride Stark's menu impl too: it adds
+        // the group Reply item and intercepts fork/revert for the room.
+        if !session.starts_with("gp:")
+            && thread_by_chat_id(&self.sessions.threads, session).is_none()
+        {
             return session_view::timeline::default_user_menu(self, p, id, body);
-        };
+        }
         user_menu_impl(self, p, UserMenuRequest { session, id })
     }
     fn user_menu_open_on(&self, id: &str) -> bool {
@@ -3588,13 +3638,44 @@ struct UserMenuRequest<'a> {
     id: &'a str,
 }
 
+/// Group-room extension of the canonical user menu: seed a composer reply
+/// thread (the retired per-message Reply button's job). `gp:` sessions only
+/// occur on the window hosts; the standalone thread has no group room.
+pub(crate) trait GroupReplyHost {
+    fn group_reply(&mut self, session: &str, mid: &str);
+}
+
+impl GroupReplyHost for RuneTranscriptState {
+    fn group_reply(&mut self, _session: &str, _mid: &str) {}
+}
+
+impl GroupReplyHost for ShellState {
+    fn group_reply(&mut self, session: &str, mid: &str) {
+        if session.starts_with("gp:") {
+            crate::group::bridge::apply_reply(&mut self.canvas.projects.group, mid);
+        }
+    }
+}
+
+impl GroupReplyHost for CanvasState {
+    fn group_reply(&mut self, session: &str, mid: &str) {
+        if session.starts_with("gp:") {
+            crate::group::bridge::apply_reply(&mut self.projects.group, mid);
+        }
+    }
+}
+
 fn user_menu_impl<S>(
     host: &S,
     p: &session_view::palette::Pal,
     req: UserMenuRequest<'_>,
 ) -> Option<rune::El>
 where
-    S: opencode_ui::popup::PopupHost + opencode_feature_history::RewindHost + 'static,
+    S: opencode_ui::popup::PopupHost
+        + opencode_feature_history::RewindHost
+        + GroupReplyHost
+        + opencode_kernel::AppFeedback
+        + 'static,
 {
     let UserMenuRequest { session, id } = req;
     use opencode_ui::popup::MenuButton as _;
@@ -3632,6 +3713,14 @@ where
             else {
                 return;
             };
+            // Group rooms keep their reply affordance as a menu item (the
+            // retired per-message Reply button's successor); fork/revert/
+            // queue/delete are intercepted below with a group toast.
+            let menu = if sid.starts_with("gp:") {
+                menu.item(opencode_ui::popup::Item::new("group-reply", "Reply"))
+            } else {
+                menu
+            };
             let (sid, mid) = (sid.clone(), mid.clone());
             opencode_ui::popup::open(
                 s,
@@ -3640,10 +3729,28 @@ where
                 tx,
                 move |s: &mut S, picked: Option<&str>, tx: &mut Tx| {
                     if let Some(item) = picked {
-                        let host_dyn: &mut dyn opencode_feature_history::RewindHost = s;
-                        opencode_feature_history::rewind::run_message_item(
-                            host_dyn, &sid, &mid, item, tx,
-                        );
+                        if sid.starts_with("gp:") {
+                            match item {
+                                "group-reply" => s.group_reply(&sid, &mid),
+                                "fork" | "revert" | "queue" | "delete" => {
+                                    s.toast_say(
+                                        "That action isn't available in group chats.".to_string(),
+                                        String::new(),
+                                    );
+                                }
+                                _ => {
+                                    let host_dyn: &mut dyn opencode_feature_history::RewindHost = s;
+                                    opencode_feature_history::rewind::run_message_item(
+                                        host_dyn, &sid, &mid, item, tx,
+                                    );
+                                }
+                            }
+                        } else {
+                            let host_dyn: &mut dyn opencode_feature_history::RewindHost = s;
+                            opencode_feature_history::rewind::run_message_item(
+                                host_dyn, &sid, &mid, item, tx,
+                            );
+                        }
                     }
                 },
             );

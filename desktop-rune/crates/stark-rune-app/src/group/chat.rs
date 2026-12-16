@@ -4,12 +4,12 @@ use std::collections::{HashMap, HashSet};
 
 use rune::{col, row, text, El};
 
-use super::data::{GroupDetail, GroupItem, GroupMessage};
+use super::data::{GroupDetail, GroupItem};
 use super::ui::{
-    actor_label, avatar, avatar_tone, chat_entries, initials, is_owner, is_supervisor,
-    participant_names, same_actor, short_time, target_label, ChatEntry,
+    actor_label, avatar_tone, chat_entries, entry_visible, initials, is_supervisor,
+    participant_names, same_actor, target_label, ChatEntry,
 };
-use super::{GroupLive, GroupState, Menu};
+use super::{GroupState, Menu};
 use crate::projects::ProjectsHost;
 
 fn ink(hex: &'static str) -> rune::Color {
@@ -144,152 +144,6 @@ fn live_chip(status: &str, typing: usize) -> El {
         )
 }
 
-fn typing_dots(key: &str) -> El {
-    let mut dots = row().items_center().gap(3.0).pt(2.0);
-    for (n, delay) in [0.0, 0.14, 0.28].into_iter().enumerate() {
-        dots = dots.child(
-            rune::el()
-                .key(format!("{key}-dot-{n}"))
-                .size(3.5, 3.5)
-                .radius(1.75)
-                .fill(ink("#9b9ba5"))
-                .looping(rune::LoopSpec::opacity(1.1, delay, 0.3, 1.0)),
-        );
-    }
-    dots
-}
-
-fn pending_entry(message: &GroupMessage) -> ChatEntry {
-    ChatEntry {
-        id: "gp-pending-send".to_string(),
-        seq: None,
-        kind: "message".to_string(),
-        ts: message.ts,
-        from: message.from.clone(),
-        to: message.to.clone(),
-        body: message.body.clone(),
-        message_kind: message.kind.clone(),
-        intent: message.intent.clone(),
-        item_id: None,
-        reply_to: message.reply_to.map(|seq| seq as i64),
-        error: None,
-        derived: false,
-    }
-}
-
-fn live_preview(text: &str) -> String {
-    const LIMIT: usize = 4_000;
-    let count = text.chars().count();
-    if count <= LIMIT {
-        return text.to_string();
-    }
-    let tail: String = text.chars().skip(count - LIMIT).collect();
-    format!("…{tail}")
-}
-
-fn typing_bubble(label: &str, live: Option<&GroupLive>, key: &str) -> El {
-    let name = actor_label(label);
-    let finished = live.is_some_and(|live| live.finished);
-    let mut head = row()
-        .w_full()
-        .items_center()
-        .gap(6.0)
-        .child(
-            text(name)
-                .font(rune::tok::TextStyle::new(10.5, 650.0))
-                .color(ink("#dedee2")),
-        )
-        .child(
-            text(if finished { "posted" } else { "live" }.to_string())
-                .font(rune::tok::TextStyle::new(8.0, 700.0))
-                .px(5.0)
-                .py(1.0)
-                .radius(4.0)
-                .fill(if finished {
-                    rgba(255.0, 255.0, 255.0, 0.05)
-                } else {
-                    rgba(126.0, 224.0, 168.0, 0.1)
-                })
-                .color(if finished {
-                    ink("#71717a")
-                } else {
-                    ink("#86efac")
-                }),
-        );
-    if !finished {
-        head = head.child(typing_dots(key));
-    }
-    let mut card = col()
-        .key(format!("{key}-card"))
-        .w_full()
-        .gap(4.0)
-        .px(12.0)
-        .py(9.0)
-        .radius(11.0)
-        .border(1.0, rgba(126.0, 224.0, 168.0, 0.14))
-        .border_layout()
-        .fill(ink("#141414"));
-    if let Some(live) = live {
-        if !live.text.trim().is_empty() {
-            card = card.child(crate::rune_transcript::render_markdown_in_group(
-                &format!("{key}-md"),
-                &live_preview(&live.text),
-                "#d6d7dc",
-                {
-                    let mut style = rune::tok::TextStyle::new(12.0, 400.0);
-                    style.line_height = 19.0;
-                    style
-                },
-            ));
-        } else if !live.reasoning.trim().is_empty() {
-            card = card.child(
-                text("Thinking".to_string())
-                    .font(rune::tok::TextStyle::new(9.5, 650.0))
-                    .color(ink("#71717a")),
-            );
-            card = card.child(crate::rune_transcript::render_markdown_in_group(
-                &format!("{key}-reasoning"),
-                &live_preview(&live.reasoning),
-                "#8d8d96",
-                {
-                    let mut style = rune::tok::TextStyle::new(11.0, 400.0);
-                    style.line_height = 17.0;
-                    style
-                },
-            ));
-        }
-        if !live.activity.trim().is_empty() {
-            card = card.child(
-                text(live.activity.clone())
-                    .font(rune::tok::TextStyle::new(9.5, 400.0))
-                    .color(ink("#71717a")),
-            );
-        }
-        if !finished && live.text.trim().is_empty() && live.reasoning.trim().is_empty() {
-            card = card.child(
-                text("Waiting for the first token…".to_string())
-                    .font(rune::tok::TextStyle::new(10.0, 400.0))
-                    .color(ink("#5f626b")),
-            );
-        }
-    } else {
-        card = card.child(
-            text("Working…".to_string())
-                .font(rune::tok::TextStyle::new(10.5, 400.0))
-                .color(ink("#8d8d96")),
-        );
-    }
-    row()
-        .key(key.to_string())
-        .w_full()
-        .items_start()
-        .gap(10.0)
-        .max_w(724.0)
-        .transition(crate::motion::fade_in(crate::motion::FADE))
-        .child(avatar(label, false, false))
-        .child(col().grow(1.0).min_w(0.0).gap(0.0).child(head).child(card))
-}
-
 fn approval_card<S: ProjectsHost + 'static>(item: &GroupItem, busy: bool) -> El {
     let resolve_id = item.id.clone();
     let reject_id = item.id.clone();
@@ -407,241 +261,6 @@ fn approval_card<S: ProjectsHost + 'static>(item: &GroupItem, busy: bool) -> El 
         )
 }
 
-fn message_head<S: ProjectsHost + 'static>(entry: &ChatEntry) -> El {
-    let mut head = row()
-        .w_full()
-        .items_center()
-        .flex_wrap()
-        .gap(5.0)
-        .mb(4.0)
-        .child(
-            text(actor_label(&entry.from))
-                .font(rune::tok::TextStyle::new(10.5, 650.0))
-                .color(ink("#dedee2")),
-        )
-        .child(
-            text(format!(
-                "to {}",
-                if is_owner(&entry.to) {
-                    "owner".to_string()
-                } else {
-                    target_label(&entry.to)
-                }
-            ))
-            .font(rune::tok::TextStyle::new(8.5, 400.0))
-            .px(5.0)
-            .py(1.0)
-            .radius(4.0)
-            .border(1.0, rgba(255.0, 255.0, 255.0, 0.065))
-            .border_layout()
-            .color(ink("#777b85")),
-        );
-    if entry.derived {
-        head = head.child(
-            text("log".to_string())
-                .font(rune::tok::TextStyle::new(8.0, 650.0))
-                .px(5.0)
-                .py(1.0)
-                .radius(4.0)
-                .fill(rgba(255.0, 255.0, 255.0, 0.05))
-                .color(ink("#71717a")),
-        );
-    }
-    head = head.child(rune::el().grow(1.0));
-    if let Some(seq) = entry.seq {
-        let from = entry.from.clone();
-        let body: String = entry.body.chars().take(96).collect();
-        head = head.child(
-            text("Reply".to_string())
-                .key(format!("gp-{}-reply", entry.id))
-                .font(rune::tok::TextStyle::new(8.5, 600.0))
-                .px(4.0)
-                .py(1.0)
-                .radius(4.0)
-                .hover(ink("#ffffff0f"))
-                .role("button")
-                .label(format!("Reply to {}", actor_label(&from)))
-                .focusable(true)
-                .focus_ring(1.0, 1.0, rgba(255.0, 255.0, 255.0, 0.45))
-                .on_press(move |s: &mut S| {
-                    let g = &mut s.projects_mut().group;
-                    g.reply_to = Some(seq);
-                    g.reply_preview = Some((actor_label(&from), body.clone()));
-                    g.draft.focused = true;
-                }),
-        );
-    }
-    head.child(
-        text(short_time(entry.ts))
-            .font(rune::tok::TextStyle::new(9.0, 400.0))
-            .color(ink("#4f525a")),
-    )
-}
-
-fn message_body<S: ProjectsHost + 'static>(g: &GroupState, entry: &ChatEntry) -> El {
-    let long = entry.body.len() > 700 || entry.body.lines().count() > 10;
-    let expanded = g.expanded.contains(&entry.id);
-    let mut body = col()
-        .w_full()
-        .gap(0.0)
-        .px(12.0)
-        .py(10.0)
-        .radius(10.0)
-        .border(
-            1.0,
-            if is_owner(&entry.from) {
-                rgba(255.0, 255.0, 255.0, 0.12)
-            } else {
-                rgba(255.0, 255.0, 255.0, 0.07)
-            },
-        )
-        .border_layout()
-        .fill(if is_owner(&entry.from) {
-            rgba(255.0, 255.0, 255.0, 0.045)
-        } else {
-            ink("#141414")
-        });
-    if let Some(parent_seq) = entry.reply_to {
-        let parent = g.detail.as_ref().and_then(|detail| {
-            detail
-                .messages
-                .iter()
-                .find(|message| message.seq as i64 == parent_seq)
-        });
-        if let Some(parent) = parent {
-            let quote: String = parent.body.chars().take(160).collect();
-            body = body.child(
-                col()
-                    .key(format!("gp-{}-quote", entry.id))
-                    .w_full()
-                    .gap(1.0)
-                    .mb(7.0)
-                    .pl(8.0)
-                    .border_sides([0.0, 2.0, 0.0, 0.0], rgba(255.0, 255.0, 255.0, 0.16))
-                    .border_layout()
-                    .child(
-                        text(actor_label(&parent.from))
-                            .font(rune::tok::TextStyle::new(9.0, 650.0))
-                            .color(ink("#a1a1aa")),
-                    )
-                    .child(
-                        text(quote)
-                            .max_h(42.0)
-                            .truncate()
-                            .font(rune::tok::TextStyle::new(9.5, 400.0))
-                            .color(ink("#71717a")),
-                    ),
-            );
-        }
-    }
-    if let Some(item_id) = &entry.item_id {
-        body = body.child(
-            row().self_start().mb(6.0).child(
-                text(item_id.clone())
-                    .font(rune::tok::TextStyle::new(9.0, 400.0).mono())
-                    .px(6.0)
-                    .py(1.0)
-                    .radius(5.0)
-                    .border(1.0, rgba(255.0, 255.0, 255.0, 0.07))
-                    .border_layout()
-                    .color(ink("#71717a")),
-            ),
-        );
-    }
-    let mut inner = super::super::rune_transcript::render_markdown_in_group(
-        &format!("gp-{}-body", entry.id),
-        &entry.body,
-        "#d6d7dc",
-        {
-            let mut style = rune::tok::TextStyle::new(12.5, 400.0);
-            style.line_height = 20.0;
-            style
-        },
-    );
-    if long && !expanded {
-        // `.gp-message-body.is-clamped`: `linear-gradient(180deg, #000 76%,
-        // transparent)` over 260 pt — a 62.4 pt linear ramp, not a 40 pt
-        // smoothstep.
-        inner = inner.max_h(260.0).clip_fade_linear(0.0, 0.0, 0.0, 62.4);
-    }
-    body = body.child(inner);
-    let mut out = col().w_full().gap(0.0).child(body);
-    if long {
-        let id = entry.id.clone();
-        out = out.child(
-            text(
-                if expanded {
-                    "Show less"
-                } else {
-                    "Show full report"
-                }
-                .to_string(),
-            )
-            .key(format!("gp-{}-expand", entry.id))
-            .mt(7.0)
-            .font(rune::tok::TextStyle::new(10.5, 600.0))
-            .color(ink("#b9bbc2"))
-            .role("button")
-            .label(if expanded {
-                "Show less"
-            } else {
-                "Show full report"
-            })
-            .focusable(true)
-            .focus_ring(2.0, 2.0, rgba(255.0, 255.0, 255.0, 0.55))
-            .on_press(move |s: &mut S| {
-                let g = &mut s.projects_mut().group;
-                if !g.expanded.remove(&id) {
-                    g.expanded.insert(id.clone());
-                }
-            }),
-        );
-    }
-    out
-}
-
-fn message_entry<S: ProjectsHost + 'static>(
-    g: &GroupState,
-    entry: &ChatEntry,
-    previous: Option<&ChatEntry>,
-) -> El {
-    let continuation = previous.is_some_and(|prev| {
-        prev.is_message() && same_actor(&prev.from, &entry.from) && entry.ts - prev.ts < 300
-    });
-    let mut row = row()
-        .key(format!("gp-{}", entry.id))
-        .w_full()
-        .items_start()
-        .gap(10.0)
-        .max_w(724.0)
-        .transition(crate::motion::fade_in(crate::motion::FADE));
-    if !continuation {
-        row = row.child(avatar(&entry.from, false, is_owner(&entry.from)));
-    } else {
-        row = row.child(rune::el().w(28.0));
-    }
-    let mut main = col().grow(1.0).min_w(0.0);
-    if !continuation {
-        main = main.child(message_head::<S>(entry));
-    }
-    main = if let Some(error) = &entry.error {
-        main.child(
-            text(error.clone())
-                .font(rune::tok::TextStyle::new(11.5, 400.0))
-                .px(10.0)
-                .py(8.0)
-                .radius(9.0)
-                .border(1.0, rgba(251.0, 113.0, 133.0, 0.2))
-                .border_layout()
-                .fill(rgba(251.0, 113.0, 133.0, 0.07))
-                .color(ink("#fda4af")),
-        )
-    } else {
-        main.child(message_body::<S>(g, entry))
-    };
-    row.child(main)
-}
-
 fn targets_label(targets: &[String]) -> String {
     if targets.is_empty() || targets.iter().any(|target| target == "all") {
         return "Everyone".to_string();
@@ -671,7 +290,8 @@ struct TargetOption {
     hint: String,
 }
 
-pub fn chat_panel<S: ProjectsHost + 'static>(
+pub fn chat_panel<S: ProjectsHost + session_view::TimelineHost + 'static>(
+    host: &S,
     g: &GroupState,
     detail: &GroupDetail,
     compact: bool,
@@ -698,12 +318,7 @@ pub fn chat_panel<S: ProjectsHost + 'static>(
 
     let filtered: Vec<&ChatEntry> = entries
         .iter()
-        .filter(|entry| match g.filter.as_str() {
-            "everyone" => true,
-            "you" => is_owner(&entry.from) || is_owner(&entry.to),
-            "orchestrator" => is_supervisor(&entry.from) || is_supervisor(&entry.to),
-            name => same_actor(&entry.from, name) || same_actor(&entry.to, name),
-        })
+        .filter(|entry| entry_visible(&g.filter, entry))
         .collect();
     let orchestrator_count = entries
         .iter()
@@ -950,15 +565,6 @@ pub fn chat_panel<S: ProjectsHost + 'static>(
                 })),
         );
 
-    let mut scroll_list = col()
-        .key("gp-chat-list")
-        .w_full()
-        .gap(11.0)
-        .px(pad)
-        .pt(14.0)
-        .pb(28.0)
-        // One group across every message body, as the DOM selects a chat.
-        .selection_group(true);
     let typing_runs = detail.typing_runs();
     let has_live = !g.live.is_empty() || !typing_runs.is_empty();
     let pending_visible = g
@@ -976,6 +582,19 @@ pub fn chat_panel<S: ProjectsHost + 'static>(
             }
         });
     let show_empty = filtered.is_empty() && pending.is_empty() && !pending_visible && !has_live;
+
+    // Canonical timeline (ledger deviation 2): the bridged group room —
+    // owner prompts, member replies under their agent names, activity
+    // notices, and live/working tails — rendered by upstream
+    // `session_view`, with the Stark header, filters and composer around it.
+    let pal = session_view::palette::pal(true);
+    let session = super::bridge::session_id(detail);
+    let mut transcript_section = col()
+        .key("gp-chat-scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .px(pad);
     if show_empty {
         let title = if g.filter == "you" {
             "No messages from you yet".to_string()
@@ -992,7 +611,7 @@ pub fn chat_panel<S: ProjectsHost + 'static>(
                 actor_label(&g.filter)
             )
         };
-        scroll_list = scroll_list.child(
+        transcript_section = transcript_section.child(
             col()
                 .key("gp-chat-empty")
                 .w_full()
@@ -1026,146 +645,60 @@ pub fn chat_panel<S: ProjectsHost + 'static>(
                 ),
         );
     } else {
-        for (index, entry) in filtered.iter().enumerate() {
-            if entry.kind == "activity" {
-                scroll_list = scroll_list.child(
-                    row()
-                        .key(format!("gp-{}", entry.id))
-                        .w_full()
-                        .items_center()
-                        .justify_center()
-                        .gap(8.0)
-                        .child(
-                            text(entry.body.clone())
-                                .font(rune::tok::TextStyle::new(10.0, 400.0))
-                                .color(ink("#52525b")),
-                        )
-                        .child(
-                            text(short_time(entry.ts))
-                                .font(rune::tok::TextStyle::new(10.0, 400.0))
-                                .color(ink("#3f3f46")),
-                        ),
-                );
-                continue;
-            }
-            if entry.kind == "approval" {
-                let item = entry
-                    .item_id
-                    .as_deref()
-                    .and_then(|id| detail.item(id))
-                    .filter(|item| item.awaiting_approval());
-                scroll_list = scroll_list.child(if let Some(item) = item {
-                    approval_card::<S>(item, g.busy_item.as_deref() == Some(item.id.as_str()))
-                } else {
-                    let supervisor = is_supervisor(&entry.from);
-                    row()
-                        .key(format!("gp-{}", entry.id))
-                        .w_full()
-                        .items_start()
-                        .gap(9.0)
-                        .padding(11.0)
-                        .radius(11.0)
-                        .border(1.0, rgba(251.0, 191.0, 36.0, 0.2))
-                        .border_layout()
-                        .fill(rgba(251.0, 191.0, 36.0, 0.055))
-                        .child(avatar(&entry.from, true, is_owner(&entry.from)))
-                        .child(
-                            col()
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .child(message_head::<S>(entry))
-                                .child(message_body::<S>(g, entry))
-                                .child(if supervisor {
-                                    rune::el().size(0.0, 0.0).inert()
-                                } else {
-                                    text(short_time(entry.ts))
-                                        .font(rune::tok::TextStyle::new(9.0, 400.0))
-                                        .color(ink("#4f525a"))
-                                }),
-                        )
-                });
-                continue;
-            }
-            let previous = index.checked_sub(1).and_then(|i| filtered.get(i)).copied();
-            scroll_list = scroll_list.child(message_entry::<S>(g, entry, previous));
-        }
-        for item in pending {
-            scroll_list = scroll_list.child(approval_card::<S>(
-                item,
-                g.busy_item.as_deref() == Some(item.id.as_str()),
-            ));
-        }
-        if pending_visible {
-            if let Some(pending) = &g.pending_send {
-                let entry = pending_entry(pending);
-                let previous = filtered.last().copied();
-                scroll_list =
-                    scroll_list.child(message_entry::<S>(g, &entry, previous).opacity(0.72));
-            }
-        }
-        let mut live_entries: Vec<&GroupLive> = g.live.values().collect();
-        live_entries.sort_by(|left, right| {
-            left.started_at
-                .partial_cmp(&right.started_at)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        let live_chats: HashSet<String> = live_entries
-            .iter()
-            .map(|live| live.chat_id.clone())
-            .collect();
-        for live in live_entries {
-            let visible = match g.filter.as_str() {
-                "everyone" => true,
-                "you" => false,
-                "orchestrator" => is_supervisor(&live.label),
-                name => same_actor(&live.label, name),
-            };
-            if visible {
-                scroll_list = scroll_list.child(typing_bubble(
-                    &live.label,
-                    Some(live),
-                    &format!("gp-live-{}", live.chat_id),
-                ));
-            }
-        }
-        for run in typing_runs {
-            let Some(chat_id) = run.chat_id.as_deref() else {
-                continue;
-            };
-            if live_chats.contains(chat_id) {
-                continue;
-            }
-            let label = if matches!(run.kind.as_str(), "supervisor" | "standup") {
-                "Orchestrator".to_string()
-            } else {
-                run.member
-                    .clone()
-                    .or_else(|| run.agent_key.clone())
-                    .unwrap_or_else(|| "Member".to_string())
-            };
-            let visible = match g.filter.as_str() {
-                "everyone" => true,
-                "you" => false,
-                "orchestrator" => is_supervisor(&label),
-                name => same_actor(&label, name),
-            };
-            if visible {
-                scroll_list =
-                    scroll_list.child(typing_bubble(&label, None, &format!("gp-typing-{chat_id}")));
-            }
-        }
+        transcript_section = transcript_section.child(session_view::timeline_area(
+            host,
+            &pal,
+            &session,
+            g.canonical_transcript.as_deref(),
+            Vec::new(),
+            None,
+        ));
     }
 
-    let scroll = col()
-        .key("gp-chat-scroll")
+    // Functional approval cards stay Stark-built, stacked between the
+    // timeline and the composer (awaiting asks are excluded from the wire;
+    // their ask text rides under the card so nothing is lost).
+    let mut approvals = col()
+        .key("gp-approvals")
         .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(rune::ScrollSpec { stick_bottom: true })
-        // The reference UI's focus-not-obscured padding: reveal a control 56 pt inside
-        // The viewport rather than flush against the composer.
-        .scroll_margin(56.0)
-        .child(scroll_list);
+        .shrink()
+        .gap(11.0)
+        .px(pad)
+        .pb(10.0);
+    let mut has_approvals = false;
+    for entry in &filtered {
+        if entry.kind != "approval" {
+            continue;
+        }
+        let Some(item) = entry
+            .item_id
+            .as_deref()
+            .and_then(|id| detail.item(id))
+            .filter(|item| item.awaiting_approval())
+        else {
+            continue;
+        };
+        has_approvals = true;
+        approvals = approvals.child(approval_card::<S>(
+            item,
+            g.busy_item.as_deref() == Some(item.id.as_str()),
+        ));
+        if !entry.body.is_empty() {
+            approvals = approvals.child(
+                text(entry.body.clone())
+                    .key(format!("gp-approval-body-{}", item.id))
+                    .font(rune::tok::TextStyle::new(10.5, 400.0))
+                    .color(ink("#a1a1aa")),
+            );
+        }
+    }
+    for item in &pending {
+        has_approvals = true;
+        approvals = approvals.child(approval_card::<S>(
+            item,
+            g.busy_item.as_deref() == Some(item.id.as_str()),
+        ));
+    }
 
     let mut composer_wrap = col()
         .key("gp-composer-wrap")
@@ -1593,12 +1126,15 @@ pub fn chat_panel<S: ProjectsHost + 'static>(
         composer_wrap = composer_wrap.child(menu);
     }
 
-    col()
+    let mut out = col()
         .key("gp-chat")
         .grow(1.0)
         .min_w(0.0)
         .fill(ink("#0e0e0e"))
         .child(top)
-        .child(scroll)
-        .child(composer_wrap)
+        .child(transcript_section);
+    if has_approvals {
+        out = out.child(approvals);
+    }
+    out.child(composer_wrap)
 }

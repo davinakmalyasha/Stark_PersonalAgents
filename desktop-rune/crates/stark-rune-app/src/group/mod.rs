@@ -1,6 +1,7 @@
 //! Group-project detail state and API. The modal/chat/rail live in this
 //! module; `projects.rs` owns the board list and opens a detail here.
 
+pub mod bridge;
 pub mod chat;
 pub mod data;
 pub mod modal;
@@ -102,6 +103,12 @@ pub struct GroupState {
     pub pending_send: Option<GroupMessage>,
     /// Live token drafts keyed by chat id.
     pub live: std::collections::HashMap<String, GroupLive>,
+    /// Canonical transcript for `session_view::timeline_area`, rebuilt by
+    /// `bridge::sync` in the poll when the bridged inputs change (the
+    /// `hosts` read it through `TimelineHost::transcript` for `gp:` sessions).
+    pub canonical_transcript: Option<std::rc::Rc<opencode_kit::model::Transcript>>,
+    /// Fingerprint `canonical_transcript` was built from (`bridge::fingerprint`).
+    pub canonical_fp: u64,
     pub settings: settings::GroupSettingsState,
     pub activity_filter: String,
     pub show_past_cycles: bool,
@@ -170,6 +177,8 @@ impl Clone for GroupState {
             send_error: self.send_error.clone(),
             pending_send: self.pending_send.clone(),
             live: self.live.clone(),
+            canonical_transcript: self.canonical_transcript.clone(),
+            canonical_fp: self.canonical_fp,
             settings: self.settings.clone(),
             activity_filter: self.activity_filter.clone(),
             show_past_cycles: self.show_past_cycles,
@@ -227,6 +236,8 @@ impl Default for GroupState {
             send_error: None,
             pending_send: None,
             live: std::collections::HashMap::new(),
+            canonical_transcript: None,
+            canonical_fp: 0,
             settings: settings::GroupSettingsState::default(),
             activity_filter: "all".to_string(),
             show_past_cycles: false,
@@ -434,6 +445,9 @@ impl GroupState {
             let id = self.open_id.clone().unwrap_or_default();
             self.spawn_detail(id, false);
         }
+        // Keep the canonical group transcript current with detail, filter,
+        // pending send and live drafts (rebuilds only on fingerprint change).
+        changed |= bridge::sync(self);
         changed
     }
 

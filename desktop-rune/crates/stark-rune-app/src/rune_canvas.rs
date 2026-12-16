@@ -2491,6 +2491,10 @@ impl crate::projects::ProjectsHost for CanvasState {
     fn projects_mut(&mut self) -> &mut crate::projects::ProjectsState {
         &mut self.projects
     }
+
+    fn projects(&self) -> &crate::projects::ProjectsState {
+        &self.projects
+    }
 }
 
 impl crate::agents::AgentsHost for CanvasState {

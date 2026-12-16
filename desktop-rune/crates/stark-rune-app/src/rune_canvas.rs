@@ -531,6 +531,10 @@ pub struct CanvasState {
     pub rewind_state: opencode_feature_history::RewindState,
     /// Queued upstream rewind settlements to deliver on the next poll.
     pub rewind_settle_pending: Vec<(String, u32, Result<(), String>)>,
+    /// Settlement channel for server-backed revert writes (see the thread
+    /// field of the same name; drained into `rewind_settle_pending`).
+    pub rewind_http_tx: Option<std::sync::mpsc::Sender<(String, u32, Result<(), String>)>>,
+    pub rewind_http_rx: Option<std::sync::mpsc::Receiver<(String, u32, Result<(), String>)>>,
     /// Canonical toast stack (standalone canvas window).
     pub toast_stack: opencode_ui::toast::StatusToast<crate::canonical_host::StarkToastAction>,
     /// Drawn popup state (user menu etc., `PopupHost`).
@@ -600,6 +604,8 @@ impl Clone for CanvasState {
             fork_sessions: Vec::new(),
             rewind_state: opencode_feature_history::RewindState::default(),
             rewind_settle_pending: Vec::new(),
+            rewind_http_tx: None,
+            rewind_http_rx: None,
             toast_stack: opencode_ui::toast::StatusToast::default(),
             canonical_knobs: self.canonical_knobs.clone(),
             popup: Default::default(),
@@ -665,6 +671,8 @@ impl CanvasState {
             fork_sessions: Vec::new(),
             rewind_state: opencode_feature_history::RewindState::default(),
             rewind_settle_pending: Vec::new(),
+            rewind_http_tx: None,
+            rewind_http_rx: None,
             toast_stack: opencode_ui::toast::StatusToast::default(),
             canonical_knobs: rune_knobs::Knobs::default(),
             popup: Default::default(),
@@ -775,6 +783,8 @@ impl CanvasState {
             fork_sessions: Vec::new(),
             rewind_state: opencode_feature_history::RewindState::default(),
             rewind_settle_pending: Vec::new(),
+            rewind_http_tx: None,
+            rewind_http_rx: None,
             toast_stack: opencode_ui::toast::StatusToast::default(),
             canonical_knobs: rune_knobs::Knobs::default(),
             popup: Default::default(),

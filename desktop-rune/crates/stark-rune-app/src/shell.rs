@@ -306,6 +306,10 @@ pub struct ShellState {
     pub rewind_state: opencode_feature_history::RewindState,
     /// Queued upstream rewind settlements to deliver on the next poll.
     pub rewind_settle_pending: Vec<(String, u32, Result<(), String>)>,
+    /// Settlement channel for server-backed revert writes (see the thread
+    /// field of the same name; drained into `rewind_settle_pending`).
+    pub rewind_http_tx: Option<std::sync::mpsc::Sender<(String, u32, Result<(), String>)>>,
+    pub rewind_http_rx: Option<std::sync::mpsc::Receiver<(String, u32, Result<(), String>)>>,
     /// Canonical todo pill/panel state (one per window, like the
     /// reference TODO_OPEN/TODO_TICKS slots).
     pub todo_open: bool,
@@ -401,6 +405,8 @@ impl Clone for ShellState {
             fork_sessions: Vec::new(),
             rewind_state: opencode_feature_history::RewindState::default(),
             rewind_settle_pending: Vec::new(),
+            rewind_http_tx: None,
+            rewind_http_rx: None,
             todo_open: false,
             todo_ticks: opencode_feature_timeline_extras::todos::Ticks::default(),
             history: self.history.clone(),
@@ -450,6 +456,8 @@ impl Default for ShellState {
             fork_sessions: Vec::new(),
             rewind_state: opencode_feature_history::RewindState::default(),
             rewind_settle_pending: Vec::new(),
+            rewind_http_tx: None,
+            rewind_http_rx: None,
             todo_open: false,
             todo_ticks: opencode_feature_timeline_extras::todos::Ticks::default(),
             history: crate::session_history::SessionHistoryState::default(),

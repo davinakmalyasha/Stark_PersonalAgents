@@ -1211,6 +1211,11 @@ pub struct RuneTranscriptState {
     /// Queued upstream rewind settlements (attempt, result) to deliver
     /// into the machine on the next poll.
     pub rewind_settle_pending: Vec<(String, u32, Result<(), String>)>,
+    /// Settlement channel for server-backed revert stage/clear/commit
+    /// writes: worker threads land `(session, attempt, result)` here and
+    /// the poll drains them into `rewind_settle_pending` (gap 11 endpoints).
+    pub rewind_http_tx: Option<std::sync::mpsc::Sender<(String, u32, Result<(), String>)>>,
+    pub rewind_http_rx: Option<std::sync::mpsc::Receiver<(String, u32, Result<(), String>)>>,
     /// Canonical-composer attachment cache converted from
     /// `draft_attachments`, synced in polls (see `sync_canonical_attachments`).
     pub canonical_attachments: Vec<opencode_kit::model::Attachment>,
@@ -1377,6 +1382,8 @@ impl Clone for RuneTranscriptState {
             rewind_pending_prompt: None,
             rewind_backup_rows: None,
             rewind_settle_pending: Vec::new(),
+            rewind_http_tx: None,
+            rewind_http_rx: None,
             canonical_attachments: Vec::new(),
             canonical_paths: Vec::new(),
             canonical_attach_sig: 0,
@@ -1559,6 +1566,8 @@ impl RuneTranscriptState {
             rewind_pending_prompt: None,
             rewind_backup_rows: None,
             rewind_settle_pending: Vec::new(),
+            rewind_http_tx: None,
+            rewind_http_rx: None,
             canonical_attachments: Vec::new(),
             canonical_paths: Vec::new(),
             canonical_attach_sig: 0,
@@ -1688,6 +1697,8 @@ impl RuneTranscriptState {
             rewind_pending_prompt: None,
             rewind_backup_rows: None,
             rewind_settle_pending: Vec::new(),
+            rewind_http_tx: None,
+            rewind_http_rx: None,
             canonical_attachments: Vec::new(),
             canonical_paths: Vec::new(),
             canonical_attach_sig: 0,
@@ -1822,6 +1833,8 @@ impl RuneTranscriptState {
             rewind_pending_prompt: None,
             rewind_backup_rows: None,
             rewind_settle_pending: Vec::new(),
+            rewind_http_tx: None,
+            rewind_http_rx: None,
             canonical_attachments: Vec::new(),
             canonical_paths: Vec::new(),
             canonical_attach_sig: 0,
@@ -4278,6 +4291,84 @@ fn start_rewind(s: &mut RuneTranscriptState, row_id: String, attachments: Vec<Ch
             Ok(RewindOk {
                 row_id: row_id.clone(),
                 prompt,
+                attachments,
+                rows: crate::chats::parse_messages(&page),
+            })
+        }
+        .await;
+        let _ = tx.send(result);
+    });
+}
+
+/// Commit a staged revert server-side (gap 11 `POST /revert/commit`)
+/// instead of Stark's destructive `/rewind`: the staged boundary the
+/// machine staged is what commits, then the truncated page refetches into
+/// the same `RewindOk` settlement `apply_rewind` consumes.
+pub fn commit_revert_row(
+    s: &mut RuneTranscriptState,
+    row_id: &str,
+    attachments: Vec<ChatAttachment>,
+) {
+    start_revert_commit(s, row_id.to_string(), attachments);
+}
+
+fn start_revert_commit(
+    s: &mut RuneTranscriptState,
+    row_id: String,
+    attachments: Vec<ChatAttachment>,
+) {
+    if s.rewind_inbox.is_some() {
+        return;
+    }
+    s.rewind_armed.remove(&row_id);
+    detach_live_run(s);
+    if s.chat_id.trim().is_empty() {
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let (host, port) = (s.api_host.clone(), s.api_port);
+    let (workspace, chat) = (s.workspace_id.clone(), s.chat_id.clone());
+    let (tx, rx) = std::sync::mpsc::channel();
+    s.rewind_inbox = Some(rx);
+    #[cfg(not(target_arch = "wasm32"))]
+    std::thread::spawn(move || {
+        let result = (|| -> Result<RewindOk, String> {
+            crate::transport::send_json(
+                &host,
+                port,
+                "POST",
+                &format!("/api/session/{chat}/revert/commit"),
+                &serde_json::json!({}),
+            )?;
+            let page = crate::transport::get_json(
+                &host,
+                port,
+                &format!("/api/workspaces/{workspace}/chats/{chat}"),
+            )?;
+            Ok(RewindOk {
+                row_id: row_id.clone(),
+                prompt: String::new(),
+                attachments,
+                rows: crate::chats::parse_messages(&page),
+            })
+        })();
+        let _ = tx.send(result);
+    });
+    #[cfg(target_arch = "wasm32")]
+    wasm_bindgen_futures::spawn_local(async move {
+        let result = async {
+            crate::transport::fetch_send(
+                "POST",
+                &format!("/api/session/{chat}/revert/commit"),
+                Some(&serde_json::json!({})),
+            )
+            .await?;
+            let page =
+                crate::transport::fetch_json(&format!("/api/workspaces/{workspace}/chats/{chat}"))
+                    .await?;
+            Ok(RewindOk {
+                row_id: row_id.clone(),
+                prompt: String::new(),
                 attachments,
                 rows: crate::chats::parse_messages(&page),
             })
@@ -9556,10 +9647,88 @@ mod tests {
         s
     }
 
+    /// One-shot HTTP responder for the server-backed revert endpoints:
+    /// stage/clear answer 200 {}, commit answers 204 (or 500 when
+    /// `commit_ok` is false), history GETs answer the truncated page.
+    fn mini_revert_server(commit_ok: bool) -> u16 {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for _ in 0..12 {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    return;
+                };
+                let timeout = Some(std::time::Duration::from_secs(10));
+                let _ = sock.set_read_timeout(timeout);
+                let _ = sock.set_write_timeout(timeout);
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    match sock.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            raw.extend_from_slice(&buf[..n]);
+                            if let Some(head_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let head = String::from_utf8_lossy(&raw[..head_end]).to_string();
+                                let len = head
+                                    .lines()
+                                    .find_map(|line| line.strip_prefix("Content-Length: "))
+                                    .and_then(|v| v.parse::<usize>().ok())
+                                    .unwrap_or(0);
+                                if raw.len() >= head_end + 4 + len {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                let request = String::from_utf8_lossy(&raw).to_string();
+                let (status, body) = if request.contains("/revert/commit") {
+                    if commit_ok {
+                        ("204 No Content", "")
+                    } else {
+                        ("500 Internal Server Error", "{}")
+                    }
+                } else if request.starts_with("GET") {
+                    (
+                        "200 OK",
+                        r#"{"messages":[{"id":"u1","role":"user","content":"first prompt"},{"id":"a1","role":"assistant","content":"answer one"}]}"#,
+                    )
+                } else {
+                    ("200 OK", "{}")
+                };
+                let _ = sock.write_all(
+                    format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        port
+    }
+
+    /// Settlements land async from the HTTP workers; drain until one lands.
+    fn drain_until_settled(s: &mut RuneTranscriptState, tx: &mut rune::Tx) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !s.drain_rewind_settled(tx) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "rewind settlement never landed"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     #[test]
     fn staged_revert_hides_tail_and_undo_restores() {
         use rune::Tx;
         let mut s = staged_state();
+        s.api_host = "127.0.0.1".to_string();
+        s.api_port = mini_revert_server(true);
         s.edit = rune::TextEdit::new("my draft");
         let mut tx = Tx::default();
         opencode_feature_history::rewind::rewind_to(&mut s, "chat-x", "u2", &mut tx);
@@ -9576,7 +9745,7 @@ mod tests {
             "tail hidden: {ids:?}"
         );
         // Settlement lands the machine in Restored; toast carries the undo.
-        assert!(s.drain_rewind_settled(&mut tx));
+        drain_until_settled(&mut s, &mut tx);
         let undo = s
             .toast_stack
             .stack
@@ -9595,7 +9764,7 @@ mod tests {
         opencode_feature_history::rewind::undo_rewind(&mut s, undo, &mut tx);
         assert_eq!(s.rewind_staged, None, "undo clears the boundary");
         assert_eq!(s.edit.text, "my draft", "prior draft restored");
-        s.drain_rewind_settled(&mut tx);
+        drain_until_settled(&mut s, &mut tx);
         let bridged = crate::transcript_bridge::canonical_transcript(&s);
         assert!(
             bridged.messages.iter().any(|m| m.id() == "u2"),
@@ -9608,10 +9777,12 @@ mod tests {
         use crate::rune_transcript::TranscriptHost as _;
         use rune::Tx;
         let mut s = staged_state();
-        s.api_port = 1; // closed: the commit truncate POST never lands
+        // Stage succeeds, commit refuses: the failure-restore path.
+        s.api_host = "127.0.0.1".to_string();
+        s.api_port = mini_revert_server(false);
         let mut tx = Tx::default();
         opencode_feature_history::rewind::rewind_to(&mut s, "chat-x", "u2", &mut tx);
-        assert!(s.drain_rewind_settled(&mut tx));
+        drain_until_settled(&mut s, &mut tx);
         s.edit = rune::TextEdit::new("follow up");
         assert!(
             s.commit_staged_revert(Thread::Main),
@@ -9698,7 +9869,7 @@ mod tests {
         s.api_port = port;
         let mut tx = Tx::default();
         opencode_feature_history::rewind::rewind_to(&mut s, "chat-x", "u2", &mut tx);
-        assert!(s.drain_rewind_settled(&mut tx));
+        drain_until_settled(&mut s, &mut tx);
         s.edit = rune::TextEdit::new("follow up");
         assert!(
             s.commit_staged_revert(Thread::Main),

@@ -1499,7 +1499,8 @@ impl opencode_feature_history::MessageNavHost for ShellState {
 // Canonical fork (`opencode-feature-history::fork`): the upstream machine
 // owns dialog/attempt state; Stark's fork endpoint does the server work
 // through the legacy fork inbox plumbing, settled back into the machine
-// from polls. Rewind stays Stark's immediate truncate (backend gap 11).
+// from polls. Rewind settlements arrive over the revert HTTP channel
+// (stage/clear/commit endpoints, ledger gap 11).
 // ---------------------------------------------------------------------------
 
 /// Deliver queued rewind settlements into the machine (host polls).
@@ -1514,6 +1515,63 @@ fn settle_rewind_pending<S: opencode_feature_history::RewindHost>(
         let _ = tx;
     }
     true
+}
+
+/// One server-backed revert settlement `(session, attempt, result)`.
+type RewindSettlement = (String, u32, Result<(), String>);
+
+/// Lazily create a host's revert settlement channel and clone its sender.
+fn rewind_sender(
+    slot_tx: &mut Option<std::sync::mpsc::Sender<RewindSettlement>>,
+    slot_rx: &mut Option<std::sync::mpsc::Receiver<RewindSettlement>>,
+) -> std::sync::mpsc::Sender<RewindSettlement> {
+    if slot_tx.is_none() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        *slot_tx = Some(tx);
+        *slot_rx = Some(rx);
+    }
+    slot_tx.as_ref().expect("sender just stored").clone()
+}
+
+/// Move landed HTTP settlements into the pending queue the poll delivers.
+fn drain_rewind_http(
+    rx: &Option<std::sync::mpsc::Receiver<RewindSettlement>>,
+    pending: &mut Vec<RewindSettlement>,
+) {
+    if let Some(rx) = rx {
+        while let Ok(item) = rx.try_recv() {
+            pending.push(item);
+        }
+    }
+}
+
+/// Fire one server-backed revert write (stage/clear/commit — ledger gap
+/// 11 endpoints); the settlement lands on `tx` for the next poll drain.
+fn spawn_rewind_http(
+    tx: std::sync::mpsc::Sender<RewindSettlement>,
+    host: String,
+    port: u16,
+    session: String,
+    attempt: u32,
+    method: &'static str,
+    path: String,
+    body: serde_json::Value,
+) {
+    #[cfg(not(target_arch = "wasm32"))]
+    std::thread::spawn(move || {
+        let result = crate::transport::send_json(&host, port, method, &path, &body).map(|_| ());
+        let _ = tx.send((session, attempt, result));
+    });
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (&host, port);
+        wasm_bindgen_futures::spawn_local(async move {
+            let result = crate::transport::fetch_send(method, &path, Some(&body))
+                .await
+                .map(|_| ());
+            let _ = tx.send((session, attempt, result));
+        });
+    }
 }
 
 fn fork_error(msg: String) -> opencode_kit::wire_error::WireError {
@@ -1646,7 +1704,7 @@ impl RuneTranscriptState {
     /// Begin committing a staged revert on this thread: truncate local
     /// rows at the boundary (mirroring upstream's local commit), stash a
     /// backup for failure restore, defer the composer's prompt until
-    /// Stark's server truncate lands, and fire that truncate now.
+    /// the server commit lands, and fire that commit now.
     /// Returns true when the prompt was deferred.
     pub fn begin_revert_commit(&mut self) -> bool {
         let Some(boundary) = self.rewind_staged.clone() else {
@@ -1670,12 +1728,71 @@ impl RuneTranscriptState {
         self.queue.items.retain(|i| i.id < boundary);
         self.rewind_pending_prompt = Some((prompt, attachments));
         self.rewind_staged = None;
-        crate::rune_transcript::rewind_row(self, &boundary, boundary_atts);
+        crate::rune_transcript::commit_revert_row(self, &boundary, boundary_atts);
         true
+    }
+
+    /// Fire a server-backed revert stage (`POST /revert/stage`, gap 11);
+    /// the settlement lands via `rewind_http_rx` into the machine on poll.
+    pub fn stage_revert_http(&mut self, session: String, attempt: u32, message: String) {
+        if session != self.chat_id {
+            self.rewind_settle_pending.push((session, attempt, Ok(())));
+            return;
+        }
+        let tx = rewind_sender(&mut self.rewind_http_tx, &mut self.rewind_http_rx);
+        spawn_rewind_http(
+            tx,
+            self.api_host.clone(),
+            self.api_port,
+            session.clone(),
+            attempt,
+            "POST",
+            format!("/api/session/{session}/revert/stage"),
+            serde_json::json!({ "messageID": message }),
+        );
+    }
+
+    /// Fire a server-backed revert clear (`DELETE /revert`, gap 11).
+    pub fn clear_revert_http(&mut self, session: String, attempt: u32) {
+        if session != self.chat_id {
+            self.rewind_settle_pending.push((session, attempt, Ok(())));
+            return;
+        }
+        let tx = rewind_sender(&mut self.rewind_http_tx, &mut self.rewind_http_rx);
+        spawn_rewind_http(
+            tx,
+            self.api_host.clone(),
+            self.api_port,
+            session.clone(),
+            attempt,
+            "DELETE",
+            format!("/api/session/{session}/revert"),
+            serde_json::json!({}),
+        );
+    }
+
+    /// Fire a server-backed revert commit (`POST /revert/commit`, gap 11).
+    pub fn commit_revert_http(&mut self, session: String, attempt: u32) {
+        if session != self.chat_id {
+            self.rewind_settle_pending.push((session, attempt, Ok(())));
+            return;
+        }
+        let tx = rewind_sender(&mut self.rewind_http_tx, &mut self.rewind_http_rx);
+        spawn_rewind_http(
+            tx,
+            self.api_host.clone(),
+            self.api_port,
+            session.clone(),
+            attempt,
+            "POST",
+            format!("/api/session/{session}/revert/commit"),
+            serde_json::json!({}),
+        );
     }
 
     /// Deliver queued upstream rewind settlements into the machine.
     pub fn drain_rewind_settled(&mut self, tx: &mut Tx) -> bool {
+        drain_rewind_http(&self.rewind_http_rx, &mut self.rewind_settle_pending);
         if self.rewind_settle_pending.is_empty() {
             return false;
         }
@@ -1909,6 +2026,7 @@ fn settle_fork_into<S: opencode_feature_history::ForkHost>(
 impl ShellState {
     /// Deliver queued upstream rewind settlements into the machine.
     pub fn drain_rewind_settled(&mut self, tx: &mut Tx) -> bool {
+        drain_rewind_http(&self.rewind_http_rx, &mut self.rewind_settle_pending);
         if self.rewind_settle_pending.is_empty() {
             return false;
         }
@@ -1947,6 +2065,7 @@ impl ShellState {
 impl CanvasState {
     /// Deliver queued upstream rewind settlements into the machine.
     pub fn drain_rewind_settled(&mut self, tx: &mut Tx) -> bool {
+        drain_rewind_http(&self.rewind_http_rx, &mut self.rewind_settle_pending);
         if self.rewind_settle_pending.is_empty() {
             return false;
         }
@@ -2332,10 +2451,18 @@ impl opencode_feature_history::RewindHost for RuneTranscriptState {
             return false;
         };
         match &**write {
-            opencode_kit::client::Write::RevertStage { session, .. }
-            | opencode_kit::client::Write::RevertClear(session) => {
-                self.rewind_settle_pending
-                    .push((session.clone(), ticket.attempt, Ok(())));
+            opencode_kit::client::Write::RevertStage {
+                session, message, ..
+            } => {
+                self.stage_revert_http(session.clone(), ticket.attempt, message.clone());
+                true
+            }
+            opencode_kit::client::Write::RevertClear(session) => {
+                self.clear_revert_http(session.clone(), ticket.attempt);
+                true
+            }
+            opencode_kit::client::Write::RevertCommit(session) => {
+                self.commit_revert_http(session.clone(), ticket.attempt);
                 true
             }
             opencode_kit::client::Write::Cancel { session, item } => {
@@ -2466,11 +2593,85 @@ impl opencode_feature_history::RewindHost for ShellState {
             return false;
         };
         match &**write {
-            opencode_kit::client::Write::RevertStage { session, .. }
-            | opencode_kit::client::Write::RevertClear(session) => {
-                self.rewind_settle_pending
-                    .push((session.clone(), ticket.attempt, Ok(())));
-                true
+            opencode_kit::client::Write::RevertStage {
+                session, message, ..
+            } => {
+                let tx = rewind_sender(&mut self.rewind_http_tx, &mut self.rewind_http_rx);
+                match self.shell_thread_mut(session) {
+                    Some(thread) => {
+                        spawn_rewind_http(
+                            tx,
+                            thread.api_host.clone(),
+                            thread.api_port,
+                            session.clone(),
+                            ticket.attempt,
+                            "POST",
+                            format!("/api/session/{session}/revert/stage"),
+                            serde_json::json!({ "messageID": message }),
+                        );
+                        true
+                    }
+                    None => {
+                        self.rewind_settle_pending.push((
+                            session.clone(),
+                            ticket.attempt,
+                            Err("session not found".to_string()),
+                        ));
+                        true
+                    }
+                }
+            }
+            opencode_kit::client::Write::RevertClear(session) => {
+                let tx = rewind_sender(&mut self.rewind_http_tx, &mut self.rewind_http_rx);
+                match self.shell_thread_mut(session) {
+                    Some(thread) => {
+                        spawn_rewind_http(
+                            tx,
+                            thread.api_host.clone(),
+                            thread.api_port,
+                            session.clone(),
+                            ticket.attempt,
+                            "DELETE",
+                            format!("/api/session/{session}/revert"),
+                            serde_json::json!({}),
+                        );
+                        true
+                    }
+                    None => {
+                        self.rewind_settle_pending.push((
+                            session.clone(),
+                            ticket.attempt,
+                            Err("session not found".to_string()),
+                        ));
+                        true
+                    }
+                }
+            }
+            opencode_kit::client::Write::RevertCommit(session) => {
+                let tx = rewind_sender(&mut self.rewind_http_tx, &mut self.rewind_http_rx);
+                match self.shell_thread_mut(session) {
+                    Some(thread) => {
+                        spawn_rewind_http(
+                            tx,
+                            thread.api_host.clone(),
+                            thread.api_port,
+                            session.clone(),
+                            ticket.attempt,
+                            "POST",
+                            format!("/api/session/{session}/revert/commit"),
+                            serde_json::json!({}),
+                        );
+                        true
+                    }
+                    None => {
+                        self.rewind_settle_pending.push((
+                            session.clone(),
+                            ticket.attempt,
+                            Err("session not found".to_string()),
+                        ));
+                        true
+                    }
+                }
             }
             opencode_kit::client::Write::Cancel { session, item } => {
                 if let Some(thread) = self.shell_thread_mut(session) {
@@ -2595,11 +2796,85 @@ impl opencode_feature_history::RewindHost for CanvasState {
             return false;
         };
         match &**write {
-            opencode_kit::client::Write::RevertStage { session, .. }
-            | opencode_kit::client::Write::RevertClear(session) => {
-                self.rewind_settle_pending
-                    .push((session.clone(), ticket.attempt, Ok(())));
-                true
+            opencode_kit::client::Write::RevertStage {
+                session, message, ..
+            } => {
+                let tx = rewind_sender(&mut self.rewind_http_tx, &mut self.rewind_http_rx);
+                match thread_mut_by_chat_id(&mut self.sessions.threads, session) {
+                    Some(thread) => {
+                        spawn_rewind_http(
+                            tx,
+                            thread.api_host.clone(),
+                            thread.api_port,
+                            session.clone(),
+                            ticket.attempt,
+                            "POST",
+                            format!("/api/session/{session}/revert/stage"),
+                            serde_json::json!({ "messageID": message }),
+                        );
+                        true
+                    }
+                    None => {
+                        self.rewind_settle_pending.push((
+                            session.clone(),
+                            ticket.attempt,
+                            Err("session not found".to_string()),
+                        ));
+                        true
+                    }
+                }
+            }
+            opencode_kit::client::Write::RevertClear(session) => {
+                let tx = rewind_sender(&mut self.rewind_http_tx, &mut self.rewind_http_rx);
+                match thread_mut_by_chat_id(&mut self.sessions.threads, session) {
+                    Some(thread) => {
+                        spawn_rewind_http(
+                            tx,
+                            thread.api_host.clone(),
+                            thread.api_port,
+                            session.clone(),
+                            ticket.attempt,
+                            "DELETE",
+                            format!("/api/session/{session}/revert"),
+                            serde_json::json!({}),
+                        );
+                        true
+                    }
+                    None => {
+                        self.rewind_settle_pending.push((
+                            session.clone(),
+                            ticket.attempt,
+                            Err("session not found".to_string()),
+                        ));
+                        true
+                    }
+                }
+            }
+            opencode_kit::client::Write::RevertCommit(session) => {
+                let tx = rewind_sender(&mut self.rewind_http_tx, &mut self.rewind_http_rx);
+                match thread_mut_by_chat_id(&mut self.sessions.threads, session) {
+                    Some(thread) => {
+                        spawn_rewind_http(
+                            tx,
+                            thread.api_host.clone(),
+                            thread.api_port,
+                            session.clone(),
+                            ticket.attempt,
+                            "POST",
+                            format!("/api/session/{session}/revert/commit"),
+                            serde_json::json!({}),
+                        );
+                        true
+                    }
+                    None => {
+                        self.rewind_settle_pending.push((
+                            session.clone(),
+                            ticket.attempt,
+                            Err("session not found".to_string()),
+                        ));
+                        true
+                    }
+                }
             }
             opencode_kit::client::Write::Cancel { session, item } => {
                 if let Some(thread) = thread_mut_by_chat_id(&mut self.sessions.threads, session) {

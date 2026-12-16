@@ -35,8 +35,8 @@ inside the pinned submodule:
   (`todos` over `TodosHost`).
 - `vendor/opencode/packages/desktop/features/history`
   (`opencode-feature-history`) — canonical message navigation +
-  Jump-to-message dialog (`message_nav` over `MessageNavHost`). Its
-  rewind/fork surfaces are not adopted (backend gap 11).
+  Jump-to-message dialog (`message_nav` over `MessageNavHost`), fork,
+  and the rewind machine (server-backed since gap 11 landed).
 - `vendor/opencode/packages/desktop/crates/opencode-kernel` — host traits
   (`AppEnv`) the feature crates build on.
 
@@ -167,21 +167,26 @@ each gap is tracked until the backend supplies the field.
     (Canonical `session.reasoning.started/ended` events now exist but carry
     no timestamps, and the envelope `created` is dropped on the legacy SSE
     surface — still open.)
-11. **Staged revert (for upstream history adoption).** Upstream
-    `opencode-feature-history` stages revert client-side: optimistic
-    revert point + draft saved, `Write::RevertStage` to server, commit on
-    next send, cancel restores draft/rows, "Reverted" toast with Undo.
-    Stark rewind is immediate server truncate
-    (`POST /api/workspaces/{ws}/chats/{chat}/rewind` → prompt + fresh
-    page), so the upstream user menu (sent-at header, Move-to-queue,
-    Delete pending, staged Undo/Revert + toast) cannot be adopted without
-    breaking Undo. Contract needed: stage endpoint (mark revert point,
-    no truncate, returns staged state), commit-on-send, cancel; then the
-    UI adopts `features/history` wholesale (menu + machine + toasts).
+11. **Staged revert (for upstream history adoption). RESOLVED.** Backend
+    landed `POST /api/session/{id}/revert/stage` {messageID, files?},
+    `DELETE /api/session/{id}/revert`, and `POST
+    /api/session/{id}/revert/commit` (checkpoint-staged originals, busy
+    409, auto-commit at prompt admission). Frontend wired: `send_write`
+    stage/clear/commit on all three hosts fire these endpoints on worker
+    threads and settle the machine asynchronously via per-host channels
+    drained in polls; commit-on-send posts `/revert/commit` (prompt still
+    deferred until it lands, failure restores rows + draft + toast).
+    Remaining divergences from upstream: the stage write's settle-first
+    step is skipped (a busy session gets the server's 409 and the machine's
+    failure path instead of interrupt+wait), drafts restore
+    text/caret/pills only (file attachments ride Stark's untouched draft
+    deck), and retry-style sends (`stage_send_prompt*`) bypass commit.
+    Stark's destructive `/rewind` remains for the canvas mini-bubble
+    immediate-rewind arm.
 
 ## Deviation ledger
 
-Status: canonical transcript, dock (question/permission), Find, todos pill, message navigation, fork, toasts, turn-diffs (pref-gated), auto-accept (global + per-workspace), and document preview are adopted; legacy Stark row stack deleted. Open: rewind staging (backend gap 11), canvas/drill canonical dock faces and composers (Stark panels by recorded decision).
+Status: canonical transcript, dock (question/permission), Find, todos pill, message navigation, fork, toasts, turn-diffs (pref-gated), auto-accept (global + per-workspace), and document preview are adopted; legacy Stark row stack deleted. Open: canvas/drill canonical dock faces and composers (Stark panels by recorded decision); backend gaps 1, 3–7, 9–10 partially open (see gap list).
 
 | # | Deviation | Reason | Removal path |
 |---|---|---|---|
@@ -191,7 +196,7 @@ Status: canonical transcript, dock (question/permission), Find, todos pill, mess
 | 4 | Canonical TurnDiff rows wired but **off by default** (upstream `showTurnDiffs` default): bridge emits `snapshot.files` + idle notices, hosts synthesize `TurnDiffFile`s from run artifacts, pref in Settings. With the pref off Stark's artifacts panel owns the footer (counts/Review/Undo); with it on, the panel's counts/file list gate off and the canonical TurnDiff row owns them. Background-shell follow IS wired (`shell_output` paged cache). | Upstream default off; synthesis from artifacts avoids a checkpoint-diff endpoint. | — |
 | 5 | **Resolved:** canonical timeline-width pref adopted (`LivePrefs.timeline_width` → upstream `Width::{Focused,Comfortable,Wide}.content()`), clamped by the measured viewport on narrow windows; selectable in Stark's settings sheet with upstream labels. | — | — |
 | 6 | **Resolved:** Stark `ScrollPlace` capture/restore deleted (it keyed Stark row keys, a no-op under canonical keys); canonical `Ends::recall` owns scroll place. `ScrollPlace` keeps only the viewport rect (content-width host) and end/follow flags. | — | — |
-| 7 | User menu adopts upstream `message_items` rendering + dispatch (`RewindHost` on all window hosts; sent-at/Pending header, Move-to-queue, Copy, Fork via `run_message_item`, Delete pending — the latter two wired to Stark inbox PATCH/DELETE + optimistic local mirror). Staged revert adopted with **UI-local staging**: the upstream machine drives stage/undo/redo/toast, the bridge hides the staged tail, and commit-on-send truncates via Stark's existing rewind endpoint (prompt deferred until it lands; failure restores rows + draft + toast). Divergences vs upstream server staging: the staged boundary does not persist across restarts or to other clients, drafts restore text/caret/pills only (file attachments ride Stark's untouched draft deck), and retry-style sends (`stage_send_prompt*`) bypass commit. | Server stage endpoint would make staging durable/shared (gap 11). | Adopt server staging when gap 11 lands; keep local machine + hooks as-is. |
+| 7 | User menu adopts upstream `message_items` rendering + dispatch (`RewindHost` on all window hosts; sent-at/Pending header, Move-to-queue, Copy, Fork via `run_message_item`, Delete pending — the latter two wired to Stark inbox PATCH/DELETE + optimistic local mirror). Staged revert adopted with **server staging** (gap 11 landed): the upstream machine drives stage/undo/redo/toast, stage/clear/commit writes hit the session revert endpoints and settle asynchronously into the machine, the bridge hides the staged tail, and commit-on-send posts `/revert/commit` (prompt deferred until it lands; failure restores rows + draft + toast). Divergences vs upstream: stage skips the settle-first interrupt+wait (busy sessions surface the server 409 failure path instead), drafts restore text/caret/pills only (file attachments ride Stark's untouched draft deck), and retry-style sends (`stage_send_prompt*`) bypass commit. | — | — |
 | 9 | Retired-renderer tests deleted (rail ticks, scroll-place/rebuild counts, trace accordion animation, quote-well padding, selection survival, old lightbox/audio-player mounts). Canonical equivalents are upstream-verified behavior; feature tests were rewritten to canonical text/role assertions. | Those tests asserted Stark-internal keys/mechanics of the removed renderer. | Covered by canonical parity scenes (slice 3 QA). |
 | 8 | Patch warnings for `wgpu`/`sctk-adwaita` on Windows host graphs (unused there; used on macOS/Linux graphs, mirrored from the reference workspace). | Same patch set upstream carries. | None — intentional mirror. |
 | 10 | `todowrite` rows are hidden by canonical rules; the plan lives in the canonical todo pill + panel over the composer (`opencode-feature-timeline-extras::todos`, adopted — pill shows while the session runs with unfinished items). Day dividers from the legacy renderer are gone — canonical Rune has none either. | Upstream behavior on both. | — |

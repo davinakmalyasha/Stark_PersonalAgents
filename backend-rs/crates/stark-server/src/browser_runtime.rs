@@ -114,14 +114,29 @@ fn owner_running(owner: &Value) -> bool {
     }
     #[cfg(windows)]
     {
-        let filter = format!("PID eq {pid}");
-        let output = std::process::Command::new("tasklist")
-            .args(["/FI", &filter, "/NH"])
-            .output();
-        match output {
-            Ok(output) => String::from_utf8_lossy(&output.stdout).contains(&pid.to_string()),
-            Err(_) => true,
+        if pid <= 0 || pid > u32::MAX as i64 {
+            return false;
         }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn OpenProcess(
+                desired_access: u32,
+                inherit_handle: i32,
+                process_id: u32,
+            ) -> *mut std::ffi::c_void;
+            fn CloseHandle(object: *mut std::ffi::c_void) -> i32;
+            fn GetLastError() -> u32;
+        }
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid as u32) };
+        if handle.is_null() {
+            // Access denied means the process exists but is protected.
+            return unsafe { GetLastError() == 5 };
+        }
+        unsafe {
+            CloseHandle(handle);
+        }
+        true
     }
 }
 
@@ -133,7 +148,7 @@ struct Attachment {
     policy: AttachmentPolicy,
     disposed: Mutex<bool>,
     stream: Mutex<Option<Arc<ServerMux>>>,
-    tunnels: TunnelPool,
+    tunnels: Arc<TunnelPool>,
     closed_tx: watch::Sender<Option<String>>,
     state: Mutex<Value>,
 }
@@ -148,6 +163,7 @@ struct TunnelEntry {
     read: tokio::sync::Mutex<tokio::net::tcp::OwnedReadHalf>,
     write: tokio::sync::Mutex<tokio::net::tcp::OwnedWriteHalf>,
     reading: std::sync::atomic::AtomicBool,
+    writing: std::sync::atomic::AtomicBool,
     read_ended: std::sync::atomic::AtomicBool,
     write_ended: std::sync::atomic::AtomicBool,
     closed: watch::Sender<bool>,
@@ -156,7 +172,7 @@ struct TunnelEntry {
 
 impl TunnelEntry {
     fn cancel(&self) {
-        let _ = self.closed.send(true);
+        self.closed.send_replace(true);
     }
 
     fn is_closed(&self) -> bool {
@@ -171,16 +187,34 @@ enum TunnelSlot {
 
 struct TunnelPool {
     tunnels: Mutex<HashMap<String, TunnelSlot>>,
+    closed: watch::Sender<bool>,
+}
+
+struct SlotReservation {
+    pool: Arc<TunnelPool>,
+    id: String,
+    armed: bool,
+}
+
+impl Drop for SlotReservation {
+    fn drop(&mut self) {
+        if self.armed {
+            self.pool.remove_slot(&self.id);
+        }
+    }
 }
 
 impl TunnelPool {
     fn new() -> Self {
+        let (closed, _) = watch::channel(false);
         Self {
             tunnels: Mutex::new(HashMap::new()),
+            closed,
         }
     }
 
     fn dispose(&self) {
+        self.closed.send_replace(true);
         let entries: Vec<TunnelSlot> = self
             .tunnels
             .lock()
@@ -223,7 +257,7 @@ impl TunnelPool {
     }
 
     async fn open(
-        &self,
+        self: &Arc<Self>,
         policy: Option<&AttachmentPolicy>,
         host: &str,
         port: u16,
@@ -236,33 +270,49 @@ impl TunnelPool {
                     "Browser attachment has reached its {MAX_TUNNELS}-connection limit."
                 ));
             }
-            // Claim the slot before the first await so concurrent opens
-            // cannot pass the cap (upstream tunnel-machine).
             tunnels.insert(id.clone(), TunnelSlot::Connecting);
         }
-        let socket_result = match policy {
-            Some(policy) => policy
-                .resolve_and_connect(host, port, 10_000)
-                .await
-                .map_err(|error| error.message),
-            None => {
-                let host = host.trim().trim_matches('[').trim_end_matches(']');
-                let target = format!("{host}:{port}");
-                match tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&target))
+        let mut reservation = SlotReservation {
+            pool: self.clone(),
+            id: id.clone(),
+            armed: true,
+        };
+        let mut pool_closed = self.closed.subscribe();
+        if *pool_closed.borrow() {
+            return Err("Browser attachment is closed.".to_string());
+        }
+        let connect_future = async {
+            match policy {
+                Some(policy) => policy
+                    .resolve_and_connect(host, port, 10_000)
                     .await
-                {
-                    Ok(Ok(stream)) => Ok(stream),
-                    Ok(Err(error)) => Err(error.to_string()),
-                    Err(_) => Err("Browser tunnel target connection timed out.".to_string()),
+                    .map_err(|error| error.message),
+                None => {
+                    let bare = host.trim().trim_matches('[').trim_end_matches(']');
+                    let target = if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+                        std::net::SocketAddr::new(ip, port).to_string()
+                    } else {
+                        format!("{bare}:{port}")
+                    };
+                    match tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&target))
+                        .await
+                    {
+                        Ok(Ok(stream)) => Ok(stream),
+                        Ok(Err(error)) => Err(error.to_string()),
+                        Err(_) => Err("Browser tunnel target connection timed out.".to_string()),
+                    }
                 }
             }
         };
-        let socket = match socket_result {
-            Ok(socket) => socket,
-            Err(error) => {
-                self.remove_slot(&id);
-                return Err(error);
+        let socket = tokio::select! {
+            biased;
+            _ = pool_closed.changed() => {
+                return Err("Browser attachment is closed.".to_string());
             }
+            result = connect_future => match result {
+                Ok(socket) => socket,
+                Err(error) => return Err(error),
+            },
         };
         let _ = socket.set_nodelay(true);
         let (read, write) = socket.into_split();
@@ -271,6 +321,7 @@ impl TunnelPool {
             read: tokio::sync::Mutex::new(read),
             write: tokio::sync::Mutex::new(write),
             reading: std::sync::atomic::AtomicBool::new(false),
+            writing: std::sync::atomic::AtomicBool::new(false),
             read_ended: std::sync::atomic::AtomicBool::new(false),
             write_ended: std::sync::atomic::AtomicBool::new(false),
             closed,
@@ -287,6 +338,7 @@ impl TunnelPool {
                 }
             }
         }
+        reservation.armed = false;
         Ok(id)
     }
 
@@ -300,25 +352,35 @@ impl TunnelPool {
         {
             return Err("Only one read may be pending per browser tunnel.".to_string());
         }
+        struct ReadGuard {
+            entry: Arc<TunnelEntry>,
+        }
+        impl Drop for ReadGuard {
+            fn drop(&mut self) {
+                self.entry
+                    .reading
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _read_guard = ReadGuard {
+            entry: entry.clone(),
+        };
         if let Some(error) = entry
             .close_error
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
         {
-            entry
-                .reading
-                .store(false, std::sync::atomic::Ordering::SeqCst);
             return Err(error);
         }
         let mut closed = entry.closed.subscribe();
         if entry.is_closed() || *closed.borrow() {
-            entry
-                .reading
-                .store(false, std::sync::atomic::Ordering::SeqCst);
             return Err("Browser tunnel is closed or unknown.".to_string());
         }
         let mut read = entry.read.lock().await;
+        if entry.is_closed() || *closed.borrow() {
+            return Err("Browser tunnel is closed or unknown.".to_string());
+        }
         let mut buffer = vec![0u8; TUNNEL_CHUNK_BYTES];
         let result = tokio::select! {
             biased;
@@ -343,9 +405,6 @@ impl TunnelPool {
             }
         };
         drop(read);
-        entry
-            .reading
-            .store(false, std::sync::atomic::Ordering::SeqCst);
         if result.is_err() {
             entry.cancel();
             self.remove_slot(id);
@@ -355,19 +414,59 @@ impl TunnelPool {
         result
     }
 
-    async fn write(&self, id: &str, data: Vec<u8>, end: bool) -> Result<(), String> {
+    async fn write(self: &Arc<Self>, id: &str, data: Vec<u8>, end: bool) -> Result<(), String> {
         let entry = self
             .get(id)
             .ok_or_else(|| "Browser tunnel is not writable.".to_string())?;
         if entry.write_ended.load(std::sync::atomic::Ordering::SeqCst) {
             return Err("Browser tunnel is not writable.".to_string());
         }
+        if entry
+            .writing
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err("Only one write may be pending per browser tunnel.".to_string());
+        }
+        struct WriteGuard {
+            entry: Arc<TunnelEntry>,
+            pool: Arc<TunnelPool>,
+            id: String,
+            completed: bool,
+        }
+        impl WriteGuard {
+            fn complete(mut self) {
+                self.completed = true;
+                self.entry
+                    .writing
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        impl Drop for WriteGuard {
+            fn drop(&mut self) {
+                if !self.completed {
+                    self.entry
+                        .writing
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                    self.entry.cancel();
+                    self.pool.remove_slot(&self.id);
+                }
+            }
+        }
+        let guard = WriteGuard {
+            entry: entry.clone(),
+            pool: self.clone(),
+            id: id.to_string(),
+            completed: false,
+        };
         let mut closed = entry.closed.subscribe();
         if entry.is_closed() || *closed.borrow() {
             return Err("Browser tunnel is not writable.".to_string());
         }
         let mut write = entry.write.lock().await;
-        if entry.is_closed() {
+        if entry.is_closed()
+            || *closed.borrow()
+            || entry.write_ended.load(std::sync::atomic::Ordering::SeqCst)
+        {
             return Err("Browser tunnel is not writable.".to_string());
         }
         let result = tokio::select! {
@@ -391,13 +490,12 @@ impl TunnelPool {
                         .write_ended
                         .store(true, std::sync::atomic::Ordering::SeqCst);
                 }
+                guard.complete();
                 self.maybe_evict(id, &entry);
                 Ok(())
             }
             Err(error) => {
                 *entry.close_error.lock().unwrap_or_else(|p| p.into_inner()) = Some(error.clone());
-                entry.cancel();
-                self.remove_slot(id);
                 Err(error)
             }
         }
@@ -419,6 +517,8 @@ pub(crate) struct BrowserRuntime {
     pin_store: Arc<PinStore>,
     sessions: Mutex<HashMap<String, Arc<Attachment>>>,
     attempts: AtomicU64,
+    state_lock: tokio::sync::Mutex<()>,
+    reconcile_rx: watch::Receiver<bool>,
 }
 
 impl BrowserRuntime {
@@ -436,14 +536,31 @@ impl BrowserRuntime {
         }
     }
 
+    async fn wait_reconciled(&self) {
+        let mut rx = self.reconcile_rx.clone();
+        while !*rx.borrow() {
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+
     async fn sync_permissions(&self, session_id: &str, allow: bool) -> Result<(), String> {
         let chat = match self.store.get_chat(session_id).await {
-            Ok(Some(chat)) => chat,
-            Ok(None) => return Err("Session not found.".to_string()),
-            Err(error) => return Err(error.to_string()),
+            Ok(Some(chat)) => Some(chat),
+            Ok(None) => None,
+            Err(error) => {
+                if allow {
+                    return Err(error.to_string());
+                }
+                None
+            }
         };
         let key = format!("{GRANT_PREFIX}{session_id}");
         if allow {
+            let Some(chat) = chat else {
+                return Err("Session not found.".to_string());
+            };
             let owner = json!({
                 "host": owner_hostname(),
                 "pid": std::process::id(),
@@ -453,16 +570,23 @@ impl BrowserRuntime {
                 .plugin_kv_set(GRANT_PLUGIN_ID, &key, &owner)
                 .await
                 .map_err(|error| error.to_string())?;
+            if let Some(next) = reconcile_browser_permissions(chat.get("permissions"), true) {
+                self.store
+                    .set_chat_permissions(session_id, &next)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
+            return Ok(());
         }
-        if let Some(next) = reconcile_browser_permissions(chat.get("permissions"), allow) {
+        if let Some(chat) = chat
+            && let Some(next) = reconcile_browser_permissions(chat.get("permissions"), false)
+        {
             self.store
                 .set_chat_permissions(session_id, &next)
                 .await
                 .map_err(|error| error.to_string())?;
         }
-        if !allow {
-            let _ = self.store.plugin_kv_remove(GRANT_PLUGIN_ID, &key).await;
-        }
+        let _ = self.store.plugin_kv_remove(GRANT_PLUGIN_ID, &key).await;
         Ok(())
     }
 
@@ -484,10 +608,9 @@ impl BrowserRuntime {
                 continue;
             }
             let session_id = key.strip_prefix(GRANT_PREFIX).unwrap_or("").to_string();
-            let Ok(Some(chat)) = self.store.get_chat(&session_id).await else {
-                continue;
-            };
-            if let Some(next) = reconcile_browser_permissions(chat.get("permissions"), false) {
+            if let Ok(Some(chat)) = self.store.get_chat(&session_id).await
+                && let Some(next) = reconcile_browser_permissions(chat.get("permissions"), false)
+            {
                 let _ = self.store.set_chat_permissions(&session_id, &next).await;
             }
             let _ = self.store.plugin_kv_remove(GRANT_PLUGIN_ID, &key).await;
@@ -495,6 +618,15 @@ impl BrowserRuntime {
     }
 
     async fn close_attachment(self: &Arc<Self>, attachment: &Arc<Attachment>, outcome: &str) {
+        let _state = self.state_lock.lock().await;
+        self.close_attachment_locked(attachment, outcome).await;
+    }
+
+    async fn close_attachment_locked(
+        self: &Arc<Self>,
+        attachment: &Arc<Attachment>,
+        outcome: &str,
+    ) {
         {
             let mut disposed = attachment
                 .disposed
@@ -540,7 +672,11 @@ impl BrowserRuntime {
         }
         attachment.tunnels.dispose();
         if !current_is_replacement {
-            let _ = self.sync_permissions(&attachment.session_id, false).await;
+            let _ = tokio::time::timeout(
+                Duration::from_secs(10),
+                self.sync_permissions(&attachment.session_id, false),
+            )
+            .await;
         }
         let _ = attachment.closed_tx.send(Some(outcome.to_string()));
     }
@@ -559,6 +695,27 @@ impl BrowserRuntime {
         }
         self.close_attachment(attachment, "closed").await;
     }
+}
+
+static RUNTIME: OnceLock<Arc<BrowserRuntime>> = OnceLock::new();
+
+fn valid_tunnel_target(input: &Value) -> Option<(String, u16)> {
+    let target = input.get("target")?;
+    let host = target.get("host")?.as_str()?;
+    if host.is_empty() || host.len() > 253 {
+        return None;
+    }
+    if !host
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '%' | '-'))
+    {
+        return None;
+    }
+    let port = target.get("port")?.as_u64()?;
+    if !(1..=65535).contains(&port) {
+        return None;
+    }
+    Some((host.to_string(), port as u16))
 }
 
 struct AttachGuard {
@@ -619,16 +776,41 @@ impl MuxSocket for AxumMuxSocket {
             let _ = sink.close().await;
         })
     }
+
+    fn terminate(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        let sink = self.sink.clone();
+        Box::pin(async move {
+            let mut sink = sink.lock().await;
+            let _ = sink.close().await;
+        })
+    }
 }
 
 /// Registers the `experimental.browser` RPC definition and returns
 /// the process-global attachment runtime.
+pub(crate) async fn close_session(session_id: &str) {
+    let Some(runtime) = RUNTIME.get() else {
+        return;
+    };
+    let attachment = runtime
+        .sessions
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(session_id)
+        .cloned();
+    if let Some(attachment) = attachment {
+        runtime.close_attachment(&attachment, "closed").await;
+    } else {
+        let _ = runtime.sync_permissions(session_id, false).await;
+    }
+}
+
 pub(crate) fn register(state: crate::ServerState) -> Arc<BrowserRuntime> {
-    static RUNTIME: OnceLock<Arc<BrowserRuntime>> = OnceLock::new();
     if let Some(existing) = RUNTIME.get() {
         return existing.clone();
     }
     let gateway = browser_tunnel::gateway();
+    let (reconcile_tx, reconcile_rx) = watch::channel(false);
     let runtime = Arc::new(BrowserRuntime {
         store: state.store.clone(),
         directory: state.harness_root.to_string_lossy().to_string(),
@@ -636,12 +818,15 @@ pub(crate) fn register(state: crate::ServerState) -> Arc<BrowserRuntime> {
         pin_store: default_pin_store(),
         sessions: Mutex::new(HashMap::new()),
         attempts: AtomicU64::new(0),
+        state_lock: tokio::sync::Mutex::new(()),
+        reconcile_rx,
     });
     let _ = RUNTIME.set(runtime.clone());
     {
         let reconcile = runtime.clone();
         tokio::spawn(async move {
             reconcile.reconcile_stale_grants().await;
+            let _ = reconcile_tx.send(true);
         });
     }
     let mut methods: std::collections::BTreeMap<String, RpcHandler> =
@@ -661,11 +846,22 @@ pub(crate) fn register(state: crate::ServerState) -> Arc<BrowserRuntime> {
                 if input.get("version").and_then(Value::as_i64) != Some(4) {
                     return Err(unavailable("Browser is unavailable."));
                 }
+                runtime.wait_reconciled().await;
+                let state_guard = runtime.state_lock.lock().await;
                 match runtime.store.get_chat(&session_id).await {
                     Ok(Some(_)) => {}
                     _ => return Err(unavailable("Session not found.")),
                 }
-                if runtime.sync_permissions(&session_id, true).await.is_err() {
+                let granted = matches!(
+                    tokio::time::timeout(
+                        Duration::from_secs(10),
+                        runtime.sync_permissions(&session_id, true),
+                    )
+                    .await,
+                    Ok(Ok(()))
+                );
+                if !granted {
+                    let _ = runtime.sync_permissions(&session_id, false).await;
                     return Err(unavailable("Browser permissions could not be granted."));
                 }
                 let stream_enabled = stark_config::flags::enabled("browser_stream_tunnel");
@@ -685,7 +881,7 @@ pub(crate) fn register(state: crate::ServerState) -> Arc<BrowserRuntime> {
                     policy,
                     disposed: Mutex::new(false),
                     stream: Mutex::new(None),
-                    tunnels: TunnelPool::new(),
+                    tunnels: Arc::new(TunnelPool::new()),
                     closed_tx,
                     state: Mutex::new(Value::Null),
                 });
@@ -697,7 +893,7 @@ pub(crate) fn register(state: crate::ServerState) -> Arc<BrowserRuntime> {
                 if let Some(previous) = previous
                     && previous.attempt != attempt
                 {
-                    runtime.close_attachment(&previous, "replaced").await;
+                    runtime.close_attachment_locked(&previous, "replaced").await;
                 }
                 let mut guard = AttachGuard {
                     runtime: runtime.clone(),
@@ -713,6 +909,7 @@ pub(crate) fn register(state: crate::ServerState) -> Arc<BrowserRuntime> {
                     control["capabilities"] = json!([STREAM_CAPABILITY]);
                 }
                 stark_core::plugins::emit_rpc_event("experimental.browser", "control", control);
+                drop(state_guard);
                 let outcome = loop {
                     if let Some(outcome) = closed_rx.borrow_and_update().clone() {
                         break outcome;
@@ -826,11 +1023,24 @@ pub(crate) fn register(state: crate::ServerState) -> Arc<BrowserRuntime> {
                                         policy,
                                         ServerMuxOptions::default(),
                                     );
-                                    let previous = attachment
-                                        .stream
-                                        .lock()
-                                        .unwrap_or_else(|p| p.into_inner())
-                                        .replace(mux.clone());
+                                    let previous = {
+                                        let mut slot = attachment
+                                            .stream
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner());
+                                        if attachment.is_disposed() {
+                                            None
+                                        } else {
+                                            slot.replace(mux.clone())
+                                        }
+                                    };
+                                    if attachment.is_disposed() {
+                                        mux.close(
+                                            CLOSE_ATTACHMENT_CLOSED,
+                                            "attachment closed",
+                                        );
+                                        return;
+                                    }
                                     if let Some(previous) = previous {
                                         previous.close(
                                             CLOSE_ATTACHMENT_CLOSED,
@@ -839,22 +1049,36 @@ pub(crate) fn register(state: crate::ServerState) -> Arc<BrowserRuntime> {
                                     }
                                     let mux_reader = mux.clone();
                                     let reader = tokio::spawn(async move {
-                                        while let Some(Ok(message)) = receiver.next().await {
-                                            match message {
-                                                Message::Binary(bytes) => {
+                                        let mut close_code = 1000u16;
+                                        let mut close_reason =
+                                            "Browser tunnel disconnected.".to_string();
+                                        loop {
+                                            match receiver.next().await {
+                                                Some(Ok(Message::Binary(bytes))) => {
                                                     mux_reader.handle_binary(&bytes);
                                                 }
-                                                Message::Text(_) => {
+                                                Some(Ok(Message::Text(_))) => {
                                                     mux_reader.handle_text();
                                                 }
-                                                Message::Pong(_) => {
+                                                Some(Ok(Message::Pong(_))) => {
                                                     mux_reader.heard();
                                                 }
-                                                Message::Close(_) => break,
-                                                _ => {}
+                                                Some(Ok(Message::Close(Some(frame)))) => {
+                                                    close_code = frame.code;
+                                                    if !frame.reason.is_empty() {
+                                                        close_reason = frame.reason.to_string();
+                                                    }
+                                                    break;
+                                                }
+                                                Some(Ok(Message::Close(None))) => break,
+                                                Some(Ok(_)) => {}
+                                                Some(Err(_)) | None => {
+                                                    close_code = 1006;
+                                                    break;
+                                                }
                                             }
                                         }
-                                        mux_reader.peer_disconnected();
+                                        mux_reader.ws_closed(close_code, close_reason);
                                     });
                                     let info = mux.closed().await;
                                     reader.abort();
@@ -920,34 +1144,23 @@ pub(crate) fn register(state: crate::ServerState) -> Arc<BrowserRuntime> {
                     if !attachment.stream_enabled {
                         return Err(unavailable("Browser stream tunnel is disabled."));
                     }
-                    let target = input
-                        .get("target")
-                        .cloned()
-                        .ok_or_else(|| unavailable("Invalid tunnel grant."))?;
-                    let host = target
-                        .get("host")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| unavailable("Invalid tunnel grant."))?;
-                    let port = target
-                        .get("port")
-                        .and_then(Value::as_u64)
-                        .and_then(|value| u16::try_from(value).ok())
-                        .filter(|value| *value > 0)
+                    let (host, port) = valid_tunnel_target(&input)
                         .ok_or_else(|| unavailable("Invalid tunnel grant."))?;
                     let mut ports = Vec::new();
                     if let Some(extra) = input.get("ports").and_then(Value::as_array) {
                         for value in extra {
-                            if let Some(port) = value
+                            let port = value
                                 .as_u64()
-                                .and_then(|port| u16::try_from(port).ok())
-                            {
-                                ports.push(port);
-                            }
+                                .filter(|port| (1..=65535).contains(port))
+                                .ok_or_else(|| unavailable("Invalid tunnel grant."))?;
+                            ports.push(port as u16);
                         }
+                    } else if input.get("ports").is_some_and(|value| !value.is_null()) {
+                        return Err(unavailable("Invalid tunnel grant."));
                     }
                     attachment
                         .policy
-                        .grant(host, port, &ports)
+                        .grant(&host, port, &ports)
                         .map_err(unavailable)?;
                     Ok(Value::Null)
                 })
@@ -980,23 +1193,11 @@ pub(crate) fn register(state: crate::ServerState) -> Arc<BrowserRuntime> {
                     };
                     match method.as_str() {
                         "tunnel.open" => {
-                            let target = input
-                                .get("target")
-                                .cloned()
-                                .ok_or_else(|| unavailable("Invalid tunnel target."))?;
-                            let host = target
-                                .get("host")
-                                .and_then(Value::as_str)
-                                .ok_or_else(|| unavailable("Invalid tunnel target."))?;
-                            let port = target
-                                .get("port")
-                                .and_then(Value::as_u64)
-                                .and_then(|value| u16::try_from(value).ok())
-                                .filter(|value| *value > 0)
+                            let (host, port) = valid_tunnel_target(&input)
                                 .ok_or_else(|| unavailable("Invalid tunnel target."))?;
                             let id = attachment
                                 .tunnels
-                                .open(policy.as_ref(), host, port)
+                                .open(policy.as_ref(), &host, port)
                                 .await
                                 .map_err(unavailable)?;
                             Ok(Value::String(id))
@@ -1017,21 +1218,15 @@ pub(crate) fn register(state: crate::ServerState) -> Arc<BrowserRuntime> {
                         "tunnel.write" => {
                             let id = input_str(&input, "tunnelID")
                                 .ok_or_else(|| unavailable("Browser tunnel is not writable."))?;
-                            let data = match input.get("data") {
-                                Some(Value::String(text)) => base64::engine::general_purpose::STANDARD
-                                    .decode(text)
-                                    .or_else(|_| {
-                                        base64::engine::general_purpose::URL_SAFE_NO_PAD
-                                            .decode(text)
-                                    })
-                                    .map_err(|_| unavailable("Invalid tunnel data."))?,
-                                Some(Value::Array(items)) => items
-                                    .iter()
-                                    .filter_map(Value::as_u64)
-                                    .map(|value| value as u8)
-                                    .collect(),
-                                _ => Vec::new(),
+                            let Some(text) = input.get("data").and_then(Value::as_str) else {
+                                return Err(unavailable("Invalid tunnel data."));
                             };
+                            let data = base64::engine::general_purpose::STANDARD
+                                .decode(text)
+                                .or_else(|_| {
+                                    base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(text)
+                                })
+                                .map_err(|_| unavailable("Invalid tunnel data."))?;
                             if data.len() > TUNNEL_CHUNK_BYTES {
                                 return Err(unavailable("Invalid tunnel data."));
                             }
@@ -1159,5 +1354,112 @@ mod tests {
         assert_eq!(rules[1]["action"], "browser");
         assert_eq!(rules[2]["resource"], "browser");
         assert!(reconcile_browser_permissions(None, false).is_none());
+    }
+}
+
+#[cfg(test)]
+mod extra_tests {
+    use super::*;
+
+    async fn silent_listener() -> (tokio::net::TcpListener, u16) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        (listener, port)
+    }
+
+    #[tokio::test]
+    async fn cancelled_read_releases_flag_and_cancelled_open_releases_slot() {
+        let (_listener, port) = silent_listener().await;
+        let pool = Arc::new(TunnelPool::new());
+        let id = pool.open(None, "127.0.0.1", port).await.unwrap();
+        let p1 = pool.clone();
+        let id1 = id.clone();
+        let read1 = tokio::spawn(async move { p1.read(&id1).await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        read1.abort();
+        let _ = read1.await;
+
+        let p2 = pool.clone();
+        let id2 = id.clone();
+        let read2 = tokio::spawn(async move { p2.read(&id2).await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !read2.is_finished(),
+            "read flag stayed set after cancelling a read"
+        );
+        pool.close(&id);
+        let result = tokio::time::timeout(Duration::from_secs(5), read2)
+            .await
+            .expect("close wakes second read")
+            .unwrap();
+        let error = result.unwrap_err();
+        assert!(
+            !error.contains("Only one read"),
+            "unexpected error: {error}"
+        );
+
+        let pool2 = Arc::new(TunnelPool::new());
+        let p3 = pool2.clone();
+        let opening = tokio::spawn(async move { p3.open(None, "10.255.255.1", 81).await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        opening.abort();
+        let _ = opening.await;
+        assert!(
+            pool2.tunnels.lock().unwrap().is_empty(),
+            "cancelled open leaked a connecting slot"
+        );
+    }
+
+    #[tokio::test]
+    async fn tunnel_writes_are_single_and_interrupted_write_evicts() {
+        let (listener, port) = silent_listener().await;
+        let accepted = Arc::new(Mutex::new(Vec::new()));
+        let accepted_clone = accepted.clone();
+        let accept_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                accepted_clone
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(stream);
+            }
+        });
+        let pool = Arc::new(TunnelPool::new());
+        let id = pool.open(None, "127.0.0.1", port).await.unwrap();
+        // Hold the socket write lock so a first write stays pending after
+        // claiming the single-writer slot.
+        let entry = pool.get(&id).unwrap();
+        let write_lock = entry.write.lock().await;
+        let p1 = pool.clone();
+        let id1 = id.clone();
+        let write1 = tokio::spawn(async move { p1.write(&id1, vec![1u8; 8], false).await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let second = pool.write(&id, vec![1u8; 8], false).await;
+        assert_eq!(
+            second.unwrap_err(),
+            "Only one write may be pending per browser tunnel."
+        );
+        drop(write_lock);
+        write1.abort();
+        let _ = write1.await;
+        assert!(
+            pool.get(&id).is_none(),
+            "interrupted write must evict the tunnel"
+        );
+
+        // Write after a completed end=true is refused.
+        let id2 = pool.open(None, "127.0.0.1", port).await.unwrap();
+        pool.write(&id2, b"end".to_vec(), true).await.unwrap();
+        let after_end = pool.write(&id2, b"x".to_vec(), false).await;
+        assert_eq!(after_end.unwrap_err(), "Browser tunnel is not writable.");
+        pool.close(&id2);
+
+        // IPv6 legacy targets connect through a correctly formed address.
+        if let Ok(v6) = tokio::net::TcpListener::bind("[::1]:0").await {
+            let v6_port = v6.local_addr().unwrap().port();
+            let v6_id = pool.open(None, "[::1]", v6_port).await;
+            assert!(v6_id.is_ok(), "IPv6 legacy open failed: {v6_id:?}");
+            pool.close(&v6_id.unwrap());
+        }
+        accept_task.abort();
     }
 }

@@ -428,6 +428,7 @@ pub trait MuxSocket: Send + Sync + 'static {
     fn send_frame(&self, data: Vec<u8>)
     -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
     fn close(&self, code: u16, reason: String) -> Pin<Box<dyn Future<Output = ()> + Send>>;
+    fn terminate(&self) -> Pin<Box<dyn Future<Output = ()> + Send>>;
 }
 
 pub struct GlobalLimits {
@@ -533,6 +534,18 @@ impl ServerMuxOptions {
             connect_timeout_ms: 10_000,
             global_limits: default_global_limits(),
         });
+        let default_credit = (256 * 1024u32).clamp(1, DEFAULT_STREAM_WINDOW_BYTES / 4);
+        let default_high = (256 * 1024usize).min(DEFAULT_STREAM_WINDOW_BYTES as usize);
+        let mut cfg = cfg;
+        if cfg.stream_window_bytes != DEFAULT_STREAM_WINDOW_BYTES {
+            let window = cfg.stream_window_bytes.clamp(4096, MAX_STREAM_WINDOW_BYTES);
+            if cfg.credit_batch_bytes == default_credit {
+                cfg.credit_batch_bytes = (256 * 1024u32).min(window / 4).max(1);
+            }
+            if cfg.stream_outbound_high_water_bytes == default_high {
+                cfg.stream_outbound_high_water_bytes = (256 * 1024usize).min(window as usize);
+            }
+        }
         let window = cfg.stream_window_bytes.clamp(4096, MAX_STREAM_WINDOW_BYTES);
         let frame_chunk = cfg.frame_chunk_bytes.clamp(1024, MAX_FRAME_PAYLOAD_BYTES);
         let credit = cfg.credit_batch_bytes.max(1).min(window);
@@ -581,6 +594,7 @@ struct StreamState {
     inbound_pending_bytes: usize,
     in_round_robin: bool,
     writer_tx: Option<mpsc::UnboundedSender<WriteCmd>>,
+    connect_abort: Option<tokio::task::AbortHandle>,
     read_abort: Option<tokio::task::AbortHandle>,
     write_abort: Option<tokio::task::AbortHandle>,
     capacity: Arc<Notify>,
@@ -686,6 +700,9 @@ impl MuxShared {
         stream.outbound_bytes = 0;
         stream.outbound.clear();
         self.release_bytes(inner, outbound);
+        if let Some(handle) = stream.connect_abort.take() {
+            handle.abort();
+        }
         if let Some(handle) = stream.read_abort.take() {
             handle.abort();
         }
@@ -763,7 +780,10 @@ impl MuxShared {
         let close_reason = reason.chars().take(120).collect::<String>();
         tokio::spawn(async move {
             let _guard = shared.send_lock.lock().await;
-            let _ = terminate;
+            if terminate {
+                (shared.socket.terminate()).await;
+                return;
+            }
             for frame in pending_control {
                 if shared.socket.send_frame(frame).await.is_err() {
                     break;
@@ -933,6 +953,7 @@ impl MuxShared {
                 inbound_pending_bytes: 0,
                 in_round_robin: false,
                 writer_tx: None,
+                connect_abort: None,
                 read_abort: None,
                 write_abort: None,
                 capacity: Arc::new(Notify::new()),
@@ -941,7 +962,7 @@ impl MuxShared {
         );
         drop(inner);
         let shared = self.clone();
-        tokio::spawn(async move {
+        let connect_task = tokio::spawn(async move {
             let result = shared
                 .policy
                 .resolve_and_connect(&host, port, shared.cfg.connect_timeout_ms)
@@ -983,6 +1004,19 @@ impl MuxShared {
                 }
             }
         });
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let store = inner
+            .streams
+            .get_mut(&stream_id)
+            .filter(|state| state.status == StreamStatus::Connecting)
+            .is_some();
+        if store {
+            if let Some(state) = inner.streams.get_mut(&stream_id) {
+                state.connect_abort = Some(connect_task.abort_handle());
+            }
+        } else {
+            connect_task.abort();
+        }
     }
 
     fn start_stream_tasks(
@@ -1438,6 +1472,11 @@ impl ServerMux {
             .shutdown(1000, "Browser tunnel disconnected.".to_string(), false);
     }
 
+    pub fn ws_closed(&self, code: u16, reason: String) {
+        let terminate = code == 1006;
+        self.shared.shutdown(code, reason, terminate);
+    }
+
     pub fn is_closed(&self) -> bool {
         self.shared
             .inner
@@ -1504,14 +1543,14 @@ mod tests {
     use std::sync::Mutex as StdMutex;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    struct MockSocket {
+    pub(super) struct MockSocket {
         frames: StdMutex<Vec<Vec<u8>>>,
         close: StdMutex<Option<(u16, String)>>,
         notify: Notify,
     }
 
     impl MockSocket {
-        fn new() -> Arc<Self> {
+        pub(super) fn new() -> Arc<Self> {
             Arc::new(Self {
                 frames: StdMutex::new(Vec::new()),
                 close: StdMutex::new(None),
@@ -1519,7 +1558,7 @@ mod tests {
             })
         }
 
-        async fn next_frame(&self) -> Frame {
+        pub(super) async fn next_frame(&self) -> Frame {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
             loop {
                 let notified = self.notify.notified();
@@ -1540,7 +1579,7 @@ mod tests {
             }
         }
 
-        async fn wait_close(&self) -> (u16, String) {
+        pub(super) async fn wait_close(&self) -> (u16, String) {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
             loop {
                 if let Some(close) = self.close.lock().unwrap().clone() {
@@ -1577,9 +1616,19 @@ mod tests {
             self.notify.notify_waiters();
             Box::pin(async {})
         }
+
+        fn terminate(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+            let mut slot = self.close.lock().unwrap();
+            if slot.is_none() {
+                *slot = Some((1006, "terminated".to_string()));
+            }
+            drop(slot);
+            self.notify.notify_waiters();
+            Box::pin(async {})
+        }
     }
 
-    fn test_policy() -> AttachmentPolicy {
+    pub(super) fn test_policy() -> AttachmentPolicy {
         make_policy(AttachmentPolicyOptions {
             allow_private_lan: Some(false),
             ..Default::default()
@@ -1619,7 +1668,7 @@ mod tests {
         port
     }
 
-    fn send(mux: &ServerMux, frame: Frame) {
+    pub(super) fn send(mux: &ServerMux, frame: Frame) {
         mux.handle_binary(&encode_frame(&frame).unwrap());
     }
 
@@ -1954,5 +2003,97 @@ mod tests {
         assert!(saw_goaway);
         let (close_code, _) = socket.wait_close().await;
         assert_eq!(close_code, 1002);
+    }
+}
+
+#[cfg(test)]
+mod extra_tests {
+    use super::*;
+
+    #[test]
+    fn from_window_rederives_defaults_for_small_windows() {
+        let cfg = ServerMuxOptions::from_window(
+            4096,
+            Some(ServerMuxOptions {
+                stream_window_bytes: 4096,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(cfg.stream_window_bytes, 4096);
+        assert_eq!(cfg.credit_batch_bytes, 1024);
+        assert_eq!(cfg.stream_outbound_high_water_bytes, 16 * 1024);
+        assert_eq!(cfg.stream_outbound_low_water_bytes, 16 * 1024);
+    }
+}
+
+#[cfg(test)]
+mod heartbeat_tests {
+    use super::tests::{MockSocket, send, test_policy};
+    use super::*;
+
+    #[tokio::test]
+    async fn heartbeat_pings_and_timeout_terminates() {
+        let socket = MockSocket::new();
+        let mux = ServerMux::new(
+            socket.clone(),
+            test_policy(),
+            ServerMuxOptions {
+                heartbeat_interval_ms: 10,
+                heartbeat_timeout_ms: 30,
+                ..Default::default()
+            },
+        );
+        let frame = tokio::time::timeout(Duration::from_secs(2), socket.next_frame())
+            .await
+            .expect("ping within deadline");
+        assert!(matches!(frame, Frame::Ping { .. }), "{frame:?}");
+        let (code, reason) = tokio::time::timeout(Duration::from_secs(2), socket.wait_close())
+            .await
+            .expect("heartbeat timeout closes");
+        assert_eq!(code, 1006);
+        assert_eq!(reason, "terminated");
+        let info = tokio::time::timeout(Duration::from_secs(2), mux.closed())
+            .await
+            .unwrap();
+        assert_eq!(info.code, 1001);
+        assert_eq!(info.reason, "heartbeat timeout");
+    }
+
+    #[tokio::test]
+    async fn reserved_local_port_is_policy_denied() {
+        use crate::browser_egress::{AttachmentPolicyOptions, make_policy};
+        use std::collections::HashSet;
+        let socket = MockSocket::new();
+        let policy = make_policy(AttachmentPolicyOptions {
+            reserved_local_ports: Some(Arc::new(|| HashSet::from([4242u16]))),
+            ..Default::default()
+        });
+        let mux = ServerMux::new(
+            socket.clone(),
+            policy,
+            ServerMuxOptions {
+                heartbeat_interval_ms: 0,
+                ..Default::default()
+            },
+        );
+        send(
+            &mux,
+            Frame::Open {
+                stream_id: 1,
+                host: "127.0.0.1".into(),
+                port: 4242,
+                initial_window: 4096,
+            },
+        );
+        match socket.next_frame().await {
+            Frame::Reset { code, reason, .. } => {
+                assert_eq!(code, RESET_POLICY_DENIED);
+                assert_eq!(
+                    reason,
+                    "Target blocked by egress policy: protected local port."
+                );
+            }
+            other => panic!("expected policy RESET, got {other:?}"),
+        }
     }
 }

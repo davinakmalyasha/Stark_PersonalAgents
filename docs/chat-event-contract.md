@@ -1507,12 +1507,21 @@ StreamMux server (stream-wire frame codec, per-stream credit
 windows, round-robin DATA with control priority, 128 streams/32
 pending connects/8 MiB per attachment caps, heartbeat, reset/
 half-close, policy-checked TCP targets). Attachments grant the session's browser/skill permission rules
-on attach, revoke them when the attachment closes (keeping the
-grant across replacements), and store/reconcile stale grant-owner
-records in plugin KV. Divergences: the upstream desktop tool
-command/request state machine is not ported (command reports no
-pending request; state/result stored per attachment), so browser
-tool automation remains Stark's native `browser_act` path.
+on attach (serialized with closes, 10s timeout), revoke them when
+the attachment closes, keep the grant across replacements, and
+store/reconcile stale grant-owner records in plugin KV; attach
+waits for startup reconciliation. Session delete/move close the
+attachment and revoke its grant. The server's bound HTTP port is
+registered as a reserved local port. Divergences: the upstream
+desktop tool command/request state machine is not ported (command
+reports no pending request; state stored per attachment), RPC input
+schema errors are surfaced as unavailable errors from manual
+validation, StreamMux lacks bufferedAmount/WS-ping slow-peer
+pausing (writer awaits each frame), ticket bindings use the
+harness root as the single location, and subagent-prompt
+permission revoke plus the upstream stale-hosts cache are not
+ported. Browser tool automation
+remains Stark's native `browser_act` path.
 
 ## Voice routes (canonical)
 

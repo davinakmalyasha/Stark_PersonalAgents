@@ -100,58 +100,60 @@ const METADATA_HOSTS: &[&str] = &[
 ];
 
 pub struct PinStore {
-    public_pins: Mutex<HashSet<String>>,
-    local_pins: Mutex<HashMap<String, PinnableClass>>,
+    inner: Mutex<PinInner>,
     pub max_public_pins: usize,
     pub max_local_pins: usize,
+}
+
+struct PinInner {
+    public_pins: HashSet<String>,
+    local_pins: HashMap<String, PinnableClass>,
 }
 
 impl PinStore {
     pub fn new(max_public_pins: usize, max_local_pins: usize) -> Self {
         Self {
-            public_pins: Mutex::new(HashSet::new()),
-            local_pins: Mutex::new(HashMap::new()),
+            inner: Mutex::new(PinInner {
+                public_pins: HashSet::new(),
+                local_pins: HashMap::new(),
+            }),
             max_public_pins,
             max_local_pins,
         }
     }
 
-    fn lookup(&self, normalized: &str) -> Option<PinnableClass> {
-        if self
-            .public_pins
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .contains(normalized)
-        {
-            return Some(PinnableClass::Public);
+    fn enforce(&self, normalized: &str, class: PinnableClass) -> Result<(), EgressDeniedError> {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let pinned = if inner.public_pins.contains(normalized) {
+            Some(PinnableClass::Public)
+        } else {
+            inner.local_pins.get(normalized).copied()
+        };
+        if let Some(existing) = pinned {
+            if existing != class {
+                return Err(EgressDeniedError(
+                    "Target blocked by egress policy: DNS address class changed.".to_string(),
+                ));
+            }
+            return Ok(());
         }
-        self.local_pins
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(normalized)
-            .copied()
-    }
-
-    fn pin(&self, normalized: &str, class: PinnableClass) -> Result<(), EgressDeniedError> {
         match class {
             PinnableClass::Public => {
-                let mut pins = self.public_pins.lock().unwrap_or_else(|p| p.into_inner());
-                if pins.len() >= self.max_public_pins {
+                if inner.public_pins.len() >= self.max_public_pins {
                     return Err(EgressDeniedError(
                         "Target blocked by egress policy: DNS pin capacity exceeded.".to_string(),
                     ));
                 }
-                pins.insert(normalized.to_string());
+                inner.public_pins.insert(normalized.to_string());
             }
             other => {
-                let mut pins = self.local_pins.lock().unwrap_or_else(|p| p.into_inner());
-                if pins.len() >= self.max_local_pins {
+                if inner.local_pins.len() >= self.max_local_pins {
                     return Err(EgressDeniedError(
                         "Target blocked by egress policy: local DNS pin capacity exceeded."
                             .to_string(),
                     ));
                 }
-                pins.insert(normalized.to_string(), other);
+                inner.local_pins.insert(normalized.to_string(), other);
             }
         }
         Ok(())
@@ -481,15 +483,7 @@ impl AttachmentPolicy {
             EgressError::denied("Target blocked by egress policy: unclassified target.")
         })?;
         if literal.is_none() && !is_loopback_host_name(&normalized) {
-            match self.inner.pin_store.lookup(&normalized) {
-                None => self.inner.pin_store.pin(&normalized, uniform_class)?,
-                Some(pinned) if pinned != uniform_class => {
-                    return Err(EgressError::denied(
-                        "Target blocked by egress policy: DNS address class changed.",
-                    ));
-                }
-                _ => {}
-            }
+            self.inner.pin_store.enforce(&normalized, uniform_class)?;
         }
         Ok(resolved)
     }
@@ -1091,5 +1085,55 @@ mod tests {
             refused.message,
             "Target blocked by egress policy: loopback target is not authorized."
         );
+    }
+}
+
+#[cfg(test)]
+mod extra_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pin_capacity_separates_public_and_local_and_is_consistent() {
+        let pin_store = Arc::new(PinStore::new(1, 1));
+        let resolver = fixed_resolver_for_extra(vec![
+            ("a.test", "8.8.8.8", 4),
+            ("b.test", "8.8.8.8", 4),
+            ("c.local", "127.0.0.1", 4),
+            ("d.local", "127.0.0.1", 4),
+        ]);
+        let policy = make_policy(AttachmentPolicyOptions {
+            resolver: Some(resolver),
+            pin_store: Some(pin_store.clone()),
+            ..Default::default()
+        });
+        policy.grant("c.local", 8080, &[]).unwrap();
+        policy.grant("d.local", 8080, &[]).unwrap();
+        policy.resolve_target("a.test", 443).await.unwrap();
+        let public_full = policy.resolve_target("b.test", 443).await.unwrap_err();
+        assert!(public_full.message.contains("DNS pin capacity exceeded"));
+        policy.resolve_target("c.local", 8080).await.unwrap();
+        let local_full = policy.resolve_target("d.local", 8080).await.unwrap_err();
+        assert!(
+            local_full
+                .message
+                .contains("local DNS pin capacity exceeded")
+        );
+        // Existing pins still resolve consistently.
+        policy.resolve_target("a.test", 443).await.unwrap();
+        policy.resolve_target("c.local", 8080).await.unwrap();
+    }
+
+    fn fixed_resolver_for_extra(entries: Vec<(&'static str, &'static str, u8)>) -> Resolver {
+        Arc::new(move |host: String| {
+            let results: Vec<ResolvedAddress> = entries
+                .iter()
+                .filter(|(name, _, _)| *name == host)
+                .map(|(_, address, family)| ResolvedAddress {
+                    address: (*address).to_string(),
+                    family: *family,
+                })
+                .collect();
+            Box::pin(async move { Ok(results) }) as ResolverFuture
+        })
     }
 }

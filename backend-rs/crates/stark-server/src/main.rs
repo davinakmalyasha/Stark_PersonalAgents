@@ -1909,6 +1909,7 @@ async fn main() -> anyhow::Result<()> {
     let port = std::env::var("STARK_PORT").unwrap_or_else(|_| "8124".to_string());
     let address = format!("{host}:{port}");
     let listener = tokio::net::TcpListener::bind(&address).await?;
+    browser_tunnel::gateway().add_reserved_local_port(listener.local_addr()?.port());
     background.push(tokio::spawn(schedule_loop(
         scheduler_state,
         shutdown.clone(),
@@ -8016,6 +8017,7 @@ async fn session_remove_handler(
         // Upstream settles pending interactions on session delete.
         state.permissions.reject_session(id).await;
         state.forms.cancel_session(id).await;
+        browser_runtime::close_session(id).await;
         let _ = state.store.delete_chat(id).await;
         let _ = state.store.release_blob_refs_session(id).await;
         let _ = state.store.remove_session_search(id).await;
@@ -10959,8 +10961,10 @@ async fn session_move_handler(
     if outcome.is_error {
         return bad_request(outcome.content).into_response();
     }
-    // Upstream settles the source location's forms on move.
+    // Upstream settles the source location's forms on move and
+    // revokes any browser attachment attached there.
     state.forms.cancel_session(&session_id).await;
+    browser_runtime::close_session(&session_id).await;
     // DIVERGES FROM vendor/opencode (packages/core/src/session/move.ts):
     // upstream resolves the destination project and computes
     // subpath relative to it, hands active executions an inbox move
@@ -23620,9 +23624,12 @@ mod tests {
             }
         }
 
+        let previous_experimental = stark_config::flags::global_experimental();
+        let mut experimental = previous_experimental.clone();
+        experimental.insert("browser_stream_tunnel".to_string(), true);
+        stark_config::flags::set_global_experimental(experimental);
         let dir = tempfile::tempdir().unwrap();
         let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
-        let _ = browser_runtime::register(state.clone());
         let chat = state
             .store
             .create_chat(
@@ -23634,6 +23641,76 @@ mod tests {
             .await
             .unwrap();
         let session = chat["id"].as_str().unwrap().to_string();
+        // Stale grant owned by a dead process on this location is
+        // reconciled before any attach is granted.
+        let stale_chat = state
+            .store
+            .create_chat(
+                "ws-harness",
+                &state.harness_root.to_string_lossy(),
+                "Stale",
+                "mock",
+            )
+            .await
+            .unwrap();
+        let stale_id = stale_chat["id"].as_str().unwrap().to_string();
+        state
+            .store
+            .set_chat_permissions(
+                &stale_id,
+                &json!([
+                    {"action": "browser", "resource": "*", "effect": "allow"},
+                    {"action": "bash", "resource": "*", "effect": "deny"}
+                ]),
+            )
+            .await
+            .unwrap();
+        let hostname = std::env::var("COMPUTERNAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .unwrap_or_else(|_| "localhost".to_string());
+        let directory = state.harness_root.to_string_lossy().to_string();
+        state
+            .store
+            .plugin_kv_set(
+                "opencode.browser",
+                &format!("grant:{stale_id}"),
+                &json!({
+                    "host": hostname,
+                    "pid": 999_999,
+                    "location": {"directory": directory},
+                }),
+            )
+            .await
+            .unwrap();
+        let _ = browser_runtime::register(state.clone());
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let rules = state.store.get_chat(&stale_id).await.unwrap().unwrap()["permissions"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            let stale_key = state
+                .store
+                .plugin_kv_get("opencode.browser", &format!("grant:{stale_id}"))
+                .await
+                .unwrap();
+            if stale_key.is_none()
+                && !rules
+                    .iter()
+                    .any(|rule| rule["action"] == "browser" && rule["resource"] == "*")
+            {
+                assert_eq!(
+                    rules,
+                    vec![json!({"action": "bash", "resource": "*", "effect": "deny"})]
+                );
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "stale grant was not reconciled"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
 
         // Random TCP echo target for both StreamMux and legacy tunnel RPCs.
         let echo_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -23668,6 +23745,7 @@ mod tests {
             .with_state(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        browser_tunnel::gateway().add_reserved_local_port(port);
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
@@ -23990,8 +24068,65 @@ mod tests {
         assert!(permissions.iter().any(|rule| {
             rule["action"] == "browser" && rule["resource"] == "*" && rule["effect"] == "allow"
         }));
+        // The server's own bound port is reserved for egress policy.
+        let reserved = stark_core::plugins::rpc_call(
+            "experimental.browser",
+            "tunnel.open",
+            Some(json!({
+                "sessionID": session,
+                "connectionID": "conn-4",
+                "target": {"host": "127.0.0.1", "port": port},
+            })),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            reserved.message.contains("protected local port"),
+            "{}",
+            reserved.message
+        );
         second_task.abort();
         let _ = second_task.await;
+        // Explicit session close (delete/move hook) closes the attachment.
+        let close_attach = {
+            let session = session.clone();
+            tokio::spawn(async move {
+                stark_core::plugins::rpc_call(
+                    "experimental.browser",
+                    "attach",
+                    Some(json!({
+                        "sessionID": session,
+                        "connectionID": "conn-5",
+                        "version": 4,
+                    })),
+                )
+                .await
+            })
+        };
+        let _ = wait_ticket(&session, "conn-5").await;
+        browser_runtime::close_session(&session).await;
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(5), close_attach)
+            .await
+            .expect("close_session closes attach")
+            .unwrap()
+            .expect("attach outcome");
+        assert_eq!(closed, Value::String("closed".to_string()));
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let rules = state.store.get_chat(&session).await.unwrap().unwrap()["permissions"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            if !rules
+                .iter()
+                .any(|rule| rule["action"] == "browser" && rule["resource"] == "*")
+            {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        stark_config::flags::set_global_experimental(previous_experimental);
     }
 
     #[tokio::test]

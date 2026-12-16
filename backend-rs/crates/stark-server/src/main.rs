@@ -18722,9 +18722,12 @@ async fn browser_tunnel_handler(
                 .map(|value| decode_uri_component(&value))
         })
         .unwrap_or_else(|| aliases::query_directory(&state, &query));
+    let workspace_id = tunnel_query_param(raw_query.as_deref(), "location[workspaceID]")
+        .filter(|value| !value.is_empty())
+        .or_else(|| header("x-opencode-workspace-id").filter(|value| !value.is_empty()));
     let Some(binding) = browser_tunnel::gateway().consume_ticket(browser_tunnel::ConsumeInput {
         ticket,
-        directory: directory.clone(),
+        location: browser_tunnel::LocationRef::new(directory.clone(), workspace_id),
         session_id,
         connection_id,
         protocol: browser_tunnel::BROWSER_TUNNEL_PROTOCOL_VERSION,
@@ -23527,7 +23530,10 @@ mod tests {
         let upgraded_clone = upgraded.clone();
         let issued = browser_tunnel::gateway()
             .issue_ticket(browser_tunnel::TicketBinding {
-                directory: dir.path().to_string_lossy().to_string(),
+                location: browser_tunnel::LocationRef::new(
+                    dir.path().to_string_lossy().to_string(),
+                    None,
+                ),
                 session_id: "ses_tunnel".to_string(),
                 connection_id: "conn-9".to_string(),
                 generation: 1,

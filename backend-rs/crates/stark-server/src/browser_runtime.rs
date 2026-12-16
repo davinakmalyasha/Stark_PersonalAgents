@@ -150,6 +150,7 @@ struct Attachment {
     session_id: String,
     connection_id: String,
     attempt: u64,
+    location: browser_tunnel::LocationRef,
     stream_enabled: bool,
     policy: AttachmentPolicy,
     disposed: AtomicBool,
@@ -750,6 +751,7 @@ impl BrowserRuntime {
         self: &Arc<Self>,
         session_id: &str,
         connection_id: &str,
+        location: browser_tunnel::LocationRef,
         stream_enabled: bool,
         policy: AttachmentPolicy,
     ) -> (u64, watch::Receiver<Option<AttachmentOutcome>>) {
@@ -760,6 +762,7 @@ impl BrowserRuntime {
             session_id: session_id.to_string(),
             connection_id: connection_id.to_string(),
             attempt,
+            location,
             stream_enabled,
             policy,
             disposed: AtomicBool::new(false),
@@ -863,10 +866,21 @@ impl BrowserRuntime {
                 return Err(unavailable("Browser is unavailable."));
             }
         }
-        match self.store.get_chat(&session_id).await {
-            Ok(Some(_)) => {}
+        let chat = match self.store.get_chat(&session_id).await {
+            Ok(Some(chat)) => chat,
             _ => return Err(unavailable("Session not found.")),
-        }
+        };
+        // Sessions carry their location directory; tickets bind to the
+        // attachment's location rather than one process-global directory.
+        let session_directory = chat
+            .get("workspacePath")
+            .or_else(|| chat.get("workspace_path"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.directory.clone());
+        let location = browser_tunnel::LocationRef::new(session_directory, None);
         let stream_enabled = stark_config::flags::enabled("browser_stream_tunnel");
         let gateway = self.gateway.clone();
         let policy = make_policy(AttachmentPolicyOptions {
@@ -875,7 +889,13 @@ impl BrowserRuntime {
             ..AttachmentPolicyOptions::default()
         });
         let (attempt, mut closed_rx) = self
-            .attach_start(&session_id, &connection_id, stream_enabled, policy)
+            .attach_start(
+                &session_id,
+                &connection_id,
+                location,
+                stream_enabled,
+                policy,
+            )
             .await;
         let mut guard = AttachGuard {
             runtime: self.clone(),
@@ -1066,6 +1086,16 @@ impl BrowserRuntime {
         }
     }
 
+    async fn attached_connection(&self, session_id: &str) -> Option<String> {
+        let machine = self.machine.lock().await;
+        match machine.sessions().get(session_id) {
+            Some(crate::browser_machine::SessionState::Attached { connection_id, .. }) => {
+                Some(connection_id.clone())
+            }
+            _ => None,
+        }
+    }
+
     async fn has_session_entry(&self, session_id: &str) -> bool {
         self.machine
             .lock()
@@ -1134,6 +1164,44 @@ impl Drop for RequestCleanup {
                     .await;
             });
         }
+    }
+}
+
+struct ServerBrowserDesktopBridge;
+
+impl stark_tools::BrowserDesktopBridge for ServerBrowserDesktopBridge {
+    fn attached<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+        Box::pin(async move {
+            let Some(runtime) = RUNTIME.get() else {
+                return false;
+            };
+            runtime.attached_connection(session_id).await.is_some()
+        })
+    }
+
+    fn request<'a>(
+        &'a self,
+        session_id: &'a str,
+        command: Value,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, stark_tools::BrowserDesktopError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let Some(runtime) = RUNTIME.get() else {
+                return Err(stark_tools::BrowserDesktopError::not_attached());
+            };
+            let Some(connection_id) = runtime.attached_connection(session_id).await else {
+                return Err(stark_tools::BrowserDesktopError::not_attached());
+            };
+            runtime
+                .request(session_id, &connection_id, command)
+                .await
+                .map_err(|error| {
+                    stark_tools::BrowserDesktopError::failed(error.message, error.code)
+                })
+        })
     }
 }
 
@@ -1347,6 +1415,7 @@ pub(crate) fn register(state: crate::ServerState) -> Arc<BrowserRuntime> {
         reconcile_rx,
     });
     let _ = RUNTIME.set(runtime.clone());
+    stark_tools::set_browser_desktop_bridge(Some(Arc::new(ServerBrowserDesktopBridge)));
     {
         let reconcile = runtime.clone();
         tokio::spawn(async move {
@@ -1417,7 +1486,7 @@ pub(crate) fn register(state: crate::ServerState) -> Arc<BrowserRuntime> {
                     let gateway = runtime.gateway.clone();
                     let issued = gateway
                         .issue_ticket(browser_tunnel::TicketBinding {
-                            directory: runtime.directory.clone(),
+                            location: attachment.location.clone(),
                             session_id: attachment.session_id.clone(),
                             connection_id: attachment.connection_id.clone(),
                             generation: attachment.attempt as i64,
@@ -1948,8 +2017,9 @@ mod command_request_tests {
             pin_store: Some(runtime.pin_store.clone()),
             ..AttachmentPolicyOptions::default()
         });
+        let location = browser_tunnel::LocationRef::new(runtime.directory.clone(), None);
         let (attempt, _closed_rx) = runtime
-            .attach_start(session_id, connection_id, false, policy)
+            .attach_start(session_id, connection_id, location, false, policy)
             .await;
         for _ in 0..500 {
             if is_attached_connection(&*runtime.machine.lock().await, session_id, connection_id) {

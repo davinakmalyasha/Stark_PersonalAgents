@@ -37,10 +37,28 @@ pub const CLOSE_ATTACHMENT_REPLACED: u16 = 4002;
 pub type BrowserUpgradeFn =
     Arc<dyn Fn(WebSocket) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
+/// Location reference carried by ticket bindings (upstream
+/// `Location.Ref`: canonical directory plus optional workspace id).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocationRef {
+    pub directory: String,
+    pub workspace_id: Option<String>,
+}
+
+impl LocationRef {
+    pub fn new(directory: impl Into<String>, workspace_id: Option<String>) -> Self {
+        let workspace_id = workspace_id.filter(|value| !value.is_empty());
+        Self {
+            directory: normalize_directory(&directory.into()),
+            workspace_id,
+        }
+    }
+}
+
 /// One minted ticket's binding: the attachment identity plus the
 /// upgrade callback that takes over the socket.
 pub struct TicketBinding {
-    pub directory: String,
+    pub location: LocationRef,
     pub session_id: String,
     pub connection_id: String,
     pub generation: i64,
@@ -56,9 +74,10 @@ pub struct IssuedTicket {
     pub path: String,
 }
 
+#[derive(Clone)]
 pub struct ConsumeInput {
     pub ticket: String,
-    pub directory: String,
+    pub location: LocationRef,
     pub session_id: String,
     pub connection_id: String,
     pub protocol: i64,
@@ -159,7 +178,10 @@ impl BrowserTunnelGateway {
 
     pub fn issue_ticket(&self, binding: TicketBinding) -> Result<IssuedTicket, String> {
         let mut binding = binding;
-        binding.directory = normalize_directory(&binding.directory);
+        binding.location = LocationRef::new(
+            binding.location.directory.clone(),
+            binding.location.workspace_id.clone(),
+        );
         let now = now_ms();
         let mut inner = self
             .inner
@@ -215,10 +237,14 @@ impl BrowserTunnelGateway {
             return None;
         }
         let binding = entry.binding.clone();
+        let input_location = LocationRef::new(
+            input.location.directory.clone(),
+            input.location.workspace_id.clone(),
+        );
         if binding.session_id != input.session_id
             || binding.connection_id != input.connection_id
             || binding.protocol != input.protocol
-            || binding.directory != normalize_directory(&input.directory)
+            || binding.location != input_location
         {
             return None;
         }
@@ -278,9 +304,13 @@ pub fn gateway() -> &'static Arc<BrowserTunnelGateway> {
 mod tests {
     use super::*;
 
+    fn location() -> LocationRef {
+        LocationRef::new("/tmp/ws", None)
+    }
+
     fn binding(session: &str, generation: i64) -> TicketBinding {
         TicketBinding {
-            directory: "/tmp/ws".to_string(),
+            location: location(),
             session_id: session.to_string(),
             connection_id: "conn-1".to_string(),
             generation,
@@ -292,7 +322,7 @@ mod tests {
     fn consume_input(ticket: &str, session: &str) -> ConsumeInput {
         ConsumeInput {
             ticket: ticket.to_string(),
-            directory: "/tmp/ws".to_string(),
+            location: location(),
             session_id: session.to_string(),
             connection_id: "conn-1".to_string(),
             protocol: BROWSER_TUNNEL_PROTOCOL_VERSION,
@@ -327,14 +357,26 @@ mod tests {
                 .is_none()
         );
         let mut wrong_dir = consume_input(&issued.ticket, "ses_1");
-        wrong_dir.directory = "/elsewhere".to_string();
+        wrong_dir.location.directory = "/elsewhere".to_string();
         assert!(gateway.consume_ticket(wrong_dir).is_none());
+        // Workspace-scoped location mismatch is not burned either.
+        let mut wrong_workspace = consume_input(&issued.ticket, "ses_1");
+        wrong_workspace.location.workspace_id = Some("wrk_other".to_string());
+        assert!(gateway.consume_ticket(wrong_workspace).is_none());
         // Untouched by mismatches: the rightful consume still works.
         assert!(
             gateway
                 .consume_ticket(consume_input(&issued.ticket, "ses_1"))
                 .is_some()
         );
+        // A workspace-scoped binding only matches the same workspace id.
+        let mut scoped = binding("ses_ws", 1);
+        scoped.location = LocationRef::new("/tmp/ws", Some("wrk_abc".to_string()));
+        let issued = gateway.issue_ticket(scoped).unwrap();
+        let mut wrong = consume_input(&issued.ticket, "ses_ws");
+        assert!(gateway.consume_ticket(wrong.clone()).is_none());
+        wrong.location.workspace_id = Some("wrk_abc".to_string());
+        assert!(gateway.consume_ticket(wrong).is_some());
     }
 
     #[test]

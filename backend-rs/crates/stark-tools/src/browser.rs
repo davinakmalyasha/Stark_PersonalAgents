@@ -1,7 +1,11 @@
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use serde_json::Value;
+use base64::Engine as _;
+use serde_json::{Value, json};
 use tokio::process::Command;
 
 use crate::truncate::{MAX_TOOL_BYTES, spill_full_output, truncate_with_spill};
@@ -9,6 +13,599 @@ use crate::{ToolContext, ToolErrorClass, ToolOutcome};
 
 const MAX_SNAPSHOT_CHARS: usize = MAX_TOOL_BYTES;
 const DEFAULT_WAIT_MS: u64 = 5_000;
+
+/// Failure from the attached desktop-browser request path (`experimental.browser`
+/// command/result). `not_attached` means no live desktop attachment for the
+/// session, so `browser_act` falls back to the native CLI browser.
+#[derive(Debug, Clone)]
+pub struct BrowserDesktopError {
+    pub not_attached: bool,
+    pub message: String,
+    pub code: Option<String>,
+}
+
+impl BrowserDesktopError {
+    pub fn not_attached() -> Self {
+        Self {
+            not_attached: true,
+            message: "No desktop browser is attached to this session.".to_string(),
+            code: None,
+        }
+    }
+
+    pub fn failed(message: impl Into<String>, code: Option<String>) -> Self {
+        Self {
+            not_attached: false,
+            message: message.into(),
+            code,
+        }
+    }
+}
+
+/// Bridge from the `browser_act` tool to the server's attached desktop
+/// browser request state machine (`experimental.browser` RPC). Implemented by
+/// the server; tests may inject one on [`ToolContext`].
+pub trait BrowserDesktopBridge: Send + Sync {
+    /// Whether the session currently has an attached desktop connection.
+    fn attached<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>>;
+
+    /// Issues one `Browser.Command` on the attached desktop and settles with
+    /// the `Browser.Result` JSON (`{ value, files }`).
+    fn request<'a>(
+        &'a self,
+        session_id: &'a str,
+        command: Value,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, BrowserDesktopError>> + Send + 'a>>;
+}
+
+fn global_bridge_slot() -> &'static Mutex<Option<Arc<dyn BrowserDesktopBridge>>> {
+    static SLOT: OnceLock<Mutex<Option<Arc<dyn BrowserDesktopBridge>>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+pub fn set_browser_desktop_bridge(bridge: Option<Arc<dyn BrowserDesktopBridge>>) {
+    *global_bridge_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = bridge;
+}
+
+fn desktop_bridge(ctx: &ToolContext) -> Option<Arc<dyn BrowserDesktopBridge>> {
+    if let Some(bridge) = &ctx.browser_desktop {
+        return Some(bridge.clone());
+    }
+    global_bridge_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+fn desktop_error_outcome(error: BrowserDesktopError) -> ToolOutcome {
+    let class = match error.code.as_deref() {
+        Some("timeout") => ToolErrorClass::Timeout,
+        Some("disconnected") => ToolErrorClass::Transport,
+        _ => ToolErrorClass::Tool,
+    };
+    ToolOutcome::err_class(class, error.message)
+}
+
+#[allow(clippy::result_large_err)]
+async fn desktop_request(
+    bridge: &Arc<dyn BrowserDesktopBridge>,
+    ctx: &ToolContext,
+    command: Value,
+) -> Result<Value, ToolOutcome> {
+    match bridge.request(&ctx.chat_id, command).await {
+        Ok(result) => Ok(result.get("value").cloned().unwrap_or(Value::Null)),
+        Err(error) => Err(desktop_error_outcome(error)),
+    }
+}
+
+#[allow(clippy::result_large_err)]
+async fn desktop_request_full(
+    bridge: &Arc<dyn BrowserDesktopBridge>,
+    ctx: &ToolContext,
+    command: Value,
+) -> Result<Value, ToolOutcome> {
+    bridge
+        .request(&ctx.chat_id, command)
+        .await
+        .map_err(desktop_error_outcome)
+}
+
+#[allow(clippy::result_large_err)]
+async fn desktop_tab_id(
+    bridge: &Arc<dyn BrowserDesktopBridge>,
+    ctx: &ToolContext,
+) -> Result<String, ToolOutcome> {
+    let state = desktop_request(bridge, ctx, json!({"type": "tabs.list"})).await?;
+    if let Some(focused) = state
+        .get("focusedTabID")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+    {
+        return Ok(focused.to_string());
+    }
+    if let Some(id) = state
+        .get("tabs")
+        .and_then(Value::as_array)
+        .and_then(|tabs| tabs.first())
+        .and_then(|tab| tab.get("id"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+    {
+        return Ok(id.to_string());
+    }
+    let opened = desktop_request(bridge, ctx, json!({"type": "tabs.open"})).await?;
+    opened
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| {
+            ToolOutcome::err_class(
+                ToolErrorClass::Tool,
+                "Desktop browser did not return a tab ID.",
+            )
+        })
+}
+
+fn is_ref_selector(selector: &str) -> bool {
+    let trimmed = selector.trim().strip_prefix('@').unwrap_or(selector.trim());
+    let mut chars = trimmed.chars();
+    if chars.next() != Some('e') {
+        return false;
+    }
+    let rest: String = chars.collect();
+    !rest.is_empty() && !rest.starts_with('0') && rest.chars().all(|ch| ch.is_ascii_digit())
+}
+
+fn selector_literal(selector: &str) -> String {
+    serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+#[allow(clippy::result_large_err)]
+async fn desktop_evaluate(
+    bridge: &Arc<dyn BrowserDesktopBridge>,
+    ctx: &ToolContext,
+    tab_id: &str,
+    selector: Option<&str>,
+    ref_script: impl Fn(&str) -> String,
+    page_script: impl Fn(&str) -> String,
+) -> Result<Value, ToolOutcome> {
+    if let Some(selector) = selector.filter(|selector| is_ref_selector(selector)) {
+        desktop_request(
+            bridge,
+            ctx,
+            json!({
+                "type": "evaluate",
+                "tabID": tab_id,
+                "ref": selector,
+                "script": ref_script(selector),
+            }),
+        )
+        .await
+    } else {
+        let script = page_script(selector.unwrap_or(""));
+        desktop_request(
+            bridge,
+            ctx,
+            json!({
+                "type": "evaluate",
+                "tabID": tab_id,
+                "script": script,
+            }),
+        )
+        .await
+    }
+}
+
+async fn desktop_action(
+    ctx: &ToolContext,
+    bridge: &Arc<dyn BrowserDesktopBridge>,
+    action: &str,
+    args: &Value,
+) -> Option<ToolOutcome> {
+    match action {
+        "navigate" => Some(desktop_navigate(ctx, bridge, args).await),
+        "click" => Some(desktop_click(ctx, bridge, args).await),
+        "fill" => Some(desktop_fill(ctx, bridge, args).await),
+        "type" => Some(desktop_type(ctx, bridge, args).await),
+        "press" => Some(desktop_press(ctx, bridge, args).await),
+        "extract" => desktop_extract(ctx, bridge, args).await,
+        "screenshot" => Some(desktop_screenshot(ctx, bridge, args).await),
+        "close" => Some(desktop_close(ctx, bridge).await),
+        _ => None,
+    }
+}
+
+async fn desktop_navigate(
+    ctx: &ToolContext,
+    bridge: &Arc<dyn BrowserDesktopBridge>,
+    args: &Value,
+) -> ToolOutcome {
+    let raw_url = required(args, "url");
+    if raw_url.trim().is_empty() {
+        return ToolOutcome::err("Error: browser_act navigate requires url");
+    }
+    let url = if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
+        raw_url.to_string()
+    } else {
+        format!("https://{raw_url}")
+    };
+    if let Err(error) = crate::ds_web::validate_public_url(&url).await {
+        return ToolOutcome::err(format!("Error: {error}"));
+    }
+    let tab = match desktop_request(bridge, ctx, json!({"type": "tabs.open", "url": url})).await {
+        Ok(value) => value,
+        Err(outcome) => return outcome,
+    };
+    let Some(tab_id) = tab.get("id").and_then(Value::as_str) else {
+        return ToolOutcome::err_class(
+            ToolErrorClass::Tool,
+            "Desktop browser did not return a tab ID.",
+        );
+    };
+    let snapshot = match desktop_request(
+        bridge,
+        ctx,
+        json!({
+            "type": "snapshot",
+            "tabID": tab_id,
+            "interactive": true,
+            "maxChars": MAX_SNAPSHOT_CHARS,
+        }),
+    )
+    .await
+    {
+        Ok(value) => value,
+        Err(outcome) => return outcome,
+    };
+    let title = snapshot
+        .get("tab")
+        .and_then(|tab| tab.get("title"))
+        .or_else(|| tab.get("title"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let content: String = snapshot
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .chars()
+        .take(MAX_SNAPSHOT_CHARS)
+        .collect();
+    ToolOutcome::ok(format!(
+        "[BROWSER] {url}\nTitle: {title}\n\nAccessibility Tree:\n{content}"
+    ))
+}
+
+async fn desktop_click(
+    ctx: &ToolContext,
+    bridge: &Arc<dyn BrowserDesktopBridge>,
+    args: &Value,
+) -> ToolOutcome {
+    let selector = required(args, "selector");
+    let tab_id = match desktop_tab_id(bridge, ctx).await {
+        Ok(id) => id,
+        Err(outcome) => return outcome,
+    };
+    let result = if is_ref_selector(selector) {
+        desktop_request(
+            bridge,
+            ctx,
+            json!({"type": "click", "tabID": tab_id, "ref": selector}),
+        )
+        .await
+    } else {
+        let literal = selector_literal(selector);
+        desktop_request(
+            bridge,
+            ctx,
+            json!({
+                "type": "evaluate",
+                "tabID": tab_id,
+                "script": format!(
+                    "(() => {{ const el = document.querySelector({literal}); if (!el) return false; el.click(); return true; }})()"
+                ),
+            }),
+        )
+        .await
+    };
+    match result {
+        Ok(Value::Bool(false)) => ToolOutcome::err_class(
+            ToolErrorClass::Tool,
+            format!("No element matches selector {selector}."),
+        ),
+        Ok(_) => ToolOutcome::ok(format!("Clicked {selector}")),
+        Err(outcome) => outcome,
+    }
+}
+
+async fn desktop_fill(
+    ctx: &ToolContext,
+    bridge: &Arc<dyn BrowserDesktopBridge>,
+    args: &Value,
+) -> ToolOutcome {
+    let selector = required(args, "selector");
+    let text = required(args, "text");
+    let tab_id = match desktop_tab_id(bridge, ctx).await {
+        Ok(id) => id,
+        Err(outcome) => return outcome,
+    };
+    let result = if is_ref_selector(selector) {
+        desktop_request(
+            bridge,
+            ctx,
+            json!({"type": "fill", "tabID": tab_id, "ref": selector, "text": text}),
+        )
+        .await
+    } else {
+        let literal = selector_literal(selector);
+        let text_literal = selector_literal(text);
+        desktop_request(
+            bridge,
+            ctx,
+            json!({
+                "type": "evaluate",
+                "tabID": tab_id,
+                "script": format!(
+                    "(() => {{ const el = document.querySelector({literal}); if (!el) return false; el.focus(); el.value = {text_literal}; el.dispatchEvent(new Event(\"input\", {{bubbles: true}})); el.dispatchEvent(new Event(\"change\", {{bubbles: true}})); return true; }})()"
+                ),
+            }),
+        )
+        .await
+    };
+    match result {
+        Ok(Value::Bool(false)) => ToolOutcome::err_class(
+            ToolErrorClass::Tool,
+            format!("No element matches selector {selector}."),
+        ),
+        Ok(_) => ToolOutcome::ok(format!("Filled {selector}")),
+        Err(outcome) => outcome,
+    }
+}
+
+async fn desktop_type(
+    ctx: &ToolContext,
+    bridge: &Arc<dyn BrowserDesktopBridge>,
+    args: &Value,
+) -> ToolOutcome {
+    let selector = required(args, "selector");
+    let text = required(args, "text");
+    let tab_id = match desktop_tab_id(bridge, ctx).await {
+        Ok(id) => id,
+        Err(outcome) => return outcome,
+    };
+    let text_literal = selector_literal(text);
+    let result = desktop_evaluate(
+        bridge,
+        ctx,
+        &tab_id,
+        if selector.trim().is_empty() { None } else { Some(selector) },
+        |_| {
+            format!(
+                "(element) => {{ element.focus(); element.value = (element.value ?? \"\") + {text_literal}; element.dispatchEvent(new Event(\"input\", {{bubbles: true}})); return true; }}"
+            )
+        },
+        |selector| {
+            let lookup = if selector.is_empty() {
+                "document.activeElement".to_string()
+            } else {
+                format!("document.querySelector({})", selector_literal(selector))
+            };
+            format!(
+                "(() => {{ const el = {lookup}; if (!el) return false; el.focus(); el.value = (el.value ?? \"\") + {text_literal}; el.dispatchEvent(new Event(\"input\", {{bubbles: true}})); return true; }})()"
+            )
+        },
+    )
+    .await;
+    match result {
+        Ok(Value::Bool(false)) => ToolOutcome::err_class(
+            ToolErrorClass::Tool,
+            format!("No element matches selector {selector}."),
+        ),
+        Ok(_) => ToolOutcome::ok(format!("Typed into {selector}")),
+        Err(outcome) => outcome,
+    }
+}
+
+async fn desktop_press(
+    ctx: &ToolContext,
+    bridge: &Arc<dyn BrowserDesktopBridge>,
+    args: &Value,
+) -> ToolOutcome {
+    let key = required(args, "key");
+    let tab_id = match desktop_tab_id(bridge, ctx).await {
+        Ok(id) => id,
+        Err(outcome) => return outcome,
+    };
+    match desktop_request(
+        bridge,
+        ctx,
+        json!({"type": "press", "tabID": tab_id, "key": key}),
+    )
+    .await
+    {
+        Ok(_) => ToolOutcome::ok(format!("Pressed {key}")),
+        Err(outcome) => outcome,
+    }
+}
+
+async fn desktop_extract(
+    ctx: &ToolContext,
+    bridge: &Arc<dyn BrowserDesktopBridge>,
+    args: &Value,
+) -> Option<ToolOutcome> {
+    let what = args
+        .get("what")
+        .and_then(Value::as_str)
+        .unwrap_or("text")
+        .trim()
+        .to_lowercase();
+    if !matches!(what.as_str(), "text" | "html" | "value" | "title" | "url") {
+        return None;
+    }
+    let selector = args
+        .get("selector")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if matches!(what.as_str(), "title" | "url") {
+        let state = match desktop_request(bridge, ctx, json!({"type": "tabs.list"})).await {
+            Ok(value) => value,
+            Err(outcome) => return Some(outcome),
+        };
+        let tabs = state.get("tabs").and_then(Value::as_array);
+        let focused = state
+            .get("focusedTabID")
+            .and_then(Value::as_str)
+            .and_then(|id| {
+                tabs.and_then(|tabs| {
+                    tabs.iter()
+                        .find(|tab| tab.get("id").and_then(Value::as_str) == Some(id))
+                })
+            })
+            .or_else(|| tabs.and_then(|tabs| tabs.first()));
+        let value = focused
+            .and_then(|tab| tab.get(&what))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        return Some(ToolOutcome::ok(value));
+    }
+    let tab_id = match desktop_tab_id(bridge, ctx).await {
+        Ok(id) => id,
+        Err(outcome) => return Some(outcome),
+    };
+    let result = desktop_evaluate(
+        bridge,
+        ctx,
+        &tab_id,
+        if selector.is_empty() { None } else { Some(selector) },
+        |_| match what.as_str() {
+            "html" => "(element) => element ? element.outerHTML : \"\"".to_string(),
+            "value" => "(element) => element ? (element.value ?? \"\") : \"\"".to_string(),
+            _ => "(element) => element ? (element.innerText ?? \"\") : \"\"".to_string(),
+        },
+        |_selector| {
+            let lookup = if selector.is_empty() {
+                "document.body".to_string()
+            } else {
+                format!("document.querySelector({})", selector_literal(selector))
+            };
+            match what.as_str() {
+                "html" => format!(
+                    "(() => {{ const el = {lookup}; return el ? el.outerHTML : \"\"; }})()"
+                ),
+                "value" => format!(
+                    "(() => {{ const el = {lookup}; return el ? (el.value ?? \"\") : \"\"; }})()"
+                ),
+                _ => format!(
+                    "(() => {{ const el = {lookup}; return el ? (el.innerText ?? \"\") : \"\"; }})()"
+                ),
+            }
+        },
+    )
+    .await;
+    Some(match result {
+        Ok(Value::String(text)) => ToolOutcome::ok(text),
+        Ok(Value::Null) => ToolOutcome::ok(""),
+        Ok(other) => ToolOutcome::ok(other.to_string()),
+        Err(outcome) => outcome,
+    })
+}
+
+async fn desktop_screenshot(
+    ctx: &ToolContext,
+    bridge: &Arc<dyn BrowserDesktopBridge>,
+    args: &Value,
+) -> ToolOutcome {
+    let path = match screenshot_path(ctx, args) {
+        Ok(path) => path,
+        Err(outcome) => return outcome,
+    };
+    let tab_id = match desktop_tab_id(bridge, ctx).await {
+        Ok(id) => id,
+        Err(outcome) => return outcome,
+    };
+    let result = match desktop_request_full(
+        bridge,
+        ctx,
+        json!({"type": "screenshot", "tabID": tab_id, "fullPage": true}),
+    )
+    .await
+    {
+        Ok(value) => value,
+        Err(outcome) => return outcome,
+    };
+    let file = result
+        .get("files")
+        .and_then(Value::as_array)
+        .and_then(|files| files.first())
+        .cloned();
+    let Some(file) = file else {
+        return ToolOutcome::err_class(
+            ToolErrorClass::Tool,
+            "Desktop browser returned no screenshot data.",
+        );
+    };
+    let Some(data) = file.get("data").and_then(Value::as_str) else {
+        return ToolOutcome::err_class(
+            ToolErrorClass::Tool,
+            "Desktop browser returned no screenshot data.",
+        );
+    };
+    let bytes = match base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(data))
+    {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return ToolOutcome::err_class(
+                ToolErrorClass::Tool,
+                format!("Invalid screenshot data: {error}"),
+            );
+        }
+    };
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && let Err(error) = std::fs::create_dir_all(parent)
+    {
+        return ToolOutcome::err(format!("Error: {error}"));
+    }
+    if let Err(error) = std::fs::write(&path, &bytes) {
+        return ToolOutcome::err(format!("Error: {error}"));
+    }
+    let path_text = path.to_string_lossy().to_string();
+    ToolOutcome::ok(format!(
+        "[SCREENSHOT] Saved to {path_text} ({} bytes)",
+        bytes.len()
+    ))
+}
+
+async fn desktop_close(ctx: &ToolContext, bridge: &Arc<dyn BrowserDesktopBridge>) -> ToolOutcome {
+    let state = match desktop_request(bridge, ctx, json!({"type": "tabs.list"})).await {
+        Ok(state) => state,
+        Err(outcome) => return outcome,
+    };
+    let ids: Vec<String> = state
+        .get("tabs")
+        .and_then(Value::as_array)
+        .map(|tabs| {
+            tabs.iter()
+                .filter_map(|tab| tab.get("id").and_then(Value::as_str).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    for id in ids {
+        if let Err(outcome) =
+            desktop_request(bridge, ctx, json!({"type": "tabs.close", "tabID": id})).await
+        {
+            return outcome;
+        }
+    }
+    ToolOutcome::ok("Browser closed.")
+}
 
 /// Open a URL in the agent's browser and capture the visible page for the UI
 /// pane. This is the same CLI the `browser_act` tool drives, so the screenshot
@@ -81,6 +678,12 @@ pub async fn browser_act(ctx: &ToolContext, args: &Value) -> ToolOutcome {
         .unwrap_or("extract")
         .trim()
         .to_lowercase();
+    if let Some(bridge) = desktop_bridge(ctx)
+        && bridge.attached(&ctx.chat_id).await
+        && let Some(outcome) = desktop_action(ctx, &bridge, action.as_str(), args).await
+    {
+        return outcome;
+    }
     match action.as_str() {
         "navigate" => navigate(args).await,
         "click" => {
@@ -445,25 +1048,31 @@ fn truncated_ok(harness_root: &Path, tool: &str, text: &str) -> ToolOutcome {
     ToolOutcome::ok(out.text)
 }
 
-async fn screenshot(ctx: &ToolContext, args: &Value) -> ToolOutcome {
+#[allow(clippy::result_large_err)]
+fn screenshot_path(ctx: &ToolContext, args: &Value) -> Result<PathBuf, ToolOutcome> {
     let requested = args
         .get("path")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|path| !path.is_empty());
-    let path = if let Some(raw) = requested {
+    if let Some(raw) = requested {
         if ctx.access == "read" {
             // Screenshots are harness artifacts, never workspace writes, for
             // a read-only agent. Ignore a model-supplied path and use scratch.
-            scratch_screenshot(ctx)
+            Ok(scratch_screenshot(ctx))
         } else {
-            match crate::paths::resolve_workspace_path(&ctx.workspace, raw) {
-                Ok(path) => path,
-                Err(error) => return ToolOutcome::err(format!("Error: {error}")),
-            }
+            crate::paths::resolve_workspace_path(&ctx.workspace, raw)
+                .map_err(|error| ToolOutcome::err(format!("Error: {error}")))
         }
     } else {
-        scratch_screenshot(ctx)
+        Ok(scratch_screenshot(ctx))
+    }
+}
+
+async fn screenshot(ctx: &ToolContext, args: &Value) -> ToolOutcome {
+    let path = match screenshot_path(ctx, args) {
+        Ok(path) => path,
+        Err(outcome) => return outcome,
     };
     let path_text = path.to_string_lossy().to_string();
     let result = raw_command(
@@ -686,5 +1295,160 @@ mod tests {
         if let Some(path) = windows_npm_binary() {
             assert!(path.ends_with("agent-browser.cmd"));
         }
+    }
+
+    struct FakeDesktopBridge {
+        commands: Arc<Mutex<Vec<Value>>>,
+    }
+
+    impl FakeDesktopBridge {
+        fn new() -> Self {
+            Self {
+                commands: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        fn commands(&self) -> Vec<Value> {
+            self.commands.lock().unwrap().clone()
+        }
+    }
+
+    impl BrowserDesktopBridge for FakeDesktopBridge {
+        fn attached<'a>(
+            &'a self,
+            _session_id: &'a str,
+        ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+            Box::pin(async { true })
+        }
+
+        fn request<'a>(
+            &'a self,
+            _session_id: &'a str,
+            command: Value,
+        ) -> Pin<Box<dyn Future<Output = Result<Value, BrowserDesktopError>> + Send + 'a>> {
+            let commands = self.commands.clone();
+            Box::pin(async move {
+                commands.lock().unwrap().push(command.clone());
+                let kind = command["type"].as_str().unwrap_or("");
+                let value = match kind {
+                    "tabs.open" => {
+                        json!({"id": "tab_1", "url": command["url"], "title": "Example"})
+                    }
+                    "snapshot" => json!({
+                        "tab": {"id": "tab_1", "title": "Example"},
+                        "content": "- heading \"Example\"",
+                        "truncated": false,
+                    }),
+                    "tabs.list" => json!({
+                        "tabs": [{"id": "tab_1", "url": "https://example.com/", "title": "Example"}],
+                        "focusedTabID": "tab_1",
+                    }),
+                    "click" | "fill" | "press" | "tabs.close" => json!({"id": "tab_1"}),
+                    "evaluate" => {
+                        let script = command["script"].as_str().unwrap_or("");
+                        if script.contains("innerText") {
+                            json!("Hello page")
+                        } else {
+                            json!(true)
+                        }
+                    }
+                    "screenshot" => {
+                        return Ok(json!({
+                            "value": {
+                                "tab": {"id": "tab_1"},
+                                "files": [{"id": "file_1", "name": "shot.png", "mime": "image/png", "bytes": 3, "path": "shot.png"}],
+                            },
+                            "files": [{
+                                "id": "file_1",
+                                "name": "shot.png",
+                                "mime": "image/png",
+                                "data": "YWJj",
+                            }],
+                        }));
+                    }
+                    _ => Value::Null,
+                };
+                Ok(json!({"value": value, "files": []}))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn desktop_bridge_drives_request_state_machine_for_browser_act() {
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = Arc::new(FakeDesktopBridge::new());
+        let ctx = ToolContext::new(dir.path(), "desktop-chat", Arc::new(QuestionBroker::new()))
+            .with_browser_desktop(Some(bridge.clone()));
+
+        let navigate = browser_act(
+            &ctx,
+            &json!({"action": "navigate", "url": "http://93.184.216.34/"}),
+        )
+        .await;
+        assert!(!navigate.is_error, "{}", navigate.content);
+        assert_eq!(
+            navigate.content,
+            "[BROWSER] http://93.184.216.34/\nTitle: Example\n\nAccessibility Tree:\n- heading \"Example\""
+        );
+        let commands = bridge.commands();
+        assert_eq!(commands.len(), 2);
+        assert_eq!(commands[0]["type"], "tabs.open");
+        assert_eq!(commands[0]["url"], "http://93.184.216.34/");
+        assert_eq!(commands[1]["type"], "snapshot");
+        assert_eq!(commands[1]["tabID"], "tab_1");
+
+        bridge.commands.lock().unwrap().clear();
+        let click = browser_act(&ctx, &json!({"action": "click", "selector": "@e1"})).await;
+        assert!(!click.is_error, "{}", click.content);
+        let commands = bridge.commands();
+        assert_eq!(commands.len(), 2);
+        assert_eq!(commands[0]["type"], "tabs.list");
+        assert_eq!(commands[1]["type"], "click");
+        assert_eq!(commands[1]["ref"], "@e1");
+
+        bridge.commands.lock().unwrap().clear();
+        let fill = browser_act(
+            &ctx,
+            &json!({"action": "fill", "selector": "#name", "text": "Ada"}),
+        )
+        .await;
+        assert!(!fill.is_error, "{}", fill.content);
+        let commands = bridge.commands();
+        assert_eq!(commands.len(), 2);
+        assert_eq!(commands[1]["type"], "evaluate");
+        let script = commands[1]["script"].as_str().unwrap();
+        assert!(
+            script.contains("document.querySelector(\"#name\")"),
+            "{script}"
+        );
+        assert!(script.contains("\"Ada\""), "{script}");
+
+        bridge.commands.lock().unwrap().clear();
+        let extract = browser_act(&ctx, &json!({"action": "extract", "what": "text"})).await;
+        assert!(!extract.is_error, "{}", extract.content);
+        assert_eq!(extract.content, "Hello page");
+        let commands = bridge.commands();
+        assert_eq!(commands[0]["type"], "tabs.list");
+        assert_eq!(commands[1]["type"], "evaluate");
+
+        bridge.commands.lock().unwrap().clear();
+        let shot_path = dir.path().join("shot.png");
+        let screenshot = browser_act(
+            &ctx,
+            &json!({"action": "screenshot", "path": shot_path.to_string_lossy()}),
+        )
+        .await;
+        assert!(!screenshot.is_error, "{}", screenshot.content);
+        assert!(screenshot.content.starts_with("[SCREENSHOT] Saved to "));
+        assert_eq!(std::fs::read(&shot_path).unwrap(), b"abc");
+
+        bridge.commands.lock().unwrap().clear();
+        let closed = browser_act(&ctx, &json!({"action": "close"})).await;
+        assert!(!closed.is_error, "{}", closed.content);
+        assert_eq!(closed.content, "Browser closed.");
+        let commands = bridge.commands();
+        assert_eq!(commands[0]["type"], "tabs.list");
+        assert_eq!(commands[1]["type"], "tabs.close");
+        assert_eq!(commands[1]["tabID"], "tab_1");
     }
 }

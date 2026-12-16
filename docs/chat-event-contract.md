@@ -1548,11 +1548,19 @@ The server's own bound HTTP port is registered as a reserved local
 port. StreamMux bounds the WebSocket send buffer (default 256 KiB,
 `max_ws_buffered_bytes`): DATA pauses while control frames still flow,
 and the heartbeat sends both WebSocket pings and stream `PING` frames.
-The internal request API is not yet driven by Stark's native
-`browser_act` tool. Divergences: RPC input schema errors are surfaced
-as unavailable errors from manual validation, and ticket bindings use
-the harness root as the single location. Browser tool automation
-remains Stark's native `browser_act` path.
+The attached desktop request path is wired into Stark's `browser_act`
+tool: when the session has a live desktop attachment, actions
+navigate/click/fill/type/press/extract/screenshot/close are translated
+onto the attachment's `command`/`result` RPC (refs `@eN` use evaluate
+ref scripts, CSS selectors use page evaluate scripts) and the remaining
+actions use the native `agent-browser` CLI; with no attachment,
+`browser_act` keeps its native CLI path. Ticket bindings carry a
+location reference (canonical directory plus optional workspace id);
+attachments bind to the session's workspace directory, and tunnel
+upgrade consume compares both fields (`location[workspaceID]` query or
+`x-opencode-workspace-id` header, optional). Divergences: RPC input
+schema errors are surfaced as unavailable errors from manual
+validation.
 
 ## Voice routes (canonical)
 

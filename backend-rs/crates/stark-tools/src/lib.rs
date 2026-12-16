@@ -47,7 +47,9 @@ use stark_contract::{PlanItem, ToolSpecFile};
 use tokio_util::sync::CancellationToken;
 
 pub use approvals::ApprovalCache;
-pub use browser::browser_preview;
+pub use browser::{
+    BrowserDesktopBridge, BrowserDesktopError, browser_preview, set_browser_desktop_bridge,
+};
 pub use checkpoint::{Checkpoint, RestoreReport, SnapshotGroup};
 pub use codemode::catalog::{CatalogItem as CodeModeCatalogItem, Summary as CodeModeSummary};
 pub use codemode::instructions as codemode_instructions;
@@ -322,6 +324,10 @@ pub struct ToolContext {
     /// `Permission.Service`); `None` keeps the legacy
     /// permissions.json + question-broker gate path.
     pub permission_asker: Option<Arc<dyn permissions::PermissionAsker>>,
+    /// Optional attached desktop-browser request bridge (upstream
+    /// `experimental.browser` RPC command/result path). `None` uses the
+    /// process-global bridge installed by the server, else native CLI.
+    pub browser_desktop: Option<Arc<dyn browser::BrowserDesktopBridge>>,
     /// Cancels cancel-safe tools when the user stops the run. Tools that
     /// mutate files are deliberately not wrapped: Stop must never leave a
     /// half-written file. Codex kills the process group of a cancelled exec
@@ -388,6 +394,7 @@ impl ToolContext {
             background_hook: None,
             codemode_agents_hook: None,
             permission_asker: None,
+            browser_desktop: None,
             cancel: CancellationToken::new(),
             synthetic_sink: Arc::new(Mutex::new(Vec::new())),
             injected_instruction_dirs: Arc::new(Mutex::new(HashSet::new())),
@@ -402,6 +409,14 @@ impl ToolContext {
         asker: Option<Arc<dyn permissions::PermissionAsker>>,
     ) -> Self {
         self.permission_asker = asker;
+        self
+    }
+
+    pub fn with_browser_desktop(
+        mut self,
+        bridge: Option<Arc<dyn browser::BrowserDesktopBridge>>,
+    ) -> Self {
+        self.browser_desktop = bridge;
         self
     }
 

@@ -11,12 +11,16 @@
 //!
 //! DIVERGES FROM vendor/opencode
 //! (packages/core/src/machine/link.ts):
-//! - Peer links (and Iroh relay reach) are not implemented yet.
+//! - Peer links are implemented home-side in `machine_peer`; the
+//!   native `@number0/iroh` relay transport is not available in this
+//!   build, so links ride the WebSocket/worker transport the workers
+//!   already use (upstream's binding-missing fallback).
 //! - Home identity persists as a raw 32-byte seed file at
 //!   `<harness>/.deep_agents/machine/home-key` (upstream state dir
 //!   `machine/home-key` + KV variant) with the same never-replace rule.
 //! - Join strings carry the upstream wire shape but the reach list is
-//!   URL-only invites (Iroh reach comes with the relay slice).
+//!   URL-only invites (no Iroh endpoint is bound to append an iroh
+//!   reach entry).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -683,6 +687,41 @@ pub struct MachineConnection {
     /// Protocol-4 mux session (dynamic bulk channels, snapshots).
     /// `None` for protocol-3 links.
     pub mux: Option<Arc<crate::machine_mux::MuxSession>>,
+    /// Peer links up on this connection (hello links plus accepted
+    /// `peer-accept`/`peer-connect`, minus closed ones).
+    pub links: Mutex<std::collections::HashSet<String>>,
+}
+
+impl MachineConnection {
+    pub fn add_link(&self, link: &str) {
+        self.links
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(link.to_string());
+    }
+
+    pub fn remove_link(&self, link: &str) {
+        self.links
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(link);
+    }
+
+    pub fn has_link(&self, link: &str) -> bool {
+        self.links
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(link)
+    }
+
+    pub fn links_snapshot(&self) -> Vec<String> {
+        self.links
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .cloned()
+            .collect()
+    }
 }
 
 static CONNECTIONS: OnceLock<Mutex<HashMap<String, Arc<MachineConnection>>>> = OnceLock::new();

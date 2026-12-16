@@ -9,7 +9,8 @@
 //! - Link failover/draining (make-before-break, instance restart
 //!   reattach) is not ported: one connection per machine, a restarted
 //!   worker instance fails its tracked processes with `Restarted`.
-//! - Peer links are a separate slice.
+//! - Peer links are implemented in `machine_peer`; their requests use
+//!   the generic pending-`req` surface below (`peer_request`).
 //! - Process output is retained in bounded in-memory queues keyed by
 //!   stream; consumers poll snapshots rather than Effect streams.
 
@@ -391,6 +392,91 @@ pub async fn call_worker(
             ),
             lost: Some(ProcessLostReason::Disconnected),
         }),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeerRpcError {
+    /// No live connection to send on (upstream `Machine.NotSent`).
+    NotSent,
+    /// The connection went away before an answer arrived (`Machine.Unknown`).
+    Unknown,
+    /// The worker answered with `ok: false` (`Machine.PeerFailed` reason).
+    Failed(String),
+}
+
+/// Sends one peer request on the machine's current connection and
+/// waits for its `{type:"peer", req, ok}` answer (upstream driver
+/// `peer` + `sendRequest`). Link up/down bookkeeping for
+/// `peer-accept`/`peer-connect`/`peer-close` applies on success to the
+/// active connection.
+pub async fn peer_request(machine: &str, mut request: Value) -> Result<Value, PeerRpcError> {
+    let Some(connection) = crate::machine_link::live_connection(machine) else {
+        return Err(PeerRpcError::NotSent);
+    };
+    let kind = request
+        .get("type")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let link = request
+        .get("link")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let req = {
+        let driver = driver_for(machine);
+        let mut guard = driver.lock().unwrap_or_else(|p| p.into_inner());
+        let req = guard.next_req;
+        guard.next_req += 1;
+        req
+    };
+    request["req"] = json!(req);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    {
+        let driver = driver_for(machine);
+        driver
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pending
+            .insert(req, tx);
+    }
+    let mut pending = PendingRequestGuard {
+        machine: machine.to_string(),
+        req,
+        armed: true,
+    };
+    if connection.outbox.send(request).is_err() {
+        return Err(PeerRpcError::Unknown);
+    }
+    match rx.await {
+        Ok(reply) => {
+            pending.armed = false;
+            if reply.get("ok").and_then(Value::as_bool) == Some(true) {
+                if let Some(link) = link {
+                    let is_open =
+                        matches!(kind.as_deref(), Some("peer-accept") | Some("peer-connect"));
+                    let is_close = kind.as_deref() == Some("peer-close");
+                    if (is_open || is_close)
+                        && let Some(active) = crate::machine_link::live_connection(machine)
+                    {
+                        if is_open {
+                            active.add_link(&link);
+                        } else {
+                            active.remove_link(&link);
+                        }
+                    }
+                }
+                Ok(reply)
+            } else {
+                Err(PeerRpcError::Failed(
+                    reply
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("peer request refused")
+                        .to_string(),
+                ))
+            }
+        }
+        Err(_) => Err(PeerRpcError::Unknown),
     }
 }
 
@@ -1226,6 +1312,15 @@ pub fn handle_worker_message(machine: &str, message: &Value) {
             {
                 process.stdin_pending_req = None;
             }
+        }
+        "peer-closed" => {
+            let Some(link) = message.get("link").and_then(Value::as_str) else {
+                return;
+            };
+            if let Some(connection) = crate::machine_link::live_connection(machine) {
+                connection.remove_link(link);
+            }
+            crate::machine_peer::forget_ended_link(machine, link);
         }
         "started" => {
             let Some(id) = message.get("id").and_then(Value::as_str) else {
@@ -2161,6 +2256,7 @@ mod tests {
             outbox: tx,
             abort,
             mux: None,
+            links: Default::default(),
         });
         (connection, rx)
     }
@@ -2396,6 +2492,7 @@ mod tests {
             outbox: outbox_tx,
             abort,
             mux: Some(home.clone()),
+            links: Default::default(),
         });
         crate::machine_link::register_connection(connection.clone());
         let control_calls = Arc::new(Mutex::new(Vec::new()));

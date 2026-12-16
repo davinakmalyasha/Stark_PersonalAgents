@@ -6,7 +6,9 @@
 //!
 //! DIVERGES FROM vendor/opencode (packages/protocol/src/groups/
 //! machine.ts, packages/core/src/machine/):
-//! - Peer links are not implemented yet.
+//! - Peer links are brokered home-side (`machine_peer`); the native
+//!   Iroh transport is not available in this build, so join strings
+//!   only carry URL reach (binding-missing fallback).
 //! - Local and workspace paths serve from this server's filesystem.
 
 use super::*;
@@ -194,12 +196,8 @@ pub(crate) async fn machine_add_handler(
         reach_json: serde_json::to_string(&reach_sidecar).unwrap_or_else(|_| "[]".to_string()),
         join_token_hash: invite_digest(&secret),
         join_expires_ms: expires,
-        paired_key: if replace { None } else { preserved_key },
-        paired_keys_json: if replace {
-            "[]".to_string()
-        } else {
-            preserved_keys
-        },
+        paired_key: preserved_key,
+        paired_keys_json: preserved_keys,
         incompatible_json: existing.as_ref().and_then(|r| r.incompatible_json.clone()),
         invite_replace: replace,
         has_key: false,
@@ -207,15 +205,18 @@ pub(crate) async fn machine_add_handler(
         updated_at: now,
     };
     match state.store.machine_put(&record).await {
-        Ok(()) => Json(json!({
-            "data": {
-                "name": name,
-                "join": join,
-                "expires": expires,
-                "reach": reach_values,
-            }
-        }))
-        .into_response(),
+        Ok(()) => {
+            stark_core::machine_peer::note_machine_added(name);
+            Json(json!({
+                "data": {
+                    "name": name,
+                    "join": join,
+                    "expires": expires,
+                    "reach": reach_values,
+                }
+            }))
+            .into_response()
+        }
         Err(error) => bad_request(error.to_string()).into_response(),
     }
 }
@@ -231,7 +232,9 @@ pub(crate) async fn machine_remove_handler(
             if let Some(connection) = stark_core::machine_link::live_connection(&name) {
                 connection.abort.abort();
                 stark_core::machine_link::unregister_connection(&name, &connection.key_b64);
+                stark_core::machine_driver::on_disconnect(&name);
             }
+            stark_core::machine_peer::machine_removed(&name).await;
             StatusCode::NO_CONTENT.into_response()
         }
         Ok(false) => not_found(format!("machine not found: {name}")).into_response(),
@@ -1179,6 +1182,9 @@ async fn serve_machine_link(
         }
     };
     let _ = state.store.machine_set_incompatible(&machine, None).await;
+    stark_core::machine_peer::note_machine_connected(&machine);
+    let close_links = stark_core::machine_peer::pending_ended_links(&machine);
+    let hello_links = stark_core::machine_peer::connection_links_from_hello(&hello, &close_links);
     // Resume bookkeeping now; attach/kill/release messages are sent
     // through the outbox AFTER registration below (the connection
     // must be live for `send_to_worker` to reach it).
@@ -1211,11 +1217,13 @@ async fn serve_machine_link(
             outbox: outbox_tx,
             abort,
             mux: Some(session.clone()),
+            links: std::sync::Mutex::new(hello_links.clone()),
         });
         link::register_connection(connection.clone());
         for message in resume_messages {
             let _ = connection.outbox.send(message);
         }
+        stark_core::machine_peer::replay_ended_links(&machine, close_links.clone());
         loop {
             let Some(value) = session.next_message().await else {
                 break;
@@ -1275,11 +1283,13 @@ async fn serve_machine_link(
         outbox: outbox_tx,
         abort,
         mux: None,
+        links: std::sync::Mutex::new(hello_links.clone()),
     });
     link::register_connection(connection.clone());
     for message in resume_messages {
         let _ = connection.outbox.send(message);
     }
+    stark_core::machine_peer::replay_ended_links(&machine, close_links);
     // Inbound loop: fs replies are handed to home-initiated waiters;
     // everything else (process output/exit, peer answers) is surfaced
     // by the driver slice. Any decode failure ends the link
@@ -1361,10 +1371,24 @@ async fn join_machine_for_auth(
         {
             return Err(stark_core::machine_link::Refused);
         }
+        let previous_key = spent
+            .paired_key
+            .clone()
+            .or_else(|| spent.paired_keys().into_iter().last());
         store
             .machine_pair_key(&spent.name, key_b64)
             .await
             .map_err(|_| stark_core::machine_link::Refused)?;
+        if previous_key.as_deref() != Some(key_b64) {
+            if let Some(old) = stark_core::machine_link::live_connection(&spent.name)
+                && old.key_b64 != key_b64
+            {
+                stark_core::machine_link::unregister_connection(&spent.name, &old.key_b64);
+                old.abort.abort();
+                stark_core::machine_driver::on_disconnect(&spent.name);
+            }
+            stark_core::machine_peer::key_replaced(&spent.name).await;
+        }
         return Ok(spent.name.clone());
     }
     Err(stark_core::machine_link::Refused)

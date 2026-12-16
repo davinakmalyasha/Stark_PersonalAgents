@@ -5,13 +5,13 @@
 //!
 //! DIVERGES FROM vendor/opencode
 //! (packages/core/src/tool/plugin/machine.ts):
-//! - `machine.forward`/`unforward` (peer-link port forwards) are not
-//!   available until peer links land; the tools refuse typed.
-//! - Two-machine transfers stream through this server (temp-file +
-//!   atomic move) instead of the direct Iroh worker-to-worker path.
-//! - Approval reuses the broker `ask_user_question` surface instead
-//!   of the permission service (same consent point; no persisted
-//!   permission rules).
+//! - Two-machine transfers use the home-brokered peer link
+//!   (`peer-receive`/`peer-send`), matching upstream; transfers with
+//!   this server stream through the server (temp-file + atomic move).
+//! - `machine.forward`/`unforward` assert the canonical permission
+//!   service action `machine_forward` when an asker is attached; the
+//!   legacy path falls back to the broker question surface (no
+//!   persisted permission rules).
 
 use std::path::PathBuf;
 
@@ -68,6 +68,51 @@ pub fn machine_tool_specs() -> Vec<Value> {
                         "to": {"type": "string", "description": "Where it goes: on a machine such as `pro:/srv/data.bin`, or on this server such as `/tmp/data.bin` (or `local:~/data.bin`). Its directory must exist; a file there is replaced."}
                     },
                     "required": ["from", "to"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "machine_forward",
+                "description": "Map a loopback port on one machine to a loopback port on another: each connection to `from` reaches `to`, directly between the two machines, until `machine.unforward` or either machine disconnects. Returns the forward's id.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "from": {
+                            "type": "object",
+                            "description": "The machine and loopback port to listen on",
+                            "properties": {
+                                "machine": {"type": "string"},
+                                "port": {"type": "integer", "minimum": 1, "maximum": 65535}
+                            },
+                            "required": ["machine", "port"]
+                        },
+                        "to": {
+                            "type": "object",
+                            "description": "The machine and loopback port each connection reaches",
+                            "properties": {
+                                "machine": {"type": "string"},
+                                "port": {"type": "integer", "minimum": 1, "maximum": 65535}
+                            },
+                            "required": ["machine", "port"]
+                        }
+                    },
+                    "required": ["from", "to"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "machine_unforward",
+                "description": "End a forward `machine.forward` started.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string", "description": "The id `machine.forward` returned"}
+                    },
+                    "required": ["id"]
                 }
             }
         }),
@@ -492,6 +537,116 @@ async fn approve_transfer(ctx: &RunContext, source: &Endpoint, target: &Endpoint
     }
 }
 
+fn parse_forward_endpoint(args: &Value, key: &str) -> Result<(String, u16), String> {
+    let endpoint = args
+        .get(key)
+        .ok_or_else(|| format!("{key}: Expected object"))?;
+    let machine = endpoint
+        .get("machine")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("{key}.machine: Expected string"))?;
+    if !crate::machine_path::valid_machine_name(machine) {
+        return Err(format!(
+            "{key}.machine: Expected a machine name (lowercase letters, digits and hyphens, not \"local\"), got {machine:?}"
+        ));
+    }
+    let port = endpoint
+        .get("port")
+        .and_then(Value::as_i64)
+        .filter(|port| (1..=65535).contains(port))
+        .ok_or_else(|| format!("{key}.port: Expected an integer between 1 and 65535"))?;
+    Ok((machine.to_string(), port as u16))
+}
+
+/// Canonical permission assert for `machine_forward` (upstream
+/// `permission.assert({ action: "machine_forward", resources, save })`).
+async fn assert_machine_forward_permission(
+    ctx: &RunContext,
+    resource: &str,
+) -> Option<ToolOutcome> {
+    if let Some(asker) = &ctx.permission_asker {
+        let input = stark_tools::PermissionAskInput {
+            id: None,
+            session_id: ctx.chat_id.clone(),
+            agent: Some(ctx.scope.clone()),
+            action: "machine_forward".to_string(),
+            resources: vec![resource.to_string()],
+            save: Some(vec![resource.to_string()]),
+            metadata: None,
+            source: None,
+            unattended: None,
+        };
+        if stark_policy::auto_approve(ctx.store.harness_root()) {
+            return match asker.assert_not_denied(input).await {
+                Ok(()) => None,
+                Err(stark_tools::PermissionAskError::Blocked { message, .. }) => {
+                    Some(ToolOutcome::err(format!("[BLOCKED] {message}")))
+                }
+                Err(_) => Some(ToolOutcome::err(format!(
+                    "[BLOCKED] machine_forward on {resource} was not approved."
+                ))),
+            };
+        }
+        return match asker.assert_permission(input, ctx.cancel.clone()).await {
+            Ok(()) => None,
+            Err(stark_tools::PermissionAskError::Blocked { message, .. }) => {
+                Some(ToolOutcome::err(format!("[BLOCKED] {message}")))
+            }
+            Err(
+                stark_tools::PermissionAskError::Declined
+                | stark_tools::PermissionAskError::NotFound,
+            ) => Some(ToolOutcome::err(format!(
+                "[BLOCKED] machine_forward on {resource} was not approved."
+            ))),
+            Err(stark_tools::PermissionAskError::Corrected(feedback)) => {
+                Some(ToolOutcome::err(feedback))
+            }
+            Err(_) => Some(ToolOutcome::err(format!(
+                "[BLOCKED] machine_forward on {resource} was not approved."
+            ))),
+        };
+    }
+    if stark_policy::auto_approve(ctx.store.harness_root()) {
+        return None;
+    }
+    if ctx.depth > 0 {
+        return Some(ToolOutcome::err(format!(
+            "[BLOCKED] Subagents run non-interactively; machine_forward on {resource} requires user approval."
+        )));
+    }
+    let question = json!({
+        "id": "permission-machine_forward",
+        "header": "Permission",
+        "question": format!("Allow this machine_forward?\n\n{resource}"),
+        "options": ["Allow once", "Allow for session", "Deny"],
+    });
+    match ctx.questions.ask(&ctx.chat_id, vec![question], 300).await {
+        Ok(answers) => {
+            let allowed = answers.iter().any(|answer| {
+                answer
+                    .get("selected")
+                    .and_then(Value::as_array)
+                    .is_some_and(|selected| {
+                        selected.iter().any(|item| {
+                            item.as_str()
+                                .is_some_and(|value| value.starts_with("Allow"))
+                        })
+                    })
+            });
+            if allowed {
+                None
+            } else {
+                Some(ToolOutcome::err(format!(
+                    "[BLOCKED] machine_forward on {resource} was not approved."
+                )))
+            }
+        }
+        Err(_) => Some(ToolOutcome::err(format!(
+            "[BLOCKED] machine_forward on {resource} was not approved."
+        ))),
+    }
+}
+
 /// `machine.list` / `machine.copy` / `machine.move` dispatch.
 pub async fn machine_tool(ctx: &RunContext, name: &str, args: &Value) -> ToolOutcome {
     match name {
@@ -538,6 +693,37 @@ pub async fn machine_tool(ctx: &RunContext, name: &str, args: &Value) -> ToolOut
             if !approve_transfer(ctx, &source, &target).await {
                 return ToolOutcome::err("Permission denied: transfer not approved");
             }
+            if let (
+                Endpoint::Machine {
+                    name: from_name,
+                    inner: from_inner,
+                },
+                Endpoint::Machine {
+                    name: to_name,
+                    inner: to_inner,
+                },
+            ) = (&source, &target)
+            {
+                return match crate::machine_peer::copy(
+                    &ctx.store, from_name, from_inner, to_name, to_inner,
+                )
+                .await
+                {
+                    Ok(()) => {
+                        if is_move && let Err(error) = endpoint_remove(&source).await {
+                            return ToolOutcome::err(error);
+                        }
+                        ToolOutcome::ok(format!(
+                            "{} {} to {}.",
+                            if is_move { "Moved" } else { "Copied" },
+                            source.resource(),
+                            target.resource()
+                        ))
+                        .with_metadata(json!({"from": source.resource(), "to": target.resource()}))
+                    }
+                    Err(error) => ToolOutcome::err(error.to_string()),
+                };
+            }
             match relay_copy(&source, &target, is_move).await {
                 Ok(()) => ToolOutcome::ok(format!(
                     "{} {} to {}.",
@@ -549,12 +735,48 @@ pub async fn machine_tool(ctx: &RunContext, name: &str, args: &Value) -> ToolOut
                 Err(outcome) => outcome,
             }
         }
-        "machine_forward" => ToolOutcome::err(
-            "machine.forward is not available until peer links land (see machines registry).",
-        ),
-        "machine_unforward" => ToolOutcome::err(
-            "machine.unforward is not available until peer links land (see machines registry).",
-        ),
+        "machine_forward" => {
+            let from = match parse_forward_endpoint(args, "from") {
+                Ok(value) => value,
+                Err(error) => {
+                    return ToolOutcome::err_class(
+                        stark_tools::ToolErrorClass::Args,
+                        format!("Invalid tool input: {error}"),
+                    );
+                }
+            };
+            let to = match parse_forward_endpoint(args, "to") {
+                Ok(value) => value,
+                Err(error) => {
+                    return ToolOutcome::err_class(
+                        stark_tools::ToolErrorClass::Args,
+                        format!("Invalid tool input: {error}"),
+                    );
+                }
+            };
+            let from_label = format!("{}:{}", from.0, from.1);
+            let to_label = format!("{}:{}", to.0, to.1);
+            let resource = format!("{from_label} {to_label}");
+            if let Some(outcome) = assert_machine_forward_permission(ctx, &resource).await {
+                return outcome;
+            }
+            match crate::machine_peer::forward(&ctx.store, &from.0, from.1, &to.0, to.1).await {
+                Ok(id) => ToolOutcome::ok(format!("Forwarding {from_label} to {to_label} ({id})."))
+                    .with_metadata(json!({"id": id})),
+                Err(error) => ToolOutcome::err(error.to_string()),
+            }
+        }
+        "machine_unforward" => {
+            let Some(id) = args.get("id").and_then(Value::as_str) else {
+                return ToolOutcome::err_class(
+                    stark_tools::ToolErrorClass::Args,
+                    "Invalid tool input: id: Expected string",
+                );
+            };
+            let removed = crate::machine_peer::unforward(id).await;
+            ToolOutcome::ok(json!({"removed": removed}).to_string())
+                .with_metadata(json!({"removed": removed}))
+        }
         _ => ToolOutcome::err(format!("unknown machine tool: {name}")),
     }
 }
@@ -915,14 +1137,186 @@ pub async fn machine_shell(ctx: &RunContext, tools: &ToolContext, args: &Value) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::machine_link::{MachineConnection, register_connection, unregister_connection};
+    use stark_providers::ProviderConfig;
+    use stark_store::ChatStore;
+    use std::collections::VecDeque;
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::{broadcast, mpsc};
+    use tokio_util::sync::CancellationToken;
 
-    #[test]
-    fn specs_gated_by_flag_shape() {
-        // Flag state is process-global; just assert shapes when present.
-        for spec in machine_tool_specs() {
-            assert!(spec.get("type").is_some());
-            assert!(spec["function"]["name"].as_str().is_some());
+    struct TestAsker {
+        calls: Arc<Mutex<Vec<stark_tools::PermissionAskInput>>>,
+        allow: bool,
+    }
+
+    impl stark_tools::PermissionAsker for TestAsker {
+        fn assert_permission<'a>(
+            &'a self,
+            input: stark_tools::PermissionAskInput,
+            _cancel: CancellationToken,
+        ) -> Pin<
+            Box<
+                dyn std::future::Future<Output = Result<(), stark_tools::PermissionAskError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            self.calls.lock().unwrap().push(input);
+            let allow = self.allow;
+            Box::pin(async move {
+                if allow {
+                    Ok(())
+                } else {
+                    Err(stark_tools::PermissionAskError::Declined)
+                }
+            })
         }
+
+        fn assert_not_denied<'a>(
+            &'a self,
+            input: stark_tools::PermissionAskInput,
+        ) -> Pin<
+            Box<
+                dyn std::future::Future<Output = Result<(), stark_tools::PermissionAskError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            self.calls.lock().unwrap().push(input);
+            let allow = self.allow;
+            Box::pin(async move {
+                if allow {
+                    Ok(())
+                } else {
+                    Err(stark_tools::PermissionAskError::Declined)
+                }
+            })
+        }
+
+        fn is_action_denied<'a>(
+            &'a self,
+            _session_id: &'a str,
+            _agent: Option<String>,
+            _action: &'a str,
+        ) -> Pin<
+            Box<
+                dyn std::future::Future<Output = Result<bool, stark_tools::PermissionAskError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async { Ok(false) })
+        }
+    }
+
+    async fn ctx_for(root: &std::path::Path) -> RunContext {
+        let store = ChatStore::open(root).await.unwrap();
+        let provider = stark_providers::Provider::new(ProviderConfig {
+            mode: "deepseek".to_string(),
+            base_url: "http://127.0.0.1:1".to_string(),
+            api_key: "test".to_string(),
+            model: "mock".to_string(),
+        })
+        .unwrap();
+        let (tx, _rx) = broadcast::channel(8);
+        RunContext {
+            group: None,
+            chat_id: "machine-tool-test".to_string(),
+            workspace_id: "ws-harness".to_string(),
+            workspace: root.to_path_buf(),
+            role: None,
+            scope: "build".to_string(),
+            depth: 0,
+            file_access: crate::FileAccess::Write,
+            model: "mock".to_string(),
+            temperature: 0.0,
+            images: Vec::new(),
+            provider,
+            store,
+            questions: Arc::new(stark_tools::QuestionBroker::new()),
+            tx,
+            latest: Arc::new(Mutex::new(None)),
+            steering: Arc::new(Mutex::new(VecDeque::new())),
+            follow_up: Arc::new(Mutex::new(VecDeque::new())),
+            checkpoint: None,
+            cancel: CancellationToken::new(),
+            config: None,
+            on_job_done: None,
+            permission_asker: None,
+        }
+    }
+
+    async fn put_machine(store: &ChatStore, name: &str, key: &str) {
+        store
+            .machine_put(&stark_store::MachineRecord {
+                name: name.to_string(),
+                reach_json: "[]".to_string(),
+                join_token_hash: String::new(),
+                join_expires_ms: 0,
+                paired_key: Some(key.to_string()),
+                paired_keys_json: json!([key]).to_string(),
+                incompatible_json: None,
+                invite_replace: false,
+                has_key: false,
+                created_at: 0,
+                updated_at: 0,
+            })
+            .await
+            .unwrap();
+        crate::machine_peer::note_machine_added(name);
+    }
+
+    struct FakePeer {
+        connection: Arc<MachineConnection>,
+        received: Arc<Mutex<Vec<String>>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    fn fake_peer(machine: &str, key: &str) -> FakePeer {
+        let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let received_task = received.clone();
+        let machine_owned = machine.to_string();
+        let task = tokio::spawn(async move {
+            while let Some(message) = rx.recv().await {
+                let ty = message["type"].as_str().unwrap_or("").to_string();
+                if ty.starts_with("peer-") {
+                    received_task.lock().unwrap().push(ty);
+                    let req = message["req"].as_i64().unwrap_or(0);
+                    crate::machine_driver::handle_worker_message(
+                        &machine_owned,
+                        &json!({"type": "peer", "req": req, "ok": true}),
+                    );
+                }
+            }
+        });
+        let abort = task.abort_handle();
+        let connection = Arc::new(MachineConnection {
+            machine: machine.to_string(),
+            hello: json!({
+                "type": "hello", "protocol": 3, "os": "linux", "arch": "x64",
+                "home": "/home/worker", "instance": "i", "processes": [],
+            }),
+            key_b64: key.to_string(),
+            outbox: tx,
+            abort,
+            mux: None,
+            links: Default::default(),
+        });
+        register_connection(connection.clone());
+        FakePeer {
+            connection,
+            received,
+            task,
+        }
+    }
+
+    fn drop_peer(peer: FakePeer) {
+        unregister_connection(&peer.connection.machine, &peer.connection.key_b64);
+        crate::machine_driver::on_disconnect(&peer.connection.machine);
+        peer.task.abort();
     }
 
     #[test]
@@ -937,5 +1331,142 @@ mod tests {
             _ => panic!("parent kind"),
         }
         assert!(matches!(sibling_temp(&endpoint), Endpoint::Machine { .. }));
+    }
+
+    #[tokio::test]
+    async fn forward_tool_checks_input_before_permission() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = ctx_for(dir.path()).await;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        ctx.permission_asker = Some(Arc::new(TestAsker {
+            calls: calls.clone(),
+            allow: true,
+        }));
+        for bad in [
+            json!({"from": {"machine": "*", "port": 3000}, "to": {"machine": "gpu", "port": 8000}}),
+            json!({"from": {"machine": "pro", "port": 3000}, "to": {"machine": "*", "port": 8000}}),
+            json!({"from": {"machine": "local", "port": 3000}, "to": {"machine": "gpu", "port": 8000}}),
+        ] {
+            let outcome = machine_tool(&ctx, "machine_forward", &bad).await;
+            assert!(outcome.is_error, "{outcome:?}");
+            assert!(outcome.content.contains("machine:"), "{}", outcome.content);
+        }
+        let bad_port = machine_tool(
+            &ctx,
+            "machine_forward",
+            &json!({"from": {"machine": "pro", "port": 0}, "to": {"machine": "gpu", "port": 8000}}),
+        )
+        .await;
+        assert!(bad_port.is_error, "{bad_port:?}");
+        assert!(bad_port.content.contains("port:"), "{}", bad_port.content);
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn forward_tool_denied_permission_does_not_touch_peers() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = ctx_for(dir.path()).await;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        ctx.permission_asker = Some(Arc::new(TestAsker {
+            calls: calls.clone(),
+            allow: false,
+        }));
+        put_machine(&ctx.store, "gpu-denied", "a2V5LWRlbmllZA").await;
+        put_machine(&ctx.store, "pro-denied", "a2V5LWRlbmllZA").await;
+        let outcome = machine_tool(
+            &ctx,
+            "machine_forward",
+            &json!({
+                "from": {"machine": "gpu-denied", "port": 3000},
+                "to": {"machine": "pro-denied", "port": 8000}
+            }),
+        )
+        .await;
+        assert!(outcome.is_error);
+        assert!(
+            outcome.content.contains(
+                "[BLOCKED] machine_forward on gpu-denied:3000 pro-denied:8000 was not approved."
+            ),
+            "{}",
+            outcome.content
+        );
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        let missing = machine_tool(&ctx, "machine_unforward", &json!({})).await;
+        assert!(missing.is_error);
+        assert!(missing.content.contains("id:"), "{}", missing.content);
+    }
+
+    #[tokio::test]
+    async fn forward_and_unforward_tools_drive_peer_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = ctx_for(dir.path()).await;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        ctx.permission_asker = Some(Arc::new(TestAsker {
+            calls: calls.clone(),
+            allow: true,
+        }));
+        put_machine(&ctx.store, "gpu-tool", "a2V5LWdwdQ").await;
+        put_machine(&ctx.store, "pro-tool", "a2V5LXBybw").await;
+        let gpu = fake_peer("gpu-tool", "a2V5LWdwdQ");
+        let pro = fake_peer("pro-tool", "a2V5LXBybw");
+        let outcome = machine_tool(
+            &ctx,
+            "machine_forward",
+            &json!({
+                "from": {"machine": "pro-tool", "port": 3000},
+                "to": {"machine": "gpu-tool", "port": 8000}
+            }),
+        )
+        .await;
+        assert!(!outcome.is_error, "{}", outcome.content);
+        let id = outcome.metadata.as_ref().unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            outcome.content,
+            format!("Forwarding pro-tool:3000 to gpu-tool:8000 ({id}).")
+        );
+        {
+            let calls = calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].action, "machine_forward");
+            assert_eq!(calls[0].resources, vec!["pro-tool:3000 gpu-tool:8000"]);
+            assert_eq!(
+                calls[0].save,
+                Some(vec!["pro-tool:3000 gpu-tool:8000".to_string()])
+            );
+        }
+        assert!(
+            gpu.received
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|ty| ty == "peer-allow")
+        );
+        assert!(
+            pro.received
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|ty| ty == "peer-forward")
+        );
+        let unforwarded = machine_tool(&ctx, "machine_unforward", &json!({"id": id})).await;
+        assert!(!unforwarded.is_error, "{}", unforwarded.content);
+        assert_eq!(unforwarded.content, "{\"removed\":true}");
+        assert_eq!(unforwarded.metadata.as_ref().unwrap()["removed"], true);
+        for peer in [&gpu, &pro] {
+            assert!(
+                peer.received
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|ty| ty == "peer-revoke")
+            );
+        }
+        let again = machine_tool(&ctx, "machine_unforward", &json!({"id": id})).await;
+        assert_eq!(again.content, "{\"removed\":false}");
+        drop_peer(gpu);
+        drop_peer(pro);
     }
 }

@@ -1276,8 +1276,16 @@ use `bulk-read`/`bulk-write` channels on mux links for files over
 `FileInfo`, buffered reads cap at 64 MiB (16 MiB on workerd
 budgets), `bulk-write` sends an outcome JSON as `DATA(MSG_END |
 FIN)`, and failures reset the channel; smaller operations ride
-control-channel JSON. Divergences: peer links and Iroh relay
-reach are not implemented yet.
+control-channel JSON. Peer links are brokered by the home: on-demand
+`peer-accept`/`peer-connect` links keyed by both paired machine keys,
+`peer-receive`/`peer-send` file copies (with revoke on failure or
+interruption, no revoke on lost answer), `peer-allow`/`peer-forward`
+port forwards with id tracking, `peer-revoke`, `peer-close` and
+worker-reported `peer-closed`; hello `links` are reused and links
+ended while a worker was away are closed on reconnect. Divergence:
+the native `@number0/iroh` relay transport is not available in this
+build, so peer links use the existing worker links and join strings
+carry only URL reach (upstream's binding-missing fallback).
 
 Machine driver + tools (same flag): a process driver tracks
 per-machine processes (`started` pid settling, `failed`
@@ -1288,15 +1296,17 @@ escalation, stdin writes ≤64KiB chunks with pending guard,
 fails tracked processes `Restarted`; same instance re-attaches
 from delivered offsets (attach messages are sent by the link
 handler after registration). Tools: `machine_list` (Info list),
-`machine_copy`/`machine_move` (streamed through this server via
-sibling temp + atomic move, including same-machine temp moves;
-source removed on move; broker approval for external endpoints),
-`cd` (session cwd override in plugin_kv `opencode.session`,
+`machine_copy`/`machine_move` (two paired machines copy over the
+peer link; transfers with this server stream through it via sibling
+temp + atomic move; source removed on move; broker approval for
+external endpoints), `machine_forward`/`machine_unforward`
+(`machine_forward` permission action with resource `"from to"`,
+peers exchange `peer-allow`/`peer-forward`, unforward revokes both
+ends), `cd` (session cwd override in plugin_kv `opencode.session`,
 applied from the next step — the run loop re-reads it each step;
 instruction selection and relative tool paths honor it; machine
 targets validated by fs stat with upstream texts, store errors
 surface as `Unable to change working directory to …`).
-`machine_forward`/`unforward` refuse typed until peer links.
 Shell routing: when the shell tool's workdir (explicit or the
 session cwd) names a live machine, the command runs there via
 the driver (`<shell> -c <command>` argv, hello shell defaulting
@@ -1306,7 +1316,8 @@ foreground races completion/cancel/timeout exactly like local
 shell, background/timeout detach with `<background-result>`
 notification. Divergences: no link failover/draining, no direct
 worker-to-worker transfers (all relayed), approvals ride the
-broker question instead of permission rules, `cd` external
+broker question instead of permission rules (machine_forward uses
+the canonical asker when attached), `cd` external
 authorization is not enforced (documented), machine shell env
 does not forward caller `env_extra` beyond the session overlay.
 

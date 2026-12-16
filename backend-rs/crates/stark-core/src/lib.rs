@@ -43,6 +43,7 @@ pub mod machine_link;
 pub mod machine_mux;
 pub mod machine_noise;
 pub mod machine_path;
+pub mod machine_peer;
 pub mod machine_tools;
 mod notes;
 pub mod plugins;

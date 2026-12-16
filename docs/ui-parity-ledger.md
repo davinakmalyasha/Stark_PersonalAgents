@@ -135,10 +135,14 @@ each gap is tracked until the backend supplies the field.
    (three renderings of one call today: live / liveTimeline / replay).
    Replay should carry the same fields as live `tool_finished`.
    (Backend-side status: a canonical `GET /api/experimental/session/{id}/log`
-   stream plus a durable projector now replay the canonical events coherently.
-   The frontend still replays the Stark `/log`; adopting the canonical log as
-   the history transport is a transport swap, not done — live enrichment below
-   covers the streaming path only.)
+   stream plus a durable projector replay the canonical events coherently.
+   Frontend: after every Stark durable catch-up pass lands (`log.synced`),
+   the driver fetches the canonical projector log and forwards only the
+   enrichment companions (`session.step.started`, `session.tool.success`,
+   `session.tool.failed`) into the frame stream, so replayed tool rows
+   enrich to real call ids/full outputs/model exactly like live rows
+   (incremental adoption; the Stark `/log` remains the transcript replay
+   transport).)
 8. **Full tool output in deltas.** Live `tool_finished.text` is a 300-char
    preview (`stark-core`), so expanded read/grep/error bodies truncate
    mid-line wherever metadata doesn't independently carry full output

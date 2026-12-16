@@ -2636,6 +2636,7 @@ fn recover_native(
     if !catch_up_native(
         host,
         port,
+        chat_id,
         &log_base,
         state_path,
         active_path,
@@ -2700,6 +2701,36 @@ fn probe_settled_native(
     true
 }
 
+/// After a durable replay pass, forward the canonical companions
+/// (step identity, tool completions) from the projector-derived session
+/// log so replayed tool rows enrich to full outputs and real call ids
+/// (ledger gap 7, incremental adoption). Best-effort: any failure here
+/// leaves the Stark replay exactly as it was.
+#[cfg(not(target_arch = "wasm32"))]
+fn forward_canonical_enrichment(
+    host: &str,
+    port: u16,
+    chat_id: &str,
+    tx: &std::sync::mpsc::Sender<crate::stream::SseFrame>,
+) {
+    use crate::stream::SseFrame;
+    let path = format!("/api/experimental/session/{chat_id}/log");
+    let mut on_frame = |frame: SseFrame| -> bool {
+        if frame.event == "log.synced" {
+            return false;
+        }
+        if matches!(
+            frame.event.as_str(),
+            "session.step.started" | "session.tool.success" | "session.tool.failed"
+        ) {
+            tx.send(frame).is_ok()
+        } else {
+            true
+        }
+    };
+    let _ = crate::transport::get_sse(host, port, &path, &mut on_frame);
+}
+
 /// Durable catch-up: replay `/log` from the machine's cursor, apply the
 /// durable frames the machine keeps, drain the buffered live handoff, and
 /// reconcile when the machine asks for the final state. Returns false when
@@ -2709,6 +2740,7 @@ fn probe_settled_native(
 fn catch_up_native(
     host: &str,
     port: u16,
+    chat_id: &str,
     log_base: &str,
     state_path: &str,
     active_path: &str,
@@ -2810,6 +2842,11 @@ fn catch_up_native(
         }
         if stop || driver.is_terminal() {
             return false;
+        }
+        // The replay pass landed (log.synced seen): enrich it with the
+        // canonical companions before any fetch-state/resync/live step.
+        if synced {
+            forward_canonical_enrichment(host, port, chat_id, tx);
         }
         // Interpret the pass's terminal effects before looping.
         let mut saw_fetch_state = false;
@@ -3153,7 +3190,17 @@ async fn recover_wasm(
         }
     }
     let log_base = format!("/api/chats/{chat_id}/log");
-    if !catch_up_wasm(&log_base, state_path, active_path, driver, tx, budget).await {
+    if !catch_up_wasm(
+        chat_id,
+        &log_base,
+        state_path,
+        active_path,
+        driver,
+        tx,
+        budget,
+    )
+    .await
+    {
         return false;
     }
     sleep_ms(RUN_RECOVERY_BASE_MS as i32).await;
@@ -3207,9 +3254,37 @@ async fn probe_settled_wasm(
     true
 }
 
+/// Wasm twin of the native canonical-enrichment forward (gap 7).
+#[cfg(target_arch = "wasm32")]
+async fn forward_canonical_enrichment_wasm(
+    chat_id: &str,
+    tx: &std::sync::mpsc::Sender<crate::stream::SseFrame>,
+) {
+    use crate::stream::SseFrame;
+    let path = format!("/api/experimental/session/{chat_id}/log");
+    let mut on_frame = |frame: SseFrame| -> bool {
+        if frame.event == "log.synced" {
+            return false;
+        }
+        if matches!(
+            frame.event.as_str(),
+            "session.step.started" | "session.tool.success" | "session.tool.failed"
+        ) {
+            tx.send(frame).is_ok()
+        } else {
+            true
+        }
+    };
+    if let Ok(response) = crate::transport::open_sse(&path).await {
+        let _ = crate::transport::read_sse(response, &mut on_frame).await;
+    }
+}
+
 /// Wasm twin of [`catch_up_native`].
 #[cfg(target_arch = "wasm32")]
+#[allow(clippy::too_many_arguments)]
 async fn catch_up_wasm(
+    chat_id: &str,
     log_base: &str,
     state_path: &str,
     active_path: &str,
@@ -3306,6 +3381,11 @@ async fn catch_up_wasm(
         }
         if stop || driver.is_terminal() {
             return false;
+        }
+        // The replay pass landed (log.synced seen): enrich it with the
+        // canonical companions before any fetch-state/resync/live step.
+        if synced {
+            forward_canonical_enrichment_wasm(chat_id, tx).await;
         }
         let mut saw_fetch_state = false;
         let mut saw_settle = false;
@@ -10352,6 +10432,89 @@ mod tests {
                 .count(),
             2,
             "{requests:?}"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn dropped_feed_catch_up_forwards_canonical_enrichment() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let events = std::sync::Arc::new(AtomicUsize::new(0));
+        let handler_events = events.clone();
+        let full = "a".repeat(400);
+        let preview = "a".repeat(300);
+        let server = MockServer::start(move |method, path, _body| {
+            match (method, path) {
+            ("POST", "/api/chats/c1/run") => (
+                202,
+                r#"{"accepted":true,"chat_id":"c1","run_id":"run-1","after_seq":5}"#
+                    .to_string(),
+            ),
+            ("GET", "/api/chats/c1/events") => {
+                let count = handler_events.fetch_add(1, Ordering::SeqCst);
+                if count == 0 {
+                    (
+                        200,
+                        "data: {\"type\":\"server.connected\",\"data\":{\"chat_id\":\"c1\",\"running\":true,\"seq\":5}}\n\n".to_string(),
+                    )
+                } else {
+                    (
+                        200,
+                        concat!(
+                            "data: {\"type\":\"server.connected\",\"data\":{\"chat_id\":\"c1\",\"running\":true,\"seq\":6}}\n\n",
+                            "data: {\"type\":\"done\",\"data\":{\"status\":\"complete\"}}\n\n"
+                        )
+                        .to_string(),
+                    )
+                }
+            }
+            ("GET", p) if p.starts_with("/api/runs/active") => {
+                (200, r#"{"running":true,"chat_id":"c1"}"#.to_string())
+            }
+            ("GET", p) if p.starts_with("/api/state") => (
+                200,
+                r#"{"active_node":"agent","outputs":{},"token_usage":{}}"#.to_string(),
+            ),
+            ("GET", p) if p.starts_with("/api/chats/c1/log") => (
+                200,
+                format!(
+                    "data: {{\"type\":\"delta\",\"durable\":{{\"aggregateID\":\"c1\",\"seq\":6,\"version\":1}},\"data\":{{\"kind\":\"tool_finished\",\"role\":\"assistant\",\"tool\":\"read_file\",\"ok\":true,\"ms\":42,\"text\":\"{preview}\"}}}}\n\ndata: {{\"type\":\"log.synced\",\"aggregateID\":\"c1\",\"seq\":6}}\n\n"
+                ),
+            ),
+            ("GET", p) if p.starts_with("/api/experimental/session/c1/log") => (
+                200,
+                format!(
+                    "data: {{\"type\":\"session.step.started\",\"data\":{{\"sessionID\":\"c1\",\"assistantMessageID\":\"step-1\",\"agent\":\"dev\",\"model\":{{\"providerID\":\"p\",\"id\":\"m\"}}}}}}\n\ndata: {{\"type\":\"session.tool.success\",\"data\":{{\"sessionID\":\"c1\",\"assistantMessageID\":\"step-1\",\"id\":\"call-42\",\"content\":[{{\"type\":\"text\",\"text\":\"{full}\"}}]}}}}\n\ndata: {{\"type\":\"log.synced\",\"data\":{{}}}}\n\n"
+                ),
+            ),
+            _ => (404, "{}".to_string()),
+        }
+        });
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        drive_chat_run_native("127.0.0.1", server.port, "c1", run_request("hello"), tx);
+        let frames: Vec<_> = rx.try_iter().collect();
+        let snapshot_at = frames.iter().position(|frame| {
+            frame.event == "delta" && frame.data["kind"] == serde_json::json!("tool_finished")
+        });
+        let enriched_at = frames
+            .iter()
+            .position(|frame| frame.event == "session.tool.success");
+        assert!(
+            snapshot_at.is_some() && enriched_at.is_some() && snapshot_at < enriched_at,
+            "stark snapshot replays first, canonical enrichment follows: {frames:?}"
+        );
+        let enriched = &frames[enriched_at.unwrap()];
+        assert_eq!(enriched.data["id"], serde_json::json!("call-42"));
+        assert_eq!(frames.last().unwrap().event, "done");
+        assert!(
+            server
+                .requests()
+                .iter()
+                .any(|line| line == "GET /api/experimental/session/c1/log"),
+            "{:?}",
+            server.requests()
         );
     }
 

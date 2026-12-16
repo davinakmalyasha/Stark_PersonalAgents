@@ -12,8 +12,13 @@
 //!
 //! Scope boundaries (documented divergences from upstream's
 //! Effect/Bun host):
-//! - Effect-style plugins (`{ id, effect }`) fail to load with a
-//!   clear message; only promise-style `setup` plugins activate.
+//! - Effect-style plugins (`{ id, effect }`) run through a bundled
+//!   subset of the `effect` module (`js/effect_shim.js`: generators,
+//!   combinators, Context/Layer, scopes/finalizers, fibers,
+//!   Deferred/Duration/Option/Either/Result/Exit/Stream basics, and
+//!   a pragmatic Schema builder). Full Effect semantics, services,
+//!   streams and the upstream host's service-provided domains are not
+//!   complete.
 //! - TypeScript sources are type-stripped by span splicing over
 //!   the oxc AST (`ts_strip`): annotations, interfaces, generics,
 //!   `as`/`satisfies`/non-null unwraps, type-only imports/exports,
@@ -26,8 +31,8 @@
 //!   open object schema.
 //! - JS has no Node/Bun APIs: `node:*` and unknown bare imports fail
 //!   module resolution. `@opencode/plugin*` imports resolve to a
-//!   `Plugin.define` identity shim; `effect` imports resolve to a
-//!   throwing stub so Effect-style plugins fail truthfully.
+//!   `Plugin.define` identity shim; `effect` imports resolve to the
+//!   bundled subset shim (unsupported APIs fail at call time).
 //! - `ctx.location.project` is Stark's harness-root invention
 //!   (global inventory model). Foreign-tool `update` wraps the
 //!   original execute (reachable via `ctx.tool.call`) and
@@ -349,12 +354,11 @@ fn is_shim_specifier(name: &str) -> bool {
 
 fn shim_source(specifier: &str) -> String {
     if specifier == "effect" || specifier.starts_with("effect/") {
-        return "const fail = () => { throw new Error(\"effect is not available in the Stark JS host; use the promise plugin API ({ id, setup })\"); };\n\
-export const Effect = new Proxy({}, { get: () => fail });\n\
-export const Schema = new Proxy({}, { get: () => fail });\n\
-export const Layer = new Proxy({}, { get: () => fail });\n\
-export const Context = new Proxy({}, { get: () => fail });\n\
-export default { Effect, Schema, Layer, Context };\n"
+        return include_str!("../js/effect_shim.js").to_string();
+    }
+    if specifier == "@opencode/plugin/effect" || specifier.starts_with("@opencode/plugin/effect/") {
+        return "export const Plugin = { define: (definition) => definition };\n\
+export function define(definition) { return definition; }\nexport default Plugin;\n"
             .to_string();
     }
     if specifier.starts_with("@opencode/schema/") {
@@ -740,6 +744,7 @@ globalThis.__starkMakeContext = (options, location) => {
       hook: (name, callback) => {
         (globalThis.__starkHooks[name] ||= []).push(callback);
         host.hook(name);
+        return Promise.resolve();
       },
     },
     storage: {
@@ -1020,73 +1025,74 @@ pub fn load_local(target: &LocalTarget) -> Result<LoadedPlugin, String> {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let outcome = state.context.with(|ctx| -> Result<(String, Option<GuiBundle>), String> {
-            let attempt = || -> JsResult<(String, Option<GuiBundle>)> {
-            install_host(ctx.clone(), &collected, &storage, &storage_file, &instance)?;
-            let _: JsValue = ctx.eval(PRELUDE)?;
-            let module_name = target.entrypoint.to_string_lossy().replace('\\', "/");
-            let module_source = std::fs::read_to_string(&target.entrypoint)
-                .map_err(|io| msg_error(&ctx, &io.to_string()))?;
-            let module_source = maybe_transpile(&module_name, module_source)
-                .map_err(|message| msg_error(&ctx, &message))?;
-            let declared = Module::declare(ctx.clone(), module_name.as_str(), module_source)?;
-            let (module, promise) = declared.eval()?;
-            settle(&ctx, &promise).map_err(|message| msg_error(&ctx, &message))?;
-            let namespace: Object = module.namespace()?;
-            let default: Object = namespace
-                .get("default")
-                .map_err(|_| msg_error(&ctx, MODULE_SHAPE_ERROR))?;
-            let id: String = default
-                .get("id")
-                .map_err(|_| msg_error(&ctx, MODULE_SHAPE_ERROR))?;
-            if id.is_empty() {
-                return Err(msg_error(&ctx, MODULE_SHAPE_ERROR));
-            }
-            // Upstream's module union prefers `effect` when both are
-            // present; mirroring that precedence here means an
-            // effect-bearing definition is unsupported even with a
-            // setup function alongside.
-            if default.get::<_, Function>("effect").is_ok() {
-                return Err(msg_error(
-                    &ctx,
-                    "Effect-style plugins are not supported by this host; export a promise-style definition with a setup function.",
-                ));
-            }
-            let setup: Option<Function> = default.get("setup")?;
-            let Some(setup) = setup else {
-                return Err(msg_error(&ctx, MODULE_SHAPE_ERROR));
-            };
-            let make_context: Function = ctx.globals().get("__starkMakeContext")?;
-            let location = json!({
-                "directory": target.location_directory,
-                "project": {
-                    "id": "stark-harness",
-                    "directory": target.location_directory,
-                    "canonical": target.location_directory,
-                },
+        let outcome = state
+            .context
+            .with(|ctx| -> Result<(String, Option<GuiBundle>), String> {
+                let attempt = || -> JsResult<(String, Option<GuiBundle>)> {
+                    install_host(ctx.clone(), &collected, &storage, &storage_file, &instance)?;
+                    let _: JsValue = ctx.eval(PRELUDE)?;
+                    let module_name = target.entrypoint.to_string_lossy().replace('\\', "/");
+                    let module_source = std::fs::read_to_string(&target.entrypoint)
+                        .map_err(|io| msg_error(&ctx, &io.to_string()))?;
+                    let module_source = maybe_transpile(&module_name, module_source)
+                        .map_err(|message| msg_error(&ctx, &message))?;
+                    let declared =
+                        Module::declare(ctx.clone(), module_name.as_str(), module_source)?;
+                    let (module, promise) = declared.eval()?;
+                    settle(&ctx, &promise).map_err(|message| msg_error(&ctx, &message))?;
+                    let namespace: Object = module.namespace()?;
+                    let default: Object = namespace
+                        .get("default")
+                        .map_err(|_| msg_error(&ctx, MODULE_SHAPE_ERROR))?;
+                    let id: String = default
+                        .get("id")
+                        .map_err(|_| msg_error(&ctx, MODULE_SHAPE_ERROR))?;
+                    if id.is_empty() {
+                        return Err(msg_error(&ctx, MODULE_SHAPE_ERROR));
+                    }
+                    let make_context: Function = ctx.globals().get("__starkMakeContext")?;
+                    let location = json!({
+                        "directory": target.location_directory,
+                        "project": {
+                            "id": "stark-harness",
+                            "directory": target.location_directory,
+                            "canonical": target.location_directory,
+                        },
+                    });
+                    let plugin_context: JsValue = make_context.call((
+                        json_to_js(&ctx, &target.options)?,
+                        json_to_js(&ctx, &location)?,
+                    ))?;
+                    // Upstream's module union prefers `effect` when both are present.
+                    if let Ok(effect_fn) = default.get::<_, Function>("effect") {
+                        let effect_result: JsValue = effect_fn.call((plugin_context,))?;
+                        let run: Function = ctx.globals().get("__starkRunMaybeEffect")?;
+                        let promise: Promise = run.call((effect_result,))?;
+                        settle(&ctx, &promise).map_err(|message| msg_error(&ctx, &message))?;
+                    } else {
+                        let setup: Option<Function> = default.get("setup")?;
+                        let Some(setup) = setup else {
+                            return Err(msg_error(&ctx, MODULE_SHAPE_ERROR));
+                        };
+                        let setup_result: JsValue = setup.call((plugin_context,))?;
+                        if setup_result.is_function() {
+                            // Upstream runs a function return as the plugin's
+                            // cleanup on unload; keep it reachable by name.
+                            ctx.globals().set("__starkCleanup", setup_result)?;
+                        } else if let Some(promise) = setup_result.into_promise() {
+                            settle(&ctx, &promise).map_err(|message| msg_error(&ctx, &message))?;
+                        }
+                    }
+                    // A sync setup may queue tool.transform callbacks as
+                    // microtasks; drain them before snapshotting tools.
+                    drain_jobs(&ctx);
+                    Ok((id.clone(), gui_bundle_for(target, &id)))
+                };
+                match attempt() {
+                    Ok(value) => Ok(value),
+                    Err(error) => Err(caught_message(&ctx, error)),
+                }
             });
-            let plugin_context: JsValue = make_context.call((
-                json_to_js(&ctx, &target.options)?,
-                json_to_js(&ctx, &location)?,
-            ))?;
-            let setup_result: JsValue = setup.call((plugin_context,))?;
-            if setup_result.is_function() {
-                // Upstream runs a function return as the plugin's
-                // cleanup on unload; keep it reachable by name.
-                ctx.globals().set("__starkCleanup", setup_result)?;
-            } else if let Some(promise) = setup_result.into_promise() {
-                settle(&ctx, &promise).map_err(|message| msg_error(&ctx, &message))?;
-            }
-            // A sync setup may queue tool.transform callbacks as
-            // microtasks; drain them before snapshotting tools.
-            drain_jobs(&ctx);
-            Ok((id.clone(), gui_bundle_for(target, &id)))
-            };
-            match attempt() {
-                Ok(value) => Ok(value),
-                Err(error) => Err(caught_message(&ctx, error)),
-            }
-        });
         outcome?
     };
 
@@ -1236,7 +1242,7 @@ impl PluginInstance {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.context.with(|ctx| {
             if let Ok(promise) = ctx.eval::<Promise, _>(
-                "Promise.resolve().then(() => { const f = globalThis.__starkCleanup; return typeof f === \"function\" ? f() : undefined; })",
+                "Promise.resolve().then(async () => { const f = globalThis.__starkCleanup; if (typeof f === \"function\") await f(); if (typeof globalThis.__starkDisposeEffects === \"function\") await globalThis.__starkDisposeEffects(); })",
             ) {
                 // The promise may reject; settle's error is ignored
                 // (cleanup is best-effort) but jobs are pumped.
@@ -1960,6 +1966,83 @@ mod tests {
         });
         drop(context);
         drop(runtime);
+    }
+
+    #[tokio::test]
+    async fn effect_style_plugin_supports_layers_and_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("p.js");
+        std::fs::write(
+            &entry,
+            r#"import { Effect, Context, Layer } from "effect";
+const Greeting = Context.GenericTag("acme/Greeting");
+const layer = Layer.succeed(Greeting, "hello");
+export default {
+  id: "acme.effect-layer",
+  effect: (ctx) => Effect.gen(function* () {
+    const greeting = yield* Effect.service(Greeting);
+    const values = yield* Effect.all([Effect.succeed(1), Effect.promise(async () => 2)]);
+    yield* ctx.tool.transform((editor) => editor.add({
+      name: "layer_tool",
+      description: "Layer tool",
+      input: { type: "object" },
+      execute: () => Effect.succeed({ content: greeting + ":" + (values[0] + values[1]) }),
+    }));
+  }).pipe(Effect.provide(layer)),
+};
+"#,
+        )
+        .unwrap();
+        let loaded = load_local(&target_for(dir.path(), entry)).expect("load layer plugin");
+        activate(&loaded);
+        let ctx = stark_tools::ToolContext::new(
+            dir.path().to_path_buf(),
+            "chat-layer",
+            std::sync::Arc::new(stark_tools::QuestionBroker::default()),
+        );
+        let outcome = stark_tools::dispatch("layer_tool", &json!({}), &ctx).await;
+        assert_eq!(outcome.content, "hello:3", "{outcome:?}");
+    }
+
+    #[tokio::test]
+    async fn effect_style_plugin_runs_generators_schema_and_hooks() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("p.js");
+        std::fs::write(
+            &entry,
+            r#"import { Effect, Schema } from "effect";
+import { Plugin } from "@opencode/plugin/effect";
+export default Plugin.define({
+  id: "acme.effect",
+  effect: (ctx) => Effect.gen(function* () {
+    const answer = yield* Effect.sync(() => 41);
+    yield* ctx.tool.transform((editor) => editor.add({
+      name: "eff",
+      description: "Effect tool",
+      input: { type: "object" },
+      execute: (input) => Effect.gen(function* () {
+        const parsed = Schema.decodeUnknownSync(Schema.Struct({ v: Schema.Number, label: Schema.optional(Schema.String) }))(input);
+        const n = yield* Effect.promise(() => Promise.resolve(answer + 1));
+        return { content: "effect:" + n + ":" + parsed.v + ":" + input.label };
+      }),
+    }));
+    yield* ctx.tool.hook("execute.before", (event) => Effect.sync(() => {
+      if (event.tool === "eff") event.input.v += 1;
+    }));
+  }),
+});
+"#,
+        )
+        .unwrap();
+        let loaded = load_local(&target_for(dir.path(), entry)).expect("load effect plugin");
+        activate(&loaded);
+        let ctx = stark_tools::ToolContext::new(
+            dir.path().to_path_buf(),
+            "chat-effect",
+            std::sync::Arc::new(stark_tools::QuestionBroker::default()),
+        );
+        let outcome = stark_tools::dispatch("eff", &json!({"v": 1, "label": "hi"}), &ctx).await;
+        assert_eq!(outcome.content, "effect:42:2:hi", "{outcome:?}");
     }
 
     #[test]

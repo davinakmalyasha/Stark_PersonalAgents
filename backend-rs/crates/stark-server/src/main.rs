@@ -24279,7 +24279,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             plugins_dir.join("fx.js"),
-            "export default { id: \"acme.fx\", effect: () => ({}) };\n",
+            "export default { id: \"acme.fx\", effect: () => { throw new Error(\"effect-boom\"); } };\n",
         )
         .unwrap();
         // GUI plugin directory: plugin.toml + valid server entry.
@@ -24333,9 +24333,9 @@ mod tests {
             .find(|plugin| {
                 plugin["state"]["error"]
                     .as_str()
-                    .is_some_and(|e| e.contains("Effect-style"))
+                    .is_some_and(|e| e.contains("effect-boom"))
             })
-            .expect("effect plugin failure");
+            .expect("effect plugin failure surfaces its thrown error");
         assert_eq!(fx["state"]["status"], "failed");
 
         // The registered tool is advertised with its JSON schema.

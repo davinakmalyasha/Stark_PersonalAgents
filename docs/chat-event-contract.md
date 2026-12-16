@@ -1586,14 +1586,18 @@ drop, selectors are no-ops, `-target` disables earlier entries
 in place). Per-workspace plugin roots are not scanned (global
 inventory model). Local plugins activate through the Stark JS
 host (`stark-js-host`, QuickJS): promise-style
-`export default {id, setup}` definitions run with a host context
-(`tool.transform`/`list`/`hook` with `execute.before`/
-`execute.after`, `storage`, `options`, `location`; other
-upstream domains throw "not available"), their tools join the
-model tool surface and dispatch like built-ins, and failures
-(invalid shape, setup throws, Effect-style definitions,
-unsupported TypeScript syntax) list as `failed` with the host
-error. TypeScript sources (`.ts`/`.tsx`/`.mts`/`.cts`) are
+`export default {id, setup}` and Effect-style `{id, effect}`
+definitions run with a host context (`tool.transform`/`list`/`hook`
+with `execute.before`/`execute.after`, `storage`, `options`,
+`location`; other upstream domains throw "not available").
+Effect-style plugins use a bundled `effect` shim (generators/fn,
+combinators, catch/map, Context/Layer services, scopes/finalizers,
+fibers, Deferred/Duration/Option/Either/Result/Exit, basic Stream,
+pragmatic Schema); full Effect semantics and service-provided
+domains are not complete. Tools join the model tool surface and
+dispatch like built-ins; failures (invalid shape, setup/effect
+throws, unsupported TypeScript syntax) list as `failed` with the
+host error. TypeScript sources (`.ts`/`.tsx`/`.mts`/`.cts`) are
 type-stripped before evaluation (annotations, interfaces,
 generics, `as`/`satisfies`/non-null unwraps, type-only
 imports, `implements`, modifier keywords removed via oxc AST

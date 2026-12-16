@@ -167,8 +167,11 @@ fn plugin_inventory_harness(harness: &std::path::Path) -> Vec<Value> {
     plugins
 }
 
-const PLUGIN_PACKAGE_UNSUPPORTED_ERROR: &str =
-    "Package plugins are not supported by this server yet";
+fn duplicate_plugin_failed(source: Value, id: &str) -> Value {
+    let mut failed = discovered_plugin_failed(source, &format!("Duplicate plugin ID: {id}"));
+    failed["id"] = json!(id);
+    failed
+}
 
 fn discovered_plugin_failed(source: Value, error: &str) -> Value {
     let digest = stark_store::blob_hash(format!("{source}:{error}").as_bytes());
@@ -440,8 +443,13 @@ fn discovered_plugins_harness(harness_root: &std::path::Path) -> Vec<Value> {
     let active_keys: std::collections::HashSet<String> = ops
         .iter()
         .filter(|(_, _, enabled, _)| *enabled)
-        .filter(|(_, source, _, _)| source["type"] == "local")
-        .filter_map(|(_, source, _, _)| source["path"].as_str().map(str::to_string))
+        .filter_map(|(_, source, _, _)| {
+            if source["type"] == "local" {
+                source["path"].as_str().map(str::to_string)
+            } else {
+                source["target"].as_str().map(str::to_string)
+            }
+        })
         .collect();
     stark_js_host::retain_loaded(&active_keys, &harness);
     let mut seen_ids: std::collections::HashSet<String> = [
@@ -455,25 +463,156 @@ fn discovered_plugins_harness(harness_root: &std::path::Path) -> Vec<Value> {
         .filter(|(_, _, enabled, _)| *enabled)
         .map(|(_, source, _, options)| {
             if source["type"] != "local" {
-                return discovered_plugin_failed(source, PLUGIN_PACKAGE_UNSUPPORTED_ERROR);
+                let target_spec = source["target"].as_str().unwrap_or_default().to_string();
+                let cache_root = harness.join(".deep_agents").join("cache");
+                // During an update the previous generation keeps
+                // serving (upstream supervisor retention) flagged
+                // `updating`; otherwise install, then auto-update
+                // following specs that are outdated (upstream
+                // supervisor cycle, compressed to inventory time).
+                let updating = crate::npm_cache::is_updating(&cache_root, &target_spec);
+                let installed = if updating {
+                    Ok(crate::npm_cache::resolve(&cache_root, &target_spec))
+                } else {
+                    match crate::npm_cache::add(&cache_root, &target_spec) {
+                        Err(error) => Err(error),
+                        Ok(mut pkg) => {
+                            if crate::npm_cache::follows(&cache_root, &target_spec)
+                                && crate::npm_cache::check(&cache_root, &target_spec) == Ok(true)
+                                && let Ok(updated) =
+                                    crate::npm_cache::update(&cache_root, &target_spec)
+                            {
+                                pkg = updated;
+                            }
+                            Ok(pkg)
+                        }
+                    }
+                };
+                return match installed {
+                    Err(error) => discovered_plugin_failed(source, &error),
+                    Ok(pkg) => {
+                        let pkg_dir = std::path::PathBuf::from(&pkg.directory);
+                        let mut source_out = source.clone();
+                        if let Some(version) = &pkg.version {
+                            source_out["version"] = json!(version);
+                        }
+                        if updating {
+                            source_out["updating"] = json!(true);
+                        }
+                        let Some(_entrypoint) = stark_js_host::resolve_server_entrypoint(&pkg_dir)
+                        else {
+                            if let Some(manifest) = stark_js_host::find_gui_manifest(&pkg_dir)
+                                && let Some(bundle) = stark_js_host::make_gui_bundle(
+                                    &pkg_dir,
+                                    &manifest,
+                                    &pkg.name,
+                                    &options,
+                                    &[],
+                                )
+                            {
+                                if !seen_ids.insert(pkg.name.clone()) {
+                                    return duplicate_plugin_failed(source, &pkg.name);
+                                }
+                                stark_js_host::register_gui_bundle(&pkg.name, bundle.clone());
+                                return json!({
+                                    "id": pkg.name,
+                                    "source": source_out,
+                                    "features": stark_js_host::entrypoint_features(
+                                        &pkg_dir,
+                                        Some(&bundle),
+                                        false,
+                                    ),
+                                    "state": {"status": "active"},
+                                });
+                            }
+                            return discovered_plugin_failed(
+                                source,
+                                &format!("Plugin entrypoint not found: {target_spec}"),
+                            );
+                        };
+                        let load_from = |dir: &std::path::Path,
+                                         options: Value|
+                         -> Result<Arc<stark_js_host::LoadedPlugin>, String> {
+                            let entrypoint =
+                                stark_js_host::resolve_server_entrypoint(dir).ok_or_else(|| {
+                                    format!("Plugin entrypoint not found: {target_spec}")
+                                })?;
+                            stark_js_host::load_cached(stark_js_host::LocalTarget {
+                                source_key: target_spec.clone(),
+                                entrypoint,
+                                directory: dir.to_path_buf(),
+                                location_directory: harness.to_string_lossy().to_string(),
+                                options,
+                                storage_dir: harness
+                                    .join(".deep_agents")
+                                    .join("plugin-storage"),
+                            })
+                        };
+                        let loaded = match load_from(&pkg_dir, options.clone()) {
+                            Ok(loaded) => Ok(loaded),
+                            Err(error) => {
+                                // Upstream supervisor rejects a newly
+                                // installed broken generation so the
+                                // previous one loads instead.
+                                let rejected = !updating
+                                    && pkg.version.is_some()
+                                    && crate::npm_cache::reject(
+                                        &cache_root,
+                                        &target_spec,
+                                        pkg.version.as_deref().unwrap_or_default(),
+                                    );
+                                if rejected {
+                                    let previous =
+                                        crate::npm_cache::resolve(&cache_root, &target_spec);
+                                    let previous_dir =
+                                        std::path::PathBuf::from(&previous.directory);
+                                    if previous_dir != pkg_dir {
+                                        load_from(&previous_dir, options.clone())
+                                            .map_err(|_| error.clone())
+                                    } else {
+                                        Err(error)
+                                    }
+                                } else {
+                                    Err(error)
+                                }
+                            }
+                        };
+                        match loaded {
+                            Ok(loaded) => {
+                                if !seen_ids.insert(loaded.id.clone()) {
+                                    return duplicate_plugin_failed(source, &loaded.id);
+                                }
+                                stark_js_host::activate(&loaded);
+                                json!({
+                                    "id": loaded.id,
+                                    "source": source_out,
+                                    "features": stark_js_host::entrypoint_features(
+                                        &pkg_dir,
+                                        loaded.gui.as_ref(),
+                                        true,
+                                    ),
+                                    "state": {"status": "active"},
+                                })
+                            }
+                            Err(error) => discovered_plugin_failed(source, &error),
+                        }
+                    }
+                };
             }
             let path = source["path"].as_str().unwrap_or_default().to_string();
             let source_path = std::path::Path::new(&path);
             let Some(entrypoint) = stark_js_host::resolve_server_entrypoint(source_path) else {
                 // GUI-only plugin (upstream loads it active with its
                 // package id and no server part).
-                let manifest = source_path.join("plugin.toml");
-                if source_path.is_dir() && manifest.is_file() {
+                if let Some(manifest) = stark_js_host::find_gui_manifest(source_path) {
                     let id = stark_js_host::package_id_for_dir(source_path);
                     if let Some(bundle) =
                         stark_js_host::make_gui_bundle(source_path, &manifest, &id, &options, &[])
                     {
                         if !seen_ids.insert(id.clone()) {
-                            return discovered_plugin_failed(
-                                source,
-                                &format!("Duplicate plugin ID: {id}"),
-                            );
+                            return duplicate_plugin_failed(source, &id);
                         }
+                        stark_js_host::register_gui_bundle(&id, bundle.clone());
                         return json!({
                             "id": id,
                             "source": source,
@@ -506,10 +645,7 @@ fn discovered_plugins_harness(harness_root: &std::path::Path) -> Vec<Value> {
             match stark_js_host::load_cached(target) {
                 Ok(loaded) => {
                     if !seen_ids.insert(loaded.id.clone()) {
-                        return discovered_plugin_failed(
-                            source,
-                            &format!("Duplicate plugin ID: {}", loaded.id),
-                        );
+                        return duplicate_plugin_failed(source, &loaded.id);
                     }
                     stark_js_host::activate(&loaded);
                     json!({
@@ -569,8 +705,13 @@ pub(crate) async fn plugin_gui_handler(
     // Loading the inventory activates local plugins (cached), so a
     // GUI bundle exists exactly when the plugin lists active.
     let harness = state.harness_root.clone();
-    let _ = tokio::task::spawn_blocking(move || plugin_inventory_harness(&harness)).await;
-    if let Some(bundle) = stark_js_host::lookup_gui_bundle(id) {
+    let inventory = tokio::task::spawn_blocking(move || plugin_inventory_harness(&harness))
+        .await
+        .unwrap_or_default();
+    let listed_active = inventory
+        .iter()
+        .any(|plugin| plugin["id"] == *id && plugin["state"]["status"] == "active");
+    if listed_active && let Some(bundle) = stark_js_host::lookup_gui_bundle(id) {
         return Json(json!({
             "location": {"directory": directory, "project": project},
             "data": {
@@ -594,9 +735,9 @@ pub(crate) async fn plugin_gui_handler(
 }
 
 /// `POST /api/plugin/check` (upstream `plugin.check`): a named
-/// target must be a package in the current inventory (unknown
-/// targets error); known targets return the inventory unchanged
-/// (no registry client yet, so nothing is ever outdated).
+/// target must be a package in the current inventory (validated
+/// before any registry query); outdated/updating flags merge
+/// into package sources.
 pub(crate) async fn plugin_check_handler(
     State(state): State<ServerState>,
     Query(query): Query<std::collections::HashMap<String, String>>,
@@ -627,6 +768,38 @@ pub(crate) async fn plugin_check_handler(
             Some("target"),
         );
     }
+    let harness = state.harness_root.clone();
+    let check_target = target.clone();
+    let inventory = tokio::task::spawn_blocking(move || {
+        let mut inventory = inventory;
+        let cache_root = harness.join(".deep_agents").join("cache");
+        let targets_to_check: Vec<String> = match &check_target {
+            Some(target) => vec![target.clone()],
+            None => plugin_package_targets(&inventory),
+        };
+        for package_target in targets_to_check {
+            let outdated = crate::npm_cache::check(&cache_root, &package_target) == Ok(true);
+            let updating = crate::npm_cache::is_updating(&cache_root, &package_target);
+            if !outdated && !updating {
+                continue;
+            }
+            for plugin in inventory.iter_mut() {
+                if plugin["source"]["type"] == "package"
+                    && plugin["source"]["target"] == package_target
+                {
+                    if outdated {
+                        plugin["source"]["outdated"] = json!(true);
+                    }
+                    if updating {
+                        plugin["source"]["updating"] = json!(true);
+                    }
+                }
+            }
+        }
+        inventory
+    })
+    .await
+    .unwrap_or_default();
     Json(json!({
         "location": {"directory": directory, "project": project},
         "data": Value::Array(inventory),
@@ -636,9 +809,9 @@ pub(crate) async fn plugin_check_handler(
 
 /// `POST /api/plugin/update` (upstream `plugin.update`): payload
 /// decode, then location resolution, then the unknown-target
-/// check; known package targets fail aggregated as unavailable
-/// (no updater exists yet); an empty target list is a no-op 204
-/// once location resolves.
+/// check; known package targets reinstall via the npm cache
+/// (failures aggregated as unavailable); an empty target list is
+/// a no-op 204 once location resolves.
 pub(crate) async fn plugin_update_handler(
     State(state): State<ServerState>,
     Query(query): Query<std::collections::HashMap<String, String>>,
@@ -677,15 +850,36 @@ pub(crate) async fn plugin_update_handler(
         );
     }
     if !targets.is_empty() {
-        let failures = targets
+        let cache_root = state.harness_root.join(".deep_agents").join("cache");
+        let results = tokio::task::spawn_blocking(move || {
+            targets
+                .iter()
+                .map(|target| {
+                    (
+                        target.clone(),
+                        crate::npm_cache::update(&cache_root, target),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+        let failures = results
             .iter()
-            .map(|target| format!("{target}: Plugin updates are not supported by this server"))
+            .filter_map(|(target, result)| {
+                result
+                    .as_ref()
+                    .err()
+                    .map(|error| format!("{target}: {error}"))
+            })
             .collect::<Vec<_>>()
             .join("; ");
-        return service_unavailable(
-            format!("Failed to update plugin packages: {failures}"),
-            "plugin",
-        );
+        if !failures.is_empty() {
+            return service_unavailable(
+                format!("Failed to update plugin packages: {failures}"),
+                "plugin",
+            );
+        }
     }
     StatusCode::NO_CONTENT.into_response()
 }

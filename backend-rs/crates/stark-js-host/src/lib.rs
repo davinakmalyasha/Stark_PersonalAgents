@@ -269,12 +269,44 @@ pub fn make_gui_bundle(
     })
 }
 
-fn gui_bundle_for(target: &LocalTarget, plugin_id: &str) -> Option<GuiBundle> {
-    let dir = &target.directory;
-    let manifest = dir.join("plugin.toml");
-    if !manifest.is_file() {
+/// Resolves a plugin directory's `./gui-experimental` manifest
+/// (upstream `Host.resolveGui`): an exports-declared Psychoscript
+/// `plugin.toml` target for named packages, else the conventional
+/// root `plugin.toml`. Legacy `.cjs`/`.js` GUI bundles are
+/// unsupported (upstream warns and drops them).
+pub fn find_gui_manifest(dir: &Path) -> Option<PathBuf> {
+    let manifest = read_manifest(dir);
+    let named = manifest.as_ref().is_some_and(|value| {
+        value
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|name| !name.is_empty())
+            && value.get("exports").is_some()
+    });
+    if named {
+        let exports = manifest.as_ref().and_then(|value| value.get("exports"))?;
+        let target = export_target(exports, &["./gui-experimental"])?;
+        let path = dir.join(target.trim_start_matches("./"));
+        if !path.is_file() {
+            return None;
+        }
+        if path.extension().is_some_and(|ext| ext == "toml") {
+            return Some(path);
+        }
+        tracing::warn!(
+            target: "stark_js_plugin",
+            "ignoring legacy/unsupported ./gui-experimental target {}",
+            path.display()
+        );
         return None;
     }
+    let conventional = dir.join("plugin.toml");
+    conventional.is_file().then_some(conventional)
+}
+
+fn gui_bundle_for(target: &LocalTarget, plugin_id: &str) -> Option<GuiBundle> {
+    let dir = &target.directory;
+    let manifest = find_gui_manifest(dir)?;
     let entrypoint_bytes = std::fs::read(&target.entrypoint).unwrap_or_default();
     make_gui_bundle(
         dir,
@@ -1440,6 +1472,7 @@ pub fn retain_loaded(active_source_keys: &std::collections::HashSet<String>, har
     for plugin in removed {
         stark_tools::unregister_plugin_tools(&plugin.id);
         plugin.instance.run_cleanup();
+        drop_gui_bundle(&plugin.id);
     }
 }
 
@@ -1467,16 +1500,48 @@ fn plugins_snapshot() -> Vec<Value> {
         .collect()
 }
 
-/// Looks up a loaded plugin's GUI bundle by plugin id.
-pub fn lookup_gui_bundle(plugin_id: &str) -> Option<GuiBundle> {
-    let guard = CACHE
+static GUI_BUNDLES: Mutex<Option<HashMap<String, GuiBundle>>> = Mutex::new(None);
+
+/// Registers a GUI-only plugin's bundle (plugins without a server
+/// entrypoint have no loaded instance to carry it).
+pub fn register_gui_bundle(plugin_id: &str, bundle: GuiBundle) {
+    let mut guard = GUI_BUNDLES
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    guard.as_ref()?.values().find_map(|entry| {
-        (entry.plugin.id == plugin_id)
-            .then(|| entry.plugin.gui.clone())
-            .flatten()
-    })
+    guard
+        .get_or_insert_with(HashMap::new)
+        .insert(plugin_id.to_string(), bundle);
+}
+
+fn drop_gui_bundle(plugin_id: &str) {
+    let mut guard = GUI_BUNDLES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(map) = guard.as_mut() {
+        map.remove(plugin_id);
+    }
+}
+
+/// Looks up a loaded plugin's GUI bundle by plugin id.
+pub fn lookup_gui_bundle(plugin_id: &str) -> Option<GuiBundle> {
+    {
+        let guard = CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(bundle) = guard.as_ref().and_then(|map| {
+            map.values().find_map(|entry| {
+                (entry.plugin.id == plugin_id)
+                    .then(|| entry.plugin.gui.clone())
+                    .flatten()
+            })
+        }) {
+            return Some(bundle);
+        }
+    }
+    let guard = GUI_BUNDLES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.as_ref().and_then(|map| map.get(plugin_id).cloned())
 }
 
 #[cfg(test)]

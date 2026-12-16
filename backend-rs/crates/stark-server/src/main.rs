@@ -56,6 +56,7 @@ mod group_runner;
 mod harness_lock;
 mod inbox_loop;
 mod machines;
+mod npm_cache;
 mod pairing;
 mod permissions;
 mod projects;
@@ -23565,11 +23566,20 @@ mod tests {
         .unwrap();
         // Directory without any entrypoint: gated out of the inventory.
         std::fs::create_dir_all(plugins_dir.join("empty-one")).unwrap();
-        // Configured entries: package later removed, local relative, package kept.
+        // Configured entries: package later removed, local relative,
+        // package kept (a file: spec that cannot install, so the
+        // failure is deterministic without network access).
+        let pkg_spec = format!(
+            "pkg-two@file:{}",
+            dir.path()
+                .join("no-such-pkg")
+                .to_string_lossy()
+                .replace('\\', "/")
+        );
         let config_dir = dir.path().join(".deep_agents").join("config");
         std::fs::write(
             config_dir.join("opencode.json"),
-            json!({"plugins": ["pkg-one@1.0", "./local-two.ts", "-pkg-one@1.0", "pkg-two"]})
+            json!({"plugins": ["pkg-one@1.0", "./local-two.ts", "-pkg-one@1.0", pkg_spec]})
                 .to_string(),
         )
         .unwrap();
@@ -23614,7 +23624,7 @@ mod tests {
             .filter(|source| source["type"] == "package")
             .map(|source| source["target"].as_str().unwrap())
             .collect();
-        assert_eq!(packages, vec!["pkg-two"], "{sources:?}");
+        assert_eq!(packages, vec![pkg_spec.as_str()], "{sources:?}");
         let failed = plugins
             .iter()
             .filter(|plugin| plugin["state"]["status"] == "failed")
@@ -23629,28 +23639,29 @@ mod tests {
         );
         let pkg = plugins
             .iter()
-            .find(|plugin| plugin["source"]["target"] == "pkg-two")
+            .find(|plugin| plugin["source"]["target"] == pkg_spec)
             .unwrap();
         assert!(
             pkg["state"]["error"]
                 .as_str()
                 .unwrap()
-                .contains("not supported"),
+                .contains("Failed to install"),
             "{pkg}"
         );
 
-        // Check passes for a known package target; update fails unavailable.
+        // Check passes for a known package target (not installed ->
+        // never outdated); update fails aggregated unavailable.
         let checked = permissions::plugin_check_handler(
             State(state.clone()),
             Query(Default::default()),
-            Json(json!({"target": "pkg-two"})),
+            Json(json!({"target": pkg_spec})),
         )
         .await;
         assert_eq!(checked.status(), StatusCode::OK);
         let updated = permissions::plugin_update_handler(
             State(state.clone()),
             Query(Default::default()),
-            Json(json!({"targets": ["pkg-two"]})),
+            Json(json!({"targets": [pkg_spec.clone()]})),
         )
         .await;
         assert_eq!(updated.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -23664,7 +23675,7 @@ mod tests {
             value["message"]
                 .as_str()
                 .unwrap()
-                .contains("Failed to update plugin packages: pkg-two:"),
+                .contains(&format!("Failed to update plugin packages: {pkg_spec}:")),
             "{value}"
         );
     }
@@ -23795,6 +23806,62 @@ mod tests {
             "{value}"
         );
         assert!(!value["data"]["revision"].as_str().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn plugin_package_installs_and_activates() {
+        if !npm_cache::npm_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
+        // A real plugin package on disk, installed via a file: spec.
+        let pkg_dir = dir.path().join("acme-pkg-src");
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        std::fs::write(
+            pkg_dir.join("package.json"),
+            "{\"name\":\"acme-local-plugin\",\"version\":\"2.0.0\",\"exports\":{\".\":\"./index.js\"}}",
+        )
+        .unwrap();
+        std::fs::write(
+            pkg_dir.join("index.js"),
+            "export default { id: \"acme.packaged\", setup: async (ctx) => { await ctx.tool.transform((e) => e.add({ name: \"pkg_tool\", description: \"p\", input: { type: \"object\" }, execute: async () => ({ content: \"from-package\" }) })); } };\n",
+        )
+        .unwrap();
+        let spec = format!(
+            "acme-local-plugin@file:{}",
+            pkg_dir.to_string_lossy().replace('\\', "/")
+        );
+        let config_dir = dir.path().join(".deep_agents").join("config");
+        std::fs::write(
+            config_dir.join("opencode.json"),
+            json!({"plugins": [spec]}).to_string(),
+        )
+        .unwrap();
+
+        let listed =
+            permissions::plugin_list_handler(State(state.clone()), Query(Default::default())).await;
+        assert_eq!(listed.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(listed.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let plugins = value["data"].as_array().unwrap();
+        let packaged = plugins
+            .iter()
+            .find(|plugin| plugin["id"] == "acme.packaged")
+            .unwrap_or_else(|| panic!("packaged plugin missing: {plugins:?}"));
+        assert_eq!(packaged["state"]["status"], "active", "{packaged}");
+        assert_eq!(packaged["source"]["type"], "package");
+        assert_eq!(packaged["source"]["version"], "2.0.0", "{packaged}");
+
+        let ctx = stark_tools::ToolContext::new(
+            dir.path().to_path_buf(),
+            "chat-pkg-test",
+            state.questions.clone(),
+        );
+        let outcome = stark_tools::dispatch("pkg_tool", &json!({}), &ctx).await;
+        assert_eq!(outcome.content, "from-package", "{outcome:?}");
     }
 
     #[tokio::test]

@@ -1552,9 +1552,13 @@ upstream domains throw "not available"), their tools join the
 model tool surface and dispatch like built-ins, and failures
 (invalid shape, setup throws, Effect-style definitions,
 unparseable TypeScript) list as `failed` with the host error.
-Package plugins list `failed` (no npm installer in this host),
-and duplicate plugin ids list the later one failed (and never
-register). Plugin tools dispatch through the same gates as
+Package plugins install through the npm CLI into a
+generationed cache under `.deep_agents/cache/npm` (upstream
+layout and spec parsing for registry/git shapes; installs are
+cached after the first, failures list `failed` with the
+install error) and activate like locals with their installed
+`version` in the source. Duplicate plugin ids list the later
+one failed (and never register). Plugin tools dispatch through the same gates as
 built-ins (agent allowlist, plan/read-only, Code Mode
 partition), honor `options.codemode: false` (excluded from
 programs) and `options.permission` (permission gate), and
@@ -1568,15 +1572,17 @@ reload retains the previous generation. `GET /api/plugin/gui?id=` serves the bun
 plugin with a `plugin.toml` manifest, otherwise answers the
 tagged `PluginNotFoundError` 404 for any id (including empty);
 a missing `id` parameter is a plain 400.
-`POST /api/plugin/check` returns the inventory unchanged for
-known package targets (no registry client, so nothing is ever
-outdated; payload decode, then location, then a named unknown
-target answers tagged `InvalidRequestError` field `target`),
-and `POST /api/plugin/update` applies the same ordering:
-unknown targets are field-`targets` invalid requests, known
-package targets fail aggregated as tagged
-`ServiceUnavailableError` (no updater exists), and an empty
-list is a 204 no-op once location resolves.
+`POST /api/plugin/check` merges `outdated: true` into a known
+package's source when the registry/git remote reports a newer
+revision (check failures leave the flags unset; payload
+decode, then location, then a named unknown target answers
+tagged `InvalidRequestError` field `target`), and
+`POST /api/plugin/update` applies the same ordering: unknown
+targets are field-`targets` invalid requests, known package
+targets reinstall prefer-online into a new cache generation
+(failures aggregated as tagged `ServiceUnavailableError` service
+`plugin`), and an empty list is a 204 no-op once location
+resolves.
 
 ## Forms
 

@@ -699,6 +699,12 @@ fn parse_whatwg_ipv4(input: &str) -> Option<Ipv4Addr> {
             return None;
         }
     }
+    if numbers.len() == 1 {
+        if numbers[0] >= (1u64 << 32) {
+            return None;
+        }
+        return Some(Ipv4Addr::from(numbers[0] as u32));
+    }
     let last = *numbers.last()?;
     let remaining = 4usize.checked_sub(numbers.len() - 1)?;
     let limit = 256u64.checked_pow(remaining as u32)?;
@@ -865,4 +871,225 @@ pub async fn load_hosts_loopback_set(path: &std::path::Path) -> std::io::Result<
     }
     let text = String::from_utf8_lossy(&bytes);
     Ok(parse_hosts_loopback_entries(&text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixed_resolver(entries: Vec<(&'static str, &'static str, u8)>) -> Resolver {
+        Arc::new(move |host: String| {
+            let results: Vec<ResolvedAddress> = entries
+                .iter()
+                .filter(|(name, _, _)| *name == host)
+                .map(|(_, address, family)| ResolvedAddress {
+                    address: (*address).to_string(),
+                    family: *family,
+                })
+                .collect();
+            Box::pin(async move { Ok(results) }) as ResolverFuture
+        })
+    }
+
+    #[test]
+    fn classifies_addresses_literals_and_hosts_entries() {
+        assert_eq!(classify_ip("127.0.0.1"), AddressClass::Loopback);
+        assert_eq!(classify_ip("10.1.2.3"), AddressClass::Private);
+        assert_eq!(classify_ip("172.16.0.1"), AddressClass::Private);
+        assert_eq!(classify_ip("192.168.1.1"), AddressClass::Private);
+        assert_eq!(classify_ip("100.64.0.1"), AddressClass::Private);
+        assert_eq!(classify_ip("169.254.169.254"), AddressClass::Metadata);
+        assert_eq!(classify_ip("100.100.100.200"), AddressClass::Metadata);
+        assert_eq!(classify_ip("8.8.8.8"), AddressClass::Public);
+        assert_eq!(classify_ip("0.0.0.0"), AddressClass::Reserved);
+        assert_eq!(classify_ip("224.0.0.1"), AddressClass::Reserved);
+        assert_eq!(classify_ip("240.0.0.1"), AddressClass::Reserved);
+        assert_eq!(classify_ip("::1"), AddressClass::Loopback);
+        assert_eq!(classify_ip("::"), AddressClass::Reserved);
+        assert_eq!(classify_ip("ff02::1"), AddressClass::Reserved);
+        assert_eq!(classify_ip("fd00:ec2::254"), AddressClass::Metadata);
+        assert_eq!(classify_ip("fe80::1"), AddressClass::Metadata);
+        assert_eq!(classify_ip("fc00::1"), AddressClass::Private);
+        assert_eq!(
+            classify_ip("64:ff9b::169.254.169.254"),
+            AddressClass::Metadata
+        );
+        assert_eq!(classify_ip("64:ff9b::8.8.8.8"), AddressClass::Public);
+        assert_eq!(classify_ip("64:ff9b:1::8.8.8.8"), AddressClass::Reserved);
+        assert_eq!(classify_ip("2002:7f00:1::"), AddressClass::Loopback);
+        assert_eq!(classify_ip("::ffff:127.0.0.1"), AddressClass::Loopback);
+
+        assert!(is_direct_loopback_address("127.0.0.1"));
+        assert!(is_direct_loopback_address("127.1.2.3"));
+        assert!(is_direct_loopback_address("::1"));
+        assert!(is_direct_loopback_address("::ffff:7f00:1"));
+        assert!(!is_direct_loopback_address("64:ff9b::7f00:1"));
+        assert!(!is_direct_loopback_address("fe80::1%eth0"));
+
+        assert_eq!(parse_ip_literal("2130706433").unwrap().address, "127.0.0.1");
+        assert_eq!(parse_ip_literal("0x7f000001").unwrap().address, "127.0.0.1");
+        assert_eq!(parse_ip_literal("0177.0.0.1").unwrap().address, "127.0.0.1");
+        assert_eq!(parse_ip_literal("127.1").unwrap().address, "127.0.0.1");
+        assert!(parse_ip_literal("not-an-ip").is_none());
+        assert!(is_loopback_host_name("localhost"));
+        assert!(is_loopback_host_name("foo.localhost"));
+        assert!(is_loopback_host_name("127.0.0.1"));
+        assert!(!is_loopback_host_name("example.com"));
+        assert!(is_metadata_host("metadata.google.internal"));
+        assert!(is_metadata_host("METADATA."));
+
+        let hosts = parse_hosts_loopback_entries(
+            "\u{feff}# comment\n127.0.0.1 dev.test alias.test\n10.0.0.1 dup.test\n127.0.0.1 dup.test\n127.0.0.1 metadata\n127.0.0.1 0177.0.0.1\n127.0.0.1 bad.test # trail\n2002:7f00:1:: mapped.test\n",
+        );
+        assert!(hosts.contains("dev.test"));
+        assert!(hosts.contains("alias.test"));
+        assert!(!hosts.contains("dup.test"));
+        assert!(!hosts.contains("metadata"));
+        assert!(hosts.contains("bad.test"));
+        assert!(!hosts.contains("mapped.test"));
+    }
+
+    #[test]
+    fn policy_evaluates_grants_ports_and_localhost_rules() {
+        let policy = make_policy(AttachmentPolicyOptions {
+            allow_private_lan: Some(false),
+            reserved_local_ports: Some(Arc::new(|| HashSet::from([3000]))),
+            ..Default::default()
+        });
+        assert!(
+            policy
+                .evaluate_address("localhost", 8080, "127.0.0.1")
+                .allowed
+        );
+        assert!(
+            policy
+                .evaluate_address("127.0.0.1", 8080, "127.0.0.1")
+                .allowed
+        );
+        let reserved = policy.evaluate_address("localhost", 3000, "127.0.0.1");
+        assert!(!reserved.allowed);
+        assert_eq!(
+            reserved.reason.unwrap(),
+            "Target blocked by egress policy: protected local port."
+        );
+        assert!(
+            !policy
+                .evaluate_address("dev.example", 8080, "127.0.0.1")
+                .allowed
+        );
+        assert!(!policy.evaluate_address("metadata", 80, "8.8.8.8").allowed);
+        assert!(
+            !policy
+                .evaluate_address("example.com", 80, "169.254.169.254")
+                .allowed
+        );
+        assert!(
+            !policy
+                .evaluate_address("foo.localhost", 8080, "8.8.8.8")
+                .allowed
+        );
+        assert!(
+            !policy
+                .evaluate_address("hooks.localhost", 8080, "192.168.1.1")
+                .allowed
+        );
+        let private = policy.evaluate_address("192.168.1.5", 8080, "192.168.1.5");
+        assert!(!private.allowed);
+        policy.grant("192.168.1.5", 8080, &[8081]).unwrap();
+        assert!(
+            policy
+                .evaluate_address("192.168.1.5", 8080, "192.168.1.5")
+                .allowed
+        );
+        assert!(
+            policy
+                .evaluate_address("192.168.1.5", 8081, "192.168.1.5")
+                .allowed
+        );
+        assert!(
+            !policy
+                .evaluate_address("192.168.1.5", 9999, "192.168.1.5")
+                .allowed
+        );
+        assert!(policy.grant("metadata", 80, &[]).is_err());
+        assert!(policy.grant("169.254.169.254", 80, &[]).is_err());
+        assert!(policy.grant("192.168.1.5", 22, &[]).is_err());
+        assert!(policy.grant("192.168.1.5", 8080, &[23]).is_err());
+        policy.grant("dev.example", 8080, &[]).unwrap();
+        assert!(
+            policy
+                .evaluate_address("dev.example", 8080, "127.0.0.1")
+                .allowed
+        );
+        let allow_lan = make_policy(AttachmentPolicyOptions {
+            allow_private_lan: Some(true),
+            ..Default::default()
+        });
+        assert!(
+            allow_lan
+                .evaluate_address("192.168.1.5", 8080, "192.168.1.5")
+                .allowed
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_target_checks_classes_pins_and_hosts_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let hosts = dir.path().join("hosts");
+        std::fs::write(&hosts, "127.0.0.1 hosts-dev.test\n10.0.0.2 private.test\n").unwrap();
+        let resolver = fixed_resolver(vec![
+            ("hosts-dev.test", "127.0.0.1", 4),
+            ("public.test", "8.8.8.8", 4),
+            ("change.test", "8.8.8.8", 4),
+            ("mixed.test", "8.8.8.8", 4),
+            ("mixed.test", "10.0.0.1", 4),
+            ("private.test", "10.0.0.2", 4),
+        ]);
+        let policy = make_policy(AttachmentPolicyOptions {
+            hosts_file_path: Some(hosts.clone()),
+            resolver: Some(resolver),
+            allow_private_lan: Some(true),
+            ..Default::default()
+        });
+        assert!(policy.resolve_target("hosts-dev.test", 8080).await.is_ok());
+        let public = policy.resolve_target("public.test", 443).await.unwrap();
+        assert_eq!(public[0].address, "8.8.8.8");
+        assert!(policy.resolve_target("mixed.test", 443).await.is_err());
+        assert!(policy.resolve_target("metadata", 80).await.is_err());
+        let pin_store = Arc::new(PinStore::new(10, 10));
+        let policy_public = make_policy(AttachmentPolicyOptions {
+            resolver: Some(fixed_resolver(vec![("change.test", "8.8.8.8", 4)])),
+            pin_store: Some(pin_store.clone()),
+            ..Default::default()
+        });
+        policy_public
+            .resolve_target("change.test", 443)
+            .await
+            .unwrap();
+        let policy_local = make_policy(AttachmentPolicyOptions {
+            resolver: Some(fixed_resolver(vec![("change.test", "10.0.0.1", 4)])),
+            allow_private_lan: Some(true),
+            pin_store: Some(pin_store.clone()),
+            ..Default::default()
+        });
+        let changed = policy_local
+            .resolve_target("change.test", 443)
+            .await
+            .unwrap_err();
+        assert!(changed.denied);
+        assert!(changed.message.contains("DNS address class changed"));
+        let policy_plain = make_policy(AttachmentPolicyOptions {
+            resolver: Some(fixed_resolver(vec![("hosts-dev.test", "127.0.0.1", 4)])),
+            ..Default::default()
+        });
+        let refused = policy_plain
+            .resolve_target("hosts-dev.test", 8080)
+            .await
+            .unwrap_err();
+        assert!(refused.denied);
+        assert_eq!(
+            refused.message,
+            "Target blocked by egress policy: loopback target is not authorized."
+        );
+    }
 }

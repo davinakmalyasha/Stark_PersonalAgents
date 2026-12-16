@@ -1506,11 +1506,13 @@ mints single-use gateway tickets whose upgrade starts the binary
 StreamMux server (stream-wire frame codec, per-stream credit
 windows, round-robin DATA with control priority, 128 streams/32
 pending connects/8 MiB per attachment caps, heartbeat, reset/
-half-close, policy-checked TCP targets). Divergences: the upstream
-desktop tool command/request state machine and session permission
-grant/revoke sync are not ported (command reports no pending
-request; result/state stored per attachment), so browser tool
-automation remains Stark's native `browser_act` path.
+half-close, policy-checked TCP targets). Attachments grant the session's browser/skill permission rules
+on attach, revoke them when the attachment closes (keeping the
+grant across replacements), and store/reconcile stale grant-owner
+records in plugin KV. Divergences: the upstream desktop tool
+command/request state machine is not ported (command reports no
+pending request; state/result stored per attachment), so browser
+tool automation remains Stark's native `browser_act` path.
 
 ## Voice routes (canonical)
 

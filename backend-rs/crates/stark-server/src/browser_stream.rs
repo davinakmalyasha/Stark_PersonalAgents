@@ -518,54 +518,40 @@ impl Default for ServerMuxOptions {
 
 impl ServerMuxOptions {
     pub fn from_window(stream_window_bytes: u32, options: Option<ServerMuxOptions>) -> Self {
-        let stream_window = stream_window_bytes.clamp(4096, MAX_STREAM_WINDOW_BYTES);
-        let mut cfg = ServerMuxOptions {
-            stream_window_bytes: stream_window,
-            credit_batch_bytes: (256 * 1024).min(stream_window / 4).max(1),
+        let window = stream_window_bytes.clamp(4096, MAX_STREAM_WINDOW_BYTES);
+        let cfg = options.unwrap_or(ServerMuxOptions {
+            stream_window_bytes: window,
+            credit_batch_bytes: (256 * 1024).min(window / 4).max(1),
             frame_chunk_bytes: FRAME_DATA_CHUNK_BYTES,
             max_streams: MAX_STREAMS_PER_ATTACHMENT,
             max_pending_connects: MAX_PENDING_CONNECTS_PER_ATTACHMENT,
             max_attachment_buffered_bytes: MAX_ATTACHMENT_BUFFERED_BYTES,
-            stream_outbound_high_water_bytes: (256 * 1024).min(stream_window as usize),
+            stream_outbound_high_water_bytes: (256 * 1024).min(window as usize),
             stream_outbound_low_water_bytes: 0,
             heartbeat_interval_ms: 25_000,
             heartbeat_timeout_ms: 60_000,
             connect_timeout_ms: 10_000,
             global_limits: default_global_limits(),
-        };
-        if let Some(options) = options {
-            let frame_chunk = options
-                .frame_chunk_bytes
-                .clamp(1024, MAX_FRAME_PAYLOAD_BYTES);
-            let credit = options.credit_batch_bytes.max(1).min(
-                options
-                    .stream_window_bytes
-                    .clamp(4096, MAX_STREAM_WINDOW_BYTES),
-            );
-            let high = options
-                .stream_outbound_high_water_bytes
-                .max(frame_chunk)
-                .max(FRAME_DATA_CHUNK_BYTES)
-                .min((256 * 1024).max(frame_chunk));
-            cfg = options;
-            cfg.stream_window_bytes = cfg.stream_window_bytes.clamp(4096, MAX_STREAM_WINDOW_BYTES);
-            cfg.credit_batch_bytes = credit;
-            cfg.frame_chunk_bytes = frame_chunk;
-            cfg.max_streams = cfg.max_streams.max(1);
-            cfg.max_pending_connects = cfg.max_pending_connects.max(1);
-            cfg.max_attachment_buffered_bytes = cfg
-                .max_attachment_buffered_bytes
-                .max(cfg.stream_window_bytes as usize);
-            cfg.stream_outbound_high_water_bytes = high;
-            cfg.stream_outbound_low_water_bytes = (high / 2).max(frame_chunk);
-        } else {
-            cfg.stream_outbound_high_water_bytes = (256 * 1024)
-                .min(stream_window as usize)
-                .max(cfg.frame_chunk_bytes);
-            cfg.stream_outbound_low_water_bytes =
-                (cfg.stream_outbound_high_water_bytes / 2).max(cfg.frame_chunk_bytes);
+        });
+        let window = cfg.stream_window_bytes.clamp(4096, MAX_STREAM_WINDOW_BYTES);
+        let frame_chunk = cfg.frame_chunk_bytes.clamp(1024, MAX_FRAME_PAYLOAD_BYTES);
+        let credit = cfg.credit_batch_bytes.max(1).min(window);
+        let high = cfg.stream_outbound_high_water_bytes.max(frame_chunk);
+        let low = (high / 2).max(frame_chunk);
+        ServerMuxOptions {
+            stream_window_bytes: window,
+            credit_batch_bytes: credit,
+            frame_chunk_bytes: frame_chunk,
+            max_streams: cfg.max_streams.max(1),
+            max_pending_connects: cfg.max_pending_connects.max(1),
+            max_attachment_buffered_bytes: cfg.max_attachment_buffered_bytes.max(window as usize),
+            stream_outbound_high_water_bytes: high,
+            stream_outbound_low_water_bytes: low,
+            heartbeat_interval_ms: cfg.heartbeat_interval_ms,
+            heartbeat_timeout_ms: cfg.heartbeat_timeout_ms,
+            connect_timeout_ms: cfg.connect_timeout_ms,
+            global_limits: cfg.global_limits,
         }
-        cfg
     }
 }
 
@@ -622,6 +608,7 @@ struct MuxShared {
     cfg: ServerMuxOptions,
     policy: AttachmentPolicy,
     socket: Arc<dyn MuxSocket>,
+    send_lock: tokio::sync::Mutex<()>,
     inner: Mutex<MuxInner>,
     writer_notify: Notify,
     closed_tx: watch::Sender<Option<MuxCloseInfo>>,
@@ -732,7 +719,7 @@ impl MuxShared {
         }
     }
 
-    fn protocol_fail(&self, reason: &str) {
+    fn protocol_fail(self: &Arc<Self>, reason: &str) {
         {
             let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             if inner.closed {
@@ -749,7 +736,8 @@ impl MuxShared {
         self.shutdown(1002, reason.to_string(), false);
     }
 
-    fn shutdown(&self, code: u16, reason: String, terminate: bool) {
+    fn shutdown(self: &Arc<Self>, code: u16, reason: String, terminate: bool) {
+        let pending_control: Vec<Vec<u8>>;
         {
             let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             if inner.closed {
@@ -760,7 +748,7 @@ impl MuxShared {
             for id in ids {
                 self.cleanup_stream(&mut inner, id, None);
             }
-            inner.control.clear();
+            pending_control = inner.control.drain(..).collect();
             inner.round_robin.clear();
         }
         self.heartbeat_enabled.store(false, Ordering::SeqCst);
@@ -771,15 +759,17 @@ impl MuxShared {
             replaced: code == CLOSE_ATTACHMENT_REPLACED,
         };
         let _ = self.closed_tx.send(Some(info));
-        let socket = self.socket.clone();
+        let shared = self.clone();
         let close_reason = reason.chars().take(120).collect::<String>();
-        let terminate_flag = terminate
-            || !(1000..=1003).contains(&code)
-                && !(1007..=1014).contains(&code)
-                && !(3000..=4999).contains(&code);
         tokio::spawn(async move {
-            let _ = terminate_flag;
-            (socket.close(code, close_reason)).await;
+            let _guard = shared.send_lock.lock().await;
+            let _ = terminate;
+            for frame in pending_control {
+                if shared.socket.send_frame(frame).await.is_err() {
+                    break;
+                }
+            }
+            (shared.socket.close(code, close_reason)).await;
         });
     }
 
@@ -1306,6 +1296,7 @@ impl ServerMux {
             cfg: options,
             policy,
             socket: socket.clone(),
+            send_lock: tokio::sync::Mutex::new(()),
             inner: Mutex::new(MuxInner {
                 streams: HashMap::new(),
                 round_robin: VecDeque::new(),
@@ -1337,7 +1328,11 @@ impl ServerMux {
                     writer_shared.next_outbound_frame(&mut inner)
                 };
                 if let Some(frame) = frame {
-                    if writer_shared.socket.send_frame(frame).await.is_err() {
+                    let result = {
+                        let _lock = writer_shared.send_lock.lock().await;
+                        writer_shared.socket.send_frame(frame).await
+                    };
+                    if result.is_err() {
                         writer_shared.shutdown(1006, "write failed".to_string(), true);
                         return;
                     }
@@ -1352,6 +1347,7 @@ impl ServerMux {
             let timeout = heartbeat_timeout;
             tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(Duration::from_millis(interval));
+                ticker.tick().await;
                 loop {
                     ticker.tick().await;
                     if !heartbeat_shared.heartbeat_enabled.load(Ordering::SeqCst) {
@@ -1363,18 +1359,17 @@ impl ServerMux {
                         heartbeat_shared.shutdown(1001, "heartbeat timeout".to_string(), true);
                         return;
                     }
-                    let counter = {
+                    let token: [u8; 8] = uuid::Uuid::new_v4().as_bytes()[..8]
+                        .try_into()
+                        .expect("8-byte token");
+                    {
                         let mut inner = heartbeat_shared
                             .inner
                             .lock()
                             .unwrap_or_else(|p| p.into_inner());
                         inner.ping_counter += 1;
-                        let value = inner.ping_counter;
-                        let token = value.to_be_bytes();
                         heartbeat_shared.enqueue_control(&mut inner, &Frame::Ping { token });
-                        value
-                    };
-                    let _ = counter;
+                    }
                 }
             });
         }
@@ -1501,3 +1496,463 @@ pub fn connect_reset_code(error: &EgressError) -> u16 {
 
 #[allow(dead_code)]
 fn _keep_tcp_import(_: TcpStream) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::browser_egress::{AttachmentPolicyOptions, make_policy};
+    use std::sync::Mutex as StdMutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    struct MockSocket {
+        frames: StdMutex<Vec<Vec<u8>>>,
+        close: StdMutex<Option<(u16, String)>>,
+        notify: Notify,
+    }
+
+    impl MockSocket {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                frames: StdMutex::new(Vec::new()),
+                close: StdMutex::new(None),
+                notify: Notify::new(),
+            })
+        }
+
+        async fn next_frame(&self) -> Frame {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let notified = self.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                {
+                    let mut frames = self.frames.lock().unwrap();
+                    if !frames.is_empty() {
+                        let raw = frames.remove(0);
+                        return decode_frame(&raw).expect("valid server frame");
+                    }
+                }
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    panic!("timed out waiting for server frame");
+                }
+                let _ = tokio::time::timeout(remaining, notified).await;
+            }
+        }
+
+        async fn wait_close(&self) -> (u16, String) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(close) = self.close.lock().unwrap().clone() {
+                    return close;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for close"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    }
+
+    impl MuxSocket for MockSocket {
+        fn send_frame(
+            &self,
+            data: Vec<u8>,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> {
+            let result = {
+                self.frames.lock().unwrap().push(data);
+                self.notify.notify_waiters();
+                Ok(())
+            };
+            Box::pin(async move { result })
+        }
+
+        fn close(&self, code: u16, reason: String) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+            let mut slot = self.close.lock().unwrap();
+            if slot.is_none() {
+                *slot = Some((code, reason));
+            }
+            drop(slot);
+            self.notify.notify_waiters();
+            Box::pin(async {})
+        }
+    }
+
+    fn test_policy() -> AttachmentPolicy {
+        make_policy(AttachmentPolicyOptions {
+            allow_private_lan: Some(false),
+            ..Default::default()
+        })
+    }
+
+    fn mux_with(socket: Arc<MockSocket>, options: ServerMuxOptions) -> Arc<ServerMux> {
+        ServerMux::new(socket, test_policy(), options)
+    }
+
+    async fn echo_server() -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let (mut reader, mut writer) = stream.split();
+                    let mut buffer = [0u8; 4096];
+                    loop {
+                        match reader.read(&mut buffer).await {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                if writer.write_all(&buffer[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let _ = writer.shutdown().await;
+                });
+            }
+        });
+        port
+    }
+
+    fn send(mux: &ServerMux, frame: Frame) {
+        mux.handle_binary(&encode_frame(&frame).unwrap());
+    }
+
+    #[test]
+    fn codec_round_trips_every_frame_and_rejects_malformed() {
+        let frames = vec![
+            Frame::Open {
+                stream_id: 1,
+                host: "localhost".into(),
+                port: 8080,
+                initial_window: 4096,
+            },
+            Frame::Opened {
+                stream_id: 1,
+                initial_window: 8192,
+            },
+            Frame::Data {
+                stream_id: 2,
+                data: vec![1, 2, 3],
+            },
+            Frame::WindowUpdate {
+                stream_id: 2,
+                delta: 1024,
+            },
+            Frame::Fin { stream_id: 2 },
+            Frame::Reset {
+                stream_id: 3,
+                code: RESET_CANCELLED,
+                reason: "bye".into(),
+            },
+            Frame::Ping { token: [7; 8] },
+            Frame::Pong { token: [9; 8] },
+            Frame::GoAway {
+                code: RESET_PROTOCOL_ERROR,
+                reason: "bad".into(),
+            },
+        ];
+        for frame in frames {
+            let raw = encode_frame(&frame).unwrap();
+            assert_eq!(decode_frame(&raw).unwrap(), frame);
+        }
+        assert!(
+            encode_frame(&Frame::Open {
+                stream_id: 0,
+                host: "localhost".into(),
+                port: 80,
+                initial_window: 4096,
+            })
+            .is_err()
+        );
+        assert!(
+            encode_frame(&Frame::Open {
+                stream_id: 1,
+                host: "evil host".into(),
+                port: 80,
+                initial_window: 4096,
+            })
+            .is_err()
+        );
+        assert!(
+            encode_frame(&Frame::Data {
+                stream_id: 1,
+                data: vec![],
+            })
+            .is_err()
+        );
+        assert!(decode_frame(&[1, 2, 3]).is_err());
+        let mut bad_version = encode_frame(&Frame::Fin { stream_id: 1 }).unwrap();
+        bad_version[0] = 2;
+        assert!(decode_frame(&bad_version).is_err());
+        let mut unknown = encode_frame(&Frame::Fin { stream_id: 1 }).unwrap();
+        unknown[1] = 0x0a;
+        assert!(decode_frame(&unknown).is_err());
+        let mut mismatch = encode_frame(&Frame::Fin { stream_id: 1 }).unwrap();
+        mismatch.push(0);
+        assert!(decode_frame(&mismatch).is_err());
+        // Truncated reason UTF-8 is rejected on decode.
+        let mut raw = encode_frame(&Frame::Reset {
+            stream_id: 1,
+            code: RESET_CANCELLED,
+            reason: "é".into(),
+        })
+        .unwrap();
+        raw.truncate(13);
+        raw[6..10].copy_from_slice(&3u32.to_be_bytes());
+        assert!(decode_frame(&raw).is_err());
+    }
+
+    #[tokio::test]
+    async fn server_mux_opens_echoes_finishes_and_closes() {
+        let port = echo_server().await;
+        let socket = MockSocket::new();
+        let mux = mux_with(
+            socket.clone(),
+            ServerMuxOptions {
+                heartbeat_interval_ms: 0,
+                ..Default::default()
+            },
+        );
+        send(
+            &mux,
+            Frame::Open {
+                stream_id: 1,
+                host: "127.0.0.1".into(),
+                port,
+                initial_window: 64 * 1024,
+            },
+        );
+        match socket.next_frame().await {
+            Frame::Opened {
+                stream_id,
+                initial_window,
+            } => {
+                assert_eq!(stream_id, 1);
+                assert_eq!(initial_window, DEFAULT_STREAM_WINDOW_BYTES);
+            }
+            other => panic!("expected OPENED, got {other:?}"),
+        }
+        send(
+            &mux,
+            Frame::Data {
+                stream_id: 1,
+                data: b"hello".to_vec(),
+            },
+        );
+        let mut echoed = Vec::new();
+        while echoed.len() < 5 {
+            match socket.next_frame().await {
+                Frame::Data { stream_id, data } => {
+                    assert_eq!(stream_id, 1);
+                    echoed.extend_from_slice(&data);
+                }
+                other => panic!("expected DATA, got {other:?}"),
+            }
+        }
+        assert_eq!(echoed, b"hello");
+        send(&mux, Frame::Fin { stream_id: 1 });
+        match socket.next_frame().await {
+            Frame::Fin { stream_id } => assert_eq!(stream_id, 1),
+            other => panic!("expected FIN, got {other:?}"),
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while mux.active_streams() != 0 {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        mux.close(CLOSE_ATTACHMENT_CLOSED, "attachment closed");
+        let info = tokio::time::timeout(Duration::from_secs(5), mux.closed())
+            .await
+            .unwrap();
+        assert_eq!(info.code, CLOSE_ATTACHMENT_CLOSED);
+        assert_eq!(info.reason, "attachment closed");
+    }
+
+    #[tokio::test]
+    async fn server_mux_enforces_policy_limits_window_and_control() {
+        let socket = MockSocket::new();
+        let options = ServerMuxOptions::from_window(
+            4096,
+            Some(ServerMuxOptions {
+                stream_window_bytes: 4096,
+                credit_batch_bytes: 1024,
+                max_streams: 1,
+                heartbeat_interval_ms: 0,
+                ..Default::default()
+            }),
+        );
+        let mux = mux_with(socket.clone(), options);
+        // Policy-denied metadata target.
+        send(
+            &mux,
+            Frame::Open {
+                stream_id: 1,
+                host: "169.254.169.254".into(),
+                port: 80,
+                initial_window: 4096,
+            },
+        );
+        match socket.next_frame().await {
+            Frame::Reset {
+                stream_id,
+                code,
+                reason,
+            } => {
+                assert_eq!(stream_id, 1);
+                assert_eq!(code, RESET_POLICY_DENIED);
+                assert_eq!(
+                    reason,
+                    "Target blocked by egress policy: reserved target address."
+                );
+            }
+            other => panic!("expected policy RESET, got {other:?}"),
+        }
+        // Ping -> pong.
+        send(&mux, Frame::Ping { token: [3; 8] });
+        assert_eq!(socket.next_frame().await, Frame::Pong { token: [3; 8] });
+        // Window cap enforced on inbound DATA for an open stream.
+        let port = echo_server().await;
+        send(
+            &mux,
+            Frame::Open {
+                stream_id: 2,
+                host: "127.0.0.1".into(),
+                port,
+                initial_window: 4096,
+            },
+        );
+        let opened = socket.next_frame().await;
+        assert!(matches!(opened, Frame::Opened { stream_id: 2, .. }));
+        // Second stream denied by max_streams limit.
+        send(
+            &mux,
+            Frame::Open {
+                stream_id: 3,
+                host: "127.0.0.1".into(),
+                port,
+                initial_window: 4096,
+            },
+        );
+        match socket.next_frame().await {
+            Frame::Reset {
+                stream_id,
+                code,
+                reason,
+            } => {
+                assert_eq!(stream_id, 3);
+                assert_eq!(code, RESET_LIMIT_EXCEEDED);
+                assert_eq!(reason, "Browser attachment stream limit exceeded.");
+            }
+            other => panic!("expected limit RESET, got {other:?}"),
+        }
+        // DATA larger than the server receive window exceeds credit.
+        // (4096 window; frame DATA up to 64 KiB would trigger RESET.)
+        send(
+            &mux,
+            Frame::Data {
+                stream_id: 2,
+                data: vec![0u8; 5000],
+            },
+        );
+        match socket.next_frame().await {
+            Frame::Reset {
+                stream_id,
+                code,
+                reason,
+            } => {
+                assert_eq!(stream_id, 2);
+                assert_eq!(code, RESET_PROTOCOL_ERROR);
+                assert_eq!(reason, "Stream receive window exceeded.");
+            }
+            other => panic!("expected window RESET, got {other:?}"),
+        }
+        // Text frames are a protocol failure.
+        mux.handle_text();
+        let _ = socket.next_frame().await;
+        let (code, _) = socket.wait_close().await;
+        assert_eq!(code, 1002);
+    }
+
+    #[tokio::test]
+    async fn server_mux_emits_window_updates_and_duplicate_open_fails() {
+        let port = echo_server().await;
+        let socket = MockSocket::new();
+        let options = ServerMuxOptions::from_window(
+            4096,
+            Some(ServerMuxOptions {
+                stream_window_bytes: 4096,
+                credit_batch_bytes: 1024,
+                heartbeat_interval_ms: 0,
+                ..Default::default()
+            }),
+        );
+        let mux = mux_with(socket.clone(), options);
+        send(
+            &mux,
+            Frame::Open {
+                stream_id: 1,
+                host: "127.0.0.1".into(),
+                port,
+                initial_window: 64 * 1024,
+            },
+        );
+        assert!(matches!(
+            socket.next_frame().await,
+            Frame::Opened { stream_id: 1, .. }
+        ));
+        send(
+            &mux,
+            Frame::Data {
+                stream_id: 1,
+                data: vec![0xab; 2000],
+            },
+        );
+        let mut saw_update = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut echoed = 0usize;
+        while (!saw_update || echoed < 2000) && tokio::time::Instant::now() < deadline {
+            match socket.next_frame().await {
+                Frame::Data { stream_id, data } => {
+                    assert_eq!(stream_id, 1);
+                    echoed += data.len();
+                }
+                Frame::WindowUpdate { stream_id, delta } => {
+                    assert_eq!(stream_id, 1);
+                    assert!(delta >= 1024);
+                    saw_update = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_update, "WINDOW_UPDATE was not emitted");
+        assert_eq!(echoed, 2000);
+        // Duplicate stream id is a protocol failure (GOAWAY + close 1002).
+        send(
+            &mux,
+            Frame::Open {
+                stream_id: 1,
+                host: "127.0.0.1".into(),
+                port,
+                initial_window: 4096,
+            },
+        );
+        let mut saw_goaway = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !saw_goaway && tokio::time::Instant::now() < deadline {
+            if let Frame::GoAway { code, reason } = socket.next_frame().await {
+                saw_goaway = true;
+                assert_eq!(code, RESET_PROTOCOL_ERROR);
+                assert_eq!(reason, "Duplicate streamID 1.");
+            }
+        }
+        assert!(saw_goaway);
+        let (close_code, _) = socket.wait_close().await;
+        assert_eq!(close_code, 1002);
+    }
+}

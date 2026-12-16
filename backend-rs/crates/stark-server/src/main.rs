@@ -23567,6 +23567,434 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn browser_attachment_ticket_stream_and_tunnels() {
+        use crate::browser_stream as sw;
+        use base64::Engine as _;
+        use futures_util::{SinkExt as _, StreamExt as _};
+
+        async fn wait_ticket(session: &str, connection: &str) -> Value {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                match stark_core::plugins::rpc_call(
+                    "experimental.browser",
+                    "tunnel.ticket",
+                    Some(json!({
+                        "sessionID": session,
+                        "connectionID": connection,
+                        "protocol": 1,
+                    })),
+                )
+                .await
+                {
+                    Ok(value) => return value,
+                    Err(error) => {
+                        assert!(
+                            tokio::time::Instant::now() < deadline,
+                            "tunnel.ticket never succeeded: {} {}",
+                            error.error_type,
+                            error.message
+                        );
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                }
+            }
+        }
+
+        async fn next_mux_frame(
+            socket: &mut tokio_tungstenite::WebSocketStream<
+                tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+            >,
+        ) -> sw::Frame {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                assert!(!remaining.is_zero(), "timed out waiting for mux frame");
+                let message = tokio::time::timeout(remaining, socket.next())
+                    .await
+                    .expect("frame within deadline")
+                    .expect("socket open")
+                    .expect("frame ok");
+                if let tokio_tungstenite::tungstenite::Message::Binary(bytes) = message {
+                    return sw::decode_frame(&bytes).expect("valid stream frame");
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
+        let _ = browser_runtime::register(state.clone());
+        let chat = state
+            .store
+            .create_chat(
+                "ws-harness",
+                &state.harness_root.to_string_lossy(),
+                "Browser",
+                "mock",
+            )
+            .await
+            .unwrap();
+        let session = chat["id"].as_str().unwrap().to_string();
+
+        // Random TCP echo target for both StreamMux and legacy tunnel RPCs.
+        let echo_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = echo_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = echo_listener.accept().await {
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+                    let (mut reader, mut writer) = stream.split();
+                    let mut buffer = [0u8; 4096];
+                    loop {
+                        match reader.read(&mut buffer).await {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                if writer.write_all(&buffer[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let _ = writer.shutdown().await;
+                });
+            }
+        });
+
+        let app = Router::new()
+            .route(
+                "/api/experimental/browser/tunnel",
+                get(browser_tunnel_handler),
+            )
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let attach_task = {
+            let session = session.clone();
+            tokio::spawn(async move {
+                stark_core::plugins::rpc_call(
+                    "experimental.browser",
+                    "attach",
+                    Some(json!({
+                        "sessionID": session,
+                        "connectionID": "conn-1",
+                        "version": 4,
+                    })),
+                )
+                .await
+            })
+        };
+        let ticket = wait_ticket(&session, "conn-1").await;
+        assert_eq!(ticket["protocol"], 1);
+        assert_eq!(ticket["path"], "/api/experimental/browser/tunnel");
+        assert!(ticket["expiresIn"].as_i64().unwrap() >= 1);
+        assert!(ticket["ticket"].as_str().unwrap().len() >= 32);
+        // Attaching granted the session its browser permission rules.
+        let permissions = state.store.get_chat(&session).await.unwrap().unwrap()["permissions"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert!(permissions.iter().any(|rule| {
+            rule["action"] == "browser" && rule["resource"] == "*" && rule["effect"] == "allow"
+        }));
+        assert!(permissions.iter().any(|rule| {
+            rule["action"] == "skill" && rule["resource"] == "browser" && rule["effect"] == "allow"
+        }));
+
+        let directory = state.harness_root.to_string_lossy().to_string();
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("location[directory]", &directory)
+            .finish();
+        let url = format!("ws://127.0.0.1:{port}/api/experimental/browser/tunnel?{query}");
+        let request =
+            tokio_tungstenite::tungstenite::client::ClientRequestBuilder::new(url.parse().unwrap())
+                .with_header(
+                    "x-opencode-browser-ticket",
+                    ticket["ticket"].as_str().unwrap(),
+                )
+                .with_header("x-opencode-browser-session", &session)
+                .with_header("x-opencode-browser-connection", "conn-1")
+                .with_header("x-opencode-browser-protocol", "1");
+        let (mut socket, _response) = tokio_tungstenite::connect_async(request)
+            .await
+            .expect("ticket upgrade succeeds");
+
+        async fn send_mux(
+            socket: &mut tokio_tungstenite::WebSocketStream<
+                tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+            >,
+            frame: sw::Frame,
+        ) {
+            let raw = sw::encode_frame(&frame).unwrap();
+            socket
+                .send(tokio_tungstenite::tungstenite::Message::Binary(raw.into()))
+                .await
+                .unwrap();
+        }
+        send_mux(
+            &mut socket,
+            sw::Frame::Open {
+                stream_id: 1,
+                host: "127.0.0.1".to_string(),
+                port: echo_port,
+                initial_window: 64 * 1024,
+            },
+        )
+        .await;
+        match next_mux_frame(&mut socket).await {
+            sw::Frame::Opened {
+                stream_id,
+                initial_window,
+            } => {
+                assert_eq!(stream_id, 1);
+                assert_eq!(initial_window, sw::DEFAULT_STREAM_WINDOW_BYTES);
+            }
+            other => panic!("expected OPENED, got {other:?}"),
+        }
+        send_mux(
+            &mut socket,
+            sw::Frame::Data {
+                stream_id: 1,
+                data: b"hello".to_vec(),
+            },
+        )
+        .await;
+        let mut echoed = Vec::new();
+        while echoed.len() < 5 {
+            match next_mux_frame(&mut socket).await {
+                sw::Frame::Data { stream_id, data } => {
+                    assert_eq!(stream_id, 1);
+                    echoed.extend_from_slice(&data);
+                }
+                other => panic!("expected DATA, got {other:?}"),
+            }
+        }
+        assert_eq!(echoed, b"hello");
+        send_mux(&mut socket, sw::Frame::Fin { stream_id: 1 }).await;
+        match next_mux_frame(&mut socket).await {
+            sw::Frame::Fin { stream_id } => assert_eq!(stream_id, 1),
+            other => panic!("expected FIN, got {other:?}"),
+        }
+        let _ = socket.close(None).await;
+        let attach_outcome = tokio::time::timeout(std::time::Duration::from_secs(5), attach_task)
+            .await
+            .expect("attach settles after tunnel closes")
+            .unwrap()
+            .expect("attach returns outcome");
+        assert_eq!(attach_outcome, Value::String("closed".to_string()));
+        // Closing the attachment revoked its browser permission rules.
+        let permissions = state.store.get_chat(&session).await.unwrap().unwrap()["permissions"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert!(!permissions.iter().any(|rule| {
+            rule["action"] == "browser" && rule["resource"] == "*" && rule["effect"] == "allow"
+        }));
+        assert!(!permissions.iter().any(|rule| {
+            rule["action"] == "skill" && rule["resource"] == "browser" && rule["effect"] == "allow"
+        }));
+
+        // Legacy tunnel RPC pool over a fresh attachment.
+        let attach_task = {
+            let session = session.clone();
+            tokio::spawn(async move {
+                stark_core::plugins::rpc_call(
+                    "experimental.browser",
+                    "attach",
+                    Some(json!({
+                        "sessionID": session,
+                        "connectionID": "conn-2",
+                        "version": 4,
+                    })),
+                )
+                .await
+            })
+        };
+        let _ = wait_ticket(&session, "conn-2").await;
+        let opened = stark_core::plugins::rpc_call(
+            "experimental.browser",
+            "tunnel.open",
+            Some(json!({
+                "sessionID": session,
+                "connectionID": "conn-2",
+                "target": {"host": "127.0.0.1", "port": echo_port},
+            })),
+        )
+        .await
+        .expect("tunnel.open");
+        let tunnel_id = opened.as_str().unwrap().to_string();
+        let write = stark_core::plugins::rpc_call(
+            "experimental.browser",
+            "tunnel.write",
+            Some(json!({
+                "sessionID": session,
+                "connectionID": "conn-2",
+                "tunnelID": tunnel_id,
+                "data": base64_url(b"ping"),
+            })),
+        )
+        .await;
+        assert!(write.is_ok(), "{write:?}");
+        let read = stark_core::plugins::rpc_call(
+            "experimental.browser",
+            "tunnel.read",
+            Some(json!({
+                "sessionID": session,
+                "connectionID": "conn-2",
+                "tunnelID": tunnel_id,
+            })),
+        )
+        .await
+        .expect("tunnel.read");
+        assert_eq!(read["eof"], false);
+        let data = read["data"].as_str().unwrap();
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(data))
+            .unwrap();
+        assert_eq!(decoded, b"ping");
+        let close = stark_core::plugins::rpc_call(
+            "experimental.browser",
+            "tunnel.close",
+            Some(json!({
+                "sessionID": session,
+                "connectionID": "conn-2",
+                "tunnelID": tunnel_id,
+            })),
+        )
+        .await;
+        assert!(close.is_ok());
+
+        // Egress policy refusals map to unavailable RPC errors.
+        let denied = stark_core::plugins::rpc_call(
+            "experimental.browser",
+            "tunnel.open",
+            Some(json!({
+                "sessionID": session,
+                "connectionID": "conn-2",
+                "target": {"host": "169.254.169.254", "port": 80},
+            })),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            denied.message.contains("Target blocked by egress policy"),
+            "{}",
+            denied.message
+        );
+        let bad_grant = stark_core::plugins::rpc_call(
+            "experimental.browser",
+            "tunnel.grant",
+            Some(json!({
+                "sessionID": session,
+                "connectionID": "conn-2",
+                "target": {"host": "metadata", "port": 80},
+            })),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            bad_grant.message,
+            "Cannot grant reserved metadata host: metadata"
+        );
+
+        // Aborting the attach request without a stream closes the attachment
+        // and revokes its grant.
+        attach_task.abort();
+        let _ = attach_task.await;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match stark_core::plugins::rpc_call(
+                "experimental.browser",
+                "tunnel.ticket",
+                Some(json!({
+                    "sessionID": session,
+                    "connectionID": "conn-2",
+                    "protocol": 1,
+                })),
+            )
+            .await
+            {
+                Err(error) if error.message.contains("attachment is unavailable") => break,
+                other => {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "attachment never closed after abort: {other:?}"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }
+        }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let rules = state.store.get_chat(&session).await.unwrap().unwrap()["permissions"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            if !rules
+                .iter()
+                .any(|rule| rule["action"] == "browser" && rule["resource"] == "*")
+            {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "grant not revoked");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        // A new attachment replaces the previous one, whose attach returns replaced.
+        let first_task = {
+            let session = session.clone();
+            tokio::spawn(async move {
+                stark_core::plugins::rpc_call(
+                    "experimental.browser",
+                    "attach",
+                    Some(json!({
+                        "sessionID": session,
+                        "connectionID": "conn-3",
+                        "version": 4,
+                    })),
+                )
+                .await
+            })
+        };
+        let _ = wait_ticket(&session, "conn-3").await;
+        let second_task = {
+            let session = session.clone();
+            tokio::spawn(async move {
+                stark_core::plugins::rpc_call(
+                    "experimental.browser",
+                    "attach",
+                    Some(json!({
+                        "sessionID": session,
+                        "connectionID": "conn-4",
+                        "version": 4,
+                    })),
+                )
+                .await
+            })
+        };
+        let replaced = tokio::time::timeout(std::time::Duration::from_secs(5), first_task)
+            .await
+            .expect("replaced attach settles")
+            .unwrap()
+            .expect("replaced attach outcome");
+        assert_eq!(replaced, Value::String("replaced".to_string()));
+        let _ = wait_ticket(&session, "conn-4").await;
+        let permissions = state.store.get_chat(&session).await.unwrap().unwrap()["permissions"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert!(permissions.iter().any(|rule| {
+            rule["action"] == "browser" && rule["resource"] == "*" && rule["effect"] == "allow"
+        }));
+        second_task.abort();
+        let _ = second_task.await;
+    }
+
+    #[tokio::test]
     async fn plugin_discovery_surfaces_local_and_package_plugins() {
         let dir = tempfile::tempdir().unwrap();
         let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;

@@ -1265,9 +1265,16 @@ shapes close silently. Status renders online (hello
 os/arch/version), incompatible (last refusal), offline (paired),
 unpaired. Home identity: raw 32-byte seed at
 `.deep_agents/machine/home-key` (0o700/0o600, never replaced).
-Divergences: protocol 4 (mux-v1 channels) is refused with the
-protocol-mismatch hint until mux lands; peer links and worker
-update application are not implemented yet.
+Protocol 4 (mux-v1) links run the binary channel multiplexer
+(`machine_mux`): settings exchange with control credit deltas,
+control channel JSON messages with MSG_END reassembly and
+half-window updates, dynamic bulk channels with per-channel
+credit budgets and DRR tier scheduling, reset tombstones,
+GOAWAY draining, and resumable snapshots. Driver fs operations
+still ride control-channel JSON on mux links (bulk channel
+transfers are not used by the Stark driver yet). Divergences:
+peer links and worker update application are not implemented
+yet.
 
 Machine driver + tools (same flag): a process driver tracks
 per-machine processes (`started` pid settling, `failed`

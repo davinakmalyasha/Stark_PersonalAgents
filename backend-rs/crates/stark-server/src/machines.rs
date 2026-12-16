@@ -2,12 +2,13 @@
 //! of upstream `packages/protocol/src/groups/machine.ts`
 //! list/add/remove/update, file ticket/read/list endpoints, and the
 //! Noise-XX worker link (`packages/core/src/machine/{link,frames,
-//! identity,join}.ts`, protocol 3).
+//! identity,join,mux}.ts`, protocols 3 and 4 with mux-v1 channels).
 //!
 //! DIVERGES FROM vendor/opencode (packages/protocol/src/groups/
 //! machine.ts, packages/core/src/machine/):
-//! - Protocol 4 (mux-v1) links are refused with the upstream
-//!   hello-refused hint until mux lands (see machine_link.rs).
+//! - Driver fs operations still ride control-channel JSON on mux
+//!   links (bulk channels are implemented in `machine_mux` but the
+//!   Stark driver does not open them yet).
 //! - Update still reports 503 for offline machines; online update
 //!   application (ToWorker `update`) lands with the worker-driver
 //!   slice. Machine process tools (`cd`, `gpu:` shell routing) are
@@ -1108,23 +1109,58 @@ async fn serve_machine_link(
     let _ = state.store.machine_set_incompatible(&machine, None).await;
     // Resume bookkeeping now; attach/kill/release messages are sent
     // through the outbox AFTER registration below (the connection
-    // must be live for `send_to_worker` to reach it). Protocol-4
-    // hellos are refused before any resume sends.
+    // must be live for `send_to_worker` to reach it).
     let resume_messages = stark_core::machine_driver::on_hello(&machine, &hello);
     let protocol = hello.get("protocol").and_then(Value::as_i64).unwrap_or(3);
     if protocol >= 4 {
-        // Protocol 4 (mux-v1) is not served yet — same refusal hint.
-        let hint = json!({
-            "type": "hello-refused",
-            "reason": "protocol-mismatch",
-            "minProtocol": link::PROTOCOL_MIN,
-            "maxProtocol": link::PROTOCOL_MAX,
-        });
-        if let Ok(frames) = link::frame_message(hint.to_string().as_bytes(), &mut ciphers) {
-            for frame in frames {
-                let _ = tx.send(frame).await;
+        // Protocol 4 (mux-v1): the hello arrived over v3 frames;
+        // the rest of the link runs over the mux session (control
+        // channel JSON parity with v3 messages).
+        let ciphers = Arc::new(tokio::sync::Mutex::new(ciphers));
+        let session = stark_core::machine_mux::MuxSession::open_session(
+            tx.clone(),
+            rx.clone(),
+            ciphers,
+            stark_core::machine_mux::MuxOptions::new(stark_core::machine_mux::Role::Home),
+        )
+        .await;
+        let (outbox_tx, mut outbox_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        let writer_session = session.clone();
+        let abort = tokio::spawn(async move {
+            while let Some(message) = outbox_rx.recv().await {
+                writer_session.send(message);
             }
+        })
+        .abort_handle();
+        let connection = Arc::new(link::MachineConnection {
+            machine: machine.clone(),
+            hello: hello.clone(),
+            key_b64: key_b64.clone(),
+            outbox: outbox_tx,
+            abort,
+        });
+        link::register_connection(connection.clone());
+        for message in resume_messages {
+            let _ = connection.outbox.send(message);
         }
+        loop {
+            let Some(value) = session.next_message().await else {
+                break;
+            };
+            if value.get("type").and_then(Value::as_str) == Some("fs")
+                && value.get("call").is_none()
+            {
+                stark_core::machine_driver::handle_worker_message(&machine, &value);
+                continue;
+            }
+            if value.get("type").and_then(Value::as_str) == Some("hello") {
+                // A second hello ends the link (upstream workerCodec).
+                break;
+            }
+            stark_core::machine_driver::handle_worker_message(&machine, &value);
+        }
+        stark_core::machine_driver::on_disconnect(&machine);
+        link::unregister_connection(&machine, &key_b64);
         return;
     }
     // Outbound pump: one writer encrypts order-preserved driver

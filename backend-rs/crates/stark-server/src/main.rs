@@ -25064,6 +25064,179 @@ mod tests {
         server_task.abort();
     }
 
+    #[tokio::test]
+    async fn machine_link_protocol_4_runs_mux_session() {
+        use stark_core::machine_link as link;
+        use stark_core::machine_mux as mux;
+        use stark_core::machine_noise::{Handshake, KeyPair};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
+        let added = machines::machine_add_handler(
+            State(state.clone()),
+            Json(json!({
+                "name": "gpu-mux",
+                "reach": [{"type": "url", "url": "https://relay.example:4000"}],
+            })),
+        )
+        .await;
+        assert_eq!(added.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(added.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let join = link::decode_join(value["data"]["join"].as_str().unwrap()).unwrap();
+        let home_identity = link::home_identity(dir.path()).unwrap();
+
+        let (ctrl_tx, server_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+        let (server_tx, mut worker_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+        let serve_state = state.clone();
+        let server_task = tokio::spawn(async move {
+            machines::serve_machine_link_for_test(serve_state, server_rx, server_tx).await
+        });
+
+        let worker_seed = [8u8; 32];
+        let worker_signing = ed25519_dalek::SigningKey::from_bytes(&worker_seed);
+        let worker_key = worker_signing.verifying_key().to_bytes();
+        let worker_static = KeyPair {
+            public: {
+                let secret = x25519_dalek::StaticSecret::from([9u8; 32]);
+                x25519_dalek::PublicKey::from(&secret).to_bytes()
+            },
+            private: [9u8; 32],
+        };
+        let mut noise =
+            Handshake::new(true, b"opencode-link-v1", worker_static.clone(), None).unwrap();
+        ctrl_tx.send(noise.write(&[]).unwrap()).await.unwrap();
+        let h1 = noise.hash().unwrap();
+        let m2 = worker_rx.recv().await.unwrap();
+        let payload2 = noise.read(&m2).unwrap();
+        assert_eq!(&payload2[..32], &home_identity.public_key()[..]);
+        let _ = h1;
+        let mut payload3 = worker_key.to_vec();
+        {
+            use ed25519_dalek::Signer as _;
+            let mut signed = b"opencode-link-v1/machine:".to_vec();
+            signed.extend_from_slice(&worker_static.public);
+            signed.extend_from_slice(&noise.hash().unwrap());
+            payload3.extend_from_slice(&worker_signing.sign(&signed).to_bytes());
+        }
+        payload3.push(1u8);
+        payload3.extend_from_slice(&join.secret);
+        ctrl_tx.send(noise.write(&payload3).unwrap()).await.unwrap();
+        let mut worker_ciphers = link::Rekeying::new(noise.split().unwrap(), link::REKEY_INTERVAL);
+        let welcome_frame =
+            tokio::time::timeout(std::time::Duration::from_secs(5), worker_rx.recv())
+                .await
+                .ok()
+                .flatten()
+                .expect("welcome frame");
+        assert_eq!(worker_ciphers.decrypt(&welcome_frame).unwrap(), b"gpu-mux");
+
+        // Hello protocol 4 over v3 frames, then the carrier switches to mux-v1.
+        let home_dir = dir.path().join("worker-home");
+        std::fs::create_dir_all(&home_dir).unwrap();
+        let hello = json!({
+            "type": "hello", "protocol": 4, "os": "linux", "arch": "x64",
+            "home": home_dir.to_string_lossy().replace('\\', "/"),
+            "instance": "inst-mux", "processes": [], "version": "0.2.0",
+        });
+        for frame in link::frame_message(hello.to_string().as_bytes(), &mut worker_ciphers).unwrap()
+        {
+            ctrl_tx.send(frame).await.unwrap();
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while link::live_connection("gpu-mux").is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "mux link never registered"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+
+        // Worker receives the home's Settings frame over mux.
+        let mut settings_frame = None;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline && settings_frame.is_none() {
+            let Ok(Some(ciphertext)) =
+                tokio::time::timeout(std::time::Duration::from_millis(500), worker_rx.recv()).await
+            else {
+                continue;
+            };
+            let Ok(plaintext) = worker_ciphers.decrypt(&ciphertext) else {
+                continue;
+            };
+            if let Ok(frame) = mux::decode_frame(&plaintext) {
+                settings_frame = Some(frame);
+            }
+        }
+        match settings_frame.expect("settings within deadline") {
+            mux::Frame::Settings(settings) => {
+                assert_eq!(settings.channels, vec!["bulk-read", "bulk-write"]);
+            }
+            other => panic!("expected Settings first, got {other:?}"),
+        }
+
+        // Worker sends its Settings and a control-channel message.
+        let worker_settings = mux::encode_frame(&mux::Frame::Settings(mux::Settings {
+            control_credit: mux::DEFAULT_CONTROL_CREDIT,
+            max_bulk_payload: Some(mux::MAX_PAYLOAD as u32),
+            channels: vec!["bulk-read".to_string(), "bulk-write".to_string()],
+        }))
+        .unwrap();
+        ctrl_tx
+            .send(worker_ciphers.encrypt(&worker_settings).unwrap())
+            .await
+            .unwrap();
+        let ping = mux::encode_frame(&mux::Frame::Data {
+            channel_id: mux::CONTROL_CHANNEL,
+            fin: false,
+            msg_end: true,
+            payload: br#"{"type":"ping"}"#.to_vec(),
+        })
+        .unwrap();
+        ctrl_tx
+            .send(worker_ciphers.encrypt(&ping).unwrap())
+            .await
+            .unwrap();
+
+        // Home outbox message arrives on the worker's control channel.
+        let connection = link::live_connection("gpu-mux").expect("live mux connection");
+        connection
+            .outbox
+            .send(json!({"type": "ack-probe", "n": 1}))
+            .unwrap();
+        let mut saw_probe = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline && !saw_probe {
+            let Ok(Some(ciphertext)) =
+                tokio::time::timeout(std::time::Duration::from_millis(500), worker_rx.recv()).await
+            else {
+                continue;
+            };
+            let Ok(plaintext) = worker_ciphers.decrypt(&ciphertext) else {
+                continue;
+            };
+            let Ok(mux::Frame::Data {
+                channel_id,
+                payload,
+                ..
+            }) = mux::decode_frame(&plaintext)
+            else {
+                continue;
+            };
+            if channel_id == mux::CONTROL_CHANNEL {
+                let text = String::from_utf8_lossy(&payload).to_string();
+                if text.contains("ack-probe") {
+                    saw_probe = true;
+                }
+            }
+        }
+        assert!(saw_probe, "home control message arrived over mux");
+        assert!(link::live_connection("gpu-mux").is_some());
+        server_task.abort();
+    }
+
     fn base64_url(bytes: &[u8]) -> String {
         use base64::Engine as _;
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)

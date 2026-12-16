@@ -2,17 +2,17 @@
 //! `packages/core/src/machine/{link,frames,identity,join}.ts` and the
 //! wire-v3 message shapes in `wire.ts` (MIT, OpenCode authors).
 //!
-//! Protocol 3 (framed JSON over one Noise-XX link) is implemented;
-//! protocol 4 (mux-v1 channels) is refused with the upstream
-//! `hello-refused` protocol-mismatch hint. The carrier is a binary
-//! WebSocket (65,535-byte frames max): the server handler wires
-//! tokio-tungstenite to this module's channel pair.
+//! Protocol 3 (framed JSON over one Noise-XX link) and protocol 4
+//! (mux-v1 channels, `machine_mux`) are implemented; out-of-range
+//! protocols get the upstream `hello-refused` protocol-mismatch
+//! hint. The carrier is a binary WebSocket (65,535-byte frames
+//! max): the server handler wires tokio-tungstenite to this
+//! module's channel pair.
 //!
 //! DIVERGES FROM vendor/opencode
 //! (packages/core/src/machine/link.ts):
-//! - Protocol 4 mux-v1 sessions are not served (hello-refused with
-//!   min/max protocol 3 until mux lands); worker-update application
-//!   (ToWorker `update`) is not sent — only classification exists.
+//! - Worker-update application (ToWorker `update`) is not sent —
+//!   only classification exists.
 //! - Home identity persists as a raw 32-byte seed file at
 //!   `<harness>/.deep_agents/machine/home-key` (upstream state dir
 //!   `machine/home-key` + KV variant) with the same never-replace rule.
@@ -42,11 +42,10 @@ const THIRD: usize = KEY_LEN + TAG_LEN + (KEY_LEN + SIGNATURE_LEN + 1 + KEY_LEN)
 const DEADLINE: Duration = Duration::from_secs(10);
 pub const REKEY_INTERVAL: u64 = 1 << 20;
 pub const PROTOCOL_MIN: i64 = 3;
-/// The highest protocol this home actually serves today (3 until
-/// mux-v1 lands; advertised in hello-refused as maxProtocol).
-pub const PROTOCOL_MAX: i64 = 3;
-/// Upstream wire range a worker may speak (3..=4); 4 gets the
-/// protocol-mismatch hint until mux lands.
+/// The highest protocol this home serves (4 = mux-v1, served by
+/// `machine_mux`; advertised in hello-refused as maxProtocol).
+pub const PROTOCOL_MAX: i64 = 4;
+/// Upstream wire range a worker may speak (3..=4).
 pub const PROTOCOL_KNOWN_MAX: i64 = 4;
 pub const WORKER_VERSION: &str = "0.2.0";
 const JOIN_PREFIX: &str = "ocjoin_";

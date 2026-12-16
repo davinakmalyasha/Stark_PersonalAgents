@@ -1495,10 +1495,22 @@ id prefix (Stark session ids differ; mismatches still fail
 closed without burning the ticket).
 Non-upgrade requests get Axum's 426 from the
 `WebSocketUpgrade` extractor before handler checks (upstream
-answers empty 400/403). The attachment owner itself (desktop
-browser machine connection + StreamMux endpoint) lands with
-the desktop browser attachment subsystem; no Stark producer
-registers bindings yet, so unminted tickets still 403.
+answers empty 400/403). Native attachment owner (`browser_runtime`,
+`browser_egress`, `browser_stream`): registers the
+`experimental.browser` RPC definition with attach/state/command/
+result and tunnel.ticket/grant/open/read/write/close; live
+attachments carry per-session attempt generations, egress policy
+(IP classification, DNS pins, hosts-file loopback aliases,
+reserved ports, grants) and a 64-tunnel legacy pool; tunnel.ticket
+mints single-use gateway tickets whose upgrade starts the binary
+StreamMux server (stream-wire frame codec, per-stream credit
+windows, round-robin DATA with control priority, 128 streams/32
+pending connects/8 MiB per attachment caps, heartbeat, reset/
+half-close, policy-checked TCP targets). Divergences: the upstream
+desktop tool command/request state machine and session permission
+grant/revoke sync are not ported (command reports no pending
+request; result/state stored per attachment), so browser tool
+automation remains Stark's native `browser_act` path.
 
 ## Voice routes (canonical)
 

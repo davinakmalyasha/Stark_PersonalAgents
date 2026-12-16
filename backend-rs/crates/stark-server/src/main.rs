@@ -45,6 +45,9 @@ use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
 mod aliases;
+mod browser_egress;
+mod browser_runtime;
+mod browser_stream;
 mod browser_tunnel;
 mod client_mcp;
 mod cloud;
@@ -847,6 +850,7 @@ async fn main() -> anyhow::Result<()> {
     // register at startup; changed events publish onto the owning
     // session's event bus as `rpc.<id>.<event>`.
     let _goal_rpc = stark_core::plugins::register_goal_rpc(state.store.clone());
+    let _browser_runtime = browser_runtime::register(state.clone());
     // Console hosted web search provider (registered when the
     // remote config selects it; harmless to always register).
     stark_store::websearch::register_console_provider(state.store.clone());

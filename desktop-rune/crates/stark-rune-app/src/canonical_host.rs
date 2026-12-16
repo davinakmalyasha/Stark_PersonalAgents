@@ -1518,7 +1518,7 @@ fn settle_rewind_pending<S: opencode_feature_history::RewindHost>(
 }
 
 /// One server-backed revert settlement `(session, attempt, result)`.
-type RewindSettlement = (String, u32, Result<(), String>);
+pub(crate) type RewindSettlement = (String, u32, Result<(), String>);
 
 /// Lazily create a host's revert settlement channel and clone its sender.
 fn rewind_sender(
@@ -1547,6 +1547,7 @@ fn drain_rewind_http(
 
 /// Fire one server-backed revert write (stage/clear/commit — ledger gap
 /// 11 endpoints); the settlement lands on `tx` for the next poll drain.
+#[allow(clippy::too_many_arguments)]
 fn spawn_rewind_http(
     tx: std::sync::mpsc::Sender<RewindSettlement>,
     host: String,

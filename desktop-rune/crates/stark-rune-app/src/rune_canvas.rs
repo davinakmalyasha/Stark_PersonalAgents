@@ -533,8 +533,8 @@ pub struct CanvasState {
     pub rewind_settle_pending: Vec<(String, u32, Result<(), String>)>,
     /// Settlement channel for server-backed revert writes (see the thread
     /// field of the same name; drained into `rewind_settle_pending`).
-    pub rewind_http_tx: Option<std::sync::mpsc::Sender<(String, u32, Result<(), String>)>>,
-    pub rewind_http_rx: Option<std::sync::mpsc::Receiver<(String, u32, Result<(), String>)>>,
+    pub rewind_http_tx: Option<std::sync::mpsc::Sender<crate::canonical_host::RewindSettlement>>,
+    pub rewind_http_rx: Option<std::sync::mpsc::Receiver<crate::canonical_host::RewindSettlement>>,
     /// Canonical toast stack (standalone canvas window).
     pub toast_stack: opencode_ui::toast::StatusToast<crate::canonical_host::StarkToastAction>,
     /// Drawn popup state (user menu etc., `PopupHost`).

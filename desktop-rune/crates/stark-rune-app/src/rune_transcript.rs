@@ -1214,8 +1214,8 @@ pub struct RuneTranscriptState {
     /// Settlement channel for server-backed revert stage/clear/commit
     /// writes: worker threads land `(session, attempt, result)` here and
     /// the poll drains them into `rewind_settle_pending` (gap 11 endpoints).
-    pub rewind_http_tx: Option<std::sync::mpsc::Sender<(String, u32, Result<(), String>)>>,
-    pub rewind_http_rx: Option<std::sync::mpsc::Receiver<(String, u32, Result<(), String>)>>,
+    pub rewind_http_tx: Option<std::sync::mpsc::Sender<crate::canonical_host::RewindSettlement>>,
+    pub rewind_http_rx: Option<std::sync::mpsc::Receiver<crate::canonical_host::RewindSettlement>>,
     /// Canonical-composer attachment cache converted from
     /// `draft_attachments`, synced in polls (see `sync_canonical_attachments`).
     pub canonical_attachments: Vec<opencode_kit::model::Attachment>,

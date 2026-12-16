@@ -308,8 +308,8 @@ pub struct ShellState {
     pub rewind_settle_pending: Vec<(String, u32, Result<(), String>)>,
     /// Settlement channel for server-backed revert writes (see the thread
     /// field of the same name; drained into `rewind_settle_pending`).
-    pub rewind_http_tx: Option<std::sync::mpsc::Sender<(String, u32, Result<(), String>)>>,
-    pub rewind_http_rx: Option<std::sync::mpsc::Receiver<(String, u32, Result<(), String>)>>,
+    pub rewind_http_tx: Option<std::sync::mpsc::Sender<crate::canonical_host::RewindSettlement>>,
+    pub rewind_http_rx: Option<std::sync::mpsc::Receiver<crate::canonical_host::RewindSettlement>>,
     /// Canonical todo pill/panel state (one per window, like the
     /// reference TODO_OPEN/TODO_TICKS slots).
     pub todo_open: bool,

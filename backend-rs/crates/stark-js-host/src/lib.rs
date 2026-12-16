@@ -13,12 +13,16 @@
 //! Scope boundaries (documented divergences from upstream's
 //! Effect/Bun host):
 //! - Effect-style plugins (`{ id, effect }`) run through a bundled
-//!   subset of the `effect` module (`js/effect_shim.js`: generators,
-//!   combinators, Context/Layer, scopes/finalizers, fibers,
-//!   Deferred/Duration/Option/Either/Result/Exit/Stream basics, and
-//!   a pragmatic Schema builder). Full Effect semantics, services,
-//!   streams and the upstream host's service-provided domains are not
-//!   complete.
+//!   subset of the `effect` module (`js/effect_shim.js`): generators
+//!   and `Effect.fn`/`fnUntraced`, combinators (catch/match/timeout/
+//!   provide/services/scheduling shims), Context services/references,
+//!   Layer graph resolution, scopes/finalizers (including host cleanup
+//!   draining), fibers, Deferred/Exit/Duration/Option/Either/Result,
+//!   async-iterable Stream helpers, and a pragmatic Schema builder
+//!   (filters, optional/default, records, StructWithRest, TaggedError,
+//!   base64 bytes, JSON codecs). Full Effect semantics, defect/cause
+//!   fidelity, interruption of running JS, and the upstream host's
+//!   service-provided domains are not complete.
 //! - TypeScript sources are type-stripped by span splicing over
 //!   the oxc AST (`ts_strip`): annotations, interfaces, generics,
 //!   `as`/`satisfies`/non-null unwraps, type-only imports/exports,
@@ -2043,6 +2047,134 @@ export default Plugin.define({
         );
         let outcome = stark_tools::dispatch("eff", &json!({"v": 1, "label": "hi"}), &ctx).await;
         assert_eq!(outcome.content, "effect:42:2:hi", "{outcome:?}");
+    }
+
+    #[tokio::test]
+    async fn effect_shim_runtime_scope_layers_schema_and_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("p.js");
+        std::fs::write(
+            &entry,
+            r#"import { Effect, Context, Layer, Schema, Scope, Result, Option } from "effect";
+class Greeter extends Context.Service()("acme/Greeter") {}
+const Prefix = Context.Reference("acme/Prefix", { defaultValue: () => "hi" });
+const depLayer = Layer.succeed(Prefix, "yo");
+const greeterLayer = Layer.effect(Greeter, Effect.gen(function* () {
+  const prefix = yield* Prefix;
+  return Greeter.of({ greet: (name) => prefix + ":" + name });
+}));
+class Boom extends Schema.TaggedError()("Acme.Error", { message: Schema.String }) {}
+export default {
+  id: "acme.effect-runtime",
+  effect: (ctx) => Effect.gen(function* () {
+    const events = [];
+    const add = Effect.fn("Add.make")(function* (a, b) { return yield* Effect.succeed(a + b); });
+    const total = yield* add(2, 3);
+    yield* Effect.scoped(Effect.gen(function* () {
+      yield* Scope.Scope;
+      yield* Effect.addFinalizer(() => Effect.sync(() => events.push("final")));
+      yield* Effect.acquireRelease(Effect.succeed("res"), (value) => Effect.sync(() => events.push("release:" + value)));
+      events.push("body");
+    }));
+    const greeting = yield* Effect.gen(function* () {
+      const greeter = yield* Greeter;
+      return greeter.greet("stark");
+    }).pipe(Effect.provide(Layer.provide(greeterLayer, depLayer)));
+    const schema = Schema.StructWithRest(Schema.Struct({ host: Schema.String }), [
+      Schema.Record(
+        Schema.String.check(Schema.makeFilter((key) => key !== "host")),
+        Schema.Unknown.check(Schema.makeFilter(() => "unknown parameter")),
+      ),
+    ]);
+    const decoded = yield* Schema.decodeUnknownEffect(schema)({ host: "ok" });
+    const failed = Schema.decodeUnknownResult(schema)({ host: "ok", bad: 1 });
+    const resultValue = Result.gen(function* () {
+      const value = yield* Schema.decodeUnknownResult(Schema.Struct({ n: Schema.Int }))({ n: total }).pipe(
+        Result.map((item) => item.n * 2),
+      );
+      return value;
+    });
+    const timed = yield* Effect.timeoutOption(Effect.never, "1 millis");
+    const boom = new Boom({ message: "boom" });
+    yield* ctx.tool.transform((editor) => editor.add({
+      name: "effect_runtime",
+      description: "Effect runtime",
+      input: { type: "object" },
+      execute: () => Effect.gen(function* () {
+        const caught = yield* Effect.catch(Effect.fail(new Error("x")), (error) => Effect.succeed("caught:" + error.message));
+        return {
+          content: [
+            decoded.host,
+            greeting,
+            events.join(">"),
+            total,
+            Result.isFailure(failed),
+            resultValue.success,
+            Option.isNone(timed),
+            boom._tag,
+            caught,
+          ].join("|"),
+        };
+      }),
+    }));
+  }),
+};
+"#,
+        )
+        .unwrap();
+        let loaded =
+            load_local(&target_for(dir.path(), entry)).expect("load effect runtime plugin");
+        activate(&loaded);
+        let ctx = stark_tools::ToolContext::new(
+            dir.path().to_path_buf(),
+            "chat-effect-runtime",
+            std::sync::Arc::new(stark_tools::QuestionBroker::default()),
+        );
+        let outcome = stark_tools::dispatch("effect_runtime", &json!({}), &ctx).await;
+        assert_eq!(
+            outcome.content,
+            "ok|yo:stark|body>release:res>final|5|true|10|true|Acme.Error|caught:x",
+            "{outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn effect_root_finalizer_runs_on_host_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("p.js");
+        std::fs::write(
+            &entry,
+            r#"import { Effect } from "effect";
+export default {
+  id: "acme.effect-cleanup",
+  effect: (ctx) => Effect.gen(function* () {
+    yield* Effect.addFinalizer(() => Effect.sync(() => {
+      globalThis.__effectCleanupCount = (globalThis.__effectCleanupCount || 0) + 1;
+    }));
+    yield* ctx.tool.transform((editor) => editor.add({
+      name: "effect_cleanup_count",
+      description: "Read finalizer count",
+      input: { type: "object" },
+      execute: () => Effect.sync(() => ({ content: String(globalThis.__effectCleanupCount || 0) })),
+    }));
+  }),
+};
+"#,
+        )
+        .unwrap();
+        let loaded = load_local(&target_for(dir.path(), entry)).expect("load cleanup plugin");
+        activate(&loaded);
+        let before = loaded
+            .instance
+            .call_tool("effect_cleanup_count", json!({}), json!({}))
+            .unwrap();
+        assert_eq!(before["content"], "0", "{before}");
+        loaded.instance.run_cleanup();
+        let after = loaded
+            .instance
+            .call_tool("effect_cleanup_count", json!({}), json!({}))
+            .unwrap();
+        assert_eq!(after["content"], "1", "{after}");
     }
 
     #[test]

@@ -1073,6 +1073,32 @@ impl BrowserRuntime {
             .sessions()
             .contains_key(session_id)
     }
+
+    /// A child session inherits its parent's browser rules but not its
+    /// attachment. Revoke an inherited grant while the child's prompt is
+    /// admitted, unless the child has an attachment of its own (upstream
+    /// `session.hook("prompt")`). Serialized with attachment starts by
+    /// holding the state lock across the permission write.
+    pub(crate) async fn revoke_inherited_grant_for_prompt(&self, session_id: &str) {
+        let machine = self.machine.lock().await;
+        if machine.sessions().contains_key(session_id) {
+            return;
+        }
+        let Ok(Some(chat)) = self.store.get_chat(session_id).await else {
+            return;
+        };
+        let has_parent = chat
+            .get("parentChatId")
+            .or_else(|| chat.get("parent_chat_id"))
+            .and_then(Value::as_str)
+            .is_some_and(|parent| !parent.trim().is_empty());
+        if !has_parent {
+            return;
+        }
+        if let Some(next) = reconcile_browser_permissions(chat.get("permissions"), false) {
+            let _ = self.store.set_chat_permissions(session_id, &next).await;
+        }
+    }
 }
 
 struct RequestCleanup {
@@ -1223,6 +1249,36 @@ pub(crate) async fn close_session(session_id: &str) {
             runtime.sync_permissions(session_id, false),
         )
         .await;
+    }
+}
+
+/// Prompt admission for a child session: inherited browser grant rules
+/// are revoked before the run starts (an existing attachment keeps them).
+/// Callers without a registered runtime still reconcile child rules so
+/// no run lists browser tools under a copied grant.
+pub(crate) async fn revoke_inherited_grant_for_prompt(
+    store: &stark_store::ChatStore,
+    session_id: &str,
+) {
+    if let Some(runtime) = RUNTIME.get()
+        && runtime.store.harness_root() == store.harness_root()
+    {
+        runtime.revoke_inherited_grant_for_prompt(session_id).await;
+        return;
+    }
+    let Ok(Some(chat)) = store.get_chat(session_id).await else {
+        return;
+    };
+    let has_parent = chat
+        .get("parentChatId")
+        .or_else(|| chat.get("parent_chat_id"))
+        .and_then(Value::as_str)
+        .is_some_and(|parent| !parent.trim().is_empty());
+    if !has_parent {
+        return;
+    }
+    if let Some(next) = reconcile_browser_permissions(chat.get("permissions"), false) {
+        let _ = store.set_chat_permissions(session_id, &next).await;
     }
 }
 
@@ -2041,6 +2097,68 @@ mod command_request_tests {
             detached.message
         );
         assert!(pending_ids(&runtime, &session_id).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn inherited_browser_grant_is_revoked_for_child_prompts() {
+        let (_dir, runtime, parent_id) = local_runtime().await;
+        let grant = json!([
+            {"action": "bash", "resource": "*", "effect": "deny"},
+            {"action": "browser", "resource": "*", "effect": "allow"},
+            {"action": "skill", "resource": "browser", "effect": "allow"},
+        ]);
+        runtime
+            .store
+            .set_chat_permissions(&parent_id, &grant)
+            .await
+            .unwrap();
+        // Root session rules are left alone.
+        runtime.revoke_inherited_grant_for_prompt(&parent_id).await;
+        let root_rules =
+            runtime.store.get_chat(&parent_id).await.unwrap().unwrap()["permissions"].clone();
+        assert_eq!(root_rules.as_array().unwrap().len(), 3);
+        let child = runtime
+            .store
+            .create_child_chat(
+                "ws-harness",
+                runtime.directory.as_str(),
+                "Child",
+                "mock",
+                &parent_id,
+            )
+            .await
+            .unwrap();
+        let child_id = child["id"].as_str().unwrap().to_string();
+        runtime
+            .store
+            .set_chat_permissions(&child_id, &grant)
+            .await
+            .unwrap();
+        runtime.revoke_inherited_grant_for_prompt(&child_id).await;
+        let child_rules =
+            runtime.store.get_chat(&child_id).await.unwrap().unwrap()["permissions"].clone();
+        assert_eq!(
+            child_rules,
+            json!([{"action": "bash", "resource": "*", "effect": "deny"}])
+        );
+        // A child with its own attachment keeps its grant.
+        runtime
+            .store
+            .set_chat_permissions(&child_id, &grant)
+            .await
+            .unwrap();
+        let _ = attach_for_test(&runtime, &child_id, "conn-child").await;
+        runtime.revoke_inherited_grant_for_prompt(&child_id).await;
+        let attached_rules =
+            runtime.store.get_chat(&child_id).await.unwrap().unwrap()["permissions"].clone();
+        assert!(attached_rules.as_array().unwrap().iter().any(|rule| {
+            rule["action"] == "browser" && rule["resource"] == "*" && rule["effect"] == "allow"
+        }));
+        runtime
+            .dispatch(SessionEvent::SessionDeleted {
+                session_id: child_id,
+            })
+            .await;
     }
 
     #[tokio::test]

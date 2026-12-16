@@ -2648,6 +2648,17 @@ Attached files:
     };
     let registry = agent_registry(state);
     let prior_chat = state.store.get_chat(&chat_id).await.ok().flatten();
+    if prior_chat
+        .as_ref()
+        .and_then(|chat| {
+            chat.get("parentChatId")
+                .or_else(|| chat.get("parent_chat_id"))
+                .and_then(Value::as_str)
+        })
+        .is_some_and(|parent| !parent.trim().is_empty())
+    {
+        browser_runtime::revoke_inherited_grant_for_prompt(&state.store, &chat_id).await;
+    }
     let workspace_id = if !request.workspace_id.trim().is_empty() {
         stark_store::canonical_workspace_id(&request.workspace_id)
     } else if let Ok(Some(existing)) = state.store.chat_workspace_id(&chat_id).await {

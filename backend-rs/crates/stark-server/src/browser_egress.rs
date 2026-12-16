@@ -848,23 +848,146 @@ pub fn parse_hosts_loopback_entries(content: &str) -> HashSet<String> {
     loopback_hosts
 }
 
+/// File identity used to invalidate the hosts-file cache (upstream
+/// compares open-descriptor dev/ino/mtime/ctime/size).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HostsFileIdentity {
+    dev: u64,
+    ino: u64,
+    mtime_ns: i128,
+    ctime_ns: i128,
+    size: u64,
+}
+
+impl HostsFileIdentity {
+    fn from_metadata(metadata: &std::fs::Metadata) -> Self {
+        let mtime_ns = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_nanos() as i128)
+            .unwrap_or(0);
+        #[cfg(unix)]
+        let (dev, ino, ctime_ns) = {
+            use std::os::unix::fs::MetadataExt as _;
+            (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime() as i128 * 1_000_000_000 + metadata.ctime_nsec() as i128,
+            )
+        };
+        #[cfg(not(unix))]
+        let (dev, ino, ctime_ns) = {
+            let created = metadata
+                .created()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|duration| duration.as_nanos() as i128)
+                .unwrap_or(0);
+            (0, 0, created)
+        };
+        Self {
+            dev,
+            ino,
+            mtime_ns,
+            ctime_ns,
+            size: metadata.len(),
+        }
+    }
+}
+
+struct CachedHosts {
+    identity: HostsFileIdentity,
+    hosts: HashSet<String>,
+}
+
+fn hosts_cache() -> &'static Mutex<HashMap<PathBuf, CachedHosts>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedHosts>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn hosts_load_locks() -> &'static Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn hosts_load_lock(path: &std::path::Path) -> Arc<tokio::sync::Mutex<()>> {
+    let mut locks = hosts_load_locks().lock().unwrap_or_else(|p| p.into_inner());
+    if locks.len() > 64 {
+        locks.clear();
+    }
+    locks
+        .entry(path.to_path_buf())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+/// Opens the OS hosts file, validates it (regular, <= 1 MiB), caches
+/// the parsed set by file identity/timestamps/size (up to 16 paths),
+/// and coalesces concurrent loads per path (upstream
+/// `loadHostsLoopbackSet`).
 pub async fn load_hosts_loopback_set(path: &std::path::Path) -> std::io::Result<HashSet<String>> {
+    let lock = hosts_load_lock(path);
+    let _guard = lock.lock().await;
     let metadata = match tokio::fs::metadata(path).await {
         Ok(metadata) => metadata,
-        Err(_) => return Ok(HashSet::new()),
+        Err(_) => {
+            hosts_cache()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(path);
+            return Ok(HashSet::new());
+        }
     };
     if !metadata.is_file() || metadata.len() > MAX_HOSTS_FILE_BYTES as u64 {
+        hosts_cache()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(path);
         return Ok(HashSet::new());
+    }
+    let identity = HostsFileIdentity::from_metadata(&metadata);
+    if let Some(cached) = hosts_cache()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(path)
+        .filter(|cached| cached.identity == identity)
+    {
+        return Ok(cached.hosts.clone());
     }
     let bytes = match tokio::fs::read(path).await {
         Ok(bytes) => bytes,
-        Err(_) => return Ok(HashSet::new()),
+        Err(_) => {
+            hosts_cache()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(path);
+            return Ok(HashSet::new());
+        }
     };
     if bytes.len() > MAX_HOSTS_FILE_BYTES {
+        hosts_cache()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(path);
         return Ok(HashSet::new());
     }
     let text = String::from_utf8_lossy(&bytes);
-    Ok(parse_hosts_loopback_entries(&text))
+    let hosts = parse_hosts_loopback_entries(&text);
+    {
+        let mut cache = hosts_cache().lock().unwrap_or_else(|p| p.into_inner());
+        if cache.len() >= 16 {
+            cache.clear();
+        }
+        cache.insert(
+            path.to_path_buf(),
+            CachedHosts {
+                identity,
+                hosts: hosts.clone(),
+            },
+        );
+    }
+    Ok(hosts)
 }
 
 #[cfg(test)]
@@ -1121,6 +1244,40 @@ mod extra_tests {
         // Existing pins still resolve consistently.
         policy.resolve_target("a.test", 443).await.unwrap();
         policy.resolve_target("c.local", 8080).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hosts_file_cache_invalidates_on_change_and_clears_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts");
+        std::fs::write(
+            &path,
+            "127.0.0.1 cache-a.test
+",
+        )
+        .unwrap();
+        let first = load_hosts_loopback_set(&path).await.unwrap();
+        assert!(first.contains("cache-a.test"));
+        let cached = load_hosts_loopback_set(&path).await.unwrap();
+        assert_eq!(cached, first);
+        std::fs::write(
+            &path,
+            "127.0.0.1 cache-b.test extra.test
+",
+        )
+        .unwrap();
+        let updated = load_hosts_loopback_set(&path).await.unwrap();
+        assert!(updated.contains("cache-b.test"));
+        assert!(!updated.contains("cache-a.test"));
+        std::fs::remove_file(&path).unwrap();
+        let missing = load_hosts_loopback_set(&path).await.unwrap();
+        assert!(missing.is_empty());
+        assert!(
+            !hosts_cache()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains_key(&path)
+        );
     }
 
     fn fixed_resolver_for_extra(entries: Vec<(&'static str, &'static str, u8)>) -> Resolver {

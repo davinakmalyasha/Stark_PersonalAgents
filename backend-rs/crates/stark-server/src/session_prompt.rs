@@ -459,6 +459,7 @@ pub(crate) async fn session_prompt_handler(
     let Some(chat) = state.store.get_chat(&session_id).await.ok().flatten() else {
         return not_found(format!("session not found: {session_id}")).into_response();
     };
+    browser_runtime::revoke_inherited_grant_for_prompt(&state.store, &session_id).await;
     let Some(text) = request.get("text").and_then(Value::as_str) else {
         return (
             StatusCode::BAD_REQUEST,

@@ -1540,15 +1540,17 @@ Control events (`attached` with stream capability when enabled,
 `rpc.experimental.browser.control`. Session move closes the attachment
 and revokes its browser rules; session delete closes the attachment,
 fails pending requests, removes its grant-owner record and leaves the
-deleted row's rules alone. The server's own bound HTTP port is
-registered as a reserved local port. The internal request API is not
-yet driven by Stark's native `browser_act` tool. Divergences: RPC
-input schema errors are surfaced as unavailable errors from manual
-validation, StreamMux lacks bufferedAmount/WS-ping slow-peer pausing
-(writer awaits each frame), ticket bindings use the harness root as
-the single location, and subagent-prompt permission revoke plus the
-upstream stale-hosts cache are not ported. Browser tool automation
-remains Stark's native `browser_act` path.
+deleted row's rules alone. Child prompts revoke inherited browser
+grant rules unless the child has its own attachment. OS hosts-file
+loopback aliases load through a small identity/timestamp/size cache
+(16 paths) coalesced per path, matching upstream `loadHostsLoopbackSet`.
+The server's own bound HTTP port is registered as a reserved local
+port. The internal request API is not yet driven by Stark's native
+`browser_act` tool. Divergences: RPC input schema errors are surfaced
+as unavailable errors from manual validation, StreamMux lacks
+bufferedAmount/WS-ping slow-peer pausing (writer awaits each frame),
+and ticket bindings use the harness root as the single location.
+Browser tool automation remains Stark's native `browser_act` path.
 
 ## Voice routes (canonical)
 
@@ -1617,11 +1619,18 @@ host (`stark-js-host`, QuickJS): promise-style
 definitions run with a host context (`tool.transform`/`list`/`hook`
 with `execute.before`/`execute.after`, `storage`, `options`,
 `location`; other upstream domains throw "not available").
-Effect-style plugins use a bundled `effect` shim (generators/fn,
-combinators, catch/map, Context/Layer services, scopes/finalizers,
-fibers, Deferred/Duration/Option/Either/Result/Exit, basic Stream,
-pragmatic Schema); full Effect semantics and service-provided
-domains are not complete. Tools join the model tool surface and
+Effect-style plugins use a bundled `effect` shim (generators and
+`Effect.fn`/`fnUntraced`, combinator coverage for catch/match/timeout/
+provide/service/fork/schedule, Context services/references and
+`Context.Service`, Layer dependency graphs (`provide`/`provideMerge`/
+`merge`/`effectDiscard`), real Scope finalizers draining on host
+unload, fibers/Deferred/Duration/Option/Either/Result/Exit,
+async-iterable Stream helpers, and a pragmatic Schema builder with
+filters (`isPattern`/`isBetween`/length bounds), optional/default
+fields, records, `StructWithRest`, `TaggedError`, base64 bytes and
+JSON codecs plus sync/effect/result/option decoders and encoders).
+Full Effect semantics, defect/cause fidelity, interrupting running JS,
+and service-provided host domains are not complete. Tools join the model tool surface and
 dispatch like built-ins; failures (invalid shape, setup/effect
 throws, unsupported TypeScript syntax) list as `failed` with the
 host error. TypeScript sources (`.ts`/`.tsx`/`.mts`/`.cts`) are

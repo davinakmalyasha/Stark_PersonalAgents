@@ -25154,7 +25154,8 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
 
-        // Worker receives the home's Settings frame over mux.
+        // Worker receives the home's Settings frame over mux, then
+        // opens a real protocol-4 worker session over the same carrier.
         let mut settings_frame = None;
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         while tokio::time::Instant::now() < deadline && settings_frame.is_none() {
@@ -25170,35 +25171,73 @@ mod tests {
                 settings_frame = Some(frame);
             }
         }
-        match settings_frame.expect("settings within deadline") {
-            mux::Frame::Settings(settings) => {
-                assert_eq!(settings.channels, vec!["bulk-read", "bulk-write"]);
-            }
+        let settings = match settings_frame.expect("settings within deadline") {
+            mux::Frame::Settings(settings) => settings,
             other => panic!("expected Settings first, got {other:?}"),
-        }
+        };
+        assert_eq!(settings.channels, vec!["bulk-read", "bulk-write"]);
+        let worker_budgets = mux::Budgets::default();
+        let initial_state = mux::ResumableState {
+            control_send_credit: settings.control_credit,
+            control_recv_credit: worker_budgets.control,
+            control_consumed: 0,
+            control_window: worker_budgets.control,
+            next_channel_id: 2,
+            last_remote_channel_id: 0,
+            peer_max_bulk_payload: settings.max_bulk_payload.unwrap_or(mux::MAX_PAYLOAD as u32),
+            peer_settings_received: true,
+        };
+        let hello_for_open = hello.clone();
+        let worker_mux = mux::MuxSession::open_session(
+            ctrl_tx.clone(),
+            std::sync::Arc::new(tokio::sync::Mutex::new(worker_rx)),
+            std::sync::Arc::new(tokio::sync::Mutex::new(worker_ciphers)),
+            mux::MuxOptions {
+                initial_state: Some(initial_state),
+                on_open: Some(std::sync::Arc::new(
+                    move |incoming: mux::IncomingChannel| {
+                        let hello = hello_for_open.clone();
+                        Box::pin(async move {
+                            stark_core::machine_driver::serve_incoming_channel(&hello, incoming)
+                                .await;
+                        })
+                    },
+                )),
+                ..mux::MuxOptions::new(mux::Role::Worker)
+            },
+        )
+        .await;
 
-        // Worker sends its Settings and a control-channel message.
-        let worker_settings = mux::encode_frame(&mux::Frame::Settings(mux::Settings {
-            control_credit: mux::DEFAULT_CONTROL_CREDIT,
-            max_bulk_payload: Some(mux::MAX_PAYLOAD as u32),
-            channels: vec!["bulk-read".to_string(), "bulk-write".to_string()],
-        }))
-        .unwrap();
-        ctrl_tx
-            .send(worker_ciphers.encrypt(&worker_settings).unwrap())
-            .await
-            .unwrap();
-        let ping = mux::encode_frame(&mux::Frame::Data {
-            channel_id: mux::CONTROL_CHANNEL,
-            fin: false,
-            msg_end: true,
-            payload: br#"{"type":"ping"}"#.to_vec(),
-        })
-        .unwrap();
-        ctrl_tx
-            .send(worker_ciphers.encrypt(&ping).unwrap())
-            .await
-            .unwrap();
+        let control_calls: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let saw_probe = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_loop = {
+            let worker = worker_mux.clone();
+            let hello = hello.clone();
+            let calls = control_calls.clone();
+            let probe = saw_probe.clone();
+            tokio::spawn(async move {
+                while let Some(message) = worker.next_message().await {
+                    if message.get("type").and_then(Value::as_str) == Some("ack-probe") {
+                        probe.store(true, std::sync::atomic::Ordering::SeqCst);
+                        continue;
+                    }
+                    if message.get("type").and_then(Value::as_str) == Some("fs")
+                        && message.get("call").is_some()
+                    {
+                        let call = message
+                            .get("call")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        calls.lock().unwrap().push(call);
+                        let reply =
+                            stark_core::machine_driver::execute_fs_call(&hello, &message).await;
+                        worker.send(reply);
+                    }
+                }
+            })
+        };
 
         // Home outbox message arrives on the worker's control channel.
         let connection = link::live_connection("gpu-mux").expect("live mux connection");
@@ -25206,35 +25245,110 @@ mod tests {
             .outbox
             .send(json!({"type": "ack-probe", "n": 1}))
             .unwrap();
-        let mut saw_probe = false;
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        while tokio::time::Instant::now() < deadline && !saw_probe {
-            let Ok(Some(ciphertext)) =
-                tokio::time::timeout(std::time::Duration::from_millis(500), worker_rx.recv()).await
-            else {
-                continue;
-            };
-            let Ok(plaintext) = worker_ciphers.decrypt(&ciphertext) else {
-                continue;
-            };
-            let Ok(mux::Frame::Data {
-                channel_id,
-                payload,
-                ..
-            }) = mux::decode_frame(&plaintext)
-            else {
-                continue;
-            };
-            if channel_id == mux::CONTROL_CHANNEL {
-                let text = String::from_utf8_lossy(&payload).to_string();
-                if text.contains("ack-probe") {
-                    saw_probe = true;
-                }
-            }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline
+            && !saw_probe.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        assert!(saw_probe, "home control message arrived over mux");
+        assert!(
+            saw_probe.load(std::sync::atomic::Ordering::SeqCst),
+            "home control message arrived over mux"
+        );
         assert!(link::live_connection("gpu-mux").is_some());
+
+        // Large file read goes over binary bulk-read channels (the
+        // 1-byte probe and any small tail ride the control channel).
+        let payload: Vec<u8> = (0..512 * 1024u32)
+            .map(|i| ((i * 31 + 7) & 0xff) as u8)
+            .collect();
+        let big_path = home_dir.join("big.bin");
+        std::fs::write(&big_path, &payload).unwrap();
+        let inner = big_path.to_string_lossy().replace('\\', "/");
+        let mut query = std::collections::HashMap::new();
+        query.insert("path".to_string(), format!("gpu-mux:{inner}"));
+        control_calls.lock().unwrap().clear();
+        let response = machines::machine_file_read_handler(
+            State(state.clone()),
+            axum::http::HeaderMap::new(),
+            Query(query.clone()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), payload.as_slice());
+        let calls = control_calls.lock().unwrap().clone();
+        assert_eq!(
+            calls,
+            vec!["read".to_string()],
+            "only the 1-byte probe rides control on a 512 KiB read: {calls:?}"
+        );
+
+        // Ranged read over the bulk threshold streams over bulk-read.
+        control_calls.lock().unwrap().clear();
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::RANGE,
+            axum::http::HeaderValue::from_static("bytes=100000-299999"),
+        );
+        let ranged = machines::machine_file_read_handler(
+            State(state.clone()),
+            headers,
+            Query(query.clone()),
+        )
+        .await;
+        assert_eq!(ranged.status(), StatusCode::PARTIAL_CONTENT);
+        let body = axum::body::to_bytes(ranged.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), &payload[100000..300000]);
+        let calls = control_calls.lock().unwrap().clone();
+        assert_eq!(
+            calls,
+            vec!["read".to_string()],
+            "200 KiB range uses bulk-read after the probe: {calls:?}"
+        );
+
+        // Small ranged read rides the control channel for probe + data.
+        control_calls.lock().unwrap().clear();
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::RANGE,
+            axum::http::HeaderValue::from_static("bytes=0-99"),
+        );
+        let small =
+            machines::machine_file_read_handler(State(state.clone()), headers, Query(query)).await;
+        assert_eq!(small.status(), StatusCode::PARTIAL_CONTENT);
+        let body = axum::body::to_bytes(small.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), &payload[..100]);
+        let calls = control_calls.lock().unwrap().clone();
+        assert_eq!(
+            calls.iter().filter(|call| *call == "read").count(),
+            2,
+            "small read probe and body ride control: {calls:?}"
+        );
+
+        // Missing file maps to 404.
+        let missing_path = home_dir
+            .join("missing.bin")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let mut missing_query = std::collections::HashMap::new();
+        missing_query.insert("path".to_string(), format!("gpu-mux:{missing_path}"));
+        let missing = machines::machine_file_read_handler(
+            State(state.clone()),
+            axum::http::HeaderMap::new(),
+            Query(missing_query),
+        )
+        .await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
         server_task.abort();
+        worker_loop.abort();
     }
 
     fn base64_url(bytes: &[u8]) -> String {

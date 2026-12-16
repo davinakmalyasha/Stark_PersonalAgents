@@ -1,14 +1,15 @@
 //! Machine process driver — a port of upstream
 //! `packages/core/src/machine/driver.ts` process lifecycle
-//! (`startProcess`/`receive`/`write`/`stop`) over the wire-v3 link in
-//! `machine_link.rs` (MIT, OpenCode authors).
+//! (`startProcess`/`receive`/`write`/`stop`) and machine filesystem
+//! over the wire-v3/v4 links in `machine_link.rs` / `machine_mux.rs`
+//! (MIT, OpenCode authors).
 //!
 //! DIVERGES FROM vendor/opencode
 //! (packages/core/src/machine/driver.ts):
 //! - Link failover/draining (make-before-break, instance restart
 //!   reattach) is not ported: one connection per machine, a restarted
 //!   worker instance fails its tracked processes with `Restarted`.
-//! - Peer links and worker update application are separate slices.
+//! - Peer links are a separate slice.
 //! - Process output is retained in bounded in-memory queues keyed by
 //!   stream; consumers poll snapshots rather than Effect streams.
 
@@ -20,8 +21,8 @@ use std::time::Duration;
 use base64::Engine as _;
 use serde_json::{Value, json};
 
-#[allow(unused_imports)]
 use crate::machine_link::MachineConnection;
+use crate::machine_mux::{self as mux, ChannelClass, MuxChannel, OpenPayload, reset_code};
 
 /// Upstream `START_GRACE`: after link loss during start, wait this
 /// long before failing `Unknown`.
@@ -30,6 +31,16 @@ pub const START_GRACE: Duration = Duration::from_secs(15);
 pub const RELEASE_FORCE_KILL_AFTER: Duration = Duration::from_secs(3);
 /// Upstream `MAX_STDIN_CHUNK_SIZE`.
 pub const MAX_STDIN_CHUNK: usize = 64 * 1024;
+/// Files over 64 KiB (and all unbounded reads/streams) use binary
+/// `mux-v1` `bulk` channels when available.
+pub const BULK_THRESHOLD: usize = 64 * 1024;
+/// Cap whole-file buffered `files.read` over `bulk-read` (64 MiB on
+/// Node/Bun, 16 MiB on workerd's 128 MB isolates; use `stream` for
+/// larger files).
+pub const MAX_BUFFERED_BULK_READ: u64 = 64 * 1024 * 1024;
+pub const MAX_WORKERD_BUFFERED_BULK_READ: u64 = 16 * 1024 * 1024;
+/// Largest safe JSON integer (upstream `Number.MAX_SAFE_INTEGER`).
+const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 /// Retained output per process/stream (driver queues are unbounded
 /// upstream; Stark bounds them for the poll surface).
 const OUTPUT_CAP: usize = 8 * 1024 * 1024;
@@ -317,6 +328,28 @@ fn send_to_worker(machine: &str, message: Value) -> Result<(), MachineProcessErr
         })
 }
 
+/// Removes a pending RPC entry when its caller drops (timeout,
+/// cancellation, failed send), mirroring upstream `sendRequest`'s
+/// `Effect.ensuring(() => current.pending.delete(requestID))`.
+struct PendingRequestGuard {
+    machine: String,
+    req: i64,
+    armed: bool,
+}
+
+impl Drop for PendingRequestGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        driver_for(&self.machine)
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pending
+            .remove(&self.req);
+    }
+}
+
 /// Generic pending-RPC send (fs/stdin/peer/update share `req`
 /// matching upstream `sendRequest`).
 pub async fn call_worker(
@@ -341,28 +374,834 @@ pub async fn call_worker(
             .pending
             .insert(req, tx);
     }
-    if let Err(error) = send_to_worker(machine, message) {
-        driver_for(machine)
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .pending
-            .remove(&req);
-        return Err(error);
-    }
+    let mut pending = PendingRequestGuard {
+        machine: machine.to_string(),
+        req,
+        armed: true,
+    };
+    send_to_worker(machine, message)?;
     match tokio::time::timeout(timeout, rx).await {
-        Ok(Ok(reply)) => Ok(reply),
-        _ => {
-            driver_for(machine)
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .pending
-                .remove(&req);
-            Err(MachineProcessError {
-                message: format!(
-                    "Lost connection to {machine}. The stdin operation's outcome is unknown."
-                ),
-                lost: Some(ProcessLostReason::Disconnected),
-            })
+        Ok(Ok(reply)) => {
+            pending.armed = false;
+            Ok(reply)
+        }
+        _ => Err(MachineProcessError {
+            message: format!(
+                "Lost connection to {machine}. The command may or may not have started."
+            ),
+            lost: Some(ProcessLostReason::Disconnected),
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Machine filesystem (upstream driver `environment.files` overrides):
+// small operations ride control-channel JSON; mux-v1 links stream files
+// over binary `bulk-read` / `bulk-write` channels.
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileOpErrorKind {
+    NotFound,
+    WrongKind { actual: String },
+    Failed { transient: bool },
+}
+
+/// A machine filesystem error (upstream `Environment.NotFound` /
+/// `WrongKind` / `Failed`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileOpError {
+    pub kind: FileOpErrorKind,
+    pub path: String,
+    pub message: String,
+}
+
+impl FileOpError {
+    fn failed(path: &str, message: impl Into<String>, transient: bool) -> Self {
+        Self {
+            kind: FileOpErrorKind::Failed { transient },
+            path: path.to_string(),
+            message: message.into(),
+        }
+    }
+
+    /// Wire `FsError` JSON (`kind`, `message`, optional `actual`).
+    pub fn fs_error_json(&self) -> Value {
+        match &self.kind {
+            FileOpErrorKind::NotFound => {
+                json!({"kind": "not_found", "message": self.message})
+            }
+            FileOpErrorKind::WrongKind { actual } => {
+                json!({"kind": "wrong_kind", "message": self.message, "actual": actual})
+            }
+            FileOpErrorKind::Failed { .. } => {
+                json!({"kind": "failed", "message": self.message})
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for FileOpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for FileOpError {}
+
+#[derive(Debug, Clone)]
+pub struct FileReadResult {
+    pub info: Value,
+    pub bytes: Vec<u8>,
+}
+
+fn file_op_error_from_reply(path: &str, call: &str, reply: &Value) -> FileOpError {
+    let error = reply.get("error").cloned().unwrap_or(Value::Null);
+    let kind = error
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("failed");
+    let message = error
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{call} failed: {path}"));
+    let allowed = match call {
+        "read" | "list" => matches!(kind, "not_found" | "wrong_kind"),
+        "stat" | "move" => kind == "not_found",
+        _ => false,
+    };
+    if allowed && kind == "not_found" {
+        return FileOpError {
+            kind: FileOpErrorKind::NotFound,
+            path: path.to_string(),
+            message,
+        };
+    }
+    if allowed && kind == "wrong_kind" && error.get("actual").is_some_and(valid_file_type) {
+        return FileOpError {
+            kind: FileOpErrorKind::WrongKind {
+                actual: error
+                    .get("actual")
+                    .and_then(Value::as_str)
+                    .unwrap_or("other")
+                    .to_string(),
+            },
+            path: path.to_string(),
+            message,
+        };
+    }
+    FileOpError {
+        kind: FileOpErrorKind::Failed { transient: false },
+        path: path.to_string(),
+        message,
+    }
+}
+
+fn valid_file_type(value: &Value) -> bool {
+    matches!(
+        value.as_str(),
+        Some("file" | "directory" | "symlink" | "other")
+    )
+}
+
+fn valid_file_info(value: &Value) -> bool {
+    value.is_object()
+        && value.get("type").is_some_and(valid_file_type)
+        && value
+            .get("size")
+            .and_then(Value::as_u64)
+            .is_some_and(|size| size <= MAX_SAFE_INTEGER)
+        && value.get("mtimeMs").is_some_and(Value::is_number)
+}
+
+fn matches_reply(call: &str, result: &Value) -> bool {
+    match call {
+        "read" => {
+            result.is_object()
+                && result.get("info").is_some_and(valid_file_info)
+                && result.get("bytes").is_some_and(Value::is_string)
+        }
+        "write" | "append" | "remove" | "mkdir" | "move" => result.is_null(),
+        _ => true,
+    }
+}
+
+impl FileOpError {
+    fn not_sent(connection: &MachineConnection, path: &str) -> Self {
+        Self::failed(
+            path,
+            format!("{} is offline, command not sent", connection.machine),
+            true,
+        )
+    }
+
+    fn unknown(connection: &MachineConnection, path: &str) -> Self {
+        Self::failed(
+            path,
+            format!(
+                "Lost connection to {}. The command may or may not have started.",
+                connection.machine
+            ),
+            true,
+        )
+    }
+}
+
+/// Sends one control-channel `fs` call with upstream `call`
+/// semantics: offline check, read range validation, control message
+/// size check, no timeout, pending-entry cleanup on cancellation.
+/// Returns the raw reply (`ok`/`error`/`result`).
+pub async fn call_fs(
+    connection: &Arc<MachineConnection>,
+    request: Value,
+) -> Result<Value, FileOpError> {
+    let call_name = request
+        .get("call")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let path = request
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if crate::machine_link::live_connection(&connection.machine).is_none() {
+        return Err(FileOpError::not_sent(connection, &path));
+    }
+    if call_name == "read"
+        && let Some(range) = request.get("range")
+    {
+        let valid = range
+            .get("offset")
+            .and_then(Value::as_u64)
+            .is_some_and(|value| value <= MAX_SAFE_INTEGER)
+            && range
+                .get("length")
+                .and_then(Value::as_u64)
+                .is_some_and(|value| value <= MAX_SAFE_INTEGER);
+        if !valid {
+            return Err(FileOpError::failed(&path, "Invalid read range", false));
+        }
+    }
+    let estimate = driver_for(&connection.machine)
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .next_req;
+    let mut map = serde_json::Map::new();
+    map.insert("type".to_string(), json!("fs"));
+    map.insert("req".to_string(), json!(estimate));
+    if let Some(object) = request.as_object() {
+        for (key, value) in object {
+            map.insert(key.clone(), value.clone());
+        }
+    }
+    let mut message = Value::Object(map);
+    let max = if connection.mux.is_some() {
+        mux::MAX_CONTROL_MESSAGE
+    } else {
+        crate::machine_link::MAX_MESSAGE
+    };
+    let size = if call_name == "write" || call_name == "append" {
+        let bytes_len = request
+            .get("bytes")
+            .and_then(Value::as_str)
+            .map(str::len)
+            .unwrap_or(0);
+        let mut envelope = message.clone();
+        if let Some(object) = envelope.as_object_mut() {
+            object.insert("bytes".to_string(), json!(""));
+        }
+        serde_json::to_string(&envelope)
+            .map(|text| text.len())
+            .unwrap_or(0)
+            + bytes_len
+    } else {
+        serde_json::to_string(&message)
+            .map(|text| text.len())
+            .unwrap_or(0)
+    };
+    if size > max {
+        return Err(FileOpError::failed(
+            &path,
+            format!("File {call_name} exceeds maximum message size ({max} bytes)"),
+            false,
+        ));
+    }
+    let req = {
+        let driver = driver_for(&connection.machine);
+        let mut guard = driver.lock().unwrap_or_else(|p| p.into_inner());
+        let req = guard.next_req;
+        guard.next_req += 1;
+        req
+    };
+    message["req"] = json!(req);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    driver_for(&connection.machine)
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .pending
+        .insert(req, tx);
+    let mut pending = PendingRequestGuard {
+        machine: connection.machine.clone(),
+        req,
+        armed: true,
+    };
+    if connection.outbox.send(message).is_err() {
+        return Err(FileOpError::unknown(connection, &path));
+    }
+    match rx.await {
+        Ok(reply) => {
+            pending.armed = false;
+            Ok(reply)
+        }
+        Err(_) => Err(FileOpError::unknown(connection, &path)),
+    }
+}
+
+/// Maps an unsuccessful `fs` reply for `call` into an error (None
+/// when the reply is `ok: true`).
+pub fn reply_error(path: &str, call: &str, reply: &Value) -> Option<FileOpError> {
+    if reply.get("ok").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    Some(file_op_error_from_reply(path, call, reply))
+}
+
+fn map_channel_write_error(path: &str, error: &mux::ChannelError) -> FileOpError {
+    if let Some(fs_error) = &error.fs_error {
+        let message = fs_error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or(&error.message)
+            .to_string();
+        return FileOpError {
+            kind: FileOpErrorKind::Failed { transient: false },
+            path: path.to_string(),
+            message,
+        };
+    }
+    let transient = error.code == reset_code::SUPERSEDED || error.code == reset_code::CANCEL;
+    FileOpError {
+        kind: FileOpErrorKind::Failed { transient },
+        path: path.to_string(),
+        message: error.message.clone(),
+    }
+}
+
+fn map_channel_read_error(path: &str, error: &mux::ChannelError) -> FileOpError {
+    if let Some(fs_error) = &error.fs_error {
+        let kind = fs_error
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("failed");
+        let message = fs_error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or(&error.message)
+            .to_string();
+        return match kind {
+            "not_found" => FileOpError {
+                kind: FileOpErrorKind::NotFound,
+                path: path.to_string(),
+                message,
+            },
+            "wrong_kind" => FileOpError {
+                kind: FileOpErrorKind::WrongKind {
+                    actual: fs_error
+                        .get("actual")
+                        .and_then(Value::as_str)
+                        .unwrap_or("other")
+                        .to_string(),
+                },
+                path: path.to_string(),
+                message,
+            },
+            _ => FileOpError {
+                kind: FileOpErrorKind::Failed { transient: false },
+                path: path.to_string(),
+                message,
+            },
+        };
+    }
+    map_channel_write_error(path, error)
+}
+
+/// Opens a `bulk-read` channel on a mux-v1 link (upstream
+/// `openBulkRead`): validates the range, requests the relayed or
+/// direct per-channel credit, and requires the `FileInfo` on the ack.
+pub async fn open_bulk_read(
+    connection: &Arc<MachineConnection>,
+    path: &str,
+    range: Option<(u64, u64)>,
+) -> Result<(Value, Arc<MuxChannel>), FileOpError> {
+    if let Some((offset, length)) = range
+        && (offset > MAX_SAFE_INTEGER || length > MAX_SAFE_INTEGER)
+    {
+        return Err(FileOpError::failed(path, "Invalid read range", false));
+    }
+    let Some(session) = connection.mux.as_ref() else {
+        return Err(FileOpError::failed(
+            path,
+            "Link does not support mux bulk",
+            false,
+        ));
+    };
+    let credit = if session.is_relayed() {
+        mux::RELAYED_PER_CHANNEL_BULK_CREDIT
+    } else {
+        mux::PER_CHANNEL_BULK_CREDIT
+    };
+    let channel = session
+        .open(
+            OpenPayload::BulkRead {
+                path: path.to_string(),
+                range,
+                initial_credit: credit,
+            },
+            ChannelClass::Bulk,
+        )
+        .await
+        .map_err(|error| map_channel_read_error(path, &error))?;
+    let Some(info) = channel.ack.info.clone() else {
+        channel.reset(
+            reset_code::PROTOCOL_ERROR,
+            Some("missing FileInfo on bulk-read ack"),
+        );
+        return Err(FileOpError::failed(
+            path,
+            "Worker omitted FileInfo on bulk-read",
+            false,
+        ));
+    };
+    Ok((info, channel))
+}
+
+struct ReadReleaseGuard {
+    channel: Arc<MuxChannel>,
+}
+
+impl Drop for ReadReleaseGuard {
+    fn drop(&mut self) {
+        // No-op once the channel already closed cleanly on remote
+        // FIN; covers errors and cancellation like upstream's
+        // acquireUseRelease release finalizer.
+        self.channel
+            .reset(reset_code::CANCEL, Some("Read finished"));
+    }
+}
+
+struct WriteAbortGuard {
+    channel: Arc<MuxChannel>,
+    armed: bool,
+}
+
+impl Drop for WriteAbortGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.channel
+                .reset(reset_code::CANCEL, Some("Write aborted"));
+        }
+    }
+}
+
+/// Reads a whole file (or range) over `bulk-read` into memory
+/// (upstream `bulkReadAll`), with the buffered-read cap selected by
+/// the bulk budget and a cancel reset on early exit.
+pub async fn bulk_read_all(
+    connection: &Arc<MachineConnection>,
+    path: &str,
+    range: Option<(u64, u64)>,
+) -> Result<FileReadResult, FileOpError> {
+    let Some(session) = connection.mux.clone() else {
+        return Err(FileOpError::failed(
+            path,
+            "Link does not support mux bulk",
+            false,
+        ));
+    };
+    let (info, channel) = open_bulk_read(connection, path, range).await?;
+    let _release = ReadReleaseGuard {
+        channel: channel.clone(),
+    };
+    let cap = if session.bulk_budget() <= mux::WORKERD_BUDGETS.bulk {
+        MAX_WORKERD_BUFFERED_BULK_READ
+    } else {
+        MAX_BUFFERED_BULK_READ
+    };
+    let size = info.get("size").and_then(Value::as_u64).unwrap_or(0);
+    let expected_size = match range {
+        None => size,
+        Some((offset, length)) => size.saturating_sub(offset).min(length),
+    };
+    if expected_size > cap {
+        return Err(FileOpError::failed(
+            path,
+            format!("File read exceeds maximum buffered size ({cap} bytes); use stream"),
+            false,
+        ));
+    }
+    let mut out: Vec<u8> = Vec::new();
+    out.reserve_exact(expected_size as usize);
+    let mut offset: u64 = 0;
+    while let Some(chunk) = channel.recv().await {
+        let chunk = chunk.map_err(|error| map_channel_read_error(path, &error))?;
+        let next = offset.saturating_add(chunk.len() as u64);
+        if next > cap {
+            return Err(FileOpError::failed(
+                path,
+                format!("File read exceeds maximum buffered size ({cap} bytes); use stream"),
+                false,
+            ));
+        }
+        if next > out.capacity() as u64 {
+            let target = cap.min(next.max((out.capacity() as u64).saturating_mul(2)));
+            out.reserve_exact(target.saturating_sub(out.len() as u64) as usize);
+        }
+        out.extend_from_slice(&chunk);
+        offset = next;
+    }
+    Ok(FileReadResult { info, bytes: out })
+}
+
+/// Collects and decodes the worker's `bulk-write` outcome JSON
+/// (upstream `readBulkWriteOutcome`).
+pub async fn read_bulk_write_outcome(
+    path: &str,
+    channel: &Arc<MuxChannel>,
+) -> Result<(), FileOpError> {
+    let mut reply: Vec<u8> = Vec::new();
+    while let Some(chunk) = channel.recv().await {
+        match chunk {
+            Ok(bytes) => reply.extend_from_slice(&bytes),
+            Err(error) => return Err(map_channel_write_error(path, &error)),
+        }
+    }
+    let text = String::from_utf8_lossy(&reply);
+    match mux::decode_bulk_write_outcome(&text) {
+        None => Err(FileOpError::failed(
+            path,
+            "Worker returned unreadable bulk-write outcome",
+            false,
+        )),
+        Some(mux::BulkWriteOutcome::Ok) => Ok(()),
+        Some(mux::BulkWriteOutcome::Err(error)) => Err(FileOpError::failed(
+            path,
+            error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("write failed"),
+            false,
+        )),
+    }
+}
+
+async fn bulk_write_slices(
+    connection: &Arc<MachineConnection>,
+    path: &str,
+    mode: &str,
+    chunks: &[&[u8]],
+) -> Result<(), FileOpError> {
+    let Some(session) = connection.mux.as_ref() else {
+        return Err(FileOpError::failed(
+            path,
+            "Link does not support mux bulk",
+            false,
+        ));
+    };
+    let channel = session
+        .open(
+            OpenPayload::BulkWrite {
+                path: path.to_string(),
+                mode: mode.to_string(),
+                initial_credit: 4096,
+            },
+            ChannelClass::Bulk,
+        )
+        .await
+        .map_err(|error| map_channel_write_error(path, &error))?;
+    let mut guard = WriteAbortGuard {
+        channel: channel.clone(),
+        armed: true,
+    };
+    let send_channel = channel.clone();
+    let send_path = path.to_string();
+    let mut send_fut = std::pin::pin!(async move {
+        for chunk in chunks {
+            send_channel
+                .send(chunk, false)
+                .await
+                .map_err(|error| map_channel_write_error(&send_path, &error))?;
+        }
+        send_channel
+            .finish()
+            .await
+            .map_err(|error| map_channel_write_error(&send_path, &error))
+    });
+    let outcome_channel = channel.clone();
+    let mut outcome_fut =
+        std::pin::pin!(async move { read_bulk_write_outcome(path, &outcome_channel).await });
+    let mut send_result: Option<Result<(), FileOpError>> = None;
+    let mut outcome_result: Option<Result<(), FileOpError>> = None;
+    loop {
+        if send_result.is_some() && outcome_result.is_some() {
+            break;
+        }
+        tokio::select! {
+            result = &mut send_fut, if send_result.is_none() => {
+                let failed = result.is_err();
+                send_result = Some(result);
+                if failed { break; }
+            }
+            result = &mut outcome_fut, if outcome_result.is_none() => {
+                let failed = result.is_err();
+                outcome_result = Some(result);
+                if failed { break; }
+            }
+        }
+    }
+    let failure = send_result
+        .and_then(Result::err)
+        .or_else(|| outcome_result.and_then(Result::err));
+    match failure {
+        Some(error) => Err(error),
+        None => {
+            guard.armed = false;
+            Ok(())
+        }
+    }
+}
+
+/// Streams chunks over a `bulk-write` channel and reads the outcome
+/// concurrently (upstream `bulkWriteStream`). A failed transfer
+/// resets the channel with `Cancel, "Write aborted"`.
+pub async fn bulk_write_stream(
+    connection: &Arc<MachineConnection>,
+    path: &str,
+    mode: &str,
+    chunks: Vec<Vec<u8>>,
+) -> Result<(), FileOpError> {
+    let slices: Vec<&[u8]> = chunks.iter().map(Vec::as_slice).collect();
+    bulk_write_slices(connection, path, mode, &slices).await
+}
+
+/// Reads a file through a machine connection (upstream driver
+/// `files.read` override): files over `BULK_THRESHOLD` (and all
+/// unbounded reads) use `bulk-read` when the link is mux-v1.
+pub async fn read_file(
+    connection: &Arc<MachineConnection>,
+    path: &str,
+    range: Option<(u64, u64)>,
+) -> Result<FileReadResult, FileOpError> {
+    let use_bulk = connection.mux.is_some()
+        && match range {
+            None => true,
+            Some((_, length)) => length > BULK_THRESHOLD as u64,
+        };
+    if use_bulk {
+        return bulk_read_all(connection, path, range).await;
+    }
+    let mut request = json!({"call": "read", "path": path});
+    if let Some((offset, length)) = range {
+        request["range"] = json!({"offset": offset, "length": length});
+    }
+    let reply = call_fs(connection, request).await?;
+    if reply.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err(file_op_error_from_reply(path, "read", &reply));
+    }
+    let result = reply.get("result").cloned().unwrap_or(Value::Null);
+    if !matches_reply("read", &result) {
+        return Err(FileOpError::failed(
+            path,
+            "Worker answered read with an unexpected result",
+            false,
+        ));
+    }
+    let info = result.get("info").cloned().unwrap_or(Value::Null);
+    let Some(bytes) = result
+        .get("bytes")
+        .and_then(Value::as_str)
+        .and_then(b64_decode)
+    else {
+        return Err(FileOpError::failed(
+            path,
+            "Worker answered read with an unexpected result",
+            false,
+        ));
+    };
+    Ok(FileReadResult { info, bytes })
+}
+
+/// Writes or appends bytes through a machine connection (upstream
+/// driver `files.write` / `files.append` overrides): payloads over
+/// `BULK_THRESHOLD` use `bulk-write` when the link is mux-v1.
+pub async fn write_file(
+    connection: &Arc<MachineConnection>,
+    path: &str,
+    bytes: &[u8],
+    append: bool,
+) -> Result<(), FileOpError> {
+    let call_name = if append { "append" } else { "write" };
+    if connection.mux.is_some() && bytes.len() > BULK_THRESHOLD {
+        return bulk_write_slices(connection, path, call_name, &[bytes]).await;
+    }
+    let request = json!({
+        "call": call_name,
+        "path": path,
+        "bytes": b64_encode(bytes),
+    });
+    let reply = call_fs(connection, request).await?;
+    if reply.get("ok").and_then(Value::as_bool) == Some(true) {
+        let result = reply.get("result").cloned().unwrap_or(Value::Null);
+        if !matches_reply(call_name, &result) {
+            return Err(FileOpError::failed(
+                path,
+                format!("Worker answered {call_name} with an unexpected result"),
+                false,
+            ));
+        }
+        return Ok(());
+    }
+    Err(file_op_error_from_reply(path, call_name, &reply))
+}
+
+/// Native `stream` handle over `bulk-read` (upstream `muxStream`):
+/// resets the channel with `Cancel, "Stream closed"` when dropped.
+pub struct FileReadStream {
+    channel: Arc<MuxChannel>,
+    path: String,
+}
+
+impl FileReadStream {
+    pub async fn next_chunk(&self) -> Option<Result<Vec<u8>, FileOpError>> {
+        self.channel
+            .recv()
+            .await
+            .map(|chunk| chunk.map_err(|error| map_channel_read_error(&self.path, &error)))
+    }
+}
+
+impl Drop for FileReadStream {
+    fn drop(&mut self) {
+        self.channel
+            .reset(reset_code::CANCEL, Some("Stream closed"));
+    }
+}
+
+/// Opens a streaming read over `bulk-read` (upstream `muxStream`).
+/// `None` `bytes_to_read` reads to the end of the file; zero reads
+/// nothing.
+pub async fn read_file_stream(
+    connection: &Arc<MachineConnection>,
+    path: &str,
+    offset: Option<u64>,
+    bytes_to_read: Option<u64>,
+) -> Result<Option<FileReadStream>, FileOpError> {
+    if bytes_to_read == Some(0) {
+        return Ok(None);
+    }
+    let range = if offset.is_some() || bytes_to_read.is_some() {
+        Some((
+            offset.unwrap_or(0),
+            bytes_to_read.unwrap_or(MAX_SAFE_INTEGER),
+        ))
+    } else {
+        None
+    };
+    let (_, channel) = open_bulk_read(connection, path, range).await?;
+    Ok(Some(FileReadStream {
+        channel,
+        path: path.to_string(),
+    }))
+}
+
+/// Streaming write over `bulk-write` (upstream `muxWriteStream`).
+pub async fn write_file_stream(
+    connection: &Arc<MachineConnection>,
+    path: &str,
+    chunks: Vec<Vec<u8>>,
+) -> Result<(), FileOpError> {
+    if connection.mux.is_none() {
+        return Err(FileOpError::failed(
+            path,
+            "Link does not support mux bulk",
+            false,
+        ));
+    }
+    bulk_write_stream(connection, path, "write", chunks).await
+}
+
+/// Reference worker-side `onOpen` handler for `bulk-read` and
+/// `bulk-write` (upstream worker handler / test `makeBulkHandler`).
+pub async fn serve_incoming_channel(hello: &Value, incoming: mux::IncomingChannel) {
+    let open = incoming.open.clone();
+    match &open {
+        OpenPayload::BulkRead { path, range, .. } => {
+            let mut call = json!({"type": "fs", "call": "read", "path": path});
+            if let Some((offset, length)) = range {
+                call["range"] = json!({"offset": offset, "length": length});
+            }
+            let reply = execute_fs_call(hello, &call).await;
+            if reply.get("ok").and_then(Value::as_bool) != Some(true) {
+                let error = reply
+                    .get("error")
+                    .cloned()
+                    .unwrap_or_else(|| json!({"kind": "failed", "message": "read failed"}));
+                let message = error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("read failed")
+                    .to_string();
+                incoming.reject(reset_code::IO_ERROR, &message, Some(error));
+                return;
+            }
+            let result = reply.get("result").cloned().unwrap_or(Value::Null);
+            let info = result.get("info").cloned();
+            let bytes = result
+                .get("bytes")
+                .and_then(Value::as_str)
+                .and_then(b64_decode)
+                .unwrap_or_default();
+            let Some(channel) = incoming.accept(0, info).await else {
+                return;
+            };
+            if channel.send(&bytes, false).await.is_ok() {
+                let _ = channel.finish().await;
+            }
+        }
+        OpenPayload::BulkWrite { path, mode, .. } => {
+            let Some(channel) = incoming.accept(256 * 1024, None).await else {
+                return;
+            };
+            let mut body = Vec::new();
+            loop {
+                match channel.recv().await {
+                    Some(Ok(chunk)) => body.extend_from_slice(&chunk),
+                    Some(Err(_)) => return,
+                    None => break,
+                }
+            }
+            let call = json!({
+                "type": "fs",
+                "call": if mode == "append" { "append" } else { "write" },
+                "path": path,
+                "bytes": b64_encode(&body),
+            });
+            let reply = execute_fs_call(hello, &call).await;
+            let outcome = if reply.get("ok").and_then(Value::as_bool) == Some(true) {
+                mux::BulkWriteOutcome::Ok
+            } else {
+                let error = reply
+                    .get("error")
+                    .cloned()
+                    .unwrap_or_else(|| json!({"kind": "failed", "message": "write failed"}));
+                mux::BulkWriteOutcome::Err(error)
+            };
+            let text = mux::encode_bulk_write_outcome(&outcome).unwrap_or_else(|_| {
+                "{\"ok\":false,\"error\":{\"kind\":\"failed\",\"message\":\"write failed\"}}"
+                    .to_string()
+            });
+            let _ = channel.send(text.as_bytes(), true).await;
+            let _ = channel.finish().await;
         }
     }
 }
@@ -1092,9 +1931,25 @@ pub async fn execute_fs_call(hello: &Value, call: &Value) -> Value {
             ok(Value::Array(entries))
         }
         "read" => {
+            let range_pair = match call.get("range") {
+                None => None,
+                Some(range) => {
+                    let offset = range.get("offset").and_then(Value::as_u64);
+                    let length = range.get("length").and_then(Value::as_u64);
+                    match (offset, length) {
+                        (Some(offset), Some(length))
+                            if offset <= MAX_SAFE_INTEGER && length <= MAX_SAFE_INTEGER =>
+                        {
+                            Some((offset, length))
+                        }
+                        _ => return failed("Invalid read range".to_string()),
+                    }
+                }
+            };
             let metadata = match tokio::fs::metadata(&target).await {
                 Ok(metadata) => metadata,
-                Err(_) => return not_found(),
+                Err(error) if is_not_found(&error) => return not_found(),
+                Err(error) => return failed(error.to_string()),
             };
             if !metadata.is_file() {
                 return fail(json!({
@@ -1103,29 +1958,41 @@ pub async fn execute_fs_call(hello: &Value, call: &Value) -> Value {
                     "actual": file_type_of(&metadata),
                 }));
             }
-            let range = call.get("range");
-            let (offset, length) = match range {
-                Some(range) => (
-                    range.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize,
-                    range
-                        .get("length")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(u64::MAX) as usize,
-                ),
-                None => (0, usize::MAX),
-            };
-            let bytes = match tokio::fs::read(&target).await {
-                Ok(bytes) => bytes,
-                Err(error) => return failed(error.to_string()),
-            };
-            let end = (offset + length).min(bytes.len());
-            let slice = if offset >= bytes.len() {
-                Vec::new()
-            } else {
-                bytes[offset..end].to_vec()
+            let info = file_info_json(&metadata, is_windows);
+            let slice = match range_pair {
+                None => match tokio::fs::read(&target).await {
+                    Ok(bytes) => bytes,
+                    Err(error) => return failed(error.to_string()),
+                },
+                Some((offset, length)) => {
+                    let size = metadata.len();
+                    let limit = if size > 0 {
+                        length.min(size.saturating_sub(offset))
+                    } else {
+                        length.min(MAX_SAFE_INTEGER.saturating_sub(offset))
+                    };
+                    if limit == 0 {
+                        Vec::new()
+                    } else {
+                        use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
+                        let mut file = match tokio::fs::File::open(&target).await {
+                            Ok(file) => file,
+                            Err(error) if is_not_found(&error) => return not_found(),
+                            Err(error) => return failed(error.to_string()),
+                        };
+                        if let Err(error) = file.seek(std::io::SeekFrom::Start(offset)).await {
+                            return failed(error.to_string());
+                        }
+                        let mut out = Vec::new();
+                        if let Err(error) = (&mut file).take(limit).read_to_end(&mut out).await {
+                            return failed(error.to_string());
+                        }
+                        out
+                    }
+                }
             };
             ok(json!({
-                "info": file_info_json(&metadata, is_windows),
+                "info": info,
                 "bytes": b64_encode(&slice),
             }))
         }
@@ -1293,6 +2160,7 @@ mod tests {
             key_b64: "dGVzdA".to_string(),
             outbox: tx,
             abort,
+            mux: None,
         });
         (connection, rx)
     }
@@ -1401,5 +2269,863 @@ mod tests {
         process.push_output("stdout", b"hello");
         assert_eq!(process.output.as_ref().unwrap().stdout, b"hello");
         assert_eq!(process.output.as_ref().unwrap().all, b"hello");
+    }
+
+    fn mux_cipher_pair() -> (crate::machine_link::Rekeying, crate::machine_link::Rekeying) {
+        use crate::machine_link::REKEY_INTERVAL;
+        use crate::machine_noise::{Handshake, key_pair};
+        let mut initiator = Handshake::new(
+            true,
+            b"opencode-link-v1",
+            key_pair(&[7u8; 32]).unwrap(),
+            Some(key_pair(&[11u8; 32]).unwrap()),
+        )
+        .unwrap();
+        let mut responder = Handshake::new(
+            false,
+            b"opencode-link-v1",
+            key_pair(&[9u8; 32]).unwrap(),
+            Some(key_pair(&[13u8; 32]).unwrap()),
+        )
+        .unwrap();
+        let m1 = initiator.write(&[]).unwrap();
+        responder.read(&m1).unwrap();
+        let m2 = responder.write(&[]).unwrap();
+        initiator.read(&m2).unwrap();
+        let m3 = initiator.write(&[]).unwrap();
+        responder.read(&m3).unwrap();
+        (
+            crate::machine_link::Rekeying::new(initiator.split().unwrap(), REKEY_INTERVAL),
+            crate::machine_link::Rekeying::new(responder.split().unwrap(), REKEY_INTERVAL),
+        )
+    }
+
+    struct MuxTestLink {
+        connection: Arc<MachineConnection>,
+        home: Arc<mux::MuxSession>,
+        worker: Arc<mux::MuxSession>,
+        dir: tempfile::TempDir,
+        tasks: Vec<tokio::task::AbortHandle>,
+        control_calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl MuxTestLink {
+        fn file(&self, name: &str) -> String {
+            format!(
+                "{}/{}",
+                self.dir.path().to_string_lossy().replace('\\', "/"),
+                name
+            )
+        }
+
+        async fn wait_closed(&self) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while self.home.open_channels() != 0 || self.worker.open_channels() != 0 {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "channels never closed: home={} worker={}",
+                    self.home.open_channels(),
+                    self.worker.open_channels()
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+
+    impl Drop for MuxTestLink {
+        fn drop(&mut self) {
+            for task in &self.tasks {
+                task.abort();
+            }
+            crate::machine_link::unregister_connection(
+                &self.connection.machine,
+                &self.connection.key_b64,
+            );
+        }
+    }
+
+    async fn mux_test_link(
+        machine: &str,
+        home_budgets: mux::Budgets,
+        custom_on_open: Option<mux::OnOpenFn>,
+    ) -> MuxTestLink {
+        let dir = tempfile::tempdir().unwrap();
+        let home_dir = dir.path().to_string_lossy().replace('\\', "/");
+        let hello = json!({
+            "type": "hello", "protocol": 4, "os": "linux", "arch": "x64",
+            "home": home_dir, "instance": "inst-mux-driver", "processes": [],
+        });
+        let (home_ciphers, worker_ciphers) = mux_cipher_pair();
+        let (home_tx, worker_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4096);
+        let (worker_tx, home_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4096);
+        let hello_for_worker = hello.clone();
+        let on_open: mux::OnOpenFn = custom_on_open.unwrap_or_else(|| {
+            Arc::new(move |incoming: mux::IncomingChannel| {
+                let hello = hello_for_worker.clone();
+                Box::pin(async move {
+                    crate::machine_driver::serve_incoming_channel(&hello, incoming).await;
+                })
+            })
+        });
+        let worker = mux::MuxSession::open_session(
+            worker_tx,
+            Arc::new(tokio::sync::Mutex::new(worker_rx)),
+            Arc::new(tokio::sync::Mutex::new(worker_ciphers)),
+            mux::MuxOptions {
+                on_open: Some(on_open),
+                ..mux::MuxOptions::new(mux::Role::Worker)
+            },
+        )
+        .await;
+        let home = mux::MuxSession::open_session(
+            home_tx,
+            Arc::new(tokio::sync::Mutex::new(home_rx)),
+            Arc::new(tokio::sync::Mutex::new(home_ciphers)),
+            mux::MuxOptions {
+                budgets: home_budgets,
+                ..mux::MuxOptions::new(mux::Role::Home)
+            },
+        )
+        .await;
+        let (outbox_tx, mut outbox_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        let abort = tokio::spawn(async {}).abort_handle();
+        let connection = Arc::new(MachineConnection {
+            machine: machine.to_string(),
+            hello: hello.clone(),
+            key_b64: "bXV4".to_string(),
+            outbox: outbox_tx,
+            abort,
+            mux: Some(home.clone()),
+        });
+        crate::machine_link::register_connection(connection.clone());
+        let control_calls = Arc::new(Mutex::new(Vec::new()));
+        let mut tasks = Vec::new();
+        let outbox_home = home.clone();
+        tasks.push(
+            tokio::spawn(async move {
+                while let Some(message) = outbox_rx.recv().await {
+                    outbox_home.send(message);
+                }
+            })
+            .abort_handle(),
+        );
+        let home_pump = home.clone();
+        let machine_name = machine.to_string();
+        tasks.push(
+            tokio::spawn(async move {
+                while let Some(message) = home_pump.next_message().await {
+                    handle_worker_message(&machine_name, &message);
+                }
+            })
+            .abort_handle(),
+        );
+        let worker_pump = worker.clone();
+        let hello_for_pump = hello.clone();
+        let calls = control_calls.clone();
+        tasks.push(
+            tokio::spawn(async move {
+                while let Some(message) = worker_pump.next_message().await {
+                    if message.get("type").and_then(Value::as_str) == Some("fs")
+                        && message.get("call").is_some()
+                    {
+                        let call = message
+                            .get("call")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        calls.lock().unwrap().push(call);
+                        let reply = execute_fs_call(&hello_for_pump, &message).await;
+                        worker_pump.send(reply);
+                    }
+                }
+            })
+            .abort_handle(),
+        );
+        MuxTestLink {
+            connection,
+            home,
+            worker,
+            dir,
+            tasks,
+            control_calls,
+        }
+    }
+
+    fn sample_bytes(len: usize, seed: u32) -> Vec<u8> {
+        (0..len as u32)
+            .map(|i| ((i.wrapping_mul(31).wrapping_add(seed)) & 0xff) as u8)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn mux_bulk_read_write_and_control_fallback() {
+        let link = mux_test_link("mux-bulk-a", mux::Budgets::default(), None).await;
+        let payload = sample_bytes(300_000, 7);
+        let source = link.file("source.bin");
+        tokio::fs::write(&source, &payload).await.unwrap();
+
+        // Full read uses bulk-read on mux (no control fs read).
+        link.control_calls.lock().unwrap().clear();
+        let result = read_file(&link.connection, &source, None).await.unwrap();
+        assert_eq!(result.bytes, payload);
+        assert_eq!(result.info["size"], 300_000);
+        assert!(
+            !link
+                .control_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|call| call == "read"),
+            "full read must use bulk-read"
+        );
+        link.wait_closed().await;
+
+        // Ranged read over threshold uses bulk-read too.
+        let ranged = read_file(&link.connection, &source, Some((1000, 200_000)))
+            .await
+            .unwrap();
+        assert_eq!(ranged.bytes, payload[1000..201_000]);
+        link.wait_closed().await;
+
+        // Small ranged read rides the control channel.
+        link.control_calls.lock().unwrap().clear();
+        let small = read_file(&link.connection, &source, Some((10, 100)))
+            .await
+            .unwrap();
+        assert_eq!(small.bytes, payload[10..110]);
+        assert!(
+            link.control_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|call| call == "read")
+        );
+
+        // Missing file -> NotFound via OpenAck fsError.
+        let missing = link.file("missing.bin");
+        match read_file(&link.connection, &missing, None).await {
+            Err(error) => assert_eq!(error.kind, FileOpErrorKind::NotFound),
+            other => panic!("expected NotFound, got {other:?}"),
+        }
+        link.wait_closed().await;
+
+        // Directory -> WrongKind via OpenAck fsError.
+        let dir_path = link.dir.path().to_string_lossy().replace('\\', "/");
+        match read_file(&link.connection, &dir_path, None).await {
+            Err(error) => assert_eq!(
+                error.kind,
+                FileOpErrorKind::WrongKind {
+                    actual: "directory".to_string()
+                }
+            ),
+            other => panic!("expected WrongKind, got {other:?}"),
+        }
+        link.wait_closed().await;
+
+        // Invalid (unsafe) range is rejected before opening a channel.
+        let home_calls = link.control_calls.lock().unwrap().len();
+        match read_file(&link.connection, &source, Some((0, MAX_SAFE_INTEGER + 1))).await {
+            Err(error) => assert_eq!(error.message, "Invalid read range"),
+            other => panic!("expected Invalid read range, got {other:?}"),
+        }
+        assert_eq!(link.control_calls.lock().unwrap().len(), home_calls);
+        assert_eq!(link.home.open_channels(), 0);
+
+        // Large write over bulk-write.
+        let written = link.file("written.bin");
+        let body = sample_bytes(200_000, 3);
+        write_file(&link.connection, &written, &body, false)
+            .await
+            .unwrap();
+        assert_eq!(tokio::fs::read(&written).await.unwrap(), body);
+        link.wait_closed().await;
+
+        // Large append over bulk-write append mode.
+        let tail = vec![0xabu8; 100_000];
+        write_file(&link.connection, &written, &tail, true)
+            .await
+            .unwrap();
+        let mut expected = body.clone();
+        expected.extend_from_slice(&tail);
+        assert_eq!(tokio::fs::read(&written).await.unwrap(), expected);
+        link.wait_closed().await;
+
+        // Small write rides the control channel.
+        link.control_calls.lock().unwrap().clear();
+        let small_path = link.file("small.txt");
+        write_file(&link.connection, &small_path, b"small write", false)
+            .await
+            .unwrap();
+        assert_eq!(tokio::fs::read(&small_path).await.unwrap(), b"small write");
+        assert!(
+            link.control_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|call| call == "write")
+        );
+
+        // Bulk write outcome failure (missing parent on append).
+        let bad = link.file("no-such-dir/child.txt");
+        match write_file(&link.connection, &bad, &body, true).await {
+            Err(error) => {
+                assert!(
+                    matches!(error.kind, FileOpErrorKind::Failed { transient: false }),
+                    "{error:?}"
+                );
+                assert!(
+                    error.message.contains("parent directory does not exist"),
+                    "{}",
+                    error.message
+                );
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        link.wait_closed().await;
+
+        // Streaming read honours offset/bytesToRead.
+        {
+            let stream = read_file_stream(&link.connection, &source, Some(10), Some(5000))
+                .await
+                .unwrap()
+                .expect("stream");
+            let mut got = Vec::new();
+            while let Some(chunk) = stream.next_chunk().await {
+                got.extend_from_slice(&chunk.unwrap());
+            }
+            assert_eq!(got, payload[10..5010]);
+        }
+        link.wait_closed().await;
+        assert!(
+            read_file_stream(&link.connection, &source, None, Some(0))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(link.home.open_channels(), 0);
+
+        // Dropping a stream early resets the channel.
+        {
+            let stream = read_file_stream(&link.connection, &source, None, None)
+                .await
+                .unwrap()
+                .expect("stream");
+            let first = stream.next_chunk().await.unwrap().unwrap();
+            assert!(!first.is_empty());
+        }
+        link.wait_closed().await;
+    }
+
+    #[tokio::test]
+    async fn mux_bulk_read_flow_control_with_small_budget() {
+        let budgets = mux::Budgets {
+            bulk: 64 * 1024,
+            ..mux::Budgets::default()
+        };
+        let link = mux_test_link("mux-bulk-flow", budgets, None).await;
+        let payload = sample_bytes(300_000, 11);
+        let source = link.file("flow.bin");
+        tokio::fs::write(&source, &payload).await.unwrap();
+        let result = read_file(&link.connection, &source, None).await.unwrap();
+        assert_eq!(result.bytes, payload);
+        link.wait_closed().await;
+        // Snapshot is eligible once the transfer and control exchange settle.
+        let mut snapshot = None;
+        for _ in 0..50 {
+            if let Some(state) = link.home.snapshot() {
+                snapshot = Some(state);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let snapshot = snapshot.expect("quiescent home snapshot");
+        assert_eq!(snapshot.next_channel_id, 5);
+    }
+
+    #[tokio::test]
+    async fn mux_bulk_read_cap_and_missing_info() {
+        let on_open: mux::OnOpenFn = Arc::new(|incoming: mux::IncomingChannel| {
+            Box::pin(async move {
+                let _ = incoming
+                    .accept(
+                        0,
+                        Some(json!({
+                            "type": "file",
+                            "size": MAX_BUFFERED_BULK_READ + 1,
+                            "mtimeMs": 0,
+                        })),
+                    )
+                    .await;
+            })
+        });
+        let link = mux_test_link("mux-bulk-cap", mux::Budgets::default(), Some(on_open)).await;
+        match bulk_read_all(&link.connection, "/big.bin", None).await {
+            Err(error) => assert!(
+                error.message.contains(&format!(
+                    "File read exceeds maximum buffered size ({MAX_BUFFERED_BULK_READ} bytes); use stream"
+                )),
+                "{}",
+                error.message
+            ),
+            other => panic!("expected cap failure, got {other:?}"),
+        }
+        link.wait_closed().await;
+        drop(link);
+
+        let on_open: mux::OnOpenFn = Arc::new(|incoming: mux::IncomingChannel| {
+            Box::pin(async move {
+                let _ = incoming.accept(0, None).await;
+            })
+        });
+        let link = mux_test_link("mux-bulk-noinfo", mux::Budgets::default(), Some(on_open)).await;
+        match open_bulk_read(&link.connection, "/x.bin", None).await {
+            Err(error) => assert_eq!(error.message, "Worker omitted FileInfo on bulk-read"),
+            Ok(_) => panic!("expected missing FileInfo failure, got Ok"),
+        }
+        link.wait_closed().await;
+    }
+
+    #[tokio::test]
+    async fn mux_bulk_write_aborts_on_worker_error_mid_stream() {
+        let on_open: mux::OnOpenFn = Arc::new(|incoming: mux::IncomingChannel| {
+            Box::pin(async move {
+                let Some(channel) = incoming.accept(64 * 1024, None).await else {
+                    return;
+                };
+                let outcome = mux::encode_bulk_write_outcome(&mux::BulkWriteOutcome::Err(
+                    json!({"kind": "failed", "message": "no space left on device"}),
+                ))
+                .unwrap();
+                let _ = channel.send(outcome.as_bytes(), true).await;
+                let _ = channel.finish().await;
+            })
+        });
+        let link = mux_test_link("mux-bulk-abort", mux::Budgets::default(), Some(on_open)).await;
+        let huge = vec![0x55u8; 2 * 1024 * 1024];
+        let target = link.file("full.bin");
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            write_file(&link.connection, &target, &huge, false),
+        )
+        .await
+        .expect("bulk write aborts promptly");
+        match result {
+            Err(error) => assert!(
+                error.message.contains("no space left on device"),
+                "{}",
+                error.message
+            ),
+            other => panic!("expected worker error, got {other:?}"),
+        }
+        link.wait_closed().await;
+    }
+
+    #[test]
+    fn fs_error_reply_mapping_matches_upstream_refusals() {
+        // read/list allow not_found and wrong_kind; write does not.
+        let not_found = json!({"ok": false, "error": {"kind": "not_found", "message": "gone"}});
+        assert!(matches!(
+            file_op_error_from_reply("/a", "read", &not_found).kind,
+            FileOpErrorKind::NotFound
+        ));
+        assert!(matches!(
+            file_op_error_from_reply("/a", "write", &not_found).kind,
+            FileOpErrorKind::Failed { .. }
+        ));
+        let wrong = json!({"ok": false, "error": {"kind": "wrong_kind", "message": "dir", "actual": "directory"}});
+        assert_eq!(
+            file_op_error_from_reply("/a", "read", &wrong).kind,
+            FileOpErrorKind::WrongKind {
+                actual: "directory".to_string()
+            }
+        );
+        assert!(matches!(
+            file_op_error_from_reply("/a", "write", &wrong).kind,
+            FileOpErrorKind::Failed { .. }
+        ));
+        assert!(matches_reply(
+            "read",
+            &json!({"info": {"type": "file", "size": 1, "mtimeMs": 0}, "bytes": ""})
+        ));
+        assert!(!matches_reply(
+            "read",
+            &json!({"info": {"type": "file", "size": -1, "mtimeMs": 0}, "bytes": ""})
+        ));
+        assert!(!matches_reply("write", &json!({"ok": true})));
+        assert!(matches_reply("write", &Value::Null));
+    }
+
+    #[tokio::test]
+    async fn mux_bulk_write_success_over_credit_window() {
+        let link = mux_test_link("mux-bulk-write-ok", mux::Budgets::default(), None).await;
+        let payload = sample_bytes(600_000, 5);
+        let target = link.file("written.bin");
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            write_file(&link.connection, &target, &payload, false),
+        )
+        .await
+        .expect("large write completes without credit deadlock");
+        result.expect("write outcome ok");
+        assert_eq!(tokio::fs::read(&target).await.unwrap(), payload);
+        link.wait_closed().await;
+        let mut snapshot = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while snapshot.is_none() {
+            snapshot = link.home.snapshot();
+            if let Some(state) = snapshot {
+                assert_eq!(state.next_channel_id, 5);
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "home never quiescent after bulk write"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn bulk_read_cancel_releases_channel_and_budget() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_open = calls.clone();
+        let on_open: mux::OnOpenFn = Arc::new(move |incoming: mux::IncomingChannel| {
+            let index = calls_for_open.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                if index == 0 {
+                    let Some(_channel) = incoming
+                        .accept(0, Some(json!({"type": "file", "size": 100, "mtimeMs": 0})))
+                        .await
+                    else {
+                        return;
+                    };
+                    std::future::pending::<()>().await;
+                } else if let Some(channel) = incoming
+                    .accept(0, Some(json!({"type": "file", "size": 0, "mtimeMs": 0})))
+                    .await
+                {
+                    let _ = channel.finish().await;
+                }
+            })
+        });
+        let budgets = mux::Budgets {
+            bulk: 64 * 1024,
+            ..mux::Budgets::default()
+        };
+        let link = mux_test_link("mux-bulk-cancel-read", budgets, Some(on_open)).await;
+        let task = {
+            let connection = link.connection.clone();
+            tokio::spawn(async move { bulk_read_all(&connection, "/hang.bin", None).await })
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while link.home.open_channels() == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "channel never opened"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        task.abort();
+        let _ = task.await;
+        assert_eq!(
+            link.home.open_channels(),
+            0,
+            "cancellation resets the open channel"
+        );
+        link.wait_closed().await;
+        // The first read reserved the whole 64 KiB bulk budget; the
+        // second read blocks forever if cancellation leaked it.
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            bulk_read_all(&link.connection, "/ok.bin", None),
+        )
+        .await
+        .expect("second read does not deadlock on leaked budget")
+        .expect("second read succeeds");
+        assert!(result.bytes.is_empty());
+        link.wait_closed().await;
+    }
+
+    #[tokio::test]
+    async fn bulk_write_cancel_resets_channel() {
+        let on_open: mux::OnOpenFn = Arc::new(|incoming: mux::IncomingChannel| {
+            Box::pin(async move {
+                let Some(_channel) = incoming.accept(64 * 1024, None).await else {
+                    return;
+                };
+                std::future::pending::<()>().await;
+            })
+        });
+        let link = mux_test_link(
+            "mux-bulk-cancel-write",
+            mux::Budgets::default(),
+            Some(on_open),
+        )
+        .await;
+        let target = link.file("partial.bin");
+        let payload = vec![7u8; 400_000];
+        let task = {
+            let connection = link.connection.clone();
+            tokio::spawn(async move { write_file(&connection, &target, &payload, false).await })
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while link.home.open_channels() == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "write channel never opened"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        task.abort();
+        let _ = task.await;
+        assert_eq!(link.home.open_channels(), 0);
+        link.wait_closed().await;
+    }
+
+    #[tokio::test]
+    async fn bulk_read_workerd_cap_selection() {
+        let on_open: mux::OnOpenFn = Arc::new(|incoming: mux::IncomingChannel| {
+            Box::pin(async move {
+                let _ = incoming
+                    .accept(
+                        0,
+                        Some(json!({
+                            "type": "file",
+                            "size": MAX_WORKERD_BUFFERED_BULK_READ + 1,
+                            "mtimeMs": 0,
+                        })),
+                    )
+                    .await;
+            })
+        });
+        let link = mux_test_link("mux-bulk-workerd-cap", mux::WORKERD_BUDGETS, Some(on_open)).await;
+        match bulk_read_all(&link.connection, "/big.bin", None).await {
+            Err(error) => assert!(
+                error.message.contains(&format!(
+                    "File read exceeds maximum buffered size ({MAX_WORKERD_BUFFERED_BULK_READ} bytes); use stream"
+                )),
+                "{}",
+                error.message
+            ),
+            Ok(_) => panic!("expected workerd cap failure"),
+        }
+        link.wait_closed().await;
+    }
+
+    #[tokio::test]
+    async fn bulk_write_outcome_chunks_and_unreadable() {
+        let on_open: mux::OnOpenFn = Arc::new(|incoming: mux::IncomingChannel| {
+            Box::pin(async move {
+                let Some(channel) = incoming.accept(64 * 1024, None).await else {
+                    return;
+                };
+                while let Some(chunk) = channel.recv().await {
+                    if chunk.is_err() {
+                        return;
+                    }
+                }
+                let _ = channel.send(br#"{"ok":"#, false).await;
+                let _ = channel.send(br#"true}"#, true).await;
+                let _ = channel.finish().await;
+            })
+        });
+        let link =
+            mux_test_link("mux-bulk-outcome-a", mux::Budgets::default(), Some(on_open)).await;
+        let payload = vec![3u8; 100_000];
+        let target = link.file("a.bin");
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            write_file(&link.connection, &target, &payload, false),
+        )
+        .await
+        .expect("write completes")
+        .expect("split outcome ok");
+        link.wait_closed().await;
+        drop(link);
+
+        let on_open: mux::OnOpenFn = Arc::new(|incoming: mux::IncomingChannel| {
+            Box::pin(async move {
+                let Some(channel) = incoming.accept(64 * 1024, None).await else {
+                    return;
+                };
+                let _ = channel.send(b"not-json", true).await;
+                let _ = channel.finish().await;
+            })
+        });
+        let link =
+            mux_test_link("mux-bulk-outcome-b", mux::Budgets::default(), Some(on_open)).await;
+        let payload = vec![4u8; 100_000];
+        let target = link.file("b.bin");
+        match write_file(&link.connection, &target, &payload, false).await {
+            Err(error) => assert_eq!(
+                error.message,
+                "Worker returned unreadable bulk-write outcome"
+            ),
+            Ok(()) => panic!("expected unreadable outcome failure"),
+        }
+        link.wait_closed().await;
+    }
+
+    #[tokio::test]
+    async fn control_path_malformed_replies_and_offline_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let machine = "ctrl-bad-replies";
+        let hello = json!({
+            "type": "hello", "protocol": 3, "os": "linux", "arch": "x64",
+            "home": dir.path().to_string_lossy().replace('\\', "/"),
+            "instance": "i", "processes": [],
+        });
+        let (connection, mut outbox_rx) = fake_connection(machine, hello);
+        crate::machine_link::register_connection(connection.clone());
+        let worker = tokio::spawn(async move {
+            while let Some(message) = outbox_rx.recv().await {
+                let req = message.get("req").cloned().unwrap_or(Value::Null);
+                let reply = json!({
+                    "type": "fs", "req": req, "ok": true,
+                    "result": {
+                        "info": {"type": "file", "size": 1, "mtimeMs": 0},
+                        "bytes": "!!!not-base64",
+                    },
+                });
+                handle_worker_message(machine, &reply);
+            }
+        });
+        match read_file(&connection, "/a", Some((0, 1))).await {
+            Err(error) => assert_eq!(
+                error.message,
+                "Worker answered read with an unexpected result"
+            ),
+            Ok(_) => panic!("expected invalid base64 rejection"),
+        }
+        crate::machine_link::unregister_connection(machine, "dGVzdA");
+        worker.abort();
+        // Offline is checked before range validation.
+        match read_file(&connection, "/a", Some((0, 1))).await {
+            Err(error) => {
+                assert!(matches!(
+                    error.kind,
+                    FileOpErrorKind::Failed { transient: true }
+                ));
+                assert_eq!(
+                    error.message,
+                    format!("{machine} is offline, command not sent")
+                );
+            }
+            Ok(_) => panic!("expected offline failure"),
+        }
+        match read_file(&connection, "/a", Some((0, MAX_SAFE_INTEGER + 1))).await {
+            Err(error) => assert!(error.message.contains("is offline")),
+            Ok(_) => panic!("expected offline failure before range validation"),
+        }
+
+        // wrong_kind without a valid actual maps to Failed.
+        let dir2 = tempfile::tempdir().unwrap();
+        let machine2 = "ctrl-wrong-kind";
+        let hello2 = json!({
+            "type": "hello", "protocol": 3, "os": "linux", "arch": "x64",
+            "home": dir2.path().to_string_lossy().replace('\\', "/"),
+            "instance": "i", "processes": [],
+        });
+        let (connection2, mut outbox_rx2) = fake_connection(machine2, hello2);
+        crate::machine_link::register_connection(connection2.clone());
+        let worker2 = tokio::spawn(async move {
+            while let Some(message) = outbox_rx2.recv().await {
+                let req = message.get("req").cloned().unwrap_or(Value::Null);
+                let reply = json!({
+                    "type": "fs", "req": req, "ok": false,
+                    "error": {"kind": "wrong_kind", "message": "bad kind"},
+                });
+                handle_worker_message(machine2, &reply);
+            }
+        });
+        match read_file(&connection2, "/a", Some((0, 1))).await {
+            Err(error) => {
+                assert!(matches!(
+                    error.kind,
+                    FileOpErrorKind::Failed { transient: false }
+                ));
+                assert_eq!(error.message, "bad kind");
+            }
+            Ok(_) => panic!("expected invalid wrong_kind failure"),
+        }
+        crate::machine_link::unregister_connection(machine2, "dGVzdA");
+        worker2.abort();
+    }
+
+    #[tokio::test]
+    async fn call_fs_cancellation_clears_pending_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let machine = "ctrl-cancel-pending";
+        let hello = json!({
+            "type": "hello", "protocol": 3, "os": "linux", "arch": "x64",
+            "home": dir.path().to_string_lossy().replace('\\', "/"),
+            "instance": "i", "processes": [],
+        });
+        let (connection, mut outbox_rx) = fake_connection(machine, hello);
+        crate::machine_link::register_connection(connection.clone());
+        let task = {
+            let connection = connection.clone();
+            tokio::spawn(async move {
+                call_fs(&connection, json!({"call": "stat", "path": "/x"})).await
+            })
+        };
+        let message = tokio::time::timeout(Duration::from_secs(5), outbox_rx.recv())
+            .await
+            .expect("request sent")
+            .expect("request present");
+        assert_eq!(message["call"], "stat");
+        task.abort();
+        let _ = task.await;
+        assert!(
+            driver_for(machine).lock().unwrap().pending.is_empty(),
+            "cancelled fs call clears pending entry"
+        );
+        crate::machine_link::unregister_connection(machine, "dGVzdA");
+    }
+
+    #[tokio::test]
+    async fn execute_fs_call_read_validates_ranges_and_zero_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("data.bin");
+        std::fs::write(&file, b"0123456789").unwrap();
+        let hello = json!({
+            "type": "hello", "protocol": 3, "os": "linux", "arch": "x64",
+            "home": dir.path().to_string_lossy().replace('\\', "/"),
+            "instance": "i", "processes": [],
+        });
+        let path = file.to_string_lossy().replace('\\', "/");
+        let invalid = execute_fs_call(
+            &hello,
+            &json!({
+                "type": "fs", "call": "read", "path": path,
+                "range": {"offset": 0, "length": MAX_SAFE_INTEGER + 1},
+            }),
+        )
+        .await;
+        assert_eq!(invalid["ok"], false);
+        assert_eq!(invalid["error"]["message"], "Invalid read range");
+        let zero = execute_fs_call(
+            &hello,
+            &json!({
+                "type": "fs", "call": "read", "path": path,
+                "range": {"offset": 2, "length": 0},
+            }),
+        )
+        .await;
+        assert_eq!(zero["ok"], true);
+        assert_eq!(zero["result"]["bytes"], "");
+        let ranged = execute_fs_call(
+            &hello,
+            &json!({
+                "type": "fs", "call": "read", "path": path,
+                "range": {"offset": 5, "length": 100},
+            }),
+        )
+        .await;
+        assert_eq!(ranged["ok"], true);
+        let decoded = b64_decode(ranged["result"]["bytes"].as_str().unwrap()).unwrap();
+        assert_eq!(decoded, b"56789");
     }
 }

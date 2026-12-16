@@ -156,6 +156,17 @@ async fn resolve_endpoint(
     }
 }
 
+async fn call_worker_fs_endpoint(name: &str, request: Value) -> Result<Value, String> {
+    let Some(connection) = crate::machine_link::live_connection(name) else {
+        return Err(format!(
+            "Lost connection to {name}. The command may or may not have started."
+        ));
+    };
+    crate::machine_driver::call_fs(&connection, request)
+        .await
+        .map_err(|error| error.message)
+}
+
 async fn endpoint_stat(endpoint: &Endpoint) -> Result<Option<String>, String> {
     match endpoint {
         Endpoint::Local(path) => match tokio::fs::metadata(path).await {
@@ -170,13 +181,9 @@ async fn endpoint_stat(endpoint: &Endpoint) -> Result<Option<String>, String> {
             Err(_) => Ok(None),
         },
         Endpoint::Machine { name, inner } => {
-            let Some(reply) = crate::machine_driver::call_worker(
-                name,
-                json!({"type": "fs", "call": "stat", "path": inner}),
-                std::time::Duration::from_secs(30),
-            )
-            .await
-            .ok() else {
+            let Ok(reply) =
+                call_worker_fs_endpoint(name, json!({"call": "stat", "path": inner})).await
+            else {
                 return Ok(None);
             };
             if reply.get("ok").and_then(Value::as_bool) != Some(true) {
@@ -211,34 +218,16 @@ async fn endpoint_read_range(
             Ok(buffer)
         }
         Endpoint::Machine { name, inner } => {
-            let reply = crate::machine_driver::call_worker(
-                name,
-                json!({
-                    "type": "fs", "call": "read", "path": inner,
-                    "range": {"offset": offset, "length": length},
-                }),
-                std::time::Duration::from_secs(60),
-            )
-            .await
-            .map_err(|error| error.message)?;
-            if reply.get("ok").and_then(Value::as_bool) != Some(true) {
-                return Err(reply
-                    .get("error")
-                    .and_then(|error| error.get("message"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("read failed")
-                    .to_string());
-            }
-            use base64::Engine as _;
-            let text = reply
-                .get("result")
-                .and_then(|result| result.get("bytes"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .decode(text)
-                .or_else(|_| base64::engine::general_purpose::STANDARD.decode(text))
-                .map_err(|error| error.to_string())
+            let Some(connection) = crate::machine_link::live_connection(name) else {
+                return Err(format!(
+                    "Lost connection to {name}. The command may or may not have started."
+                ));
+            };
+            let result =
+                crate::machine_driver::read_file(&connection, inner, Some((offset, length as u64)))
+                    .await
+                    .map_err(|error| error.message)?;
+            Ok(result.bytes)
         }
     }
 }
@@ -249,27 +238,14 @@ async fn endpoint_write(endpoint: &Endpoint, bytes: &[u8]) -> Result<(), String>
             .await
             .map_err(|e| e.to_string()),
         Endpoint::Machine { name, inner } => {
-            use base64::Engine as _;
-            let reply = crate::machine_driver::call_worker(
-                name,
-                json!({
-                    "type": "fs", "call": "write", "path": inner,
-                    "bytes": base64::engine::general_purpose::STANDARD.encode(bytes),
-                }),
-                std::time::Duration::from_secs(60),
-            )
-            .await
-            .map_err(|error| error.message)?;
-            if reply.get("ok").and_then(Value::as_bool) == Some(true) {
-                Ok(())
-            } else {
-                Err(reply
-                    .get("error")
-                    .and_then(|error| error.get("message"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("write failed")
-                    .to_string())
-            }
+            let Some(connection) = crate::machine_link::live_connection(name) else {
+                return Err(format!(
+                    "Lost connection to {name}. The command may or may not have started."
+                ));
+            };
+            crate::machine_driver::write_file(&connection, inner, bytes, false)
+                .await
+                .map_err(|error| error.message)
         }
     }
 }
@@ -287,27 +263,14 @@ async fn endpoint_append(endpoint: &Endpoint, bytes: &[u8]) -> Result<(), String
             file.write_all(bytes).await.map_err(|e| e.to_string())
         }
         Endpoint::Machine { name, inner } => {
-            use base64::Engine as _;
-            let reply = crate::machine_driver::call_worker(
-                name,
-                json!({
-                    "type": "fs", "call": "append", "path": inner,
-                    "bytes": base64::engine::general_purpose::STANDARD.encode(bytes),
-                }),
-                std::time::Duration::from_secs(60),
-            )
-            .await
-            .map_err(|error| error.message)?;
-            if reply.get("ok").and_then(Value::as_bool) == Some(true) {
-                Ok(())
-            } else {
-                Err(reply
-                    .get("error")
-                    .and_then(|error| error.get("message"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("append failed")
-                    .to_string())
-            }
+            let Some(connection) = crate::machine_link::live_connection(name) else {
+                return Err(format!(
+                    "Lost connection to {name}. The command may or may not have started."
+                ));
+            };
+            crate::machine_driver::write_file(&connection, inner, bytes, true)
+                .await
+                .map_err(|error| error.message)
         }
     }
 }
@@ -318,13 +281,8 @@ async fn endpoint_remove(endpoint: &Endpoint) -> Result<(), String> {
             .await
             .map_err(|e| e.to_string()),
         Endpoint::Machine { name, inner } => {
-            let reply = crate::machine_driver::call_worker(
-                name,
-                json!({"type": "fs", "call": "remove", "path": inner}),
-                std::time::Duration::from_secs(30),
-            )
-            .await
-            .map_err(|error| error.message)?;
+            let reply =
+                call_worker_fs_endpoint(name, json!({"call": "remove", "path": inner})).await?;
             if reply.get("ok").and_then(Value::as_bool) == Some(true) {
                 Ok(())
             } else {
@@ -349,13 +307,11 @@ async fn endpoint_move(from: &Endpoint, to: &Endpoint) -> Result<(), String> {
                 inner: to_inner,
             },
         ) if name == target_name => {
-            let reply = crate::machine_driver::call_worker(
+            let reply = call_worker_fs_endpoint(
                 name,
-                json!({"type": "fs", "call": "move", "from": from_inner, "to": to_inner}),
-                std::time::Duration::from_secs(60),
+                json!({"call": "move", "from": from_inner, "to": to_inner}),
             )
-            .await
-            .map_err(|error| error.message)?;
+            .await?;
             if reply.get("ok").and_then(Value::as_bool) == Some(true) {
                 Ok(())
             } else {
@@ -688,13 +644,10 @@ pub async fn cd_tool(ctx: &RunContext, args: &Value) -> ToolOutcome {
             let Some(_connection) = crate::machine_link::live_connection(name) else {
                 return ToolOutcome::err(format!("Working directory does not exist: {trimmed}"));
             };
-            let stat = crate::machine_driver::call_worker(
-                name,
-                json!({"type": "fs", "call": "stat", "path": inner}),
-                std::time::Duration::from_secs(30),
-            )
-            .await;
-            let kind = stat.ok().and_then(|reply| {
+            let stat = call_worker_fs_endpoint(name, json!({"call": "stat", "path": inner}))
+                .await
+                .ok();
+            let kind = stat.and_then(|reply| {
                 (reply.get("ok").and_then(Value::as_bool) == Some(true))
                     .then(|| {
                         reply

@@ -6,13 +6,7 @@
 //!
 //! DIVERGES FROM vendor/opencode (packages/protocol/src/groups/
 //! machine.ts, packages/core/src/machine/):
-//! - Driver fs operations still ride control-channel JSON on mux
-//!   links (bulk channels are implemented in `machine_mux` but the
-//!   Stark driver does not open them yet).
-//! - Update still reports 503 for offline machines; online update
-//!   application (ToWorker `update`) lands with the worker-driver
-//!   slice. Machine process tools (`cd`, `gpu:` shell routing) are
-//!   the next slice; file read/list over the link are live.
+//! - Peer links are not implemented yet.
 //! - Local and workspace paths serve from this server's filesystem.
 
 use super::*;
@@ -657,30 +651,128 @@ fn mime_for(path: &std::path::Path, bytes: &[u8]) -> String {
 async fn call_worker_fs(
     connection: &Arc<stark_core::machine_link::MachineConnection>,
     call: Value,
-) -> Option<Value> {
-    stark_core::machine_driver::call_worker(&connection.machine, call, Duration::from_secs(30))
-        .await
-        .ok()
+) -> Result<Value, stark_core::machine_driver::FileOpError> {
+    stark_core::machine_driver::call_fs(connection, call).await
 }
 
-fn remote_fs_error(reply: &Value, raw_path: &str) -> Option<Response> {
-    if reply.get("ok").and_then(Value::as_bool) == Some(true) {
-        return None;
+fn is_permission_message(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    lower.contains("eacces")
+        || lower.contains("eperm")
+        || lower.contains("permission denied")
+        || lower.contains("access is denied")
+}
+
+fn file_op_error_response(
+    machine: &str,
+    kind_label: &str,
+    raw_path: &str,
+    error: &stark_core::machine_driver::FileOpError,
+) -> Response {
+    use stark_core::machine_driver::FileOpErrorKind;
+    match &error.kind {
+        FileOpErrorKind::NotFound | FileOpErrorKind::WrongKind { .. } => {
+            file_error(404, format!("{kind_label} not found: {raw_path}"))
+        }
+        FileOpErrorKind::Failed { transient } => {
+            if *transient {
+                file_error(503, format!("machine {machine} is offline"))
+            } else {
+                let message = format!("{machine} could not serve {raw_path}: {}", error.message);
+                if is_permission_message(&error.message) {
+                    file_error(403, message)
+                } else {
+                    file_error(409, message)
+                }
+            }
+        }
     }
-    let error = reply.get("error").cloned().unwrap_or(Value::Null);
-    let kind = error
-        .get("kind")
-        .and_then(Value::as_str)
-        .unwrap_or("failed");
-    let message = error
-        .get("message")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("machine file operation failed: {raw_path}"));
-    Some(match kind {
-        "not_found" => file_error(404, message),
-        "wrong_kind" => file_error(400, message),
-        _ => file_error(400, message),
+}
+
+const REMOTE_FIRST_CHUNK_BYTES: u64 = 256 * 1024;
+const REMOTE_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
+const REMOTE_RESUME_WINDOW: Duration = Duration::from_secs(15);
+
+struct RemoteReadState {
+    connection: Arc<stark_core::machine_link::MachineConnection>,
+    inner: String,
+    raw_path: String,
+    offset: u64,
+    remaining: u64,
+    next_chunk: u64,
+    probe_size: u64,
+    probe_mtime: i64,
+}
+
+fn remote_read_stream(
+    state: RemoteReadState,
+) -> impl futures_util::Stream<Item = Result<Vec<u8>, std::io::Error>> + Send {
+    futures_util::stream::unfold(Some(state), |state| async move {
+        let mut state = state?;
+        if state.remaining == 0 {
+            return None;
+        }
+        let mut requested = state.next_chunk.min(state.remaining);
+        if state.probe_size > 0 {
+            let available = state.probe_size.saturating_sub(state.offset);
+            if available == 0 {
+                return None;
+            }
+            requested = requested.min(available);
+        }
+        if requested == 0 {
+            return None;
+        }
+        let deadline = tokio::time::Instant::now() + REMOTE_RESUME_WINDOW;
+        let result = loop {
+            match stark_core::machine_driver::read_file(
+                &state.connection,
+                &state.inner,
+                Some((state.offset, requested)),
+            )
+            .await
+            {
+                Ok(result) => break result,
+                Err(error)
+                    if matches!(
+                        error.kind,
+                        stark_core::machine_driver::FileOpErrorKind::Failed { transient: true }
+                    ) && tokio::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                Err(error) => {
+                    return Some((Err(std::io::Error::other(error.message)), None));
+                }
+            }
+        };
+        let info_size = result.info.get("size").and_then(Value::as_u64).unwrap_or(0);
+        let info_mtime = result
+            .info
+            .get("mtimeMs")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        if info_size != state.probe_size || info_mtime != state.probe_mtime {
+            return Some((
+                Err(std::io::Error::other(format!(
+                    "{} changed while it was read",
+                    state.raw_path
+                ))),
+                None,
+            ));
+        }
+        let bytes = result.bytes;
+        let short = (bytes.len() as u64) < requested;
+        state.offset = state.offset.saturating_add(bytes.len() as u64);
+        state.remaining = state.remaining.saturating_sub(bytes.len() as u64);
+        state.next_chunk = state.next_chunk.saturating_mul(2).min(REMOTE_CHUNK_BYTES);
+        if bytes.is_empty() || short || state.remaining == 0 {
+            if bytes.is_empty() {
+                return None;
+            }
+            return Some((Ok(bytes), None));
+        }
+        Some((Ok(bytes), Some(state)))
     })
 }
 
@@ -690,23 +782,17 @@ async fn machine_remote_read(
     inner: &str,
     headers: &axum::http::HeaderMap,
 ) -> Response {
-    let Some(stat) = call_worker_fs(
-        connection,
-        json!({"type": "fs", "call": "stat", "path": inner}),
-    )
-    .await
-    else {
-        return file_error(
-            503,
-            format!("machine '{}' is not online", connection.machine),
-        );
+    // One-byte read follows symlinks, checks the kind, size and
+    // mtime, and opens the file (upstream handler probe).
+    let probe = match stark_core::machine_driver::read_file(connection, inner, Some((0, 1))).await {
+        Ok(probe) => probe,
+        Err(error) => {
+            return file_op_error_response(&connection.machine, "File", raw_path, &error);
+        }
     };
-    if let Some(response) = remote_fs_error(&stat, raw_path) {
-        return response;
-    }
-    let info = stat.get("result").cloned().unwrap_or(Value::Null);
+    let info = &probe.info;
     if info.get("type").and_then(Value::as_str) != Some("file") {
-        return file_error(400, format!("not a file: {raw_path}"));
+        return file_error(404, format!("File not found: {raw_path}"));
     }
     let size = info.get("size").and_then(Value::as_u64).unwrap_or(0);
     let mtime_ms = info.get("mtimeMs").and_then(Value::as_i64).unwrap_or(0);
@@ -737,41 +823,13 @@ async fn machine_remote_read(
     let length = if size == 0 {
         0
     } else {
-        (end_inclusive + 1 - start) as usize
+        end_inclusive + 1 - start
     };
-    let read_call = if status == StatusCode::PARTIAL_CONTENT {
-        json!({
-            "type": "fs", "call": "read", "path": inner,
-            "range": {"offset": start, "length": length},
-        })
-    } else {
-        json!({"type": "fs", "call": "read", "path": inner})
-    };
-    let Some(read) = call_worker_fs(connection, read_call).await else {
-        return file_error(
-            503,
-            format!("machine '{}' is not online", connection.machine),
-        );
-    };
-    if let Some(response) = remote_fs_error(&read, raw_path) {
-        return response;
-    }
-    use base64::Engine as _;
-    let bytes = read
-        .get("result")
-        .and_then(|result| result.get("bytes"))
-        .and_then(Value::as_str)
-        .and_then(|text| {
-            base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .decode(text)
-                .ok()
-                .or_else(|| base64::engine::general_purpose::STANDARD.decode(text).ok())
-        })
-        .unwrap_or_default();
     let mut response_headers = vec![
         (axum::http::header::ETAG, etag),
         (axum::http::header::LAST_MODIFIED, http_date(mtime_ms)),
         (axum::http::header::ACCEPT_RANGES, "bytes".to_string()),
+        (axum::http::header::CONTENT_LENGTH, length.to_string()),
     ];
     if status == StatusCode::PARTIAL_CONTENT {
         response_headers.push((
@@ -779,9 +837,23 @@ async fn machine_remote_read(
             format!("bytes {start}-{end_inclusive}/{size}"),
         ));
     }
-    let mime = mime_for(std::path::Path::new(inner), &bytes);
+    let mime = mime_for(std::path::Path::new(inner), &probe.bytes);
     response_headers.push((axum::http::header::CONTENT_TYPE, mime));
-    let mut response = bytes.into_response();
+    let body = if length == 0 {
+        axum::body::Body::empty()
+    } else {
+        axum::body::Body::from_stream(remote_read_stream(RemoteReadState {
+            connection: connection.clone(),
+            inner: inner.to_string(),
+            raw_path: raw_path.to_string(),
+            offset: start,
+            remaining: length,
+            next_chunk: REMOTE_FIRST_CHUNK_BYTES,
+            probe_size: size,
+            probe_mtime: mtime_ms,
+        }))
+    };
+    let mut response = body.into_response();
     *response.status_mut() = status;
     for (name, value) in response_headers {
         response.headers_mut().insert(
@@ -799,19 +871,19 @@ async fn machine_remote_list(
     raw_path: &str,
     inner: &str,
 ) -> Response {
-    let Some(reply) = call_worker_fs(
+    let reply = match call_worker_fs(
         connection,
         json!({"type": "fs", "call": "list", "path": inner}),
     )
     .await
-    else {
-        return file_error(
-            503,
-            format!("machine '{}' is not online", connection.machine),
-        );
+    {
+        Ok(reply) => reply,
+        Err(error) => {
+            return file_op_error_response(&connection.machine, "Directory", raw_path, &error);
+        }
     };
-    if let Some(response) = remote_fs_error(&reply, raw_path) {
-        return response;
+    if let Some(error) = stark_core::machine_driver::reply_error(inner, "list", &reply) {
+        return file_op_error_response(&connection.machine, "Directory", raw_path, &error);
     }
     let entries = reply
         .get("result")
@@ -1138,6 +1210,7 @@ async fn serve_machine_link(
             key_b64: key_b64.clone(),
             outbox: outbox_tx,
             abort,
+            mux: Some(session.clone()),
         });
         link::register_connection(connection.clone());
         for message in resume_messages {
@@ -1201,6 +1274,7 @@ async fn serve_machine_link(
         key_b64: key_b64.clone(),
         outbox: outbox_tx,
         abort,
+        mux: None,
     });
     link::register_connection(connection.clone());
     for message in resume_messages {

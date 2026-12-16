@@ -1270,11 +1270,14 @@ Protocol 4 (mux-v1) links run the binary channel multiplexer
 control channel JSON messages with MSG_END reassembly and
 half-window updates, dynamic bulk channels with per-channel
 credit budgets and DRR tier scheduling, reset tombstones,
-GOAWAY draining, and resumable snapshots. Driver fs operations
-still ride control-channel JSON on mux links (bulk channel
-transfers are not used by the Stark driver yet). Divergences:
-peer links and worker update application are not implemented
-yet.
+GOAWAY draining, and resumable snapshots. Driver file operations
+use `bulk-read`/`bulk-write` channels on mux links for files over
+64 KiB (and all unbounded reads/streams): `bulk-read` acks carry
+`FileInfo`, buffered reads cap at 64 MiB (16 MiB on workerd
+budgets), `bulk-write` sends an outcome JSON as `DATA(MSG_END |
+FIN)`, and failures reset the channel; smaller operations ride
+control-channel JSON. Divergences: peer links and Iroh relay
+reach are not implemented yet.
 
 Machine driver + tools (same flag): a process driver tracks
 per-machine processes (`started` pid settling, `failed`

@@ -12,10 +12,9 @@
 //! ones even.
 //!
 //! DIVERGES FROM vendor/opencode (packages/core/src/machine/mux.ts):
-//! - The upstream Effect-fiber structure (scope finalizers,
-//!   interruptible waits with cleanup) is realized with tokio
-//!   tasks; dropping an in-flight `open()` future does not send
-//!   the interrupt Reset upstream sends.
+//! - The upstream Effect-fiber structure is realized with tokio
+//!   tasks; dropping an in-flight `open()` future runs the same
+//!   interrupt Reset (`Cancel`, "Interrupted") through a drop guard.
 //! - `onOpen` handlers that never settle leave the pending-entry
 //!   cleanup to the same ensuring path upstream uses.
 
@@ -46,6 +45,8 @@ pub const MIN_CHANNEL_WINDOW: u32 = 64 * 1024;
 pub const MAX_CONCURRENT_CHANNELS: usize = 256;
 pub const RESET_TOMBSTONE_CAP: usize = 512;
 pub const MAX_WINDOW: u32 = u32::MAX;
+/// Largest safe JSON integer (upstream `Number.MAX_SAFE_INTEGER`).
+pub const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 pub const MAX_REASON_BYTES: usize = 512;
 
 pub mod kind {
@@ -381,8 +382,8 @@ fn decode_open(value: &Value) -> Option<OpenPayload> {
             let path = value.get("path")?.as_str()?.to_string();
             let range = match value.get("range") {
                 Some(range) => Some((
-                    uint_in_range(range.get("offset")?, 0, u64::MAX)?,
-                    uint_in_range(range.get("length")?, 0, u64::MAX)?,
+                    uint_in_range(range.get("offset")?, 0, MAX_SAFE_INTEGER)?,
+                    uint_in_range(range.get("length")?, 0, MAX_SAFE_INTEGER)?,
                 )),
                 None => None,
             };
@@ -409,11 +410,17 @@ fn decode_open(value: &Value) -> Option<OpenPayload> {
 }
 
 fn decode_ack(value: &Value) -> Option<OpenAckPayload> {
+    if !value.is_object() {
+        return None;
+    }
     match value.get("ok")?.as_bool()? {
         true => {
             let initial_credit =
                 uint_in_range(value.get("initialCredit")?, 0, MAX_WINDOW as u64)? as u32;
-            let info = value.get("info").cloned();
+            let info = match value.get("info") {
+                Some(raw) => Some(valid_file_info(raw)?),
+                None => None,
+            };
             Some(OpenAckPayload::Ok {
                 initial_credit,
                 info,
@@ -422,12 +429,105 @@ fn decode_ack(value: &Value) -> Option<OpenAckPayload> {
         false => {
             let code = uint_in_range(value.get("code")?, 0, reset_code::SUPERSEDED as u64)?;
             let message = value.get("message")?.as_str()?.to_string();
+            let fs_error = match value.get("fsError") {
+                Some(raw) => Some(valid_fs_error(raw)?),
+                None => None,
+            };
             Some(OpenAckPayload::Err {
                 code: code as u8,
                 message,
-                fs_error: value.get("fsError").cloned(),
+                fs_error,
             })
         }
+    }
+}
+
+fn valid_file_info(value: &Value) -> Option<Value> {
+    if !value.is_object() {
+        return None;
+    }
+    let file_type = value.get("type")?.as_str()?;
+    if !matches!(file_type, "file" | "directory" | "symlink" | "other") {
+        return None;
+    }
+    let size = value.get("size")?.as_u64()?;
+    if size > MAX_SAFE_INTEGER {
+        return None;
+    }
+    let mtime = value.get("mtimeMs")?;
+    if !mtime.is_number() {
+        return None;
+    }
+    let mut map = serde_json::Map::new();
+    map.insert("type".to_string(), json!(file_type));
+    map.insert("size".to_string(), json!(size));
+    map.insert("mtimeMs".to_string(), mtime.clone());
+    Some(Value::Object(map))
+}
+
+/// Upstream `BulkWriteOutcome`: outcome JSON sent on `bulk-write`
+/// as a single `DATA(MSG_END | FIN)` frame once the worker commits
+/// or fails.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BulkWriteOutcome {
+    Ok,
+    Err(Value),
+}
+
+fn valid_fs_error(value: &Value) -> Option<Value> {
+    if !value.is_object() {
+        return None;
+    }
+    let kind = value.get("kind")?.as_str()?;
+    let message = value.get("message")?.as_str()?.to_string();
+    match kind {
+        "not_found" | "failed" => {
+            let mut map = serde_json::Map::new();
+            map.insert("kind".to_string(), json!(kind));
+            map.insert("message".to_string(), json!(message));
+            Some(Value::Object(map))
+        }
+        "wrong_kind" => {
+            let actual = value.get("actual")?.as_str()?;
+            if !matches!(actual, "file" | "directory" | "symlink" | "other") {
+                return None;
+            }
+            let mut map = serde_json::Map::new();
+            map.insert("kind".to_string(), json!(kind));
+            map.insert("message".to_string(), json!(message));
+            map.insert("actual".to_string(), json!(actual));
+            Some(Value::Object(map))
+        }
+        _ => None,
+    }
+}
+
+/// Encodes a bulk-write outcome as the worker's JSON text (upstream
+/// `Mux.encodeBulkWriteOutcome`).
+pub fn encode_bulk_write_outcome(outcome: &BulkWriteOutcome) -> Result<String, FrameError> {
+    let value = match outcome {
+        BulkWriteOutcome::Ok => json!({"ok": true}),
+        BulkWriteOutcome::Err(error) => {
+            let error = valid_fs_error(error).ok_or(FrameError::BadFrame)?;
+            let mut map = serde_json::Map::new();
+            map.insert("ok".to_string(), json!(false));
+            map.insert("error".to_string(), error);
+            Value::Object(map)
+        }
+    };
+    serde_json::to_string(&value).map_err(|_| FrameError::BadFrame)
+}
+
+/// Decodes a bulk-write outcome JSON text (upstream
+/// `Mux.decodeBulkWriteOutcome`); `None` for unreadable outcomes.
+pub fn decode_bulk_write_outcome(text: &str) -> Option<BulkWriteOutcome> {
+    let value: Value = serde_json::from_str(text).ok()?;
+    if !value.is_object() {
+        return None;
+    }
+    match value.get("ok")?.as_bool()? {
+        true => Some(BulkWriteOutcome::Ok),
+        false => Some(BulkWriteOutcome::Err(valid_fs_error(value.get("error")?)?)),
     }
 }
 
@@ -451,6 +551,25 @@ pub fn encode_frame(frame: &Frame) -> Result<Vec<u8>, FrameError> {
         Frame::OpenAck { channel_id, ack } => {
             if *channel_id < 2 {
                 return Err(FrameError::BadFrame);
+            }
+            match ack {
+                OpenAckPayload::Ok { info, .. } => {
+                    if info
+                        .as_ref()
+                        .is_some_and(|info| valid_file_info(info).is_none())
+                    {
+                        return Err(FrameError::BadFrame);
+                    }
+                }
+                OpenAckPayload::Err { code, fs_error, .. } => {
+                    if *code > reset_code::SUPERSEDED
+                        || fs_error
+                            .as_ref()
+                            .is_some_and(|error| valid_fs_error(error).is_none())
+                    {
+                        return Err(FrameError::BadFrame);
+                    }
+                }
             }
             let payload =
                 serde_json::to_string(&ack_to_json(ack)).map_err(|_| FrameError::BadFrame)?;
@@ -799,10 +918,11 @@ struct DynInner {
     local_fin_sent: bool,
     remote_fin: bool,
     closed: bool,
-    close_error: Option<ChannelError>,
     deficit: i64,
     outbound: VecDeque<Piece>,
     outbound_bytes: usize,
+    drain_waiters: Vec<oneshot::Sender<Result<(), ChannelError>>>,
+    fin_waiters: Vec<oneshot::Sender<Result<(), ChannelError>>>,
 }
 
 type ChannelSender = mpsc::UnboundedSender<Result<Vec<u8>, ChannelError>>;
@@ -818,8 +938,6 @@ struct DynChan {
     channel_class: ChannelClass,
     inner: Mutex<DynInner>,
     inbound_tx: Mutex<Option<ChannelSender>>,
-    drain_notify: Arc<Notify>,
-    fin_notify: Arc<Notify>,
     ack_waiter: Mutex<Option<oneshot::Sender<Result<OpenAckOk, ChannelError>>>>,
 }
 
@@ -907,6 +1025,34 @@ impl SessionInner {
         self.notify_state();
     }
 
+    /// Open-interrupt cleanup (upstream `openDynamic`'s `onInterrupt`):
+    /// a cancelled `open` future leaves the channel tombstoned, sends
+    /// `Reset(Cancel, "Interrupted")` and releases its budget.
+    fn abort_open(&self, channel: &Arc<DynChan>) {
+        let count = {
+            let mut state = self.lock_state();
+            let present = state
+                .channels
+                .get(&channel.id)
+                .is_some_and(|existing| Arc::ptr_eq(existing, channel));
+            if !present {
+                return;
+            }
+            state.tier0.push_back(Frame::Reset {
+                channel_id: channel.id,
+                code: reset_code::CANCEL,
+                reason: Some("Interrupted".to_string()),
+            });
+            self.release_channel(
+                &mut state,
+                channel,
+                Some(ChannelError::new(reset_code::CANCEL, "Interrupted")),
+            )
+        };
+        self.wake.notify_one();
+        self.notify_busy(count);
+    }
+
     fn record_tombstone(state: &mut State, channel_id: u32) {
         if state.tombstones.contains(&channel_id) {
             return;
@@ -970,36 +1116,43 @@ impl SessionInner {
         channel: &Arc<DynChan>,
         error: Option<ChannelError>,
     ) -> usize {
-        let reserved = {
+        let failure = error
+            .clone()
+            .unwrap_or_else(|| ChannelError::new(reset_code::CANCEL, "Channel closed"));
+        let (reserved, drain_waiters, fin_waiters) = {
             let mut inner = channel.inner.lock().unwrap_or_else(|p| p.into_inner());
             if inner.closed {
                 return state.channels.len();
             }
             inner.closed = true;
-            inner.close_error = error.clone();
             inner.outbound.clear();
             inner.outbound_bytes = 0;
-            inner.reserved_budget
+            let reserved = inner.reserved_budget;
+            inner.reserved_budget = 0;
+            (
+                reserved,
+                std::mem::take(&mut inner.drain_waiters),
+                std::mem::take(&mut inner.fin_waiters),
+            )
         };
         Self::record_tombstone(state, channel.id);
         state.channels.remove(&channel.id);
         remove_order(&mut state.tier2_order, channel.id);
         remove_order(&mut state.tier3_order, channel.id);
         self.return_budget(state, channel.channel_class, reserved);
-        if let Ok(mut inner) = channel.inner.try_lock() {
-            inner.reserved_budget = 0;
+        for waiter in drain_waiters {
+            let _ = waiter.send(Err(failure.clone()));
         }
-        channel.drain_notify.notify_waiters();
-        channel.fin_notify.notify_waiters();
+        for waiter in fin_waiters {
+            let _ = waiter.send(Err(failure.clone()));
+        }
         if let Some(waiter) = channel
             .ack_waiter
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .take()
         {
-            let _ = waiter.send(Err(error
-                .clone()
-                .unwrap_or_else(|| ChannelError::new(reset_code::CANCEL, "Channel closed"))));
+            let _ = waiter.send(Err(failure));
         }
         if let Some(tx) = channel
             .inbound_tx
@@ -1182,8 +1335,11 @@ impl SessionInner {
             if inner.outbound.is_empty() {
                 if inner.local_fin_queued && !inner.local_fin_sent {
                     inner.local_fin_sent = true;
+                    let fin_waiters = std::mem::take(&mut inner.fin_waiters);
                     drop(inner);
-                    channel.fin_notify.notify_waiters();
+                    for waiter in fin_waiters {
+                        let _ = waiter.send(Ok(()));
+                    }
                     if let Some(count) = self.maybe_finalize(state, &channel) {
                         *notify_after = Some(count);
                     }
@@ -1234,15 +1390,25 @@ impl SessionInner {
             }
             let low_water = (inner.send_window / 2).max(128 * 1024) as usize;
             let drained = inner.outbound_bytes <= low_water;
+            let drain_waiters = if drained {
+                std::mem::take(&mut inner.drain_waiters)
+            } else {
+                Vec::new()
+            };
+            let fin_waiters = if send_fin_now {
+                std::mem::take(&mut inner.fin_waiters)
+            } else {
+                Vec::new()
+            };
             drop(inner);
-            if drained {
-                channel.drain_notify.notify_waiters();
+            for waiter in drain_waiters {
+                let _ = waiter.send(Ok(()));
             }
-            if send_fin_now {
-                channel.fin_notify.notify_waiters();
-                if let Some(count) = self.maybe_finalize(state, &channel) {
-                    *notify_after = Some(count);
-                }
+            for waiter in fin_waiters {
+                let _ = waiter.send(Ok(()));
+            }
+            if send_fin_now && let Some(count) = self.maybe_finalize(state, &channel) {
+                *notify_after = Some(count);
             }
             return Some(Frame::Data {
                 channel_id: id,
@@ -1721,45 +1887,16 @@ fn make_dyn_chan(
             local_fin_sent: local_fin_queued,
             remote_fin,
             closed: false,
-            close_error: None,
             deficit: 0,
             outbound: VecDeque::new(),
             outbound_bytes: 0,
+            drain_waiters: Vec::new(),
+            fin_waiters: Vec::new(),
         }),
         inbound_tx: Mutex::new(Some(tx)),
-        drain_notify: Arc::new(Notify::new()),
-        fin_notify: Arc::new(Notify::new()),
         ack_waiter: Mutex::new(ack_waiter),
     });
     (chan, rx)
-}
-
-async fn wait_until<F>(
-    chan: &Arc<DynChan>,
-    notify: &Arc<Notify>,
-    pred: F,
-) -> Result<(), ChannelError>
-where
-    F: Fn(&DynInner) -> Option<Result<(), ChannelError>>,
-{
-    loop {
-        let notified = notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        {
-            let inner = chan.inner.lock().unwrap_or_else(|p| p.into_inner());
-            if inner.closed {
-                return Err(inner
-                    .close_error
-                    .clone()
-                    .unwrap_or_else(|| ChannelError::new(reset_code::CANCEL, "Channel closed")));
-            }
-            if let Some(result) = pred(&inner) {
-                return result;
-            }
-        }
-        notified.await;
-    }
 }
 
 /// One dynamic mux channel (upstream `Mux.Channel`).
@@ -1790,7 +1927,7 @@ impl MuxChannel {
 
     pub async fn send(&self, bytes: &[u8], msg_end: bool) -> Result<(), ChannelError> {
         let chan = &self.chan;
-        let high_water = {
+        let waiter = {
             let mut inner = chan.inner.lock().unwrap_or_else(|p| p.into_inner());
             if inner.closed || inner.local_fin_queued {
                 return Err(ChannelError::new(
@@ -1808,16 +1945,22 @@ impl MuxChannel {
             });
             inner.outbound_bytes += bytes.len();
             self.hub.wake.notify_one();
-            (inner.send_window as usize).max(256 * 1024)
+            let high_water = (inner.send_window as usize).max(256 * 1024);
+            if inner.outbound_bytes < high_water {
+                return Ok(());
+            }
+            let (tx, rx) = oneshot::channel();
+            inner.drain_waiters.push(tx);
+            rx
         };
-        wait_until(chan, &chan.drain_notify, |inner| {
-            (inner.outbound_bytes < high_water).then_some(Ok(()))
-        })
-        .await
+        match waiter.await {
+            Ok(result) => result,
+            Err(_) => Err(ChannelError::new(reset_code::CANCEL, "Channel closed")),
+        }
     }
 
     pub async fn finish(&self) -> Result<(), ChannelError> {
-        {
+        let waiter = {
             let mut inner = self.chan.inner.lock().unwrap_or_else(|p| p.into_inner());
             if inner.local_fin_sent {
                 return Ok(());
@@ -1829,30 +1972,41 @@ impl MuxChannel {
                 ));
             }
             inner.local_fin_queued = true;
+            self.hub.wake.notify_one();
+            let (tx, rx) = oneshot::channel();
+            inner.fin_waiters.push(tx);
+            rx
+        };
+        match waiter.await {
+            Ok(result) => result,
+            Err(_) => Err(ChannelError::new(reset_code::CANCEL, "Channel closed")),
         }
-        self.hub.wake.notify_one();
-        wait_until(&self.chan, &self.chan.fin_notify, |inner| {
-            inner.local_fin_sent.then_some(Ok(()))
-        })
-        .await
     }
 
     pub fn reset(&self, code: u8, reason: Option<&str>) {
         let safe_reason = truncate_reason(reason);
-        {
-            let mut state = self.hub.lock_state();
-            if state.channels.contains_key(&self.id) {
-                SessionInner::record_tombstone(&mut state, self.id);
-                state.tier0.push_back(Frame::Reset {
-                    channel_id: self.id,
-                    code,
-                    reason: safe_reason.clone(),
-                });
-            }
-        }
-        self.hub.wake.notify_one();
         let count = {
             let mut state = self.hub.lock_state();
+            let present = state
+                .channels
+                .get(&self.id)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &self.chan));
+            if !present
+                || self
+                    .chan
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .closed
+            {
+                return;
+            }
+            SessionInner::record_tombstone(&mut state, self.id);
+            state.tier0.push_back(Frame::Reset {
+                channel_id: self.id,
+                code,
+                reason: safe_reason.clone(),
+            });
             self.hub.release_channel(
                 &mut state,
                 &self.chan,
@@ -1863,6 +2017,7 @@ impl MuxChannel {
                 }),
             )
         };
+        self.hub.wake.notify_one();
         self.hub.notify_busy(count);
     }
 }
@@ -1881,6 +2036,10 @@ impl IncomingChannel {
         {
             let mut settled = self.settled.lock().unwrap_or_else(|p| p.into_inner());
             if *settled {
+                return None;
+            }
+            let state = self.hub.lock_state();
+            if state.closed || state.local_goaway || state.tombstones.contains(&self.id) {
                 return None;
             }
             *settled = true;
@@ -1912,6 +2071,7 @@ impl IncomingChannel {
         };
         let accepted = {
             let mut state = self.hub.lock_state();
+            state.pending_incoming.remove(&self.id);
             if state.closed
                 || state.local_goaway
                 || state.tombstones.contains(&self.id)
@@ -1920,7 +2080,6 @@ impl IncomingChannel {
                 self.hub.return_budget(&mut state, class, reserved);
                 false
             } else {
-                state.pending_incoming.remove(&self.id);
                 state.channels.insert(self.id, chan.clone());
                 if class == ChannelClass::Pty {
                     state.tier2_order.push_back(self.id);
@@ -2347,7 +2506,26 @@ impl MuxSession {
         };
         inner.wake.notify_one();
         inner.notify_busy(open_count);
-        match ack_rx.await {
+        struct OpenCancelGuard {
+            inner: Arc<SessionInner>,
+            channel: Arc<DynChan>,
+            armed: bool,
+        }
+        impl Drop for OpenCancelGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.inner.abort_open(&self.channel);
+                }
+            }
+        }
+        let mut guard = OpenCancelGuard {
+            inner: inner.clone(),
+            channel: chan.clone(),
+            armed: true,
+        };
+        let outcome = ack_rx.await;
+        guard.armed = false;
+        match outcome {
             Ok(Ok(ack)) => Ok(Arc::new(MuxChannel {
                 id: chan.id,
                 ack,
@@ -2375,6 +2553,12 @@ impl MuxSession {
         drop(state);
         self.inner.budget_notify.notify_waiters();
         self.inner.wake.notify_one();
+    }
+
+    /// Whether this link is relayed (upstream `isRelayedLink`);
+    /// selects the smaller relayed bulk credits/payload caps.
+    pub fn is_relayed(&self) -> bool {
+        self.inner.relayed
     }
 
     pub fn snapshot(&self) -> Option<ResumableState> {
@@ -2722,5 +2906,270 @@ mod tests {
         assert!(snapshot.peer_settings_received);
         drop(worker);
         drop(home);
+    }
+
+    #[test]
+    fn bulk_write_outcome_codec_matches_upstream() {
+        assert_eq!(
+            encode_bulk_write_outcome(&BulkWriteOutcome::Ok).unwrap(),
+            r#"{"ok":true}"#
+        );
+        let failed = json!({"kind": "failed", "message": "no space left on device"});
+        assert_eq!(
+            encode_bulk_write_outcome(&BulkWriteOutcome::Err(failed.clone())).unwrap(),
+            r#"{"ok":false,"error":{"kind":"failed","message":"no space left on device"}}"#
+        );
+        let wrong = json!({"kind": "wrong_kind", "message": "not a file", "actual": "directory"});
+        assert_eq!(
+            encode_bulk_write_outcome(&BulkWriteOutcome::Err(wrong.clone())).unwrap(),
+            r#"{"ok":false,"error":{"kind":"wrong_kind","message":"not a file","actual":"directory"}}"#
+        );
+        assert_eq!(
+            decode_bulk_write_outcome(r#"{"ok":true}"#),
+            Some(BulkWriteOutcome::Ok)
+        );
+        assert_eq!(
+            decode_bulk_write_outcome(
+                r#"{"ok":false,"error":{"kind":"not_found","message":"missing"}}"#
+            ),
+            Some(BulkWriteOutcome::Err(
+                json!({"kind": "not_found", "message": "missing"})
+            ))
+        );
+        assert_eq!(
+            decode_bulk_write_outcome(
+                r#"{"ok":false,"error":{"kind":"wrong_kind","message":"x","actual":"symlink"}}"#
+            ),
+            Some(BulkWriteOutcome::Err(
+                json!({"kind": "wrong_kind", "message": "x", "actual": "symlink"})
+            ))
+        );
+        assert_eq!(decode_bulk_write_outcome("not json"), None);
+        assert_eq!(decode_bulk_write_outcome(r#"{"ok":false}"#), None);
+        assert_eq!(
+            decode_bulk_write_outcome(
+                r#"{"ok":false,"error":{"kind":"wrong_kind","message":"x"}}"#
+            ),
+            None
+        );
+        assert_eq!(
+            decode_bulk_write_outcome(
+                r#"{"ok":false,"error":{"kind":"wrong_kind","message":"x","actual":"socket"}}"#
+            ),
+            None
+        );
+        assert_eq!(
+            decode_bulk_write_outcome(r#"{"ok":false,"error":{"kind":"bogus","message":"x"}}"#),
+            None
+        );
+        assert_eq!(decode_bulk_write_outcome(r#"{"ok":"yes"}"#), None);
+        assert_eq!(
+            decode_bulk_write_outcome(r#"{"ok":false,"error":{"kind":"failed","message":5}}"#),
+            None
+        );
+        assert!(
+            encode_bulk_write_outcome(&BulkWriteOutcome::Err(json!({"kind":"failed"}))).is_err()
+        );
+        assert_eq!(
+            decode_bulk_write_outcome(r#"{"ok":true,"extra":1}"#),
+            Some(BulkWriteOutcome::Ok)
+        );
+    }
+
+    #[tokio::test]
+    async fn dropping_open_resets_channel_and_releases_budget() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let budgets = Budgets {
+            bulk: 64 * 1024,
+            ..Budgets::default()
+        };
+        let (home_ciphers, worker_ciphers) = cipher_pair();
+        let (home_tx, worker_rx, worker_tx, home_rx) = carrier_pair();
+        let ready = Arc::new(Notify::new());
+        let go = Arc::new(Notify::new());
+        let worker_ready = ready.clone();
+        let worker_go = go.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let worker_calls = calls.clone();
+        let (result_tx, mut result_rx) = mpsc::unbounded_channel::<bool>();
+        let worker = MuxSession::open_session(
+            worker_tx,
+            worker_rx,
+            Arc::new(tokio::sync::Mutex::new(worker_ciphers)),
+            MuxOptions {
+                on_open: Some(Arc::new(move |incoming: IncomingChannel| {
+                    let ready = worker_ready.clone();
+                    let go = worker_go.clone();
+                    let result_tx = result_tx.clone();
+                    let index = worker_calls.fetch_add(1, Ordering::SeqCst);
+                    Box::pin(async move {
+                        if index == 0 {
+                            ready.notify_one();
+                            go.notified().await;
+                        }
+                        let accepted = incoming.accept(0, None).await.is_some();
+                        let _ = result_tx.send(accepted);
+                    })
+                })),
+                ..MuxOptions::new(Role::Worker)
+            },
+        )
+        .await;
+        let home = MuxSession::open_session(
+            home_tx,
+            home_rx,
+            Arc::new(tokio::sync::Mutex::new(home_ciphers)),
+            MuxOptions {
+                budgets,
+                ..MuxOptions::new(Role::Home)
+            },
+        )
+        .await;
+        // First open requests the full capped channel credit (64 KiB =
+        // the whole bulk budget).
+        let opening = {
+            let home = home.clone();
+            tokio::spawn(async move {
+                home.open(
+                    OpenPayload::BulkRead {
+                        path: "/x".to_string(),
+                        range: None,
+                        initial_credit: PER_CHANNEL_BULK_CREDIT,
+                    },
+                    ChannelClass::Bulk,
+                )
+                .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(5), ready.notified())
+            .await
+            .expect("worker saw OPEN");
+        // Cancel the pending open before the worker answers.
+        opening.abort();
+        let _ = opening.await;
+        assert_eq!(home.open_channels(), 0, "cancelled open releases channel");
+        // Wait for the Reset to reach the worker (pending entry cleared
+        // and connection quiescent) instead of sleeping a fixed time.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while worker.snapshot().is_none() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "worker never became quiescent after cancel Reset"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        go.notify_one();
+        let accepted = tokio::time::timeout(Duration::from_secs(5), result_rx.recv())
+            .await
+            .expect("worker accept settles")
+            .expect("result present");
+        assert!(!accepted, "worker refuses accept after cancel reset");
+        let mut snapshot = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while snapshot.is_none() {
+            snapshot = home.snapshot();
+            if snapshot.is_some() {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "home never became quiescent after cancelled open"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(snapshot.expect("home quiescent").next_channel_id, 5);
+        // Second open needs 4096 bytes of bulk budget: it would block
+        // forever if the cancelled open had leaked its 64 KiB reserve.
+        let second = tokio::time::timeout(Duration::from_secs(5), async {
+            home.open(
+                OpenPayload::BulkWrite {
+                    path: "/y".to_string(),
+                    mode: "write".to_string(),
+                    initial_credit: 4096,
+                },
+                ChannelClass::Bulk,
+            )
+            .await
+        })
+        .await
+        .expect("second open does not deadlock on leaked budget")
+        .expect("second open succeeds");
+        let accepted = tokio::time::timeout(Duration::from_secs(5), result_rx.recv())
+            .await
+            .expect("worker second accept settles")
+            .expect("second result present");
+        assert!(accepted, "worker accepts second channel");
+        second.reset(reset_code::CANCEL, Some("done"));
+        drop(worker);
+        drop(home);
+    }
+
+    #[test]
+    fn decode_validates_open_ack_and_safe_ranges() {
+        // OpenAck info/fsError are schema-validated on decode.
+        let bad_info = pack_frame(
+            kind::OPEN_ACK,
+            0,
+            3,
+            br#"{"ok":true,"initialCredit":0,"info":null}"#,
+        )
+        .unwrap();
+        assert!(decode_frame(&bad_info).is_err());
+        let wrong_type = pack_frame(
+            kind::OPEN_ACK,
+            0,
+            3,
+            br#"{"ok":true,"initialCredit":0,"info":{"type":"socket","size":1,"mtimeMs":0}}"#,
+        )
+        .unwrap();
+        assert!(decode_frame(&wrong_type).is_err());
+        let bad_fs_error = pack_frame(
+            kind::OPEN_ACK,
+            0,
+            3,
+            br#"{"ok":false,"code":4,"message":"x","fsError":{"kind":"wrong_kind","message":"x","actual":"socket"}}"#,
+        )
+        .unwrap();
+        assert!(decode_frame(&bad_fs_error).is_err());
+        // Open range values beyond MAX_SAFE_INTEGER are rejected.
+        let unsafe_range = pack_frame(
+            kind::OPEN,
+            0,
+            3,
+            br#"{"kind":"bulk-read","path":"/x","range":{"offset":9007199254740992,"length":1},"initialCredit":0}"#,
+        )
+        .unwrap();
+        assert!(decode_frame(&unsafe_range).is_err());
+        let safe_range = pack_frame(
+            kind::OPEN,
+            0,
+            3,
+            br#"{"kind":"bulk-read","path":"/x","range":{"offset":0,"length":9007199254740991},"initialCredit":0}"#,
+        )
+        .unwrap();
+        assert!(decode_frame(&safe_range).is_ok());
+        // Encoding validates OpenAck fields too.
+        assert!(
+            encode_frame(&Frame::OpenAck {
+                channel_id: 3,
+                ack: OpenAckPayload::Ok {
+                    initial_credit: 0,
+                    info: Some(json!({"type": "file"})),
+                },
+            })
+            .is_err()
+        );
+        assert!(
+            encode_frame(&Frame::OpenAck {
+                channel_id: 3,
+                ack: OpenAckPayload::Err {
+                    code: 4,
+                    message: "x".to_string(),
+                    fs_error: Some(json!({"kind": "not_found"})),
+                },
+            })
+            .is_err()
+        );
     }
 }

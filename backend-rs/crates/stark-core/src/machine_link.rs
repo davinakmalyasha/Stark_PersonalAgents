@@ -11,8 +11,7 @@
 //!
 //! DIVERGES FROM vendor/opencode
 //! (packages/core/src/machine/link.ts):
-//! - Worker-update application (ToWorker `update`) is not sent —
-//!   only classification exists.
+//! - Peer links (and Iroh relay reach) are not implemented yet.
 //! - Home identity persists as a raw 32-byte seed file at
 //!   `<harness>/.deep_agents/machine/home-key` (upstream state dir
 //!   `machine/home-key` + KV variant) with the same never-replace rule.
@@ -681,6 +680,9 @@ pub struct MachineConnection {
     /// Outbound wire messages (JSON values) to the worker.
     pub outbox: tokio::sync::mpsc::UnboundedSender<Value>,
     pub abort: tokio::task::AbortHandle,
+    /// Protocol-4 mux session (dynamic bulk channels, snapshots).
+    /// `None` for protocol-3 links.
+    pub mux: Option<Arc<crate::machine_mux::MuxSession>>,
 }
 
 static CONNECTIONS: OnceLock<Mutex<HashMap<String, Arc<MachineConnection>>>> = OnceLock::new();

@@ -28,11 +28,12 @@
 //!   module resolution. `@opencode/plugin*` imports resolve to a
 //!   `Plugin.define` identity shim; `effect` imports resolve to a
 //!   throwing stub so Effect-style plugins fail truthfully.
-//! - `namespace()` records but feeds no Code Mode catalog;
-//!   `ctx.location.project` is Stark's harness-root invention
+//! - `ctx.location.project` is Stark's harness-root invention
 //!   (global inventory model). Foreign-tool `update` wraps the
 //!   original execute (reachable via `ctx.tool.call`) and
-//!   foreign `remove` hides the tool from specs and dispatch.
+//!   foreign `remove` hides the tool from specs and dispatch;
+//!   `namespace()` registrations feed Code Mode catalog
+//!   descriptions.
 
 mod ts_strip;
 
@@ -87,6 +88,7 @@ pub struct LoadedPlugin {
     pub(crate) after_hooks: usize,
     pub(crate) overrides: Vec<(String, stark_tools::OverrideMeta)>,
     pub(crate) removed: Vec<String>,
+    pub(crate) namespaces: Vec<(String, String)>,
 }
 
 struct InstanceState {
@@ -125,6 +127,7 @@ struct CollectedTool {
     codemode: bool,
     permission: Option<String>,
     output_schema: Option<Value>,
+    namespace: Option<String>,
 }
 
 #[derive(Default)]
@@ -134,6 +137,7 @@ struct Collected {
     after_hooks: usize,
     overrides: Vec<(String, stark_tools::OverrideMeta)>,
     removed: Vec<String>,
+    namespaces: Vec<(String, String)>,
 }
 
 // ---------------------------------------------------------------------------
@@ -631,12 +635,28 @@ globalThis.__starkMakeContext = (options, location) => {
     get: (id) => tools.find((tool) => tool.id === id) || builtins().find((tool) => tool.id === id),
     namespace: (ns) => {
       const record = typeof ns === "string" ? { name: ns } : ns;
-      host.namespace(record && record.name ? String(record.name) : "");
+      if (!record || typeof record.name !== "string" || record.name.length === 0) return;
+      host.namespace(
+        JSON.stringify({
+          name: record.name,
+          description: typeof record.description === "string" ? record.description : "",
+        }),
+      );
     },
     add: (tool) => {
       if (!tool || typeof tool.name !== "string" || tool.name.length === 0) {
         host.invalidTool("plugin tool registration requires a name");
         return;
+      }
+      const declaredNs = tool.options && tool.options.namespace;
+      if (declaredNs !== undefined && declaredNs !== null) {
+        const validNs =
+          typeof declaredNs === "string" &&
+          declaredNs.split(".").every((segment) => /^[A-Za-z0-9_-]+$/.test(segment));
+        if (!validNs) {
+          host.invalidTool(tool.name + ": invalid namespace " + JSON.stringify(declaredNs));
+          return;
+        }
       }
       const id = effectiveId(tool);
       let meta;
@@ -1090,6 +1110,7 @@ pub fn load_local(target: &LocalTarget) -> Result<LoadedPlugin, String> {
             codemode: tool.codemode,
             permission: tool.permission.clone(),
             output_schema: tool.output_schema.clone(),
+            namespace: tool.namespace.clone(),
             handler: Arc::new(move |input, call| {
                 let tool_instance = tool_instance.clone();
                 let tool_name = tool_name.clone();
@@ -1120,6 +1141,7 @@ pub fn load_local(target: &LocalTarget) -> Result<LoadedPlugin, String> {
         after_hooks: collected.after_hooks,
         overrides: collected.overrides.clone(),
         removed: collected.removed.clone(),
+        namespaces: collected.namespaces.clone(),
     })
 }
 
@@ -1199,6 +1221,9 @@ pub fn activate(plugin: &LoadedPlugin) {
     for tool_name in &plugin.removed {
         stark_tools::register_removed_tool(tool_name, &plugin.id);
     }
+    for (namespace, description) in &plugin.namespaces {
+        stark_tools::register_tool_namespace(namespace, description, &plugin.id);
+    }
 }
 
 impl PluginInstance {
@@ -1263,6 +1288,19 @@ fn install_host<'js>(
                             .get("output")
                             .filter(|value| !value.is_null())
                             .map(parameters_or_open),
+                        namespace: options
+                            .and_then(|value| value.get("namespace"))
+                            .and_then(Value::as_str)
+                            .filter(|ns| {
+                                !ns.is_empty()
+                                    && ns.split('.').all(|segment| {
+                                        !segment.is_empty()
+                                            && segment.chars().all(|ch| {
+                                                ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'
+                                            })
+                                    })
+                            })
+                            .map(str::to_string),
                     };
                     if tool.id.is_empty() {
                         return Err(msg_error(&ctx, "plugin tool registration requires a name"));
@@ -1422,13 +1460,24 @@ fn install_host<'js>(
         )?;
     }
     {
+        let collected = collected.clone();
         host_obj.set(
             "namespace",
-            Function::new(ctx.clone(), move |name: String| -> JsResult<()> {
-                // Codemode namespace descriptions are recorded for
-                // parity of registration order; catalogs themselves
-                // are not materialized in this host.
-                tracing::debug!(target: "stark_js_plugin", "plugin tool namespace registered: {name}");
+            Function::new(ctx.clone(), move |record_json: String| -> JsResult<()> {
+                let record: Value =
+                    serde_json::from_str(&record_json).unwrap_or_else(|_| json!({}));
+                let name = record["name"].as_str().unwrap_or_default().to_string();
+                let description = record["description"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                if !name.is_empty() {
+                    let mut guard = collected
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.namespaces.retain(|(existing, _)| existing != &name);
+                    guard.namespaces.push((name, description));
+                }
                 Ok(())
             })?,
         )?;
@@ -2099,6 +2148,58 @@ mod tests {
                 .contains("No tool named opencode.session.search"),
             "{outcome:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn namespace_registrations_feed_codemode_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("p.js");
+        std::fs::write(
+            &entry,
+            "export default { id: \"acme.ns\", setup: async (ctx) => { await ctx.tool.transform((editor) => { editor.namespace({ name: \"acme\", description: \"Acme namespace.\" }); editor.add({ name: \"ping\", description: \"p\", input: { type: \"object\" }, options: { namespace: \"acme\" }, execute: async () => ({ content: \"pong\" }) }); }); } };",
+        )
+        .unwrap();
+        let loaded = load_local(&target_for(dir.path(), entry)).expect("load");
+        activate(&loaded);
+        let specs = stark_tools::dynamic_tool_specs(None);
+        let items = stark_tools::code_mode_catalog_for_specs(&specs, false);
+        let item = items
+            .iter()
+            .find(|item| item.path == "acme_ping" || item.path == "acme.ping")
+            .unwrap_or_else(|| panic!("catalog item missing: {items:?}"));
+        assert_eq!(
+            item.namespace_description.as_deref(),
+            Some("Acme namespace."),
+            "{item:?}"
+        );
+        stark_tools::unregister_plugin_tools("acme.ns");
+    }
+
+    #[tokio::test]
+    async fn invalid_tool_namespace_skips_registration() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("p.js");
+        std::fs::write(
+            &entry,
+            "export default { id: \"acme.badns\", setup: async (ctx) => { await ctx.tool.transform((editor) => {\n\
+             editor.add({ name: \"bad_tool\", description: \"b\", input: { type: \"object\" }, options: { namespace: \"a..b\" }, execute: async () => ({ content: \"x\" }) });\n\
+             editor.add({ name: \"good_tool\", description: \"g\", input: { type: \"object\" }, execute: async () => ({ content: \"y\" }) });\n\
+             }); } };",
+        )
+        .unwrap();
+        let loaded = load_local(&target_for(dir.path(), entry)).expect("load");
+        activate(&loaded);
+        let specs = stark_tools::dynamic_tool_specs(None);
+        let names: Vec<&str> = specs
+            .iter()
+            .filter_map(|spec| spec["function"]["name"].as_str())
+            .collect();
+        assert!(
+            !names.contains(&"a_b_bad_tool") && !names.contains(&"bad_tool"),
+            "{names:?}"
+        );
+        assert!(names.contains(&"good_tool"), "{names:?}");
+        stark_tools::unregister_plugin_tools("acme.badns");
     }
 
     #[test]

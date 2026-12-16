@@ -129,7 +129,10 @@ pub fn catalog_for_specs(specs: &[Value], full: bool) -> Vec<catalog::CatalogIte
     };
     // Upstream inventory namespaces carry descriptions (MCP server
     // instructions); they render as the `// …` suffix on namespace lines.
-    let namespace_descriptions = crate::mcp::codemode_namespace_descriptions();
+    let mut namespace_descriptions = crate::mcp::codemode_namespace_descriptions();
+    for (name, description) in crate::plugin_namespace_descriptions() {
+        namespace_descriptions.insert(name, description);
+    }
     let mut items = Vec::new();
     let mut seen = HashSet::new();
     for spec in specs {
@@ -158,8 +161,20 @@ pub fn catalog_for_specs(specs: &[Value], full: bool) -> Vec<catalog::CatalogIte
         // Stark tools return model-facing text (or null for empty results).
         let output_schema = json!({"type": ["string", "null"]});
         let namespace = program_name.split('.').next().unwrap_or(&program_name);
-        let namespace_description = namespace_descriptions
-            .get(namespace)
+        // The tool's declared namespace wins over the flat name
+        // segment (a namespace literally named like the flat tool
+        // name must not shadow the tool's own namespace).
+        let declared_namespace = crate::dynamic_tool_namespace(name);
+        let declared_description = declared_namespace.as_ref().and_then(|declared| {
+            namespace_descriptions.get(declared).or_else(|| {
+                namespace_descriptions
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case(declared))
+                    .map(|(_, value)| value)
+            })
+        });
+        let namespace_description = declared_description
+            .or_else(|| namespace_descriptions.get(namespace))
             .or_else(|| {
                 namespace_descriptions
                     .iter()

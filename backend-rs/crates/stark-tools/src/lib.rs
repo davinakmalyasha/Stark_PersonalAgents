@@ -60,6 +60,7 @@ pub use codemode::snapshots::sweep as sweep_code_mode_snapshots;
 pub use codemode::worker::suspend_code_mode_jobs;
 pub use codemode::worker::{WorkerManager, runtime_status as code_mode_runtime_status};
 pub use codemode::{
+    catalog_for_specs as code_mode_catalog_for_specs,
     execute_description as code_mode_execute_description,
     resume_and_finish_code_mode_job as resume_code_mode_job_and_finish, resume_code_mode_job,
 };
@@ -1159,6 +1160,8 @@ pub struct DynamicToolDef {
     /// Declared JSON-Schema output (`tool.output`), when provided as a
     /// plain schema object.
     pub output_schema: Option<Value>,
+    /// Upstream `options.namespace`: Code Mode catalog grouping.
+    pub namespace: Option<String>,
 }
 
 /// Definition metadata from a foreign-tool `editor.update` draft
@@ -1192,6 +1195,9 @@ struct DynamicState {
     after_hooks: Vec<(String, DynamicHookHandler)>,
     /// (tool name, plugin id, op) in registration order.
     ops: Vec<(String, String, ToolOp)>,
+    /// (namespace name, description, plugin id) from
+    /// `editor.namespace` registrations.
+    namespaces: Vec<(String, String, String)>,
 }
 
 static DYNAMIC_STATE: Mutex<DynamicState> = Mutex::new(DynamicState {
@@ -1199,6 +1205,7 @@ static DYNAMIC_STATE: Mutex<DynamicState> = Mutex::new(DynamicState {
     before_hooks: Vec::new(),
     after_hooks: Vec::new(),
     ops: Vec::new(),
+    namespaces: Vec::new(),
 });
 
 fn resolve_tool_ops(state: &DynamicState, name: &str) -> ToolResolution {
@@ -1261,6 +1268,7 @@ pub fn register_plugin_tools(
     splice_hooks(&mut state.before_hooks, plugin_id, before_hooks);
     splice_hooks(&mut state.after_hooks, plugin_id, after_hooks);
     state.ops.retain(|(_, owner, _)| owner != plugin_id);
+    state.namespaces.retain(|(_, _, owner)| owner != plugin_id);
 }
 
 /// Registers a foreign-tool override (same-plugin re-registration
@@ -1304,6 +1312,71 @@ fn tool_resolution(name: &str) -> ToolResolution {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     resolve_tool_ops(&state, name)
+}
+
+/// Registers a tool namespace description for the Code Mode
+/// catalog (upstream `editor.namespace`). Invalid names (empty
+/// or non-`[A-Za-z0-9_-]` dot segments) are logged and skipped,
+/// mirroring upstream's RegistrationError path.
+pub fn register_tool_namespace(name: &str, description: &str, plugin_id: &str) {
+    let valid = !name.is_empty()
+        && name.split('.').all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+        });
+    if !valid {
+        tracing::warn!(
+            target: "stark_tools",
+            "skipping invalid tool namespace registration: {name:?}"
+        );
+        return;
+    }
+    let mut state = DYNAMIC_STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Ownership stack: replace only the same plugin's entry so
+    // unregistering an overwriting plugin resurfaces the earlier
+    // registration (upstream Map + transform replay semantics).
+    state
+        .namespaces
+        .retain(|(existing, _, owner)| !(existing == name && owner == plugin_id));
+    state.namespaces.push((
+        name.to_string(),
+        description.to_string(),
+        plugin_id.to_string(),
+    ));
+}
+
+/// Plugin-registered namespace descriptions, merged over MCP
+/// server namespace descriptions for the Code Mode catalog.
+pub fn plugin_namespace_descriptions() -> HashMap<String, String> {
+    let state = DYNAMIC_STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut descriptions: HashMap<String, String> = HashMap::new();
+    for (name, description, _) in &state.namespaces {
+        // Latest registration wins; empty descriptions register
+        // the namespace without a catalog description.
+        if description.is_empty() {
+            descriptions.remove(name);
+        } else {
+            descriptions.insert(name.clone(), description.clone());
+        }
+    }
+    descriptions
+}
+
+/// The Code Mode namespace a dynamic tool belongs to, if declared.
+pub fn dynamic_tool_namespace(name: &str) -> Option<String> {
+    DYNAMIC_STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .tools
+        .iter()
+        .find(|tool| tool.name == name)
+        .and_then(|tool| tool.namespace.clone())
 }
 
 /// The plugin that registered the dynamic tool `name`, if any.

@@ -232,34 +232,6 @@ impl ChatAttachment {
         }
         value
     }
-
-    pub fn is_audio(&self) -> bool {
-        self.file_type.starts_with("audio/")
-    }
-
-    /// `Image` / `Audio` / the MIME subtype / `File`.
-    pub fn kind_label(&self) -> String {
-        if self.is_image {
-            "Image".to_string()
-        } else if self.is_audio() {
-            "Audio".to_string()
-        } else {
-            self.file_type
-                .split_once('/')
-                .map(|(_, sub)| sub.to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "File".to_string())
-        }
-    }
-
-    /// `formatSize`: 1 KB minimum, `x.x MB` past a megabyte.
-    pub fn size_label(&self) -> String {
-        if self.size < 1024 * 1024 {
-            format!("{} KB", (self.size as f64 / 1024.0).round().max(1.0) as u64)
-        } else {
-            format!("{:.1} MB", self.size as f64 / (1024.0 * 1024.0))
-        }
-    }
 }
 
 /// Browser `File.type` stand-in for a picked path; the backend stores this

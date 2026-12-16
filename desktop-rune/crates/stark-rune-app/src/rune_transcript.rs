@@ -1211,6 +1211,11 @@ pub struct RuneTranscriptState {
     /// Queued upstream rewind settlements (attempt, result) to deliver
     /// into the machine on the next poll.
     pub rewind_settle_pending: Vec<(String, u32, Result<(), String>)>,
+    /// Canonical-composer attachment cache converted from
+    /// `draft_attachments`, synced in polls (see `sync_canonical_attachments`).
+    pub canonical_attachments: Vec<opencode_kit::model::Attachment>,
+    pub canonical_paths: Vec<opencode_kit::client::PathAttachment>,
+    pub canonical_attach_sig: u64,
 }
 
 impl std::fmt::Debug for RuneTranscriptState {
@@ -1372,6 +1377,9 @@ impl Clone for RuneTranscriptState {
             rewind_pending_prompt: None,
             rewind_backup_rows: None,
             rewind_settle_pending: Vec::new(),
+            canonical_attachments: Vec::new(),
+            canonical_paths: Vec::new(),
+            canonical_attach_sig: 0,
             canonical_inbox: None,
             inbox_sig: Vec::new(),
         }
@@ -1551,6 +1559,9 @@ impl RuneTranscriptState {
             rewind_pending_prompt: None,
             rewind_backup_rows: None,
             rewind_settle_pending: Vec::new(),
+            canonical_attachments: Vec::new(),
+            canonical_paths: Vec::new(),
+            canonical_attach_sig: 0,
             canonical_inbox: None,
             inbox_sig: Vec::new(),
         }
@@ -1677,6 +1688,9 @@ impl RuneTranscriptState {
             rewind_pending_prompt: None,
             rewind_backup_rows: None,
             rewind_settle_pending: Vec::new(),
+            canonical_attachments: Vec::new(),
+            canonical_paths: Vec::new(),
+            canonical_attach_sig: 0,
             canonical_inbox: None,
             inbox_sig: Vec::new(),
         }
@@ -1808,6 +1822,9 @@ impl RuneTranscriptState {
             rewind_pending_prompt: None,
             rewind_backup_rows: None,
             rewind_settle_pending: Vec::new(),
+            canonical_attachments: Vec::new(),
+            canonical_paths: Vec::new(),
+            canonical_attach_sig: 0,
             canonical_inbox: None,
             inbox_sig: Vec::new(),
         }
@@ -2238,10 +2255,6 @@ pub fn remove_attachment_from(
     {
         *error = None;
     }
-}
-
-pub fn remove_draft_attachment(s: &mut RuneTranscriptState, target: &str) {
-    remove_attachment_from(&mut s.draft_attachments, &mut s.attachments_error, target);
 }
 
 /// The dock's attach button / dashed tile: one native file dialog per pick
@@ -6472,114 +6485,20 @@ pub fn subagent_panel<
 /// Prompt dock for one thread. Shared by the home card and the docked
 /// subagent session so the child gets the same composer (send/stop, provider,
 /// usage, attachments) as the main chat.
-fn thread_composer<S: TranscriptHost + crate::settings::SettingsHost + 'static>(
-    s: &RuneTranscriptState,
-    which: Thread,
-    dock_compact: bool,
+fn thread_composer<
+    S: TranscriptHost + crate::settings::SettingsHost + session_view::dock::DockHost + 'static,
+>(
+    host: &S,
+    _which: Thread,
 ) -> El {
-    let t = s.thread(which);
-    super::composer::composer_card(
-        &t.edit,
-        std::rc::Rc::new(move |s: &mut S| &mut s.thread_mut(which).edit),
-        t.voice.meter(),
-        t.live,
-        super::composer::ComposerMeta {
-            target: &t.run_target,
-            usage: &t.usage,
-            usage_open: t.usage_open,
-            provider_label: &t.provider.label,
-            provider_warn: t.provider.warn,
-            model: &t.model,
-            // HouseChat's PromptDock never passes `onModelChange`, so the
-            // home card has no model dropup (the reference UI renders provider only).
-            models: if dock_compact { &[] } else { &t.models },
-            model_open: t.model_open,
-            attachments: &t.draft_attachments,
-            attachments_error: t.attachments_error.as_deref(),
-            attachments_dragging: t.attachments_dragging,
-            workspace_id: &t.workspace_id,
-            chat_id: &t.chat_id,
-            hover: &t.hover,
-        },
-        super::composer::ComposerButtons {
-            voice: std::rc::Rc::new(move |s: &mut S| {
-                // The dock only arms live mode (warms models, shows the
-                // island idle). Capture starts from the island's mic, or
-                // from Ctrl+Space while armed — never here. Web has no
-                // island, so its dock keeps the direct capture toggle.
-                #[cfg(target_arch = "wasm32")]
-                {
-                    let bus = &mut s.thread_mut(which).voice;
-                    if bus.live {
-                        bus.stop_capture();
-                    } else {
-                        bus.start_capture();
-                    }
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    let bus = &mut s.thread_mut(which).voice;
-                    bus.set_armed(!bus.armed && !bus.live);
-                }
-            }),
-            cancel: std::rc::Rc::new(move |s: &mut S| stage_abort(s.thread_mut(which))),
-            local: std::rc::Rc::new(move |s: &mut S| {
-                s.thread_mut(which).run_target = "local".to_string();
-            }),
-            cloud: std::rc::Rc::new(move |s: &mut S| {
-                s.thread_mut(which).run_target = "cloud".to_string();
-            }),
-            usage: std::rc::Rc::new(move |s: &mut S| {
-                let open = s.thread_mut(which).usage_open;
-                s.thread_mut(which).usage_open = !open;
-            }),
-            send: std::rc::Rc::new(move |s: &mut S| {
-                if !s.commit_staged_revert(which) {
-                    stage_send(s.thread_mut(which));
-                }
-            }),
-            model_menu: std::rc::Rc::new(move |s: &mut S| {
-                let open = s.thread_mut(which).model_open;
-                s.thread_mut(which).model_open = !open;
-            }),
-            model_pick: std::rc::Rc::new(move |s: &mut S, id: String| {
-                s.thread_mut(which).model = id;
-                s.thread_mut(which).model_open = false;
-            }),
-            stats: std::rc::Rc::new(move |s: &mut S| {
-                s.thread_mut(which).stats_open = true;
-                s.thread_mut(which).usage_open = false;
-            }),
-            config: std::rc::Rc::new(move |s: &mut S| {
-                let (host, port) = {
-                    let thread = s.thread(which);
-                    (thread.api_host.clone(), thread.api_port)
-                };
-                let thread = s.thread_mut(which);
-                thread.agent_config.open = false;
-                crate::provider_keys::open_provider_keys(&mut thread.provider_keys, host, port);
-            }),
-            attach: std::rc::Rc::new(move |s: &mut S, tx: &mut rune::Tx| {
-                open_attachment_picker(s, which, tx);
-            }),
-            remove_attachment: std::rc::Rc::new(move |s: &mut S, target: String| {
-                remove_draft_attachment(s.thread_mut(which), &target);
-            }),
-            drop_files: std::rc::Rc::new(move |s: &mut S, files: &[std::path::PathBuf]| {
-                drop_attachment_files(s.thread_mut(which), files);
-            }),
-            drop_hover: std::rc::Rc::new(move |s: &mut S, over: bool| {
-                s.thread_mut(which).attachments_dragging = over;
-            }),
-        },
-    )
+    // Canonical composer (`session_view::composer`): upstream editor,
+    // attachment chips, submit/stop, and dock-face morph. Stark controls
+    // ride the toolbar hooks (see canonical_host::stark_toolbar_items);
+    // send/stop commit staged reverts via ComposerHost.
+    let pal = session_view::palette::pal(true);
+    session_view::composer::composer(host, &pal)
 }
 
-/// The canonical OpenCode timeline viewport for one thread
-/// (`docs/ui-parity-ledger.md`): upstream `session-view` rendering the
-/// bridged transcript, inside Stark's viewport column. Modal overlays
-/// (image viewer, diagram lightbox, execute details) mount at the app
-/// root via `session_view::overlays` where the `Cx` lives.
 fn canonical_viewport<
     S: TranscriptHost + crate::settings::SettingsHost + session_view::TimelineHost + 'static,
 >(
@@ -6902,7 +6821,7 @@ fn transcript_body_with<
     let composer_card = if face_up {
         None
     } else {
-        Some(thread_composer::<S>(s, which, dock_compact))
+        Some(thread_composer::<S>(host, which))
     };
     let dock = if dock_compact {
         // Inside the home chat card the outer card owns the 8pt gutter and
@@ -6925,7 +6844,20 @@ fn transcript_body_with<
             .px(16.0)
             .pt(6.0)
             .pb(14.0)
-    };
+    }
+    .accepts_files(|_| true)
+    .on_drop_files({
+        let w = which;
+        move |s: &mut S, files: &[std::path::PathBuf], _tx: &mut rune::Tx| {
+            drop_attachment_files(s.thread_mut(w), files);
+        }
+    })
+    .on_drop_hover({
+        let w = which;
+        move |s: &mut S, over: bool, _tx: &mut rune::Tx| {
+            s.thread_mut(w).attachments_dragging = over;
+        }
+    });
     let ask_up = face_up;
     let dock_child = match dock_face {
         Some(face) => face,
@@ -7874,20 +7806,20 @@ mod tests {
             "user row laid out"
         );
         assert!(has_text(&rt, "massive green day"), "agent row laid out");
-        assert!(rt.find("composer-card").is_some());
-        assert!(rt.find("composer-input").is_some());
+        assert!(rt.find("composer").is_some());
+        assert!(rt.find("prompt").is_some());
         // The screenshot scene is mid-run (`live: true`), so the dock shows
-        // Stop, not Send (`.send-button.stop`).
-        assert!(rt.find("composer-stop").is_some());
-        assert!(rt.find("composer-send").is_none());
-        // PromptDock toolbar: run target, usage orb, provider pill.
+        // Stop, not Send (upstream stop-glyph swap).
+        assert!(rt.find("stop-glyph").is_some());
+        assert!(rt.find("send-glyph").is_none());
+        // Stark toolbar controls ride the canonical toolbar: run target,
+        // usage orb, provider pill.
         for key in [
             "composer-target",
             "composer-target-local",
             "composer-target-cloud",
             "composer-usage",
             "composer-provider",
-            "composer-div",
         ] {
             assert!(rt.find(key).is_some(), "{key} mounted");
         }
@@ -8024,8 +7956,8 @@ mod tests {
         init.live = false;
         let mut rt = Runtime::new(init, transcript_view, (468.0, 800.0), env);
         rt.frame(0.0);
-        assert!(rt.find("composer-send").is_some());
-        assert!(rt.find("composer-stop").is_none());
+        assert!(rt.find("submit").is_some());
+        assert!(rt.find("stop-glyph").is_none());
     }
 
     #[test]
@@ -8150,7 +8082,7 @@ mod tests {
         let n = init.rows.len();
         let mut rt = Runtime::new(init, transcript_view, (468.0, 720.0), env);
         rt.frame(0.0);
-        let (x, y) = rt.find("composer-send").unwrap();
+        let (x, y) = rt.find("submit").unwrap();
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.0);
@@ -8214,7 +8146,7 @@ mod tests {
         // Background is inert: tapping send dismisses the sheet (backdrop)
         // instead of staging a row.
         let n = rt.state.rows.len();
-        let (sx, sy) = rt.find("composer-send").unwrap();
+        let (sx, sy) = rt.find("submit").unwrap();
         rt.pointer_down(sx, sy);
         rt.pointer_up(sx, sy);
         rt.frame(0.0);
@@ -8353,51 +8285,70 @@ mod tests {
                 url: None,
             },
         ];
+        init.sync_canonical_attachments();
         let mut rt = Runtime::new(init, transcript_view, (468.0, 720.0), env);
         rt.frame(0.0);
-        for key in [
-            "composer-attachment-deck",
-            "composer-file-att-1",
-            "composer-file-local-1",
-            "composer-file-local-2",
-            "composer-file-thumb-local-1",
-            "composer-file-thumb-local-2",
-            "composer-attachment-add",
-            "composer-attachment-count",
-        ] {
+        // Canonical chips: uploaded drafts render inline (`chip-<identity>`),
+        // local picks render as path cards (`path-<path>`).
+        for key in ["attachments", "attachments-strip", "path-no-such-photo.png"] {
             assert!(rt.find(key).is_some(), "{key} mounted");
         }
-        // Local draft cards have no upload id yet; the index keeps their
-        // thumbs and copy blocks keyed uniquely.
-        assert!(rt.find("composer-file-thumb-").is_none());
-        // Attachments count as content: the violet send arrow, not Stop.
-        assert!(rt.find("composer-send").is_some());
-        assert!(rt.find("composer-stop").is_none());
-        // Remove the local card (index target) then the restored upload.
-        let (x, y) = rt.find("composer-file-remove-local-1").unwrap();
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
+        let keys: Vec<String> = rt
+            .elements()
+            .into_iter()
+            .filter_map(|element| element.key)
+            .collect();
+        assert_eq!(
+            keys.iter().filter(|k| k.starts_with("chip-")).count(),
+            1,
+            "one inline chip for the uploaded draft: {keys:?}"
+        );
+        assert_eq!(
+            keys.iter().filter(|k| *k == "remove").count(),
+            3,
+            "one remove button per chip: {keys:?}"
+        );
+        // Attachments count as content: the send arrow, not Stop.
+        assert!(rt.find("submit").is_some());
+        assert!(rt.find("stop-glyph").is_none());
+        // Chips render inline files before path cards, so the first remove
+        // button belongs to the restored upload. `click` settles exit
+        // transitions first, so a departing chip never steals the press.
+        rt.click("remove");
         rt.frame(0.0);
         assert_eq!(rt.state.draft_attachments.len(), 2);
-        assert_eq!(rt.state.draft_attachments[0].id, "att-1");
-        assert_eq!(rt.state.draft_attachments[1].name, "notes.md");
-        // The surviving local pick reindexes from 2 to 1.
-        let (x, y) = rt.find("composer-file-remove-local-1").unwrap();
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
+        assert!(
+            rt.state.draft_attachments.iter().all(|f| f.id != "att-1"),
+            "uploaded draft removed via its canonical chip: {:?}",
+            rt.state.draft_attachments
+        );
+        // The unit harness mounts the view without the production poll, so
+        // drive the poll's cache sync explicitly after each removal.
+        rt.state.sync_canonical_attachments();
+        rt.invalidate();
+        rt.frame(0.0);
+        // Next first remove is the photo path card.
+        rt.click("remove");
         rt.frame(0.0);
         assert_eq!(rt.state.draft_attachments.len(), 1);
-        assert_eq!(rt.state.draft_attachments[0].id, "att-1");
-        let (x, y) = rt.find("composer-file-remove-att-1").unwrap();
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
+        assert_eq!(rt.state.draft_attachments[0].name, "notes.md");
+        rt.state.sync_canonical_attachments();
+        rt.invalidate();
+        rt.frame(0.0);
+        // Last remove clears the remaining local pick.
+        rt.click("remove");
         rt.frame(0.0);
         assert!(rt.state.draft_attachments.is_empty());
-        assert!(rt.find("composer-attachment-deck").is_none());
-        assert!(rt.find("composer-file-att-1").is_none());
+        rt.state.sync_canonical_attachments();
+        rt.invalidate();
+        // Let the strip's exit settle before asserting it left the tree.
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.find("attachments-strip").is_none());
         // The empty deck drops back to the disabled arrow, never Stop.
-        assert!(rt.find("composer-send").is_some());
-        assert!(rt.find("composer-stop").is_none());
+        assert!(rt.find("submit").is_some());
+        assert!(rt.find("stop-glyph").is_none());
     }
 
     /// The home transcript with the shell's root lightbox, for tests that need
@@ -8483,11 +8434,19 @@ mod tests {
             s.attachments_error.as_deref(),
             Some("You can attach up to 8 files at once.")
         );
-        remove_draft_attachment(&mut s, "local:0");
+        remove_attachment_from(
+            &mut s.draft_attachments,
+            &mut s.attachments_error,
+            "local:0",
+        );
         assert_eq!(s.draft_attachments.len(), MAX_ATTACHMENTS - 1);
         assert!(s.attachments_error.is_none(), "cap note clears");
         // Unknown ids are a no-op.
-        remove_draft_attachment(&mut s, "att-missing");
+        remove_attachment_from(
+            &mut s.draft_attachments,
+            &mut s.attachments_error,
+            "att-missing",
+        );
         assert_eq!(s.draft_attachments.len(), MAX_ATTACHMENTS - 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -8579,7 +8538,7 @@ mod tests {
             !has_text(&rt, "prompt 0: please summarize"),
             "head row virtualized out"
         );
-        assert!(rt.find("composer-send").is_some());
+        assert!(rt.find("submit").is_some());
     }
 
     #[test]
@@ -9161,8 +9120,8 @@ mod tests {
         );
         assert!(rt.find("perm-deny").is_some(), "deny mounted");
         assert!(
-            rt.find("composer-input").is_none(),
-            "composer not built while the ask is pending"
+            rt.find("prompt").is_none(),
+            "composer editor not built while the ask is pending"
         );
         let (x, y) = rt.find("perm-once").expect("allow placed");
         rt.pointer_down(x, y);
@@ -9200,8 +9159,8 @@ mod tests {
         let mut rt = Runtime::new(init, home_view, (468.0, 720.0), Env::new(true, 1.0));
         rt.frame(0.0);
         assert!(
-            rt.find("composer-input").is_none(),
-            "composer not built while a question is pending"
+            rt.find("prompt").is_none(),
+            "composer editor not built while a question is pending"
         );
         assert!(
             rt.find("q-opt-0").is_some() || rt.find("q-options-0").is_some(),
@@ -9258,7 +9217,7 @@ mod tests {
             "canonical todo pill mounted over the composer while running"
         );
         assert!(
-            rt.find("composer-input").is_some(),
+            rt.find("prompt").is_some(),
             "composer still mounted under the pill"
         );
     }

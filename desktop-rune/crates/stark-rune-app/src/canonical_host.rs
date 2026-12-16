@@ -409,7 +409,7 @@ impl SvTimelineHost for RuneTranscriptState {
     }
     fn focus_composer(&mut self, tx: &mut Tx) {
         self.edit.focused = true;
-        tx.focus("composer-input", tx.by_keys());
+        tx.focus("prompt", tx.by_keys());
     }
     fn model_name(&self, model: &opencode_kit::model::ModelRef) -> String {
         self.models
@@ -700,6 +700,65 @@ impl session_view::composer::ComposerHost for RuneTranscriptState {
     fn composer_face_transition(&self) -> rune::Transition {
         session_view::dock::face_transition(self.knobs())
     }
+    fn composer_attachments(&self) -> &[opencode_kit::model::Attachment] {
+        &self.canonical_attachments
+    }
+    fn composer_path_attachments(&self) -> &[opencode_kit::client::PathAttachment] {
+        &self.canonical_paths
+    }
+    fn composer_remove_attachment(&mut self, identity: &str) {
+        self.remove_canonical_attachment(identity);
+    }
+    fn composer_remove_path_attachment(&mut self, path: &str) {
+        self.draft_attachments.retain(|f| f.path != path);
+    }
+    fn composer_paste_attachment(&mut self, attachment: opencode_kit::model::Attachment) -> bool {
+        self.paste_canonical_attachment(attachment)
+    }
+    fn composer_paste_files(&mut self, files: &[std::path::PathBuf]) -> bool {
+        if files.is_empty() {
+            return false;
+        }
+        crate::rune_transcript::drop_attachment_files(self, files);
+        true
+    }
+    fn composer_pick_attachment(&mut self, tx: &mut Tx) {
+        crate::rune_transcript::open_attachment_picker(
+            self,
+            crate::rune_transcript::Thread::Main,
+            tx,
+        );
+    }
+    fn composer_placeholder(&self) -> String {
+        if !self.draft_attachments.is_empty() {
+            "Add a note about these files…".to_string()
+        } else {
+            opencode_i18n::t!("ui.promptInput.placeholder.normal", slash = "/", at = "@")
+        }
+    }
+    fn composer_ghost_text(&self) -> Option<(&str, &str)> {
+        if self.voice.live {
+            Some(("Listening…", "status"))
+        } else if self.voice.armed {
+            Some(("Live mode on — talk from the island", "hint"))
+        } else {
+            None
+        }
+    }
+    fn composer_dictating(&self) -> bool {
+        self.voice.live
+    }
+    fn composer_toolbar_items(
+        &self,
+        p: &session_view::palette::Pal,
+        _scope: &str,
+        _queues: bool,
+    ) -> Vec<rune::El> {
+        stark_toolbar_items(self, p, crate::rune_transcript::Thread::Main)
+    }
+    fn composer_below_toolbar(&self, _p: &session_view::palette::Pal) -> Option<rune::El> {
+        stark_below_toolbar(self, crate::rune_transcript::Thread::Main)
+    }
 }
 
 impl session_view::dock::DockHost for RuneTranscriptState {
@@ -790,6 +849,69 @@ impl session_view::composer::ComposerHost for ShellState {
     }
     fn composer_face_transition(&self) -> rune::Transition {
         session_view::dock::face_transition(self.knobs())
+    }
+    fn composer_attachments(&self) -> &[opencode_kit::model::Attachment] {
+        &shell_dock_thread(self).canonical_attachments
+    }
+    fn composer_path_attachments(&self) -> &[opencode_kit::client::PathAttachment] {
+        &shell_dock_thread(self).canonical_paths
+    }
+    fn composer_remove_attachment(&mut self, identity: &str) {
+        shell_dock_thread_mut(self).remove_canonical_attachment(identity);
+    }
+    fn composer_remove_path_attachment(&mut self, path: &str) {
+        shell_dock_thread_mut(self)
+            .draft_attachments
+            .retain(|f| f.path != path);
+    }
+    fn composer_paste_attachment(&mut self, attachment: opencode_kit::model::Attachment) -> bool {
+        shell_dock_thread_mut(self).paste_canonical_attachment(attachment)
+    }
+    fn composer_paste_files(&mut self, files: &[std::path::PathBuf]) -> bool {
+        if files.is_empty() {
+            return false;
+        }
+        crate::rune_transcript::drop_attachment_files(shell_dock_thread_mut(self), files);
+        true
+    }
+    fn composer_pick_attachment(&mut self, tx: &mut Tx) {
+        crate::rune_transcript::open_attachment_picker(
+            self,
+            crate::rune_transcript::Thread::Open,
+            tx,
+        );
+    }
+    fn composer_placeholder(&self) -> String {
+        let thread = shell_dock_thread(self);
+        if !thread.draft_attachments.is_empty() {
+            "Add a note about these files…".to_string()
+        } else {
+            opencode_i18n::t!("ui.promptInput.placeholder.normal", slash = "/", at = "@")
+        }
+    }
+    fn composer_ghost_text(&self) -> Option<(&str, &str)> {
+        let thread = shell_dock_thread(self);
+        if thread.voice.live {
+            Some(("Listening…", "status"))
+        } else if thread.voice.armed {
+            Some(("Live mode on — talk from the island", "hint"))
+        } else {
+            None
+        }
+    }
+    fn composer_dictating(&self) -> bool {
+        shell_dock_thread(self).voice.live
+    }
+    fn composer_toolbar_items(
+        &self,
+        p: &session_view::palette::Pal,
+        _scope: &str,
+        _queues: bool,
+    ) -> Vec<rune::El> {
+        stark_toolbar_items(self, p, crate::rune_transcript::Thread::Open)
+    }
+    fn composer_below_toolbar(&self, _p: &session_view::palette::Pal) -> Option<rune::El> {
+        stark_below_toolbar(self, crate::rune_transcript::Thread::Open)
     }
 }
 
@@ -1035,6 +1157,148 @@ impl opencode_feature_timeline_extras::TodosHost for ShellState {
     fn todo_ticks_mut(&mut self) -> &mut opencode_feature_timeline_extras::todos::Ticks {
         &mut self.todo_ticks
     }
+}
+
+// ---------------------------------------------------------------------------
+// Stark toolbar controls inside the canonical composer: the editor,
+// attachment chips, and submit cluster are upstream; run-target, usage,
+// provider, model, and voice controls keep Stark's builders/handlers.
+// ---------------------------------------------------------------------------
+
+fn stark_toolbar_items<
+    S: crate::rune_transcript::TranscriptHost + session_view::composer::ComposerHost + 'static,
+>(
+    host: &S,
+    p: &session_view::palette::Pal,
+    which: crate::rune_transcript::Thread,
+) -> Vec<rune::El> {
+    let t = host.thread(which);
+    let chat_key = if t.chat_id.is_empty() {
+        "composer".to_string()
+    } else {
+        t.chat_id.clone()
+    };
+    let provider_label = t.provider.label.clone();
+    let provider_warn = t.provider.warn;
+    let mut items = vec![
+        session_view::composer::attach_button::<S>(p),
+        crate::composer::target_toggle::<S>(
+            &t.run_target,
+            {
+                let w = which;
+                move |s: &mut S| s.thread_mut(w).run_target = "local".to_string()
+            },
+            {
+                let w = which;
+                move |s: &mut S| s.thread_mut(w).run_target = "cloud".to_string()
+            },
+        ),
+        rune::spacer().key("room").h(28.0).min_w(0.0),
+        crate::composer::usage_orb::<S>(&chat_key, &t.usage, {
+            let w = which;
+            move |s: &mut S| {
+                let open = s.thread_mut(w).usage_open;
+                s.thread_mut(w).usage_open = !open;
+            }
+        }),
+    ];
+    let config_press: crate::composer::Press<S> = std::rc::Rc::new({
+        let w = which;
+        move |s: &mut S| {
+            let (host_, port) = {
+                let th = s.thread(w);
+                (th.api_host.clone(), th.api_port)
+            };
+            let th = s.thread_mut(w);
+            th.agent_config.open = false;
+            crate::provider_keys::open_provider_keys(&mut th.provider_keys, host_, port);
+        }
+    });
+    items.push(crate::composer::provider_pill(
+        &provider_label,
+        provider_warn,
+        config_press,
+        &t.hover,
+    ));
+    if !t.models.is_empty() {
+        let menu_press: crate::composer::Press<S> = std::rc::Rc::new({
+            let w = which;
+            move |s: &mut S| {
+                let open = s.thread_mut(w).model_open;
+                s.thread_mut(w).model_open = !open;
+            }
+        });
+        let pick_press: crate::composer::Pick<S> = std::rc::Rc::new({
+            let w = which;
+            move |s: &mut S, id: String| {
+                let th = s.thread_mut(w);
+                th.model = id;
+                th.model_open = false;
+            }
+        });
+        items.push(crate::composer::model_dropup::<S>(
+            &t.model,
+            &t.models,
+            t.model_open,
+            menu_press,
+            pick_press,
+            &t.hover,
+        ));
+    }
+    items.push(crate::composer::voice_button(&t.voice.meter(), {
+        let w = which;
+        move |s: &mut S| {
+            #[cfg(target_arch = "wasm32")]
+            {
+                let bus = &mut s.thread_mut(w).voice;
+                if bus.live {
+                    bus.stop_capture();
+                } else {
+                    bus.start_capture();
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let bus = &mut s.thread_mut(w).voice;
+                bus.set_armed(!bus.armed && !bus.live);
+            }
+        }
+    }));
+    items
+}
+
+fn stark_below_toolbar<S: crate::rune_transcript::TranscriptHost + 'static>(
+    host: &S,
+    which: crate::rune_transcript::Thread,
+) -> Option<rune::El> {
+    let t = host.thread(which);
+    let mut col = rune::col().key("stark-composer-below").w_full();
+    let mut any = false;
+    if t.usage_open {
+        let stats_press: crate::composer::Press<S> = std::rc::Rc::new({
+            let w = which;
+            move |s: &mut S| {
+                let th = s.thread_mut(w);
+                th.stats_open = true;
+                th.usage_open = false;
+            }
+        });
+        col = col.child(crate::composer::usage_popover::<S>(&t.usage, stats_press));
+        any = true;
+    }
+    if let Some(error) = &t.attachments_error {
+        col = col.child(
+            rune::text(error.clone())
+                .key("composer-attachments-error")
+                .w_full()
+                .px(16.0)
+                .pb(8.0)
+                .font(rune::tok::TextStyle::new(11.0, 400.0))
+                .color(rune::color::hex("#a1a1aae6").unwrap_or(rune::Color::BLACK)),
+        );
+        any = true;
+    }
+    any.then_some(col)
 }
 
 // ---------------------------------------------------------------------------
@@ -1415,6 +1679,116 @@ impl RuneTranscriptState {
         }
         let items = std::mem::take(&mut self.rewind_settle_pending);
         settle_rewind_pending(self, items, tx)
+    }
+
+    /// Rebuild the canonical-composer attachment cache from
+    /// `draft_attachments` when it changed (locals → path attachments,
+    /// uploaded → inline attachments with on-disk bytes when present).
+    pub fn sync_canonical_attachments(&mut self) {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for f in &self.draft_attachments {
+            for part in [&f.id, &f.name, &f.path] {
+                for b in part.bytes() {
+                    h ^= u64::from(b);
+                    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+                h ^= 0xff;
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            h ^= f.size;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        if h == self.canonical_attach_sig && h != 0 {
+            return;
+        }
+        self.canonical_attachments.clear();
+        self.canonical_paths.clear();
+        for f in &self.draft_attachments {
+            if f.id.is_empty() {
+                self.canonical_paths
+                    .push(opencode_kit::client::PathAttachment {
+                        path: f.path.clone(),
+                        name: f.name.clone(),
+                        mime: f.file_type.clone(),
+                        mentions: Vec::new(),
+                    });
+            } else {
+                let bytes: std::sync::Arc<[u8]> = if f.path.is_empty() {
+                    std::sync::Arc::from(Vec::new())
+                } else {
+                    std::fs::read(&f.path)
+                        .map(std::sync::Arc::from)
+                        .unwrap_or_else(|_| std::sync::Arc::from(Vec::new()))
+                };
+                self.canonical_attachments
+                    .push(opencode_kit::model::Attachment {
+                        mime: f.file_type.clone(),
+                        name: f.name.clone(),
+                        bytes,
+                        media: None,
+                    });
+            }
+        }
+        self.canonical_attach_sig = h;
+    }
+
+    /// Remove the draft attachment whose canonical identity matches a
+    /// chip-remove callback. Upstream identities are pointer-based
+    /// (`images::identity` hashes the bytes allocation), so match against
+    /// the synced cache itself — a reconstructed attachment would carry a
+    /// fresh allocation and never match — then map the cache ordinal back
+    /// to the uploaded draft it came from.
+    pub fn remove_canonical_attachment(&mut self, identity: &str) {
+        let ordinal = self
+            .canonical_attachments
+            .iter()
+            .position(|att| session_view::images::identity(att) == identity);
+        let Some(ordinal) = ordinal else { return };
+        let mut uploaded = -1isize;
+        let at = self.draft_attachments.iter().position(|f| {
+            if f.id.is_empty() {
+                return false;
+            }
+            uploaded += 1;
+            uploaded as usize == ordinal
+        });
+        if let Some(at) = at {
+            self.draft_attachments.remove(at);
+        }
+    }
+
+    /// Accept a pasted inline attachment: persist its bytes to a temp
+    /// file so the existing upload-on-send path can carry it.
+    pub fn paste_canonical_attachment(&mut self, att: opencode_kit::model::Attachment) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = att;
+            false
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if att.bytes.is_empty() {
+                return false;
+            }
+            let dir = std::env::temp_dir().join("stark-paste");
+            if std::fs::create_dir_all(&dir).is_err() {
+                return false;
+            }
+            let path = dir.join(&att.name);
+            if std::fs::write(&path, &att.bytes).is_err() {
+                return false;
+            }
+            self.draft_attachments.push(crate::chats::ChatAttachment {
+                id: String::new(),
+                name: att.name.clone(),
+                file_type: att.mime.clone(),
+                size: att.bytes.len() as u64,
+                path: path.to_string_lossy().into_owned(),
+                is_image: att.mime.starts_with("image/"),
+                url: None,
+            });
+            true
+        }
     }
 
     /// Start an upstream fork attempt on this thread via Stark's fork
@@ -2460,7 +2834,7 @@ impl SvTimelineHost for ShellState {
             .sheet_thread_mut()
             .unwrap_or(&mut self.transcript);
         thread.edit.focused = true;
-        tx.focus("composer-input", tx.by_keys());
+        tx.focus("prompt", tx.by_keys());
     }
     fn model_name(&self, model: &opencode_kit::model::ModelRef) -> String {
         let thread = self.canvas.sheet_thread().unwrap_or(&self.transcript);
@@ -2875,7 +3249,7 @@ impl SvTimelineHost for CanvasState {
         if let Some(thread) = self.sheet_thread_mut() {
             thread.edit.focused = true;
         }
-        tx.focus("composer-input", tx.by_keys());
+        tx.focus("prompt", tx.by_keys());
     }
     fn model_name(&self, model: &opencode_kit::model::ModelRef) -> String {
         self.sheet_thread()
@@ -3358,6 +3732,7 @@ pub fn poll_canvas(s: &mut CanvasState, now: f64, tx: &mut Tx) -> bool {
     if let Some(thread) = s.sheet_thread_mut() {
         crate::rune_transcript::sync_canonical_inbox(thread);
         thread.sync_turn_diffs();
+        thread.sync_canonical_attachments();
         crate::permission_prompt::poll_permission_ask(thread, now, tx);
         session_view::dock::permission::sync(thread);
     }
@@ -3375,6 +3750,7 @@ pub fn poll_transcript(s: &mut RuneTranscriptState, now: f64, tx: &mut Tx) -> bo
     s.drain_rewind_settled(tx);
     s.sync_find_transcript();
     s.sync_turn_diffs();
+    s.sync_canonical_attachments();
     crate::permission_prompt::answer_auto_accepted_with(s, s.settings.live.auto_accept_permissions);
     opencode_feature_find::poll(s, tx);
     opencode_feature_timeline_extras::todos::sync(s, now, tx);

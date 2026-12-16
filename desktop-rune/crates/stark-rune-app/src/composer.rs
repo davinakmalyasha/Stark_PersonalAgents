@@ -4,7 +4,7 @@
 //! Voice button and live `text_input` binding arrive next; the input is static
 //! text for now.
 
-use rune::{col, row, spacer, text, text_input, El, TextEdit, Tx};
+use rune::{col, row, text, El};
 
 fn ink(hex: &'static str) -> rune::Color {
     rune::color::hex(hex).unwrap_or(rune::Color::BLACK)
@@ -37,214 +37,8 @@ mod orbit_tests {
 
 /// Boxed press handler (keeps the card signature small).
 pub type Press<S> = std::rc::Rc<dyn Fn(&mut S)>;
-/// Boxed press handler that needs the transaction (file dialogs).
-pub type PressTx<S> = std::rc::Rc<dyn Fn(&mut S, &mut Tx)>;
 /// Boxed pick handler (model rows carry their id).
 pub type Pick<S> = std::rc::Rc<dyn Fn(&mut S, String)>;
-/// Boxed file-drop handler (OS paths).
-pub type DropFiles<S> = std::rc::Rc<dyn Fn(&mut S, &[std::path::PathBuf])>;
-/// Boxed drag-hover handler (`is-dragging` highlight).
-pub type DropHover<S> = std::rc::Rc<dyn Fn(&mut S, bool)>;
-
-/// Level meter: five bars lit by bucket, plus the capture note (no-device
-/// reason) when present. Mounted beside the voice toggle while live.
-fn attach_button<S: 'static>(attach: PressTx<S>) -> El {
-    // `.tool-button` (Plus 18): the reference UI's file picker.
-    let plus = |color: rune::Color| {
-        rune::Shape::new()
-            .line(
-                [12.0, 5.0],
-                [12.0, 19.0],
-                crate::lucide_stroke(18.0),
-                rune::LineCap::Round,
-                color,
-            )
-            .line(
-                [5.0, 12.0],
-                [19.0, 12.0],
-                crate::lucide_stroke(18.0),
-                rune::LineCap::Round,
-                color,
-            )
-            .view_box(24.0, 24.0)
-    };
-    rune::el()
-        .key("composer-attach")
-        .role("button")
-        .focusable(true)
-        .label("Attach files")
-        .size(30.0, 30.0)
-        .radius(10.0)
-        .center()
-        .hover(ink("#ffffff12"))
-        .hover_group()
-        .on_press(move |s: &mut S, tx: &mut Tx| attach(s, tx))
-        .child(crate::motion::hover_icon(
-            18.0,
-            plus(ink("#b4b4bc")),
-            plus(ink("#ededf1")),
-        ))
-}
-
-/// Deck thumbnail (`LocalFileThumb`/`RestoredFileThumb`): 30×30 picture chip
-/// or the matching audio/file icon.
-fn attachment_thumb(
-    file: &super::chats::ChatAttachment,
-    id: &str,
-    workspace_id: &str,
-    chat_id: &str,
-) -> El {
-    let icon = if file.is_image {
-        crate::lucide_image(16.0, ink("#c9c9d1"))
-    } else if file.is_audio() {
-        crate::lucide_audio_lines(16.0, ink("#d4d4da"))
-    } else {
-        crate::lucide_file_text(16.0, ink("#c4c4cb"))
-    };
-    let mut chip = rune::el()
-        .key(format!("composer-file-thumb-{id}"))
-        .size(30.0, 30.0)
-        .radius(9.0)
-        .clip_rounded(9.0)
-        .fill(if file.is_image {
-            ink("#ffffff12")
-        } else {
-            ink("#ffffff14")
-        })
-        .center();
-    if file.is_image {
-        if let Some(image) = crate::image_cache::attachment(file, 30.0, workspace_id, chat_id) {
-            return chip.child(
-                rune::el()
-                    .size(30.0, 30.0)
-                    .pixels_fit(image.pixels(), rune::SurfaceFit::Fill)
-                    .inert(),
-            );
-        }
-    }
-    chip = chip.child(rune::el().size(16.0, 16.0).inert().shape(icon));
-    chip
-}
-
-/// `attachment-card`: picture/icon chip, name + kind · size, remove button.
-fn attachment_card<S: 'static>(
-    file: &super::chats::ChatAttachment,
-    index: usize,
-    workspace_id: &str,
-    chat_id: &str,
-    remove: Pick<S>,
-) -> El {
-    let id = if file.id.is_empty() {
-        format!("local-{index}")
-    } else {
-        file.id.clone()
-    };
-    let name_style = rune::tok::TextStyle::new(12.0, 500.0);
-    let meta_style = rune::tok::TextStyle::new(10.0, 400.0);
-    let label = format!("{} · {}", file.kind_label(), file.size_label());
-    let target = if file.id.is_empty() {
-        format!("local:{index}")
-    } else {
-        file.id.clone()
-    };
-    row()
-        .key(format!("composer-file-{id}"))
-        .transition(crate::motion::attachment_enter())
-        .min_w(178.0)
-        .max_w(236.0)
-        .items_center()
-        .gap(8.0)
-        .px(8.0)
-        .py(8.0)
-        .radius(12.0)
-        .border(1.0, ink("#ffffff17"))
-        .border_layout()
-        .fill(ink("#0a0a0c70"))
-        .child(attachment_thumb(file, &id, workspace_id, chat_id))
-        .child(
-            col()
-                .key(format!("composer-file-copy-{id}"))
-                .grow(1.0)
-                .min_w(0.0)
-                .child(
-                    text(file.name.clone())
-                        .min_w(0.0)
-                        .truncate()
-                        .font(name_style)
-                        .color(ink("#e4e4e7")),
-                )
-                .child(text(label).font(meta_style).color(ink("#71717a"))),
-        )
-        .child(
-            rune::el()
-                .key(format!("composer-file-remove-{id}"))
-                .role("button")
-                .focusable(true)
-                .label(format!("Remove {}", file.name))
-                .size(21.0, 21.0)
-                .radius(8.0)
-                .center()
-                .hover(ink("#ffffff17"))
-                .hover_group()
-                .on_press(move |s: &mut S| remove(s, target.clone()))
-                .child(crate::motion::hover_icon(
-                    13.0,
-                    crate::lucide_x(13.0, 2.0, ink("#777782")),
-                    crate::lucide_x(13.0, 2.0, ink("#eeeeee")),
-                )),
-        )
-}
-
-/// `.attachment-add`: dashed tile matching a card's height.
-fn attachment_add<S: 'static>(attach: PressTx<S>, hover: &crate::motion::HoverSet) -> El {
-    let border = hover.border("composer-attachment-add-border", ink("#ffffff2b"));
-    let set_border = border.clone();
-    rune::el()
-        .key("composer-attachment-add")
-        .role("button")
-        .focusable(true)
-        .label("Add files")
-        .min_w(38.0)
-        .min_h(48.0)
-        .radius(8.0)
-        .border(1.0, ink("#ffffff2b"))
-        .border_dash(4.0, 3.0)
-        .border_layout()
-        .center()
-        .hover(ink("#ffffff10"))
-        .live_border(border.smooth(crate::motion::HOVER_SPRING))
-        .hover_group()
-        .on_hover_change(move |_s: &mut S, inside, tx| {
-            set_border.set(if inside {
-                ink("#ffffff52")
-            } else {
-                ink("#ffffff2b")
-            });
-            tx.live_only();
-        })
-        .on_press(move |s: &mut S, tx: &mut Tx| attach(s, tx))
-        .child({
-            let plus = |color: rune::Color| {
-                rune::Shape::new()
-                    .line(
-                        [12.0, 5.0],
-                        [12.0, 19.0],
-                        crate::lucide_stroke(17.0),
-                        rune::LineCap::Round,
-                        color,
-                    )
-                    .line(
-                        [5.0, 12.0],
-                        [19.0, 12.0],
-                        crate::lucide_stroke(17.0),
-                        rune::LineCap::Round,
-                        color,
-                    )
-                    .view_box(24.0, 24.0)
-            };
-            crate::motion::hover_icon(17.0, plus(ink("#777782")), plus(ink("#eeeeee")))
-        })
-}
 
 /// Lucide `AudioLines` (16pt) inside the voice toggle.
 fn voice_icon(color: rune::Color) -> rune::Shape {
@@ -274,7 +68,7 @@ fn voice_icon(color: rune::Color) -> rune::Shape {
 /// While armed, one dash of an inner border ring orbits the button and the
 /// bars shimmer. Both are paint-only loops: no shell wake, no rebuild. The
 /// ring follows the button's rounded square, not a separate circle.
-fn voice_button<S: 'static>(
+pub(crate) fn voice_button<S: 'static>(
     voice: &crate::voice::VoiceMeter,
     on_voice: impl Fn(&mut S) + 'static,
 ) -> El {
@@ -357,38 +151,6 @@ fn voice_button<S: 'static>(
     button
 }
 
-/// Plain data for the toolbar (borrowed per frame; no handlers).
-pub struct ComposerMeta<'a> {
-    /// `"local"` | `"cloud"` (`runTarget`).
-    pub target: &'a str,
-    /// Usage totals for the orb + popover.
-    pub usage: &'a super::rune_transcript::UsageTotals,
-    /// Usage popover open.
-    pub usage_open: bool,
-    /// Live provider label (`OpenCode Go`, …).
-    pub provider_label: &'a str,
-    /// Amber pill (no key or provider error).
-    pub provider_warn: bool,
-    /// Thread model (`Automatic Fallback` default).
-    pub model: &'a str,
-    /// Model options; empty hides the dropup (the map dock never passes
-    /// any — like `HouseChat` — while the sheet dock does, like `ChatView`).
-    pub models: &'a [super::rune_transcript::ModelOption],
-    /// Model menu open.
-    pub model_open: bool,
-    /// Dock attachments (`files` + `restored` in the reference UI — one deck here).
-    pub attachments: &'a [super::chats::ChatAttachment],
-    /// Amber validation/upload line under the input.
-    pub attachments_error: Option<&'a str>,
-    /// A file drag hovers the dock (`is-dragging`).
-    pub attachments_dragging: bool,
-    /// Chat identity for attachment thumbnails (API URL on the web).
-    pub workspace_id: &'a str,
-    pub chat_id: &'a str,
-    /// Stable hover tracks (send scale, border transitions).
-    pub hover: &'a crate::motion::HoverSet,
-}
-
 /// Run-target toggle (`radiogroup`): Local active is zinc-on-zinc-800,
 /// Cloud active is sky with a pulsing cloud; inactive sides are dim zinc.
 /// Sending from Cloud hands the chat to the VPS and switches the backend.
@@ -403,7 +165,7 @@ fn cloud_icon(off: bool, color: rune::Color) -> rune::Shape {
     }
 }
 
-fn target_toggle<S: 'static>(
+pub(crate) fn target_toggle<S: 'static>(
     target: &str,
     on_local: impl Fn(&mut S) + 'static,
     on_cloud: impl Fn(&mut S) + 'static,
@@ -547,7 +309,7 @@ fn ring_fill(cx: f32, cy: f32, r_in: f32, r_out: f32) -> Vec<[f32; 2]> {
 /// ring track underneath. The reference UI scales a 40-unit SVG circle (r16, stroke 3)
 /// into a 29pt box inset 1pt, so the drawn radius is 11.6 and the stroke
 /// 2.175. The progress arc is tessellated (round caps, 3px-equivalent).
-fn usage_orb<S: 'static>(
+pub(crate) fn usage_orb<S: 'static>(
     key: &str,
     usage: &super::rune_transcript::UsageTotals,
     on_usage: impl Fn(&mut S) + 'static,
@@ -653,7 +415,7 @@ fn usage_orb<S: 'static>(
 /// Usage popover: Cost / Tokens / Context / Cache rows + View details.
 /// The reference UI portals it above the orb (or below when the window is short); the
 /// anchored overlay reproduces that placement and flips at the edges.
-fn usage_popover<S: 'static>(
+pub(crate) fn usage_popover<S: 'static>(
     usage: &super::rune_transcript::UsageTotals,
     on_stats: Press<S>,
 ) -> El {
@@ -760,7 +522,7 @@ fn provider_mark(label: &str) -> El {
 /// Provider pill (`provider-trigger`): live gateway label, amber when the
 /// key is missing or the provider reports an error. Opens the agents &
 /// providers modal, like the reference UI.
-fn provider_pill<S: 'static>(
+pub(crate) fn provider_pill<S: 'static>(
     label: &str,
     warn: bool,
     on_config: Press<S>,
@@ -836,7 +598,7 @@ fn provider_pill<S: 'static>(
 /// Model dropup (`provider-dropup`): trigger with the current model +
 /// chevron, menu with Automatic Fallback head row + one row per model, check
 /// on the selected. Only mounted when options exist.
-fn model_dropup<S: 'static>(
+pub(crate) fn model_dropup<S: 'static>(
     model: &str,
     models: &[super::rune_transcript::ModelOption],
     open: bool,
@@ -1002,462 +764,6 @@ fn model_row<S: 'static>(id: &str, name: &str, selected: bool, pick: Pick<S>) ->
                 .font(rune::tok::TextStyle::new(11.0, 600.0))
                 .color(ink("#f4f4f5")),
         )
-}
-
-/// Premium-surface composer (`PromptDock`): 15px input, then the toolbar —
-/// run-target toggle, spacer, usage orb (+popover), provider pill, voice
-/// toggle + meter, send/stop. `w_full` — callers set the width. `on_send`
-/// runs on send-button press and field submit; each view wires its own state
-/// type through `edit_of`. The attach control opens the native picker, and
-/// drag/drop lanes feed the same draft list.
-/// Toolbar handlers, boxed so the card takes six params, not ten.
-pub struct ComposerButtons<S: 'static> {
-    pub voice: Press<S>,
-    pub cancel: Press<S>,
-    pub local: Press<S>,
-    pub cloud: Press<S>,
-    pub usage: Press<S>,
-    pub send: Press<S>,
-    pub model_menu: Press<S>,
-    pub model_pick: Pick<S>,
-    /// Usage popover "View details" → stats modal.
-    pub stats: Press<S>,
-    /// Provider pill → provider keys and OpenCode Go allowance.
-    pub config: Press<S>,
-    /// Attach control (opens the native file dialog).
-    pub attach: PressTx<S>,
-    /// Remove one deck card (`local:<index>` or the upload's id).
-    pub remove_attachment: Pick<S>,
-    /// Files dropped on the dock (mapped to the active thread by the view).
-    pub drop_files: DropFiles<S>,
-    /// Drag enters/leaves the dock (`is-dragging` highlight).
-    pub drop_hover: DropHover<S>,
-}
-
-pub fn composer_card<S: 'static>(
-    edit: &TextEdit,
-    edit_of: std::rc::Rc<dyn for<'a> Fn(&'a mut S) -> &'a mut TextEdit>,
-    voice: crate::voice::VoiceMeter,
-    running: bool,
-    meta: ComposerMeta<'_>,
-    buttons: ComposerButtons<S>,
-) -> El {
-    let voice_live = voice.live;
-    let voice_armed = voice.armed;
-    let submit = {
-        let on_send = buttons.send.clone();
-        move |s: &mut S, _tx: &mut Tx| on_send(s)
-    };
-    let key_edit = edit_of.clone();
-    let key_send = buttons.send.clone();
-    let input = text_input(edit, {
-        // `.prompt-input`: 15px at line-height 1.55, padding 3px top.
-        let mut style = rune::tok::TextStyle::new(15.0, 400.0);
-        style.line_height = 15.0 * 1.55;
-        style
-    })
-    .key("composer-input")
-    .label("Message")
-    .w_full()
-    .pt(3.0)
-    .pb(8.0)
-    .placeholder(
-        if voice_live {
-            "Listening…"
-        } else if voice_armed {
-            "Live mode on — talk from the island"
-        } else if !meta.attachments.is_empty() {
-            // PromptDock's deck note; the deck clears it after send.
-            "Add a note about these files…"
-        } else {
-            "Ask anything"
-        },
-        ink("#74747deb"),
-    )
-    .caret(ink("#f2f2f4"), crate::motion::TEXT_SELECTION)
-    .on_edit(move |s: &mut S| edit_of(s))
-    .on_input_key(move |s: &mut S, key: &rune::KeyEvent, _tx: &mut Tx| {
-        if key.key != rune::Key::Enter || key.mods.shift {
-            return false;
-        }
-        // A composition's Return belongs to the input method.
-        // RUNE UPGRADE (3592b1e): `TextEdit::preedit` is now `preedit()` method.
-        // Reference: `rune-edit/src/display.rs` uses `self.preedit()`.
-        if key_edit(s).preedit().is_some() {
-            return false;
-        }
-        key_send(s);
-        true
-    })
-    .on_submit(submit);
-    // Send / Stop (`.send-button`): the later `index.css` block wins — a
-    // white 34 pt circle with dark glyph, hover `scale(1.04)`, disabled at
-    // 72%, and the running empty state as a dark square.
-    let has_text = !edit.text.trim().is_empty();
-    let has_content = has_text || !meta.attachments.is_empty();
-    let send_scale = meta.hover.scale("composer-send-scale", 1.0);
-    let mut send_btn = rune::el()
-        .role("button")
-        .focusable(true)
-        .label(if running { "Stop execution" } else { "Send" })
-        .size(34.0, 34.0)
-        .radius(17.0)
-        .center();
-    if running && !has_content {
-        let set_scale = send_scale.clone();
-        send_btn = send_btn
-            .key("composer-stop")
-            .fill(ink("#ffffff"))
-            .on_press({
-                let cancel = buttons.cancel.clone();
-                move |s: &mut S| cancel(s)
-            })
-            // `.pressable:active { transform: scale(.96) }`; `press_scale`
-            // only records after a press handler exists.
-            .press_scale(0.96)
-            .live_scale(send_scale.smooth(crate::motion::HOVER_SPRING))
-            .on_hover_change(move |_s: &mut S, inside, tx| {
-                set_scale.set(if inside { 1.04 } else { 1.0 });
-                tx.live_only();
-            })
-            .child(
-                rune::el()
-                    .size(14.0, 14.0)
-                    .inert()
-                    .center()
-                    .child(crate::lucide_square_filled(14.0, ink("#111113"))),
-            );
-    } else if has_content {
-        let set_scale = send_scale.clone();
-        send_btn = send_btn
-            .key("composer-send")
-            .fill(ink("#ffffff"))
-            .on_press({
-                let on_send = buttons.send.clone();
-                move |s: &mut S| on_send(s)
-            })
-            .press_scale(0.96)
-            .live_scale(send_scale.smooth(crate::motion::HOVER_SPRING))
-            .on_hover_change(move |_s: &mut S, inside, tx| {
-                set_scale.set(if inside { 1.04 } else { 1.0 });
-                tx.live_only();
-            })
-            .child(
-                rune::el()
-                    .size(16.0, 16.0)
-                    .inert()
-                    .shape(crate::lucide_arrow_up(16.0, 2.4, ink("#111113"))),
-            );
-    } else {
-        send_btn = send_btn
-            .key("composer-send")
-            .fill(ink("#ffffff"))
-            .opacity(0.72)
-            .disabled(true)
-            .child(
-                rune::el()
-                    .size(16.0, 16.0)
-                    .inert()
-                    .shape(crate::lucide_arrow_up(16.0, 2.4, ink("#111113"))),
-            );
-    }
-    let dragging = meta.attachments_dragging;
-    let border_color = if dragging {
-        // `.premium-surface.is-dragging`: white .55.
-        rune::Color {
-            r: 1.0,
-            g: 1.0,
-            b: 1.0,
-            a: 0.55,
-        }
-    } else if voice_live {
-        // `.premium-surface.is-listening`: violet .58 wins over hover.
-        ink("#a1a1aa94")
-    } else {
-        // `.premium-surface` rests at white .08; hover lifts to .14.
-        rune::Color {
-            r: 1.0,
-            g: 1.0,
-            b: 1.0,
-            a: 0.08,
-        }
-    };
-    let hover_border = meta.hover.border("composer-card-border", border_color);
-    let mut card = col()
-        .key("composer-card")
-        .w_full()
-        .radius(18.0)
-        .fill(ink("#101013"))
-        .linear_gradient(
-            145.0 * std::f32::consts::PI / 180.0,
-            [(0.0, ink("#161618fa")), (1.0, ink("#0e0e10fc"))],
-        )
-        .border(1.0, border_color)
-        .border_layout();
-    // `.prompt-dock:focus-within` removes the drop shadow. Listening and
-    // dragging have their own later shadows and keep them.
-    if !voice_live && !dragging {
-        card = card.focus_within_flat();
-    }
-    if dragging {
-        // `.premium-surface.is-dragging`: lifted ring + scale.
-        card = card.scale(1.008).box_shadow(rune::Shadow {
-            x: 0.0,
-            y: 0.0,
-            blur: 0.0,
-            spread: 3.0,
-            color: rune::Color {
-                r: 1.0,
-                g: 1.0,
-                b: 1.0,
-                a: 0.08,
-            },
-            inset: false,
-        });
-        card = card.shadow(
-            22.0,
-            60.0,
-            rune::Color {
-                r: 0.0,
-                g: 0.0,
-                b: 0.0,
-                a: 0.38,
-            },
-        );
-    } else if voice_live {
-        // `.premium-surface.is-listening`: violet ring + glow + soft drop.
-        card = card
-            .box_shadow(rune::Shadow {
-                x: 0.0,
-                y: 0.0,
-                blur: 0.0,
-                spread: 1.0,
-                color: ink("#a1a1aa1f"),
-                inset: false,
-            })
-            .box_shadow(rune::Shadow {
-                x: 0.0,
-                y: 0.0,
-                blur: 34.0,
-                spread: 0.0,
-                color: ink("#a1a1aa24"),
-                inset: false,
-            })
-            .shadow(
-                14.0,
-                42.0,
-                rune::Color {
-                    r: 0.0,
-                    g: 0.0,
-                    b: 0.0,
-                    a: 0.26,
-                },
-            );
-    } else {
-        card = card
-            .shadow(
-                14.0,
-                42.0,
-                rune::Color {
-                    r: 0.0,
-                    g: 0.0,
-                    b: 0.0,
-                    a: 0.34,
-                },
-            )
-            // `.premium-surface`: `0 14px 42px … , inset 0 1px 0 .025`.
-            .box_shadow(crate::motion::inset_top_light(0.025));
-    }
-    if !voice_live && !dragging {
-        // `.premium-surface:hover` border .14, over the .08 rest.
-        let set_border = hover_border.clone();
-        card = card
-            .live_border(hover_border.smooth(crate::motion::HOVER_SPRING))
-            .on_hover_change(move |_s: &mut S, inside, tx| {
-                set_border.set(rune::Color {
-                    r: 1.0,
-                    g: 1.0,
-                    b: 1.0,
-                    a: if inside { 0.14 } else { 0.08 },
-                });
-                tx.live_only();
-            });
-    }
-    // The reference UI's dock is its own drop target (`onDragEnter/Leave/Over/Drop`).
-    card = card
-        .accepts_files(|_| true)
-        .on_drop_files({
-            let drop_files = buttons.drop_files.clone();
-            move |s: &mut S, files: &[std::path::PathBuf], _tx: &mut Tx| drop_files(s, files)
-        })
-        .on_drop_hover({
-            let drop_hover = buttons.drop_hover.clone();
-            move |s: &mut S, over: bool, _tx: &mut Tx| drop_hover(s, over)
-        });
-    // `.attachment-deck`: horizontal strip, scrollbar hidden.
-    if !meta.attachments.is_empty() {
-        let mut deck = row()
-            .key("composer-attachment-deck")
-            .role("group")
-            .label("Files ready to send")
-            .w_full()
-            .scroll_x()
-            .items_center()
-            .gap(8.0)
-            .px(12.0)
-            .pt(12.0)
-            .pb(2.0);
-        for (index, file) in meta.attachments.iter().enumerate() {
-            deck = deck.child(attachment_card(
-                file,
-                index,
-                meta.workspace_id,
-                meta.chat_id,
-                buttons.remove_attachment.clone(),
-            ));
-        }
-        deck = deck.child(attachment_add(buttons.attach.clone(), meta.hover));
-        card = card.child(deck);
-    }
-    // The reference UI's `.prompt-dock` has no padding of its own: the input wrapper
-    // is 54pt (10/4 + 40pt textarea) and the toolbar 54pt (border + 9/10
-    // + 34pt controls), so the bordered dock is exactly 110pt.
-    card = card.child(
-        col()
-            .key("composer-input-wrap")
-            .w_full()
-            .px(12.0)
-            .pt(10.0)
-            .pb(4.0)
-            .child(rune::auto_grow(input, 1, 8).min_h(40.0).max_h(180.0)),
-    );
-    if let Some(error) = meta.attachments_error {
-        // `mx-4 mb-2 text-[11px] text-amber-300/90`.
-        card = card.child(
-            text(error.to_string())
-                .key("composer-attachments-error")
-                .w_full()
-                .px(16.0)
-                .pb(8.0)
-                .font(rune::tok::TextStyle::new(11.0, 400.0))
-                .color(ink("#a1a1aae6")),
-        );
-    }
-    card = card.child(
-        col()
-            .key("composer-toolbar-wrap")
-            .w_full()
-            .px(12.0)
-            // Toolbar top hairline (`.prompt-toolbar border-top` — Rune
-            // draws all-side borders only, so a 1pt rule stands in).
-            .child(
-                rune::el()
-                    .key("composer-div")
-                    .w_full()
-                    .h(1.0)
-                    .fill(rune::Color {
-                        r: 1.0,
-                        g: 1.0,
-                        b: 1.0,
-                        a: 0.07,
-                    }),
-            )
-            .child(
-                row()
-                    .key("composer-toolbar")
-                    .w_full()
-                    .items_center()
-                    .px(2.0)
-                    .pt(9.0)
-                    .pb(10.0)
-                    .gap(8.0)
-                    .child(
-                        row()
-                            .key("composer-left")
-                            .items_center()
-                            .gap(4.0)
-                            .child(attach_button(buttons.attach.clone()))
-                            .child(target_toggle::<S>(
-                                meta.target,
-                                {
-                                    let local = buttons.local.clone();
-                                    move |s: &mut S| local(s)
-                                },
-                                {
-                                    let cloud = buttons.cloud.clone();
-                                    move |s: &mut S| cloud(s)
-                                },
-                            )),
-                    )
-                    .child(spacer())
-                    .child(if meta.attachments.is_empty() {
-                        // `hidden sm:block` count; empty means a zero-width
-                        // flex item, so cancel one of its two gaps.
-                        rune::el()
-                            .key("composer-attachment-count")
-                            .size(0.0, 0.0)
-                            .ml(-8.0)
-                            .inert()
-                    } else {
-                        text(format!(
-                            "{} attachment{}",
-                            meta.attachments.len(),
-                            if meta.attachments.len() > 1 { "s" } else { "" }
-                        ))
-                        .key("composer-attachment-count")
-                        .font(rune::tok::TextStyle::new(10.0, 400.0))
-                        .color(ink("#52525b"))
-                    })
-                    .child(usage_orb::<S>(
-                        if meta.chat_id.is_empty() {
-                            "composer"
-                        } else {
-                            meta.chat_id
-                        },
-                        meta.usage,
-                        {
-                            let usage = buttons.usage.clone();
-                            move |s: &mut S| usage(s)
-                        },
-                    ))
-                    .child(provider_pill(
-                        meta.provider_label,
-                        meta.provider_warn,
-                        buttons.config.clone(),
-                        meta.hover,
-                    ))
-                    .child(if meta.models.is_empty() {
-                        // Map dock: no model list (HouseChat never passes
-                        // `onModelChange`). The negative margin cancels
-                        // The flex gap so the right cluster still packs
-                        // provider → voice at 8pt like the reference UI.
-                        rune::el()
-                            .key("composer-model-empty")
-                            .size(0.0, 0.0)
-                            .ml(-8.0)
-                            .inert()
-                    } else {
-                        model_dropup::<S>(
-                            meta.model,
-                            meta.models,
-                            meta.model_open,
-                            buttons.model_menu.clone(),
-                            buttons.model_pick.clone(),
-                            meta.hover,
-                        )
-                    })
-                    .child(voice_button(&voice, {
-                        let voice = buttons.voice.clone();
-                        move |s: &mut S| voice(s)
-                    }))
-                    .child(send_btn),
-            ),
-    );
-    let mut card = card;
-    if meta.usage_open {
-        card = card.child(usage_popover::<S>(meta.usage, buttons.stats.clone()));
-    }
-    card
 }
 
 #[cfg(test)]

@@ -2611,6 +2611,7 @@ pub fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
         let thread = s.canvas.sheet_thread_mut().unwrap_or(&mut s.transcript);
         thread.sync_find_transcript();
         thread.sync_turn_diffs();
+        thread.sync_canonical_attachments();
         changed |= opencode_feature_find::poll(s, tx);
         changed |= opencode_feature_timeline_extras::todos::sync(s, clock, tx);
         changed |= opencode_feature_history::message_nav::poll(s, tx);
@@ -4829,7 +4830,7 @@ mod tests {
 
         // Focus the real composer first: Ctrl+K must beat the text field's
         // editor, not only work from an empty focus.
-        let (x, y) = rt.find("composer-input").expect("composer input");
+        let (x, y) = rt.find("prompt").expect("composer input");
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.0);
@@ -6400,7 +6401,7 @@ mod tests {
         }
         let mut rt = Runtime::new(state, shell_view, (1280.0, 900.0), env);
         rt.frame(0.0);
-        let (x, y) = rt.find("composer-send").unwrap();
+        let (x, y) = rt.find("submit").unwrap();
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         for _ in 0..5 {

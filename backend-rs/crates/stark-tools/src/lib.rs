@@ -1477,10 +1477,11 @@ async fn dispatch_dynamic_tool(
 }
 
 /// Wraps a built-in dispatch with plugin `execute.before`/`after`
-/// hooks (upstream hooks wrap every tool execution). Only used for
-/// direct (non-program) calls; nested program calls of dynamic
-/// tools run their hooks inside `dispatch_dynamic_tool`, and the
-/// Code Mode repair path must not double-fire hooks.
+/// hooks (upstream hooks wrap every tool execution, including
+/// nested program calls). Nested program calls of dynamic tools
+/// run their hooks inside `dispatch_dynamic_tool`; the Code Mode
+/// repair path enters `dispatch_inner` directly so hooks fire
+/// exactly once.
 async fn dispatch_with_plugin_hooks(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcome {
     if dynamic_hooks(true).is_empty() && dynamic_hooks(false).is_empty() {
         return dispatch_inner(name, args, ctx).await;
@@ -1982,7 +1983,11 @@ fn argument_matches(value: &Value, kind: &str) -> bool {
 async fn repair_direct_program_call(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcome {
     let expression = code_mode_tool_expression(name);
     let inner = ctx.clone().with_in_program(true).without_code_delta();
-    let outcome = Box::pin(dispatch(name, args, &inner)).await;
+    // The outer dispatch already applied repair/alias handling and
+    // plugin hooks for this call; entering dispatch_inner directly
+    // keeps exactly one hook execution (inner timeline deltas are
+    // suppressed on the cloned context).
+    let outcome = dispatch_inner(name, args, &inner).await;
     let mut content = format!(
         "<tool-repair>\nThere is no \"{name}\" tool, so this ran inside execute as {expression}(input). Call it there next time.\n</tool-repair>\n\n"
     );
@@ -2049,7 +2054,7 @@ pub async fn dispatch(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcom
             repaired = tool_repair::rename_shell_cwd(&repaired);
         }
     }
-    let outcome = if dynamic_tool(effective).is_some() || effective == "execute" || ctx.in_program {
+    let outcome = if dynamic_tool(effective).is_some() || effective == "execute" {
         dispatch_inner(effective, &repaired, ctx).await
     } else {
         dispatch_with_plugin_hooks(effective, &repaired, ctx).await
@@ -2285,7 +2290,7 @@ async fn dispatch_inner(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutc
         && ctx.codemode_available
         && codemode_tool_is_catalog(name, ctx.codemode_full())
     {
-        return repair_direct_program_call(name, args, ctx).await;
+        return Box::pin(repair_direct_program_call(name, args, ctx)).await;
     }
     if let Some(tool) = dynamic_tool(name) {
         return dispatch_dynamic_tool(&tool, name, args, ctx).await;

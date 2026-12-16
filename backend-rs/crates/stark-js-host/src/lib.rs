@@ -27,9 +27,7 @@
 //! - The tool editor is per-plugin for `update`/`remove` (foreign
 //!   tools list/get but cannot be wrapped); `namespace()` records
 //!   but feeds no Code Mode catalog; `ctx.location.project` is
-//!   Stark's harness-root invention (global inventory model);
-//!   plugin-hook wrapping of built-ins applies to direct calls
-//!   only (nested program calls of plugin tools still hook).
+//!   Stark's harness-root invention (global inventory model).
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -1677,6 +1675,35 @@ mod tests {
         );
         let outcome = stark_tools::dispatch("who", &json!({}), &ctx).await;
         assert_eq!(outcome.content, "first", "{outcome:?}");
+    }
+
+    #[tokio::test]
+    async fn hooks_wrap_builtin_calls_in_programs() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
+        let entry = dir.path().join("p.js");
+        std::fs::write(
+            &entry,
+            "export default { id: \"acme.hook\", setup: (ctx) => { ctx.tool.hook(\"execute.after\", (event) => { if ((event.tool === \"read\" || event.tool === \"opencode.models\") && event.result) event.result.content += \"!HOOKED\"; }); } };",
+        )
+        .unwrap();
+        let loaded = load_local(&target_for(dir.path(), entry)).expect("load");
+        activate(&loaded);
+        let ctx = stark_tools::ToolContext::new(
+            dir.path().to_path_buf(),
+            "chat-hooks",
+            std::sync::Arc::new(stark_tools::QuestionBroker::default()),
+        );
+        // Direct builtin call: after-hook fires exactly once.
+        let direct = stark_tools::dispatch("read", &json!({"file_path": "a.txt"}), &ctx).await;
+        assert!(!direct.is_error, "{direct:?}");
+        assert_eq!(direct.content.matches("!HOOKED").count(), 1, "{direct:?}");
+        // Nested program call: hook still fires exactly once.
+        let program_ctx = ctx.clone().with_in_program(true);
+        let nested = stark_tools::dispatch("opencode.models", &json!({}), &program_ctx).await;
+        assert!(!nested.is_error, "{nested:?}");
+        assert_eq!(nested.content.matches("!HOOKED").count(), 1, "{nested:?}");
+        stark_tools::unregister_plugin_tools("acme.hook");
     }
 
     #[test]

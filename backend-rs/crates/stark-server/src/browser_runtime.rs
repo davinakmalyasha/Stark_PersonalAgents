@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -24,6 +24,12 @@ use stark_core::plugins::{RpcFailure, RpcHandler, rpc_register};
 
 use crate::browser_egress::{
     AttachmentPolicy, AttachmentPolicyOptions, PinStore, default_pin_store, make_policy,
+};
+use crate::browser_machine::{
+    AttachmentOutcome, ConnectionEffect, ConnectionState, PERMISSION_SYNC_TIMEOUT_MS,
+    REQUEST_TIMEOUT_MS, RequestSettlement, SessionEvent, SettlementError, create_connection_state,
+    disconnected_after_dispatch, is_attached_connection, is_connection_disposed, select_attachment,
+    select_next_attempt, select_pending_command, timed_out, transition_connection,
 };
 use crate::browser_stream::{
     CLOSE_ATTACHMENT_CLOSED, CLOSE_ATTACHMENT_REPLACED, MuxSocket, ServerMux, ServerMuxOptions,
@@ -146,16 +152,20 @@ struct Attachment {
     attempt: u64,
     stream_enabled: bool,
     policy: AttachmentPolicy,
-    disposed: Mutex<bool>,
+    disposed: AtomicBool,
     stream: Mutex<Option<Arc<ServerMux>>>,
+    stream_attached: AtomicBool,
     tunnels: Arc<TunnelPool>,
-    closed_tx: watch::Sender<Option<String>>,
-    state: Mutex<Value>,
+    closed_tx: watch::Sender<Option<AttachmentOutcome>>,
 }
 
 impl Attachment {
     fn is_disposed(&self) -> bool {
-        *self.disposed.lock().unwrap_or_else(|p| p.into_inner())
+        self.disposed.load(Ordering::SeqCst)
+    }
+
+    fn set_disposed(&self) {
+        self.disposed.store(true, Ordering::SeqCst);
     }
 }
 
@@ -515,24 +525,39 @@ pub(crate) struct BrowserRuntime {
     directory: String,
     gateway: Arc<browser_tunnel::BrowserTunnelGateway>,
     pin_store: Arc<PinStore>,
-    sessions: Mutex<HashMap<String, Arc<Attachment>>>,
-    attempts: AtomicU64,
-    state_lock: tokio::sync::Mutex<()>,
+    machine: tokio::sync::Mutex<ConnectionState>,
+    attachments: Mutex<HashMap<u64, Arc<Attachment>>>,
+    requests: Mutex<HashMap<String, tokio::sync::oneshot::Sender<RequestSettlement>>>,
     reconcile_rx: watch::Receiver<bool>,
 }
 
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub(crate) struct BrowserRequestError {
+    pub message: String,
+    pub code: Option<String>,
+}
+
 impl BrowserRuntime {
-    fn live_attachment(&self, session_id: &str, connection_id: &str) -> Option<Arc<Attachment>> {
+    async fn live_attachment(
+        &self,
+        session_id: &str,
+        connection_id: &str,
+    ) -> Option<Arc<Attachment>> {
+        let attempt = {
+            let machine = self.machine.lock().await;
+            select_attachment(&machine, session_id, connection_id)?
+        };
         let attachment = self
-            .sessions
+            .attachments
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .get(session_id)
+            .get(&attempt)
             .cloned()?;
-        if attachment.connection_id == connection_id && !attachment.is_disposed() {
-            Some(attachment)
-        } else {
+        if attachment.is_disposed() {
             None
+        } else {
+            Some(attachment)
         }
     }
 
@@ -617,50 +642,170 @@ impl BrowserRuntime {
         }
     }
 
-    async fn close_attachment(self: &Arc<Self>, attachment: &Arc<Attachment>, outcome: &str) {
-        let _state = self.state_lock.lock().await;
-        self.close_attachment_locked(attachment, outcome).await;
+    fn perform(self: &Arc<Self>, effect: ConnectionEffect) {
+        match effect {
+            ConnectionEffect::SyncPermissions {
+                session_id,
+                attempt,
+                allow,
+            } => {
+                let runtime = self.clone();
+                tokio::spawn(async move {
+                    let event = match tokio::time::timeout(
+                        Duration::from_millis(PERMISSION_SYNC_TIMEOUT_MS),
+                        runtime.sync_permissions(&session_id, allow),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => SessionEvent::PermissionsSynced {
+                            session_id: session_id.clone(),
+                            attempt,
+                        },
+                        Ok(Err(error)) => SessionEvent::PermissionsFailed {
+                            session_id: session_id.clone(),
+                            attempt,
+                            error: json!(error),
+                        },
+                        Err(_) => SessionEvent::PermissionsTimedOut {
+                            session_id: session_id.clone(),
+                            attempt,
+                        },
+                    };
+                    runtime.dispatch(event).await;
+                });
+            }
+            ConnectionEffect::CloseAttachment { attempt, outcome } => {
+                self.close_attachment_effect(attempt, outcome);
+            }
+            ConnectionEffect::EmitControl { mut control } => {
+                if control.get("type").and_then(Value::as_str) == Some("attached") {
+                    let connection_id = control
+                        .get("connectionID")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let live_enabled = self
+                        .attachments
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .values()
+                        .any(|attachment| {
+                            !attachment.is_disposed()
+                                && attachment.connection_id == connection_id
+                                && attachment.stream_enabled
+                        });
+                    if live_enabled {
+                        control["capabilities"] = json!([STREAM_CAPABILITY]);
+                    }
+                }
+                stark_core::plugins::emit_rpc_event("experimental.browser", "control", control);
+            }
+            ConnectionEffect::DispatchCommand {
+                connection_id,
+                request_id,
+                ..
+            } => {
+                stark_core::plugins::emit_rpc_event(
+                    "experimental.browser",
+                    "control",
+                    json!({
+                        "type": "command",
+                        "connectionID": connection_id,
+                        "requestID": request_id,
+                    }),
+                );
+            }
+            ConnectionEffect::SettleRequest {
+                request_id,
+                settlement,
+            } => {
+                let sender = self
+                    .requests
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&request_id);
+                if let Some(sender) = sender {
+                    let _ = sender.send(settlement);
+                }
+            }
+            ConnectionEffect::Warn { message, error } => {
+                tracing::warn!(?error, "{message}");
+            }
+            ConnectionEffect::NotifyDrained => {}
+        }
     }
 
-    async fn close_attachment_locked(
-        self: &Arc<Self>,
-        attachment: &Arc<Attachment>,
-        outcome: &str,
-    ) {
-        {
-            let mut disposed = attachment
-                .disposed
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            if *disposed {
-                return;
-            }
-            *disposed = true;
+    async fn dispatch(self: &Arc<Self>, event: SessionEvent) {
+        let mut machine = self.machine.lock().await;
+        let transition = transition_connection(
+            std::mem::replace(&mut *machine, create_connection_state()),
+            event,
+        );
+        *machine = transition.state;
+        for effect in transition.effects {
+            self.perform(effect);
         }
-        let current_is_replacement = {
-            let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
-            let replaced_by_new = sessions
-                .get(&attachment.session_id)
-                .is_some_and(|current| current.attempt != attachment.attempt);
-            if !replaced_by_new {
-                sessions.remove(&attachment.session_id);
-            }
-            replaced_by_new
+    }
+
+    async fn attach_start(
+        self: &Arc<Self>,
+        session_id: &str,
+        connection_id: &str,
+        stream_enabled: bool,
+        policy: AttachmentPolicy,
+    ) -> (u64, watch::Receiver<Option<AttachmentOutcome>>) {
+        let mut machine = self.machine.lock().await;
+        let attempt = select_next_attempt(&machine);
+        let (closed_tx, closed_rx) = watch::channel(None);
+        let attachment = Arc::new(Attachment {
+            session_id: session_id.to_string(),
+            connection_id: connection_id.to_string(),
+            attempt,
+            stream_enabled,
+            policy,
+            disposed: AtomicBool::new(false),
+            stream: Mutex::new(None),
+            stream_attached: AtomicBool::new(false),
+            tunnels: Arc::new(TunnelPool::new()),
+            closed_tx,
+        });
+        self.attachments
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(attempt, attachment);
+        let transition = transition_connection(
+            std::mem::replace(&mut *machine, create_connection_state()),
+            SessionEvent::AttachStarted {
+                session_id: session_id.to_string(),
+                attempt,
+                connection_id: connection_id.to_string(),
+            },
+        );
+        *machine = transition.state;
+        for effect in transition.effects {
+            self.perform(effect);
+        }
+        (attempt, closed_rx)
+    }
+
+    fn close_attachment_effect(&self, attempt: u64, outcome: AttachmentOutcome) {
+        let attachment = self
+            .attachments
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&attempt);
+        let Some(attachment) = attachment else {
+            return;
         };
+        attachment.set_disposed();
         self.gateway.revoke_attachment(
             &attachment.session_id,
             &attachment.connection_id,
             attachment.attempt as i64,
         );
-        let code = if outcome == "replaced" {
-            CLOSE_ATTACHMENT_REPLACED
+        let (code, reason) = if outcome == AttachmentOutcome::Replaced {
+            (CLOSE_ATTACHMENT_REPLACED, "replaced")
         } else {
-            CLOSE_ATTACHMENT_CLOSED
-        };
-        let reason = if outcome == "replaced" {
-            "replaced"
-        } else {
-            "closed"
+            (CLOSE_ATTACHMENT_CLOSED, "closed")
         };
         let stream = attachment
             .stream
@@ -671,29 +816,298 @@ impl BrowserRuntime {
             stream.close(code, reason);
         }
         attachment.tunnels.dispose();
-        if !current_is_replacement {
-            let _ = tokio::time::timeout(
-                Duration::from_secs(10),
-                self.sync_permissions(&attachment.session_id, false),
-            )
-            .await;
-        }
-        let _ = attachment.closed_tx.send(Some(outcome.to_string()));
+        let _ = attachment.closed_tx.send(Some(outcome));
     }
 
-    async fn dropped_attach(self: &Arc<Self>, attachment: &Arc<Attachment>) {
-        if attachment.is_disposed() {
-            return;
-        }
-        let has_stream = attachment
-            .stream
+    async fn attach_dropped(self: &Arc<Self>, session_id: String, attempt: u64) {
+        let attachment = self
+            .attachments
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .is_some();
-        if has_stream {
+            .get(&attempt)
+            .cloned();
+        if let Some(attachment) = attachment {
+            let has_stream = attachment
+                .stream
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_some();
+            if attachment.stream_attached.load(Ordering::SeqCst)
+                && !attachment.is_disposed()
+                && has_stream
+            {
+                return;
+            }
+        }
+        self.dispatch(SessionEvent::AttachClosed {
+            session_id,
+            attempt,
+        })
+        .await;
+    }
+
+    async fn attach(self: &Arc<Self>, input: Value) -> Result<Value, RpcFailure> {
+        let session_id = input_str(&input, "sessionID")
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| unavailable("Session not found."))?;
+        let connection_id = input_str(&input, "connectionID")
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| unavailable("Browser is unavailable."))?;
+        if input.get("version").and_then(Value::as_i64) != Some(4) {
+            return Err(unavailable("Browser is unavailable."));
+        }
+        self.wait_reconciled().await;
+        {
+            let machine = self.machine.lock().await;
+            if is_connection_disposed(&machine) {
+                return Err(unavailable("Browser is unavailable."));
+            }
+        }
+        match self.store.get_chat(&session_id).await {
+            Ok(Some(_)) => {}
+            _ => return Err(unavailable("Session not found.")),
+        }
+        let stream_enabled = stark_config::flags::enabled("browser_stream_tunnel");
+        let gateway = self.gateway.clone();
+        let policy = make_policy(AttachmentPolicyOptions {
+            reserved_local_ports: Some(Arc::new(move || gateway.reserved_local_ports())),
+            pin_store: Some(self.pin_store.clone()),
+            ..AttachmentPolicyOptions::default()
+        });
+        let (attempt, mut closed_rx) = self
+            .attach_start(&session_id, &connection_id, stream_enabled, policy)
+            .await;
+        let mut guard = AttachGuard {
+            runtime: self.clone(),
+            session_id: session_id.clone(),
+            attempt,
+            armed: true,
+        };
+        let outcome = loop {
+            if let Some(outcome) = *closed_rx.borrow_and_update() {
+                break outcome;
+            }
+            if closed_rx.changed().await.is_err() {
+                break AttachmentOutcome::Closed;
+            }
+        };
+        guard.armed = false;
+        if outcome != AttachmentOutcome::Replaced {
+            // Keep the previous Stark contract: a closed or failed
+            // attachment's revoke has settled before `attach` returns.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+            while self.has_session_entry(&session_id).await
+                && tokio::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        match outcome {
+            AttachmentOutcome::Closed => Ok(Value::String("closed".to_string())),
+            AttachmentOutcome::Replaced => Ok(Value::String("replaced".to_string())),
+            AttachmentOutcome::Unavailable => {
+                Err(unavailable("Browser permissions could not be granted."))
+            }
+        }
+    }
+
+    async fn state_update(self: &Arc<Self>, input: Value) -> Result<Value, RpcFailure> {
+        let session_id = input_str(&input, "sessionID").unwrap_or_default();
+        let connection_id = input_str(&input, "connectionID").unwrap_or_default();
+        {
+            let machine = self.machine.lock().await;
+            if !is_attached_connection(&machine, &session_id, &connection_id) {
+                return Err(unavailable("Browser is unavailable."));
+            }
+        }
+        self.dispatch(SessionEvent::StateUpdated {
+            session_id,
+            connection_id,
+            browser_state: input.get("state").cloned().unwrap_or(Value::Null),
+        })
+        .await;
+        Ok(Value::Null)
+    }
+
+    async fn command(&self, input: Value) -> Result<Value, RpcFailure> {
+        let session_id = input_str(&input, "sessionID").unwrap_or_default();
+        let connection_id = input_str(&input, "connectionID").unwrap_or_default();
+        let request_id = input_str(&input, "requestID").unwrap_or_default();
+        let machine = self.machine.lock().await;
+        select_pending_command(&machine, &session_id, &connection_id, &request_id)
+            .ok_or_else(|| unavailable("Browser request is no longer available."))
+    }
+
+    async fn result(self: &Arc<Self>, input: Value) -> Result<Value, RpcFailure> {
+        let session_id = input_str(&input, "sessionID").unwrap_or_default();
+        let connection_id = input_str(&input, "connectionID").unwrap_or_default();
+        let request_id = input_str(&input, "requestID").unwrap_or_default();
+        let outcome = input
+            .get("outcome")
+            .cloned()
+            .ok_or_else(|| unavailable("Invalid browser outcome."))?;
+        match outcome.get("type").and_then(Value::as_str) {
+            Some("success") => {
+                let valid = outcome
+                    .get("result")
+                    .filter(|result| result.is_object())
+                    .is_some_and(|result| {
+                        result.get("files").is_some_and(Value::is_array)
+                            && result.get("value").is_some()
+                    });
+                if !valid {
+                    return Err(unavailable("Invalid browser outcome."));
+                }
+            }
+            Some("failure") => {
+                if outcome.get("code").and_then(Value::as_str).is_none()
+                    || outcome.get("message").and_then(Value::as_str).is_none()
+                {
+                    return Err(unavailable("Invalid browser outcome."));
+                }
+            }
+            _ => return Err(unavailable("Invalid browser outcome.")),
+        }
+        {
+            let machine = self.machine.lock().await;
+            if !is_attached_connection(&machine, &session_id, &connection_id) {
+                return Err(unavailable("Browser is unavailable."));
+            }
+        }
+        self.dispatch(SessionEvent::RequestSettled {
+            session_id,
+            connection_id,
+            request_id,
+            outcome,
+        })
+        .await;
+        Ok(Value::Null)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) async fn request(
+        self: &Arc<Self>,
+        session_id: &str,
+        connection_id: &str,
+        command: Value,
+    ) -> Result<Value, BrowserRequestError> {
+        self.request_with_timeout(
+            session_id,
+            connection_id,
+            command,
+            Duration::from_millis(REQUEST_TIMEOUT_MS),
+        )
+        .await
+    }
+
+    async fn request_with_timeout(
+        self: &Arc<Self>,
+        session_id: &str,
+        connection_id: &str,
+        command: Value,
+        timeout: Duration,
+    ) -> Result<Value, BrowserRequestError> {
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let action_type = command
+            .get("action")
+            .and_then(|action| action.get("type"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        self.requests
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(request_id.clone(), tx);
+        let mut guard = RequestCleanup {
+            runtime: self.clone(),
+            session_id: session_id.to_string(),
+            connection_id: connection_id.to_string(),
+            request_id: request_id.clone(),
+            cancel_on_drop: true,
+        };
+        self.dispatch(SessionEvent::RequestStarted {
+            session_id: session_id.to_string(),
+            connection_id: connection_id.to_string(),
+            request_id: request_id.clone(),
+            command,
+        })
+        .await;
+        let settlement = match tokio::time::timeout(timeout, &mut rx).await {
+            Ok(Ok(settlement)) => settlement,
+            Ok(Err(_)) => RequestSettlement::Err(disconnected_after_dispatch()),
+            Err(_) => {
+                self.dispatch(SessionEvent::RequestTimedOut {
+                    session_id: session_id.to_string(),
+                    connection_id: connection_id.to_string(),
+                    request_id: request_id.clone(),
+                })
+                .await;
+                match rx.await {
+                    Ok(settlement) => settlement,
+                    Err(_) => RequestSettlement::Err(timed_out(&action_type)),
+                }
+            }
+        };
+        guard.cancel_on_drop = false;
+        match settlement {
+            RequestSettlement::Ok(result) => Ok(result),
+            RequestSettlement::Err(SettlementError { message, metadata }) => {
+                Err(BrowserRequestError {
+                    message,
+                    code: metadata.and_then(|metadata| {
+                        metadata
+                            .get("code")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    }),
+                })
+            }
+        }
+    }
+
+    async fn has_session_entry(&self, session_id: &str) -> bool {
+        self.machine
+            .lock()
+            .await
+            .sessions()
+            .contains_key(session_id)
+    }
+}
+
+struct RequestCleanup {
+    runtime: Arc<BrowserRuntime>,
+    session_id: String,
+    connection_id: String,
+    request_id: String,
+    cancel_on_drop: bool,
+}
+
+impl Drop for RequestCleanup {
+    fn drop(&mut self) {
+        self.runtime
+            .requests
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.request_id);
+        if !self.cancel_on_drop {
             return;
         }
-        self.close_attachment(attachment, "closed").await;
+        let runtime = self.runtime.clone();
+        let session_id = self.session_id.clone();
+        let connection_id = self.connection_id.clone();
+        let request_id = self.request_id.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                runtime
+                    .dispatch(SessionEvent::RequestCancelled {
+                        session_id,
+                        connection_id,
+                        request_id,
+                    })
+                    .await;
+            });
+        }
     }
 }
 
@@ -720,17 +1134,22 @@ fn valid_tunnel_target(input: &Value) -> Option<(String, u16)> {
 
 struct AttachGuard {
     runtime: Arc<BrowserRuntime>,
-    attachment: Arc<Attachment>,
-    completed: bool,
+    session_id: String,
+    attempt: u64,
+    armed: bool,
 }
 
 impl Drop for AttachGuard {
     fn drop(&mut self) {
-        if !self.completed {
-            let runtime = self.runtime.clone();
-            let attachment = self.attachment.clone();
-            tokio::spawn(async move {
-                runtime.dropped_attach(&attachment).await;
+        if !self.armed {
+            return;
+        }
+        let runtime = self.runtime.clone();
+        let session_id = self.session_id.clone();
+        let attempt = self.attempt;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                runtime.attach_dropped(session_id, attempt).await;
             });
         }
     }
@@ -786,23 +1205,42 @@ impl MuxSocket for AxumMuxSocket {
     }
 }
 
-/// Registers the `experimental.browser` RPC definition and returns
-/// the process-global attachment runtime.
+/// Session moved (or explicitly closed): close its attachment and
+/// revoke its browser grant.
 pub(crate) async fn close_session(session_id: &str) {
     let Some(runtime) = RUNTIME.get() else {
         return;
     };
-    let attachment = runtime
-        .sessions
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .get(session_id)
-        .cloned();
-    if let Some(attachment) = attachment {
-        runtime.close_attachment(&attachment, "closed").await;
+    if runtime.has_session_entry(session_id).await {
+        runtime
+            .dispatch(SessionEvent::SessionMoved {
+                session_id: session_id.to_string(),
+            })
+            .await;
     } else {
-        let _ = runtime.sync_permissions(session_id, false).await;
+        let _ = tokio::time::timeout(
+            Duration::from_secs(10),
+            runtime.sync_permissions(session_id, false),
+        )
+        .await;
     }
+}
+
+/// Session deleted: close its attachment without a revoke (the
+/// session's permissions go with the row) and forget its grant owner.
+pub(crate) async fn session_deleted(session_id: &str) {
+    let Some(runtime) = RUNTIME.get() else {
+        return;
+    };
+    runtime
+        .dispatch(SessionEvent::SessionDeleted {
+            session_id: session_id.to_string(),
+        })
+        .await;
+    let _ = runtime
+        .store
+        .plugin_kv_remove(GRANT_PLUGIN_ID, &format!("{GRANT_PREFIX}{session_id}"))
+        .await;
 }
 
 pub(crate) fn register(state: crate::ServerState) -> Arc<BrowserRuntime> {
@@ -816,9 +1254,9 @@ pub(crate) fn register(state: crate::ServerState) -> Arc<BrowserRuntime> {
         directory: state.harness_root.to_string_lossy().to_string(),
         gateway: gateway.clone(),
         pin_store: default_pin_store(),
-        sessions: Mutex::new(HashMap::new()),
-        attempts: AtomicU64::new(0),
-        state_lock: tokio::sync::Mutex::new(()),
+        machine: tokio::sync::Mutex::new(create_connection_state()),
+        attachments: Mutex::new(HashMap::new()),
+        requests: Mutex::new(HashMap::new()),
         reconcile_rx,
     });
     let _ = RUNTIME.set(runtime.clone());
@@ -836,91 +1274,7 @@ pub(crate) fn register(state: crate::ServerState) -> Arc<BrowserRuntime> {
         let runtime = runtime.clone();
         Arc::new(move |input: Value| {
             let runtime = runtime.clone();
-            Box::pin(async move {
-                let session_id = input_str(&input, "sessionID")
-                    .filter(|value| !value.is_empty())
-                    .ok_or_else(|| unavailable("Session not found."))?;
-                let connection_id = input_str(&input, "connectionID")
-                    .filter(|value| !value.is_empty())
-                    .ok_or_else(|| unavailable("Browser is unavailable."))?;
-                if input.get("version").and_then(Value::as_i64) != Some(4) {
-                    return Err(unavailable("Browser is unavailable."));
-                }
-                runtime.wait_reconciled().await;
-                let state_guard = runtime.state_lock.lock().await;
-                match runtime.store.get_chat(&session_id).await {
-                    Ok(Some(_)) => {}
-                    _ => return Err(unavailable("Session not found.")),
-                }
-                let granted = matches!(
-                    tokio::time::timeout(
-                        Duration::from_secs(10),
-                        runtime.sync_permissions(&session_id, true),
-                    )
-                    .await,
-                    Ok(Ok(()))
-                );
-                if !granted {
-                    let _ = runtime.sync_permissions(&session_id, false).await;
-                    return Err(unavailable("Browser permissions could not be granted."));
-                }
-                let stream_enabled = stark_config::flags::enabled("browser_stream_tunnel");
-                let attempt = runtime.attempts.fetch_add(1, Ordering::SeqCst) + 1;
-                let gateway = runtime.gateway.clone();
-                let policy = make_policy(AttachmentPolicyOptions {
-                    reserved_local_ports: Some(Arc::new(move || gateway.reserved_local_ports())),
-                    pin_store: Some(runtime.pin_store.clone()),
-                    ..AttachmentPolicyOptions::default()
-                });
-                let (closed_tx, mut closed_rx) = watch::channel(None);
-                let attachment = Arc::new(Attachment {
-                    session_id: session_id.clone(),
-                    connection_id: connection_id.clone(),
-                    attempt,
-                    stream_enabled,
-                    policy,
-                    disposed: Mutex::new(false),
-                    stream: Mutex::new(None),
-                    tunnels: Arc::new(TunnelPool::new()),
-                    closed_tx,
-                    state: Mutex::new(Value::Null),
-                });
-                let previous = runtime
-                    .sessions
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .insert(session_id.clone(), attachment.clone());
-                if let Some(previous) = previous
-                    && previous.attempt != attempt
-                {
-                    runtime.close_attachment_locked(&previous, "replaced").await;
-                }
-                let mut guard = AttachGuard {
-                    runtime: runtime.clone(),
-                    attachment: attachment.clone(),
-                    completed: false,
-                };
-                let mut control = json!({
-                    "type": "attached",
-                    "connectionID": connection_id,
-                    "version": 4,
-                });
-                if stream_enabled {
-                    control["capabilities"] = json!([STREAM_CAPABILITY]);
-                }
-                stark_core::plugins::emit_rpc_event("experimental.browser", "control", control);
-                drop(state_guard);
-                let outcome = loop {
-                    if let Some(outcome) = closed_rx.borrow_and_update().clone() {
-                        break outcome;
-                    }
-                    if closed_rx.changed().await.is_err() {
-                        break "closed".to_string();
-                    }
-                };
-                guard.completed = true;
-                Ok(Value::String(outcome))
-            })
+            Box::pin(async move { runtime.attach(input).await })
         })
     });
 
@@ -928,41 +1282,23 @@ pub(crate) fn register(state: crate::ServerState) -> Arc<BrowserRuntime> {
         let runtime = runtime.clone();
         Arc::new(move |input: Value| {
             let runtime = runtime.clone();
-            Box::pin(async move {
-                let session_id = input_str(&input, "sessionID").unwrap_or_default();
-                let connection_id = input_str(&input, "connectionID").unwrap_or_default();
-                let Some(attachment) = runtime.live_attachment(&session_id, &connection_id) else {
-                    return Err(unavailable("Browser is unavailable."));
-                };
-                *attachment.state.lock().unwrap_or_else(|p| p.into_inner()) =
-                    input.get("state").cloned().unwrap_or(Value::Null);
-                Ok(Value::Null)
-            })
+            Box::pin(async move { runtime.state_update(input).await })
         })
     });
 
-    methods.insert(
-        "command".to_string(),
-        Arc::new(|_input: Value| {
-            Box::pin(async move { Err(unavailable("Browser request is no longer available.")) })
-        }),
-    );
+    methods.insert("command".to_string(), {
+        let runtime = runtime.clone();
+        Arc::new(move |input: Value| {
+            let runtime = runtime.clone();
+            Box::pin(async move { runtime.command(input).await })
+        })
+    });
 
     methods.insert("result".to_string(), {
         let runtime = runtime.clone();
         Arc::new(move |input: Value| {
             let runtime = runtime.clone();
-            Box::pin(async move {
-                let session_id = input_str(&input, "sessionID").unwrap_or_default();
-                let connection_id = input_str(&input, "connectionID").unwrap_or_default();
-                if runtime
-                    .live_attachment(&session_id, &connection_id)
-                    .is_none()
-                {
-                    return Err(unavailable("Browser is unavailable."));
-                }
-                Ok(Value::Null)
-            })
+            Box::pin(async move { runtime.result(input).await })
         })
     });
 
@@ -977,6 +1313,7 @@ pub(crate) fn register(state: crate::ServerState) -> Arc<BrowserRuntime> {
                     let connection_id = input_str(&input, "connectionID").unwrap_or_default();
                     let attachment = runtime
                         .live_attachment(&session_id, &connection_id)
+                        .await
                         .ok_or_else(|| {
                             unavailable(
                                 "Browser attachment is unavailable; its network connections were closed.",
@@ -1003,7 +1340,20 @@ pub(crate) fn register(state: crate::ServerState) -> Arc<BrowserRuntime> {
                                 let attachment = attachment_for_upgrade.clone();
                                 let policy = attachment.policy.clone();
                                 Box::pin(async move {
-                                    if attachment.is_disposed() {
+                                    let still_current = {
+                                        let runtime = weak_runtime.upgrade();
+                                        runtime.as_ref().is_some_and(|runtime| {
+                                            runtime
+                                                .attachments
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner())
+                                                .get(&attachment.attempt)
+                                                .is_some_and(|current| {
+                                                    Arc::ptr_eq(current, &attachment)
+                                                })
+                                        })
+                                    };
+                                    if attachment.is_disposed() || !still_current {
                                         let mut socket = socket;
                                         let _ = socket
                                             .send(Message::Close(Some(CloseFrame {
@@ -1031,6 +1381,9 @@ pub(crate) fn register(state: crate::ServerState) -> Arc<BrowserRuntime> {
                                         if attachment.is_disposed() {
                                             None
                                         } else {
+                                            attachment
+                                                .stream_attached
+                                                .store(true, Ordering::SeqCst);
                                             slot.replace(mux.clone())
                                         }
                                     };
@@ -1080,7 +1433,7 @@ pub(crate) fn register(state: crate::ServerState) -> Arc<BrowserRuntime> {
                                         }
                                         mux_reader.ws_closed(close_code, close_reason);
                                     });
-                                    let info = mux.closed().await;
+                                    let _info = mux.closed().await;
                                     reader.abort();
                                     let is_current = {
                                         let mut slot = attachment
@@ -1100,14 +1453,10 @@ pub(crate) fn register(state: crate::ServerState) -> Arc<BrowserRuntime> {
                                         && let Some(runtime) = weak_runtime.upgrade()
                                     {
                                         runtime
-                                            .close_attachment(
-                                                &attachment,
-                                                if info.replaced {
-                                                    "replaced"
-                                                } else {
-                                                    "closed"
-                                                },
-                                            )
+                                            .dispatch(SessionEvent::AttachClosed {
+                                                session_id: attachment.session_id.clone(),
+                                                attempt: attachment.attempt,
+                                            })
                                             .await;
                                     }
                                 })
@@ -1136,6 +1485,7 @@ pub(crate) fn register(state: crate::ServerState) -> Arc<BrowserRuntime> {
                     let connection_id = input_str(&input, "connectionID").unwrap_or_default();
                     let attachment = runtime
                         .live_attachment(&session_id, &connection_id)
+                        .await
                         .ok_or_else(|| {
                             unavailable(
                                 "Browser attachment is unavailable; its network connections were closed.",
@@ -1181,6 +1531,7 @@ pub(crate) fn register(state: crate::ServerState) -> Arc<BrowserRuntime> {
                     let connection_id = input_str(&input, "connectionID").unwrap_or_default();
                     let attachment = runtime
                         .live_attachment(&session_id, &connection_id)
+                        .await
                         .ok_or_else(|| {
                             unavailable(
                                 "Browser attachment is unavailable; its network connections were closed.",
@@ -1461,5 +1812,338 @@ mod extra_tests {
             pool.close(&v6_id.unwrap());
         }
         accept_task.abort();
+    }
+}
+
+#[cfg(test)]
+mod command_request_tests {
+    use super::*;
+    use crate::browser_machine::SessionState;
+
+    async fn local_runtime() -> (tempfile::TempDir, Arc<BrowserRuntime>, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = stark_store::ChatStore::open(dir.path()).await.unwrap();
+        let chat = store
+            .create_chat(
+                "ws-harness",
+                &dir.path().to_string_lossy(),
+                "Browser request test",
+                "mock",
+            )
+            .await
+            .unwrap();
+        let session_id = chat["id"].as_str().unwrap().to_string();
+        let (_tx, reconcile_rx) = watch::channel(true);
+        let runtime = Arc::new(BrowserRuntime {
+            store,
+            directory: dir.path().to_string_lossy().to_string(),
+            gateway: browser_tunnel::gateway().clone(),
+            pin_store: default_pin_store(),
+            machine: tokio::sync::Mutex::new(create_connection_state()),
+            attachments: Mutex::new(HashMap::new()),
+            requests: Mutex::new(HashMap::new()),
+            reconcile_rx,
+        });
+        (dir, runtime, session_id)
+    }
+
+    async fn attach_for_test(
+        runtime: &Arc<BrowserRuntime>,
+        session_id: &str,
+        connection_id: &str,
+    ) -> u64 {
+        let gateway = runtime.gateway.clone();
+        let policy = make_policy(AttachmentPolicyOptions {
+            reserved_local_ports: Some(Arc::new(move || gateway.reserved_local_ports())),
+            pin_store: Some(runtime.pin_store.clone()),
+            ..AttachmentPolicyOptions::default()
+        });
+        let (attempt, _closed_rx) = runtime
+            .attach_start(session_id, connection_id, false, policy)
+            .await;
+        for _ in 0..500 {
+            if is_attached_connection(&*runtime.machine.lock().await, session_id, connection_id) {
+                return attempt;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        panic!("attachment did not reach attached");
+    }
+
+    async fn pending_ids(runtime: &Arc<BrowserRuntime>, session_id: &str) -> Vec<String> {
+        match runtime.machine.lock().await.sessions().get(session_id) {
+            Some(SessionState::Attached { pending, .. }) => {
+                pending.iter().map(|(id, _)| id.clone()).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    async fn wait_pending(runtime: &Arc<BrowserRuntime>, session_id: &str) -> String {
+        for _ in 0..1000 {
+            if let Some(id) = pending_ids(runtime, session_id).await.first() {
+                return id.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        panic!("request never became pending");
+    }
+
+    #[tokio::test]
+    async fn command_and_result_rpc_round_trip() {
+        let (_dir, runtime, session_id) = local_runtime().await;
+        let _attempt = attach_for_test(&runtime, &session_id, "conn-1").await;
+        let updated = runtime
+            .state_update(json!({
+                "sessionID": session_id,
+                "connectionID": "conn-1",
+                "state": {"tabs": [{"id": "tab_1", "url": "https://example.com/"}], "focusedTabID": "tab_1"},
+            }))
+            .await;
+        assert!(updated.is_ok(), "{updated:?}");
+        let wrong = runtime
+            .state_update(json!({
+                "sessionID": session_id,
+                "connectionID": "conn-2",
+                "state": {"tabs": [], "focusedTabID": null},
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(wrong.message, "Browser is unavailable.");
+
+        let command = json!({"action": {"type": "tabs.list"}, "files": []});
+        let request_runtime = runtime.clone();
+        let request_session = session_id.clone();
+        let request_command = command.clone();
+        let request = tokio::spawn(async move {
+            request_runtime
+                .request_with_timeout(
+                    &request_session,
+                    "conn-1",
+                    request_command,
+                    Duration::from_secs(5),
+                )
+                .await
+        });
+        let request_id = wait_pending(&runtime, &session_id).await;
+        assert_eq!(
+            pending_ids(&runtime, &session_id).await,
+            vec![request_id.clone()]
+        );
+        let fetched = runtime
+            .command(json!({
+                "sessionID": session_id,
+                "connectionID": "conn-1",
+                "requestID": request_id,
+            }))
+            .await
+            .expect("command returns pending request");
+        assert_eq!(fetched, command);
+        let wrong_connection = runtime
+            .command(json!({
+                "sessionID": session_id,
+                "connectionID": "conn-2",
+                "requestID": request_id,
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            wrong_connection.message,
+            "Browser request is no longer available."
+        );
+        let invalid = runtime
+            .result(json!({
+                "sessionID": session_id,
+                "connectionID": "conn-1",
+                "requestID": request_id,
+                "outcome": {"type": "success", "result": {"value": {}}},
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(invalid.message, "Invalid browser outcome.");
+        let result_payload = json!({"value": {"tabs": []}, "files": []});
+        let settled = runtime
+            .result(json!({
+                "sessionID": session_id,
+                "connectionID": "conn-1",
+                "requestID": request_id,
+                "outcome": {"type": "success", "result": result_payload},
+            }))
+            .await;
+        assert!(settled.is_ok(), "{settled:?}");
+        let outcome = request.await.unwrap().expect("request succeeds");
+        assert_eq!(outcome, result_payload);
+        assert!(pending_ids(&runtime, &session_id).await.is_empty());
+        // A late result for a settled request is accepted and ignored.
+        let late = runtime
+            .result(json!({
+                "sessionID": session_id,
+                "connectionID": "conn-1",
+                "requestID": request_id,
+                "outcome": {"type": "success", "result": result_payload},
+            }))
+            .await;
+        assert!(late.is_ok(), "{late:?}");
+        // Not attached connection.
+        let not_attached = runtime
+            .result(json!({
+                "sessionID": session_id,
+                "connectionID": "conn-2",
+                "requestID": request_id,
+                "outcome": {"type": "success", "result": result_payload},
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(not_attached.message, "Browser is unavailable.");
+
+        // Failure outcomes settle with `[browser.code] message` and code.
+        let request_runtime = runtime.clone();
+        let request_session = session_id.clone();
+        let request = tokio::spawn(async move {
+            request_runtime
+                .request_with_timeout(
+                    &request_session,
+                    "conn-1",
+                    json!({"action": {"type": "navigate"}, "files": []}),
+                    Duration::from_secs(5),
+                )
+                .await
+        });
+        let request_id = wait_pending(&runtime, &session_id).await;
+        assert!(
+            runtime
+                .result(json!({
+                    "sessionID": session_id,
+                    "connectionID": "conn-1",
+                    "requestID": request_id,
+                    "outcome": {"type": "failure", "code": "navigation", "message": "Blocked"},
+                }))
+                .await
+                .is_ok()
+        );
+        let error = request.await.unwrap().unwrap_err();
+        assert_eq!(error.message, "[browser.navigation] Blocked");
+        assert_eq!(error.code.as_deref(), Some("navigation"));
+
+        // A request for a connection with no attachment is never sent.
+        let detached = runtime
+            .request_with_timeout(
+                &session_id,
+                "conn-2",
+                json!({"action": {"type": "tabs.list"}, "files": []}),
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            detached.message.contains("no action ran"),
+            "{}",
+            detached.message
+        );
+        assert!(pending_ids(&runtime, &session_id).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn request_timeout_cancel_and_close_failures() {
+        let (_dir, runtime, session_id) = local_runtime().await;
+        let attempt = attach_for_test(&runtime, &session_id, "conn-1").await;
+
+        // Timeout settles the request with the browser.timeout message and
+        // removes it from the attachment's pending set.
+        let error = runtime
+            .request_with_timeout(
+                &session_id,
+                "conn-1",
+                json!({"action": {"type": "tabs.list"}, "files": []}),
+                Duration::from_millis(20),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .message
+                .contains("[browser.timeout] browser.tabs.list did not finish within 60 seconds"),
+            "{}",
+            error.message
+        );
+        assert!(pending_ids(&runtime, &session_id).await.is_empty());
+
+        // Cancelling the caller drops the pending request and cancels it
+        // without a settlement.
+        let request_runtime = runtime.clone();
+        let request_session = session_id.clone();
+        let task = tokio::spawn(async move {
+            request_runtime
+                .request_with_timeout(
+                    &request_session,
+                    "conn-1",
+                    json!({"action": {"type": "tabs.list"}, "files": []}),
+                    Duration::from_secs(30),
+                )
+                .await
+        });
+        let _request_id = wait_pending(&runtime, &session_id).await;
+        task.abort();
+        let _ = task.await;
+        for _ in 0..500 {
+            if pending_ids(&runtime, &session_id).await.is_empty()
+                && runtime.requests.lock().unwrap().is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(pending_ids(&runtime, &session_id).await.is_empty());
+        assert!(runtime.requests.lock().unwrap().is_empty());
+
+        // Closing the attachment fails pending requests as possibly run.
+        let request_runtime = runtime.clone();
+        let request_session = session_id.clone();
+        let request = tokio::spawn(async move {
+            request_runtime
+                .request_with_timeout(
+                    &request_session,
+                    "conn-1",
+                    json!({"action": {"type": "tabs.list"}, "files": []}),
+                    Duration::from_secs(30),
+                )
+                .await
+        });
+        let _request_id = wait_pending(&runtime, &session_id).await;
+        runtime
+            .dispatch(SessionEvent::AttachClosed {
+                session_id: session_id.clone(),
+                attempt,
+            })
+            .await;
+        let error = request.await.unwrap().unwrap_err();
+        assert!(
+            error.message.contains("the action may already have run"),
+            "{}",
+            error.message
+        );
+        assert!(pending_ids(&runtime, &session_id).await.is_empty());
+        for _ in 0..1000 {
+            if !runtime.has_session_entry(&session_id).await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(!runtime.has_session_entry(&session_id).await);
+
+        // Session deletion closes an attached session without revoking
+        // its permission rules (the row goes with it).
+        let _ = attach_for_test(&runtime, &session_id, "conn-2").await;
+        runtime
+            .dispatch(SessionEvent::SessionDeleted {
+                session_id: session_id.clone(),
+            })
+            .await;
+        let chat = runtime.store.get_chat(&session_id).await.unwrap().unwrap();
+        let rules = chat["permissions"].as_array().cloned().unwrap_or_default();
+        assert!(rules.iter().any(|rule| {
+            rule["action"] == "browser" && rule["resource"] == "*" && rule["effect"] == "allow"
+        }));
+        assert!(!runtime.has_session_entry(&session_id).await);
     }
 }

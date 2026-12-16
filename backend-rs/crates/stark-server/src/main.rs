@@ -46,6 +46,7 @@ use uuid::Uuid;
 
 mod aliases;
 mod browser_egress;
+mod browser_machine;
 mod browser_runtime;
 mod browser_stream;
 mod browser_tunnel;
@@ -905,12 +906,20 @@ async fn main() -> anyhow::Result<()> {
     {
         let sink_state = state.clone();
         stark_core::plugins::set_rpc_event_sink(std::sync::Arc::new(move |event_type, payload| {
-            if let Some(session_id) = payload.get("sessionID").and_then(Value::as_str)
-                && !session_id.is_empty()
+            if let Some(session_id) = payload
+                .get("sessionID")
+                .and_then(Value::as_str)
+                .filter(|session_id| !session_id.is_empty())
             {
                 sink_state
                     .runs
                     .emit(session_id, ServerEvent::new(event_type, payload.clone()));
+            } else {
+                // Location-scoped plugin RPC events (browser control)
+                // carry no session id and publish on the global bus.
+                sink_state
+                    .event_feed
+                    .publish(&ServerEvent::new(event_type, payload));
             }
         }));
     }
@@ -8017,7 +8026,7 @@ async fn session_remove_handler(
         // Upstream settles pending interactions on session delete.
         state.permissions.reject_session(id).await;
         state.forms.cancel_session(id).await;
-        browser_runtime::close_session(id).await;
+        browser_runtime::session_deleted(id).await;
         let _ = state.store.delete_chat(id).await;
         let _ = state.store.release_blob_refs_session(id).await;
         let _ = state.store.remove_session_search(id).await;
@@ -26465,6 +26474,8 @@ mod tests {
                 "machine_list".to_string(),
                 "machine_copy".to_string(),
                 "machine_move".to_string(),
+                "machine_forward".to_string(),
+                "machine_unforward".to_string(),
                 "cd".to_string(),
                 "websearch".to_string()
             ],
@@ -27032,6 +27043,8 @@ mod tests {
                     "machine_list",
                     "machine_copy",
                     "machine_move",
+                    "machine_forward",
+                    "machine_unforward",
                     "cd",
                     "websearch"
                 ]
@@ -27089,6 +27102,8 @@ mod tests {
                     "machine_list",
                     "machine_copy",
                     "machine_move",
+                    "machine_forward",
+                    "machine_unforward",
                     "cd",
                     "websearch"
                 ]

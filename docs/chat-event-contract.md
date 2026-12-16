@@ -1521,17 +1521,33 @@ half-close, policy-checked TCP targets). Attachments grant the session's browser
 on attach (serialized with closes, 10s timeout), revoke them when
 the attachment closes, keep the grant across replacements, and
 store/reconcile stale grant-owner records in plugin KV; attach
-waits for startup reconciliation. Session delete/move close the
-attachment and revoke its grant. The server's bound HTTP port is
-registered as a reserved local port. Divergences: the upstream
-desktop tool command/request state machine is not ported (command
-reports no pending request; state stored per attachment), RPC input
-schema errors are surfaced as unavailable errors from manual
-validation, StreamMux lacks bufferedAmount/WS-ping slow-peer
-pausing (writer awaits each frame), ticket bindings use the
-harness root as the single location, and subagent-prompt
-permission revoke plus the upstream stale-hosts cache are not
-ported. Browser tool automation
+waits for startup reconciliation. Attachments follow the upstream connection/request state machine
+(`browser_machine`, ported from `plugin-browser/src/machine.ts`):
+`attaching` -> `attached` -> `revoking` with serialized per-session
+permission syncs (grant waits for an in-flight revoke; grant failure
+or timeout revokes what may have been written; stale sync/attach
+events are ignored), attachment replacement closes the old attachment
+with `replaced` and revokes nothing of the replacement (replace while
+attaching reuses the in-flight grant; old connections never receive
+`attached` or dispatch requests), and pending browser requests are
+tracked per attached connection with `command` returning the stored
+command, `result` settling or ignoring late results, 60s timeout
+settling with `[browser.timeout]` plus a cancel control, caller
+interruption emitting cancel without settlement, and close/replace/
+move/delete failing pending requests as possibly run without cancel.
+Control events (`attached` with stream capability when enabled,
+`command`, `cancel`) publish on the global event feed as
+`rpc.experimental.browser.control`. Session move closes the attachment
+and revokes its browser rules; session delete closes the attachment,
+fails pending requests, removes its grant-owner record and leaves the
+deleted row's rules alone. The server's own bound HTTP port is
+registered as a reserved local port. The internal request API is not
+yet driven by Stark's native `browser_act` tool. Divergences: RPC
+input schema errors are surfaced as unavailable errors from manual
+validation, StreamMux lacks bufferedAmount/WS-ping slow-peer pausing
+(writer awaits each frame), ticket bindings use the harness root as
+the single location, and subagent-prompt permission revoke plus the
+upstream stale-hosts cache are not ported. Browser tool automation
 remains Stark's native `browser_act` path.
 
 ## Voice routes (canonical)

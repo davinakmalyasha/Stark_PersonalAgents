@@ -1547,6 +1547,10 @@ fn drain_rewind_http(
 
 /// Fire one server-backed revert write (stage/clear/commit — ledger gap
 /// 11 endpoints); the settlement lands on `tx` for the next poll drain.
+/// `settle_first` runs upstream `revert_to`'s settle sequence before the
+/// write (`POST /session/{id}/interrupt`, then
+/// `POST /experimental/session/{id}/wait`), so a busy session stages
+/// instead of answering the server's 409.
 #[allow(clippy::too_many_arguments)]
 fn spawn_rewind_http(
     tx: std::sync::mpsc::Sender<RewindSettlement>,
@@ -1557,19 +1561,55 @@ fn spawn_rewind_http(
     method: &'static str,
     path: String,
     body: serde_json::Value,
+    settle_first: bool,
 ) {
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::spawn(move || {
-        let result = crate::transport::send_json(&host, port, method, &path, &body).map(|_| ());
+        let result = (|| -> Result<(), String> {
+            if settle_first {
+                crate::transport::send_json(
+                    &host,
+                    port,
+                    "POST",
+                    &format!("/api/session/{session}/interrupt"),
+                    &serde_json::json!({}),
+                )?;
+                crate::transport::send_json(
+                    &host,
+                    port,
+                    "POST",
+                    &format!("/api/experimental/session/{session}/wait"),
+                    &serde_json::json!({}),
+                )?;
+            }
+            crate::transport::send_json(&host, port, method, &path, &body).map(|_| ())
+        })();
         let _ = tx.send((session, attempt, result));
     });
     #[cfg(target_arch = "wasm32")]
     {
         let _ = (&host, port);
         wasm_bindgen_futures::spawn_local(async move {
-            let result = crate::transport::fetch_send(method, &path, Some(&body))
-                .await
-                .map(|_| ());
+            let result = async {
+                if settle_first {
+                    crate::transport::fetch_send(
+                        "POST",
+                        &format!("/api/session/{session}/interrupt"),
+                        Some(&serde_json::json!({})),
+                    )
+                    .await?;
+                    crate::transport::fetch_send(
+                        "POST",
+                        &format!("/api/experimental/session/{session}/wait"),
+                        Some(&serde_json::json!({})),
+                    )
+                    .await?;
+                }
+                crate::transport::fetch_send(method, &path, Some(&body))
+                    .await
+                    .map(|_| ())
+            }
+            .await;
             let _ = tx.send((session, attempt, result));
         });
     }
@@ -1734,8 +1774,15 @@ impl RuneTranscriptState {
     }
 
     /// Fire a server-backed revert stage (`POST /revert/stage`, gap 11);
-    /// the settlement lands via `rewind_http_rx` into the machine on poll.
-    pub fn stage_revert_http(&mut self, session: String, attempt: u32, message: String) {
+    /// `settle` runs interrupt + wait first (upstream `revert_to`). The
+    /// settlement lands via `rewind_http_rx` into the machine on poll.
+    pub fn stage_revert_http(
+        &mut self,
+        session: String,
+        attempt: u32,
+        message: String,
+        settle: bool,
+    ) {
         if session != self.chat_id {
             self.rewind_settle_pending.push((session, attempt, Ok(())));
             return;
@@ -1750,6 +1797,7 @@ impl RuneTranscriptState {
             "POST",
             format!("/api/session/{session}/revert/stage"),
             serde_json::json!({ "messageID": message }),
+            settle,
         );
     }
 
@@ -1769,6 +1817,7 @@ impl RuneTranscriptState {
             "DELETE",
             format!("/api/session/{session}/revert"),
             serde_json::json!({}),
+            false,
         );
     }
 
@@ -1788,6 +1837,7 @@ impl RuneTranscriptState {
             "POST",
             format!("/api/session/{session}/revert/commit"),
             serde_json::json!({}),
+            false,
         );
     }
 
@@ -2453,9 +2503,11 @@ impl opencode_feature_history::RewindHost for RuneTranscriptState {
         };
         match &**write {
             opencode_kit::client::Write::RevertStage {
-                session, message, ..
+                session,
+                message,
+                settle,
             } => {
-                self.stage_revert_http(session.clone(), ticket.attempt, message.clone());
+                self.stage_revert_http(session.clone(), ticket.attempt, message.clone(), *settle);
                 true
             }
             opencode_kit::client::Write::RevertClear(session) => {
@@ -2595,7 +2647,9 @@ impl opencode_feature_history::RewindHost for ShellState {
         };
         match &**write {
             opencode_kit::client::Write::RevertStage {
-                session, message, ..
+                session,
+                message,
+                settle,
             } => {
                 let tx = rewind_sender(&mut self.rewind_http_tx, &mut self.rewind_http_rx);
                 match self.shell_thread_mut(session) {
@@ -2609,6 +2663,7 @@ impl opencode_feature_history::RewindHost for ShellState {
                             "POST",
                             format!("/api/session/{session}/revert/stage"),
                             serde_json::json!({ "messageID": message }),
+                            *settle,
                         );
                         true
                     }
@@ -2635,6 +2690,7 @@ impl opencode_feature_history::RewindHost for ShellState {
                             "DELETE",
                             format!("/api/session/{session}/revert"),
                             serde_json::json!({}),
+                            false,
                         );
                         true
                     }
@@ -2661,6 +2717,7 @@ impl opencode_feature_history::RewindHost for ShellState {
                             "POST",
                             format!("/api/session/{session}/revert/commit"),
                             serde_json::json!({}),
+                            false,
                         );
                         true
                     }
@@ -2798,7 +2855,9 @@ impl opencode_feature_history::RewindHost for CanvasState {
         };
         match &**write {
             opencode_kit::client::Write::RevertStage {
-                session, message, ..
+                session,
+                message,
+                settle,
             } => {
                 let tx = rewind_sender(&mut self.rewind_http_tx, &mut self.rewind_http_rx);
                 match thread_mut_by_chat_id(&mut self.sessions.threads, session) {
@@ -2812,6 +2871,7 @@ impl opencode_feature_history::RewindHost for CanvasState {
                             "POST",
                             format!("/api/session/{session}/revert/stage"),
                             serde_json::json!({ "messageID": message }),
+                            *settle,
                         );
                         true
                     }
@@ -2838,6 +2898,7 @@ impl opencode_feature_history::RewindHost for CanvasState {
                             "DELETE",
                             format!("/api/session/{session}/revert"),
                             serde_json::json!({}),
+                            false,
                         );
                         true
                     }
@@ -2864,6 +2925,7 @@ impl opencode_feature_history::RewindHost for CanvasState {
                             "POST",
                             format!("/api/session/{session}/revert/commit"),
                             serde_json::json!({}),
+                            false,
                         );
                         true
                     }

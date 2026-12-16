@@ -9976,6 +9976,63 @@ mod tests {
     }
 
     #[test]
+    fn rewind_stage_settles_active_run_before_staging() {
+        let server = MockServer::start(|_method, path, _body| {
+            if path.contains("/revert/stage") {
+                (
+                    200,
+                    r#"{"data":{"messageID":"u2","snapshot":"snap","files":[]}}"#.to_string(),
+                )
+            } else {
+                (200, "{}".to_string())
+            }
+        });
+        // Rewind (settle: true) mirrors upstream `revert_to`: interrupt the
+        // active run, wait for it to settle, then stage.
+        let mut s = staged_state();
+        s.api_host = "127.0.0.1".to_string();
+        s.api_port = server.port;
+        let mut tx = rune::Tx::default();
+        s.stage_revert_http("chat-x".to_string(), 1, "u2".to_string(), true);
+        drain_until_settled(&mut s, &mut tx);
+        let requests = server.requests();
+        let at = |needle: &str| {
+            requests
+                .iter()
+                .position(|line| line.starts_with(needle))
+                .unwrap_or_else(|| panic!("missing {needle}: {requests:?}"))
+        };
+        let interrupt = at("POST /api/session/chat-x/interrupt");
+        let wait = at("POST /api/experimental/session/chat-x/wait");
+        let stage = at("POST /api/session/chat-x/revert/stage");
+        assert!(
+            interrupt < wait && wait < stage,
+            "settle sequence order: {requests:?}"
+        );
+
+        // Undo (settle: false) stages directly without interrupting.
+        let direct = MockServer::start(|_method, _path, _body| (200, "{}".to_string()));
+        let mut s = staged_state();
+        s.api_host = "127.0.0.1".to_string();
+        s.api_port = direct.port;
+        s.stage_revert_http("chat-x".to_string(), 2, "u1".to_string(), false);
+        drain_until_settled(&mut s, &mut tx);
+        let requests = direct.requests();
+        assert!(
+            requests
+                .iter()
+                .any(|line| line.starts_with("POST /api/session/chat-x/revert/stage")),
+            "direct stage sent: {requests:?}"
+        );
+        assert!(
+            !requests
+                .iter()
+                .any(|line| line.contains("/interrupt") || line.contains("/wait")),
+            "undo stages without settling: {requests:?}"
+        );
+    }
+
+    #[test]
     fn artifact_panel_renders_counts_and_expands() {
         let mut s = RuneTranscriptState::screenshot();
         s.rows = vec![artifact_row("a1", "run-7")];

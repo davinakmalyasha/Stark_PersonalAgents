@@ -896,19 +896,366 @@ fn voice_engine(protocol: &str) -> Option<(&'static str, &'static [&'static str]
     }
 }
 
-/// Voice model offers from provider config (upstream
-/// `Voice.models`): custom realtime models configured via model
-/// `settings.realtime` whose protocol names a known engine.
-/// Transports default to the engine's and intersect with any
-/// configured list (empty result drops the model); availability
-/// needs an endpoint (engine provider match or settings.baseURL)
-/// and a credential (auth none, settings.apiKey, or provider key).
-/// Stark has no builtin realtime engines, so the list is exactly
-/// the configured customs, available ones first.
-fn voice_models(state: &ServerState) -> Vec<Value> {
+/// One models.dev voice entry (upstream `VoiceModel`): a realtime
+/// model that answers in speech and calls tools.
+#[derive(Clone, Debug, Default)]
+struct VoiceCatalog {
+    voices: std::collections::HashMap<String, Vec<VoiceCatalogEntry>>,
+    /// Provider-level base URLs (`api` field) from the catalog,
+    /// used as the hosted-access endpoint fallback.
+    provider_api: std::collections::HashMap<String, String>,
+}
+
+impl VoiceCatalog {
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.voices.is_empty()
+    }
+}
+
+#[derive(Clone, Debug)]
+struct VoiceCatalogEntry {
+    id: String,
+    name: String,
+    api: String,
+    release_date: String,
+}
+
+fn parse_voice_catalog(text: &str) -> VoiceCatalog {
+    let mut catalog = VoiceCatalog::default();
+    let Ok(root) = serde_json::from_str::<Value>(text) else {
+        return catalog;
+    };
+    let Some(providers) = root.as_object() else {
+        return catalog;
+    };
+    for (provider_id, provider) in providers {
+        let Some(models) = provider.get("models").and_then(Value::as_object) else {
+            continue;
+        };
+        let mut voices = Vec::new();
+        for (model_key, model) in models {
+            if model.get("type").and_then(Value::as_str) != Some("realtime") {
+                continue;
+            }
+            if model.get("status").and_then(Value::as_str) == Some("deprecated") {
+                continue;
+            }
+            let speaks = model
+                .get("modalities")
+                .and_then(|modalities| modalities.get("output"))
+                .and_then(Value::as_array)
+                .is_some_and(|outputs| {
+                    outputs
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .any(|output| output.starts_with("audio"))
+                });
+            let tools = model
+                .get("capabilities")
+                .and_then(|capabilities| capabilities.get("tools"))
+                .and_then(|tools| tools.get("supported"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !speaks || !tools {
+                continue;
+            }
+            let api = match model.get("api") {
+                Some(Value::Object(api)) => api.keys().next().cloned(),
+                Some(Value::String(api)) => Some(api.clone()),
+                _ => None,
+            };
+            let Some(api) = api else {
+                continue;
+            };
+            let id = model
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or(model_key)
+                .to_string();
+            let name = model
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or(id.as_str())
+                .to_string();
+            voices.push(VoiceCatalogEntry {
+                id,
+                name,
+                api,
+                release_date: model
+                    .get("release_date")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+            });
+        }
+        if let Some(api) = provider
+            .get("api")
+            .and_then(Value::as_str)
+            .filter(|api| !api.is_empty())
+        {
+            catalog
+                .provider_api
+                .insert(provider_id.clone(), api.to_string());
+        }
+        if !voices.is_empty() {
+            catalog.voices.insert(provider_id.clone(), voices);
+        }
+    }
+    catalog
+}
+
+fn models_dev_source() -> String {
+    match std::env::var("STARK_MODELS_DEV_URL") {
+        Ok(source) if !source.trim().is_empty() => source.trim().trim_end_matches('/').to_string(),
+        _ => "https://models.opencode.ai".to_string(),
+    }
+}
+
+const VOICE_CATALOG_TTL_MS: i64 = 5 * 60 * 1000;
+const VOICE_CATALOG_PATH: &str = "/experimental/v2.0/api.json?type=chat,decision,image,video,realtime,embedding,transcription,speech&include=openai-codex,openai-chatgpt";
+const VOICE_CATALOG_DEFAULT_SOURCE: &str = "https://models.opencode.ai";
+
+const VOICE_CATALOG_VERSION: &str = "stark-catalog-v1";
+
+fn catalog_cache_files(
+    cache_dir: &std::path::Path,
+    source: &str,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    if source == VOICE_CATALOG_DEFAULT_SOURCE {
+        (
+            cache_dir.join("catalog.json"),
+            cache_dir.join("catalog.meta.json"),
+        )
+    } else {
+        let digest = stark_store::blob_hash(source.as_bytes());
+        let suffix = &digest[..12];
+        (
+            cache_dir.join(format!("catalog-{suffix}.json")),
+            cache_dir.join(format!("catalog-{suffix}.meta.json")),
+        )
+    }
+}
+
+/// A fetched body is cache-worthy only when it decodes to a JSON
+/// object holding at least one provider object (upstream rejects
+/// non-object/empty catalogs and keeps the previous cache).
+fn catalog_body_plausible(text: &str) -> bool {
+    serde_json::from_str::<Value>(text).is_ok_and(|value| {
+        value
+            .as_object()
+            .is_some_and(|root| root.values().any(|entry| entry.is_object()))
+    })
+}
+
+/// Loads the models.dev voice catalog with upstream's 5-minute
+/// file cache semantics (etag revalidation, stale-on-error). The
+/// upstream service also refreshes in the background and serves
+/// stale while refreshing; Stark refreshes synchronously on
+/// expiry and falls back to the stale body on fetch failure.
+async fn load_voice_catalog(harness: &std::path::Path) -> VoiceCatalog {
+    let cache_dir = harness
+        .join(".deep_agents")
+        .join("cache")
+        .join("models-dev");
+    let (body_path, meta_path) = catalog_cache_files(&cache_dir, &models_dev_source());
+    let read_cache =
+        |body_path: &std::path::Path| -> Option<String> { std::fs::read_to_string(body_path).ok() };
+    let meta: Option<Value> = std::fs::read_to_string(&meta_path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .filter(|meta: &Value| {
+            meta.get("version").and_then(Value::as_str) == Some(VOICE_CATALOG_VERSION)
+        });
+    let fresh = meta
+        .as_ref()
+        .and_then(|meta| meta.get("updatedAt"))
+        .and_then(Value::as_i64)
+        .is_some_and(|updated_at| {
+            chrono::Utc::now().timestamp_millis() - updated_at < VOICE_CATALOG_TTL_MS
+        })
+        && body_path.is_file();
+    if fresh && let Some(text) = read_cache(&body_path) {
+        return parse_voice_catalog(&text);
+    }
+    // Etag is only sent when a digest backs an existing body
+    // (upstream); a meta without a body must refetch unconditionally.
+    let etag = if body_path.is_file()
+        && meta
+            .as_ref()
+            .and_then(|meta| meta.get("digest"))
+            .and_then(Value::as_str)
+            .is_some_and(|digest| !digest.is_empty())
+    {
+        meta.as_ref()
+            .and_then(|meta| meta.get("etag"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    } else {
+        None
+    };
+    if body_path.is_file() {
+        // Stale body present: serve it now, refresh in the
+        // background (single-flight, throttled while failing;
+        // upstream ModelsDev serves stale while refreshing and
+        // only a cold cache awaits the fetch).
+        static LAST_REFRESH: std::sync::Mutex<Option<std::time::Instant>> =
+            std::sync::Mutex::new(None);
+        let should_spawn = {
+            let mut last = LAST_REFRESH
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let due = last.is_none_or(|at| at.elapsed() > std::time::Duration::from_secs(60));
+            if due {
+                *last = Some(std::time::Instant::now());
+            }
+            due
+        };
+        if should_spawn {
+            let dir = cache_dir.clone();
+            let body = body_path.clone();
+            let meta_file = meta_path.clone();
+            let etag = etag.clone();
+            tokio::spawn(async move {
+                let _ = refresh_catalog_cache(&dir, &body, &meta_file, etag.as_deref()).await;
+            });
+        }
+        return read_cache(&body_path)
+            .map(|text| parse_voice_catalog(&text))
+            .unwrap_or_default();
+    }
+    match refresh_catalog_cache(&cache_dir, &body_path, &meta_path, etag.as_deref()).await {
+        Ok(Some(text)) => parse_voice_catalog(&text),
+        Ok(None) => read_cache(&body_path)
+            .map(|text| parse_voice_catalog(&text))
+            .unwrap_or_default(),
+        Err(_) => read_cache(&body_path)
+            .map(|text| parse_voice_catalog(&text))
+            .unwrap_or_default(),
+    }
+}
+
+async fn refresh_catalog_cache(
+    cache_dir: &std::path::Path,
+    body_path: &std::path::Path,
+    meta_path: &std::path::Path,
+    etag: Option<&str>,
+) -> Result<Option<String>, String> {
+    // Single-flight: concurrent refreshers serialize (upstream
+    // Semaphore(1) around refresh).
+    static REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = REFRESH_LOCK.lock().await;
+    match fetch_voice_catalog(etag).await? {
+        Some((text, new_etag)) => {
+            if !catalog_body_plausible(&text) {
+                return Err("implausible catalog body".to_string());
+            }
+            let _ = std::fs::create_dir_all(cache_dir);
+            let _ = std::fs::write(body_path, &text);
+            let _ = std::fs::write(
+                meta_path,
+                json!({
+                    "updatedAt": chrono::Utc::now().timestamp_millis(),
+                    "etag": new_etag,
+                    "digest": stark_store::blob_hash(text.as_bytes()),
+                    "version": VOICE_CATALOG_VERSION,
+                })
+                .to_string(),
+            );
+            Ok(Some(text))
+        }
+        None => {
+            // 304: refresh the timestamp only (digest/version kept).
+            let _ = std::fs::create_dir_all(cache_dir);
+            let previous: Option<Value> = std::fs::read_to_string(meta_path)
+                .ok()
+                .and_then(|text| serde_json::from_str(&text).ok());
+            let _ = std::fs::write(
+                meta_path,
+                json!({
+                    "updatedAt": chrono::Utc::now().timestamp_millis(),
+                    "etag": etag,
+                    "digest": previous
+                        .as_ref()
+                        .and_then(|meta| meta.get("digest"))
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                    "version": VOICE_CATALOG_VERSION,
+                })
+                .to_string(),
+            );
+            Ok(None)
+        }
+    }
+}
+
+async fn fetch_voice_catalog(
+    etag: Option<&str>,
+) -> Result<Option<(String, Option<String>)>, String> {
+    let source = models_dev_source();
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|error| error.to_string())?;
+    let fetch_path =
+        |client: reqwest::Client, source: String, path: String, etag: Option<String>| async move {
+            let mut request = client
+                .get(format!("{source}{path}"))
+                .header("User-Agent", format!("stark/{}", env!("CARGO_PKG_VERSION")));
+            if let Some(etag) = etag {
+                request = request.header("If-None-Match", etag);
+            }
+            let response = request.send().await.map_err(|error| error.to_string())?;
+            let status = response.status();
+            if status.as_u16() == 304 {
+                return Ok::<Option<(String, Option<String>)>, String>(None);
+            }
+            if !status.is_success() {
+                return Err(format!("HTTP {status}"));
+            }
+            let new_etag = response
+                .headers()
+                .get("etag")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
+            let text = response.text().await.map_err(|error| error.to_string())?;
+            Ok(Some((text, new_etag)))
+        };
+    let result = fetch_path(
+        client.clone(),
+        source.clone(),
+        VOICE_CATALOG_PATH.to_string(),
+        etag.map(str::to_string),
+    )
+    .await;
+    match result {
+        Err(_) if source != VOICE_CATALOG_DEFAULT_SOURCE => {
+            // Custom mirrors may only serve the v1 catalog (404).
+            fetch_path(client, source, "/api.json".to_string(), None).await
+        }
+        other => other,
+    }
+}
+
+struct CustomVoiceOffer {
+    provider_id: String,
+    model_key: String,
+    spec_id: String,
+    display_name: String,
+    protocol: String,
+    transports: Vec<String>,
+    has_direct: bool,
+    available_as_custom: bool,
+}
+
+/// Custom realtime models configured via model `settings.realtime`
+/// whose protocol names a known engine (upstream's custom section
+/// inputs). Transports intersect with the engine's; entries with
+/// an empty intersection stay for builtin matching (offered
+/// unavailable there) but drop from the custom section.
+fn collect_custom_voice_offers(state: &ServerState) -> Vec<CustomVoiceOffer> {
     let file = state.config.providers();
-    let mut available_custom: Vec<Value> = Vec::new();
-    let mut unavailable_custom: Vec<Value> = Vec::new();
+    let mut offers = Vec::new();
     for (provider_id, provider) in &file.providers {
         for (model_key, spec) in &provider.models {
             let Some(settings) = spec.settings.as_ref() else {
@@ -949,37 +1296,177 @@ fn voice_models(state: &ServerState) -> Vec<Value> {
                     .filter(|kind| engine_transports.contains(&kind.as_str()))
                     .collect()
             };
-            if transports.is_empty() {
-                continue;
-            }
+            let auth_none = realtime.get("auth").and_then(Value::as_str) == Some("none");
+            let has_direct = auth_none
+                || settings
+                    .get("apiKey")
+                    .and_then(Value::as_str)
+                    .is_some_and(|key| !key.is_empty());
             let has_endpoint = provider_id == engine_provider
                 || settings
                     .get("baseURL")
                     .and_then(Value::as_str)
                     .is_some_and(|url| !url.is_empty())
                 || !provider.base_url.trim().is_empty();
-            let has_credential = realtime.get("auth").and_then(Value::as_str) == Some("none")
-                || settings
-                    .get("apiKey")
-                    .and_then(Value::as_str)
-                    .is_some_and(|key| !key.is_empty())
-                || !state.config.resolve_key(provider_id).is_empty();
-            let available = has_endpoint && has_credential;
-            let info = json!({
-                "model": format!("{provider_id}/{model_key}"),
-                "name": if spec.label.is_empty() { model_key.as_str() } else { spec.label.as_str() },
-                "engine": protocol,
-                "provider": provider_id,
-                "transports": transports,
-                "available": available,
+            let has_credential = has_direct || !state.config.resolve_key(provider_id).is_empty();
+            offers.push(CustomVoiceOffer {
+                provider_id: provider_id.clone(),
+                model_key: model_key.clone(),
+                spec_id: if spec.id.is_empty() {
+                    model_key.clone()
+                } else {
+                    spec.id.clone()
+                },
+                display_name: if spec.label.is_empty() {
+                    model_key.clone()
+                } else {
+                    spec.label.clone()
+                },
+                protocol: protocol.to_string(),
+                transports,
+                has_direct,
+                available_as_custom: has_endpoint && has_credential,
             });
-            if available {
-                available_custom.push(info);
-            } else {
-                unavailable_custom.push(info);
+        }
+    }
+    offers
+}
+
+fn voice_engine_api(protocol: &str) -> &'static str {
+    match protocol {
+        "openai-live" => "live",
+        "openai-realtime" => "realtime",
+        "xai-realtime" => "realtime",
+        "gemini-live" => "bidi-generate-content",
+        _ => "",
+    }
+}
+
+const VOICE_ENGINE_PROTOCOLS: &[&str] = &[
+    "openai-live",
+    "openai-realtime",
+    "xai-realtime",
+    "gemini-live",
+];
+
+/// Voice model offers (upstream `Voice.models` / `offered()`):
+/// available customs first, then builtin engine offers, then
+/// unavailable customs. The matched pool is catalog voices (each
+/// optionally backed by a configured custom spec): with a
+/// credential or any direct-access matched custom, every voice
+/// lists (matched customs available via direct access, catalog
+/// pool entries available only via the connection); with neither,
+/// voices list unavailable newest-first. Hosted GPT-Live
+/// matched customs beyond the provider switch are catalog-derived
+/// models Stark does not have, so hosted offers reduce to
+/// opencode-provider voices/customs.
+async fn voice_models(state: &ServerState) -> Vec<Value> {
+    let catalog = load_voice_catalog(&state.harness_root).await;
+    let customs = collect_custom_voice_offers(state);
+    let mut used: std::collections::HashSet<(String, String)> = Default::default();
+    let mut builtin_offers: Vec<Value> = Vec::new();
+    for protocol in VOICE_ENGINE_PROTOCOLS {
+        let Some((engine_provider, engine_transports)) = voice_engine(protocol) else {
+            continue;
+        };
+        let api = voice_engine_api(protocol);
+        let mut provider = engine_provider.to_string();
+        let mut found = !state.config.resolve_key(engine_provider).is_empty();
+        if !found && *protocol == "openai-live" && !state.config.resolve_key("opencode").is_empty()
+        {
+            provider = "opencode".to_string();
+            found = true;
+        }
+        let voices: Vec<&VoiceCatalogEntry> = catalog
+            .voices
+            .get(&provider)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter(|entry| entry.api == api)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        // Matched pool: every catalog voice (newest first, upstream
+        // available-list order), backed by its configured custom
+        // spec when one exists by canonical id.
+        let mut pool: Vec<(&VoiceCatalogEntry, Option<&CustomVoiceOffer>)> = voices
+            .iter()
+            .map(|voice| {
+                let custom = customs.iter().find(|custom| {
+                    custom.provider_id == provider
+                        && custom.spec_id == voice.id
+                        && !used.contains(&(custom.provider_id.clone(), custom.model_key.clone()))
+                });
+                (*voice, custom)
+            })
+            .collect();
+        pool.sort_by(|a, b| b.0.release_date.cmp(&a.0.release_date));
+        let configured = pool
+            .iter()
+            .any(|(_, custom)| custom.is_some_and(|custom| custom.has_direct));
+        if !found && !configured {
+            for (voice, _) in &pool {
+                builtin_offers.push(json!({
+                    "model": voice.id,
+                    "name": voice.name,
+                    "engine": protocol,
+                    "provider": provider,
+                    "transports": engine_transports,
+                    "available": false,
+                }));
+            }
+        } else {
+            for (voice, custom) in pool {
+                match custom {
+                    Some(custom) => {
+                        used.insert((custom.provider_id.clone(), custom.model_key.clone()));
+                        let available =
+                            !custom.transports.is_empty() && (found || custom.has_direct);
+                        builtin_offers.push(json!({
+                            "model": custom.model_key,
+                            "name": custom.display_name,
+                            "engine": protocol,
+                            "provider": provider,
+                            "transports": custom.transports,
+                            "available": available,
+                        }));
+                    }
+                    None => {
+                        builtin_offers.push(json!({
+                            "model": voice.id,
+                            "name": voice.name,
+                            "engine": protocol,
+                            "provider": provider,
+                            "transports": engine_transports,
+                            "available": found,
+                        }));
+                    }
+                }
             }
         }
     }
+    let mut available_custom: Vec<Value> = Vec::new();
+    let mut unavailable_custom: Vec<Value> = Vec::new();
+    for custom in customs.iter().filter(|custom| {
+        !used.contains(&(custom.provider_id.clone(), custom.model_key.clone()))
+            && !custom.transports.is_empty()
+    }) {
+        let info = json!({
+            "model": format!("{}/{}", custom.provider_id, custom.model_key),
+            "name": custom.display_name,
+            "engine": custom.protocol,
+            "provider": custom.provider_id,
+            "transports": custom.transports,
+            "available": custom.available_as_custom,
+        });
+        if custom.available_as_custom {
+            available_custom.push(info);
+        } else {
+            unavailable_custom.push(info);
+        }
+    }
+    available_custom.extend(builtin_offers);
     available_custom.extend(unavailable_custom);
     available_custom
 }
@@ -1524,7 +2011,7 @@ pub(crate) async fn voice_models_handler(
     if let Err(response) = plugin_location(&state, &query) {
         return *response;
     }
-    let models = voice_models(&state);
+    let models = voice_models(&state).await;
     let default = models
         .iter()
         .find(|model| model["available"] == true)
@@ -1576,7 +2063,7 @@ pub(crate) async fn voice_session_handler(
     if let Err(response) = plugin_location(&state, &query) {
         return *response;
     }
-    let models = voice_models(&state);
+    let models = voice_models(&state).await;
     let Some(offer) = models.iter().find(|item| item["model"] == model) else {
         let listed = models
             .iter()
@@ -1612,7 +2099,8 @@ pub(crate) async fn voice_session_handler(
     let provider = offer["provider"].as_str().unwrap_or_default().to_string();
     let engine = offer["engine"].as_str().unwrap_or_default().to_string();
     let (engine_provider, _) = voice_engine(&engine).unwrap_or_default();
-    let Some((settings, upstream_model, realtime)) = voice_offer_details(&state, &provider, model)
+    let Some((settings, upstream_model, realtime, is_custom)) =
+        voice_offer_details(&state, &provider, model)
     else {
         return service_unavailable(
             format!("Voice model {model} is no longer configured"),
@@ -1625,9 +2113,11 @@ pub(crate) async fn voice_session_handler(
         .filter(|auth| matches!(*auth, "ephemeral" | "none" | "direct"))
         .unwrap_or("ephemeral")
         .to_string();
-    let configured_base =
-        voice_setting_str(&settings, "baseURL").or_else(|| provider_base_url(&state, &provider));
-    if provider != engine_provider && configured_base.is_none() {
+    let catalog = load_voice_catalog(&state.harness_root).await;
+    let configured_base = voice_setting_str(&settings, "baseURL")
+        .or_else(|| provider_base_url(&state, &provider))
+        .or_else(|| catalog.provider_api.get(&provider).cloned());
+    if is_custom && provider != engine_provider && configured_base.is_none() {
         return service_unavailable(
             format!("Voice model {model} requires settings.baseURL on provider {provider}."),
             &provider,
@@ -1643,13 +2133,38 @@ pub(crate) async fn voice_session_handler(
             .then_some(resolved)
             .or_else(|| voice_setting_str(&settings, "apiKey"))
     };
-    if auth != "none" && api_key.is_none() {
-        return service_unavailable(
-            format!(
-                "Voice needs an API key on the server for provider {provider} (or realtime.auth: \"none\" for keyless local endpoints)."
+    // Hosted (opencode) builtin access additionally requires a
+    // configured endpoint (upstream sessionAccess returns no
+    // access without one, surfacing as the GPT-Live message).
+    let hosted_without_base = !is_custom && provider == "opencode" && configured_base.is_none();
+    if (auth != "none" && api_key.is_none()) || hosted_without_base {
+        if is_custom {
+            return service_unavailable(
+                format!(
+                    "Voice needs an API key on the server for provider {provider} (or realtime.auth: \"none\" for keyless local endpoints)."
+                ),
+                &provider,
+            );
+        }
+        let (message, service) = match engine.as_str() {
+            "openai-live" => (
+                "GPT-Live needs an OpenAI API key (a stored key or OPENAI_API_KEY) or an OpenCode Console connection on the server. ChatGPT sign-in can't start voice sessions.",
+                engine_provider,
             ),
-            &provider,
-        );
+            "xai-realtime" => (
+                "Voice needs an xAI API key on the server (a stored key or XAI_API_KEY).",
+                engine_provider,
+            ),
+            "gemini-live" => (
+                "Voice needs a Google API key on the server (a stored key, GEMINI_API_KEY, GOOGLE_GENERATIVE_AI_API_KEY, or GOOGLE_API_KEY).",
+                engine_provider,
+            ),
+            _ => (
+                "Voice needs an OpenAI API key on the server (a stored key or OPENAI_API_KEY). ChatGPT sign-in can't start voice sessions.",
+                engine_provider,
+            ),
+        };
+        return service_unavailable(message.to_string(), service);
     }
     let headers = spec_headers(&state, &provider, model)
         .or_else(|| settings.get("headers").cloned())
@@ -1754,25 +2269,42 @@ fn voice_offer_details(
     state: &ServerState,
     provider_id: &str,
     offered_model: &str,
-) -> Option<(Value, String, Value)> {
+) -> Option<(Value, String, Value, bool)> {
     let model_key = offered_model
         .split_once('/')
         .map(|(_, rest)| rest)
         .unwrap_or(offered_model);
     let file = state.config.providers();
-    let provider = file.providers.get(provider_id)?;
-    let spec = provider.models.get(model_key)?;
-    let settings = spec.settings.clone().unwrap_or_else(|| json!({}));
-    let realtime = settings
-        .get("realtime")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    let upstream_model = if spec.id.is_empty() {
-        model_key.to_string()
-    } else {
-        spec.id.clone()
-    };
-    Some((settings, upstream_model, realtime))
+    let spec = file.providers.get(provider_id).and_then(|provider| {
+        provider
+            .models
+            .get(model_key)
+            .or_else(|| provider.models.values().find(|spec| spec.id == model_key))
+    });
+    match spec {
+        Some(spec) => {
+            let settings = spec.settings.clone().unwrap_or_else(|| json!({}));
+            let realtime = settings
+                .get("realtime")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let upstream_model = if spec.id.is_empty() {
+                model_key.to_string()
+            } else {
+                spec.id.clone()
+            };
+            // Upstream matched offers are not "custom": only the
+            // provider/model-key customs-section form triggers the
+            // settings.baseURL requirement.
+            let is_custom_form = offered_model
+                .split_once('/')
+                .is_some_and(|(prefix, _)| prefix == provider_id);
+            Some((settings, upstream_model, realtime, is_custom_form))
+        }
+        // Builtin catalog offer (no configured spec): no settings,
+        // ephemeral auth, engine defaults apply downstream.
+        None => Some((json!({}), model_key.to_string(), json!({}), false)),
+    }
 }
 
 /// Upstream `Realtime.connect` (`packages/ai/src/experimental/
@@ -2400,5 +2932,55 @@ pub(crate) async fn session_permission_reply_handler(
         )
             .into_response(),
         Err(error) => bad_request(format!("{error:?}")).into_response(),
+    }
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::*;
+
+    const CATALOG: &str = include_str!("catalog-fixture.json");
+
+    #[test]
+    fn parses_only_speaking_realtime_voices() {
+        let catalog = parse_voice_catalog(CATALOG);
+        let openai = catalog.voices.get("openai").unwrap();
+        assert_eq!(openai.len(), 1, "{openai:?}");
+        assert_eq!(openai[0].id, "gpt-realtime");
+        assert_eq!(openai[0].api, "realtime");
+        assert_eq!(openai[0].release_date, "2025-01-01");
+        let google = catalog.voices.get("google").unwrap();
+        assert_eq!(google[0].api, "bidi-generate-content");
+        assert!(parse_voice_catalog("not json").is_empty());
+    }
+
+    #[tokio::test]
+    async fn fresh_cache_skips_fetch() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir
+            .path()
+            .join(".deep_agents")
+            .join("cache")
+            .join("models-dev");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let (body_path, meta_path) = catalog_cache_files(&cache_dir, "http://127.0.0.1:1");
+        std::fs::write(&body_path, CATALOG).unwrap();
+        std::fs::write(
+            &meta_path,
+            json!({
+                "updatedAt": chrono::Utc::now().timestamp_millis(),
+                "version": VOICE_CATALOG_VERSION,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let previous = std::env::var("STARK_MODELS_DEV_URL").ok();
+        unsafe { std::env::set_var("STARK_MODELS_DEV_URL", "http://127.0.0.1:1") };
+        let catalog = load_voice_catalog(dir.path()).await;
+        match previous {
+            Some(value) => unsafe { std::env::set_var("STARK_MODELS_DEV_URL", value) },
+            None => unsafe { std::env::remove_var("STARK_MODELS_DEV_URL") },
+        }
+        assert_eq!(catalog.voices.get("openai").map(Vec::len), Some(1));
     }
 }

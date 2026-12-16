@@ -23291,6 +23291,19 @@ mod tests {
     async fn voice_models_and_session_routes() {
         let dir = tempfile::tempdir().unwrap();
         let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
+        // Seed a fresh empty voice catalog so no network fetch occurs.
+        let catalog_dir = dir
+            .path()
+            .join(".deep_agents")
+            .join("cache")
+            .join("models-dev");
+        std::fs::create_dir_all(&catalog_dir).unwrap();
+        std::fs::write(catalog_dir.join("catalog.json"), "{}").unwrap();
+        std::fs::write(
+            catalog_dir.join("catalog.meta.json"),
+            json!({"updatedAt": chrono::Utc::now().timestamp_millis(), "version": "stark-catalog-v1"}).to_string(),
+        )
+        .unwrap();
 
         // No realtime models configured: empty list, no default.
         let listed =
@@ -24115,7 +24128,109 @@ mod tests {
             serde_json::to_string_pretty(&config).unwrap(),
         )
         .unwrap();
+        // Seed a fresh empty voice catalog cache so other voice
+        // tests never fetch the network (catalog-specific tests
+        // overwrite these files).
+        let catalog_dir = dir.join(".deep_agents").join("cache").join("models-dev");
+        std::fs::create_dir_all(&catalog_dir).unwrap();
+        std::fs::write(catalog_dir.join("catalog.json"), "{}").unwrap();
+        std::fs::write(
+            catalog_dir.join("catalog.meta.json"),
+            json!({"updatedAt": chrono::Utc::now().timestamp_millis(), "version": "stark-catalog-v1"}).to_string(),
+        )
+        .unwrap();
         state
+    }
+
+    #[tokio::test]
+    async fn voice_models_include_catalog_voices() {
+        let (mock, _captured, handle) = spawn_mock_upstream(vec![(
+            200,
+            "{\"value\":\"tok-cat\",\"expires_at\":1700000002}".to_string(),
+        )])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = voice_test_state(dir.path(), &mock).await;
+        // Seed a fresh models.dev cache: two OpenAI realtime voices
+        // (one matched by the configured custom below, one not) and
+        // one xAI voice with no configured provider.
+        let cache_dir = dir
+            .path()
+            .join(".deep_agents")
+            .join("cache")
+            .join("models-dev");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let catalog = json!({
+            "openai": {"id": "openai", "name": "OpenAI", "models": {
+                "gpt-realtime": {"id": "gpt-realtime", "type": "realtime", "name": "GPT Realtime", "release_date": "2025-01-01", "modalities": {"input": ["audio"], "output": ["audio"]}, "capabilities": {"tools": {"supported": true}}, "api": {"realtime": {}}},
+                "gpt-realtime-mini": {"id": "gpt-realtime-mini", "type": "realtime", "name": "GPT Realtime Mini", "release_date": "2025-06-01", "modalities": {"input": ["audio"], "output": ["audio"]}, "capabilities": {"tools": {"supported": true}}, "api": {"realtime": {}}}
+            }},
+            "xai": {"id": "xai", "name": "xAI", "models": {
+                "voice-xai-1": {"id": "voice-xai-1", "type": "realtime", "name": "Voice XAI", "release_date": "2025-03-01", "modalities": {"input": ["audio"], "output": ["audio"]}, "capabilities": {"tools": {"supported": true}}, "api": {"realtime": {}}}
+            }}
+        });
+        std::fs::write(cache_dir.join("catalog.json"), catalog.to_string()).unwrap();
+        std::fs::write(
+            cache_dir.join("catalog.meta.json"),
+            json!({"updatedAt": chrono::Utc::now().timestamp_millis(), "version": "stark-catalog-v1"}).to_string(),
+        )
+        .unwrap();
+        unsafe { std::env::remove_var("STARK_TEST_OPENAI_VOICE_KEY") };
+
+        let listed =
+            permissions::voice_models_handler(State(state.clone()), Query(Default::default()))
+                .await;
+        assert_eq!(listed.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(listed.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let models = value["data"]["models"].as_array().unwrap().clone();
+        // Matched builtin offer (bare id, available via settings key).
+        let matched = models
+            .iter()
+            .find(|model| model["model"] == "gpt-realtime")
+            .unwrap_or_else(|| panic!("matched offer missing: {models:?}"));
+        assert_eq!(matched["available"], true, "{matched}");
+        assert_eq!(matched["engine"], "openai-realtime");
+        // Unmatched catalog voice lists unavailable alongside the
+        // matched builtin offer (upstream pool semantics: direct
+        // access covers the custom only).
+        let mini = models
+            .iter()
+            .find(|model| model["model"] == "gpt-realtime-mini")
+            .unwrap_or_else(|| panic!("catalog voice missing: {models:?}"));
+        assert_eq!(mini["available"], false, "{mini}");
+        assert_eq!(mini["engine"], "openai-realtime");
+        // The matched custom is not duplicated in provider/key form.
+        assert!(
+            models
+                .iter()
+                .all(|model| model["model"] != "openai/gpt-realtime"),
+            "{models:?}"
+        );
+        // xAI catalog voice lists unavailable (no credential).
+        let xai = models
+            .iter()
+            .find(|model| model["model"] == "voice-xai-1")
+            .unwrap_or_else(|| panic!("xai voice missing: {models:?}"));
+        assert_eq!(xai["available"], false, "{xai}");
+        assert_eq!(xai["engine"], "xai-realtime");
+
+        // Session for the bare matched offer brokers via settings.
+        let response = permissions::voice_session_handler(
+            State(state.clone()),
+            Query(Default::default()),
+            Json(json!({"model": "gpt-realtime", "transport": {"type": "websocket"}})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["data"]["transport"]["token"], "tok-cat", "{value}");
+        handle.abort();
     }
 
     #[tokio::test]

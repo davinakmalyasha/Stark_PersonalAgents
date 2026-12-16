@@ -1,0 +1,18 @@
+{
+  "openai": {
+    "id": "openai", "name": "OpenAI",
+    "models": {
+      "gpt-realtime": {"id": "gpt-realtime", "type": "realtime", "name": "GPT Realtime", "release_date": "2025-01-01", "modalities": {"input": ["audio"], "output": ["audio"]}, "capabilities": {"tools": {"supported": true}}, "api": {"realtime": {}}},
+      "old-voice": {"id": "old-voice", "type": "realtime", "name": "Old", "release_date": "2024-01-01", "status": "deprecated", "modalities": {"input": ["audio"], "output": ["audio"]}, "capabilities": {"tools": {"supported": true}}, "api": {"realtime": {}}},
+      "quiet": {"id": "quiet", "type": "realtime", "name": "Quiet", "release_date": "2025-03-01", "modalities": {"input": ["audio"], "output": ["text"]}, "capabilities": {"tools": {"supported": true}}, "api": {"realtime": {}}},
+      "headless": {"id": "headless", "type": "realtime", "name": "Headless", "release_date": "2025-02-01", "modalities": {"input": ["audio"], "output": ["audio"]}, "capabilities": {"tools": {"supported": false}}, "api": {"realtime": {}}},
+      "gpt-5": {"id": "gpt-5", "type": "chat", "name": "GPT-5", "release_date": "2025-08-01", "modalities": {"input": ["text"], "output": ["text"]}, "capabilities": {"tools": {"supported": true}}, "api": {"openai-responses": {}}}
+    }
+  },
+  "google": {
+    "id": "google", "name": "Google",
+    "models": {
+      "gemini-live-x": {"id": "gemini-live-x", "type": "realtime", "name": "Gemini Live", "release_date": "2025-04-01", "modalities": {"input": ["audio"], "output": ["audio"]}, "capabilities": {"tools": {"supported": true}}, "api": {"bidi-generate-content": {}}}
+    }
+  }
+}

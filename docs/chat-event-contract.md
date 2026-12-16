@@ -1500,9 +1500,17 @@ engine's and intersect with configured lists, availability
 requires an endpoint (engine-provider match or
 `settings.baseURL`) and a credential (`auth: "none"`,
 `settings.apiKey`, or provider key), available ones first with
-`default` set to the first available (upstream also merges
-builtin engine catalogs from models.dev — Stark has none, so
-unconfigured servers list none). `voice.models` resolves
+`default` set to the first available. Builtin engine offers
+merge from the models.dev catalog (fetched from
+`models.opencode.ai` experimental v2 API, 5-minute file cache
+under `.deep_agents/cache/models-dev`, etag revalidation,
+stale-on-error; override via `STARK_MODELS_DEV_URL`): voices
+are catalog realtime models that speak audio and support tools;
+engines with a provider credential or a direct-access matched
+configured model list the matched customs, otherwise the
+catalog voices list unavailable (newest first). Available
+customs (excluding matched) come first, then builtin offers,
+then unavailable customs. `voice.models` resolves
 location first; `voice.session` validates payload, then
 location (tagged `LocationNotFoundError` on bad directories).
 `POST /api/experimental/voice/session` validates payload

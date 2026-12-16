@@ -1282,10 +1282,26 @@ control-channel JSON. Peer links are brokered by the home: on-demand
 interruption, no revoke on lost answer), `peer-allow`/`peer-forward`
 port forwards with id tracking, `peer-revoke`, `peer-close` and
 worker-reported `peer-closed`; hello `links` are reused and links
-ended while a worker was away are closed on reconnect. Divergence:
-the native `@number0/iroh` relay transport is not available in this
-build, so peer links use the existing worker links and join strings
-carry only URL reach (upstream's binding-missing fallback).
+ended while a worker was away are closed on reconnect. Native Iroh
+reach/relay transport (`machine_iroh`, same `iroh` crate the upstream
+`@number0/iroh` binding wraps): the home binds an Iroh endpoint with
+the home Ed25519 seed as its secret key, ALPN `opencode-link/1`, and
+`experimental.machine_relays` relay configuration (unset = n0 public
+relays, `false`/`[]` = direct UDP only, URL list = custom relays).
+The endpoint binds lazily on the first join string, and at start when
+machines already exist; bind failure logs once and falls back to
+URL-only join reach. Each incoming QUIC bi-stream carries 2-byte
+big-endian length-prefixed Noise link frames (64 KiB reads, 60s send
+stall closes the connection with code 1008, 10s connect/stream
+deadlines, 32 concurrent handshakes—released after hello—and a 5s
+`hello-refused` send-stream flush). Join reach keeps explicit URLs
+first and appends `{type:"iroh"}` (plus `relays` for custom relay
+lists); payload reach still requires URL entries. Online machine
+status reports `connection` from live path snapshots
+(`{type:"iroh", route:{path:"direct"|"relayed", rtt}}`, selected
+path else direct before relayed then lowest RTT), and mux-v1 sessions
+opened on relayed Iroh routes use the relayed bulk payload/credit
+budget.
 
 Machine driver + tools (same flag): a process driver tracks
 per-machine processes (`started` pid settling, `failed`

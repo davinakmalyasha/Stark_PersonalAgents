@@ -59,6 +59,7 @@ mod fs_routes;
 mod group_runner;
 mod harness_lock;
 mod inbox_loop;
+mod machine_iroh;
 mod machines;
 mod npm_cache;
 mod pairing;
@@ -852,6 +853,21 @@ async fn main() -> anyhow::Result<()> {
     // session's event bus as `rpc.<id>.<event>`.
     let _goal_rpc = stark_core::plugins::register_goal_rpc(state.store.clone());
     let _browser_runtime = browser_runtime::register(state.clone());
+    // Upstream boots the home Iroh endpoint at start when machines are
+    // enabled and any are already known (lazy otherwise, on first invite).
+    if stark_config::flags::enabled("machines") {
+        let iroh_state = state.clone();
+        tokio::spawn(async move {
+            if iroh_state
+                .store
+                .machine_list()
+                .await
+                .is_ok_and(|records| !records.is_empty())
+            {
+                let _ = machine_iroh::ensure_listener(&iroh_state).await;
+            }
+        });
+    }
     // Console hosted web search provider (registered when the
     // remote config selects it; harmless to always register).
     stark_store::websearch::register_console_provider(state.store.clone());
@@ -21337,6 +21353,279 @@ mod tests {
         let removed =
             push_device_remove_handler(State(state.clone()), Path(device_id.to_string())).await;
         assert_eq!(removed.status(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn machine_join_includes_iroh_reach_and_honors_relay_config() {
+        // Unset machine_relays: public relays, no relays field on reach.
+        let dir = tempfile::tempdir().unwrap();
+        let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
+        assert_eq!(
+            machine_iroh::configured_relays(dir.path()),
+            machine_iroh::MachineRelays::Default
+        );
+        let (endpoint, bound) = machine_iroh::listen_for_test(&state).await.unwrap();
+        let home = stark_core::machine_link::home_identity(dir.path()).unwrap();
+        assert_eq!(endpoint.id().as_bytes(), &home.public_key());
+        assert!(bound.relays.is_none());
+        endpoint.close().await;
+
+        let added = machines::machine_add_handler(
+            State(state.clone()),
+            Json(json!({
+                "name": "iroh-gpu",
+                "reach": [{"type": "url", "url": "https://relay.example:4000"}],
+            })),
+        )
+        .await;
+        assert_eq!(added.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(added.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let reach = value["data"]["reach"].as_array().unwrap();
+        assert_eq!(reach.len(), 2, "{reach:?}");
+        assert_eq!(reach[0]["type"], "url");
+        assert_eq!(reach[0]["url"], "https://relay.example:4000");
+        assert_eq!(reach[1]["type"], "iroh");
+        assert!(reach[1].get("relays").is_none());
+        let join = stark_core::machine_link::decode_join(value["data"]["join"].as_str().unwrap())
+            .expect("join decodes");
+        assert_eq!(join.reach.len(), 2);
+        assert_eq!(join.reach[1]["type"], "iroh");
+
+        // Custom relays: carried on reach and endpoint builder; invalid
+        // relay config surfaces as binding failure (URL-only fallback).
+        let custom_dir = tempfile::tempdir().unwrap();
+        let config_dir = custom_dir.path().join(".deep_agents").join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(
+            config_dir.join("opencode.json"),
+            r#"{"experimental":{"machine_relays":["https://relay.example:4000","https://relay2.example:4000"]}}"#,
+        )
+        .unwrap();
+        let custom_state =
+            group_test_state(custom_dir.path(), "http://127.0.0.1:1".to_string()).await;
+        assert_eq!(
+            machine_iroh::configured_relays(custom_dir.path()),
+            machine_iroh::MachineRelays::Custom(vec![
+                "https://relay.example:4000".to_string(),
+                "https://relay2.example:4000".to_string()
+            ])
+        );
+        let custom_added = machines::machine_add_handler(
+            State(custom_state.clone()),
+            Json(json!({
+                "name": "iroh-custom",
+                "reach": [],
+            })),
+        )
+        .await;
+        assert_eq!(custom_added.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(custom_added.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let reach = value["data"]["reach"].as_array().unwrap();
+        assert_eq!(reach[0]["type"], "iroh");
+        assert_eq!(
+            reach[0]["relays"],
+            json!(["https://relay.example:4000", "https://relay2.example:4000"])
+        );
+
+        // `false` and `[]` disable relays with no reach relays field.
+        let disabled_dir = tempfile::tempdir().unwrap();
+        let config_dir = disabled_dir.path().join(".deep_agents").join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(
+            config_dir.join("opencode.json"),
+            r#"{"experimental":{"machine_relays":false}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            machine_iroh::configured_relays(disabled_dir.path()),
+            machine_iroh::MachineRelays::Disabled
+        );
+        std::fs::write(
+            config_dir.join("opencode.json"),
+            r#"{"experimental":{"machine_relays":[]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            machine_iroh::configured_relays(disabled_dir.path()),
+            machine_iroh::MachineRelays::Disabled
+        );
+    }
+
+    #[tokio::test]
+    async fn iroh_listener_serves_worker_link_and_reports_route() {
+        use stark_core::machine_link as link;
+        use stark_core::machine_noise::{Handshake, KeyPair};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
+        let added = machines::machine_add_handler(
+            State(state.clone()),
+            Json(json!({
+                "name": "iroh-gpu",
+                "reach": [],
+            })),
+        )
+        .await;
+        assert_eq!(added.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(added.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let join = link::decode_join(value["data"]["join"].as_str().unwrap()).unwrap();
+        assert_eq!(join.reach.len(), 1);
+        assert_eq!(join.reach[0]["type"], "iroh");
+
+        let (server_endpoint, _bound) = machine_iroh::listen_for_test(&state).await.unwrap();
+        let client = machine_iroh::offline_client([77u8; 32]).await.unwrap();
+        let connection = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.connect(server_endpoint.addr(), b"opencode-link/1"),
+        )
+        .await
+        .expect("connect deadline")
+        .expect("connect");
+        let (mut send, mut recv) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), connection.open_bi())
+                .await
+                .expect("open deadline")
+                .expect("open bi");
+        let mut pending = Vec::new();
+
+        // Noise XX worker handshake over the framed Iroh carrier.
+        let worker_seed = [8u8; 32];
+        let worker_signing = ed25519_dalek::SigningKey::from_bytes(&worker_seed);
+        let worker_key = worker_signing.verifying_key().to_bytes();
+        let worker_static_public = {
+            let secret = x25519_dalek::StaticSecret::from([9u8; 32]);
+            x25519_dalek::PublicKey::from(&secret).to_bytes()
+        };
+        let worker_static = KeyPair {
+            public: worker_static_public,
+            private: [9u8; 32],
+        };
+        let mut noise = Handshake::new(true, b"opencode-link-v1", worker_static, None).unwrap();
+        let m1 = noise.write(&[]).unwrap();
+        machine_iroh::test_write_frame(&mut send, &m1)
+            .await
+            .unwrap();
+        let h1 = noise.hash().unwrap();
+        let m2 = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            machine_iroh::test_read_frame(&mut recv, &mut pending),
+        )
+        .await
+        .expect("m2 deadline")
+        .unwrap();
+        let payload2 = noise.read(&m2).unwrap();
+        assert_eq!(&payload2[..32], &join.home[..]);
+        {
+            let mut signed = b"opencode-link-v1/home:".to_vec();
+            signed.extend_from_slice(&noise.remote_static().unwrap());
+            signed.extend_from_slice(&h1);
+            let home_key = ed25519_dalek::VerifyingKey::from_bytes(&join.home).unwrap();
+            assert!(
+                home_key
+                    .verify_strict(&signed, &payload2[32..96].try_into().unwrap())
+                    .is_ok()
+            );
+        }
+        let mut payload3 = worker_key.to_vec();
+        {
+            use ed25519_dalek::Signer as _;
+            let mut signed = b"opencode-link-v1/machine:".to_vec();
+            signed.extend_from_slice(&worker_static_public);
+            signed.extend_from_slice(&noise.hash().unwrap());
+            payload3.extend_from_slice(&worker_signing.sign(&signed).to_bytes());
+        }
+        payload3.push(1u8);
+        payload3.extend_from_slice(&join.secret);
+        let m3 = noise.write(&payload3).unwrap();
+        machine_iroh::test_write_frame(&mut send, &m3)
+            .await
+            .unwrap();
+        let mut worker_ciphers = link::Rekeying::new(noise.split().unwrap(), link::REKEY_INTERVAL);
+        let welcome_frame = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            machine_iroh::test_read_frame(&mut recv, &mut pending),
+        )
+        .await
+        .expect("welcome deadline")
+        .unwrap();
+        assert_eq!(worker_ciphers.decrypt(&welcome_frame).unwrap(), b"iroh-gpu");
+
+        let worker_home = dir.path().join("worker-home");
+        std::fs::create_dir_all(&worker_home).unwrap();
+        let hello = json!({
+            "type": "hello", "protocol": 3, "os": "win32", "arch": "x64",
+            "home": worker_home.to_string_lossy().replace('\\', "/"),
+            "instance": "inst-iroh", "processes": [], "version": "0.2.0",
+        });
+        for frame in link::frame_message(hello.to_string().as_bytes(), &mut worker_ciphers).unwrap()
+        {
+            machine_iroh::test_write_frame(&mut send, &frame)
+                .await
+                .unwrap();
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while link::live_connection("iroh-gpu").is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "iroh link never registered"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        // Machine list reports the live Iroh connection description.
+        let listed = machines::machine_list_handler(State(state.clone())).await;
+        let body = axum::body::to_bytes(listed.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let status = &value["data"][0]["status"];
+        assert_eq!(status["type"], "online", "{status}");
+        assert_eq!(status["connection"]["type"], "iroh", "{status}");
+        assert_eq!(status["connection"]["route"]["path"], "direct", "{status}");
+        assert!(status["connection"]["route"]["rtt"].is_i64(), "{status}");
+        let record = state.store.machine_get("iroh-gpu").await.unwrap().unwrap();
+        assert!(record.is_paired_with(&base64_url(&worker_key)));
+        // Closing the QUIC connection ends the link and unregisters it.
+        connection.close(1008u32.into(), &[]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while link::live_connection("iroh-gpu").is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "iroh link did not unregister"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        client.close().await;
+        server_endpoint.close().await;
+        let _ = send;
+        let _ = recv;
+    }
+
+    #[tokio::test]
+    async fn iroh_online_binding_connects_to_public_relay_when_requested() {
+        if std::env::var("STARK_IROH_ONLINE_TEST").ok().as_deref() != Some("1") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
+        let (endpoint, bound) = machine_iroh::listen_online_for_test(&state)
+            .await
+            .expect("Iroh public endpoint binds");
+        assert!(bound.relays.is_none());
+        let home = stark_core::machine_link::home_identity(dir.path()).unwrap();
+        assert_eq!(endpoint.id().as_bytes(), &home.public_key());
+        tokio::time::timeout(std::time::Duration::from_secs(25), endpoint.online())
+            .await
+            .expect("Iroh endpoint reaches its home relay");
+        endpoint.close().await;
     }
 
     #[tokio::test]

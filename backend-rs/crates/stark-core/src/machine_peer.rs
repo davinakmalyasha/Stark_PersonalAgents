@@ -960,6 +960,7 @@ mod tests {
                 abort: abort.clone(),
                 mux: None,
                 links: Mutex::new(links),
+                describe: None,
             });
             register_connection(connection.clone());
             crate::machine_driver::on_hello(&self.machine, &hello);

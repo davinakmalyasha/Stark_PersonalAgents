@@ -2257,6 +2257,7 @@ mod tests {
             abort,
             mux: None,
             links: Default::default(),
+            describe: None,
         });
         (connection, rx)
     }
@@ -2493,6 +2494,7 @@ mod tests {
             abort,
             mux: Some(home.clone()),
             links: Default::default(),
+            describe: None,
         });
         crate::machine_link::register_connection(connection.clone());
         let control_calls = Arc::new(Mutex::new(Vec::new()));

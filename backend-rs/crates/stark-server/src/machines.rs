@@ -6,9 +6,9 @@
 //!
 //! DIVERGES FROM vendor/opencode (packages/protocol/src/groups/
 //! machine.ts, packages/core/src/machine/):
-//! - Peer links are brokered home-side (`machine_peer`); the native
-//!   Iroh transport is not available in this build, so join strings
-//!   only carry URL reach (binding-missing fallback).
+//! - Peer links are brokered home-side (`machine_peer`); native Iroh
+//!   reach lives in `machine_iroh` and appends the `{type:"iroh"}`
+//!   join reach entry when the endpoint binds.
 //! - Local and workspace paths serve from this server's filesystem.
 
 use super::*;
@@ -162,17 +162,43 @@ pub(crate) async fn machine_add_handler(
     secret[16..].copy_from_slice(&uuid::Uuid::new_v4().into_bytes());
     let now = now_ms();
     let expires = now + JOIN_TTL_MS;
-    let reach_values: Vec<Value> = urls
+    let mut reach_values: Vec<Value> = urls
         .iter()
         .map(|url| json!({"type": "url", "url": url}))
         .collect();
+    // Upstream refuses over-long join strings (4096 cap) before the
+    // Iroh binding is imported, and again after appending the Iroh reach.
+    let initial_join =
+        stark_core::machine_link::encode_join(&stark_core::machine_link::JoinValue {
+            home: home.public_key(),
+            secret,
+            expires,
+            reach: reach_values.clone(),
+        });
+    if initial_join.len() > stark_core::machine_link::JOIN_MAX_LENGTH {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"error": "join string too long"})),
+        )
+            .into_response();
+    }
+    // Upstream appends the home's Iroh reach when the endpoint binds
+    // (binding missing falls back to URLs only). Explicit URLs come
+    // first; custom relays ride the reach entry so workers use them.
+    if let Some(bound) = super::machine_iroh::ensure_listener(&state).await {
+        let mut entry = serde_json::Map::new();
+        entry.insert("type".to_string(), json!("iroh"));
+        if let Some(relays) = bound.relays {
+            entry.insert("relays".to_string(), json!(relays));
+        }
+        reach_values.push(Value::Object(entry));
+    }
     let join = stark_core::machine_link::encode_join(&stark_core::machine_link::JoinValue {
         home: home.public_key(),
         secret,
         expires,
         reach: reach_values.clone(),
     });
-    // Upstream refuses over-long join strings (4096 cap).
     if join.len() > stark_core::machine_link::JOIN_MAX_LENGTH {
         return (
             StatusCode::CONFLICT,
@@ -1095,17 +1121,32 @@ pub(crate) async fn serve_machine_link_for_test(
     rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
     tx: tokio::sync::mpsc::Sender<Vec<u8>>,
 ) {
-    serve_machine_link(state, rx, tx).await
+    let _ = serve_machine_link(state, rx, tx).await;
 }
 
 async fn serve_machine_link(
     state: ServerState,
+    rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+) -> bool {
+    serve_machine_link_with(state, rx, tx, None, None).await
+}
+
+/// Serves one worker link over any carrier. `describe` supplies the
+/// connection description for `machine.list` (Iroh route); the permit is
+/// released once the handshake/hello finishes like upstream's handshake
+/// semaphore. Returns `true` when the protocol-mismatch hint was queued
+/// (the Iroh carrier flushes its send stream before closing).
+pub(crate) async fn serve_machine_link_with(
+    state: ServerState,
     mut rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
     tx: tokio::sync::mpsc::Sender<Vec<u8>>,
-) {
+    describe: Option<stark_core::machine_link::ConnectionDescribe>,
+    handshake_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+) -> bool {
     use stark_core::machine_link as link;
     let Ok(home) = link::home_identity(&state.harness_root) else {
-        return;
+        return false;
     };
     // Fresh Noise static per connection (upstream `Fixed` default);
     // long-term identity is the Ed25519 home key used for signing.
@@ -1121,7 +1162,7 @@ async fn serve_machine_link(
     let Ok((machine, key_b64, mut ciphers)) =
         link::accept_handshake(static_pair, &home, &mut rx, &tx, &authenticate).await
     else {
-        return;
+        return false;
     };
     // First framed message must be the worker hello (10s deadline
     // inside accept covers handshake+hello upstream).
@@ -1140,7 +1181,7 @@ async fn serve_machine_link(
     .await
     {
         Ok(Ok(bytes)) => bytes,
-        _ => return,
+        _ => return false,
     };
     let hello = match link::parse_hello(&first) {
         link::HelloVerdict::Accepted(hello) => hello,
@@ -1171,14 +1212,14 @@ async fn serve_machine_link(
                     })),
                 )
                 .await;
-            return;
+            return true;
         }
         link::HelloVerdict::RejectedUnreadable => {
             let _ = state
                 .store
                 .machine_set_incompatible(&machine, Some(&json!({"type": "protocol-error"})))
                 .await;
-            return;
+            return false;
         }
     };
     let _ = state.store.machine_set_incompatible(&machine, None).await;
@@ -1189,17 +1230,26 @@ async fn serve_machine_link(
     // through the outbox AFTER registration below (the connection
     // must be live for `send_to_worker` to reach it).
     let resume_messages = stark_core::machine_driver::on_hello(&machine, &hello);
+    drop(handshake_permit);
+    let relayed = describe.as_ref().is_some_and(|describe| {
+        let desc = describe();
+        desc.get("type").and_then(Value::as_str) == Some("iroh")
+            && desc.pointer("/route/path").and_then(Value::as_str) == Some("relayed")
+    });
     let protocol = hello.get("protocol").and_then(Value::as_i64).unwrap_or(3);
     if protocol >= 4 {
         // Protocol 4 (mux-v1): the hello arrived over v3 frames;
         // the rest of the link runs over the mux session (control
         // channel JSON parity with v3 messages).
         let ciphers = Arc::new(tokio::sync::Mutex::new(ciphers));
+        let mut mux_options =
+            stark_core::machine_mux::MuxOptions::new(stark_core::machine_mux::Role::Home);
+        mux_options.relayed = relayed;
         let session = stark_core::machine_mux::MuxSession::open_session(
             tx.clone(),
             rx.clone(),
             ciphers,
-            stark_core::machine_mux::MuxOptions::new(stark_core::machine_mux::Role::Home),
+            mux_options,
         )
         .await;
         let (outbox_tx, mut outbox_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
@@ -1218,6 +1268,7 @@ async fn serve_machine_link(
             abort,
             mux: Some(session.clone()),
             links: std::sync::Mutex::new(hello_links.clone()),
+            describe: describe.clone(),
         });
         link::register_connection(connection.clone());
         for message in resume_messages {
@@ -1242,7 +1293,7 @@ async fn serve_machine_link(
         }
         stark_core::machine_driver::on_disconnect(&machine);
         link::unregister_connection(&machine, &key_b64);
-        return;
+        return false;
     }
     // Outbound pump: one writer encrypts order-preserved driver
     // messages through the shared ciphers (upstream Frames.open lane
@@ -1284,6 +1335,7 @@ async fn serve_machine_link(
         abort,
         mux: None,
         links: std::sync::Mutex::new(hello_links.clone()),
+        describe: describe.clone(),
     });
     link::register_connection(connection.clone());
     for message in resume_messages {
@@ -1322,6 +1374,7 @@ async fn serve_machine_link(
     }
     stark_core::machine_driver::on_disconnect(&machine);
     link::unregister_connection(&machine, &key_b64);
+    false
 }
 
 async fn join_machine_for_auth(

@@ -1304,6 +1304,7 @@ mod tests {
             abort,
             mux: None,
             links: Default::default(),
+            describe: None,
         });
         register_connection(connection.clone());
         FakePeer {

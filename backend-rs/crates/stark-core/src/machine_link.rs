@@ -11,16 +11,13 @@
 //!
 //! DIVERGES FROM vendor/opencode
 //! (packages/core/src/machine/link.ts):
-//! - Peer links are implemented home-side in `machine_peer`; the
-//!   native `@number0/iroh` relay transport is not available in this
-//!   build, so links ride the WebSocket/worker transport the workers
-//!   already use (upstream's binding-missing fallback).
+//! - Peer links are implemented home-side in `machine_peer`.
 //! - Home identity persists as a raw 32-byte seed file at
 //!   `<harness>/.deep_agents/machine/home-key` (upstream state dir
 //!   `machine/home-key` + KV variant) with the same never-replace rule.
-//! - Join strings carry the upstream wire shape but the reach list is
-//!   URL-only invites (no Iroh endpoint is bound to append an iroh
-//!   reach entry).
+//! - Join strings carry the upstream wire shape; the server's native
+//!   Iroh endpoint (`stark-server/src/machine_iroh.rs`) appends the
+//!   `{type:"iroh"}` reach entry when the binding is available.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -677,6 +674,11 @@ fn valid_hello_shape(message: &Value) -> bool {
 // ---------------------------------------------------------------------------
 // Connection registry (one live link per machine)
 
+/// Dynamic transport description (upstream `Machine.Connection.describe`):
+/// read on demand so route changes (direct/relayed, RTT) reflect in the
+/// next machine list.
+pub type ConnectionDescribe = Arc<dyn Fn() -> Value + Send + Sync>;
+
 pub struct MachineConnection {
     pub machine: String,
     pub hello: Value,
@@ -690,6 +692,9 @@ pub struct MachineConnection {
     /// Peer links up on this connection (hello links plus accepted
     /// `peer-accept`/`peer-connect`, minus closed ones).
     pub links: Mutex<std::collections::HashSet<String>>,
+    /// Optional carrier description (Iroh route); `None` for WebSocket
+    /// workers, which report no `connection` field.
+    pub describe: Option<ConnectionDescribe>,
 }
 
 impl MachineConnection {
@@ -783,6 +788,9 @@ pub fn machine_status(machine: &str, paired: bool, incompatible: Option<Value>) 
         );
         if let Some(version) = hello.get("version").and_then(Value::as_str) {
             status.insert("version".to_string(), json!(version));
+        }
+        if let Some(describe) = &connection.describe {
+            status.insert("connection".to_string(), describe());
         }
         return Value::Object(status);
     }

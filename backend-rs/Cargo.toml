@@ -36,6 +36,9 @@ globset = "0.4"
 http = "1"
 httpdate = "1"
 ignore = "=0.4.30"
+# Native Iroh peer reach/relay transport (same `iroh` crate the upstream
+# `@number0/iroh` binding wraps).
+iroh = "=1.0.0"
 notify = "8"
 nucleo = { git = "https://github.com/helix-editor/nucleo.git", rev = "4253de9faabb4e5c6d81d946a5e35a90f87347ee" }
 regex = "1"

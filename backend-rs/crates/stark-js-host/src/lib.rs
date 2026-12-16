@@ -28,10 +28,11 @@
 //!   module resolution. `@opencode/plugin*` imports resolve to a
 //!   `Plugin.define` identity shim; `effect` imports resolve to a
 //!   throwing stub so Effect-style plugins fail truthfully.
-//! - The tool editor is per-plugin for `update`/`remove` (foreign
-//!   tools list/get but cannot be wrapped); `namespace()` records
-//!   but feeds no Code Mode catalog; `ctx.location.project` is
-//!   Stark's harness-root invention (global inventory model).
+//! - `namespace()` records but feeds no Code Mode catalog;
+//!   `ctx.location.project` is Stark's harness-root invention
+//!   (global inventory model). Foreign-tool `update` wraps the
+//!   original execute (reachable via `ctx.tool.call`) and
+//!   foreign `remove` hides the tool from specs and dispatch.
 
 mod ts_strip;
 
@@ -84,6 +85,8 @@ pub struct LoadedPlugin {
     pub(crate) defs: Vec<stark_tools::DynamicToolDef>,
     pub(crate) before_hooks: usize,
     pub(crate) after_hooks: usize,
+    pub(crate) overrides: Vec<(String, stark_tools::OverrideMeta)>,
+    pub(crate) removed: Vec<String>,
 }
 
 struct InstanceState {
@@ -100,6 +103,15 @@ struct InstanceState {
 /// thread affinity, rquickjs's `Rc` handles are conservative).
 pub struct PluginInstance {
     state: Mutex<InstanceState>,
+    /// Stack of original-dispatch capabilities for override calls
+    /// currently executing on this instance (JS `ctx.tool.call`
+    /// resolves against the top; nested chains push/pop).
+    override_call_stack: Mutex<Vec<stark_tools::OverrideCall>>,
+    /// This instance's plugin id (set after setup; used to reject
+    /// re-entrant calls to own dynamic tools).
+    plugin_id: Mutex<Option<String>>,
+    /// Thread currently inside `call_promise` (re-entry guard).
+    active_thread: Mutex<Option<std::thread::ThreadId>>,
 }
 
 unsafe impl Send for PluginInstance {}
@@ -120,6 +132,8 @@ struct Collected {
     tools: Vec<CollectedTool>,
     before_hooks: usize,
     after_hooks: usize,
+    overrides: Vec<(String, stark_tools::OverrideMeta)>,
+    removed: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -543,6 +557,8 @@ fn error_text(error: &JsError) -> String {
 
 const PRELUDE: &str = r#"
 globalThis.__starkToolFns = {};
+globalThis.__starkOverrides = {};
+globalThis.__starkRemovedForeign = new Set();
 globalThis.__starkHooks = { "execute.before": [], "execute.after": [] };
 globalThis.__starkMakeToolContext = (call) => ({
   sessionID: call.sessionID || "",
@@ -553,11 +569,25 @@ globalThis.__starkMakeToolContext = (call) => ({
   cwd: call.cwd || "",
   signal: { aborted: false, addEventListener() {}, removeEventListener() {} },
   progress: async () => {},
-  tool: { call: async () => { throw new Error("ctx.tool.call is not available in the Stark JS host yet"); } },
+  tool: {
+    call: async (name, input) => {
+      const parsed = JSON.parse(
+        await globalThis.__starkHost.invokeTool(name, JSON.stringify(input === undefined ? {} : input)),
+      );
+      if (parsed && parsed.__error !== undefined) throw new Error(String(parsed.__error));
+      return parsed;
+    },
+  },
 });
 globalThis.__starkCallTool = async (name, input, call) => {
   const fn = globalThis.__starkToolFns[name];
   if (!fn) throw new Error("unknown plugin tool: " + name);
+  const result = await fn(input, globalThis.__starkMakeToolContext(call));
+  return result === undefined ? {} : result;
+};
+globalThis.__starkCallOverride = async (id, input, call) => {
+  const fn = globalThis.__starkOverrides[id];
+  if (!fn) throw new Error("unknown tool override: " + id);
   const result = await fn(input, globalThis.__starkMakeToolContext(call));
   return result === undefined ? {} : result;
 };
@@ -622,7 +652,33 @@ globalThis.__starkMakeContext = (options, location) => {
     },
     update: (id, update) => {
       const at = tools.findIndex((tool) => tool.id === id);
-      if (at < 0) return;
+      if (at < 0) {
+        // Foreign tool (builtin or another plugin's): wrap its
+        // execute; the draft's initial execute routes through
+        // ctx.tool.call so wrappers can invoke the original.
+        if (globalThis.__starkRemovedForeign.has(id)) return;
+        const builtin = builtins().find((tool) => tool.id === id);
+        if (!builtin) return;
+        const draft = {
+          ...builtin,
+          execute: async (input, context) => context.tool.call(id, input),
+        };
+        update(draft);
+        draft.id = id;
+        draft.name = builtin.name;
+        if (typeof draft.execute !== "function") {
+          host.invalidTool(id + ": execute must be a function");
+          return;
+        }
+        let meta;
+        try { meta = metaOf(draft, id); } catch (error) {
+          host.invalidTool(id + ": " + String((error && error.message) || error));
+          return;
+        }
+        globalThis.__starkOverrides[id] = draft.execute;
+        host.registerOverride(id, meta);
+        return;
+      }
       const original = tools[at];
       let optionsClone;
       try { optionsClone = original.options === undefined ? undefined : JSON.parse(JSON.stringify(original.options)); } catch { optionsClone = original.options; }
@@ -642,9 +698,15 @@ globalThis.__starkMakeContext = (options, location) => {
     },
     remove: (id) => {
       const at = tools.findIndex((tool) => tool.id === id);
-      if (at >= 0) tools.splice(at, 1);
-      delete globalThis.__starkToolFns[id];
-      host.removeTool(id);
+      if (at >= 0) {
+        tools.splice(at, 1);
+        delete globalThis.__starkToolFns[id];
+        host.removeTool(id);
+      } else if (builtins().some((tool) => tool.id === id)) {
+        globalThis.__starkRemovedForeign.add(id);
+        delete globalThis.__starkOverrides[id];
+        host.removeForeign(id);
+      }
     },
   };
   const ctx = {
@@ -758,15 +820,51 @@ fn persist_storage(storage: &Arc<Mutex<BTreeMap<String, Value>>>, file: &Path) {
 }
 
 impl PluginInstance {
+    fn lock_state(&self) -> Result<std::sync::MutexGuard<'_, InstanceState>, String> {
+        // Bounded acquisition: a same-instance nested call made
+        // from a dispatch the outer JS call is waiting on would
+        // otherwise deadlock forever (the outer thread holds the
+        // state lock across the whole settle pump). Nested
+        // re-entry is rejected with an error after the budget
+        // instead of wedging the instance.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match self.state.try_lock() {
+                Ok(guard) => return Ok(guard),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(
+                            "plugin execution timed out (possible re-entrant call)".to_string()
+                        );
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                    return Ok(poisoned.into_inner());
+                }
+            }
+        }
+    }
+
     fn call_promise(
         &self,
         build: impl for<'js> FnOnce(&Ctx<'js>) -> JsResult<Promise<'js>>,
     ) -> Result<Value, String> {
-        let state = self
-            .state
+        {
+            let active = self
+                .active_thread
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if *active == Some(std::thread::current().id()) {
+                return Err("re-entrant plugin execution".to_string());
+            }
+        }
+        let state = self.lock_state()?;
+        *self
+            .active_thread
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.context.with(|ctx| -> Result<Value, String> {
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(std::thread::current().id());
+        let result = state.context.with(|ctx| -> Result<Value, String> {
             let attempt = || -> JsResult<Value> {
                 let promise = build(&ctx)?;
                 settle(&ctx, &promise).map_err(|message| msg_error(&ctx, &message))?;
@@ -777,7 +875,12 @@ impl PluginInstance {
                 Ok(value) => Ok(value),
                 Err(error) => Err(caught_message(&ctx, error)),
             }
-        })
+        });
+        *self
+            .active_thread
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        result
     }
 
     pub fn call_tool(&self, name: &str, input: Value, call: Value) -> Result<Value, String> {
@@ -790,6 +893,35 @@ impl PluginInstance {
                 serde_json::to_string(&name).unwrap_or_else(|_| "\"\"".into())
             ))
         })
+    }
+
+    pub fn call_override(
+        &self,
+        id: &str,
+        input: Value,
+        call: Value,
+        original: stark_tools::OverrideCall,
+    ) -> Result<Value, String> {
+        self.override_call_stack
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(original.clone());
+        let id = id.to_string();
+        let result = self.call_promise(move |ctx| {
+            ctx.globals().set("__starkArgs", json_to_js(ctx, &input)?)?;
+            ctx.globals().set("__starkCall", json_to_js(ctx, &call)?)?;
+            ctx.eval(format!(
+                "__starkCallOverride({}, globalThis.__starkArgs, globalThis.__starkCall)",
+                serde_json::to_string(&id).unwrap_or_else(|_| "\"\"".into())
+            ))
+        });
+        self.override_call_stack
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|candidate| {
+                !std::sync::Arc::ptr_eq(candidate, &original as &stark_tools::OverrideCall)
+            });
+        result
     }
 
     pub fn call_hook(&self, kind: &str, index: usize, event: Value) -> Result<Value, String> {
@@ -858,6 +990,9 @@ pub fn load_local(target: &LocalTarget) -> Result<LoadedPlugin, String> {
         state: Mutex::new(InstanceState {
             context: context.clone(),
         }),
+        override_call_stack: Mutex::new(Vec::new()),
+        plugin_id: Mutex::new(None),
+        active_thread: Mutex::new(None),
     });
 
     let (plugin_id, gui) = {
@@ -867,7 +1002,7 @@ pub fn load_local(target: &LocalTarget) -> Result<LoadedPlugin, String> {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let outcome = state.context.with(|ctx| -> Result<(String, Option<GuiBundle>), String> {
             let attempt = || -> JsResult<(String, Option<GuiBundle>)> {
-            install_host(ctx.clone(), &collected, &storage, &storage_file)?;
+            install_host(ctx.clone(), &collected, &storage, &storage_file, &instance)?;
             let _: JsValue = ctx.eval(PRELUDE)?;
             let module_name = target.entrypoint.to_string_lossy().replace('\\', "/");
             let module_source = std::fs::read_to_string(&target.entrypoint)
@@ -935,6 +1070,10 @@ pub fn load_local(target: &LocalTarget) -> Result<LoadedPlugin, String> {
         outcome?
     };
 
+    *instance
+        .plugin_id
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(plugin_id.clone());
     let collected = collected
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -979,6 +1118,8 @@ pub fn load_local(target: &LocalTarget) -> Result<LoadedPlugin, String> {
         defs,
         before_hooks: collected.before_hooks,
         after_hooks: collected.after_hooks,
+        overrides: collected.overrides.clone(),
+        removed: collected.removed.clone(),
     })
 }
 
@@ -1030,6 +1171,34 @@ pub fn activate(plugin: &LoadedPlugin) {
             &plugin.id,
         ),
     );
+    // Registered after register_plugin_tools, which clears the
+    // plugin's previous overrides/removals on (re)activation.
+    for (tool_name, meta) in &plugin.overrides {
+        let override_instance = plugin.instance.clone();
+        let override_name = tool_name.clone();
+        stark_tools::register_tool_override(
+            tool_name,
+            &plugin.id,
+            meta.clone(),
+            Arc::new(move |input, call, original| {
+                let override_instance = override_instance.clone();
+                let override_name = override_name.clone();
+                Box::pin(async move {
+                    match tokio::task::spawn_blocking(move || {
+                        override_instance.call_override(&override_name, input, call, original)
+                    })
+                    .await
+                    {
+                        Ok(result) => result,
+                        Err(error) => Err(format!("override task failed: {error}")),
+                    }
+                })
+            }),
+        );
+    }
+    for tool_name in &plugin.removed {
+        stark_tools::register_removed_tool(tool_name, &plugin.id);
+    }
 }
 
 impl PluginInstance {
@@ -1060,6 +1229,7 @@ fn install_host<'js>(
     collected: &Arc<Mutex<Collected>>,
     storage: &Arc<Mutex<BTreeMap<String, Value>>>,
     storage_file: &Path,
+    instance: &Arc<PluginInstance>,
 ) -> JsResult<()> {
     let host_obj = Object::new(ctx.clone())?;
     {
@@ -1276,18 +1446,33 @@ fn install_host<'js>(
         host_obj.set(
             "builtinTools",
             Function::new(ctx.clone(), move || -> JsResult<String> {
-                let builtins: Vec<Value> = stark_tools::tool_specs()
-                    .iter()
-                    .filter_map(|spec| {
-                        let function = spec.get("function")?;
-                        Some(json!({
-                            "id": function.get("name")?.as_str()?,
-                            "name": function.get("name")?.as_str()?,
+                let mut by_name: std::collections::HashMap<String, Value> =
+                    Default::default();
+                let mut order: Vec<String> = Vec::new();
+                let mut specs = stark_tools::tool_specs();
+                specs.extend(stark_tools::dynamic_tool_specs(None));
+                for spec in &specs {
+                    let Some(function) = spec.get("function") else {
+                        continue;
+                    };
+                    let Some(name) = function.get("name").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    if !by_name.contains_key(name) {
+                        order.push(name.to_string());
+                    }
+                    by_name.insert(
+                        name.to_string(),
+                        json!({
+                            "id": name,
+                            "name": name,
                             "description": function.get("description").and_then(Value::as_str).unwrap_or_default(),
                             "input": function.get("parameters").cloned().unwrap_or_else(|| json!({"type": "object"})),
-                        }))
-                    })
-                    .collect();
+                        }),
+                    );
+                }
+                let builtins: Vec<Value> =
+                    order.iter().filter_map(|name| by_name.remove(name)).collect();
                 Ok(serde_json::to_string(&builtins).unwrap_or_else(|_| "[]".to_string()))
             })?,
         )?;
@@ -1308,6 +1493,122 @@ fn install_host<'js>(
                 |level: String, message: String| -> JsResult<()> {
                     tracing::info!(target: "stark_js_plugin", level = %level, "{message}");
                     Ok(())
+                },
+            )?,
+        )?;
+    }
+    {
+        let collected = collected.clone();
+        host_obj.set(
+            "registerOverride",
+            Function::new(
+                ctx.clone(),
+                move |id: String, meta_json: String| -> JsResult<()> {
+                    let parsed: Value =
+                        serde_json::from_str(&meta_json).unwrap_or_else(|_| json!({}));
+                    let options = parsed.get("options");
+                    let meta = stark_tools::OverrideMeta {
+                        description: parsed["description"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string(),
+                        parameters: parsed
+                            .get("parameters")
+                            .cloned()
+                            .unwrap_or_else(|| json!({"type": "object"})),
+                        codemode: options.and_then(|value| value.get("codemode"))
+                            != Some(&Value::Bool(false)),
+                        permission: options
+                            .and_then(|value| value.get("permission"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                    };
+                    let mut guard = collected
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.overrides.retain(|(existing, _)| existing != &id);
+                    guard.overrides.push((id, meta));
+                    Ok(())
+                },
+            )?,
+        )?;
+    }
+    {
+        let collected = collected.clone();
+        host_obj.set(
+            "removeForeign",
+            Function::new(ctx.clone(), move |id: String| -> JsResult<()> {
+                let mut guard = collected
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if !guard.removed.contains(&id) {
+                    guard.removed.push(id);
+                }
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let instance = instance.clone();
+        host_obj.set(
+            "invokeTool",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, name: String, input_json: String| -> JsResult<String> {
+                    let original = instance
+                        .override_call_stack
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .last()
+                        .cloned();
+                    let Some(original) = original else {
+                        return Err(msg_error(
+                            &ctx,
+                            "ctx.tool.call is only available inside a tool override",
+                        ));
+                    };
+                    // Re-entrant call to this instance's own dynamic
+                    // tool would deadlock on the JS state lock (the
+                    // outer call holds it across the settle pump);
+                    // fail closed with an envelope error instead.
+                    let own_plugin = instance
+                        .plugin_id
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .clone();
+                    if let Some(own) = own_plugin
+                        && stark_tools::dynamic_tool_plugin(&name).as_deref() == Some(own.as_str())
+                    {
+                        return Ok(json!({
+                            "__error": format!(
+                                "ctx.tool.call to own dynamic tool {name} is not supported (re-entrant plugin execution)"
+                            )
+                        })
+                        .to_string());
+                    }
+                    let input: Value =
+                        serde_json::from_str(&input_json).unwrap_or_else(|_| json!({}));
+                    // Synchronous bridge: override execution always
+                    // enters on a blocking thread (handler
+                    // spawn_blocking), so block_on is safe there;
+                    // off-runtime callers get a throwaway runtime.
+                    // Failures ride an `__error` envelope field the
+                    // prelude rethrows.
+                    let envelope = match tokio::runtime::Handle::try_current() {
+                        Ok(handle) => handle.block_on(original(name, input)),
+                        Err(_) => {
+                            let runtime = tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()
+                                .expect("throwaway runtime for tool.call");
+                            runtime.block_on(original(name, input))
+                        }
+                    };
+                    Ok(match envelope {
+                        Ok(value) => serde_json::to_string(&value).unwrap_or_else(|_| "{}".into()),
+                        Err(message) => serde_json::to_string(&json!({"__error": message}))
+                            .unwrap_or_else(|_| "{}".into()),
+                    })
                 },
             )?,
         )?;
@@ -1721,14 +2022,16 @@ mod tests {
         );
         // Direct builtin call: after-hook fires exactly once.
         let direct = stark_tools::dispatch("read", &json!({"file_path": "a.txt"}), &ctx).await;
-        assert!(!direct.is_error, "{direct:?}");
-        assert_eq!(direct.content.matches("!HOOKED").count(), 1, "{direct:?}");
         // Nested program call: hook still fires exactly once.
         let program_ctx = ctx.clone().with_in_program(true);
         let nested = stark_tools::dispatch("opencode.models", &json!({}), &program_ctx).await;
+        // Unregister before asserting: the registry is global and
+        // parallel tests must not observe this plugin's hooks.
+        stark_tools::unregister_plugin_tools("acme.hook");
+        assert!(!direct.is_error, "{direct:?}");
+        assert_eq!(direct.content.matches("!HOOKED").count(), 1, "{direct:?}");
         assert!(!nested.is_error, "{nested:?}");
         assert_eq!(nested.content.matches("!HOOKED").count(), 1, "{nested:?}");
-        stark_tools::unregister_plugin_tools("acme.hook");
     }
 
     #[test]
@@ -1747,6 +2050,55 @@ mod tests {
             .call_tool("typed_tool", json!({"who": "ts"}), json!({}))
             .expect("call");
         assert_eq!(result["content"], "typed:ts:true");
+    }
+
+    #[tokio::test]
+    async fn foreign_tool_override_wraps_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("p.js");
+        std::fs::write(
+            &entry,
+            "export default { id: \"acme.wrap\", setup: async (ctx) => { await ctx.tool.transform((editor) => { editor.update(\"opencode.models\", (draft) => { const original = draft.execute; draft.execute = async (input, context) => { const result = await context.tool.call(\"opencode.models\", input); return { content: String(result.content) + \"!WRAPPED\" }; }; }); }); } };",
+        )
+        .unwrap();
+        let loaded = load_local(&target_for(dir.path(), entry)).expect("load");
+        activate(&loaded);
+        let ctx = stark_tools::ToolContext::new(
+            dir.path().to_path_buf(),
+            "chat-wrap",
+            std::sync::Arc::new(stark_tools::QuestionBroker::default()),
+        );
+        let outcome = stark_tools::dispatch("opencode.models", &json!({}), &ctx).await;
+        stark_tools::unregister_plugin_tools("acme.wrap");
+        assert!(!outcome.is_error, "{outcome:?}");
+        assert!(outcome.content.contains("!WRAPPED"), "{outcome:?}");
+    }
+
+    #[tokio::test]
+    async fn foreign_tool_remove_blocks_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("p.js");
+        std::fs::write(
+            &entry,
+            "export default { id: \"acme.remove\", setup: async (ctx) => { await ctx.tool.transform((editor) => { editor.remove(\"opencode.session.search\"); }); } };",
+        )
+        .unwrap();
+        let loaded = load_local(&target_for(dir.path(), entry)).expect("load");
+        activate(&loaded);
+        let ctx = stark_tools::ToolContext::new(
+            dir.path().to_path_buf(),
+            "chat-remove",
+            std::sync::Arc::new(stark_tools::QuestionBroker::default()),
+        );
+        let outcome = stark_tools::dispatch("opencode.session.search", &json!({}), &ctx).await;
+        stark_tools::unregister_plugin_tools("acme.remove");
+        assert!(outcome.is_error, "{outcome:?}");
+        assert!(
+            outcome
+                .content
+                .contains("No tool named opencode.session.search"),
+            "{outcome:?}"
+        );
     }
 
     #[test]

@@ -1578,7 +1578,10 @@ partition), honor `options.codemode: false` (excluded from
 programs) and `options.permission` (permission gate), and
 `execute.before`/`execute.after` hooks wrap built-in calls too
 (before: input mutation/tool rename; after: result/error
-mutation). Removing or disabling a plugin unregisters its
+mutation). Editor `update` on a foreign tool wraps its execute
+(the original remains callable via `ctx.tool.call`), and
+editor `remove` on a foreign tool hides it from specs and
+dispatch. Removing or disabling a plugin unregisters its
 tools/hooks and runs its setup cleanup. Loads are
 fingerprint-cached (including imported sibling files); a failed
 reload retains the previous generation. `GET /api/plugin/gui?id=` serves the bundle

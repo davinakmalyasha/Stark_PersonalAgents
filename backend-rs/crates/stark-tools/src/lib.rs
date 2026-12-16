@@ -282,6 +282,13 @@ pub struct ToolContext {
     /// True while dispatching a tool call made from inside a `execute`
     /// program. The direct-call gate ignores program tools in this mode.
     pub in_program: bool,
+    /// True for `ctx.tool.call` nested invocations: the Code Mode
+    /// partition gates do not apply (upstream nested calls run
+    /// the snapshot directly).
+    pub nested_call: bool,
+    /// True for the bottom-of-chain original call: skip override
+    /// resolution for this name (prevents wrapper recursion).
+    pub skip_tool_override: bool,
     /// MCP tools activated by `tool_search` for this run. Large MCP catalogs
     /// are deferred: only these names are sent to the provider.
     pub active_mcp: Arc<Mutex<HashSet<String>>>,
@@ -367,6 +374,8 @@ impl ToolContext {
             codemode: Mode::PLAIN,
             codemode_available: false,
             in_program: false,
+            nested_call: false,
+            skip_tool_override: false,
             active_mcp: Arc::new(Mutex::new(HashSet::new())),
             allowed_tools: None,
             allowed_skills: None,
@@ -468,6 +477,16 @@ impl ToolContext {
 
     pub fn with_in_program(mut self, in_program: bool) -> Self {
         self.in_program = in_program;
+        self
+    }
+
+    pub fn with_nested_call(mut self, nested_call: bool) -> Self {
+        self.nested_call = nested_call;
+        self
+    }
+
+    pub fn with_skip_tool_override(mut self, skip: bool) -> Self {
+        self.skip_tool_override = skip;
         self
     }
 
@@ -1025,7 +1044,17 @@ fn visible_specs_for_run(
     }
     specs.extend(mcp_specs);
     specs.extend(dynamic_tool_specs(agent_allowed.as_ref()));
-    dedupe_specs_last_wins(specs)
+    specs.extend(override_specs(agent_allowed.as_ref(), false));
+    let removed = removed_tool_names();
+    let specs = dedupe_specs_last_wins(specs);
+    if removed.is_empty() {
+        specs
+    } else {
+        specs
+            .into_iter()
+            .filter(|spec| !removed.contains(spec_name(spec)))
+            .collect()
+    }
 }
 
 /// Program eligibility for built-ins and MCP tools. MCP servers opt out with
@@ -1033,6 +1062,13 @@ fn visible_specs_for_run(
 pub(crate) fn is_program_tool(name: &str) -> bool {
     if let Some(tool) = dynamic_tool(name) {
         return tool.codemode;
+    }
+    match tool_resolution(name) {
+        ToolResolution::Active(chain) => {
+            return chain.last().is_some_and(|(_, meta)| meta.codemode);
+        }
+        ToolResolution::Removed => return false,
+        ToolResolution::None => {}
     }
     if name.starts_with("mcp__") {
         mcp::is_codemode_tool(name)
@@ -1099,6 +1135,16 @@ pub type DynamicToolHandler = Arc<dyn Fn(Value, Value) -> DynamicToolFuture + Se
 /// `tool`/`input`/`result`/`error` back after the hook runs.
 pub type DynamicHookHandler = Arc<dyn Fn(Value) -> DynamicToolFuture + Send + Sync>;
 
+/// Calls the original (pre-override) tool under the current call
+/// context: `(name, input) -> Tool.Result-shaped JSON`
+/// (`{content, metadata, is_error}`) or an error message.
+pub type OverrideCall = Arc<dyn Fn(String, Value) -> DynamicToolFuture + Send + Sync>;
+/// A plugin's replacement execute for an existing tool (upstream
+/// `ToolEditor.update` on a foreign tool): receives the input, the
+/// call-context JSON, and the original-call capability.
+pub type OverrideHandler =
+    Arc<dyn Fn(Value, Value, OverrideCall) -> DynamicToolFuture + Send + Sync>;
+
 #[derive(Clone)]
 pub struct DynamicToolDef {
     pub name: String,
@@ -1115,17 +1161,65 @@ pub struct DynamicToolDef {
     pub output_schema: Option<Value>,
 }
 
+/// Definition metadata from a foreign-tool `editor.update` draft
+/// (upstream replaces the whole definition on commit).
+#[derive(Clone)]
+pub struct OverrideMeta {
+    pub description: String,
+    pub parameters: Value,
+    pub codemode: bool,
+    pub permission: Option<String>,
+}
+
+enum ToolOp {
+    Override(OverrideHandler, OverrideMeta),
+    Removed,
+}
+
+/// Resolution of the ordered editor ops for one tool name:
+/// replaying ops in order (upstream single-Map semantics) yields
+/// either no override, a terminal removal, or the wrapper chain
+/// bottom-to-top.
+enum ToolResolution {
+    None,
+    Removed,
+    Active(Vec<(OverrideHandler, OverrideMeta)>),
+}
+
 struct DynamicState {
     tools: Vec<DynamicToolDef>,
     before_hooks: Vec<(String, DynamicHookHandler)>,
     after_hooks: Vec<(String, DynamicHookHandler)>,
+    /// (tool name, plugin id, op) in registration order.
+    ops: Vec<(String, String, ToolOp)>,
 }
 
 static DYNAMIC_STATE: Mutex<DynamicState> = Mutex::new(DynamicState {
     tools: Vec::new(),
     before_hooks: Vec::new(),
     after_hooks: Vec::new(),
+    ops: Vec::new(),
 });
+
+fn resolve_tool_ops(state: &DynamicState, name: &str) -> ToolResolution {
+    let mut chain: Vec<(OverrideHandler, OverrideMeta)> = Vec::new();
+    for (existing, _, op) in &state.ops {
+        if existing != name {
+            continue;
+        }
+        match op {
+            ToolOp::Removed => return ToolResolution::Removed,
+            ToolOp::Override(handler, meta) => {
+                chain.push((handler.clone(), meta.clone()));
+            }
+        }
+    }
+    if chain.is_empty() {
+        ToolResolution::None
+    } else {
+        ToolResolution::Active(chain)
+    }
+}
 
 /// Replaces all registrations for `plugin_id` (used on (re)load),
 /// keeping the plugin's position in every list (upstream Map
@@ -1166,6 +1260,113 @@ pub fn register_plugin_tools(
     }
     splice_hooks(&mut state.before_hooks, plugin_id, before_hooks);
     splice_hooks(&mut state.after_hooks, plugin_id, after_hooks);
+    state.ops.retain(|(_, owner, _)| owner != plugin_id);
+}
+
+/// Registers a foreign-tool override (same-plugin re-registration
+/// replaces its previous op in place). Ignored when the tool's
+/// resolved state is Removed (upstream update on a missing entry
+/// is a no-op in the single registry map).
+pub fn register_tool_override(
+    name: &str,
+    plugin_id: &str,
+    meta: OverrideMeta,
+    handler: OverrideHandler,
+) {
+    let mut state = DYNAMIC_STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if matches!(resolve_tool_ops(&state, name), ToolResolution::Removed) {
+        return;
+    }
+    state.ops.retain(|(existing, owner, op)| {
+        !(existing == name && owner == plugin_id && matches!(op, ToolOp::Override(..)))
+    });
+    state.ops.push((
+        name.to_string(),
+        plugin_id.to_string(),
+        ToolOp::Override(handler, meta),
+    ));
+}
+
+/// Registers a foreign-tool removal (terminal in resolution).
+pub fn register_removed_tool(name: &str, plugin_id: &str) {
+    let mut state = DYNAMIC_STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    state
+        .ops
+        .push((name.to_string(), plugin_id.to_string(), ToolOp::Removed));
+}
+
+fn tool_resolution(name: &str) -> ToolResolution {
+    let state = DYNAMIC_STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    resolve_tool_ops(&state, name)
+}
+
+/// The plugin that registered the dynamic tool `name`, if any.
+pub fn dynamic_tool_plugin(name: &str) -> Option<String> {
+    DYNAMIC_STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .tools
+        .iter()
+        .find(|tool| tool.name == name)
+        .map(|tool| tool.plugin_id.clone())
+}
+
+/// Specs from foreign-tool overrides (top-of-chain metadata),
+/// honoring an agent allowlist and the codemode filter.
+pub fn override_specs(allowed: Option<&HashSet<String>>, codemode_only: bool) -> Vec<Value> {
+    let state = DYNAMIC_STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut names: Vec<&str> = Vec::new();
+    for (name, _, op) in &state.ops {
+        if matches!(op, ToolOp::Override(..)) && !names.contains(&name.as_str()) {
+            names.push(name.as_str());
+        }
+    }
+    let mut specs = Vec::new();
+    for name in names {
+        if allowed.is_some_and(|allowed| !allowed.contains(&name.to_ascii_lowercase())) {
+            continue;
+        }
+        if let ToolResolution::Active(chain) = resolve_tool_ops(&state, name)
+            && let Some((_, meta)) = chain.last()
+            && (!codemode_only || meta.codemode)
+        {
+            specs.push(json!({
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": meta.description,
+                    "parameters": meta.parameters,
+                },
+            }));
+        }
+    }
+    specs
+}
+
+/// Names of tools removed by any plugin (hidden from specs).
+pub fn removed_tool_names() -> HashSet<String> {
+    let state = DYNAMIC_STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut names: Vec<&str> = Vec::new();
+    for (name, _, _) in &state.ops {
+        if !names.contains(&name.as_str()) {
+            names.push(name.as_str());
+        }
+    }
+    names
+        .into_iter()
+        .filter(|name| matches!(resolve_tool_ops(&state, name), ToolResolution::Removed))
+        .map(str::to_string)
+        .collect()
 }
 
 pub fn unregister_plugin_tools(plugin_id: &str) {
@@ -1221,6 +1422,10 @@ pub fn dynamic_tool_specs_filtered(
         .filter(|tool| {
             allowed.is_none_or(|allowed| allowed.contains(&tool.name.to_ascii_lowercase()))
                 && (!codemode_only || tool.codemode)
+                && !matches!(
+                    resolve_tool_ops(&state, &tool.name),
+                    ToolResolution::Removed
+                )
         })
         .map(|tool| {
             json!({
@@ -1352,7 +1557,7 @@ fn output_string(result: &Value) -> String {
 /// precedence: string content, then non-empty content array, then
 /// stringified output. Non-text content parts ride along as
 /// children (Stark's structured-data channel).
-fn outcome_from_result(result: &Value, tool: &DynamicToolDef) -> ToolOutcome {
+fn outcome_from_result(result: &Value, output_schema: Option<&Value>) -> ToolOutcome {
     let mut children: Vec<Value> = Vec::new();
     let content = match result.get("content") {
         Some(Value::String(text)) if !text.is_empty() => text.clone(),
@@ -1378,9 +1583,7 @@ fn outcome_from_result(result: &Value, tool: &DynamicToolDef) -> ToolOutcome {
         }
         _ => output_string(result),
     };
-    if tool.output_schema.is_some()
-        && result.get("output").is_none()
-        && result.get("content").is_none()
+    if output_schema.is_some() && result.get("output").is_none() && result.get("content").is_none()
     {
         return ToolOutcome::err(
             "Plugin tool returned no output but declares an output schema".to_string(),
@@ -1446,7 +1649,7 @@ async fn dispatch_dynamic_tool(
     });
     let result_or_error = (current.handler)(input.clone(), call_context).await;
     let mut outcome = match &result_or_error {
-        Ok(result) => outcome_from_result(result, &current),
+        Ok(result) => outcome_from_result(result, current.output_schema.as_ref()),
         Err(message) => ToolOutcome::err(message.clone()),
     };
     for hook in dynamic_hooks(false) {
@@ -1467,7 +1670,7 @@ async fn dispatch_dynamic_tool(
                         outcome.content = message.to_string();
                     }
                 } else if let Some(result) = returned.get("result").filter(|v| v.is_object()) {
-                    outcome = outcome_from_result(result, &current);
+                    outcome = outcome_from_result(result, current.output_schema.as_ref());
                 }
             }
             Err(message) => return ToolOutcome::err(message),
@@ -1476,48 +1679,257 @@ async fn dispatch_dynamic_tool(
     outcome
 }
 
-/// Wraps a built-in dispatch with plugin `execute.before`/`after`
-/// hooks (upstream hooks wrap every tool execution, including
-/// nested program calls). Nested program calls of dynamic tools
-/// run their hooks inside `dispatch_dynamic_tool`; the Code Mode
-/// repair path enters `dispatch_inner` directly so hooks fire
-/// exactly once.
-async fn dispatch_with_plugin_hooks(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcome {
-    if dynamic_hooks(true).is_empty() && dynamic_hooks(false).is_empty() {
-        return dispatch_inner(name, args, ctx).await;
+/// Replicates dispatch_inner's policy gates for the override
+/// execution path (which never enters dispatch_inner for its own
+/// work): agent allowlist, scope contract (contract tools only),
+/// plan mode, read-only. Returns the blocked outcome when gated.
+async fn enforce_override_gates(
+    name: &str,
+    args: &Value,
+    ctx: &ToolContext,
+) -> Option<ToolOutcome> {
+    if !ctx.tool_allowed(name) {
+        ctx.audit_event(
+            "acl_denied",
+            name,
+            json!({"reason": "agent_tool_list", "scope": ctx.scope}),
+        );
+        return Some(ToolOutcome::err_class(
+            ToolErrorClass::Blocked,
+            format!(
+                "[BLOCKED] Tool '{name}' is not enabled for this agent. Change the agent's tools config or continue without it."
+            ),
+        ));
     }
-    let mut input = args.clone();
-    let current = match run_before_hooks(name, &mut input, ctx).await {
-        Ok(current) => current,
-        Err(outcome) => return outcome,
-    };
-    let mut outcome = dispatch_inner(&current, &input, ctx).await;
-    for hook in dynamic_hooks(false) {
-        let mut event = hook_event(&current, input.clone(), ctx);
-        if outcome.is_error {
-            event["status"] = json!("error");
-            event["error"] = json!({"message": outcome.content});
-        } else {
-            event["status"] = json!("completed");
-            event["result"] = json!({"content": outcome.content, "metadata": outcome.metadata});
+    if !name.starts_with("mcp__") && dynamic_tool(name).is_none() {
+        let contract_scope = canonical_code_mode_scope(&ctx.scope).to_ascii_lowercase();
+        if let Some(allowed) = contract().scope_map.get(&contract_scope)
+            && !allowed.iter().any(|tool| tool == name)
+            && contract().tool(name).is_some()
+        {
+            ctx.audit_event(
+                "acl_denied",
+                name,
+                json!({"reason": "scope_contract", "scope": ctx.scope}),
+            );
+            return Some(ToolOutcome::err_class(
+                ToolErrorClass::Blocked,
+                format!(
+                    "[BLOCKED] Tool '{name}' is not in the '{}' scope contract. Use one of: {}",
+                    ctx.scope,
+                    allowed.join(", ")
+                ),
+            ));
         }
-        match hook(event).await {
-            Ok(returned) => {
-                if outcome.is_error {
-                    if let Some(message) = returned["error"]["message"].as_str() {
-                        outcome.content = message.to_string();
-                    }
-                } else {
-                    if let Some(content) = returned["result"]["content"].as_str() {
-                        outcome.content = content.to_string();
-                    }
-                    let metadata = returned["result"]["metadata"].clone();
-                    if !metadata.is_null() {
-                        outcome.metadata = Some(metadata);
-                    }
+    }
+    if let Some(reason) = plan_mode_denial(&ctx.mode, name, args) {
+        ctx.audit_event(
+            "acl_denied",
+            name,
+            json!({"reason": "plan_mode", "scope": ctx.scope}),
+        );
+        return Some(ToolOutcome::err_class(ToolErrorClass::Blocked, reason));
+    }
+    if ctx.access == "read"
+        && let Some(reason) = read_only_denial(name, args, ctx)
+    {
+        ctx.audit_event(
+            "acl_denied",
+            name,
+            json!({"reason": "read_only", "scope": ctx.scope}),
+        );
+        return Some(ToolOutcome::err_class(ToolErrorClass::Blocked, reason));
+    }
+    None
+}
+
+/// Runs the full `dispatch()` pipeline for an original/nested
+/// call on a blocking thread. The pipeline future is not `Send`
+/// (deep reference captures across tool implementations), so the
+/// future is created and driven inside `spawn_blocking` where
+/// `block_on` polls it on that thread.
+fn dispatch_via_blocking(
+    tool_name: String,
+    tool_input: Value,
+    ctx: ToolContext,
+) -> DynamicToolFuture {
+    Box::pin(async move {
+        match tokio::task::spawn_blocking(move || {
+            let future = dispatch(&tool_name, &tool_input, &ctx);
+            match tokio::runtime::Handle::try_current() {
+                Ok(handle) => handle.block_on(future),
+                Err(_) => {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("throwaway runtime for nested dispatch");
+                    runtime.block_on(future)
                 }
             }
-            Err(message) => return ToolOutcome::err(message),
+        })
+        .await
+        {
+            Ok(outcome) => {
+                if outcome.is_error {
+                    Err(outcome.content)
+                } else {
+                    Ok(json!({
+                        "content": outcome.content,
+                        "metadata": outcome.metadata,
+                    }))
+                }
+            }
+            Err(error) => Err(format!("nested dispatch task failed: {error}")),
+        }
+    })
+}
+
+/// Executes an override chain (bottom-to-top registration order)
+/// by iterative composition: each handler receives an
+/// original-call capability invoking the chain below it,
+/// bottoming out at a full `dispatch()` of the original tool
+/// (hooks/repair/scrub included, override resolution skipped for
+/// this name so it terminates). Calls to *other* tools route
+/// through the full pipeline with their own resolution. The
+/// permission gate applies the top-of-chain definition's action.
+async fn dispatch_override_chain(
+    name: &str,
+    chain: Vec<(OverrideHandler, OverrideMeta)>,
+    input: &Value,
+    ctx: &ToolContext,
+) -> ToolOutcome {
+    let Some((_, top_meta)) = chain.last() else {
+        return dispatch_inner(name, input, ctx).await;
+    };
+    if let Some(action) = &top_meta.permission {
+        let resources = vec![name.to_string()];
+        if let Some(blocked) = crate::permissions::gate(ctx, action, &resources, name).await {
+            return blocked;
+        }
+    }
+    let call_context = json!({
+        "sessionID": ctx.chat_id,
+        "agent": ctx.mode,
+        "messageID": "",
+        "id": "",
+        "codemode": ctx.in_program,
+        "cwd": ctx.current_dir().to_string_lossy(),
+        "workspaceID": ctx.workspace_id,
+    });
+    // Bottom: the original tool via the full pipeline.
+    let bottom_ctx = ctx
+        .clone()
+        .with_nested_call(true)
+        .with_skip_tool_override(true);
+    let mut current: OverrideCall = Arc::new(move |tool_name, tool_input| {
+        let inner_ctx = bottom_ctx.clone();
+        dispatch_via_blocking(tool_name, tool_input, inner_ctx)
+    });
+    let own_name = name.to_string();
+    for (handler, _) in &chain {
+        let below = current.clone();
+        let handler = handler.clone();
+        let call_context = call_context.clone();
+        let own_name = own_name.clone();
+        let ctx_clone = ctx.clone();
+        current = Arc::new(move |tool_name, tool_input| {
+            let below = below.clone();
+            let handler = handler.clone();
+            let call_context = call_context.clone();
+            let own_name = own_name.clone();
+            let ctx_clone = ctx_clone.clone();
+            Box::pin(async move {
+                if tool_name != own_name {
+                    let inner_ctx = ctx_clone.clone().with_nested_call(true);
+                    return dispatch_via_blocking(tool_name, tool_input, inner_ctx).await;
+                }
+                handler(tool_input, call_context, below).await
+            })
+        });
+    }
+    match current(name.to_string(), input.clone()).await {
+        Ok(value) => outcome_from_result(&value, None),
+        Err(message) => ToolOutcome::err(message),
+    }
+}
+
+/// Wraps a built-in dispatch with plugin `execute.before`/`after`
+/// hooks and foreign-tool overrides (upstream hooks wrap every
+/// tool execution, including nested program calls). Nested
+/// program calls of dynamic tools run their hooks inside
+/// `dispatch_dynamic_tool`; the Code Mode repair path enters
+/// `dispatch_inner` directly so hooks fire exactly once.
+async fn dispatch_with_plugin_hooks(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcome {
+    let resolution0 = if ctx.skip_tool_override {
+        ToolResolution::None
+    } else {
+        tool_resolution(name)
+    };
+    if matches!(resolution0, ToolResolution::Removed) {
+        return ToolOutcome::err(format!("No tool named {name} currently available"));
+    }
+    let has_hooks = !dynamic_hooks(true).is_empty() || !dynamic_hooks(false).is_empty();
+    if !has_hooks && matches!(resolution0, ToolResolution::None) {
+        return dispatch_inner(name, args, ctx).await;
+    }
+    let is_dynamic_initial = dynamic_tool(name).is_some();
+    let mut input = args.clone();
+    let current = if is_dynamic_initial {
+        name.to_string()
+    } else {
+        match run_before_hooks(name, &mut input, ctx).await {
+            Ok(current) => current,
+            Err(outcome) => return outcome,
+        }
+    };
+    let resolution = if ctx.skip_tool_override {
+        ToolResolution::None
+    } else {
+        tool_resolution(&current)
+    };
+    if matches!(resolution, ToolResolution::Removed) {
+        return ToolOutcome::err(format!("No tool named {current} currently available"));
+    }
+    let mut outcome = match &resolution {
+        ToolResolution::Active(chain) => {
+            if let Some(blocked) = enforce_override_gates(&current, &input, ctx).await {
+                return blocked;
+            }
+            dispatch_override_chain(&current, chain.clone(), &input, ctx).await
+        }
+        _ => dispatch_inner(&current, &input, ctx).await,
+    };
+    // Dynamic tools run their own hooks inside dispatch_dynamic_tool
+    // (also when reached via an override's original call at the
+    // bottom of the chain); wrapper hooks apply to builtins.
+    if !is_dynamic_initial && dynamic_tool(&current).is_none() {
+        for hook in dynamic_hooks(false) {
+            let mut event = hook_event(&current, input.clone(), ctx);
+            if outcome.is_error {
+                event["status"] = json!("error");
+                event["error"] = json!({"message": outcome.content});
+            } else {
+                event["status"] = json!("completed");
+                event["result"] = json!({"content": outcome.content, "metadata": outcome.metadata});
+            }
+            match hook(event).await {
+                Ok(returned) => {
+                    if outcome.is_error {
+                        if let Some(message) = returned["error"]["message"].as_str() {
+                            outcome.content = message.to_string();
+                        }
+                    } else {
+                        if let Some(content) = returned["result"]["content"].as_str() {
+                            outcome.content = content.to_string();
+                        }
+                        let metadata = returned["result"]["metadata"].clone();
+                        if !metadata.is_null() {
+                            outcome.metadata = Some(metadata);
+                        }
+                    }
+                }
+                Err(message) => return ToolOutcome::err(message),
+            }
         }
     }
     outcome
@@ -1691,6 +2103,16 @@ pub fn program_specs_for_run_full(
             .collect()
     });
     for spec in dynamic_tool_specs_filtered(dynamic_allowed.as_ref(), true) {
+        if let Some(existing) = specs
+            .iter_mut()
+            .find(|existing| spec_name(existing) == spec_name(&spec))
+        {
+            *existing = spec;
+        } else {
+            specs.push(spec);
+        }
+    }
+    for spec in override_specs(dynamic_allowed.as_ref(), true) {
         if let Some(existing) = specs
             .iter_mut()
             .find(|existing| spec_name(existing) == spec_name(&spec))
@@ -2054,7 +2476,12 @@ pub async fn dispatch(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcom
             repaired = tool_repair::rename_shell_cwd(&repaired);
         }
     }
-    let outcome = if dynamic_tool(effective).is_some() || effective == "execute" {
+    let dynamic_with_override = dynamic_tool(effective).is_some()
+        && !ctx.skip_tool_override
+        && !matches!(tool_resolution(effective), ToolResolution::None);
+    let outcome = if effective == "execute"
+        || (dynamic_tool(effective).is_some() && !dynamic_with_override)
+    {
         dispatch_inner(effective, &repaired, ctx).await
     } else {
         dispatch_with_plugin_hooks(effective, &repaired, ctx).await
@@ -2280,13 +2707,14 @@ async fn dispatch_inner(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutc
     // built-ins; direct calls to those tools in `Only` mode are repaired into
     // a one-call program so the model gets the result and a nudge instead of
     // a dead end.
-    if ctx.in_program && !codemode_tool_is_catalog(name, ctx.codemode_full()) {
+    if !ctx.nested_call && ctx.in_program && !codemode_tool_is_catalog(name, ctx.codemode_full()) {
         return ToolOutcome::err_class(
             ToolErrorClass::Blocked,
             format!("{name} cannot be called from inside execute. Call it directly instead."),
         );
     }
-    if !ctx.in_program
+    if !ctx.nested_call
+        && !ctx.in_program
         && ctx.codemode_available
         && codemode_tool_is_catalog(name, ctx.codemode_full())
     {

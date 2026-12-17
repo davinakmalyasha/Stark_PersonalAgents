@@ -11,9 +11,9 @@
 //! goal state (storage only), optimize ×4, verbosity, identity.
 //!
 //! DIVERGES FROM vendor/opencode (packages/core/src/plugin/):
-//! - External JS plugin loading (module/supervisor/host Effect context)
-//!   does not exist yet; internal plugins are compiled registrations.
-//!   The async-load law applies trivially: built-ins are registered
+//! - External JS plugins load in `stark-js-host` (QuickJS); this
+//!   module holds the compiled-in builtin plugins. The async-load
+//!   law applies trivially to the built-ins: they are registered
 //!   before the first run, so session entry points never wait.
 //! - Goal judge background shells come from the durable shell store
 //!   (this session's running shells only); upstream's idle event also

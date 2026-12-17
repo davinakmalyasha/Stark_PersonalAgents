@@ -169,7 +169,9 @@ Terminal stream failures and cancellations emit
 ephemeral metadata and `session.tool.durable` takeover data are
 not emitted; parallel-batch terminals emit in call order (not
 completion order); retry delay policy is Stark's providers
-backoff (no jitter/floor). Canonical events are live-only (not
+backoff (fallback ±10% jitter with 200ms floor via
+`backoff_delay`; only the server-advised `Retry-After` path is
+jitter-free). Canonical events are live-only (not
 yet in the durable replay). Stark `delta` events remain
 byte-identical for existing clients.
 
@@ -250,8 +252,9 @@ Model context follows upstream OpenCode (`session/context.ts`,
   added/changed/removed; hidden references still list via
   `GET /api/reference` (public source shape). Stark's home-memory
   guidance moved to its own `core/home-memory` key.
-- Divergences: `machines` has no Stark counterpart beyond its assembled
-  source; discovery has no file watcher
+- Divergences: the full `machines` subsystem sits behind the
+  `machines` flag with its instruction source fully wired; discovery
+  has no file watcher
   (files are re-read per selection, so edits land on the next step) and the
   global file is the harness `.deep_agents` dir instead of the user config
   dir; the default
@@ -336,8 +339,9 @@ Shell execution mirrors upstream OpenCode (`Shell`/`Pty` services):
 
 Divergences from upstream are marked inline with
 `// DIVERGES FROM vendor/opencode (<path>): <reason>` (legacy poll
-transport on `/api/pty` instead of the PTY WebSocket — exited-session
-attach returns remaining output instead of closing — sandbox-built PTY
+transport on `/api/pty` alongside the canonical PTY WebSocket —
+exited-session attach returns remaining output instead of closing —
+sandbox-built PTY
 environment, in-process shell fallback when `STARK_SHELL_DAEMON=0` or
 the daemon binary cannot spawn, Stark permission engine in front of
 shell creation, legacy `bash` arguments (`timeoutMs`,
@@ -653,8 +657,30 @@ History replay lowers synthetics to user messages (upstream
 `to-llm-message`), preserving discovery paths for
 instruction-state reseeding; arbitrary metadata beyond
 instruction paths is retained in the rollout/projection but not
-in LLM entries. REPL-empty, output-limit-continuation, and
-restart synthetic producers are not yet ported (queued).
+in LLM entries. Output-limit continuation exists in-memory but is
+not a durable synthetic record/`session.synthetic` emit; restart
+codemode notices are delivered as background-result inbox items, not
+`session.synthetic` records. The suspended-turn resume producer
+is ported: at boot, chats whose last turn never reached a natural
+terminal (unfinished turn, or a shutdown `Interrupted` idle —
+Stark's cancel token carries no reason) get a durable per-turn
+resume count (keyed by turn id in `execution_resume`, incremented
+before the resumed turn runs); past 10 attempts the turn is
+terminalized (`TurnAborted` + idle `failed` with `Execution was
+interrupted repeatedly and will not be resumed automatically.`,
+delivering rows cancelled, `session.execution.failed` emitted,
+goal paused, counter cleared). Otherwise a `Continuing after
+restart` synthetic (`metadata {notice: "restart"}`) is admitted
+retimed just before the interrupted turn's rows so the resumed
+run claims it first; archived chats and Code Mode marker sessions
+are skipped (markers belong to the Code Mode restart path; the
+dead-worker cleanup/adoption classification is not ported).
+Background shells are recovered the same boot: daemon-known
+shells are re-watched and report on completion, lost shells get
+a parked `Command cancelled because the server restarted`
+synthetic (foreground parts stay running in the rollout —
+upstream settles them as backgrounded). The REPL-empty producer
+remains unported.
 Secondary SQL/session-entry stores still record synthetic
 deliveries with user role (rollout is canonical).
 
@@ -889,7 +915,13 @@ document's `mcp` key merges over `.deep_agents/mcp_servers.json`
 harness-global). `disabled` servers skip startup;
 `POST /api/mcp/servers/{name}/connect` overrides until restart and
 `/disconnect` stops the session runtime-only (status `disabled`),
-mirroring upstream. `oauth:false` surfaces a 401 as a plain
+mirroring upstream. The upstream aliases are registered alongside
+the legacy `{servers}` routes: `GET /api/mcp` returns the location
+envelope (`{location, data}`) with upstream `Mcp.Server` items
+(`{name, status:{status,…}, title?}`), and
+`PUT|DELETE /api/experimental/mcp/{server}` plus
+`POST …/connect|disconnect` answer `204` (unknown servers get the
+tagged `McpServerNotFoundError` 404). `oauth:false` surfaces a 401 as a plain
 failure. Protocol negotiation (`2026-07-28` probing) and pooled
 connections are stored config only — rmcp negotiates its default
 revision set (documented divergence).
@@ -1086,8 +1118,9 @@ auto-decline), results formatted upstream-style with Published
 lines; errors map 429/401 verbatim, other statuses generic.
 The Console stack is now complete (sign-in, refresh, remote
 config application, lists sync, watches, artifacts, search);
-remaining divergence is only the absent generic plugin host
-(Phase 11).
+remaining divergences are the single-process hub (no
+multi-Location refcount) and the watches WS ack lane (also sent
+via HTTP `/ack`).
 
 Connection attempts: `POST /api/integration/{id}/connect/oauth`
 begins an MCP OAuth attempt (10-minute lifetime; browser callback
@@ -1221,7 +1254,7 @@ batches, clears on answer/new prompt/view (>5s)/delete. Push
 
 ## Generate
 
-`/api/experimental/generate/{text,image,transcription,decisions,
+`/api/experimental/generate/{text,image,speech,transcription,decisions,
 video}` (plus legacy `/generate` = text) mirrors upstream:
 resolution is explicit model → `experimental.<kind>_generate`
 config preference → session provider's first of kind → active →
@@ -1229,7 +1262,11 @@ any; typed errors (model-not-found 404, unsupported-kind 400,
 provider 502, unavailable 503). Image runs over the
 OpenAI-compatible images API (generations/edits, URL results
 downloaded inline); transcription over `/audio/transcriptions`;
-decisions over chat completions with probability validation.
+speech over `/audio/speech` returns raw audio bytes with the
+format's media type (mp3 `audio/mpeg`, opus `audio/ogg`, …;
+providers without a `base_url` fail typed unavailable and
+`timestamps:true` is rejected); decisions over chat completions
+with probability validation.
 Tools: `generate_image` (foreground — divergence from upstream's
 background job + synthetic notice), `classify` (decision model
 with chat fallback), `generate_video` (registered only when a
@@ -1348,11 +1385,20 @@ to `sh`; policy preparation stays in the tools layer; env =
 session overlay without secrets — the worker injects its own);
 foreground races completion/cancel/timeout exactly like local
 shell, background/timeout detach with `<background-result>`
-notification. Divergences: no link failover/draining, approvals
-ride the broker question instead of permission rules
-(machine_forward uses the canonical asker when attached), `cd` external
-authorization is not enforced (documented), machine shell env
-does not forward caller `env_extra` beyond the session overlay.
+notification. Link failover follows upstream `connect`: a
+restarted instance loses the superseded link and every draining
+link at once; a same-instance replacement with pending RPCs or
+open mux channels drains make-before-break (GOAWAY Superseded
+`link superseded`, 5s grace, pending entries tagged by
+connection and failed only for the draining link; the serve loop
+lingers until its next message or carrier end after the grace
+fires, where upstream interrupts the stream at once). Machine
+removal also loses draining links. Divergences: approvals ride
+the broker question instead of permission rules (machine_forward
+uses the canonical asker when attached), `cd` external
+authorization is not enforced (documented); machine shell env
+merges the session overlay (per-spawn Stark vars win) but does
+not forward caller `env_extra`.
 
 Client-hosted MCP attach: `POST /api/experimental/client-mcp/token`
 (header `x-opencode-ticket: 1` + origin check) mints a single-use
@@ -1385,8 +1431,7 @@ explicit dispose; internal definitions register at startup (no
 activation wait — the async-load law). Definition events publish
 as `rpc.<id>.<event>` on the owning session's event stream.
 Declared-error schemas are not validated yet (handlers return typed
-failures verbatim); schema-validated definitions land with external
-JS plugins (Phase 11).
+failures verbatim).
 
 ## Internal plugins
 
@@ -1413,8 +1458,11 @@ transcribed (upstream cut/limit rules) into an admitted
 maintenance-session prompt, watermark advancing only on
 acceptance), fork-notice (queued synthetic on session fork).
 
-Documented divergences: no external JS plugin loading yet (Phase
-11); the goal judge's background list is this session's running
+Documented divergences: external JS plugins load via the QuickJS
+host (`stark-js-host`, activated from `stark-server`'s
+`permissions.rs`), but service-provided host domains (`ctx.*`)
+beyond tool/storage/options/location are throwing stubs; the goal
+judge's background list is this session's running
 shells (offering `wait` only while one runs) and idle returns
 early while the session's own subagent is running (image/video/
 codemode background kinds have no Stark idle-event equivalent);
@@ -1423,9 +1471,7 @@ the 30-minute wait-limit timer arms on execution success and on a
 by descendant step activity (`touch`), and settles only the goal
 captured at arm time; warming pings are
 single-message (no session context) and the cache-miss stop is
-skipped (Stark usage has cache reads but no cache-write count);
-compaction requests run the verbosity rule but not the
-goal-context reminder splice.
+skipped (Stark usage has cache reads but no cache-write count).
 
 ## Projects and worktrees
 
@@ -1748,11 +1794,19 @@ cancel publish before settling state; publish failure cannot
 roll back in Stark (broadcast emit is infallible). Events
 `form.created` (`{form}`), `form.replied` (`{id, sessionID,
 answer}`), and `form.cancelled` (`{id, sessionID}`) publish on
-the owning session's streams. The only canonical HTTP surface
-is `GET /api/form` (location envelope, pending forms only);
-create/ask/reply/cancel are producer APIs (plugin host Phase 11,
-MCP elicitation migration queued — Stark elicitation still
-routes through the question broker). The `question` tool keeps
+the owning session's streams. Canonical HTTP surfaces:
+`GET /api/form` (location envelope, pending forms only) and the
+session-scoped routes `GET|POST /api/session/{id}/form`,
+`GET|DELETE …/form/{form_id}` (cancel takes `?message=`), and
+`POST …/form/{form_id}/reply`, answering `{data}` with
+`Form.Info`/`Form.Detail` and upstream's tagged
+`FormNotFoundError`/`FormAlreadySettledError`/
+`FormInvalidAnswerError` (create conflicts map to
+`ConflictError`, field validation to `InvalidRequestError`).
+`ask` remains a producer API with no production producers yet
+(the plugin host exposes no form domain yet and MCP elicitation
+migration is queued — Stark elicitation still routes through the
+question broker). The `question` tool keeps
 its divergent broker path for now. The list route accepts
 Stark's flat `directory=` parameter (not upstream's canonical
 `location[directory]`/header, which are ignored) and echoes
@@ -1804,8 +1858,8 @@ at run start), title-generation variant stripping (Stark derives
 titles from the first user message), Responses-API audio
 modality (no Stark Responses audio path), store subpath root
 fallback (Stark sessions have no subpath), and the plugin
-`experimental.step` hook (no Stark plugin step-hook surface;
-Phase 11 plugin hosts will need it).
+`experimental.step` hook (the Stark plugin hosts expose no step
+hook).
 
 ## Invariants
 

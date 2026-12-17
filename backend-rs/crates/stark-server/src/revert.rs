@@ -5,13 +5,15 @@
 //! Stark mapping: upstream snapshot trees become checkpoint run
 //! manifests (`stark_tools::Checkpoint`): a run's `before` blobs are
 //! its steps' start states and `after` blobs its end states. Turns
-//! use legacy semantics (Stark has no idle markers): a user
-//! message's turn spans until the next user message. DIVERGES FROM
+//! use legacy semantics (turn-ranging ignores the durable idle
+//! rollout records Stark does write): a user message's turn spans
+//! until the next user message. DIVERGES FROM
 //! vendor/opencode (packages/core/src/session/diff.ts): steered
 //! prompts form their own turns instead of joining the busy turn,
 //! there are no location switches to span, and the committed arm
-//! skips instruction-state rewind / blob & REPL release (no
-//! seq-keyed equivalents in Stark).
+//! skips instruction-state rewind and REPL release (no seq-keyed
+//! equivalents in Stark) while releasing blob refs from the
+//! boundary via `release_blob_refs_from`.
 
 use super::*;
 

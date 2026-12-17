@@ -16,8 +16,9 @@
 //! `metadata.keepID` and rebuilt by history loading, never stored twice.
 //!
 //! DIVERGES FROM vendor/opencode (packages/core/src/session/compaction.ts):
-//! no compaction-agent model override — the session model writes the
-//! summary; native compaction always reports unsupported-operation
+//! a configured compaction agent model overrides the summary model
+//! id on the session provider client (see `compaction_model_for` in
+//! `lib.rs`); native compaction always reports unsupported-operation
 //! because no Stark provider implements it (the plumbing and history
 //! boundary handling are ported regardless). Context hooks do run on
 //! compaction requests (the goal reminder splice), matching upstream's

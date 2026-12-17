@@ -10,9 +10,10 @@
 //! agent (last: it changes on agent switch, so everything above stays cached).
 //!
 //! DIVERGES FROM vendor/opencode (packages/core/src/session/context.ts):
-//! machines have no Stark counterpart and read `Removed` through an
-//! empty source preserving the upstream key; references exist only as
-//! the home-memory `files` workspace description (flag-gated).
+//! machines and references are wired: `machines_source` (the full
+//! machines subsystem, behind the `machines` flag) and
+//! `reference_guidance_source` feed the combine order above; the
+//! home-memory `files` workspace description remains flag-gated.
 
 use std::collections::BTreeMap;
 use std::path::Path;

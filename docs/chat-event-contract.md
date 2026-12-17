@@ -1416,12 +1416,20 @@ open mux channels drains make-before-break (GOAWAY Superseded
 connection and failed only for the draining link; the serve loop
 lingers until its next message or carrier end after the grace
 fires, where upstream interrupts the stream at once). Machine
-removal also loses draining links. Divergences: approvals ride
+removal also loses draining links. Peer links this home ended
+while a worker was away are replayed as spawned `peer-close`
+requests after connection registration rather than synchronously
+inside `connect` (end state equivalent; first RPC ordering can
+differ). Divergences: approvals ride
 the broker question instead of permission rules (machine_forward
 uses the canonical asker when attached), `cd` external
 authorization is not enforced (documented); machine shell env
 merges the session overlay (per-spawn Stark vars win) but does
-not forward caller `env_extra`.
+not forward caller `env_extra`. The worker client's pull-mode
+and stdio surfaces (`worker-client.ts`: `serveDirect` dialing
+and `ssh ... opencode-worker stdio` framing) are not ported —
+upstream callers are SDK-side workspace drivers, no home-server
+route uses them.
 
 Client-hosted MCP attach: `POST /api/experimental/client-mcp/token`
 (header `x-opencode-ticket: 1` + origin check) mints a single-use

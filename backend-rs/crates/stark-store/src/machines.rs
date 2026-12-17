@@ -192,10 +192,11 @@ impl ChatStore {
         let Some(mut record) = self.machine_get(name).await? else {
             return Ok(None);
         };
-        if record.join_token_hash.is_empty()
-            || record.join_token_hash != presented_hash
-            || record.join_expires_ms <= crate::now_iso_ms()
-        {
+        // Spent on the try, not on success (upstream `join` removes
+        // the invitation before the expiry / replace / key checks:
+        // one join string pairs one worker, whatever happens next —
+        // an expired invite is consumed by its first presenting try).
+        if record.join_token_hash.is_empty() || record.join_token_hash != presented_hash {
             return Ok(None);
         }
         // Transient join-check inputs for the caller (upstream reads
@@ -212,6 +213,24 @@ impl ChatStore {
         self.machine_put(&stored).await?;
         record.join_expires_ms = spent_expires;
         Ok(Some(record))
+    }
+
+    /// Drops a pending invite (upstream `findInvitation` sweep removes
+    /// expired invitations as it scans). Returns whether one was set.
+    pub async fn machine_clear_invite(&self, name: &str) -> Result<bool, StoreError> {
+        self.machines_ensure().await?;
+        let Some(record) = self.machine_get(name).await? else {
+            return Ok(false);
+        };
+        if record.join_token_hash.is_empty() {
+            return Ok(false);
+        }
+        let mut stored = record;
+        stored.join_token_hash = String::new();
+        stored.join_expires_ms = 0;
+        stored.updated_at = crate::now_iso_ms();
+        self.machine_put(&stored).await?;
+        Ok(true)
     }
 
     /// Records (or clears) the last hello refusal for status

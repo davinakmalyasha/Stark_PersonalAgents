@@ -40,7 +40,10 @@ const FIRST: usize = KEY_LEN;
 #[allow(dead_code)]
 const SECOND: usize = KEY_LEN + KEY_LEN + TAG_LEN + (KEY_LEN + SIGNATURE_LEN) + TAG_LEN;
 const THIRD: usize = KEY_LEN + TAG_LEN + (KEY_LEN + SIGNATURE_LEN + 1 + KEY_LEN) + TAG_LEN;
-const DEADLINE: Duration = Duration::from_secs(10);
+/// Upstream `DEADLINE`: one 10s budget covering the Noise
+/// handshake AND the worker hello read (Link.serveWith wraps both
+/// in a single `Effect.timeout(DEADLINE)`).
+pub const DEADLINE: Duration = Duration::from_secs(10);
 pub const REKEY_INTERVAL: u64 = 1 << 20;
 pub const PROTOCOL_MIN: i64 = 3;
 /// The highest protocol this home serves (4 = mux-v1, served by
@@ -77,9 +80,14 @@ impl HomeIdentity {
 }
 
 /// Upstream `Identity.verify`: exact-length keys only; malformed never
-/// throws. (Ed25519 strict verification — upstream's Node verifier also
-/// accepts small-order keys; honest signatures verify either way.)
+/// throws. Non-strict verification, like upstream's Node verifier,
+/// which deliberately accepts small-order and non-canonically encoded
+/// worker keys (a worker's key is chosen by whoever holds its
+/// invitation; choosing a key anyone can sign for is no more than
+/// publishing its private key; the home's key is real and honest
+/// signatures verify either way).
 pub fn verify_signature(public: &[u8], bytes: &[u8], signature: &[u8]) -> bool {
+    use ed25519_dalek::Verifier as _;
     if public.len() != KEY_LEN || signature.len() != SIGNATURE_LEN {
         return false;
     }
@@ -89,7 +97,7 @@ pub fn verify_signature(public: &[u8], bytes: &[u8], signature: &[u8]) -> bool {
     let Ok(sig) = ed25519_dalek::Signature::from_slice(signature) else {
         return false;
     };
-    key.verify_strict(bytes, &sig).is_ok()
+    key.verify(bytes, &sig).is_ok()
 }
 
 fn identity_file(harness_root: &Path) -> PathBuf {
@@ -112,9 +120,14 @@ fn load_seed(file: &Path) -> Result<[u8; KEY_LEN], String> {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt as _;
-                if let Ok(metadata) = std::fs::metadata(file)
-                    && metadata.permissions().mode() & 0o077 != 0
-                {
+                // Fail closed: a key that cannot be checked is unusable.
+                let metadata = std::fs::metadata(file).map_err(|error| {
+                    format!(
+                        "Cannot use the home key at {}: could not be read: {error}",
+                        file.display()
+                    )
+                })?;
+                if metadata.permissions().mode() & 0o077 != 0 {
                     return Err(format!(
                         "Cannot use the home key at {}: its mode {:o} lets other users read it; run \"chmod 600 {}\"",
                         file.display(),
@@ -140,12 +153,17 @@ fn load_seed(file: &Path) -> Result<[u8; KEY_LEN], String> {
                         std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
                 }
             }
-            // `wx` never replaces a key another process wrote first.
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(file)
+            // `wx` never replaces a key another process wrote
+            // first; mode 0o600 is set at creation so the seed is
+            // never briefly readable by other users.
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
             {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                options.mode(0o600);
+            }
+            match options.open(file) {
                 Ok(mut handle) => {
                     use std::io::Write as _;
                     handle
@@ -319,6 +337,39 @@ impl Rekeying {
         }
     }
 
+    /// Rebuilds rekeying over a restored transport with pre-counted
+    /// directions (upstream `Frames.rekeying(transport, interval,
+    /// counted)`): each direction counts on from its nonce modulo the
+    /// interval, since both start at zero and step once per message.
+    /// `sent`/`received` are the *passed* counts (upstream resume
+    /// passes `nonce % interval`).
+    pub fn resumed(
+        transport: crate::machine_noise::Transport,
+        interval: u64,
+        sent: u64,
+        received: u64,
+    ) -> Self {
+        let modulo = |count: u64| if interval > 0 { count % interval } else { 0 };
+        Self {
+            send: transport.send,
+            send_count: modulo(sent),
+            receive: transport.receive,
+            receive_count: modulo(received),
+            interval,
+        }
+    }
+
+    /// Both directions' live cipher state for a resumable snapshot
+    /// (upstream `Transport.snapshot`: keys and next nonces).
+    pub fn transport_snapshot(
+        &self,
+    ) -> Option<(
+        crate::machine_noise::CipherSnapshot,
+        crate::machine_noise::CipherSnapshot,
+    )> {
+        Some((self.send.state()?, self.receive.state()?))
+    }
+
     pub fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, String> {
         let out = self
             .send
@@ -454,8 +505,9 @@ pub fn valid_machine_name(name: &str) -> bool {
 async fn timed_receive(
     rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
     expected: usize,
+    deadline: tokio::time::Instant,
 ) -> Result<Vec<u8>, Refused> {
-    match tokio::time::timeout(DEADLINE, rx.recv()).await {
+    match tokio::time::timeout_at(deadline, rx.recv()).await {
         Ok(Some(message)) if message.len() == expected => Ok(message),
         _ => Err(Refused),
     }
@@ -464,8 +516,9 @@ async fn timed_receive(
 async fn timed_send(
     tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
     message: Vec<u8>,
+    deadline: tokio::time::Instant,
 ) -> Result<(), Refused> {
-    tokio::time::timeout(DEADLINE, tx.send(message))
+    tokio::time::timeout_at(deadline, tx.send(message))
         .await
         .map_err(|_| Refused)?
         .map_err(|_| Refused)
@@ -511,10 +564,32 @@ pub async fn accept_handshake(
     tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
     authenticate: &dyn Authenticate,
 ) -> Result<(String, String, Rekeying), Refused> {
+    accept_handshake_until(
+        static_pair,
+        home,
+        rx,
+        tx,
+        authenticate,
+        tokio::time::Instant::now() + DEADLINE,
+    )
+    .await
+}
+
+/// `accept_handshake` under an explicit shared deadline (upstream:
+/// handshake and the following hello read share one DEADLINE), so
+/// the caller can keep reading the hello with the remaining budget.
+pub async fn accept_handshake_until(
+    static_pair: KeyPair,
+    home: &HomeIdentity,
+    rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
+    tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
+    authenticate: &dyn Authenticate,
+    deadline: tokio::time::Instant,
+) -> Result<(String, String, Rekeying), Refused> {
     let run = async {
         let mut noise = Handshake::new(false, PROLOGUE, static_pair, None).map_err(|_| Refused)?;
         // Message 1: worker ephemeral (32 bytes).
-        let first = timed_receive(rx, FIRST).await?;
+        let first = timed_receive(rx, FIRST, deadline).await?;
         noise.read(&first).map_err(|_| Refused)?;
         let h1 = noise.hash().ok_or(Refused)?;
         let _ = h1;
@@ -528,11 +603,11 @@ pub async fn accept_handshake(
         signed.extend_from_slice(&noise.hash().ok_or(Refused)?);
         payload.extend_from_slice(&home.sign(&signed));
         let second = noise.write(&payload).map_err(|_| Refused)?;
-        timed_send(tx, second).await?;
+        timed_send(tx, second, deadline).await?;
         let h2 = noise.hash().ok_or(Refused)?;
         // Message 3: worker static (encrypted) + encrypted payload
         // (worker key || sig(MACHINE || worker static || h2) || flag || secret).
-        let third = timed_receive(rx, THIRD).await?;
+        let third = timed_receive(rx, THIRD, deadline).await?;
         let payload = noise.read(&third).map_err(|_| Refused)?;
         if payload.len() != KEY_LEN + SIGNATURE_LEN + 1 + KEY_LEN {
             return Err(Refused);
@@ -559,14 +634,161 @@ pub async fn accept_handshake(
         let welcome = ciphers
             .encrypt(welcome_name(&machine).as_bytes())
             .map_err(|_| Refused)?;
-        timed_send(tx, welcome).await?;
+        timed_send(tx, welcome, deadline).await?;
         let key_b64 = b64url_encode(&key);
         Ok((machine, key_b64, ciphers))
     };
-    match tokio::time::timeout(DEADLINE, run).await {
+    match tokio::time::timeout_at(deadline, run).await {
         Ok(result) => result,
         Err(_) => Err(Refused),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Resumable link state (upstream Link.Resumable / Link.resume)
+
+/// What `resume` needs to carry on a link `serve` was serving, with no
+/// handshake and no hello (upstream `Link.Resumable`): the machine
+/// the handshake proved, the hello the driver is given, and both
+/// ciphers as they stand. The transport inside is a live key and
+/// nonce: whoever holds it must keep a single copy in use.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Resumable {
+    pub machine: String,
+    pub hello: Value,
+    /// Worker key the handshake proved, base64url (absent in states
+    /// saved before it was carried).
+    pub key: Option<String>,
+    /// Cipher snapshots: (key, next nonce) for each direction.
+    pub send: crate::machine_noise::CipherSnapshot,
+    pub receive: crate::machine_noise::CipherSnapshot,
+    /// Present on protocol 4 (`mux-v1`) links so a restored link
+    /// restores channel 1 credits and channel IDs.
+    pub mux: Option<crate::machine_mux::ResumableState>,
+}
+
+fn cipher_snapshot_json(snapshot: &crate::machine_noise::CipherSnapshot) -> Value {
+    json!({"key": b64url_encode(&snapshot.0), "nonce": snapshot.1.to_string()})
+}
+
+fn cipher_snapshot_from_json(value: &Value) -> Option<crate::machine_noise::CipherSnapshot> {
+    let key = value.get("key").and_then(Value::as_str)?;
+    let key: [u8; KEY_LEN] = b64url_decode(key)?.try_into().ok()?;
+    let nonce = value
+        .get("nonce")
+        .and_then(|nonce| {
+            nonce
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| nonce.as_u64().map(|number| number.to_string()))
+        })?
+        .parse::<u64>()
+        .ok()?;
+    Some((key, nonce))
+}
+
+fn mux_state_json(state: &crate::machine_mux::ResumableState) -> Value {
+    json!({
+        "cs": state.control_send_credit,
+        "cr": state.control_recv_credit,
+        "cc": state.control_consumed,
+        "cw": state.control_window,
+        "nc": state.next_channel_id,
+        "lr": state.last_remote_channel_id,
+        "mb": state.peer_max_bulk_payload,
+        "ps": state.peer_settings_received,
+    })
+}
+
+fn mux_state_from_json(value: &Value) -> Option<crate::machine_mux::ResumableState> {
+    let number = |key: &str| value.get(key).and_then(Value::as_u64).map(|n| n as u32);
+    Some(crate::machine_mux::ResumableState {
+        control_send_credit: number("cs")?,
+        control_recv_credit: number("cr")?,
+        control_consumed: number("cc")?,
+        control_window: number("cw")?,
+        next_channel_id: number("nc")?,
+        last_remote_channel_id: number("lr")?,
+        peer_max_bulk_payload: number("mb")?,
+        peer_settings_received: value.get("ps").and_then(Value::as_bool)?,
+    })
+}
+
+impl Resumable {
+    /// Wire/JSON form for a durable attachment (upstream Resumable
+    /// schema: key base64url, nonce decimal string, mux `cs/cr/cc/
+    /// cw/nc/lr/mb/ps`).
+    pub fn to_json(&self) -> Value {
+        let mut value = json!({
+            "machine": self.machine,
+            "hello": self.hello,
+            "transport": {
+                "send": cipher_snapshot_json(&self.send),
+                "receive": cipher_snapshot_json(&self.receive),
+            },
+        });
+        if let Some(key) = &self.key {
+            value["key"] = json!(key);
+        }
+        if let Some(mux) = &self.mux {
+            value["mux"] = mux_state_json(mux);
+        }
+        value
+    }
+
+    /// Inverse of `to_json`; `None` for any missing/malformed field.
+    pub fn from_json(value: &Value) -> Option<Self> {
+        let machine = value.get("machine").and_then(Value::as_str)?.to_string();
+        let hello = value.get("hello")?.clone();
+        if !hello.is_object() {
+            return None;
+        }
+        let transport = value.get("transport")?;
+        let send = cipher_snapshot_from_json(transport.get("send")?)?;
+        let receive = cipher_snapshot_from_json(transport.get("receive")?)?;
+        let key = match value.get("key") {
+            Some(Value::Null) | None => None,
+            Some(Value::String(key)) => Some(key.clone()),
+            Some(_) => return None,
+        };
+        let mux = match value.get("mux") {
+            Some(Value::Null) | None => None,
+            Some(mux) => Some(mux_state_from_json(mux)?),
+        };
+        Some(Self {
+            machine,
+            hello,
+            key,
+            send,
+            receive,
+            mux,
+        })
+    }
+}
+
+/// Carries on a link from a saved state (upstream `Link.resume`
+/// cipher part): restores the transport, continues each direction's
+/// rekey count from its nonce modulo `interval`, and refuses a
+/// protocol-4 state without its mux resumable state (upstream
+/// `state.hello.protocol === 4 && !state.mux` → Refused; a refused
+/// state would otherwise lose channel-1 credits/IDs silently) and
+/// any unusable cipher snapshot. The caller skips the handshake and
+/// hello entirely and opens the link with the restored ciphers and
+/// `state.mux` as the mux session's initial state.
+pub fn resume_ciphers(state: &Resumable, interval: u64) -> Result<Rekeying, Refused> {
+    let protocol = state.hello.get("protocol").and_then(Value::as_i64);
+    if protocol == Some(4) && state.mux.is_none() {
+        return Err(Refused);
+    }
+    let transport =
+        crate::machine_noise::restore_transport(state.send, state.receive).map_err(|_| Refused)?;
+    let modulo = |count: u64| if interval > 0 { count % interval } else { 0 };
+    Ok(Rekeying::resumed(
+        transport,
+        interval,
+        modulo(state.send.1),
+        modulo(state.receive.1),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -967,6 +1189,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn accept_handshake_until_refuses_past_deadline() {
+        let home = test_home();
+        let static_pair = machine_noise::key_pair(&[31u8; 32]).unwrap();
+        let (_tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+        let (server_tx, _server_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+        let past = tokio::time::Instant::now() - std::time::Duration::from_millis(1);
+        let outcome = accept_handshake_until(
+            static_pair,
+            &home,
+            &mut rx,
+            &server_tx,
+            &|_key, _has_secret, _secret| async move { Err(Refused) },
+            past,
+        )
+        .await;
+        assert!(outcome.is_err(), "past deadline refuses at once");
+    }
+
+    #[tokio::test]
     async fn handshake_and_frames_round_trip() {
         // Worker (initiator) side simulated with the same Noise impl:
         // a full XX exchange must produce matching transports, then
@@ -1041,5 +1282,93 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(got, br#"{"type":"hello"}"#);
+    }
+
+    #[test]
+    fn resume_ciphers_restores_transport_and_rekey_counts() {
+        // A real directional pair: home sends key [7;32], receives
+        // [9;32]. Peer is the mirror. 3 messages pass; snapshots are
+        // taken at nonce 3 and resume with count 3; messages 4..8
+        // (message 4 crosses the rekey boundary at interval 4) stay
+        // readable both ways, so both sides derived the same rekeyed
+        // keys from the snapshotted state.
+        let make_home =
+            || crate::machine_noise::restore_transport(([7u8; 32], 0), ([9u8; 32], 0)).unwrap();
+        let make_peer =
+            || crate::machine_noise::restore_transport(([9u8; 32], 0), ([7u8; 32], 0)).unwrap();
+        let mut home = Rekeying::new(make_home(), 4);
+        let mut peer = Rekeying::new(make_peer(), 4);
+        for step in 0..3u8 {
+            let frame = home.encrypt(&[step]).unwrap();
+            assert_eq!(peer.decrypt(&frame).unwrap(), vec![step]);
+        }
+        let (home_send, home_receive) = home.transport_snapshot().unwrap();
+        let (peer_send, peer_receive) = peer.transport_snapshot().unwrap();
+        let home_state = Resumable {
+            machine: "gpu-box".to_string(),
+            hello: serde_json::json!({"type": "hello", "protocol": 3}),
+            key: Some("a2V5".to_string()),
+            send: home_send,
+            receive: home_receive,
+            mux: None,
+        };
+        let peer_state = Resumable {
+            machine: "gpu-box".to_string(),
+            hello: serde_json::json!({"type": "hello", "protocol": 3}),
+            key: None,
+            send: peer_send,
+            receive: peer_receive,
+            mux: None,
+        };
+        // State survives the JSON attachment form unchanged.
+        let home_state = Resumable::from_json(&home_state.to_json()).unwrap();
+        let peer_state = Resumable::from_json(&peer_state.to_json()).unwrap();
+        let mut home = resume_ciphers(&home_state, 4).unwrap();
+        let mut peer = resume_ciphers(&peer_state, 4).unwrap();
+        for step in 3..8u8 {
+            let frame = home.encrypt(&[step]).unwrap();
+            assert_eq!(peer.decrypt(&frame).unwrap(), vec![step]);
+            let back = peer.encrypt(&[step]).unwrap();
+            assert_eq!(home.decrypt(&back).unwrap(), vec![step]);
+        }
+    }
+
+    #[test]
+    fn resume_refuses_v4_without_mux_and_bad_snapshots() {
+        let base = Resumable {
+            machine: "gpu-box".to_string(),
+            hello: serde_json::json!({"type": "hello", "protocol": 3}),
+            key: None,
+            send: ([1u8; 32], 5),
+            receive: ([2u8; 32], 7),
+            mux: None,
+        };
+        // Protocol 4 needs the mux resumable state.
+        let mut v4 = base.clone();
+        v4.hello = serde_json::json!({"type": "hello", "protocol": 4});
+        assert!(resume_ciphers(&v4, REKEY_INTERVAL).is_err());
+        // With mux state it resumes and the state survives JSON.
+        let v4_ok = Resumable {
+            mux: Some(crate::machine_mux::ResumableState {
+                control_send_credit: 10,
+                control_recv_credit: 11,
+                control_consumed: 12,
+                control_window: 13,
+                next_channel_id: 2,
+                last_remote_channel_id: 0,
+                peer_max_bulk_payload: 1024,
+                peer_settings_received: true,
+            }),
+            ..v4
+        };
+        let rounded = Resumable::from_json(&v4_ok.to_json()).unwrap();
+        assert_eq!(rounded, v4_ok, "mux state survives JSON");
+        assert!(resume_ciphers(&rounded, REKEY_INTERVAL).is_ok());
+        // An exhausted nonce snapshot is not a usable cipher.
+        let mut exhausted = base.clone();
+        exhausted.send = ([1u8; 32], u64::MAX);
+        assert!(resume_ciphers(&exhausted, REKEY_INTERVAL).is_err());
+        // JSON rejects malformed shapes.
+        assert!(Resumable::from_json(&serde_json::json!({"machine": "x"})).is_none());
     }
 }

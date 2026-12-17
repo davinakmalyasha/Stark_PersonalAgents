@@ -15,6 +15,7 @@ use super::*;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -146,9 +147,14 @@ pub(crate) async fn machine_add_handler(
         && (!existing.paired_keys().is_empty() || existing.paired_key.is_some())
         && !replace
     {
+        // Upstream `Machines.AlreadyPaired` mapped to ConflictError.
         return (
             StatusCode::CONFLICT,
-            Json(json!({"error": format!("machine '{name}' already exists")})),
+            Json(json!({
+                "_tag": "ConflictError",
+                "message": format!("\"{name}\" is already paired. Use replace to pair it again."),
+                "resource": name,
+            })),
         )
             .into_response();
     }
@@ -1069,14 +1075,48 @@ pub(crate) async fn machine_fs_call(hello: &Value, call: &Value) -> Value {
     stark_core::machine_driver::execute_fs_call(hello, call).await
 }
 
+/// Handshakes in progress at once on the WebSocket carrier; live
+/// links are not counted (upstream `MAX_HANDSHAKES`, shared by the
+/// server's link endpoints). Over the limit the upgrade is answered
+/// 503 instead of being admitted.
+const MAX_HANDSHAKES: usize = 32;
+/// Upstream `PING`: idle keepalive interval; a link that hears
+/// nothing (message, ping or pong) for a whole interval is dropped.
+const LINK_PING: Duration = Duration::from_secs(30);
+
+fn ws_handshake_permits() -> Arc<tokio::sync::Semaphore> {
+    static PERMITS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    PERMITS
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_HANDSHAKES)))
+        .clone()
+}
+
 pub(crate) async fn machine_link_handler(
     State(state): State<ServerState>,
     headers: axum::http::HeaderMap,
-    ws: axum::extract::ws::WebSocketUpgrade,
+    ws: Result<
+        axum::extract::ws::WebSocketUpgrade,
+        axum::extract::ws::rejection::WebSocketUpgradeRejection,
+    >,
 ) -> Response {
-    if !is_link_upgrade(MACHINE_LINK_PATH, &headers, &axum::http::Method::GET) {
-        return StatusCode::BAD_REQUEST.into_response();
+    // Upstream: without the machines flag, or for anything but the
+    // upgrade, this is the answer an unknown route gets (404 empty).
+    if !stark_config::flags::enabled("machines") {
+        return StatusCode::NOT_FOUND.into_response();
     }
+    let Ok(ws) = ws else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !is_link_upgrade(MACHINE_LINK_PATH, &headers, &axum::http::Method::GET) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    // A place is taken before the upgrade and held until the
+    // handshake has ended, so no more strangers than there are
+    // places are ever WebSockets; without a free place the request
+    // is answered 503 (upstream `withPermitsIfAvailable`).
+    let Ok(permit) = ws_handshake_permits().try_acquire_owned() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
     // Upstream link contract: binary messages only, each at most
     // 65,535 bytes (Noise's largest message).
     let ws = ws
@@ -1089,30 +1129,81 @@ pub(crate) async fn machine_link_handler(
         let (mut sender, mut receiver) = socket.split();
         let (in_tx, in_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
         let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+        let (ping_tx, mut ping_rx) = tokio::sync::mpsc::channel::<()>(4);
+        let (cut_tx, cut_rx) = tokio::sync::watch::channel(false);
+        let last_heard = Arc::new(AtomicU64::new(now_ms().max(0) as u64));
+        let paused = Arc::new(AtomicBool::new(false));
+        let reader_heard = last_heard.clone();
+        let reader_paused = paused.clone();
+        let mut reader_cut = cut_rx.clone();
         let reader = tokio::spawn(async move {
-            while let Some(Ok(message)) = receiver.next().await {
+            loop {
+                let next = tokio::select! {
+                    _ = reader_cut.changed() => break,
+                    next = receiver.next() => next,
+                };
+                let Some(Ok(message)) = next else { break };
+                reader_heard.store(now_ms().max(0) as u64, Ordering::Relaxed);
                 match message {
                     Message::Binary(bytes) => {
-                        if in_tx.send(bytes.to_vec()).await.is_err() {
+                        reader_paused.store(true, Ordering::Relaxed);
+                        let sent = in_tx.send(bytes.to_vec()).await;
+                        reader_paused.store(false, Ordering::Relaxed);
+                        if sent.is_err() {
                             break;
                         }
                     }
-                    Message::Text(_) | Message::Ping(_) | Message::Pong(_) => {
-                        // Binary only (upstream link contract).
-                        break;
-                    }
-                    Message::Close(_) => break,
+                    // Axum answers pings itself; a ping or pong still
+                    // counts as hearing the peer (upstream keepalive).
+                    Message::Ping(_) | Message::Pong(_) => {}
+                    Message::Text(_) | Message::Close(_) => break,
                 }
             }
         });
+        let mut writer_cut = cut_rx.clone();
         let writer = tokio::spawn(async move {
-            while let Some(frame) = out_rx.recv().await {
-                if sender.send(Message::Binary(frame.into())).await.is_err() {
+            loop {
+                let frame = tokio::select! {
+                    biased;
+                    _ = writer_cut.changed() => break,
+                    ping = ping_rx.recv() => {
+                        if ping.is_none() { continue; }
+                        Message::Ping(Default::default())
+                    }
+                    frame = out_rx.recv() => match frame {
+                        Some(frame) => Message::Binary(frame.into()),
+                        None => break,
+                    },
+                };
+                if sender.send(frame).await.is_err() {
                     break;
                 }
             }
         });
-        serve_machine_link(state, in_rx, out_tx).await;
+        // Upstream `keepalive`: ping every LINK_PING and drop the
+        // connection once a whole interval passes with nothing heard
+        // (a message, ping or pong). An interval during which reading
+        // was paused is not held against the peer.
+        let keepalive = tokio::spawn(async move {
+            let mut before = last_heard.load(Ordering::Relaxed);
+            let mut paused_before = paused.load(Ordering::Relaxed);
+            loop {
+                if ping_tx.send(()).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(LINK_PING).await;
+                let now_heard = last_heard.load(Ordering::Relaxed) != before;
+                let paused_now = paused.load(Ordering::Relaxed);
+                if !(now_heard || paused_before || paused_now) {
+                    let _ = cut_tx.send(true);
+                    break;
+                }
+                before = last_heard.load(Ordering::Relaxed);
+                paused_before = paused_now;
+            }
+        });
+        serve_machine_link_with(state, in_rx, out_tx, None, Some(permit)).await;
+        keepalive.abort();
         reader.abort();
         writer.abort();
     })
@@ -1128,6 +1219,7 @@ pub(crate) async fn serve_machine_link_for_test(
     let _ = serve_machine_link(state, rx, tx).await;
 }
 
+#[cfg(test)]
 async fn serve_machine_link(
     state: ServerState,
     rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
@@ -1163,13 +1255,24 @@ pub(crate) async fn serve_machine_link_with(
             join_machine_for_auth(&store, &key_b64, has_secret, &secret).await
         }
     };
-    let Ok((machine, key_b64, mut ciphers)) =
-        link::accept_handshake(static_pair, &home, &mut rx, &tx, &authenticate).await
+    // Upstream `Link.serveWith`: the Noise handshake and the worker
+    // hello read share ONE 10s deadline (a single
+    // `Effect.timeout(DEADLINE)` around both).
+    let handshake_deadline = tokio::time::Instant::now() + link::DEADLINE;
+    let Ok((machine, key_b64, mut ciphers)) = link::accept_handshake_until(
+        static_pair,
+        &home,
+        &mut rx,
+        &tx,
+        &authenticate,
+        handshake_deadline,
+    )
+    .await
     else {
         return false;
     };
-    // First framed message must be the worker hello (10s deadline
-    // inside accept covers handshake+hello upstream).
+    // First framed message must be the worker hello within the
+    // same handshake budget.
     let rx = Arc::new(tokio::sync::Mutex::new(rx));
     let recv_frame = {
         let rx = rx.clone();
@@ -1178,8 +1281,8 @@ pub(crate) async fn serve_machine_link_with(
             async move { rx.lock().await.recv().await }
         }
     };
-    let first = match tokio::time::timeout(
-        Duration::from_secs(10),
+    let first = match tokio::time::timeout_at(
+        handshake_deadline,
         link::read_message(&mut ciphers, recv_frame.clone()),
     )
     .await
@@ -1496,9 +1599,19 @@ async fn join_machine_for_auth(
     if !has_secret {
         return Err(stark_core::machine_link::Refused);
     }
-    // Upstream `join`: find the invitation by digest(secret), spend it
-    // on the try, then expiry / replace / key-conflict checks, then
-    // overwrite the machine's single key.
+    // Upstream `join` + `findInvitation`: scanning drops invitations
+    // that already expired, then the matching invitation is spent on
+    // the try (before the expiry / replace / key-conflict checks).
+    let sweep_now = now_ms();
+    for record in &records {
+        if record.join_token_hash.is_empty() {
+            continue;
+        }
+        if record.join_expires_ms <= sweep_now {
+            let _ = store.machine_clear_invite(&record.name).await;
+            continue;
+        }
+    }
     let presented = invite_digest(secret);
     for record in &records {
         if record.join_token_hash.is_empty() {

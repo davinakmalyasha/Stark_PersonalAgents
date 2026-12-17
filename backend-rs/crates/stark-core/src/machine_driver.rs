@@ -201,7 +201,8 @@ pub fn on_hello(
         .is_some_and(|current| current != instance);
     guard.instance = Some(instance.clone());
     guard.link_lost_at = None;
-    if restarted {
+    let mut attaches = Vec::new();
+    let disposition = if restarted {
         // Pending RPCs fail (upstream `lose`-equivalent on restart).
         let pending: Vec<_> = guard.pending.drain().collect();
         drop(pending);
@@ -231,95 +232,108 @@ pub fn on_hello(
                 },
             );
         }
-        return (Vec::new(), HelloPreviousDisposition::Restarted);
-    }
-    // Same instance: the previous link drains while it still has
-    // pending replies or open mux channels (upstream `connect`),
-    // and is lost at once otherwise.
-    let disposition = match previous {
-        None => HelloPreviousDisposition::NoPrevious,
-        Some(previous) => {
-            let has_pending = guard
-                .pending
-                .values()
-                .any(|entry| entry.conn_id == Some(previous.id));
-            let open_channels = previous
-                .mux
-                .as_ref()
-                .map(|mux| mux.open_channels())
-                .unwrap_or(0);
-            if has_pending || open_channels > 0 {
-                HelloPreviousDisposition::Draining
-            } else {
-                HelloPreviousDisposition::Lost
+        HelloPreviousDisposition::Restarted
+    } else {
+        // Same instance: the previous link drains while it still has
+        // pending replies or open mux channels (upstream `connect`),
+        // and is lost at once otherwise.
+        let disposition = match previous {
+            None => HelloPreviousDisposition::NoPrevious,
+            Some(previous) => {
+                let has_pending = guard
+                    .pending
+                    .values()
+                    .any(|entry| entry.conn_id == Some(previous.id));
+                let open_channels = previous
+                    .mux
+                    .as_ref()
+                    .map(|mux| mux.open_channels())
+                    .unwrap_or(0);
+                if has_pending || open_channels > 0 {
+                    HelloPreviousDisposition::Draining
+                } else {
+                    HelloPreviousDisposition::Lost
+                }
+            }
+        };
+        // Same instance: reattach from delivered offsets.
+        let listed: HashMap<String, i64> = hello
+            .get("processes")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        Some((
+                            item.get("id")?.as_str()?.to_string(),
+                            item.get("pid")?.as_i64()?,
+                        ))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let tracked: Vec<String> = guard.processes.keys().cloned().collect();
+        for id in tracked {
+            let unstarted = guard
+                .processes
+                .get(&id)
+                .is_some_and(|p| p.started.is_none());
+            match listed.get(&id) {
+                Some(pid) => {
+                    let delivered = guard.processes.get(&id).map(|p| p.delivered).unwrap_or(0);
+                    if let Some(process) = guard.processes.get_mut(&id)
+                        && process.started.is_none()
+                    {
+                        settle_started(process, Ok(*pid));
+                    }
+                    attaches.push(json!({"type": "attach", "id": id, "from": delivered}));
+                }
+                None => {
+                    if unstarted {
+                        // Upstream: unstarted + missing on same instance =>
+                        // NotSent-equivalent (never reached the worker).
+                        fail_process_locked(
+                            &mut guard,
+                            &id,
+                            MachineProcessError {
+                                message: format!("{machine} is offline, command not sent"),
+                                lost: Some(ProcessLostReason::Disconnected),
+                            },
+                        );
+                    } else {
+                        fail_process_locked(
+                            &mut guard,
+                            &id,
+                            MachineProcessError {
+                                message: format!("{machine}'s worker no longer has the process"),
+                                lost: Some(ProcessLostReason::Missing),
+                            },
+                        );
+                    }
+                }
             }
         }
+        disposition
     };
-    // Same instance: reattach from delivered offsets.
-    let listed: HashMap<String, i64> = hello
+    // Upstream cleanup on every connect (first hello, restart and
+    // same-instance alike): hello-listed processes nobody tracks are
+    // killed when still running and released (forgotten starts).
+    for entry in hello
         .get("processes")
         .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| {
-                    Some((
-                        item.get("id")?.as_str()?.to_string(),
-                        item.get("pid")?.as_i64()?,
-                    ))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut attaches = Vec::new();
-    let tracked: Vec<String> = guard.processes.keys().cloned().collect();
-    for id in tracked {
-        let unstarted = guard
-            .processes
-            .get(&id)
-            .is_some_and(|p| p.started.is_none());
-        match listed.get(&id) {
-            Some(pid) => {
-                let delivered = guard.processes.get(&id).map(|p| p.delivered).unwrap_or(0);
-                if let Some(process) = guard.processes.get_mut(&id)
-                    && process.started.is_none()
-                {
-                    settle_started(process, Ok(*pid));
-                }
-                attaches.push(json!({"type": "attach", "id": id, "from": delivered}));
-            }
-            None => {
-                if unstarted {
-                    // Upstream: unstarted + missing on same instance =>
-                    // NotSent-equivalent (never reached the worker).
-                    fail_process_locked(
-                        &mut guard,
-                        &id,
-                        MachineProcessError {
-                            message: format!("{machine} is offline, command not sent"),
-                            lost: Some(ProcessLostReason::Disconnected),
-                        },
-                    );
-                } else {
-                    fail_process_locked(
-                        &mut guard,
-                        &id,
-                        MachineProcessError {
-                            message: format!("{machine}'s worker no longer has the process"),
-                            lost: Some(ProcessLostReason::Missing),
-                        },
-                    );
-                }
-            }
+        .into_iter()
+        .flatten()
+    {
+        let Some(id) = entry.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if guard.processes.contains_key(id) {
+            continue;
         }
-    }
-    // Upstream cleanup: hello-listed processes nobody tracks are
-    // killed + released (they belong to forgotten starts).
-    for id in listed.keys() {
-        if !guard.processes.contains_key(id) {
+        if entry.get("state").and_then(Value::as_str) == Some("running") {
             attaches.push(json!({"type": "kill", "id": id, "signal": "SIGKILL"}));
-            attaches.push(json!({"type": "release", "id": id}));
         }
+        attaches.push(json!({"type": "release", "id": id}));
     }
     (attaches, disposition)
 }
@@ -492,11 +506,20 @@ pub async fn call_worker(
             pending.armed = false;
             Ok(reply)
         }
-        _ => Err(MachineProcessError {
+        // The connection went away before an answer (link lost or a
+        // superseded draining link gave up): `Unknown` to the caller.
+        Ok(Err(_)) => Err(MachineProcessError {
             message: format!(
                 "Lost connection to {machine}. The command may or may not have started."
             ),
             lost: Some(ProcessLostReason::Disconnected),
+        }),
+        // The link is alive but the worker did not answer in time:
+        // not a loss (`lost: None`), so `update_machine` reports the
+        // upstream `UpdateTimeout` instead of `Unknown`.
+        Err(_) => Err(MachineProcessError {
+            message: format!("{machine}'s worker did not answer within {timeout:?}"),
+            lost: None,
         }),
     }
 }

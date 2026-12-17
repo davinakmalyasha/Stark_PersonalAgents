@@ -1394,12 +1394,15 @@ async fn list_all_tools(
     let mut tools = Vec::new();
     let mut cursor: Option<String> = None;
     for _ in 0..MAX_LIST_PAGES {
-        let mut params = rmcp::model::PaginatedRequestParams::default();
-        params.cursor = cursor;
-        let page = service
-            .list_tools(Some(params))
-            .await
-            .map_err(|error| error.to_string())?;
+        let page = retry_mcp_read(|| async {
+            let mut params = rmcp::model::PaginatedRequestParams::default();
+            params.cursor = cursor.clone();
+            service
+                .list_tools(Some(params))
+                .await
+                .map_err(|error| error.to_string())
+        })
+        .await?;
         for tool in page.tools {
             if tools.len() >= MAX_TOOLS_PER_SERVER {
                 break;
@@ -1441,9 +1444,16 @@ async fn list_catalogs(
     let mut resources = Vec::new();
     let mut cursor: Option<String> = None;
     for _ in 0..MAX_LIST_PAGES {
-        let mut params = rmcp::model::PaginatedRequestParams::default();
-        params.cursor = cursor;
-        match service.list_resources(Some(params)).await {
+        match retry_mcp_read(|| async {
+            let mut params = rmcp::model::PaginatedRequestParams::default();
+            params.cursor = cursor.clone();
+            service
+                .list_resources(Some(params))
+                .await
+                .map_err(|error| error.to_string())
+        })
+        .await
+        {
             Ok(page) => {
                 for resource in &page.resources {
                     if resources.len() >= MAX_TOOLS_PER_SERVER {
@@ -1464,9 +1474,16 @@ async fn list_catalogs(
     let mut templates = Vec::new();
     let mut cursor: Option<String> = None;
     for _ in 0..MAX_LIST_PAGES {
-        let mut params = rmcp::model::PaginatedRequestParams::default();
-        params.cursor = cursor;
-        match service.list_resource_templates(Some(params)).await {
+        match retry_mcp_read(|| async {
+            let mut params = rmcp::model::PaginatedRequestParams::default();
+            params.cursor = cursor.clone();
+            service
+                .list_resource_templates(Some(params))
+                .await
+                .map_err(|error| error.to_string())
+        })
+        .await
+        {
             Ok(page) => {
                 for template in &page.resource_templates {
                     if templates.len() >= MAX_TOOLS_PER_SERVER {
@@ -1487,9 +1504,16 @@ async fn list_catalogs(
     let mut prompts = Vec::new();
     let mut cursor: Option<String> = None;
     for _ in 0..MAX_LIST_PAGES {
-        let mut params = rmcp::model::PaginatedRequestParams::default();
-        params.cursor = cursor;
-        match service.list_prompts(Some(params)).await {
+        match retry_mcp_read(|| async {
+            let mut params = rmcp::model::PaginatedRequestParams::default();
+            params.cursor = cursor.clone();
+            service
+                .list_prompts(Some(params))
+                .await
+                .map_err(|error| error.to_string())
+        })
+        .await
+        {
             Ok(page) => {
                 for prompt in &page.prompts {
                     if prompts.len() >= MAX_TOOLS_PER_SERVER {
@@ -1625,7 +1649,14 @@ async fn list_served_skills(
     server_name: &str,
     service: &rmcp::service::RunningService<rmcp::service::RoleClient, StarkMcpHandler>,
 ) -> Vec<Value> {
-    let Ok(skills) = service.list_all_skills().await else {
+    let Ok(skills) = retry_mcp_read(|| async {
+        service
+            .list_all_skills()
+            .await
+            .map_err(|error| error.to_string())
+    })
+    .await
+    else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -1645,7 +1676,7 @@ async fn list_served_skills(
 /// do not change.
 /// Upstream MCP client `isTransient`: retry HTTP 408/429/5xx (except 501)
 /// and connection failures; a JSON-RPC or validation error is not retried.
-fn transient_mcp_read_error(message: &str) -> bool {
+pub(crate) fn transient_mcp_read_error(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     for code in ["408", "429", "500", "502", "503", "504"] {
         if lower.contains(&format!("http {code}"))
@@ -1671,6 +1702,31 @@ fn transient_mcp_read_error(message: &str) -> bool {
     ]
     .iter()
     .any(|needle| lower.contains(needle))
+}
+
+/// Retries catalog listings/resource reads after a transient transport
+/// failure, two more times 250 ms and 1 s later (upstream `retrying`).
+pub(crate) async fn retry_mcp_read<T, F, Fut>(mut call: F) -> Result<T, String>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
+    let mut attempt = 0u32;
+    loop {
+        match call().await {
+            Ok(value) => return Ok(value),
+            Err(message) if attempt < 2 && transient_mcp_read_error(&message) => {
+                tokio::time::sleep(Duration::from_millis(if attempt == 0 {
+                    250
+                } else {
+                    1_000
+                }))
+                .await;
+                attempt += 1;
+            }
+            Err(message) => return Err(message),
+        }
+    }
 }
 
 async fn call_tool_raw(
@@ -4603,6 +4659,38 @@ fn truncate(value: &str, cap: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn catalog_reads_retry_only_transient_failures() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let result = retry_mcp_read(|| {
+            let attempts = attempts.clone();
+            async move {
+                let attempt = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                if attempt < 3 {
+                    Err("HTTP 503 service unavailable".to_string())
+                } else {
+                    Ok("ok")
+                }
+            }
+        })
+        .await;
+        assert_eq!(result.as_deref(), Ok("ok"));
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let result: Result<(), String> = retry_mcp_read(|| {
+            let attempts = attempts.clone();
+            async move {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                Err("invalid params".to_string())
+            }
+        })
+        .await;
+        assert_eq!(result, Err("invalid params".to_string()));
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn bus_hook_publishes_status_and_experimental_events() {

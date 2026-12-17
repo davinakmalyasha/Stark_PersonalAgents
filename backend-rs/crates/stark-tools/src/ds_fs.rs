@@ -33,7 +33,7 @@ const DEFAULT_READ_LIMIT: usize = 2000;
 const MAX_READ_LIMIT: usize = 10_000;
 const MAX_LINE_CHARS: usize = 2000;
 const GLOB_LIMIT: usize = 100;
-const GREP_LIMIT: usize = 250;
+const GREP_LIMIT: usize = 100;
 
 /// Upstream `SessionInstructions.MAX_BYTES`.
 const INSTRUCTION_MAX_BYTES: u64 = 512 * 1024;
@@ -828,6 +828,7 @@ pub async fn glob(ctx: &ToolContext, args: &Value) -> ToolOutcome {
 /// `hidden(false)` -> `--hidden`, `follow_links(true)` -> `--follow`,
 /// `require_git(true)` + respect gitignore -> default `rg` gitignore handling
 /// (no `--no-ignore`), exit 1 = neutral no-match, 30s timeout.
+#[allow(clippy::too_many_arguments)]
 async fn try_rg_grep(
     ctx: &ToolContext,
     base: &Path,
@@ -836,6 +837,7 @@ async fn try_rg_grep(
     include: Option<&str>,
     literal: bool,
     case_sensitive: bool,
+    limit: usize,
 ) -> Option<ToolOutcome> {
     let root_is_file = root.is_file();
     let (current_dir, target): (&Path, String) = if root_is_file {
@@ -876,7 +878,7 @@ async fn try_rg_grep(
     // Stream matches instead of buffering `rg` stdout: a pathological search
     // (huge repo, very common token) used to allocate the entire match set
     // before truncation. Lines are parsed as they arrive and the child is
-    // killed once GREP_LIMIT is reached, so memory stays bounded.
+    // killed once the match limit is reached, so memory stays bounded.
     cmd.stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     let mut child = match cmd.spawn() {
@@ -923,7 +925,7 @@ async fn try_rg_grep(
                     continue;
                 };
                 push_hit(ctx, base, join_base, &mut hits, &mut total, p, l, t);
-                if total >= GREP_LIMIT {
+                if total >= limit {
                     limit_hit = true;
                     let _ = child.kill().await;
                     break;
@@ -933,7 +935,7 @@ async fn try_rg_grep(
             push_hit(
                 ctx, base, join_base, &mut hits, &mut total, path_part, line_no, text,
             );
-            if total >= GREP_LIMIT {
+            if total >= limit {
                 limit_hit = true;
                 let _ = child.kill().await;
                 break;
@@ -1003,7 +1005,7 @@ async fn try_rg_grep(
             "No matches found for pattern: {pattern}"
         )));
     }
-    Some(format_hits(ctx, pattern, hits, total).await)
+    Some(format_hits(ctx, pattern, hits, total, limit).await)
 }
 
 fn split_windows_rg_line(line: &str) -> Option<(&str, usize, &str)> {
@@ -1052,6 +1054,7 @@ async fn format_hits(
     pattern: &str,
     hits: BTreeMap<String, Vec<(usize, String)>>,
     total: usize,
+    limit: usize,
 ) -> ToolOutcome {
     let mut output = String::new();
     for (path, lines) in &hits {
@@ -1059,7 +1062,7 @@ async fn format_hits(
             output.push_str(&format!("{path}:{line}: {text}\n"));
         }
     }
-    if total >= GREP_LIMIT
+    if total >= limit
         && let Some(path) = write_scratch(ctx, "grep", &output).await
     {
         output.push_str(&format!(
@@ -1112,10 +1115,25 @@ pub async fn grep(ctx: &ToolContext, args: &Value) -> ToolOutcome {
         .get("caseSensitive")
         .and_then(Value::as_bool)
         .unwrap_or(true);
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .filter(|limit| *limit > 0)
+        .map(|limit| limit.min(usize::MAX as u64) as usize)
+        .unwrap_or(GREP_LIMIT);
 
     // Codex search provider: `rg` first (exit 1 = no matches, neutral).
-    if let Some(outcome) =
-        try_rg_grep(ctx, &base, &root, pattern, include, literal, case_sensitive).await
+    if let Some(outcome) = try_rg_grep(
+        ctx,
+        &base,
+        &root,
+        pattern,
+        include,
+        literal,
+        case_sensitive,
+        limit,
+    )
+    .await
     {
         return outcome;
     }
@@ -1194,7 +1212,7 @@ pub async fn grep(ctx: &ToolContext, args: &Value) -> ToolOutcome {
                 hits.entry(rel.clone())
                     .or_default()
                     .push((index + 1, trim_line(line.trim_end())));
-                if total >= GREP_LIMIT {
+                if total >= limit {
                     break 'outer;
                 }
             }
@@ -1203,7 +1221,7 @@ pub async fn grep(ctx: &ToolContext, args: &Value) -> ToolOutcome {
     if total == 0 {
         return ToolOutcome::ok(format!("No matches found for pattern: {pattern}"));
     }
-    format_hits(ctx, pattern, hits, total).await
+    format_hits(ctx, pattern, hits, total, limit).await
 }
 
 #[cfg(test)]
@@ -1431,6 +1449,53 @@ mod tests {
         assert!(!out.is_error, "{}", out.content);
         assert!(out.content.contains("a.txt:1"), "{}", out.content);
         assert!(!out.content.contains("bin.dat"), "{}", out.content);
+    }
+
+    #[tokio::test]
+    async fn grep_honors_literal_case_sensitive_and_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "Alpha\nalpha\nbeta\n").unwrap();
+        let ctx = context(dir.path());
+        let literal = grep(
+            &ctx,
+            &serde_json::json!({"pattern": "a|b", "literal": true}),
+        )
+        .await;
+        assert!(
+            literal.content.contains("No matches found"),
+            "{}",
+            literal.content
+        );
+        let insensitive = grep(
+            &ctx,
+            &serde_json::json!({"pattern": "alpha", "caseSensitive": false}),
+        )
+        .await;
+        assert!(
+            insensitive.content.contains("a.txt:1"),
+            "{}",
+            insensitive.content
+        );
+        assert!(
+            insensitive.content.contains("a.txt:2"),
+            "{}",
+            insensitive.content
+        );
+        let limited = grep(
+            &ctx,
+            &serde_json::json!({"pattern": "a", "caseSensitive": false, "limit": 1}),
+        )
+        .await;
+        assert_eq!(
+            limited
+                .content
+                .lines()
+                .filter(|line| line.starts_with("a.txt:"))
+                .count(),
+            1,
+            "{}",
+            limited.content
+        );
     }
 
     #[tokio::test]

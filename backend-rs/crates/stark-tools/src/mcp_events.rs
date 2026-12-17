@@ -294,11 +294,14 @@ pub async fn list_event_types(
             Some(cursor) => json!({"cursor": cursor}),
             None => json!({}),
         };
-        let result = manager
-            .with_session(server_name, async |session| {
-                custom_request(session, "events/list", params).await
-            })
-            .await?;
+        let result = crate::mcp::retry_mcp_read(|| async {
+            manager
+                .with_session(server_name, async |session| {
+                    custom_request(session, "events/list", params.clone()).await
+                })
+                .await
+        })
+        .await?;
         raw_events.extend(
             result
                 .get("events")

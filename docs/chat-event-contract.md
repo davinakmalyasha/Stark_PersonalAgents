@@ -2195,7 +2195,8 @@ the full cache TTL covers the window; automation synthetic steer
 notices/event prompt fencing/creator-session view/unchanged-trigger
 reauth skip; Perplexity websearch provider + hosted 402 text;
 structured MCP error prefers `structuredContent` in Code Mode and
-resource reads retry transient failures (250ms/1s); Code Mode durable
+MCP catalog listings plus resource reads retry transient failures
+(two more attempts, 250ms/1s); Code Mode durable
 state uses `RUN_STATE_FORMAT = "run-state/1"` and the new execute
 contract text; MCP skills/events unconditional; question guidance;
 Console remote config allow-list extended (model/default_agent/

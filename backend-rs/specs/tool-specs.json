@@ -227,25 +227,39 @@
     },
     {
       "name": "grep",
-      "description": "Search file contents with a ripgrep regular expression. Returns matching lines with line numbers, grouped by file. Returns up to 250 matches; a larger result reports where the complete match list was saved. Read-only agents may pass workspace=<id|name> to inspect a registered workspace.",
+      "description": "Search file contents using ripgrep's regular expression syntax or literal text matching. Use it to locate specific code, symbols, or text patterns, and narrow searches with `path` or `include`. Returns matching file paths, line numbers, and line previews.",
       "parameters": {
         "type": "object",
         "properties": {
           "pattern": {
             "type": "string",
-            "description": "Regular expression to search for (ripgrep syntax)."
+            "minLength": 1,
+            "description": "Regular expression or literal text to match in file contents."
           },
           "path": {
             "type": "string",
-            "description": "File or directory to search. Defaults to the session workspace; a relative path resolves against it."
+            "description": "File or directory to search. Defaults to the current working directory."
           },
           "include": {
             "type": "string",
-            "description": "One glob filter for which files to search (e.g. \"*.ts\", \"*.{js,jsx}\"). Not a list; negation is not supported."
+            "description": "Glob pattern to filter files (for example, \"*.js\" or \"*.{ts,tsx}\")"
           },
           "workspace": {
             "type": "string",
             "description": "Read-only target: workspace id or exact name. Omit to use the current workspace. Writable agents cannot use this to escape their workspace."
+          },
+          "literal": {
+            "type": "boolean",
+            "description": "Treat `pattern` as exact text instead of a regular expression (default: false). When true, alternation (`|`) and other regex operators are matched literally; omit `literal` for regex searches."
+          },
+          "caseSensitive": {
+            "type": "boolean",
+            "description": "Use case-sensitive matching (default: true)."
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Maximum number of matching lines to return (default: 100)"
           }
         },
         "required": [
@@ -256,7 +270,7 @@
       "required": [
         "pattern"
       ],
-      "doc": "Search file contents with a ripgrep regular expression. Returns matching lines with line numbers, grouped by file. Returns up to 250 matches; a larger result reports where the complete match list was saved."
+      "doc": "Search file contents using ripgrep's regular expression syntax or literal text matching. Use it to locate specific code, symbols, or text patterns, and narrow searches with `path` or `include`. Returns matching file paths, line numbers, and line previews."
     },
     {
       "name": "webfetch",

@@ -34,6 +34,12 @@ pub fn tool_guidance(tools: &[String]) -> String {
                 .to_string(),
         );
     }
+    if tools.iter().any(|tool| tool == "ask_user_question") {
+        instructions.push(
+            "- When a decision or clarification genuinely needs the user's input, including at the end of a turn (such as choosing a direction, picking between plan options, or confirming an action that needs approval), use the `ask_user_question` tool instead of asking in plain text. Do not ask unnecessary questions that you can resolve from the codebase or context."
+                .to_string(),
+        );
+    }
     instructions.join("\n")
 }
 

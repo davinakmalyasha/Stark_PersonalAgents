@@ -13,6 +13,7 @@
 //! than one provider is registered.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -22,7 +23,56 @@ use crate::console_access;
 use crate::{ChatStore, CredentialRecord};
 
 pub const PROVIDER_KEY: &str = "websearch:provider";
+pub const PERPLEXITY_INTEGRATION_ID: &str = "perplexity";
+pub const PERPLEXITY_ENV: &str = "PERPLEXITY_API_KEY";
 const QUOTA_COOLDOWN_MS: i64 = 15 * 60_000;
+
+/// Whether a non-empty Perplexity key currently exists (active key
+/// credential or env), mirroring upstream provider-plugin `state.listed`.
+static PERPLEXITY_LISTED: AtomicBool = AtomicBool::new(false);
+
+fn perplexity_env_key() -> Option<String> {
+    std::env::var(PERPLEXITY_ENV)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn perplexity_listed() -> bool {
+    PERPLEXITY_LISTED.load(Ordering::Relaxed) || perplexity_env_key().is_some()
+}
+
+fn provider_listed(id: &str) -> bool {
+    id != PERPLEXITY_INTEGRATION_ID || perplexity_listed()
+}
+
+/// Whether a Perplexity API key is currently available (env or active key
+/// credential).
+pub async fn has_perplexity_key(store: &ChatStore) -> bool {
+    if perplexity_env_key().is_some() {
+        return true;
+    }
+    store
+        .credential_active(PERPLEXITY_INTEGRATION_ID)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|record| credential_is_key(&record.value))
+}
+
+/// Recomputes the Perplexity listing state; call at startup and after
+/// credential mutations.
+pub async fn refresh_perplexity_listing(store: &ChatStore) {
+    PERPLEXITY_LISTED.store(has_perplexity_key(store).await, Ordering::Relaxed);
+}
+
+fn credential_is_key(value: &Value) -> bool {
+    value.get("type").and_then(Value::as_str) == Some("key")
+        && value
+            .get("key")
+            .and_then(Value::as_str)
+            .is_some_and(|key| !key.is_empty())
+}
 
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -118,18 +168,21 @@ pub fn providers() -> Vec<Value> {
     listed.sort_by(|a, b| a.1.cmp(&b.1));
     listed
         .into_iter()
+        .filter(|(id, _)| provider_listed(id))
         .map(|(id, name)| json!({"id": id, "name": name}))
         .collect()
 }
 
 /// Whether any provider is registered and selection isn't disabled.
 pub async fn available(store: &ChatStore) -> bool {
-    if registry()
+    refresh_perplexity_listing(store).await;
+    let has_listed = registry()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .providers
-        .is_empty()
-    {
+        .keys()
+        .any(|id| provider_listed(id));
+    if !has_listed {
         return false;
     }
     selection(store).await != Some(Selection::Disabled)
@@ -261,6 +314,7 @@ fn random_provider(
         .providers
         .iter()
         .filter(|(id, _)| !guard.cooldowns.contains_key(*id) && !attempted.contains(*id))
+        .filter(|(id, _)| provider_listed(id))
         .map(|(id, (name, search))| (id.clone(), name.clone(), search.clone()))
         .collect();
     if available.is_empty() {
@@ -305,6 +359,7 @@ pub async fn query(
         let found = guard
             .providers
             .get(wanted)
+            .filter(|_| provider_listed(wanted))
             .map(|(name, search)| (wanted.to_string(), name.clone(), search.clone()));
         drop(guard);
         current = found;
@@ -324,6 +379,7 @@ pub async fn query(
                 current = guard
                     .providers
                     .get(id)
+                    .filter(|_| provider_listed(id))
                     .map(|(name, search)| (id.clone(), name.clone(), search.clone()));
             }
             Some(Selection::Random) => {
@@ -464,6 +520,116 @@ pub async fn default_provider(store: &ChatStore) -> Option<Value> {
 /// it only when the remote config selects it and a connection is
 /// active; Stark registers it whenever a credential exists and the
 /// caller is told it is the only provider).
+/// Registers the Perplexity provider (upstream
+/// `plugin/websearch/perplexity.ts`): listed only while a non-empty API
+/// key credential or `PERPLEXITY_API_KEY` exists.
+pub fn register_perplexity_provider(store: ChatStore) {
+    let search: SearchFn = Arc::new(move |query: String| {
+        let store = store.clone();
+        Box::pin(async move { perplexity_search(&store, &query).await })
+    });
+    register_provider("perplexity", "Perplexity", search);
+}
+
+fn perplexity_error(message: impl Into<String>) -> WebSearchError {
+    WebSearchError {
+        message: message.into(),
+        provider_id: Some("perplexity".to_string()),
+        status: None,
+        retry_after: None,
+        tool_error: false,
+    }
+}
+
+async fn perplexity_search(
+    store: &ChatStore,
+    query: &str,
+) -> Result<Vec<SearchResult>, WebSearchError> {
+    let credential_key = store
+        .credential_active(PERPLEXITY_INTEGRATION_ID)
+        .await
+        .ok()
+        .flatten()
+        .filter(|record| credential_is_key(&record.value))
+        .and_then(|record| {
+            record
+                .value
+                .get("key")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        });
+    let Some(key) = credential_key.or_else(perplexity_env_key) else {
+        return Err(perplexity_error(
+            "Connect Perplexity with an API key to use web search",
+        ));
+    };
+    let client = console_access::http_client().map_err(perplexity_error)?;
+    let response = client
+        .post("https://api.perplexity.ai/search")
+        .header("User-Agent", format!("stark/{}", env!("CARGO_PKG_VERSION")))
+        .header(
+            "X-Pplx-Integration",
+            format!("opencode/{}", env!("CARGO_PKG_VERSION")),
+        )
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {key}"))
+        .json(&json!({"query": query, "max_results": 8}))
+        .send()
+        .await
+        .map_err(|error| perplexity_error(error.to_string()))?;
+    let status = response.status().as_u16();
+    let retry_after = response
+        .headers()
+        .get("retry-after")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    if !(200..300).contains(&status) {
+        return Err(WebSearchError {
+            message: format!("Perplexity answered {status}"),
+            provider_id: Some("perplexity".to_string()),
+            status: Some(status),
+            retry_after,
+            tool_error: false,
+        });
+    }
+    let body = response
+        .json::<Value>()
+        .await
+        .map_err(|error| perplexity_error(error.to_string()))?;
+    Ok(body
+        .get("results")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let url = item.get("url").and_then(Value::as_str)?;
+                    let title = item.get("title").and_then(Value::as_str);
+                    let snippet = item
+                        .get("snippet")
+                        .and_then(Value::as_str)
+                        .filter(|snippet| !snippet.is_empty());
+                    let published = item
+                        .get("date")
+                        .and_then(Value::as_str)
+                        .and_then(|date| {
+                            chrono::DateTime::parse_from_rfc3339(date)
+                                .or_else(|_| chrono::DateTime::parse_from_rfc2822(date))
+                                .ok()
+                        })
+                        .map(|date| date.timestamp_millis());
+                    Some(SearchResult {
+                        url: url.to_string(),
+                        title: title.map(str::to_string),
+                        content: snippet.map(str::to_string),
+                        published,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
 pub fn register_console_provider(store: ChatStore) {
     let search: SearchFn = Arc::new(move |query: String| {
         let store = store.clone();

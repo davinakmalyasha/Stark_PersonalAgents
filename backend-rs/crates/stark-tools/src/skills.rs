@@ -682,9 +682,6 @@ pub fn skill_summaries(
 /// address `<server>:<scheme://.../SKILL.md>`) with digest-verified
 /// reads (upstream `opencode.mcp.skill` resolver + read paths).
 async fn mcp_virtual_skill(ctx: &ToolContext, name: &str) -> ToolOutcome {
-    if !stark_config::flags::enabled("mcp_skills") {
-        return ToolOutcome::err(format!("Error: unknown skill '{name}'"));
-    }
     let Some(manager) = crate::McpManager::global() else {
         return ToolOutcome::err(format!("Error: unknown skill '{name}'"));
     };
@@ -1046,9 +1043,6 @@ async fn mcp_resolve_invocation(
     ctx: &ToolContext,
     name: &str,
 ) -> Result<ResolvedSkill, SkillResolveError> {
-    if !stark_config::flags::enabled("mcp_skills") {
-        return Err(SkillResolveError::NotFound);
-    }
     let Some(manager) = crate::McpManager::global() else {
         return Err(SkillResolveError::NotFound);
     };

@@ -189,6 +189,14 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
+#[derive(Debug, Clone)]
+pub struct JobResultInfo {
+    pub info: JobInfo,
+    pub output: Option<String>,
+    pub error: Option<String>,
+    pub delivered: bool,
+}
+
 pub struct JobRegistry {
     root: PathBuf,
     #[allow(dead_code)]
@@ -411,6 +419,21 @@ impl JobRegistry {
     /// limit), filtered by kind/status, and by session (optionally
     /// including descendants via the parent resolver, upstream
     /// `descends`).
+    /// Final result payload of one job row (status + output/error).
+    pub fn result(&self, id: &str) -> Option<JobResultInfo> {
+        let _guard = self
+            .lock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let stored = self.load_one(id)?;
+        Some(JobResultInfo {
+            info: stored.info,
+            output: stored.output,
+            error: stored.error,
+            delivered: stored.delivered,
+        })
+    }
+
     pub fn list(
         &self,
         filter: &JobFilter,

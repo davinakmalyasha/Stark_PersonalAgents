@@ -343,6 +343,104 @@ pub async fn read(ctx: &ToolContext, args: &Value) -> ToolOutcome {
     ToolOutcome::ok(output)
 }
 
+/// Create or overwrite a whole file (upstream `tool/plugin/write.ts`):
+/// missing parent directories are created, an existing UTF-8 BOM is kept,
+/// the first matching formatter runs on the written file, and the edit
+/// permission gate applies to the resolved resource.
+pub async fn write(ctx: &ToolContext, args: &Value) -> ToolOutcome {
+    let Some(raw) = args.get("path").and_then(Value::as_str) else {
+        return ToolOutcome::err_class(ToolErrorClass::Args, "Error: write requires path");
+    };
+    let Some(content) = args.get("content").and_then(Value::as_str) else {
+        return ToolOutcome::err_class(ToolErrorClass::Args, "Error: write requires content");
+    };
+    let path = match resolve_in(ctx, &ctx.workspace, raw) {
+        Ok(path) => path,
+        Err(error) => {
+            return ToolOutcome::err_class(ToolErrorClass::Args, format!("Error: {error}"));
+        }
+    };
+    let resource = crate::paths::relative_display(&ctx.workspace, &path);
+    if let Some(blocked) =
+        crate::permissions::gate(ctx, "edit", std::slice::from_ref(&resource), raw).await
+    {
+        return blocked;
+    }
+    let previous_bytes = tokio::fs::read(&path).await.ok();
+    let existed = previous_bytes.is_some();
+    let previous = previous_bytes.as_deref().map(|bytes| {
+        let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+        String::from_utf8_lossy(bytes).to_string()
+    });
+    let keeps_bom = previous_bytes
+        .as_deref()
+        .is_some_and(|bytes| bytes.starts_with(&[0xEF, 0xBB, 0xBF]));
+    let mut write_content = content.to_string();
+    if keeps_bom && !write_content.starts_with('\u{feff}') {
+        write_content.insert(0, '\u{feff}');
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && let Err(error) = tokio::fs::create_dir_all(parent).await
+    {
+        return ToolOutcome::err_class(
+            ToolErrorClass::Tool,
+            format!("Error: Unable to write {raw}: {error}"),
+        );
+    }
+    if let Err(error) = tokio::fs::write(&path, write_content.as_bytes()).await {
+        return ToolOutcome::err_class(
+            ToolErrorClass::Tool,
+            format!("Error: Unable to write {raw}: {error}"),
+        );
+    }
+    let format_workspace = ctx.workspace.clone();
+    let format_harness = ctx.harness_root.clone();
+    let format_target = path.clone();
+    let formatted = tokio::task::spawn_blocking(move || {
+        crate::formatter::format_file_for(&format_workspace, &format_harness, &format_target)
+    })
+    .await
+    .unwrap_or(false);
+    let updated = if formatted {
+        tokio::fs::read_to_string(&path)
+            .await
+            .unwrap_or_else(|_| write_content.clone())
+    } else {
+        write_content.clone()
+    };
+    ctx.mark_read(path.clone());
+    let before = previous.clone().unwrap_or_default();
+    let diff = similar::TextDiff::from_lines(&before, &updated);
+    let mut additions = 0usize;
+    let mut deletions = 0usize;
+    for change in diff.iter_all_changes() {
+        match change.tag() {
+            similar::ChangeTag::Insert => additions += 1,
+            similar::ChangeTag::Delete => deletions += 1,
+            similar::ChangeTag::Equal => {}
+        }
+    }
+    let patch = diff
+        .unified_diff()
+        .context_radius(3)
+        .header(&format!("a/{raw}"), &format!("b/{raw}"))
+        .to_string();
+    ToolOutcome::ok(format!(
+        "{} file successfully: {resource}",
+        if existed { "Wrote" } else { "Created" }
+    ))
+    .with_metadata(json!({
+        "files": [{
+            "file": raw,
+            "status": if existed { "modified" } else { "added" },
+            "additions": additions,
+            "deletions": deletions,
+            "patch": patch,
+        }]
+    }))
+}
+
 pub async fn edit(ctx: &ToolContext, args: &Value) -> ToolOutcome {
     let Some(raw) = args.get("file_path").and_then(Value::as_str) else {
         return ToolOutcome::err_class(ToolErrorClass::Args, "Error: edit requires file_path");
@@ -1142,6 +1240,42 @@ mod tests {
         let out = read(&ctx, &serde_json::json!({"file_path": "shot.png"})).await;
         assert!(!out.is_error, "{}", out.content);
         assert!(out.content.contains("[IMAGE]"), "{}", out.content);
+    }
+
+    #[tokio::test]
+    async fn write_creates_parents_and_preserves_bom() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        let created = write(
+            &ctx,
+            &serde_json::json!({"path": "nested/dir/file.txt", "content": "hello\n"}),
+        )
+        .await;
+        assert!(!created.is_error, "{}", created.content);
+        assert_eq!(
+            created.content,
+            "Created file successfully: nested/dir/file.txt"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("nested/dir/file.txt")).unwrap(),
+            "hello\n"
+        );
+        // Existing UTF-8 BOM survives whole-file overwrite.
+        std::fs::write(dir.path().join("bom.txt"), b"\xEF\xBB\xBFold").unwrap();
+        let overwritten = write(
+            &ctx,
+            &serde_json::json!({"path": "bom.txt", "content": "new"}),
+        )
+        .await;
+        assert!(!overwritten.is_error, "{}", overwritten.content);
+        assert_eq!(overwritten.content, "Wrote file successfully: bom.txt");
+        assert_eq!(
+            std::fs::read(dir.path().join("bom.txt")).unwrap(),
+            b"\xEF\xBB\xBFnew"
+        );
+        let missing = write(&ctx, &serde_json::json!({"path": "x.txt"})).await;
+        assert!(missing.is_error);
+        assert!(missing.content.contains("write requires content"));
     }
 
     #[tokio::test]

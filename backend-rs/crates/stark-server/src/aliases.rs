@@ -34,6 +34,44 @@ pub(crate) fn query_directory(
 // ---------------------------------------------------------------------------
 // Location
 
+/// `POST /api/experimental/location/scratch` (upstream
+/// `location.scratch`): creates a persistent scratch directory under the
+/// global data root for sessions started without a project. Behind the
+/// `no_project` flag (403 ForbiddenError while off).
+pub(crate) async fn location_scratch_handler(State(state): State<ServerState>) -> Response {
+    if !stark_config::flags::enabled("no_project") {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"_tag": "ForbiddenError", "message": "No project is disabled"})),
+        )
+            .into_response();
+    }
+    let directory = state
+        .harness_root
+        .join("scratch")
+        .join(uuid::Uuid::new_v4().to_string());
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    if let Err(error) = builder.create(&directory) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "_tag": "ServiceUnavailableError",
+                "message": error.to_string(),
+                "service": "location",
+            })),
+        )
+            .into_response();
+    }
+    let resolved = std::path::absolute(&directory).unwrap_or(directory);
+    Json(json!({"directory": resolved.to_string_lossy()})).into_response()
+}
+
 pub(crate) async fn location_get_handler(
     State(state): State<ServerState>,
     Query(query): Query<std::collections::HashMap<String, String>>,
@@ -394,10 +432,13 @@ pub(crate) async fn config_shells_handler(State(_state): State<ServerState>) -> 
 }
 
 pub(crate) async fn flag_get_handler(State(_state): State<ServerState>) -> Response {
+    // Upstream FlagHandler reports only `ConfigFlag.ui` flags (clients adapt
+    // their UI from them), not the whole flag registry.
     let resolved = stark_config::flags::resolve_env();
     let mut out = serde_json::Map::new();
-    for (key, state) in resolved {
-        out.insert(key, json!(state.enabled));
+    for key in stark_config::flags::UI_FLAGS {
+        let enabled = resolved.get(*key).is_some_and(|state| state.enabled);
+        out.insert((*key).to_string(), json!(enabled));
     }
     Json(json!({"data": Value::Object(out)})).into_response()
 }

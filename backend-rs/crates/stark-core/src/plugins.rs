@@ -6,8 +6,9 @@
 //! The host mirrors the upstream shapes that the run loop can honor:
 //! `context`/`compaction`/`generate` hooks mutate the system part 0
 //! (optimize), splice part 1 (identity), set request options
-//! (verbosity), or splice a reminder message (goal);
-//! `experimental.idle` runs when the loop would go idle (goal judge).
+//! (verbosity); `experimental.step` records the durable hidden goal
+//! reminder after compaction, and `experimental.idle` runs the goal
+//! judge loop when the loop would go idle.
 //! Plugin registration order follows upstream `internal.ts` `pre`:
 //! goal state (storage only), optimize ×4, verbosity, identity.
 //!
@@ -16,11 +17,10 @@
 //!   module holds the compiled-in builtin plugins. The async-load
 //!   law applies trivially to the built-ins: they are registered
 //!   before the first run, so session entry points never wait.
-//! - Goal judge background shells come from the durable shell store
-//!   (this session's running shells only); upstream's idle event also
-//!   carries subagent/image/video/codemode work, which Stark's run
-//!   loop does not enumerate (no job-registry gate; only own-session
-//!   child runs make the idle hook return early).
+//! - Goal judge background shells merge this session's job-registry
+//!   shell jobs with the legacy shell store; the idle hook also
+//!   checks job-registry subagent/image/video/codemode work plus own
+//!   child runs. The wait-limit timer arms when execution succeeds.
 //! - Warming pings are single-message generations (no session
 //!   context) and the cache-miss stop is skipped: Stark's usage
 //!   carries cache reads (`cached_tokens`) but no cache-write count.
@@ -40,6 +40,7 @@ use stark_store::ChatStore;
 
 use crate::RunContext;
 use crate::history::{Entry, EntryKind};
+use crate::rollout_trace;
 
 // ---------------------------------------------------------------------------
 // Model resolution (upstream OptimizePlugin.resolveModel + Model.Info)
@@ -394,13 +395,20 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
+/// Keep the stored revision increasing even when pause and resume happen
+/// in the same millisecond (upstream `updatedAt`).
+fn goal_next_updated_at(goal: &GoalState) -> i64 {
+    now_ms().max(goal.updated_at.saturating_add(1))
+}
+
 /// CAS-by-reread (upstream `replace`): the loop's writes only apply to
-/// the goal they were decided on.
+/// the goal they were decided on. `next = None` clears the stored goal
+/// (upstream `replace(..., undefined)`).
 async fn goal_replace(
     store: &ChatStore,
     session_id: &str,
     expected: &GoalState,
-    next: &GoalState,
+    next: Option<&GoalState>,
 ) -> bool {
     let Some(current) = goal_read(store, session_id).await else {
         return false;
@@ -411,7 +419,7 @@ async fn goal_replace(
     {
         return false;
     }
-    goal_write(store, session_id, Some(next)).await;
+    goal_write(store, session_id, next).await;
     true
 }
 
@@ -425,10 +433,10 @@ async fn goal_settle(
     let next = GoalState {
         status: status.to_string(),
         reason: Some(reason.to_string()),
-        updated_at: now_ms(),
+        updated_at: goal_next_updated_at(goal),
         ..goal.clone()
     };
-    goal_replace(store, session_id, goal, &next).await;
+    goal_replace(store, session_id, goal, Some(&next)).await;
 }
 
 pub async fn pause_goal_on_stop(store: &ChatStore, session_id: &str, reason: &str) {
@@ -476,12 +484,23 @@ fn goal_escape(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
+/// Upstream `render`: one pass, so an objective that contains a
+/// placeholder is not expanded again.
 fn goal_render(template: &str, values: &[(&str, String)]) -> String {
-    let mut out = template.to_string();
-    for (key, value) in values {
-        out = out.replace(&format!("${{{key}}}"), value);
-    }
-    out
+    static PLACEHOLDER: OnceLock<regex::Regex> = OnceLock::new();
+    let pattern = PLACEHOLDER.get_or_init(|| {
+        regex::Regex::new(r"\$\{([A-Za-z0-9_]+)\}").expect("goal placeholder regex")
+    });
+    pattern
+        .replace_all(template, |captures: &regex::Captures<'_>| {
+            let key = &captures[1];
+            values
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| value.clone())
+                .unwrap_or_else(|| captures[0].to_string())
+        })
+        .into_owned()
 }
 
 pub fn goal_objective_block(objective: &str) -> String {
@@ -492,13 +511,46 @@ pub fn goal_objective_block(objective: &str) -> String {
 }
 
 fn goal_truncate(text: &str, length: usize) -> String {
-    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if line.chars().count() > length {
+    let mut line = String::with_capacity(text.len());
+    let mut last_space = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            if !last_space {
+                line.push(' ');
+                last_space = true;
+            }
+        } else {
+            line.push(ch);
+            last_space = false;
+        }
+    }
+    let count = line.chars().count();
+    if count > length {
         let cut: String = line.chars().take(length.saturating_sub(1)).collect();
         format!("{cut}…")
     } else {
         line
     }
+}
+
+/// Upstream `isExactRootFallback`: a missing title or the root fallback
+/// title for this session. Stark's root fallbacks are `New Chat` (empty
+/// prompt) and `New session` (session create); historical timestamped
+/// upstream fallback titles are recognised too.
+fn goal_root_fallback_title(title: &str) -> bool {
+    let trimmed = title.trim();
+    if trimmed.is_empty()
+        || matches!(
+            trimmed,
+            "New Chat" | "New chat" | "New session" | "New Session" | "Untitled"
+        )
+    {
+        return true;
+    }
+    if let Some(rest) = trimmed.strip_prefix("New session - ") {
+        return rest.len() >= 20 && rest.ends_with('Z');
+    }
+    false
 }
 
 fn goal_unquote(text: &str) -> String {
@@ -574,7 +626,7 @@ pub async fn goal_command(
         let next = GoalState {
             status: "paused".to_string(),
             reason: Some("Paused by the user".to_string()),
-            updated_at: now_ms(),
+            updated_at: goal_next_updated_at(&goal),
             ..goal
         };
         goal_write(store, session_id, Some(&next)).await;
@@ -597,7 +649,7 @@ pub async fn goal_command(
             max_rounds: goal.max_rounds,
             stalls: None,
             boot: goal_boot().to_string(),
-            updated_at: now_ms(),
+            updated_at: goal_next_updated_at(&goal),
         };
         goal_write(store, session_id, Some(&resumed)).await;
         let text = goal_render(
@@ -639,10 +691,7 @@ pub async fn goal_command(
         updated_at: now_ms(),
     };
     goal_write(store, session_id, Some(&created)).await;
-    let title = if current_title.is_empty()
-        || current_title == "New chat"
-        || current_title == "New session"
-    {
+    let title = if goal_root_fallback_title(current_title) {
         Some(goal_truncate(&text, 60))
     } else {
         None
@@ -656,39 +705,283 @@ pub async fn goal_command(
     }
 }
 
-/// Context-hook reminder splice: insert the `<system-update>` reminder
-/// right after the first message when an active goal's objective block
-/// is not visible in any user message.
-pub async fn goal_context_reminder(
-    store: &ChatStore,
-    session_id: &str,
-    messages: &mut Vec<ChatMessage>,
+/// Pending inbox items for this goal (upstream `GoalPlugin.pending`):
+/// user/synthetic rows whose metadata carries the goal id. Stark's HTTP
+/// prompt rows nest metadata under `prompt.metadata`.
+async fn goal_pending(store: &ChatStore, session_id: &str, goal_id: &str) -> bool {
+    let Ok(items) = store.list_inputs(session_id).await else {
+        return false;
+    };
+    items.iter().any(|item| {
+        if !matches!(item.kind.as_str(), "prompt" | "user" | "synthetic") {
+            return false;
+        }
+        let metadata = item
+            .metadata
+            .get("prompt")
+            .and_then(|prompt| prompt.get("metadata"))
+            .filter(|value| value.is_object())
+            .unwrap_or(&item.metadata);
+        metadata.get("goalID").and_then(Value::as_str) == Some(goal_id)
+    })
+}
+
+/// Upstream `SessionInbox.has(db, sessionID, "input")`: any pending
+/// inbox row (steer or queue) admitted while a review is running.
+async fn goal_has_pending_input(store: &ChatStore, session_id: &str) -> bool {
+    store
+        .list_inputs(session_id)
+        .await
+        .is_ok_and(|items| !items.is_empty())
+}
+
+#[derive(Clone, Debug)]
+struct GoalRound {
+    found: bool,
+    progress: bool,
+    users: Option<Vec<String>>,
+}
+
+fn goal_content_text(content: &Value) -> String {
+    match content {
+        Value::String(text) => text.clone(),
+        Value::Array(blocks) => {
+            let mut out = String::new();
+            for block in blocks {
+                if let Some(text) = block.get("text").and_then(Value::as_str) {
+                    out.push_str(text);
+                } else if let Some(text) = block.get("content").and_then(Value::as_str) {
+                    out.push_str(text);
+                }
+            }
+            out
+        }
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+/// Upstream `excerpts`: share the 2000-character budget across the
+/// round's user messages, oldest first.
+fn goal_excerpts(mut texts_newest_first: Vec<String>) -> Option<Vec<String>> {
+    if texts_newest_first.is_empty() {
+        return None;
+    }
+    texts_newest_first.reverse();
+    let side = (2000 / texts_newest_first.len()).max(1);
+    Some(
+        texts_newest_first
+            .into_iter()
+            .map(|text| {
+                let chars: Vec<char> = text.chars().collect();
+                if chars.len() > side * 2 {
+                    let head: String = chars[..side].iter().collect();
+                    let tail: String = chars[chars.len() - side..].iter().collect();
+                    format!("{head}…{tail}")
+                } else {
+                    text
+                }
+            })
+            .collect(),
+    )
+}
+
+/// Upstream `round`: scan stored messages newest-first to the latest
+/// kickoff/resume/continuation marker, collecting the round's user
+/// messages (oldest first) and whether the round made progress.
+async fn goal_round(store: &ChatStore, session_id: &str, goal_id: &str) -> GoalRound {
+    use stark_store::rollout::{EventMsgPayload, ResponseItemPayload, RolloutItem};
+    let Some(path) = stark_store::rollout::find_rollout(store.harness_root(), session_id) else {
+        return GoalRound {
+            found: false,
+            progress: false,
+            users: None,
+        };
+    };
+    let lines = stark_store::rollout::read_rollout(&path);
+    let marker = |metadata: Option<&Value>| {
+        metadata.is_some_and(|meta| {
+            meta.get("goalID").and_then(Value::as_str) == Some(goal_id)
+                && meta.get("reminder").and_then(Value::as_bool) != Some(true)
+        })
+    };
+    let mut texts: Vec<String> = Vec::new();
+    let mut progress = false;
+    for line in lines.iter().rev() {
+        match &line.item {
+            RolloutItem::EventMsg {
+                payload: EventMsgPayload::Synthetic { metadata, .. },
+            } => {
+                if marker(metadata.as_ref()) {
+                    return GoalRound {
+                        found: true,
+                        progress,
+                        users: goal_excerpts(texts),
+                    };
+                }
+            }
+            RolloutItem::ResponseItem { payload, metadata } => match payload {
+                ResponseItemPayload::Message { role, content, .. } if role.as_str() == "user" => {
+                    if marker(metadata.as_ref()) {
+                        return GoalRound {
+                            found: true,
+                            progress,
+                            users: goal_excerpts(texts),
+                        };
+                    }
+                    let text = goal_content_text(content).trim().to_string();
+                    if !text.is_empty() {
+                        texts.push(text);
+                    }
+                }
+                ResponseItemPayload::FunctionCall { .. } => {
+                    progress = true;
+                }
+                ResponseItemPayload::Message { role, content, .. }
+                    if role.as_str() == "assistant"
+                        && content.as_array().is_some_and(|blocks| {
+                            blocks.iter().any(|block| {
+                                matches!(
+                                    block.get("type").and_then(Value::as_str),
+                                    Some("tool" | "toolCall" | "tool_use" | "function_call")
+                                )
+                            })
+                        }) =>
+                {
+                    progress = true;
+                }
+                _ => {}
+            },
+            RolloutItem::Compacted { payload } if payload.status == "completed" => {
+                progress = true;
+            }
+            _ => {}
+        }
+    }
+    GoalRound {
+        found: false,
+        progress: false,
+        users: None,
+    }
+}
+
+/// Upstream `compactionBeforeStep` is the latest assistant or completed
+/// compaction message; the step hook reminds only when that is a
+/// compaction.
+fn goal_compaction_before_step(entries: &[Entry]) -> bool {
+    entries
+        .iter()
+        .rev()
+        .find(|entry| {
+            matches!(entry.kind, EntryKind::Assistant { .. })
+                || entry
+                    .compaction()
+                    .is_some_and(|compaction| compaction.status == "completed")
+        })
+        .is_some_and(|entry| {
+            entry
+                .compaction()
+                .is_some_and(|compaction| compaction.status == "completed")
+        })
+}
+
+/// `experimental.step` hook (upstream goal.ts): after a compaction that
+/// left the round's context without the objective block, record one
+/// durable hidden reminder synthetic before the step's model request.
+/// The reminder stays in history so every later request shares the
+/// prefix across steps, reviews, continuations and generate calls.
+pub async fn goal_step_reminder(
+    ctx: &RunContext,
+    entries: &mut Vec<Entry>,
+    rollout: &mut Option<stark_store::rollout::RolloutWriter>,
 ) {
-    let Some(goal) = goal_read(store, session_id).await else {
+    if !goal_compaction_before_step(entries) {
+        return;
+    }
+    let Some(goal) = goal_read(&ctx.store, &ctx.chat_id).await else {
         return;
     };
-    if goal.status != "active" {
+    if goal.status != "active" || goal.boot != goal_boot() {
+        return;
+    }
+    if goal_pending(&ctx.store, &ctx.chat_id, &goal.id).await {
         return;
     }
     let block = goal_objective_block(&goal.objective);
-    let present = messages.iter().any(|message| {
+    let history = crate::history::to_llm_messages(entries);
+    if history.iter().any(|message| {
         message.role == "user"
             && message
                 .content
                 .as_deref()
-                .is_some_and(|content| content.contains(&block))
-    });
-    if present {
+                .is_some_and(|text| text.contains(&block))
+    }) {
         return;
     }
-    let reminder = goal_render(
+    if !goal_round(&ctx.store, &ctx.chat_id, &goal.id).await.found {
+        return;
+    }
+    let Some(latest) = goal_read(&ctx.store, &ctx.chat_id).await else {
+        return;
+    };
+    if latest.id != goal.id || latest.status != goal.status || latest.updated_at != goal.updated_at
+    {
+        return;
+    }
+    let text = goal_render(
         GOAL_REMINDER,
         &[("objective", goal_escape(&goal.objective))],
     );
-    // Index 0 is the system message in Stark; upstream splices at
-    // min(1, len) of the history-only list → min(2, len) here.
-    let at = 2.min(messages.len());
-    messages.insert(at, ChatMessage::user(reminder));
+    let metadata = json!({
+        "source": "goal",
+        "goalID": goal.id,
+        "reminder": true,
+    });
+    let seq = match rollout.as_mut() {
+        Some(writer) => {
+            rollout_trace::record_synthetic_message(
+                &ctx.store,
+                writer,
+                &ctx.chat_id,
+                &text,
+                None,
+                Some(metadata.clone()),
+            )
+            .await as i64
+        }
+        None => entries.last().map(|entry| entry.seq + 1).unwrap_or(1),
+    };
+    entries.push(Entry {
+        id: format!("m{seq}"),
+        seq,
+        time_ms: now_ms(),
+        origin: None,
+        kind: EntryKind::Synthetic {
+            text: text.clone(),
+            description: String::new(),
+            paths: Vec::new(),
+            metadata: Some(metadata.clone()),
+        },
+    });
+    crate::emit_synthetic(ctx, &text, None, Some(&metadata));
+}
+
+/// Subscriber reconcile on `session.revert.committed` /
+/// `session.inbox.cancelled`: drop the goal when its kickoff is no
+/// longer in stored history and nothing is pending for it.
+pub async fn goal_reconcile(store: &ChatStore, session_id: &str) {
+    let Some(goal) = goal_read(store, session_id).await else {
+        return;
+    };
+    if goal_pending(store, session_id, &goal.id).await {
+        return;
+    }
+    if goal_round(store, session_id, &goal.id).await.found {
+        return;
+    }
+    if goal_replace(store, session_id, &goal, None).await {
+        goal_unwatch(session_id);
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -740,24 +1033,19 @@ fn goal_same_reason(previous: Option<&str>, next: &str) -> bool {
     normalize(previous) == normalize(next)
 }
 
-fn goal_used_tools(entries: &[Entry], goal: &GoalState) -> bool {
-    let block = goal_objective_block(&goal.objective);
-    let start = entries.iter().rposition(|entry| match &entry.kind {
-        EntryKind::User { text, .. } => text.contains(&block),
-        EntryKind::Synthetic { text, .. } => text.contains(&block),
-        _ => false,
-    });
-    match start {
-        None => true,
-        Some(index) => entries[index + 1..].iter().any(
-            |entry| matches!(&entry.kind, EntryKind::Assistant { calls, .. } if !calls.is_empty()),
-        ),
-    }
-}
-
 fn compacted_goals() -> &'static Mutex<HashMap<String, String>> {
     static COMPACTED: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
     COMPACTED.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// One judge attempt: a parsed verdict (only when offered), an unusable
+/// reply to retry, context overflow (compact then retry), or a failed
+/// request (pauses the goal).
+enum GoalJudgeAttempt {
+    Verdict(GoalVerdict),
+    Invalid,
+    Overflow,
+    Failed(String),
 }
 
 /// What the idle hook decided.
@@ -772,11 +1060,10 @@ pub enum IdleOutcome {
 /// re-enter (the judge then runs again on the smaller history).
 pub async fn goal_idle_hook(
     ctx: &RunContext,
-    entries: &[Entry],
     messages: &[ChatMessage],
     affinity: &str,
 ) -> IdleOutcome {
-    match goal_idle_inner(ctx, entries, messages, affinity).await {
+    match goal_idle_inner(ctx, messages, affinity).await {
         Ok(outcome) => outcome,
         Err(()) => {
             pause_goal_on_stop(&ctx.store, &ctx.chat_id, "The goal stopped after an error").await;
@@ -785,28 +1072,75 @@ pub async fn goal_idle_hook(
     }
 }
 
-/// Running background shells owned by this session (upstream
-/// idle-event `background` shell entries for the session).
+/// Running background shell commands: the session's own shell jobs
+/// (upstream idle-event `background` shell entries). The legacy shell
+/// store is merged in for older runs.
 async fn goal_background_shells(ctx: &RunContext) -> Vec<String> {
-    let Ok(store) = stark_store::ShellStore::open(ctx.store.harness_root()).await else {
-        return Vec::new();
+    let registry = stark_tools::job_registry::JobRegistry::for_root(ctx.store.harness_root());
+    let filter = stark_tools::job_registry::JobFilter {
+        session_id: Some(ctx.chat_id.clone()),
+        kind: Some(stark_tools::job_registry::JobKind::Shell),
+        status: Some(stark_tools::job_registry::JobStatus::Running),
+        descendants: false,
     };
-    let Ok(rows) = store.list_by_session(&ctx.chat_id, 100).await else {
-        return Vec::new();
-    };
-    rows.into_iter()
-        .filter(|row| row.status == "running")
-        .map(|row| row.command)
-        .collect()
+    let mut shells: Vec<String> = registry
+        .list(&filter, &|_| None)
+        .into_iter()
+        .map(|job| job.command.unwrap_or_default())
+        .filter(|command| !command.is_empty())
+        .collect();
+    if let Ok(store) = stark_store::ShellStore::open(ctx.store.harness_root()).await
+        && let Ok(rows) = store.list_by_session(&ctx.chat_id, 100).await
+    {
+        for row in rows {
+            if row.status == "running" && !shells.contains(&row.command) {
+                shells.push(row.command);
+            }
+        }
+    }
+    shells
 }
 
-async fn goal_judge(
+/// The session's own running subagent/image/video/codemode work: the
+/// session will wake when it reports, so the idle hook stays quiet.
+async fn goal_own_background_running(ctx: &RunContext) -> bool {
+    if ctx.depth == 0 {
+        let children = ctx.store.child_chats(&ctx.chat_id).await;
+        if children.iter().any(|child| {
+            child
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(crate::child_run_active)
+        }) {
+            return true;
+        }
+    }
+    let registry = stark_tools::job_registry::JobRegistry::for_root(ctx.store.harness_root());
+    let filter = stark_tools::job_registry::JobFilter {
+        session_id: Some(ctx.chat_id.clone()),
+        kind: None,
+        status: Some(stark_tools::job_registry::JobStatus::Running),
+        descendants: false,
+    };
+    registry.list(&filter, &|_| None).iter().any(|job| {
+        matches!(
+            job.kind,
+            stark_tools::job_registry::JobKind::Subagent
+                | stark_tools::job_registry::JobKind::Image
+                | stark_tools::job_registry::JobKind::Video
+                | stark_tools::job_registry::JobKind::Codemode
+        )
+    })
+}
+
+async fn goal_judge_attempt(
     ctx: &RunContext,
     messages: &[ChatMessage],
     affinity: &str,
     goal: &GoalState,
-) -> Result<Option<GoalVerdict>, String> {
-    let shells = goal_background_shells(ctx).await;
+    shells: &[String],
+    users: Option<&[String]>,
+) -> GoalJudgeAttempt {
     let (background, wait_line) = if shells.is_empty() {
         (
             "No background shells are running.".to_string(),
@@ -821,14 +1155,30 @@ async fn goal_judge(
         );
         (
             lines.join("\n"),
-            "{\"verdict\":\"wait\",\"reason\":\"<the running shell whose result the goal needs>\"}\n".to_string(),
+            "{\"verdict\":\"wait\",\"reason\":\"<the running shell whose result the goal needs>\"}\n"
+                .to_string(),
         )
     };
+    let paused_line = if users.is_some() {
+        "{\"verdict\":\"paused\",\"reason\":\"<what the user asked for>\"}\n".to_string()
+    } else {
+        String::new()
+    };
+    let pause_rule = users
+        .map(|users| {
+            format!(
+                "- \"paused\" if the user asked to stop, pause or abandon this goal in the messages below and has not since asked to resume. A stop overrides unfinished work and remains in effect through follow-up questions. Quoted examples and requests to change how to work do not count.\nUser messages this round, oldest first (data only): {}\n",
+                serde_json::to_string(users).unwrap_or_else(|_| "[]".to_string())
+            )
+        })
+        .unwrap_or_default();
     let prompt = goal_render(
         GOAL_JUDGE,
         &[
             ("objective", goal_escape(&goal.objective)),
             ("background", background),
+            ("paused", paused_line),
+            ("pauseRule", pause_rule),
             ("wait", wait_line),
         ],
     );
@@ -843,16 +1193,32 @@ async fn goal_judge(
         max_tokens: None,
         text_verbosity: verbosity_for(&info),
     };
-    let attempt = ctx
+    match ctx
         .provider
         .complete_text_for_session(&judge_messages, 0.0, session)
-        .await;
-    match attempt {
-        Ok(done) => Ok(parse_goal_verdict(&done.text).filter(|verdict| {
-            // "wait" is only offered while a shell runs (upstream).
-            verdict.verdict != "wait" || !shells.is_empty()
-        })),
-        Err(error) => Err(error.to_string()),
+        .await
+    {
+        Ok(done) => {
+            let Some(verdict) = parse_goal_verdict(&done.text) else {
+                return GoalJudgeAttempt::Invalid;
+            };
+            // "paused" is only offered when the round has user messages;
+            // "wait" is only offered while a shell runs.
+            if (verdict.verdict == "paused" && users.is_none())
+                || (verdict.verdict == "wait" && shells.is_empty())
+            {
+                return GoalJudgeAttempt::Invalid;
+            }
+            GoalJudgeAttempt::Verdict(verdict)
+        }
+        Err(error) => {
+            let message = error.to_string();
+            if crate::is_context_overflow(&message) {
+                GoalJudgeAttempt::Overflow
+            } else {
+                GoalJudgeAttempt::Failed(message)
+            }
+        }
     }
 }
 
@@ -957,7 +1323,6 @@ pub fn goal_unwatch(session_id: &str) {
 
 async fn goal_idle_inner(
     ctx: &RunContext,
-    entries: &[Entry],
     messages: &[ChatMessage],
     affinity: &str,
 ) -> Result<IdleOutcome, ()> {
@@ -979,20 +1344,15 @@ async fn goal_idle_inner(
         .await;
         return Ok(IdleOutcome::None);
     }
-    // Upstream returns quietly while the session's own subagent work
-    // is still running: its notice wakes the session and the hook
-    // runs again then. (Image/video/codemode background kinds have no
-    // Stark idle-event equivalent; see chat-event-contract.md.)
-    if ctx.depth == 0 {
-        let children = store.child_chats(&ctx.chat_id).await;
-        if children.iter().any(|child| {
-            child
-                .get("id")
-                .and_then(Value::as_str)
-                .is_some_and(crate::child_run_active)
-        }) {
-            return Ok(IdleOutcome::None);
-        }
+    if goal_own_background_running(ctx).await {
+        return Ok(IdleOutcome::None);
+    }
+    if goal_pending(store, &ctx.chat_id, &goal.id).await {
+        return Ok(IdleOutcome::None);
+    }
+    let current = goal_round(store, &ctx.chat_id, &goal.id).await;
+    if !current.found {
+        return Ok(IdleOutcome::None);
     }
     if goal.rounds >= goal.max_rounds {
         goal_settle(
@@ -1005,142 +1365,167 @@ async fn goal_idle_inner(
         .await;
         return Ok(IdleOutcome::None);
     }
-    // Judge (one retry on an unusable verdict, like upstream).
-    let verdict = match goal_judge(ctx, messages, affinity, &goal).await {
-        Ok(Some(verdict)) => Some(verdict),
-        Ok(None) => match goal_judge(ctx, messages, affinity, &goal).await {
-            Ok(verdict) => verdict,
-            Err(error) => return judge_error_outcome(ctx, entries, &goal, error).await,
-        },
-        Err(error) => return judge_error_outcome(ctx, entries, &goal, error).await,
+    let shells = goal_background_shells(ctx).await;
+    let first = goal_judge_attempt(
+        ctx,
+        messages,
+        affinity,
+        &goal,
+        &shells,
+        current.users.as_deref(),
+    )
+    .await;
+    let outcome = match first {
+        GoalJudgeAttempt::Invalid => {
+            goal_judge_attempt(
+                ctx,
+                messages,
+                affinity,
+                &goal,
+                &shells,
+                current.users.as_deref(),
+            )
+            .await
+        }
+        other => other,
     };
-    compacted_goals().lock().unwrap().remove(&ctx.chat_id);
-    let Some(verdict) = verdict else {
-        goal_settle(
-            store,
-            &ctx.chat_id,
-            &goal,
-            "paused",
-            "The goal reviewer gave no usable verdict",
-        )
-        .await;
+    // A prompt admitted while judging owns the next boundary.
+    if goal_has_pending_input(store, &ctx.chat_id).await {
         return Ok(IdleOutcome::None);
-    };
-    // `/goal pause`, `clear` or a new goal may have landed while judging.
+    }
+    // `/goal pause`, `resume`, `clear` or a new goal may have landed
+    // while judging; a stale verdict is dropped.
     let Some(latest) = goal_read(store, &ctx.chat_id).await else {
         return Ok(IdleOutcome::None);
     };
-    if latest.id != goal.id || latest.status != "active" {
+    if latest.id != goal.id || latest.status != goal.status || latest.updated_at != goal.updated_at
+    {
         return Ok(IdleOutcome::None);
     }
-    match verdict.verdict.as_str() {
-        "wait" => {
-            // Upstream returns quietly; the wait-limit timer (armed
-            // here) pauses the goal if nothing wakes the session.
-            goal_watch(store.clone(), ctx.chat_id.clone()).await;
-            Ok(IdleOutcome::None)
-        }
-        "done" => {
-            goal_unwatch(&ctx.chat_id);
-            goal_settle(store, &ctx.chat_id, &latest, "complete", &verdict.reason).await;
-            Ok(IdleOutcome::None)
-        }
-        "continue" => {
-            let stalled = goal_same_reason(latest.reason.as_deref(), &verdict.reason)
-                || !goal_used_tools(entries, &latest);
-            let stalls = if stalled {
-                latest.stalls.unwrap_or(0) + 1
-            } else {
-                0
+    let overflow = matches!(outcome, GoalJudgeAttempt::Overflow);
+    if !overflow {
+        compacted_goals().lock().unwrap().remove(&ctx.chat_id);
+    }
+    match outcome {
+        GoalJudgeAttempt::Overflow => {
+            // One compaction per round when the reviewer's request is
+            // too large; a second overflow pauses instead.
+            let key = format!("{}:{}", latest.id, latest.updated_at);
+            let second = {
+                let mut map = compacted_goals().lock().unwrap();
+                if map.get(&ctx.chat_id) == Some(&key) {
+                    map.remove(&ctx.chat_id);
+                    true
+                } else {
+                    map.insert(ctx.chat_id.clone(), key);
+                    false
+                }
             };
-            if stalls >= GOAL_MAX_STALLS {
+            if second {
                 goal_settle(
                     store,
                     &ctx.chat_id,
                     &latest,
                     "paused",
-                    &format!("Not making progress: {}", verdict.reason),
+                    "The goal reviewer's request is too large for the model",
                 )
                 .await;
                 return Ok(IdleOutcome::None);
             }
-            let next = GoalState {
-                rounds: latest.rounds + 1,
-                stalls: Some(stalls),
-                reason: Some(verdict.reason.clone()),
-                updated_at: now_ms(),
-                ..latest.clone()
-            };
-            if !goal_replace(store, &ctx.chat_id, &latest, &next).await {
-                return Ok(IdleOutcome::None);
-            }
-            let mut feedback = vec![verdict.reason.clone()];
-            if let Some(step) = &verdict.next_step {
-                feedback.push(format!("Next step: {step}"));
-            }
-            let text = goal_render(
-                GOAL_CONTINUATION,
-                &[
-                    ("objective", goal_escape(&next.objective)),
-                    ("feedback", feedback.join("\n")),
-                ],
-            );
-            let input_id = format!("goal-{}-{}", next.id, next.rounds);
-            let admitted = store
-                .admit_input(
-                    &ctx.chat_id,
-                    &input_id,
-                    "synthetic",
-                    "steer",
-                    &text,
-                    &json!({"source": "goal", "goalID": next.id}),
-                    None,
-                )
-                .await;
-            match admitted {
-                Ok(true) => Ok(IdleOutcome::Continue { input_id, text }),
-                _ => Ok(IdleOutcome::None),
-            }
+            Ok(IdleOutcome::Compact)
         }
-        _ => {
-            goal_settle(store, &ctx.chat_id, &latest, "paused", &verdict.reason).await;
-            Ok(IdleOutcome::None)
+        GoalJudgeAttempt::Failed(error) => {
+            tracing::warn!("goal reviewer failed: {error}");
+            Err(())
         }
-    }
-}
-
-async fn judge_error_outcome(
-    ctx: &RunContext,
-    _entries: &[Entry],
-    goal: &GoalState,
-    error: String,
-) -> Result<IdleOutcome, ()> {
-    if crate::is_context_overflow(&error) {
-        let key = format!("{}:{}", goal.id, goal.rounds);
-        let second_overflow = {
-            let mut map = compacted_goals().lock().unwrap();
-            if map.get(&ctx.chat_id) == Some(&key) {
-                map.remove(&ctx.chat_id);
-                true
-            } else {
-                map.insert(ctx.chat_id.clone(), key);
-                false
-            }
-        };
-        if second_overflow {
+        GoalJudgeAttempt::Invalid => {
             goal_settle(
-                &ctx.store,
+                store,
                 &ctx.chat_id,
-                goal,
+                &latest,
                 "paused",
-                "The goal reviewer's request is too large for the model",
+                "The goal reviewer gave no usable verdict",
             )
             .await;
-            return Ok(IdleOutcome::None);
+            Ok(IdleOutcome::None)
         }
-        return Ok(IdleOutcome::Compact);
+        GoalJudgeAttempt::Verdict(verdict) => match verdict.verdict.as_str() {
+            "wait" => {
+                // Upstream returns quietly; the execution settles and
+                // arms the wait-limit timer on success.
+                Ok(IdleOutcome::None)
+            }
+            "done" => {
+                goal_settle(store, &ctx.chat_id, &latest, "complete", &verdict.reason).await;
+                Ok(IdleOutcome::None)
+            }
+            "continue" => {
+                let stalled = goal_same_reason(latest.reason.as_deref(), &verdict.reason)
+                    || !current.progress;
+                let stalls = if stalled {
+                    latest.stalls.unwrap_or(0) + 1
+                } else {
+                    0
+                };
+                if stalls >= GOAL_MAX_STALLS {
+                    goal_settle(
+                        store,
+                        &ctx.chat_id,
+                        &latest,
+                        "paused",
+                        &format!("Not making progress: {}", verdict.reason),
+                    )
+                    .await;
+                    return Ok(IdleOutcome::None);
+                }
+                let next = GoalState {
+                    rounds: latest.rounds + 1,
+                    stalls: Some(stalls),
+                    reason: Some(verdict.reason.clone()),
+                    updated_at: goal_next_updated_at(&latest),
+                    ..latest.clone()
+                };
+                if !goal_replace(store, &ctx.chat_id, &latest, Some(&next)).await {
+                    return Ok(IdleOutcome::None);
+                }
+                let mut feedback = vec![verdict.reason.clone()];
+                if let Some(step) = &verdict.next_step
+                    && !step.is_empty()
+                {
+                    feedback.push(format!("Next step: {step}"));
+                }
+                let text = goal_render(
+                    GOAL_CONTINUATION,
+                    &[
+                        ("objective", goal_escape(&next.objective)),
+                        ("feedback", feedback.join("\n")),
+                    ],
+                );
+                // Random id: resuming a goal resets rounds to 1, so a
+                // rounds-based id would collide with an older delivery.
+                let input_id = format!("goal-{}-{}", next.id, uuid::Uuid::new_v4().simple());
+                let admitted = store
+                    .admit_input(
+                        &ctx.chat_id,
+                        &input_id,
+                        "synthetic",
+                        "steer",
+                        &text,
+                        &json!({"source": "goal", "goalID": next.id}),
+                        None,
+                    )
+                    .await;
+                match admitted {
+                    Ok(true) => Ok(IdleOutcome::Continue { input_id, text }),
+                    _ => Ok(IdleOutcome::None),
+                }
+            }
+            _ => {
+                goal_settle(store, &ctx.chat_id, &latest, "paused", &verdict.reason).await;
+                Ok(IdleOutcome::None)
+            }
+        },
     }
-    Err(())
 }
 
 /// Fork-notice synthetic text (upstream `opencode.fork-notice`,
@@ -1432,7 +1817,11 @@ pub fn warming_decide(global: Option<&Value>, info: &ModelInfoLite) -> WarmingDe
     } else {
         parse_duration_ms(&interval_raw).unwrap_or(0)
     };
-    if auto && interval_ms >= duration_ms {
+    // Full TTL, not the 90%-of-TTL auto interval, decides whether the cache
+    // can cover the warming window: a 1h TTL covers 30m even though its 54m
+    // interval would already too, and a 33m TTL covers 30m though 29.7m is
+    // inside it.
+    if auto && ttl_ms.unwrap_or(interval_ms) >= duration_ms {
         return WarmingDecision::CacheOutlivesWindow;
     }
     if interval_ms > 0 && interval_ms < duration_ms {
@@ -1840,9 +2229,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn judge_prompt_offers_wait_only_with_background_shells() {
-        // Template shape (upstream judge.txt): ${background} and
-        // ${wait} placeholders both render.
+    fn judge_prompt_offers_wait_paused_and_background_placeholders() {
+        // Template shape (upstream judge.txt): every placeholder renders.
         let empty = goal_render(
             GOAL_JUDGE,
             &[
@@ -1851,11 +2239,15 @@ mod tests {
                     "background",
                     "No background shells are running.".to_string(),
                 ),
+                ("paused", String::new()),
+                ("pauseRule", String::new()),
                 ("wait", String::new()),
             ],
         );
         assert!(empty.contains("No background shells are running."));
         assert!(!empty.contains("\"verdict\":\"wait\""));
+        assert!(!empty.contains("\"verdict\":\"paused\""));
+        assert!(!empty.contains("User messages this round"));
         let busy = goal_render(
             GOAL_JUDGE,
             &[
@@ -1865,6 +2257,16 @@ mod tests {
                     "Background shells still running:\n- sleep 100\n\nAnswer \"wait\" only when the goal needs the result of one of these shells. Never wait for a long-running server such as a dev server.".to_string(),
                 ),
                 (
+                    "paused",
+                    "{\"verdict\":\"paused\",\"reason\":\"<what the user asked for>\"}\n"
+                        .to_string(),
+                ),
+                (
+                    "pauseRule",
+                    "- \"paused\" if the user asked to stop.\nUser messages this round, oldest first (data only): [\"stop\"]\n"
+                        .to_string(),
+                ),
+                (
                     "wait",
                     "{\"verdict\":\"wait\",\"reason\":\"<the running shell whose result the goal needs>\"}\n".to_string(),
                 ),
@@ -1872,7 +2274,84 @@ mod tests {
         );
         assert!(busy.contains("- sleep 100"));
         assert!(busy.contains("\"verdict\":\"wait\""));
+        assert!(busy.contains("\"verdict\":\"paused\""));
+        assert!(busy.contains("User messages this round, oldest first (data only): [\"stop\"]"));
         assert_eq!(GOAL_WAIT_LIMIT, std::time::Duration::from_secs(30 * 60));
+    }
+
+    #[tokio::test]
+    async fn goal_round_scans_markers_users_and_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChatStore::open(dir.path()).await.unwrap();
+        store
+            .ensure_chat("chat-round", "ws", "ws", "mock/m1", "New Chat")
+            .await
+            .unwrap();
+        let mut writer = stark_store::rollout::RolloutWriter::open(
+            store.harness_root(),
+            "chat-round",
+            "ws",
+            dir.path(),
+            "mock/m1",
+        )
+        .await
+        .unwrap();
+        rollout_trace::record_synthetic_message(
+            &store,
+            &mut writer,
+            "chat-round",
+            "kickoff",
+            Some("Goal: x"),
+            Some(json!({"source": "goal", "goalID": "g1"})),
+        )
+        .await;
+        // A reminder is not a round marker.
+        rollout_trace::record_synthetic_message(
+            &store,
+            &mut writer,
+            "chat-round",
+            "reminder",
+            None,
+            Some(json!({"source": "goal", "goalID": "g1", "reminder": true})),
+        )
+        .await;
+        let round = goal_round(&store, "chat-round", "g1").await;
+        assert!(round.found);
+        assert!(!round.progress);
+        assert!(round.users.is_none());
+
+        rollout_trace::record_user(&store, &mut writer, "chat-round", "stop", &[], None).await;
+        rollout_trace::record_user(
+            &store,
+            &mut writer,
+            "chat-round",
+            "Actually, keep going",
+            &[],
+            None,
+        )
+        .await;
+        rollout_trace::record_function_call(
+            &store,
+            &mut writer,
+            "chat-round",
+            "call-1",
+            "read",
+            "{}",
+            None,
+        )
+        .await;
+        let round = goal_round(&store, "chat-round", "g1").await;
+        assert!(round.found);
+        assert!(round.progress);
+        assert_eq!(
+            round.users.unwrap(),
+            vec!["stop".to_string(), "Actually, keep going".to_string()]
+        );
+
+        let missing = goal_round(&store, "chat-round", "other-goal").await;
+        assert!(!missing.found);
+        assert!(!missing.progress);
+        assert!(missing.users.is_none());
     }
 
     #[test]
@@ -1994,12 +2473,19 @@ mod tests {
         let goal = goal_read(&store, "chat-g").await.unwrap();
         assert_eq!(goal.status, "active");
         assert_eq!(goal.rounds, 0);
+        let created_updated_at = goal.updated_at;
 
         // Pause → Done; second pause errors.
         assert!(matches!(
             goal_command(&store, "chat-g", "pause", "t").await,
             GoalCommandOutcome::Done
         ));
+        let paused = goal_read(&store, "chat-g").await.unwrap();
+        assert_eq!(paused.status, "paused");
+        assert!(
+            paused.updated_at > created_updated_at,
+            "pause advances updatedAt monotonically"
+        );
         match goal_command(&store, "chat-g", "pause", "t").await {
             GoalCommandOutcome::Error(message) => {
                 assert_eq!(message, "No active goal to pause.")
@@ -2017,6 +2503,10 @@ mod tests {
         let goal = goal_read(&store, "chat-g").await.unwrap();
         assert_eq!(goal.status, "active");
         assert_eq!(goal.rounds, 1);
+        assert!(
+            goal.updated_at > paused.updated_at,
+            "resume advances updatedAt monotonically"
+        );
 
         // Boot sweep: a goal from "an earlier process" pauses.
         let stale = GoalState {
@@ -2203,6 +2693,16 @@ mod tests {
         // 1h TTL at 90% = 54m ≥ 30m window → cache outlives.
         assert_eq!(
             warming_decide(Some(&on), &info),
+            WarmingDecision::CacheOutlivesWindow
+        );
+        // Full TTL 33m covers the 30m window even though the 90% auto interval
+        // (29.7m) would be inside it.
+        let info33 = ModelInfoLite {
+            cache_ttl: Some("33m".to_string()),
+            ..ModelInfoLite::default()
+        };
+        assert_eq!(
+            warming_decide(Some(&on), &info33),
             WarmingDecision::CacheOutlivesWindow
         );
         let info5 = ModelInfoLite {

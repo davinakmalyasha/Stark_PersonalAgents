@@ -371,6 +371,21 @@ fn wellknown_integration_infos(harness_root: &Path) -> Vec<Value> {
         .collect()
 }
 
+/// Web-search provider integration (upstream
+/// `plugin/websearch/perplexity.ts` registration: key + env methods).
+pub fn perplexity_integration_info() -> Value {
+    json!({
+        "id": stark_store::websearch::PERPLEXITY_INTEGRATION_ID,
+        "name": "Perplexity",
+        "metadata": {"source": "websearch"},
+        "methods": [
+            {"type": "key", "label": "API key"},
+            {"type": "env", "names": [stark_store::websearch::PERPLEXITY_ENV]},
+        ],
+        "connections": [],
+    })
+}
+
 /// All registered integrations with their credential connections
 /// attached (`GET /api/integration`).
 pub async fn list_integrations(store: &ChatStore, harness_root: &Path) -> Vec<Value> {
@@ -385,6 +400,7 @@ pub async fn list_integrations(store: &ChatStore, harness_root: &Path) -> Vec<Va
     let mut out = mcp_integration_infos();
     out.extend(wellknown_integration_infos(harness_root));
     out.push(crate::console::opencode_integration_info());
+    out.push(perplexity_integration_info());
     // Upstream `sortedEntries`: integrations list sorted by name.
     out.sort_by(|a, b| {
         a.get("name")

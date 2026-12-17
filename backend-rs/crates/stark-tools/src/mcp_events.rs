@@ -669,9 +669,7 @@ fn classify_stream_error(
 }
 
 /// `list_mcp_events` tool (upstream tool/plugin/mcp-events.ts).
-/// Dynamic spec pushed while the flag is on (upstream registers it
-/// unconditionally; Stark gates the beta extension behind the
-/// opt-in `mcp_events` flag).
+/// Dynamic spec registered unconditionally, as upstream.
 pub fn list_mcp_events_spec() -> Value {
     json!({
         "type": "function",
@@ -690,9 +688,6 @@ pub fn list_mcp_events_spec() -> Value {
 }
 
 pub fn push_list_mcp_events_spec(specs: &mut Vec<Value>) {
-    if !stark_config::flags::enabled(stark_config::flags::MCP_EVENTS_FLAG) {
-        return;
-    }
     if !specs
         .iter()
         .any(|spec| spec["function"]["name"] == "list_mcp_events")

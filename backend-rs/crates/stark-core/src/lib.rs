@@ -1063,6 +1063,15 @@ impl RunContext {
             data["rawFinish"] = raw;
         }
         self.emit("session.step.ended", data);
+        // Upstream subscriber touch on session.step.ended: descendant
+        // activity restarts an ancestor's goal wait timer.
+        let store = self.store.clone();
+        let chat_id = self.chat_id.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                crate::plugins::goal_touch(&store, &chat_id).await;
+            });
+        }
     }
 
     /// Terminal step settlement: `session.step.ended` (always, with
@@ -1732,7 +1741,6 @@ pub async fn preview_system_prompt(
     crate::machine_tools::push_machine_tool_specs(&mut tool_specs);
     crate::push_server_tool_specs(&mut tool_specs);
     crate::websearch_tool::push_websearch_spec(&mut tool_specs);
-    stark_tools::mcp_events::push_list_mcp_events_spec(&mut tool_specs);
     let tool_names = spec_names(&tool_specs);
     let persona = agent
         .persona
@@ -2164,7 +2172,6 @@ async fn run_agent_inner(
     crate::machine_tools::push_machine_tool_specs(&mut initial_tool_specs);
     crate::push_server_tool_specs(&mut initial_tool_specs);
     crate::websearch_tool::push_websearch_spec(&mut initial_tool_specs);
-    stark_tools::mcp_events::push_list_mcp_events_spec(&mut initial_tool_specs);
     let initial_tool_names = spec_names(&initial_tool_specs);
     // InstructionState.prepare runs before input promotion: any rendered
     // update lands ahead of the user turn as a chronological system entry.
@@ -2191,6 +2198,10 @@ async fn run_agent_inner(
         .as_ref()
         .and_then(|checkpoint| checkpoint.prompt_id());
     let internal_prompt = is_internal_followup(&prompt);
+    // Upstream `experimental.step` hook: after a compaction that hid the
+    // objective, record a durable hidden goal reminder before delivering
+    // the prompt (so every request shares the prefix).
+    plugins::goal_step_reminder(&ctx, &mut entries, &mut rollout).await;
     let mut delivered_prompt_id: Option<String> = None;
     if !internal_prompt {
         let user_message_id = if let Some(prompt_id) = prompt_id.as_deref() {
@@ -2316,6 +2327,7 @@ async fn run_agent_inner(
         .await
     };
     if compacted_now {
+        plugins::goal_step_reminder(&ctx, &mut entries, &mut rollout).await;
         let rebuilt_system = join_system_parts(&system_base, &initial);
         messages = rebuild_messages(
             &rebuilt_system,
@@ -2637,7 +2649,6 @@ async fn run_agent_inner(
         crate::machine_tools::push_machine_tool_specs(&mut tool_specs);
         crate::push_server_tool_specs(&mut tool_specs);
         crate::websearch_tool::push_websearch_spec(&mut tool_specs);
-        stark_tools::mcp_events::push_list_mcp_events_spec(&mut tool_specs);
         // Group powers are runtime-scoped: only a group item/chat/supervisor
         // run gets them, and they stay direct even when Code Mode is enabled.
         if ctx.group.is_some() {
@@ -2711,8 +2722,8 @@ async fn run_agent_inner(
             last_continuous_screen = Some(Instant::now());
         }
 
-        // Context hooks: goal reminder splice + warming loop restart.
-        plugins::goal_context_reminder(&ctx.store, &ctx.chat_id, &mut messages).await;
+        // Warming loop restart (the goal reminder is recorded durably by
+        // the step hook after compaction).
         {
             let last_user = messages
                 .iter()
@@ -2823,6 +2834,7 @@ async fn run_agent_inner(
                             )
                             .await
                             {
+                                plugins::goal_step_reminder(&ctx, &mut entries, &mut rollout).await;
                                 let rebuilt_system = join_system_parts(&system_base, &initial);
                                 messages = rebuild_messages(&rebuilt_system, &entries, None);
                                 reset_instruction_claims(&tools, &entries);
@@ -3389,6 +3401,7 @@ async fn run_agent_inner(
             )
             .await
             {
+                plugins::goal_step_reminder(&ctx, &mut entries, &mut rollout).await;
                 let rebuilt_system = join_system_parts(&system_base, &initial);
                 messages = rebuild_messages(&rebuilt_system, &entries, None);
                 reset_instruction_claims(&tools, &entries);
@@ -3621,12 +3634,15 @@ async fn run_agent_inner(
                     &mut step_ended_emitted,
                 );
             }
+            if !final_text.is_empty() {
+                messages.push(ChatMessage::assistant(&final_text));
+            }
             let mut next_follow_up = ctx.follow_up.lock().unwrap().pop_front();
             if next_follow_up.is_none() && ctx.depth == 0 {
                 // `experimental.idle` hook (goal judge): runs when the
                 // session would go idle with nothing pending. admitted
                 // synthetic input continues this same execution.
-                match plugins::goal_idle_hook(&ctx, &entries, &messages, &affinity).await {
+                match plugins::goal_idle_hook(&ctx, &messages, &affinity).await {
                     plugins::IdleOutcome::Continue { input_id, text } => {
                         next_follow_up = Some(RunInput {
                             id: input_id,
@@ -3663,6 +3679,7 @@ async fn run_agent_inner(
                             codemode_available,
                         )
                         .await;
+                        plugins::goal_step_reminder(&ctx, &mut entries, &mut rollout).await;
                         let rebuilt_system = join_system_parts(&system_base, &initial);
                         messages = rebuild_messages(
                             &rebuilt_system,
@@ -3675,9 +3692,6 @@ async fn run_agent_inner(
                 }
             }
             if let Some(input) = next_follow_up {
-                if !final_text.is_empty() {
-                    messages.push(ChatMessage::assistant(&final_text));
-                }
                 let internal = is_internal_followup(&input.text);
                 let delivered = if internal {
                     ctx.store
@@ -4361,33 +4375,6 @@ async fn run_agent_inner(
                 crate::machine_tools::cd_tool(&ctx, &args).await
             } else if call.function.name == "websearch" {
                 crate::websearch_tool::websearch_tool(&ctx, &args).await
-            } else if call.function.name == "list_mcp_events" {
-                // Upstream tool/plugin/mcp-events.ts (permission assert
-                // rides Stark's tool-approval surface).
-                let server_name = args.get("server").and_then(Value::as_str).unwrap_or("");
-                if server_name.is_empty() {
-                    ToolOutcome::err_class(
-                        stark_tools::ToolErrorClass::Args,
-                        "Error: list_mcp_events requires server",
-                    )
-                } else if !stark_config::flags::enabled(stark_config::flags::MCP_EVENTS_FLAG) {
-                    ToolOutcome::err("MCP Events are disabled (enable the mcp_events flag)")
-                } else {
-                    match stark_tools::McpManager::global() {
-                        None => ToolOutcome::err(format!(
-                            "MCP server \"{server_name}\" is not connected or sends no events"
-                        )),
-                        Some(manager) => match stark_tools::mcp_events::list_mcp_events_output(
-                            &manager,
-                            server_name,
-                        )
-                        .await
-                        {
-                            Ok(output) => ToolOutcome::ok(output.to_string()).with_metadata(output),
-                            Err(message) => ToolOutcome::err(message),
-                        },
-                    }
-                }
             } else if call.function.name == "request_secret" {
                 crate::env_secrets::request_secret(&ctx, &args).await
             } else if call.function.name == "ask_user_question" {
@@ -4709,7 +4696,9 @@ async fn run_agent_timed(ctx: RunContext, prompt: String) -> Result<(), RunError
     // Upstream removes the goal wait timer on execution start; it is
     // re-armed on success (and by descendant step activity via touch).
     crate::plugins::goal_unwatch(&chat_id);
-    let result = run_agent_inner(ctx, prompt, &mut timing).await;
+    // Box the large runner future so nested subagent runs stay off the
+    // caller's stack (Windows test threads have a small fixed stack).
+    let result = Box::pin(run_agent_inner(ctx, prompt, &mut timing)).await;
     // DIVERGES FROM vendor/opencode (packages/core/src/session/execution.ts):
     // upstream settles every fiber exit uninterruptibly (started hook
     // first) and records NO idle for shutdown interruptions — the
@@ -5348,6 +5337,7 @@ async fn record_delivered_message(
                     text: text.to_string(),
                     description: description.clone().unwrap_or_default(),
                     paths: synthetic_paths(metadata),
+                    metadata: metadata.clone(),
                 },
             });
         }
@@ -5460,6 +5450,7 @@ async fn drain_synthetics(
             }
             None => entries.last().map(|entry| entry.seq + 1).unwrap_or(1),
         };
+        let metadata = rollout_trace::instruction_metadata(&item.paths);
         entries.push(crate::history::Entry {
             id: format!("m{seq}"),
             seq,
@@ -5469,9 +5460,9 @@ async fn drain_synthetics(
                 description: item.description.clone(),
                 paths: item.paths.clone(),
                 text: item.text.clone(),
+                metadata: metadata.clone(),
             },
         });
-        let metadata = rollout_trace::instruction_metadata(&item.paths);
         emit_synthetic(ctx, &item.text, Some(&item.description), metadata.as_ref());
         messages.push(ChatMessage::user(&item.text));
     }
@@ -8269,6 +8260,215 @@ return await tools.read({ file_path: "a.txt" })"#;
         assert!(error.is_none());
     }
 
+    #[derive(Clone)]
+    struct GoalProviderState {
+        reviews: Arc<Mutex<std::collections::VecDeque<String>>>,
+        requests: Arc<Mutex<Vec<Value>>>,
+    }
+
+    async fn mock_goal_provider(
+        axum::extract::State(state): axum::extract::State<GoalProviderState>,
+        Json(request): Json<Value>,
+    ) -> Response {
+        state.requests.lock().unwrap().push(request.clone());
+        let last = request
+            .get("messages")
+            .and_then(Value::as_array)
+            .and_then(|messages| messages.last())
+            .and_then(|message| message.get("content"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let content = if last.contains("You are now the reviewer for the session's goal") {
+            state
+                .reviews
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| "{\"verdict\":\"done\",\"reason\":\"fallback\"}".to_string())
+        } else {
+            "Working.".to_string()
+        };
+        let mut body = String::new();
+        for item in [
+            json!({"choices":[{"delta":{"content": content}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+        ] {
+            body.push_str("data: ");
+            body.push_str(&item.to_string());
+            body.push_str("\n\n");
+        }
+        body.push_str("data: [DONE]\n\n");
+        Response::builder()
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .body(Body::from(body))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn goal_plugin_judges_continues_and_completes_end_to_end() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let state = GoalProviderState {
+            reviews: Arc::new(Mutex::new(std::collections::VecDeque::from([
+                "{\"verdict\":\"continue\",\"reason\":\"The parser test still fails.\",\"next_step\":\"Fix the date parser.\"}".to_string(),
+                "{\"verdict\":\"done\",\"reason\":\"All 12 tests pass.\"}".to_string(),
+            ]))),
+            requests: Arc::new(Mutex::new(Vec::new())),
+        };
+        let app = Router::new()
+            .route("/chat/completions", post(mock_goal_provider))
+            .with_state(state.clone());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChatStore::open(dir.path()).await.unwrap();
+        store
+            .ensure_chat("goal-chat", "ws", "ws", "mock/m1", "New Chat")
+            .await
+            .unwrap();
+        let goal_id =
+            match plugins::goal_command(&store, "goal-chat", "Make the tests pass", "New Chat")
+                .await
+            {
+                plugins::GoalCommandOutcome::Synthetic {
+                    text,
+                    description,
+                    metadata,
+                    ..
+                } => {
+                    let mut writer = stark_store::rollout::RolloutWriter::open(
+                        store.harness_root(),
+                        "goal-chat",
+                        "ws",
+                        dir.path(),
+                        "mock/m1",
+                    )
+                    .await
+                    .unwrap();
+                    rollout_trace::record_synthetic_message(
+                        &store,
+                        &mut writer,
+                        "goal-chat",
+                        &text,
+                        description.as_deref(),
+                        Some(metadata.clone()),
+                    )
+                    .await;
+                    metadata["goalID"].as_str().unwrap().to_string()
+                }
+                _ => panic!("expected goal kickoff"),
+            };
+        let provider = Provider::new(ProviderConfig {
+            mode: "deepseek".to_string(),
+            base_url: format!("http://{address}"),
+            api_key: "test".to_string(),
+            model: "mock".to_string(),
+        })
+        .unwrap();
+        let (tx, _rx) = broadcast::channel(512);
+        let ctx = RunContext {
+            group: None,
+            chat_id: "goal-chat".to_string(),
+            workspace_id: "ws-harness".to_string(),
+            workspace: dir.path().to_path_buf(),
+            role: Some("General".to_string()),
+            scope: "general".to_string(),
+            depth: 0,
+            file_access: crate::FileAccess::Write,
+            model: "mock".to_string(),
+            temperature: 0.0,
+            images: Vec::new(),
+            provider,
+            store: store.clone(),
+            questions: Arc::new(QuestionBroker::new()),
+            tx,
+            latest: Arc::new(Mutex::new(None)),
+            steering: Arc::new(Mutex::new(VecDeque::new())),
+            follow_up: Arc::new(Mutex::new(VecDeque::new())),
+            checkpoint: None,
+            cancel: CancellationToken::new(),
+            config: None,
+            on_job_done: None,
+            permission_asker: None,
+            message_id: None,
+            tool_call_id: None,
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            run_agent(ctx, "Please continue.".to_string()),
+        )
+        .await
+        .expect("goal loop timed out")
+        .unwrap();
+
+        let goal = plugins::goal_read(&store, "goal-chat")
+            .await
+            .expect("goal state");
+        assert_eq!(goal.status, "complete");
+        assert_eq!(goal.reason.as_deref(), Some("All 12 tests pass."));
+        assert_eq!(goal.rounds, 1);
+
+        let path = stark_store::rollout::find_rollout(store.harness_root(), "goal-chat")
+            .expect("rollout exists");
+        let lines = stark_store::rollout::read_rollout(&path);
+        let synthetics: Vec<&stark_store::rollout::EventMsgPayload> = lines
+            .iter()
+            .filter_map(|line| match &line.item {
+                stark_store::rollout::RolloutItem::EventMsg { payload } => Some(payload),
+                _ => None,
+            })
+            .collect();
+        let synthetics: Vec<(&str, Option<&str>, Option<&Value>)> = synthetics
+            .iter()
+            .filter_map(|payload| match payload {
+                stark_store::rollout::EventMsgPayload::Synthetic {
+                    text,
+                    description,
+                    metadata,
+                } => Some((text.as_str(), description.as_deref(), metadata.as_ref())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(synthetics.len(), 2, "{synthetics:?}");
+        assert_eq!(synthetics[0].1, Some("Goal: Make the tests pass"));
+        assert_eq!(synthetics[1].1, None);
+        assert_eq!(synthetics[1].2.unwrap()["source"], "goal");
+        assert_eq!(synthetics[1].2.unwrap()["goalID"], goal_id.as_str());
+        assert!(synthetics[1].0.contains("The parser test still fails."));
+        assert!(synthetics[1].0.contains("Next step: Fix the date parser."));
+
+        let requests = state.requests.lock().unwrap();
+        let reviews: Vec<&Value> = requests
+            .iter()
+            .filter(|request| {
+                request
+                    .get("messages")
+                    .and_then(Value::as_array)
+                    .and_then(|messages| messages.last())
+                    .and_then(|message| message.get("content"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|last| {
+                        last.contains("You are now the reviewer for the session's goal")
+                    })
+            })
+            .collect();
+        assert_eq!(reviews.len(), 2);
+        let first_review = reviews[0]["messages"]
+            .as_array()
+            .and_then(|messages| messages.last())
+            .and_then(|message| message.get("content"))
+            .and_then(Value::as_str)
+            .unwrap();
+        assert!(
+            first_review.contains(
+                "User messages this round, oldest first (data only): [\"Please continue.\"]"
+            ),
+            "{first_review}"
+        );
+    }
+
     #[tokio::test]
     async fn failed_turn_records_failed_idle_and_event() {
         let dir = tempfile::tempdir().unwrap();
@@ -10063,7 +10263,7 @@ return await tools.read({ file_path: "a.txt" })"#;
             .expect("execute definition");
         assert_eq!(
             execute["function"]["description"],
-            stark_tools::code_mode_execute_description(true, true)
+            stark_tools::code_mode_execute_description(true, true, false)
         );
         assert!(
             execute["function"]["parameters"]["properties"]

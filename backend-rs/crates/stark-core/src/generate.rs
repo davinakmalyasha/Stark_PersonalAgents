@@ -320,6 +320,23 @@ pub fn build_provider(
 // ---------------------------------------------------------------------------
 // Image
 
+/// Upstream `Generate.ImageAspect`: `^\d+(?:\.\d+)?:\d+(?:\.\d+)?$`.
+pub fn valid_image_aspect(aspect: &str) -> bool {
+    let Some((width, height)) = aspect.split_once(':') else {
+        return false;
+    };
+    let number = |part: &str| {
+        !part.is_empty()
+            && part
+                .chars()
+                .all(|character| character.is_ascii_digit() || character == '.')
+            && part.matches('.').count() <= 1
+            && !part.starts_with('.')
+            && !part.ends_with('.')
+    };
+    number(width) && number(height)
+}
+
 fn aspect_size(aspect: Option<&str>, resolution: Option<&str>) -> Option<String> {
     let (a, b) = aspect.and_then(|text| {
         let (a, b) = text.split_once(':')?;
@@ -385,6 +402,21 @@ pub async fn image(
 // Transcription
 
 #[allow(clippy::too_many_arguments)]
+fn transcription_supports_timestamps(model_id: &str, timestamps: &str) -> bool {
+    let model = model_id.to_ascii_lowercase();
+    // Upstream OpenAI-transcription protocol `capabilities(model)`:
+    // whisper* and jeff-asr return segment + word times; diarize models
+    // return segments only.
+    if model.starts_with("whisper") || model == "jeff-asr" {
+        matches!(timestamps, "segment" | "word")
+    } else if model.contains("diarize") {
+        timestamps == "segment"
+    } else {
+        false
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn transcription(
     harness_root: &Path,
     workspace: Option<&Path>,
@@ -395,7 +427,16 @@ pub async fn transcription(
     mime: &str,
     language: Option<&str>,
     prompt: Option<&str>,
+    timestamps: Option<&str>,
 ) -> Result<Value, GenerateError> {
+    if let Some(timestamps) = timestamps
+        && !matches!(timestamps, "segment" | "word")
+    {
+        return Err(GenerateError::Invalid {
+            message: "timestamps must be \"segment\" or \"word\"".to_string(),
+            field: Some("timestamps".to_string()),
+        });
+    }
     let resolved = resolve_generate_model(
         harness_root,
         workspace,
@@ -403,8 +444,21 @@ pub async fn transcription(
         explicit_model,
         session_model,
     )?;
+    if let Some(timestamps) = timestamps
+        && !transcription_supports_timestamps(&resolved.canonical_id, timestamps)
+    {
+        return Err(GenerateError::Unsupported {
+            provider_id: resolved.provider_id.clone(),
+            model_id: resolved.canonical_id.clone(),
+            capability: "media.timestamps".to_string(),
+            message: format!(
+                "{} does not return {timestamps} timestamps",
+                resolved.canonical_id
+            ),
+        });
+    }
     let provider = build_provider(harness_root, &resolved)?;
-    let (text, detected_language, duration) = provider
+    let result = provider
         .transcribe_for(
             &resolved.canonical_id,
             audio,
@@ -412,15 +466,25 @@ pub async fn transcription(
             mime,
             language,
             prompt,
+            timestamps,
         )
         .await
         .map_err(|error| GenerateError::provider(&resolved.provider_id, error))?;
-    let mut out = json!({"text": text});
-    if let Some(language) = detected_language {
+    let mut out = json!({"text": result.text});
+    if let Some(language) = result.language {
         out["language"] = json!(language);
     }
-    if let Some(duration) = duration {
+    if let Some(duration) = result.duration {
         out["duration"] = json!(duration);
+    }
+    // Times come back only when asked for, so a plain request answers the same.
+    if timestamps.is_some() {
+        if let Some(segments) = result.segments {
+            out["segments"] = json!(segments.iter().map(|item| item.json()).collect::<Vec<_>>());
+        }
+        if let Some(words) = result.words {
+            out["words"] = json!(words.iter().map(|item| item.json()).collect::<Vec<_>>());
+        }
     }
     Ok(out)
 }
@@ -1015,6 +1079,22 @@ pub async fn generate_image_tool(ctx: &ToolContext, args: &Value) -> ToolOutcome
     };
     // Sandbox gate for the target path (outside workspace needs approval).
     let requested_path = args.get("path").and_then(Value::as_str).map(str::to_string);
+    // Upstream `ImageAspect` pattern: width:height, no signs/exponents.
+    let aspect = args
+        .get("aspect")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if let Some(aspect) = &aspect
+        && !valid_image_aspect(aspect)
+    {
+        return ToolOutcome::err(format!(
+            "Error: Invalid aspect \"{aspect}\". Use \"width:height\", such as \"16:9\" or \"1:1\"."
+        ));
+    }
+    let resolution = args
+        .get("resolution")
+        .and_then(Value::as_str)
+        .map(str::to_string);
     if let Some(path_text) = &requested_path {
         let target = if Path::new(path_text).is_absolute() {
             PathBuf::from(path_text)
@@ -1038,8 +1118,8 @@ pub async fn generate_image_tool(ctx: &ToolContext, args: &Value) -> ToolOutcome
     }
     let mut images: Vec<(Vec<u8>, String, String)> = Vec::new();
     if let Some(list) = args.get("images").and_then(Value::as_array) {
-        if list.len() > 8 {
-            return ToolOutcome::err("Error: at most 8 input images".to_string());
+        if list.len() > 16 {
+            return ToolOutcome::err("Error: at most 16 input images".to_string());
         }
         for entry in list {
             let Some(reference) = entry.as_str() else {
@@ -1063,8 +1143,9 @@ pub async fn generate_image_tool(ctx: &ToolContext, args: &Value) -> ToolOutcome
         Ok(provider) => provider,
         Err(error) => return ToolOutcome::err(format!("Error: {}", error.message())),
     };
+    let size = aspect_size(aspect.as_deref(), resolution.as_deref());
     let generated = provider
-        .generate_image_for(&resolved.canonical_id, prompt, &images, 1, None)
+        .generate_image_for(&resolved.canonical_id, prompt, &images, 1, size.as_deref())
         .await;
     let generated = match generated {
         Ok(generated) => generated,

@@ -53,9 +53,13 @@ pub fn to_program_name(flat: &str) -> String {
 }
 
 /// Dotted program path -> flat dispatch name (`srv.tool` -> `mcp__srv__tool`).
-/// Names without a dot are built-ins and pass through unchanged.
+/// Names without a dot are built-ins and pass through unchanged; the
+/// built-in `opencode.*` namespace also passes through (only MCP server
+/// namespaces flatten to `mcp__server__tool`).
 pub fn to_dispatch_name(dotted: &str) -> String {
-    if dotted.contains('.') {
+    if dotted.starts_with("opencode.") {
+        dotted.to_string()
+    } else if dotted.contains('.') {
         format!("mcp__{}", dotted.replace('.', "__"))
     } else {
         dotted.to_string()
@@ -97,19 +101,16 @@ pub fn tool_defs_for_context(ctx: &ToolContext) -> Vec<WorkerToolDef> {
             .and_then(|function| function.get("parameters"))
             .cloned()
             .unwrap_or(json!({"type": "object"}));
+        let full = ctx.codemode_full();
         defs.push(WorkerToolDef {
             name: to_program_name(name),
             description,
             input_schema,
             freeform: is_freeform(name),
-            // Upstream registers `read` idempotent in its full variant;
-            // a suspend mid-read aborts and replays it on resume. The
-            // MCP resource tools are likewise registered idempotent.
-            idempotent: name == "read"
-                || name == "artifact_read"
-                || name == "classify"
-                || name == "opencode.worktree_list"
-                || (name.starts_with("opencode.") && name.ends_with("_mcp_resource"))
+            // `read`/`websearch` are idempotent in their full variants;
+            // most lookup tools register idempotent always (upstream
+            // `codemode: { idempotent: true }` options).
+            idempotent: program_tool_idempotent(name, full)
                 || crate::mcp::tool_idempotent_global(name),
         });
     }
@@ -118,16 +119,38 @@ pub fn tool_defs_for_context(ctx: &ToolContext) -> Vec<WorkerToolDef> {
     defs
 }
 
+/// Program tools registered `codemode.idempotent` at the pinned reference.
+/// `read`/`websearch` opt in only under `full_codemode`; the rest always.
+fn program_tool_idempotent(name: &str, full: bool) -> bool {
+    matches!(
+        name,
+        "opencode.worktree_list"
+            | "opencode.models"
+            | "opencode.session.search"
+            | "opencode.session.read"
+            | "opencode.list_mcp_resources"
+            | "opencode.read_mcp_resource"
+            | "artifact_read"
+            | "opencode.list_mcp_events"
+            | "list_mcp_events"
+            | "automation_list"
+            | "machine_list"
+    ) || (full && matches!(name, "read" | "websearch"))
+}
+
 /// OpenCode `CodeModeTool.catalog`: the same inventory in the same order.
 pub fn catalog_for_specs(specs: &[Value], full: bool) -> Vec<catalog::CatalogItem> {
-    let pinned: HashSet<String> = if full {
-        pinned_program_tools()
-            .iter()
-            .map(|name| to_program_name(name))
-            .collect()
-    } else {
-        HashSet::new()
-    };
+    let mut pinned: HashSet<String> = always_pinned_program_tools()
+        .iter()
+        .map(|name| to_program_name(name))
+        .collect();
+    if full {
+        pinned.extend(
+            pinned_program_tools()
+                .iter()
+                .map(|name| to_program_name(name)),
+        );
+    }
     // Upstream inventory namespaces carry descriptions (MCP server
     // instructions); they render as the `// …` suffix on namespace lines.
     let mut namespace_descriptions = crate::mcp::codemode_namespace_descriptions();
@@ -196,7 +219,6 @@ pub fn catalog_for_specs(specs: &[Value], full: bool) -> Vec<catalog::CatalogIte
             namespace_description,
         });
     }
-    items.sort_by(|left, right| left.path.cmp(&right.path));
     items
 }
 
@@ -205,17 +227,23 @@ pub fn catalog_for_specs(specs: &[Value], full: bool) -> Vec<catalog::CatalogIte
 /// byte-identical to the worker's runtime (see `schema` tests).
 pub fn render_catalog_for_specs(specs: &[Value], full: bool) -> String {
     let items = catalog_for_specs(specs, full);
-    catalog::render(&catalog::summarize(&items, catalog::INLINE_BUDGET_TOKENS))
+    let catalog = catalog::build(&items);
+    instructions::render(&catalog)
 }
 
-/// The pinned program tools with `full_codemode` (OpenCode read/edit/patch/
-/// shell). Stark has no `write`; `apply_patch` is its patch tool.
+/// Program tools pinned only under `full_codemode` (OpenCode core
+/// shell/file/search tools add `pinned: true` in their full variants).
 pub fn pinned_program_tools() -> Vec<&'static str> {
+    vec!["shell", "read", "edit", "write", "apply_patch", "websearch"]
+}
+
+/// Program tools pinned in Code Mode regardless of `full_codemode`
+/// (upstream always pins these: generation, cross-session create/move,
+/// worktrees).
+pub fn always_pinned_program_tools() -> Vec<&'static str> {
     vec![
-        "shell",
-        "read",
-        "edit",
-        "apply_patch",
+        "generate_image",
+        "generate_video",
         "opencode.session.move",
         "opencode.session.create",
         "opencode.worktree_create",
@@ -224,43 +252,46 @@ pub fn pinned_program_tools() -> Vec<&'static str> {
     ]
 }
 
-/// OpenCode `description(full, repl)`, byte-for-byte.
-pub fn execute_description(full: bool, repl: bool) -> String {
+/// OpenCode `description(full, repl, wait)`, byte-for-byte.
+pub fn execute_description(full: bool, repl: bool, wait: bool) -> String {
     let mut lines = vec![
         if full {
-            "Run JavaScript in a confined Code Mode runtime to work with files and data, script tool calls and HTTP requests, and compose their results."
+            "Run JavaScript in a confined Code Mode runtime to work with files and data, script tool calls and HTTP requests, and compose results."
         } else {
             "Run JavaScript in a confined Code Mode runtime to script tool calls and HTTP requests and compose their results."
         }
         .to_string(),
-        "Write plain JavaScript and send it exactly as written: no code fence, and no JSON or other wrapper around it."
+        "Send plain JavaScript exactly as written: no code fence, JSON or other wrapper."
             .to_string(),
+        "The `sessionID` global is the calling session's ID.".to_string(),
         if repl {
-            "This is a persistent JavaScript REPL: top-level variables, functions, and classes persist across calls (and can be redeclared), so keep data you'll reuse in variables instead of re-reading files or re-running commands."
+            "Persistent REPL: top-level variables, functions and classes persist across calls (redeclarable, no `globalThis` needed); keep reused data in variables instead of re-reading files or re-running commands."
         } else {
             "Each call is a fresh program; nothing carries over from earlier calls."
         }
         .to_string(),
         if full {
-            "`fetch` is available for HTTP requests, and Bun's file APIs (`Bun.file`, `Bun.write`, `Bun.Glob`) for files, in place of Node's `fs`. Imports and timers are unavailable: there is no `setTimeout` or sleep. All other external access goes through `tools`."
+            "`fetch` does HTTP; `Bun.file`, `Bun.write` and `Bun.Glob` replace Node's `fs`. No imports or timers (no `setTimeout` or sleep). All other external access is via `tools`."
         } else {
-            "`fetch` is available for HTTP requests. Imports, direct filesystem access, and timers are unavailable: there is no `setTimeout` or sleep. All other external access goes through `tools`."
+            "`fetch` does HTTP. No imports, direct filesystem access or timers (no `setTimeout` or sleep). All other external access is via `tools`."
         }
         .to_string(),
-        "Inside `execute`, the only callable tools are those explicitly listed in the Code Mode catalog instructions or returned by the `search` function. Ignore tools shown outside the Code Mode catalog. They are not available in the Code Mode runtime."
-            .to_string(),
-        "Call tools through `tools` using only exact paths and signatures from the catalog. Do not infer or normalize tool names; preserve bracket notation such as `tools.<namespace>[\"tool-name\"](input)`."
+        "Inside `execute`, call only tools listed in the Code Mode catalog instructions or returned by `search`, via `tools` with their exact paths and signatures; ignore tools shown outside that catalog, which this runtime lacks. Don't infer or normalize names; keep bracket notation like `tools.<namespace>[\"tool-name\"](input)`."
             .to_string(),
         "Prefer an explicit `return`; if omitted, the final top-level expression becomes the result."
             .to_string(),
-        "Await every call whose completion matters; pending calls are interrupted when execution ends. Do as much as you can in one script: start independent calls together with `Promise.allSettled`, and run dependent steps in order."
+        "Await every call whose completion matters; pending calls are interrupted when the script ends. Do as much as you can in one script: independent calls together with `Promise.allSettled`, dependent steps in order."
             .to_string(),
     ];
     if full {
         lines.extend(
             [
-                "A script still running after its timeout (2 minutes by default) moves to the background and keeps running; with `background: true` it starts there. Its result arrives later as a <background-result> message that wakes this session, even after your turn ends. Meanwhile, do other work or end your turn. Don't poll, sleep, or run it again.",
-                "Put multi-line text in an input block and read it as `inputs.<name>`; nothing in it needs escaping. Pick a tag that doesn't appear in the text. To end the text with a newline, leave an empty line before the closing tag.",
+                if wait {
+                    "If a script is still running after its timeout (2 minutes by default), it moves to the background and keeps going; `background: true` starts it there. Until it finishes, do other work, or call the top-level `wait` tool when you have nothing else to do to block and get its result. Don't poll, sleep, or run it again."
+                } else {
+                    "If a script is still running after its timeout (2 minutes by default), it moves to the background and keeps going; `background: true` starts it there. You will be notified when it finishes. Don't poll, sleep, or run it again."
+                },
+                "Put multi-line text in an input block and read it as `inputs.<name>`; nothing in it needs escaping. Pick a tag absent from the text and close with a line of just that tag, not a comment; for a trailing newline, leave an empty line before it.",
                 "// @input: readme <<'END'",
                 "Run `npm run ${task}` from C:\\work\\app",
                 "END",
@@ -304,13 +335,23 @@ pub fn execute_parameters(full: bool) -> Value {
     })
 }
 
+/// Upstream `waitOffered(flags)`: wait is registered only with full Code
+/// Mode + explicit `codemode_wait` opt-in, and suppressed while
+/// `subagent_join` is enabled.
+pub fn wait_offered() -> bool {
+    stark_config::flags::enabled("full_codemode")
+        && stark_config::flags::enabled("codemode_wait")
+        && !stark_config::flags::enabled("subagent_join")
+}
+
 /// The `execute` function definition for one agent turn.
 pub fn execute_spec(mode: &crate::Mode) -> Value {
+    let wait = mode.full && wait_offered();
     json!({
         "type": "function",
         "function": {
             "name": EXECUTE_TOOL,
-            "description": execute_description(mode.full, mode.repl),
+            "description": execute_description(mode.full, mode.repl, wait),
             "parameters": execute_parameters(mode.full),
         }
     })
@@ -692,7 +733,7 @@ pub async fn resume_code_mode_job(
     let Some(saved) = snapshots::read(harness_root, &job.id) else {
         return Err(snapshots::lost_text(&job.id));
     };
-    if saved.header.fingerprint != worker::worker_fingerprint(harness_root) {
+    if saved.header.fingerprint != snapshots::RUN_STATE_FORMAT {
         snapshots::remove(harness_root, &job.id);
         return Err(snapshots::lost_text(&job.id));
     }
@@ -847,6 +888,10 @@ mod tests {
             to_dispatch_name("github.get_issue"),
             "mcp__github__get_issue"
         );
+        assert_eq!(
+            to_dispatch_name("opencode.list_mcp_events"),
+            "opencode.list_mcp_events"
+        );
         assert_eq!(to_dispatch_name("srv.a.b"), "mcp__srv__a__b");
     }
 
@@ -855,7 +900,7 @@ mod tests {
         let base = execute_spec(&crate::Mode::PLAIN);
         assert_eq!(
             base["function"]["description"],
-            execute_description(false, false)
+            execute_description(false, false, false)
         );
         assert!(
             base["function"]["parameters"]["properties"]
@@ -878,9 +923,16 @@ mod tests {
             repl: false,
             subagent: false,
         });
-        assert_eq!(
-            full["function"]["description"],
-            execute_description(true, false)
+        assert!(
+            full["function"]["description"]
+                .as_str()
+                .unwrap()
+                .starts_with(
+                    execute_description(true, false, false)
+                        .split('\n')
+                        .next()
+                        .unwrap()
+                )
         );
         assert_eq!(
             full["function"]["parameters"]["properties"]["timeout"]["exclusiveMinimum"],
@@ -941,20 +993,28 @@ mod tests {
         let fixture: Value =
             serde_json::from_str(include_str!("testdata/opencode_execute_contract.json")).unwrap();
         assert_eq!(
-            execute_description(false, false),
+            execute_description(false, false, false),
             fixture["description"]["base"].as_str().unwrap()
         );
         assert_eq!(
-            execute_description(true, false),
+            execute_description(true, false, false),
             fixture["description"]["full"].as_str().unwrap()
         );
         assert_eq!(
-            execute_description(false, true),
+            execute_description(false, true, false),
             fixture["description"]["repl"].as_str().unwrap()
         );
         assert_eq!(
-            execute_description(true, true),
+            execute_description(true, true, false),
             fixture["description"]["full_repl"].as_str().unwrap()
+        );
+        assert_eq!(
+            execute_description(true, false, true),
+            fixture["description"]["full_wait"].as_str().unwrap()
+        );
+        assert_eq!(
+            execute_description(true, true, true),
+            fixture["description"]["full_repl_wait"].as_str().unwrap()
         );
         assert_eq!(
             TIMEOUT_DESCRIPTION,

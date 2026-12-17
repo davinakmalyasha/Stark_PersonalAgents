@@ -70,6 +70,7 @@ mod push_watcher;
 mod revert;
 mod schedule_runner;
 mod screen_routes;
+mod session_assets;
 mod session_prompt;
 mod session_tools;
 mod space_store;
@@ -877,6 +878,8 @@ async fn main() -> anyhow::Result<()> {
     // Console hosted web search provider (registered when the
     // remote config selects it; harmless to always register).
     stark_store::websearch::register_console_provider(state.store.clone());
+    stark_store::websearch::register_perplexity_provider(state.store.clone());
+    stark_store::websearch::refresh_perplexity_listing(&state.store).await;
     // Server-hosted console_watch tools (specs registered only
     // while the flag is on; dispatch refuses otherwise).
     if stark_config::flags::enabled("console_watches") {
@@ -1093,6 +1096,10 @@ async fn main() -> anyhow::Result<()> {
             get(session_context_handler),
         )
         .route(
+            "/api/experimental/session/{session_id}/asset",
+            get(session_assets::session_asset_handler),
+        )
+        .route(
             "/api/session/{session_id}/generate",
             post(session_generate_handler),
         )
@@ -1126,6 +1133,10 @@ async fn main() -> anyhow::Result<()> {
         )
         .route("/api/event", get(event_feed::event_subscribe_handler))
         .route("/api/location", get(aliases::location_get_handler))
+        .route(
+            "/api/experimental/location/scratch",
+            post(aliases::location_scratch_handler),
+        )
         .route(
             "/api/location/reload",
             post(aliases::location_reload_handler),
@@ -6754,12 +6765,15 @@ async fn session_stats_handler(
         let Some(chat_id) = chat.get("id").and_then(Value::as_str) else {
             continue;
         };
-        if let Some(project) = &query.project
+        if let Some(project) = query
+            .project
+            .as_deref()
+            .filter(|project| !project.is_empty())
             && chat
                 .get("workspaceId")
                 .or_else(|| chat.get("workspace_id"))
                 .and_then(Value::as_str)
-                != Some(project.as_str())
+                != Some(project)
         {
             continue;
         }
@@ -9765,6 +9779,18 @@ async fn session_context_handler(
     Json(json!({"data": data})).into_response()
 }
 
+fn session_generate_invalid(message: impl Into<String>, field: &str) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "_tag": "InvalidRequestError",
+            "message": message.into(),
+            "field": field,
+        })),
+    )
+        .into_response()
+}
+
 fn session_generate_unavailable(message: String) -> Response {
     (
         StatusCode::SERVICE_UNAVAILABLE,
@@ -9792,6 +9818,16 @@ async fn session_generate_handler(
         return bad_request("prompt must be a string".to_string()).into_response();
     };
     let prompt = prompt.to_string();
+    let files_in = match request.get("files") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items.clone(),
+        Some(_) => return session_generate_invalid("files must be an array", "files"),
+    };
+    let skills_in = match request.get("skills") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items.clone(),
+        Some(_) => return session_generate_invalid("skills must be an array", "skills"),
+    };
     let row = match tagged_session_row(&state, &session_id).await {
         Ok(row) => row,
         Err(response) => return *response,
@@ -9803,6 +9839,89 @@ async fn session_generate_handler(
         .filter(|path| !path.is_empty())
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| state.harness_root.clone());
+
+    // Upstream `SessionGenerate.generate` materializes files/skills before
+    // building the transient user message: non-inlineable attachments fail
+    // with AttachmentError (400 field files), missing skills with
+    // SkillNotFoundError (400 field skills), and prepared skill texts ride
+    // the prompt content.
+    let mut files: Vec<session_prompt::MaterializedFile> = Vec::new();
+    for input in &files_in {
+        match session_prompt::materialize_file(&state, input).await {
+            Ok(file) => {
+                if !session_prompt::can_inline_mime(file.mime()) {
+                    let name = file.name().unwrap_or("this attachment");
+                    return session_generate_invalid(
+                        format!(
+                            "Cannot include {name} in a one-shot answer ({}).",
+                            file.mime()
+                        ),
+                        "files",
+                    );
+                }
+                files.push(file);
+            }
+            Err(message) => return session_generate_invalid(message, "files"),
+        }
+    }
+    let skills = if skills_in.is_empty() {
+        Vec::new()
+    } else {
+        match session_prompt::prepare_skills(&state, &workspace, &session_id, &skills_in).await {
+            Ok(selected) => selected,
+            Err(message) => return session_generate_invalid(message, "skills"),
+        }
+    };
+    // Content order matches upstream `userContent`: skill texts, prompt text,
+    // then attachment content (text attachments inline their bytes; media
+    // files ride as image parts, matching Stark's prompt attachment path).
+    let mut user_text = String::new();
+    for skill in &skills {
+        if let Some(prepared) = skill.get("text").and_then(Value::as_str)
+            && !prepared.is_empty()
+        {
+            if !user_text.is_empty() {
+                user_text.push_str("\n\n");
+            }
+            user_text.push_str(prepared);
+        }
+    }
+    if !prompt.is_empty() {
+        if !user_text.is_empty() {
+            user_text.push_str("\n\n");
+        }
+        user_text.push_str(&prompt);
+    }
+    let mut images: Vec<ImagePart> = Vec::new();
+    for file in &files {
+        let name = file.name().unwrap_or("inline attachment");
+        let description = file
+            .description()
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if file.mime() == "text/plain" || file.mime() == "application/x-directory" {
+            let label = if file.mime() == "text/plain" {
+                format!("Attached file: {name}")
+            } else {
+                format!("Attached directory: {name}")
+            };
+            let content = String::from_utf8_lossy(file.bytes()).to_string();
+            user_text.push_str("\n\n");
+            user_text.push_str(&label);
+            if let Some(description) = &description {
+                user_text.push_str(&format!("\nDescription: {description}"));
+            }
+            if file.mime() == "text/plain" || !content.is_empty() {
+                user_text.push_str("\n\n");
+                user_text.push_str(&content);
+            }
+        } else {
+            images.push(ImagePart {
+                url: format!("data:{};base64,{}", file.mime(), file.data_b64()),
+                note: name.to_string(),
+            });
+        }
+    }
     let workspace_id = state
         .store
         .workspace_id_for_path(&workspace.to_string_lossy());
@@ -9928,7 +10047,11 @@ async fn session_generate_handler(
         messages.push(ChatMessage::system(system));
     }
     messages.extend(stark_core::history::to_llm_messages(&entries));
-    messages.push(ChatMessage::user(prompt));
+    if images.is_empty() {
+        messages.push(ChatMessage::user(user_text));
+    } else {
+        messages.push(ChatMessage::user_with_images(user_text, images));
+    }
     let session = ProviderSession {
         session_id: &session_id,
         affinity: &session_id,
@@ -11888,11 +12011,12 @@ async fn session_command_handler(
             stark_core::plugins::GoalCommandOutcome::Synthetic {
                 text,
                 description: _,
-                metadata: _,
+                metadata,
                 title,
             } if attached => {
                 // Attachments present: kickoff goes through as the
-                // user's prompt, not a synthetic (upstream branch).
+                // user's prompt, not a synthetic (upstream branch),
+                // keeping the goal metadata so round() finds it.
                 if let Some(title) = &title {
                     let _ = state.store.update_chat_title(&session_id, title).await;
                 }
@@ -11901,7 +12025,19 @@ async fn session_command_handler(
                 } else {
                     Delivery::Steer
                 };
-                match admit_chat_input(&state, &session_id, None, delivery, &text).await {
+                let payload_metadata = json!({
+                    "prompt": {"text": text, "metadata": metadata},
+                });
+                match admit_chat_input_with_metadata(
+                    &state,
+                    &session_id,
+                    None,
+                    delivery,
+                    &text,
+                    payload_metadata,
+                )
+                .await
+                {
                     Ok(_) => StatusCode::NO_CONTENT.into_response(),
                     Err(error) => bad_request(error).into_response(),
                 }
@@ -11941,13 +12077,25 @@ async fn session_command_handler(
                     _ => StatusCode::NO_CONTENT.into_response(),
                 }
             }
-            stark_core::plugins::GoalCommandOutcome::Prompt { text, .. } => {
+            stark_core::plugins::GoalCommandOutcome::Prompt { text, metadata } => {
                 let delivery = if request.get("delivery").and_then(Value::as_str) == Some("queue") {
                     Delivery::Queue
                 } else {
                     Delivery::Steer
                 };
-                match admit_chat_input(&state, &session_id, None, delivery, &text).await {
+                let payload_metadata = json!({
+                    "prompt": {"text": text, "metadata": metadata},
+                });
+                match admit_chat_input_with_metadata(
+                    &state,
+                    &session_id,
+                    None,
+                    delivery,
+                    &text,
+                    payload_metadata,
+                )
+                .await
+                {
                     Ok(_) => StatusCode::NO_CONTENT.into_response(),
                     Err(error) => bad_request(error).into_response(),
                 }
@@ -13352,13 +13500,16 @@ async fn credential_create_handler(
         .credential_create(&id, integration_id, label, &value, activate)
         .await
     {
-        Ok(()) => match state.store.credential_get(&id).await {
-            Ok(Some(record)) => {
-                Json(json!({"data": stark_core::integrations::credential_entry_json(&record)}))
-                    .into_response()
+        Ok(()) => {
+            stark_store::websearch::refresh_perplexity_listing(&state.store).await;
+            match state.store.credential_get(&id).await {
+                Ok(Some(record)) => {
+                    Json(json!({"data": stark_core::integrations::credential_entry_json(&record)}))
+                        .into_response()
+                }
+                _ => bad_request("credential was not stored".to_string()).into_response(),
             }
-            _ => bad_request("credential was not stored".to_string()).into_response(),
-        },
+        }
         Err(error) => {
             let message = error.to_string();
             if message.contains("conflict:") {
@@ -13392,7 +13543,10 @@ async fn credential_activate_handler(
     Path(credential_id): Path<String>,
 ) -> Response {
     match state.store.credential_activate(&credential_id).await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(true) => {
+            stark_store::websearch::refresh_perplexity_listing(&state.store).await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Ok(false) => not_found(format!("credential not found: {credential_id}")).into_response(),
         Err(error) => bad_request(error.to_string()).into_response(),
     }
@@ -13403,7 +13557,10 @@ async fn credential_remove_handler(
     Path(credential_id): Path<String>,
 ) -> Response {
     match state.store.credential_remove(&credential_id).await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(true) => {
+            stark_store::websearch::refresh_perplexity_listing(&state.store).await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Ok(false) => not_found(format!("credential not found: {credential_id}")).into_response(),
         Err(error) => bad_request(error.to_string()).into_response(),
     }
@@ -17143,6 +17300,18 @@ async fn generate_image_handler(
         Ok(images) => images,
         Err(response) => return response,
     };
+    // Upstream route decodes `Generate.ImageRequest` (ImageAspect schema)
+    // before calling Generate.image.
+    if let Some(aspect) = request.get("aspect").and_then(Value::as_str)
+        && !stark_core::generate::valid_image_aspect(aspect)
+    {
+        return generate_error_response(&stark_core::generate::GenerateError::Invalid {
+            message: format!(
+                "Invalid aspect \"{aspect}\". Use \"width:height\", such as \"16:9\" or \"1:1\"."
+            ),
+            field: Some("aspect".to_string()),
+        });
+    }
     let model_ref = generate_model_ref(&request);
     let n = request.get("n").and_then(Value::as_u64).unwrap_or(1) as u32;
     match stark_core::generate::image(
@@ -17182,6 +17351,16 @@ async fn generate_transcription_handler(
     } else {
         name
     };
+    let timestamps = match request.get("timestamps") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) if value == "segment" || value == "word" => Some(value.clone()),
+        Some(_) => {
+            return generate_error_response(&stark_core::generate::GenerateError::Invalid {
+                message: "timestamps must be \"segment\" or \"word\"".to_string(),
+                field: Some("timestamps".to_string()),
+            });
+        }
+    };
     let model_ref = generate_model_ref(&request);
     match stark_core::generate::transcription(
         &state.harness_root,
@@ -17193,6 +17372,7 @@ async fn generate_transcription_handler(
         &mime,
         request.get("language").and_then(Value::as_str),
         request.get("prompt").and_then(Value::as_str),
+        timestamps.as_deref(),
     )
     .await
     {
@@ -19157,6 +19337,19 @@ async fn admit_chat_input(
     delivery: Delivery,
     text: &str,
 ) -> Result<(String, bool), String> {
+    admit_chat_input_with_metadata(state, chat_id, id, delivery, text, json!({})).await
+}
+
+/// Like `admit_chat_input` with an explicit inbox metadata document
+/// (upstream prompt metadata: Stark prompt rows nest `prompt.metadata`).
+async fn admit_chat_input_with_metadata(
+    state: &ServerState,
+    chat_id: &str,
+    id: Option<String>,
+    delivery: Delivery,
+    text: &str,
+    inbox_metadata: Value,
+) -> Result<(String, bool), String> {
     // Upstream commits a staged revert before admitting new work
     // (session preparation), but only once the session is idle;
     // a steer into a running session defers it.
@@ -19183,7 +19376,7 @@ async fn admit_chat_input(
             "prompt",
             delivery.as_str(),
             text,
-            &json!({}),
+            &inbox_metadata,
             None,
         )
         .await
@@ -19270,6 +19463,7 @@ async fn cancel_inbox_handler(
                 json!({"chat_id": chat_id, "inbox_id": item}),
             ),
         );
+        stark_core::plugins::goal_reconcile(&state.store, &chat_id).await;
     }
     Json(json!({"ok": ok, "chat_id": chat_id, "inbox_id": item}))
 }
@@ -20740,8 +20934,7 @@ mod tests {
             ),
             other => panic!("expected invalid model message, got {other:?}"),
         }
-        // Subagent targets are refused by the hook as well (tool checks
-        // first; direct callers get the upstream message).
+        // Subagent targets are allowed (upstream removed the refusal).
         let child = state
             .store
             .create_child_chat(
@@ -20765,13 +20958,8 @@ mod tests {
         )
         .await
         {
-            Err(CrossSessionError::Message(message)) => assert_eq!(
-                message,
-                format!(
-                    "Session {child_id} is a subagent. Send it follow-ups with the subagent tool instead."
-                )
-            ),
-            other => panic!("expected subagent refusal, got {other:?}"),
+            Ok(value) => assert_eq!(value["delivered"], true, "{value}"),
+            other => panic!("expected delivery to subagent, got {other:?}"),
         }
     }
 
@@ -23424,6 +23612,14 @@ mod tests {
             value["paths"]["/api/experimental/generate/speech"].is_object(),
             "speech route in spec"
         );
+        assert!(
+            value["paths"]["/api/experimental/session/{sessionID}/asset"].is_object(),
+            "session asset route in spec"
+        );
+        assert!(
+            value["paths"]["/api/experimental/location/scratch"].is_object(),
+            "location scratch route in spec"
+        );
     }
 
     #[tokio::test]
@@ -23697,7 +23893,7 @@ mod tests {
         assert!(
             entries.iter().any(|entry| matches!(
                 &entry.kind,
-                stark_core::history::EntryKind::Synthetic { text, description, paths }
+                stark_core::history::EntryKind::Synthetic { text, description, paths, .. }
                     if text == "remember this"
                         && description == "a note"
                         && paths == &vec!["/x/AGENTS.md".to_string(), "/y/AGENTS.md".to_string()]
@@ -25130,6 +25326,199 @@ mod tests {
         let value: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(value["_tag"], "ServiceUnavailableError");
         assert_eq!(value["service"], "session generation");
+    }
+
+    #[tokio::test]
+    async fn session_generate_validates_files_and_skills() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
+        let row = state
+            .store
+            .create_chat(
+                "ws-harness",
+                dir.path().to_string_lossy().as_ref(),
+                "GenerateAttachments",
+                "mock",
+            )
+            .await
+            .unwrap();
+        let chat_id = row["id"].as_str().unwrap().to_string();
+
+        // Wrong payload type: InvalidRequestError with the field.
+        let bad = session_generate_handler(
+            State(state.clone()),
+            Path(chat_id.clone()),
+            Json(json!({"prompt": "x", "files": "nope"})),
+        )
+        .await;
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(bad.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["_tag"], "InvalidRequestError");
+        assert_eq!(value["field"], "files");
+
+        // Non-inline attachment: AttachmentError mapped to field files.
+        let zip = session_generate_handler(
+            State(state.clone()),
+            Path(chat_id.clone()),
+            Json(json!({
+                "prompt": "check",
+                "files": [{
+                    "uri": "data:application/zip;base64,UEsDBAo=",
+                    "name": "bundle.zip",
+                    "mime": "application/zip"
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(zip.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(zip.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["_tag"], "InvalidRequestError");
+        assert_eq!(value["field"], "files");
+        assert_eq!(
+            value["message"],
+            "Cannot include bundle.zip in a one-shot answer (application/zip)."
+        );
+
+        // Missing skill: SkillNotFoundError mapped to field skills.
+        let skill = session_generate_handler(
+            State(state.clone()),
+            Path(chat_id.clone()),
+            Json(json!({"prompt": "x", "skills": [{"id": "does-not-exist"}]})),
+        )
+        .await;
+        assert_eq!(skill.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(skill.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["_tag"], "InvalidRequestError");
+        assert_eq!(value["field"], "skills");
+        assert_eq!(value["message"], "Skill not found: does-not-exist");
+    }
+
+    #[tokio::test]
+    async fn location_scratch_creates_persistent_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
+        let response = aliases::location_scratch_handler(State(state.clone())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let directory = value["directory"].as_str().expect("directory");
+        assert!(value.get("data").is_none());
+        let path = std::path::Path::new(directory);
+        assert!(path.is_dir(), "{directory}");
+        assert!(path.starts_with(state.harness_root.join("scratch")));
+    }
+
+    #[tokio::test]
+    async fn session_asset_lists_user_image_and_reply_mention() {
+        use stark_store::rollout::{ResponseItemPayload, RolloutItem};
+        let dir = tempfile::tempdir().unwrap();
+        let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
+        let row = state
+            .store
+            .create_chat(
+                "ws-harness",
+                dir.path().to_string_lossy().as_ref(),
+                "Assets",
+                "mock",
+            )
+            .await
+            .unwrap();
+        let chat_id = row["id"].as_str().unwrap().to_string();
+        // A real file named by the finished reply.
+        std::fs::write(dir.path().join("shot.png"), b"png-bytes").unwrap();
+        {
+            let mut writer = stark_store::rollout::RolloutWriter::open(
+                dir.path(),
+                &chat_id,
+                "ws-harness",
+                dir.path(),
+                "mock",
+            )
+            .await
+            .unwrap();
+            writer
+                .append(RolloutItem::ResponseItem {
+                    payload: ResponseItemPayload::Message {
+                        id: None,
+                        role: "user".to_string(),
+                        content: json!([
+                            {"type": "text", "text": "look"},
+                            {"type": "image", "url": "data:image/png;base64,AAAA", "mime": "image/png"}
+                        ]),
+                        provider: None,
+                        model: None,
+                        stop_reason: None,
+                    },
+                    metadata: None,
+                })
+                .await
+                .unwrap();
+            writer
+                .append(RolloutItem::ResponseItem {
+                    payload: ResponseItemPayload::Message {
+                        id: None,
+                        role: "assistant".to_string(),
+                        content: json!("See `shot.png` for detail."),
+                        provider: None,
+                        model: None,
+                        stop_reason: None,
+                    },
+                    metadata: None,
+                })
+                .await
+                .unwrap();
+        }
+        let response = session_assets::session_asset_handler(
+            State(state.clone()),
+            Path(chat_id.clone()),
+            axum::extract::RawQuery(Some("counts=true".to_string())),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let data = value["data"].as_array().unwrap();
+        assert_eq!(data.len(), 2, "{value}");
+        assert_eq!(data[0]["source"], "user");
+        assert_eq!(data[0]["type"], "image");
+        assert_eq!(data[0]["mime"], "image/png");
+        assert!(
+            data[0]["id"].as_str().unwrap().ends_with(":file:0"),
+            "{value}"
+        );
+        assert_eq!(data[1]["source"], "reply");
+        assert_eq!(data[1]["type"], "image");
+        assert_eq!(data[1]["text"], "shot.png");
+        assert!(data[1]["path"].as_str().unwrap().ends_with("shot.png"));
+        assert_eq!(value["counts"]["image"], 2);
+        assert_eq!(value["cursor"], json!({}));
+
+        // Type filter reduces the page while counts still cover all types.
+        let filtered = session_assets::session_asset_handler(
+            State(state.clone()),
+            Path(chat_id.clone()),
+            axum::extract::RawQuery(Some("type=video&counts=true".to_string())),
+        )
+        .await;
+        let body = axum::body::to_bytes(filtered.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert!(value["data"].as_array().unwrap().is_empty());
+        assert_eq!(value["counts"]["image"], 2);
     }
 
     #[tokio::test]
@@ -28685,10 +29074,7 @@ mod tests {
         assert!(program.contains(&"files_changed"), "{program:?}");
         let prompt = preview.0["system_prompt"].as_str().unwrap();
         assert!(prompt.contains("# Code Mode"), "{prompt}");
-        assert!(
-            prompt.contains("- files_changed (1 tool, none shown)"),
-            "{prompt}"
-        );
+        assert!(prompt.contains("- tools.files_changed // "), "{prompt}");
     }
 
     #[tokio::test]
@@ -28805,13 +29191,10 @@ mod tests {
         );
         let system = body["messages"][0]["content"].as_str().unwrap_or("");
         assert!(system.contains("# Code Mode"), "{system}");
-        // Pinned read listing is inline; unpinned files_changed is named
-        // as a namespace and found via search inside execute.
+        // Pinned read listing is inline; unpinned files_changed is listed
+        // under Other tools without a signature and found via search.
         assert!(system.contains("tools.read({"), "{system}");
-        assert!(
-            system.contains("- files_changed (1 tool, none shown)"),
-            "{system}"
-        );
+        assert!(system.contains("- tools.files_changed // "), "{system}");
         // The opening prompt is delivered once and sent to the provider once.
         // A regression here showed the model the same user turn twice.
         let opening_prompts = body["messages"]

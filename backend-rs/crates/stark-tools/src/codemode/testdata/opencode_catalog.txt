@@ -1,24 +1,41 @@
 # Code Mode
 
-The tools listed below cannot be called directly: they only work as JavaScript inside the `execute` tool. Every other tool you have is a normal tool call: call it directly, never inside `execute`.
+The tools and namespaces below, and `search`, cannot be called directly: they only work as JavaScript inside `execute`. Every other tool you have is a normal tool call: call it directly, never inside `execute`.
 
-The catalog is complete. Do not guess tool names.
+Tools with signatures below are ready to call on `tools` with `await`. For any other tool (standalone tools without signatures, or tools in a namespace) call `search(...)` first and use the exact `path` and `signature` it returns, for example `await tools.github.get_issue({ ... })`. Search before saying you can't do something. Never guess names or arguments.
 
-## Code Mode tools (call only inside `execute`)
+- search(query: string | {
+  query?: string,
+  namespace?: string,
+  /** @integer @exclusiveMinimum 0 */
+  limit?: number,
+  /** @integer @minimum 0 */
+  offset?: number,
+}): {
+  items: Array<{
+      path: string,
+      description: string,
+      signature: string,
+    }>,
+  /** @integer @minimum 0 */
+  remaining: number,
+  next: {
+      /** @integer @minimum 0 */
+      offset: number,
+    } | null,
+}
 
-- github (3 tools)
-  - tools.github.create_issue({
-  title: string,
-}): Promise<string | null> // Create an issue.
-  - tools.github.get_issue({
-  id: number,
-}): Promise<string | null> // Get an issue.
-  - tools.github.list_issues({}): Promise<string | null> // List issues.
-- read (1 tool)
-  - tools.read({
+## Tools
+
+- tools.read({
   file_path: string,
 }): Promise<string | null> // Read a file.
-    // Second line.
-    // Third line.
-- search (1 tool)
-  - tools.search({ query: string }): Promise<string | null> // Search ünïcode ✨ and a very long first line that should be clipped only when it exceeds the two thousand character description limit; this one is short enough.
+  // Second line.
+  // Third line.
+Other tools (look up the signature with `search(...)` before calling):
+- tools.search // Search ünïcode ✨ and a very long first line.
+
+## Namespaces
+
+A namespace is not a tool. Call `search({ namespace })` to find its tools.
+- github // GitHub issues.

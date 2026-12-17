@@ -4,8 +4,8 @@
 //!
 //! Flags default on in local and dev builds and off in releases, except
 //! opt-in-only flags (`todo`), which must be named explicitly. Local-only
-//! flags (`opencode_api`, `google_ai_plan`) are off outside local/dev
-//! whatever the environment says.
+//! flags (`opencode_api`) are off outside local/dev whatever the
+//! environment says.
 //!
 //! The `experimental.*` layer is fed from the process-global config
 //! documents (`document::refresh_global`, refreshed at config-store
@@ -23,23 +23,19 @@ use std::collections::BTreeMap;
 /// Upstream `ConfigFlag.wildcard`: enables every flag except opt-in-only.
 pub const WILDCARD: &str = "all";
 
-/// Stark extension (`mcp_events`): declares the beta
-/// `io.modelcontextprotocol/events` extension and enables the
-/// `list_mcp_events` tool + `events/stream` following. Opt-in-only
-/// because the extension is beta (SEP-3415).
-pub const MCP_EVENTS_FLAG: &str = "mcp_events";
-
-/// Upstream `ConfigFlag.registry` keys, in registry order, plus two
-/// Stark extensions (`mcp_skills`, `google_ai_plan`) kept at their
-/// historical positions.
+/// Upstream `ConfigFlag.registry` keys, in registry order
+/// (packages/schema/src/config/flag.ts at the pinned reference).
 pub const REGISTRY: &[&str] = &[
     "todo",
     "media_blob",
+    "session_asset",
     "artifacts",
     "console_watches",
     "model_promotions",
     "model_speeds",
     "full_codemode",
+    "codemode_wait",
+    "subagent_join",
     "codemode_repl",
     "codemode_shell_timeout",
     "codemode_agents",
@@ -47,17 +43,16 @@ pub const REGISTRY: &[&str] = &[
     "home_memory",
     "project_overlay",
     "opencode_api",
-    "mcp_skills",
+    "idle_compaction",
     "compaction_jobs",
-    "session_tools",
     "sqlite_fts",
-    "google_ai_plan",
     "portkey",
-    "kong",
+    "bifrost",
+    "identity_status",
     "browser_stream_tunnel",
     "rich_media",
     "mcp_apps",
-    "mcp_events",
+    "no_project",
     "sidebar_multi_select",
     "env_secrets",
 ];
@@ -69,15 +64,21 @@ pub const UI_FLAGS: &[&str] = &[
     "mcp_apps",
     "env_secrets",
     "sidebar_multi_select",
+    "no_project",
 ];
 
 /// Flags that skip both wildcards and default off on every channel.
-pub const OPT_IN_ONLY: &[&str] = &["todo", "env_secrets", "model_speeds", MCP_EVENTS_FLAG];
+pub const OPT_IN_ONLY: &[&str] = &[
+    "todo",
+    "codemode_wait",
+    "env_secrets",
+    "model_speeds",
+    "idle_compaction",
+];
 
 /// Flags that stay off outside local/dev builds, whatever overrides
-/// say. Upstream is `{opencode_api}`; `google_ai_plan` is a Stark
-/// extension kept local-only by the same rule.
-pub const LOCAL_ONLY: &[&str] = &["opencode_api", "google_ai_plan"];
+/// say. Upstream is `{opencode_api}`.
+pub const LOCAL_ONLY: &[&str] = &["opencode_api"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
@@ -266,50 +267,109 @@ mod tests {
     #[test]
     fn local_only_flags_stay_off_outside_local_dev_even_when_named() {
         let map = resolve(
-            Some("opencode_api,google_ai_plan"),
+            Some("opencode_api"),
             &BTreeMap::from([("opencode_api".to_string(), true)]),
             "release",
         );
         assert_eq!(state(&map, "opencode_api"), (false, Source::Default));
-        assert_eq!(state(&map, "google_ai_plan"), (false, Source::Default));
         let map = resolve(Some("opencode_api"), &BTreeMap::new(), "dev");
         assert_eq!(state(&map, "opencode_api"), (true, Source::Env));
     }
 
     #[test]
-    fn registry_matches_upstream_plus_stark_extensions() {
-        // 24 upstream keys + mcp_skills + google_ai_plan + mcp_events
-        // (Stark opt-in extension for the beta MCP Events protocol).
-        assert_eq!(REGISTRY.len(), 27);
-        for key in [
+    fn registry_matches_upstream_flag_registry() {
+        // Exact upstream ConfigFlag.registry order/count at pin 1b0a3af3.
+        assert_eq!(REGISTRY.len(), 29);
+        let expected = [
+            "todo",
+            "media_blob",
+            "session_asset",
+            "artifacts",
+            "console_watches",
             "model_promotions",
             "model_speeds",
+            "full_codemode",
+            "codemode_wait",
+            "subagent_join",
+            "codemode_repl",
             "codemode_shell_timeout",
-            "session_tools",
+            "codemode_agents",
+            "machines",
+            "home_memory",
+            "project_overlay",
+            "opencode_api",
+            "idle_compaction",
+            "compaction_jobs",
+            "sqlite_fts",
             "portkey",
-            "kong",
+            "bifrost",
+            "identity_status",
+            "browser_stream_tunnel",
+            "rich_media",
             "mcp_apps",
+            "no_project",
             "sidebar_multi_select",
             "env_secrets",
-        ] {
-            assert!(REGISTRY.contains(&key), "missing {key}");
-        }
+        ];
+        assert_eq!(REGISTRY, &expected);
+        assert_eq!(
+            UI_FLAGS,
+            &[
+                "full_codemode",
+                "mcp_apps",
+                "env_secrets",
+                "sidebar_multi_select",
+                "no_project"
+            ]
+        );
+        assert_eq!(
+            OPT_IN_ONLY,
+            &[
+                "todo",
+                "codemode_wait",
+                "env_secrets",
+                "model_speeds",
+                "idle_compaction"
+            ]
+        );
+        assert_eq!(LOCAL_ONLY, &["opencode_api"]);
+
         // Opt-in-only keys skip the wildcard in every channel.
         let map = resolve(Some("all"), &BTreeMap::new(), "local");
         assert_eq!(state(&map, "env_secrets"), (false, Source::Default));
-        assert_eq!(state(&map, MCP_EVENTS_FLAG), (false, Source::Default));
+        assert_eq!(state(&map, "codemode_wait"), (false, Source::Default));
+        assert_eq!(state(&map, "idle_compaction"), (false, Source::Default));
         assert_eq!(state(&map, "model_speeds"), (false, Source::Default));
         let map = resolve(
-            Some("env_secrets,model_speeds"),
+            Some("env_secrets,model_speeds,codemode_wait,idle_compaction"),
             &BTreeMap::new(),
             "release",
         );
         assert_eq!(state(&map, "env_secrets"), (true, Source::Env));
         assert_eq!(state(&map, "model_speeds"), (true, Source::Env));
+        assert_eq!(state(&map, "codemode_wait"), (true, Source::Env));
+        assert_eq!(state(&map, "idle_compaction"), (true, Source::Env));
         // New default-on keys follow the channel.
         let map = resolve(None, &BTreeMap::new(), "dev");
-        assert_eq!(state(&map, "mcp_apps"), (true, Source::Default));
-        assert_eq!(state(&map, "session_tools"), (true, Source::Default));
+        for key in [
+            "session_asset",
+            "subagent_join",
+            "bifrost",
+            "identity_status",
+            "no_project",
+        ] {
+            assert_eq!(state(&map, key), (true, Source::Default), "{key}");
+        }
+        let map = resolve(None, &BTreeMap::new(), "release");
+        for key in [
+            "session_asset",
+            "subagent_join",
+            "bifrost",
+            "identity_status",
+            "no_project",
+        ] {
+            assert_eq!(state(&map, key), (false, Source::Default), "{key}");
+        }
     }
 
     #[test]

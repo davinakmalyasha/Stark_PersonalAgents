@@ -27,6 +27,16 @@ pub const DEFAULT_TIMEOUT_MS: i64 = 120_000;
 
 pub const BACKGROUND_INSTRUCTION: &str = "You will be notified automatically when the command finishes. The notification will include the command's output. Unless the user explicitly asks otherwise, DO NOT poll for completion, even if you need the final result to continue. Repeatedly sleeping and reading or searching the output file is polling, not useful work. You may read the current output if it lets you do useful work now, but do not repeatedly check it while waiting for the command to finish. Keep working on anything that does not depend on the result. If you have nothing else to do, end your response; you will be resumed automatically when the command finishes.";
 
+/// Upstream `backgroundInstruction(wait)`: what a backgrounded
+/// command's result tells the model once `wait` can block on it.
+pub fn background_instruction(wait: bool) -> &'static str {
+    if wait {
+        "You will be notified when the command finishes, with its output. Keep working on anything that doesn't depend on it, and call `wait` when you have nothing else to do. Don't poll, sleep, or re-read its output while waiting."
+    } else {
+        BACKGROUND_INSTRUCTION
+    }
+}
+
 /// Upstream tool description (dynamic per selected shell + OS).
 pub fn shell_description(code_mode: bool) -> String {
     let shell = crate::shell_select::resolve(crate::shell_select::ShellPriority::Compat);
@@ -368,7 +378,8 @@ fn background_text(record: &ShellRecord, timeout_ms: Option<i64>) -> String {
 
 fn background_outcome(record: &ShellRecord, timeout_ms: Option<i64>) -> ToolOutcome {
     let text = background_text(record, timeout_ms);
-    let content = format!("{text}\n\n{BACKGROUND_INSTRUCTION}");
+    let instruction = background_instruction(crate::codemode::wait_offered());
+    let content = format!("{text}\n\n{instruction}");
     let mut metadata = json!({
         "status": "running",
         "truncated": false,

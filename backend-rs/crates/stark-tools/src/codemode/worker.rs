@@ -1009,7 +1009,7 @@ pub async fn suspend_code_mode_jobs(harness_root: &Path) -> usize {
                 continue;
             };
             let header = super::snapshots::Header {
-                fingerprint: worker_fingerprint_cached(harness_root),
+                fingerprint: super::snapshots::RUN_STATE_FORMAT.to_string(),
                 run_id: run_id.clone(),
                 session_id: info.chat_id.clone(),
                 state: serde_json::json!({
@@ -1017,6 +1017,7 @@ pub async fn suspend_code_mode_jobs(harness_root: &Path) -> usize {
                     "files": suspended.files,
                     "callSeq": suspended.call_seq,
                 }),
+                repl: None,
             };
             match super::snapshots::write(harness_root, &header, &bytes) {
                 Ok(()) => {
@@ -1034,65 +1035,6 @@ pub async fn suspend_code_mode_jobs(harness_root: &Path) -> usize {
         }
     }
     saved_count
-}
-
-/// The worker build fingerprint written into snapshot headers: a snapshot
-/// from another build is refused at resume (upstream build fingerprint).
-/// The packaged binary is hashed whole; source launches hash the worker
-/// sources that define the runtime.
-pub fn worker_fingerprint_cached(harness_root: &Path) -> String {
-    static CACHE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    CACHE
-        .get_or_init(|| worker_fingerprint(harness_root))
-        .clone()
-}
-
-pub fn worker_fingerprint(harness_root: &Path) -> String {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    if let Some(binary) = binary_candidates(harness_root)
-        .into_iter()
-        .find(|path| path.is_file())
-        && let Ok(bytes) = std::fs::read(&binary)
-    {
-        hasher.update(bytes);
-        return format!("{:x}", hasher.finalize());
-    }
-    let dir = discover_worker_dir(harness_root);
-    let mut files: Vec<PathBuf> = Vec::new();
-    let _ = walk_ts(&dir.join("src"), &mut files);
-    // The runtime is also defined by its dependency pins: a bare dep bump
-    // must not keep the old fingerprint (a foreign snapshot could then
-    // reach psychoscript, whose own build check is the only guard left).
-    for extra in ["package.json", "bun.lock"] {
-        let path = dir.join(extra);
-        if path.is_file() {
-            files.push(path);
-        }
-    }
-    files.sort();
-    for file in files {
-        hasher.update(file.to_string_lossy().as_bytes());
-        if let Ok(bytes) = std::fs::read(&file) {
-            hasher.update(bytes);
-        }
-    }
-    format!("{:x}", hasher.finalize())
-}
-
-fn walk_ts(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
-    if !dir.is_dir() {
-        return Ok(());
-    }
-    for entry in std::fs::read_dir(dir)? {
-        let path = entry?.path();
-        if path.is_dir() {
-            walk_ts(&path, out)?;
-        } else if path.extension().and_then(|ext| ext.to_str()) == Some("ts") {
-            out.push(path);
-        }
-    }
-    Ok(())
 }
 
 /// Runtime availability for `/api/health`; discovery only, never spawns.

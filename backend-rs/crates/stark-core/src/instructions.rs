@@ -1607,11 +1607,13 @@ pub fn entry_source(key: &str, value: Option<Value>, removed: bool) -> Vec<Sourc
 // ---------------------------------------------------------------------------
 // Code Mode sources (core/codemode, core/codemode-agents)
 
-fn codemode_summary_from(value: &Value) -> Option<stark_tools::CodeModeSummary> {
-    serde_json::from_value(value.clone()).ok()
+fn codemode_catalog_from(
+    value: &Value,
+) -> Option<stark_tools::codemode_instructions::catalog::Catalog> {
+    stark_tools::codemode_instructions::catalog::decode_value(value)
 }
 
-/// `core/codemode`: the catalog summary as a normal instruction source
+/// `core/codemode`: the catalog as a normal instruction source
 /// (upstream `CodeModeInstructions.make`). `None` inventory is upstream's
 /// `removed` observation (execute unavailable for this session).
 pub fn codemode_source(inventory: Option<Vec<stark_tools::CodeModeCatalogItem>>) -> Vec<Source> {
@@ -1623,29 +1625,25 @@ pub fn codemode_source(inventory: Option<Vec<stark_tools::CodeModeCatalogItem>>)
             // while the current observation is removed (upstream
             // `renderInitial` over `initial_values`).
             |value| {
-                codemode_summary_from(value)
-                    .map(|summary| stark_tools::codemode_instructions::catalog::render(&summary))
+                codemode_catalog_from(value)
+                    .map(|catalog| stark_tools::codemode_instructions::render(&catalog))
             },
             |_, _| None,
             |_| Some(stark_tools::codemode_instructions::REMOVED.to_string()),
         )],
         Some(items) => {
-            let summary = stark_tools::codemode_instructions::catalog::summarize_default(&items);
-            let lookup = stark_tools::codemode_instructions::lookup_map(&items);
+            let catalog = stark_tools::codemode_instructions::catalog::build(&items);
             vec![Source::value(
                 "core/codemode",
-                serde_json::to_value(&summary).unwrap_or(Value::Null),
+                serde_json::to_value(&catalog).unwrap_or(Value::Null),
                 |value| {
-                    codemode_summary_from(value).map(|summary| {
-                        stark_tools::codemode_instructions::catalog::render(&summary)
-                    })
+                    codemode_catalog_from(value)
+                        .map(|catalog| stark_tools::codemode_instructions::render(&catalog))
                 },
-                move |previous, current| {
-                    let (previous, current) = (
-                        codemode_summary_from(previous)?,
-                        codemode_summary_from(current)?,
-                    );
-                    stark_tools::codemode_instructions::update(&previous, &current, &lookup)
+                |previous, current| {
+                    let previous = codemode_catalog_from(previous)?;
+                    let current = codemode_catalog_from(current)?;
+                    stark_tools::codemode_instructions::update(&previous, &current)
                 },
                 |_| Some(stark_tools::codemode_instructions::REMOVED.to_string()),
             )]

@@ -30,7 +30,7 @@ async fn store_open(ctx: &RunContext) -> Result<ScheduleStore, ToolOutcome> {
 
 fn record_view(record: &ScheduleRecord) -> String {
     let info = stark_store::schedule_json(record);
-    format!(
+    let mut view = format!(
         "- {} · {} · {} · {} · next={}",
         record.id,
         record.name,
@@ -41,7 +41,12 @@ fn record_view(record: &ScheduleRecord) -> String {
         } else {
             record.next_run_at.clone()
         }
-    )
+    );
+    // Upstream `Automation.View` summary names the creating session.
+    if !record.chat_id.is_empty() {
+        view.push_str(&format!(" · created by {}", record.chat_id));
+    }
+    view
 }
 
 /// Upstream `AutomationEvent.check` at create/update (the
@@ -59,11 +64,6 @@ async fn check_event_trigger(ctx: &RunContext, trigger: &Value) -> Result<String
     // The authorizing agent key (upstream invocation agent id):
     // watch re-checks compare it with the session's agent_key.
     let agent = ctx.scope.clone();
-    if !stark_config::flags::enabled(stark_config::flags::MCP_EVENTS_FLAG) {
-        return Err(ToolOutcome::err(
-            "Error: MCP Events are disabled (enable the mcp_events flag)",
-        ));
-    }
     let Some(manager) = stark_tools::McpManager::global() else {
         return Err(ToolOutcome::err(format!(
             "Error: MCP server {server} is not connected or offers no events"
@@ -337,6 +337,11 @@ pub(crate) async fn schedule(ctx: &RunContext, args: &Value) -> ToolOutcome {
             let Some(id) = args.get("id").and_then(Value::as_str) else {
                 return ToolOutcome::err("Error: id is required.");
             };
+            let existing = match store.get(id).await {
+                Ok(Some(record)) => record,
+                Ok(None) => return ToolOutcome::err(format!("Error: unknown automation '{id}'.")),
+                Err(error) => return ToolOutcome::err(format!("Error: {error}")),
+            };
             let name = args.get("name").and_then(Value::as_str);
             let trigger = args.get("trigger");
             if let Some(trigger) = trigger
@@ -344,8 +349,12 @@ pub(crate) async fn schedule(ctx: &RunContext, args: &Value) -> ToolOutcome {
             {
                 return ToolOutcome::err(format!("Error: {error}"));
             }
-            let event_agent: Option<String> = if trigger
-                .is_some_and(|t| t.get("type").and_then(Value::as_str) == Some("event"))
+            // Upstream skips reauthorization when the definition is
+            // unchanged: an unchanged event trigger keeps its stored watch
+            // position/agent and does not re-check the connected server.
+            let trigger_changed = trigger.is_some_and(|trigger| *trigger != existing.trigger());
+            let event_agent: Option<String> = if trigger_changed
+                && trigger.is_some_and(|t| t.get("type").and_then(Value::as_str) == Some("event"))
             {
                 match check_event_trigger(ctx, trigger.unwrap()).await {
                     Ok(agent) => Some(agent),
@@ -362,11 +371,6 @@ pub(crate) async fn schedule(ctx: &RunContext, args: &Value) -> ToolOutcome {
                 None => None,
             };
             let now = chrono::Utc::now();
-            let existing = match store.get(id).await {
-                Ok(Some(record)) => record,
-                Ok(None) => return ToolOutcome::err(format!("Error: unknown automation '{id}'.")),
-                Err(error) => return ToolOutcome::err(format!("Error: {error}")),
-            };
             let tz = existing.tz_name();
             let expires: Option<Option<String>> = match args.get("expires") {
                 Some(Value::Bool(false)) => Some(None),

@@ -146,6 +146,7 @@ struct MediaInfo {
 struct StepEvent {
     seq: u64,
     message_id: String,
+    model_key: String,
     prompt: u64,
     input: u64,
     output: u64,
@@ -550,13 +551,17 @@ fn project_messages(entries: &[Entry]) -> Vec<EpochItem> {
     };
 
     for entry in entries {
-        if let EntryKind::Assistant { tokens, .. } = &entry.kind
+        if let EntryKind::Assistant { tokens, model, .. } = &entry.kind
             && let Some(tokens) = tokens
             && tokens.prompt_tokens() > 0
         {
             items.push(EpochItem::Step(StepEvent {
                 seq: entry.seq.max(0) as u64,
                 message_id: entry.id.clone(),
+                model_key: model
+                    .as_ref()
+                    .map(|model| format!("{}/{}", model.provider_id, model.id))
+                    .unwrap_or_default(),
                 prompt: tokens.prompt_tokens(),
                 input: tokens.input,
                 output: tokens.output,
@@ -623,6 +628,7 @@ fn project_messages(entries: &[Entry]) -> Vec<EpochItem> {
                 text,
                 description,
                 paths,
+                ..
             } => {
                 let slices = classify_synthetic(text, description, paths, entry);
                 for (index, slice) in slices.iter().enumerate() {
@@ -983,6 +989,7 @@ fn attribute_epoch(prepared: &Prepared, top_items: usize) -> Attributed {
     let mut top_tok: i64 = -1;
     let mut top_label = String::new();
     let mut prev_prompt: Option<u64> = None;
+    let mut prev_model_key: Option<String> = None;
     let mut last_step: Option<StepEvent> = None;
     let (mut tot_in, mut tot_cr, mut tot_cw) = (0u64, 0u64, 0u64);
     let mut misses: u64 = 0;
@@ -1077,7 +1084,10 @@ fn attribute_epoch(prepared: &Prepared, top_items: usize) -> Attributed {
                 }
             }
             EpochItem::Step(step) => {
-                let is_first = prev_prompt.is_none();
+                let model_changed = prev_model_key
+                    .as_deref()
+                    .is_some_and(|previous| previous != step.model_key);
+                let is_first = prev_prompt.is_none() || model_changed;
                 let delta: i64 = if is_first {
                     step.prompt as i64
                 } else {
@@ -1173,12 +1183,14 @@ fn attribute_epoch(prepared: &Prepared, top_items: usize) -> Attributed {
                 tot_cr += step.cache_read;
                 tot_cw += step.cache_write;
                 if steps.len() > 1
+                    && !model_changed
                     && step.prompt > 0
                     && (step.cache_read as f64 / step.prompt as f64) < 0.5
                 {
                     misses += 1;
                 }
                 prev_prompt = Some(step.prompt);
+                prev_model_key = Some(step.model_key.clone());
                 last_step = Some(step.clone());
                 pending.clear();
                 pending_evs.clear();
@@ -1261,6 +1273,7 @@ fn attribute_epoch(prepared: &Prepared, top_items: usize) -> Attributed {
     let last = last_step.unwrap_or(StepEvent {
         seq: 0,
         message_id: String::new(),
+        model_key: String::new(),
         prompt: 0,
         input: 0,
         output: 0,

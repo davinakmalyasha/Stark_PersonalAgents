@@ -20,9 +20,9 @@
 //! id on the session provider client (see `compaction_model_for` in
 //! `lib.rs`); native compaction always reports unsupported-operation
 //! because no Stark provider implements it (the plumbing and history
-//! boundary handling are ported regardless). Context hooks do run on
-//! compaction requests (the goal reminder splice), matching upstream's
-//! "conversation as the runner would send it, after request hooks".
+//! boundary handling are ported regardless). The goal reminder is a
+//! durable synthetic recorded by the step hook before the step request,
+//! so compaction loads it from history when it is present.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -791,7 +791,7 @@ fn recent_start(entries: &[SplitEntry], all: &[Entry], keep: usize) -> usize {
     }
     let latest_user = entries
         .iter()
-        .rposition(|entry| all[entry.entry_index].is_user());
+        .rposition(|entry| all[entry.entry_index].is_task_input());
     if let Some(latest) = latest_user
         && latest > 0
     {
@@ -1282,12 +1282,9 @@ async fn send_prompted(
         estimated: size.map(|size| size.estimated).unwrap_or(0) + token_estimate(prompt),
     };
     let mut messages = base.messages();
-    // Context hooks see the conversation as the runner would send it
-    // (upstream compaction.ts): the goal reminder splice applies to
-    // compaction requests too, so the objective reaches the summary.
-    if let Some(store) = store {
-        crate::plugins::goal_context_reminder(store, session_id, &mut messages).await;
-    }
+    // The goal reminder is a durable synthetic recorded by the step hook
+    // after a compaction; history loading includes it when present.
+    let _ = store;
     messages.push(ChatMessage::user(prompt));
     let fitted = fit_output(
         base.max_tokens,
@@ -1824,8 +1821,8 @@ pub struct CompactCall {
     pub session_id: String,
     pub affinity: String,
     pub started: Option<Arc<dyn Fn() + Send + Sync>>,
-    /// Store for context hooks (goal reminder splice) on compaction
-    /// requests; `None` skips hooks.
+    /// Retained for caller compatibility; the goal reminder is a durable
+    /// synthetic recorded by the step hook and loads from history.
     pub store: Option<stark_store::ChatStore>,
 }
 
@@ -1958,7 +1955,10 @@ async fn compact_natively(
 /// The newest whole, real user messages within `keep` tokens — used by the
 /// native-compaction retained set (upstream `recentUserMessages`).
 pub fn recent_user_entries(entries: &[Entry], keep: usize) -> Vec<Entry> {
-    let users: Vec<&Entry> = entries.iter().filter(|entry| entry.is_user()).collect();
+    let users: Vec<&Entry> = entries
+        .iter()
+        .filter(|entry| entry.is_task_input())
+        .collect();
     let start = oldest_to_drop(
         &users,
         |entry| {

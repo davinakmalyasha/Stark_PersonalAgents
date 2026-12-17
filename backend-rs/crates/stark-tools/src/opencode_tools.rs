@@ -18,9 +18,11 @@
 //! - Session search matches carry no per-message IDs (Stark's FTS
 //!   index is one row per session, not per message source) and body
 //!   match types are approximated as `assistant`.
-//! - Cross-session create/prompt are gated by the `session_tools` flag
-//!   at catalog and dispatch time (Stark is always a local environment,
-//!   so upstream's `environment.local` check is always true). Agent
+//! - Cross-session create/prompt are available to local sessions
+//!   unconditionally (upstream removed the `session_tools` flag):
+//!   catalog and dispatch no longer gate on a flag (Stark is always a
+//!   local environment, so upstream's `environment.local` check is
+//!   always true). Agent
 //!   resolution, model validation, session creation, and inbox delivery
 //!   run through the server-installed `CrossSessionHook` (upstream
 //!   `Session.Service`, `Agent.Service`, `Model.Service`). Stark agents
@@ -1082,7 +1084,7 @@ pub async fn session_read(ctx: &ToolContext, args: &Value) -> ToolOutcome {
 }
 
 // ---------------------------------------------------------------------------
-// opencode.session.create / .prompt (cross-session, session_tools flag)
+// opencode.session.create / .prompt (cross-session, local default)
 
 pub async fn session_create(ctx: &ToolContext, args: &Value) -> ToolOutcome {
     session_create_with_hook(ctx, args, crate::cross_session_hook()).await
@@ -1093,12 +1095,6 @@ async fn session_create_with_hook(
     args: &Value,
     hook: Option<CrossSessionHook>,
 ) -> ToolOutcome {
-    if !stark_config::flags::enabled("session_tools") {
-        return ToolOutcome::err_class(
-            crate::ToolErrorClass::Blocked,
-            "opencode.session.create is disabled (enable the session_tools flag)",
-        );
-    }
     let CreateArgs {
         title,
         directory: directory_input,
@@ -1181,12 +1177,6 @@ async fn session_prompt_with_hook(
     args: &Value,
     hook: Option<CrossSessionHook>,
 ) -> ToolOutcome {
-    if !stark_config::flags::enabled("session_tools") {
-        return ToolOutcome::err_class(
-            crate::ToolErrorClass::Blocked,
-            "opencode.session.prompt is disabled (enable the session_tools flag)",
-        );
-    }
     let PromptArgs {
         session_id,
         text,
@@ -1202,14 +1192,8 @@ async fn session_prompt_with_hook(
     if let Some(limit) = subagent_depth_reached(ctx, &store).await {
         return depth_limit_outcome(limit);
     }
-    let target = match store.get_chat(&session_id).await {
-        Ok(Some(row)) => row,
-        _ => return ToolOutcome::err(format!("Unable to prompt session {session_id}")),
-    };
-    if !chat_parent_id(&target).is_empty() {
-        return ToolOutcome::err(format!(
-            "Session {session_id} is a subagent. Send it follow-ups with the subagent tool instead."
-        ));
+    if !matches!(store.get_chat(&session_id).await, Ok(Some(_))) {
+        return ToolOutcome::err(format!("Unable to prompt session {session_id}"));
     }
     let Some(hook) = hook else {
         return ToolOutcome::err(format!("Unable to prompt session {session_id}"));
@@ -1232,6 +1216,366 @@ async fn session_prompt_with_hook(
         Err(CrossSessionError::Wrapped(_)) => {
             ToolOutcome::err(format!("Unable to prompt session {session_id}"))
         }
+    }
+}
+
+/// `opencode.session.interrupt` (upstream `tool/plugin/session-interrupt.ts`):
+/// interrupts a session and stops its background commands and subagents.
+/// The server-installed cross-session hook performs the stop tree; this
+/// layer validates arguments and maps failures like the upstream plugin.
+pub async fn session_interrupt(ctx: &ToolContext, args: &Value) -> ToolOutcome {
+    let session_id =
+        match required_non_empty_string(args, "opencode.session.interrupt", "sessionID") {
+            Ok(id) => id,
+            Err(message) => return ToolOutcome::err_class(crate::ToolErrorClass::Args, message),
+        };
+    let Some(hook) = crate::cross_session_hook() else {
+        return ToolOutcome::err(format!("Unable to interrupt session {session_id}"));
+    };
+    let request = json!({
+        "callerSessionID": ctx.chat_id,
+        "sessionID": session_id,
+    });
+    match hook("interrupt".to_string(), request).await {
+        Ok(_) => ToolOutcome::ok(format!("Interrupted session {session_id}.")),
+        Err(CrossSessionError::Message(message)) => ToolOutcome::err(message),
+        Err(CrossSessionError::Wrapped(_)) => {
+            ToolOutcome::err(format!("Unable to interrupt session {session_id}"))
+        }
+    }
+}
+
+/// `cancel` (upstream `tool/plugin/cancel.ts`): cancels caller-owned
+/// background jobs or stops child subagent sessions. The server hook owns
+/// the job registry and stop tree.
+pub async fn cancel_tool(ctx: &ToolContext, args: &Value) -> ToolOutcome {
+    let Some(items) = args.get("ids").and_then(Value::as_array) else {
+        return ToolOutcome::err_class(
+            crate::ToolErrorClass::Args,
+            "Invalid arguments for cancel: ids must be a non-empty array of strings",
+        );
+    };
+    if items.is_empty() {
+        return ToolOutcome::err_class(
+            crate::ToolErrorClass::Args,
+            "Invalid arguments for cancel: ids must be a non-empty array of strings",
+        );
+    }
+    let mut ids: Vec<String> = Vec::new();
+    for item in items {
+        let Some(id) = item.as_str().filter(|id| !id.is_empty()) else {
+            return ToolOutcome::err_class(
+                crate::ToolErrorClass::Args,
+                "Invalid arguments for cancel: ids must be a non-empty array of strings",
+            );
+        };
+        if !ids.iter().any(|existing| existing == id) {
+            ids.push(id.to_string());
+        }
+    }
+    let Some(hook) = crate::cross_session_hook() else {
+        return ToolOutcome::err("Unable to cancel background work");
+    };
+    let request = json!({"callerSessionID": ctx.chat_id, "ids": ids});
+    match hook("cancel".to_string(), request).await {
+        Ok(value) => {
+            let lines: Vec<String> = value
+                .get("lines")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            ToolOutcome::ok(lines.join("\n"))
+        }
+        Err(CrossSessionError::Message(message)) => ToolOutcome::err(message),
+        Err(CrossSessionError::Wrapped(_)) => ToolOutcome::err("Unable to cancel background work"),
+    }
+}
+
+/// Upstream `formatElapsed`: `Ns`, `Nm`, or `Nm Ns`.
+fn format_elapsed(ms: i64) -> String {
+    let seconds = (ms.max(0) as f64 / 1000.0).round() as i64;
+    if seconds < 60 {
+        return format!("{seconds}s");
+    }
+    let minutes = seconds / 60;
+    let rest = seconds % 60;
+    if rest == 0 {
+        format!("{minutes}m")
+    } else {
+        format!("{minutes}m {rest}s")
+    }
+}
+
+fn wait_job_label(info: &crate::job_registry::JobInfo) -> String {
+    use crate::job_registry::JobKind;
+    match info.kind {
+        JobKind::Codemode => "Code Mode script".to_string(),
+        JobKind::Shell => format!(
+            "shell: {}",
+            info.command
+                .as_deref()
+                .unwrap_or("")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(60)
+                .collect::<String>()
+        ),
+        JobKind::Subagent => format!(
+            "subagent ({}): {}",
+            info.agent.as_deref().unwrap_or(""),
+            info.description
+                .as_deref()
+                .unwrap_or("")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(60)
+                .collect::<String>()
+        ),
+        JobKind::Image => format!("image: {}", info.path.as_deref().unwrap_or("")),
+        JobKind::Video => format!("video: {}", info.path.as_deref().unwrap_or("")),
+    }
+}
+
+fn extract_background_body(text: &str) -> String {
+    let trimmed = text.trim();
+    if let Some(rest) = trimmed.strip_prefix("<background-result")
+        && let Some(open) = rest.find('>')
+    {
+        let body = rest[open + 1..].trim_start_matches('\n');
+        if let Some(end) = body.rfind("</background-result>") {
+            return body[..end].trim_end_matches('\n').to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+struct WaitInboxState {
+    interrupt: Option<&'static str>,
+    claimed: Vec<(String, String, String)>, // id, status, body
+}
+
+async fn wait_read_inbox(
+    store: &Option<stark_store::ChatStore>,
+    session_id: &str,
+    claim: bool,
+) -> WaitInboxState {
+    let mut state = WaitInboxState {
+        interrupt: None,
+        claimed: Vec::new(),
+    };
+    let Some(store) = store else {
+        return state;
+    };
+    let Ok(items) = store.list_inputs(session_id).await else {
+        return state;
+    };
+    for item in &items {
+        if item.delivery == "steer" {
+            if item.kind == "prompt" || item.kind == "user" {
+                state.interrupt.get_or_insert("user_message");
+            } else if item.metadata.get("source").and_then(Value::as_str) == Some("automation") {
+                state.interrupt.get_or_insert("automation");
+            }
+            continue;
+        }
+        // A queued background result for this session is returned inline and
+        // its inbox copy cancelled so it is not delivered a second time.
+        let job_id = item
+            .metadata
+            .get("jobID")
+            .or_else(|| item.metadata.get("childID"))
+            .or_else(|| item.metadata.get("job_id"))
+            .or_else(|| item.metadata.get("shell_id"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let Some(job_id) = job_id else {
+            continue;
+        };
+        if !claim {
+            continue;
+        }
+        if store.cancel_input(&item.id).await.unwrap_or(false) {
+            let status = item
+                .metadata
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("completed")
+                .to_string();
+            state
+                .claimed
+                .push((job_id, status, extract_background_body(&item.body)));
+        }
+    }
+    state
+}
+
+/// `wait` (upstream `tool/plugin/wait.ts`): waits for running background
+/// jobs (up to 4.5 minutes) or a steering user/automation message. Finished
+/// background-result notices are claimed inline instead of redelivering.
+pub async fn wait_tool(ctx: &ToolContext, _args: &Value) -> ToolOutcome {
+    use crate::job_registry::{JobFilter, JobRegistry, JobStatus};
+
+    let registry = JobRegistry::for_root(ctx.harness_root.clone());
+    let store = stark_store::ChatStore::open(&ctx.harness_root).await.ok();
+    let session_running = || -> Vec<crate::job_registry::JobInfo> {
+        registry.list(
+            &JobFilter {
+                session_id: Some(ctx.chat_id.clone()),
+                status: Some(JobStatus::Running),
+                ..Default::default()
+            },
+            &|_| None,
+        )
+    };
+    let render = |woke_by: &str,
+                  finished: &[(String, String, Option<String>)],
+                  running: &[crate::job_registry::JobInfo]|
+     -> String {
+        let mut sections: Vec<String> = Vec::new();
+        let now = chrono::Utc::now().timestamp_millis();
+        match woke_by {
+            "user_message" => {
+                sections.push("Wait ended early because a user message arrived.".to_string())
+            }
+            "automation" => {
+                sections.push("Wait ended early because an automation arrived.".to_string())
+            }
+            "timeout" if finished.is_empty() => sections.push(format!(
+                "Wait timed out after {} with no jobs finished.",
+                format_elapsed(900_000)
+            )),
+            _ => {}
+        }
+        for (id, status, body) in finished {
+            let body = body
+                .as_deref()
+                .map(str::trim)
+                .filter(|body| !body.is_empty())
+                .unwrap_or("(no output)");
+            sections.push(format!("Job {id} ({status}):\n{body}"));
+        }
+        if !running.is_empty() {
+            let lines: Vec<String> = running
+                .iter()
+                .map(|info| {
+                    format!(
+                        "- {} ({}, running for {})",
+                        info.id,
+                        wait_job_label(info),
+                        format_elapsed(now - info.time.started)
+                    )
+                })
+                .collect();
+            sections.push(format!("Still running:\n{}", lines.join("\n")));
+        }
+        if sections.is_empty() {
+            "No background jobs are currently running.".to_string()
+        } else {
+            sections.join("\n\n")
+        }
+    };
+
+    let inbox = wait_read_inbox(&store, &ctx.chat_id, true).await;
+    if let Some(reason) = inbox.interrupt {
+        if !inbox.claimed.is_empty() {
+            let finished: Vec<(String, String, Option<String>)> = inbox
+                .claimed
+                .iter()
+                .map(|(id, status, body)| (id.clone(), status.clone(), Some(body.clone())))
+                .collect();
+            return ToolOutcome::ok(format!(
+                "{}\n\n{}",
+                if reason == "automation" {
+                    "Wait ended early because an automation arrived."
+                } else {
+                    "Wait ended early because a user message arrived."
+                },
+                render("none", &finished, &session_running())
+            ));
+        }
+        return ToolOutcome::ok(render(reason, &[], &session_running()));
+    }
+    if !inbox.claimed.is_empty() {
+        let finished: Vec<(String, String, Option<String>)> = inbox
+            .claimed
+            .iter()
+            .map(|(id, status, body)| (id.clone(), status.clone(), Some(body.clone())))
+            .collect();
+        return ToolOutcome::ok(render("job", &finished, &session_running()));
+    }
+    let initial = session_running();
+    if initial.is_empty() {
+        return ToolOutcome::ok("No background jobs are currently running.");
+    }
+    let cap_ms = std::env::var("STARK_WAIT_MAX_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<i64>().ok())
+        .filter(|value| *value >= 0)
+        .unwrap_or(270_000);
+    let started = std::time::Instant::now();
+    loop {
+        let inbox = wait_read_inbox(&store, &ctx.chat_id, true).await;
+        if let Some(reason) = inbox.interrupt {
+            return ToolOutcome::ok(render(reason, &[], &session_running()));
+        }
+        if !inbox.claimed.is_empty() {
+            let finished: Vec<(String, String, Option<String>)> = inbox
+                .claimed
+                .iter()
+                .map(|(id, status, body)| (id.clone(), status.clone(), Some(body.clone())))
+                .collect();
+            return ToolOutcome::ok(render("job", &finished, &session_running()));
+        }
+        let running = session_running();
+        let finished: Vec<(String, String, Option<String>)> = initial
+            .iter()
+            .filter(|job| !running.iter().any(|now| now.id == job.id))
+            .map(|job| {
+                let result = registry.result(&job.id);
+                let status = result
+                    .as_ref()
+                    .map(|result| result.info.status.as_str().to_string())
+                    .unwrap_or_else(|| "completed".to_string());
+                let body = result.and_then(|result| result.output.or(result.error));
+                (job.id.clone(), status, body)
+            })
+            .collect();
+        if !finished.is_empty() {
+            return ToolOutcome::ok(render("job", &finished, &running));
+        }
+        if started.elapsed().as_millis() as i64 >= cap_ms {
+            let mut text = format!(
+                "Wait timed out after {} with no jobs finished.",
+                format_elapsed(cap_ms)
+            );
+            if !running.is_empty() {
+                let now = chrono::Utc::now().timestamp_millis();
+                let lines: Vec<String> = running
+                    .iter()
+                    .map(|info| {
+                        format!(
+                            "- {} ({}, running for {})",
+                            info.id,
+                            wait_job_label(info),
+                            format_elapsed(now - info.time.started)
+                        )
+                    })
+                    .collect();
+                text.push_str(&format!("\n\nStill running:\n{}", lines.join("\n")));
+            }
+            return ToolOutcome::ok(text);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
 }
 
@@ -2023,7 +2367,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_prompt_refuses_subagent_and_maps_delivery() {
+    async fn session_prompt_maps_delivery_and_allows_subagent_targets() {
         let dir = tempfile::tempdir().unwrap();
         let store = stark_store::ChatStore::open(dir.path()).await.unwrap();
         let caller = store
@@ -2077,14 +2421,32 @@ mod tests {
         assert!(missing.is_error);
         assert_eq!(missing.content, "Unable to prompt session nope");
 
-        let subagent = session_prompt(&ctx, &json!({"sessionID": child_id, "text": "hi"})).await;
-        assert!(subagent.is_error);
+        // No hook: local fallback error.
+        let no_hook =
+            session_prompt_with_hook(&ctx, &json!({"sessionID": child_id, "text": "hi"}), None)
+                .await;
+        assert!(no_hook.is_error);
+        assert_eq!(
+            no_hook.content,
+            format!("Unable to prompt session {child_id}")
+        );
+
+        // Upstream removed the target-refusal checks: a subagent (or a
+        // session above the caller) can be prompted.
+        let seen_child = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let hook_child = recording_hook(seen_child.clone(), |_, _| Ok(json!({"delivered": true})));
+        let subagent = session_prompt_with_hook(
+            &ctx,
+            &json!({"sessionID": child_id, "text": "hi"}),
+            Some(hook_child),
+        )
+        .await;
+        assert!(!subagent.is_error, "{}", subagent.content);
         assert_eq!(
             subagent.content,
-            format!(
-                "Session {child_id} is a subagent. Send it follow-ups with the subagent tool instead."
-            )
+            format!("Prompt delivered to session {child_id}.")
         );
+        assert_eq!(seen_child.lock().unwrap()[0].1["sessionID"], child_id);
 
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let hook = recording_hook(seen.clone(), |_, _| Ok(json!({"delivered": true})));

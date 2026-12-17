@@ -2,11 +2,13 @@
 //! `opencode.session.prompt`) — the server half of upstream
 //! `tool/plugin/cross-session.ts` (MIT, OpenCode authors).
 //!
-//! The tools layer owns input validation, directory existence, subagent
-//! depth and target-refusal checks; this module resolves agents/models,
+//! The tools layer owns input validation, directory existence, and
+//! subagent-depth checks; this module resolves agents/models,
 //! creates independent sessions (agent, model, copied permissions, optional
 //! initial prompt), and admits prompts with the `sessionOrigin` metadata
-//! marker through the durable inbox + run manager.
+//! marker through the durable inbox + run manager. Prompting a subagent or a
+//! session above the caller is allowed, as upstream (the old target refusal
+//! was removed with the session_tools flag).
 
 use super::*;
 use stark_tools::opencode_tools::session_origin_metadata;
@@ -29,10 +31,229 @@ pub(crate) async fn handle(
     match operation {
         "create" => create_session(state, &args).await,
         "prompt" => prompt_session(state, &args).await,
+        "interrupt" => interrupt_session(state, &args).await,
+        "cancel" => cancel_work(state, &args).await,
         other => Err(CrossSessionError::Wrapped(format!(
             "unknown cross-session operation: {other}"
         ))),
     }
+}
+
+fn chat_parent_id(row: &Value) -> String {
+    row.get("parentChatId")
+        .or_else(|| row.get("parent_chat_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+/// Server half of `opencode.session.interrupt`: refuses the caller or an
+/// ancestor, then stops the target session tree (jobs, inbox, runs,
+/// children) through the same quiescence loop `session.interrupt` uses.
+async fn interrupt_session(state: &ServerState, args: &Value) -> Result<Value, CrossSessionError> {
+    let caller_id = args
+        .get("callerSessionID")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| CrossSessionError::Wrapped("caller session id is required".to_string()))?;
+    let session_id = args
+        .get("sessionID")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| CrossSessionError::Wrapped("session id is required".to_string()))?;
+    if state
+        .store
+        .get_chat(session_id)
+        .await
+        .map_err(|error| CrossSessionError::Wrapped(error.to_string()))?
+        .is_none()
+    {
+        return Err(CrossSessionError::Wrapped(format!(
+            "session not found: {session_id}"
+        )));
+    }
+    let mut cursor = Some(caller_id.to_string());
+    let mut depth = 0u32;
+    while let Some(id) = cursor {
+        if id == session_id {
+            return Err(CrossSessionError::Message(
+                "A session can't interrupt itself or a session above it".to_string(),
+            ));
+        }
+        cursor = match state.store.get_chat(&id).await.ok().flatten() {
+            Some(row) => {
+                let parent = chat_parent_id(&row);
+                (!parent.is_empty()).then_some(parent)
+            }
+            None => None,
+        };
+        depth += 1;
+        if depth > 10_000 {
+            break;
+        }
+    }
+    super::stop_tree(state, session_id).await;
+    Ok(json!({"interrupted": true}))
+}
+
+async fn pending_inbox_tree(state: &ServerState, session_id: &str) -> bool {
+    let mut queue = vec![session_id.to_string()];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(current) = queue.pop() {
+        if !seen.insert(current.clone()) {
+            continue;
+        }
+        if state
+            .store
+            .list_inputs(&current)
+            .await
+            .is_ok_and(|rows| !rows.is_empty())
+        {
+            return true;
+        }
+        if seen.len() > 10_000 {
+            break;
+        }
+        for child in super::child_chat_ids(state, &current).await {
+            if !seen.contains(&child) {
+                queue.push(child);
+            }
+        }
+    }
+    false
+}
+
+async fn cancel_job_by_id(
+    state: &ServerState,
+    registry: &stark_tools::job_registry::JobRegistry,
+    job: &stark_tools::job_registry::JobInfo,
+) -> bool {
+    use stark_tools::job_registry::JobKind;
+    match job.kind {
+        JobKind::Shell => {
+            let shell_id = job.shell_id.clone().unwrap_or_else(|| job.id.clone());
+            if state.shells.stop(&shell_id, "killed").await.is_ok() {
+                registry.update(
+                    &job.id,
+                    stark_tools::job_registry::JobStatus::Cancelled,
+                    None,
+                    None,
+                );
+                true
+            } else {
+                false
+            }
+        }
+        JobKind::Codemode => {
+            let manager =
+                stark_tools::WorkerManager::for_chat(&state.harness_root, &job.session_id);
+            if manager.cancel(&job.id).await {
+                registry.update(
+                    &job.id,
+                    stark_tools::job_registry::JobStatus::Cancelled,
+                    None,
+                    None,
+                );
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Server half of the `cancel` tool (upstream `tool/plugin/cancel.ts`):
+/// cancels caller-owned background jobs, or stops child subagent sessions.
+async fn cancel_work(state: &ServerState, args: &Value) -> Result<Value, CrossSessionError> {
+    use stark_tools::job_registry::{JobFilter, JobKind, JobRegistry, JobStatus};
+    let caller_id = args
+        .get("callerSessionID")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| CrossSessionError::Wrapped("caller session id is required".to_string()))?;
+    let ids = args
+        .get("ids")
+        .and_then(Value::as_array)
+        .ok_or_else(|| CrossSessionError::Wrapped("ids are required".to_string()))?;
+    let registry = JobRegistry::for_root(state.harness_root.clone());
+    let running_own = registry.list(
+        &JobFilter {
+            session_id: Some(caller_id.to_string()),
+            status: Some(JobStatus::Running),
+            ..Default::default()
+        },
+        &|_| None,
+    );
+    let mut lines: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for item in ids {
+        let Some(id) = item.as_str().filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        if !seen.insert(id.to_string()) {
+            continue;
+        }
+        if let Some(job) = running_own
+            .iter()
+            .find(|job| job.id == id && job.kind != JobKind::Subagent)
+        {
+            let cancelled = cancel_job_by_id(state, &registry, job).await;
+            lines.push(if cancelled {
+                format!("Cancelled {id}.")
+            } else {
+                format!("{id} had already finished.")
+            });
+            continue;
+        }
+        let Some(row) = state.store.get_chat(id).await.ok().flatten() else {
+            lines.push(format!("No running background work with id {id}."));
+            continue;
+        };
+        if chat_parent_id(&row) != caller_id
+            || stark_core::has_codemode_marker(&state.harness_root, id)
+        {
+            lines.push(format!("No running background work with id {id}."));
+            continue;
+        }
+        let reported = state
+            .store
+            .list_inputs(caller_id)
+            .await
+            .map(|items| {
+                items.iter().any(|item| {
+                    item.kind == "synthetic"
+                        && item.metadata.get("childID").and_then(Value::as_str) == Some(id)
+                })
+            })
+            .unwrap_or(false);
+        let active = state.runs.is_running(id) || stark_core::child_run_active(id);
+        let running_jobs = registry.list(
+            &JobFilter {
+                session_id: Some(id.to_string()),
+                status: Some(JobStatus::Running),
+                ..Default::default()
+            },
+            &|_| None,
+        );
+        let busy = active || !running_jobs.is_empty() || pending_inbox_tree(state, id).await;
+        if !busy {
+            lines.push(if reported {
+                format!("{id} had already finished.")
+            } else {
+                format!("No running background work with id {id}.")
+            });
+            continue;
+        }
+        super::stop_tree(state, id).await;
+        lines.push(if reported {
+            format!("{id} had already finished.")
+        } else {
+            format!("Cancelled {id}.")
+        });
+    }
+    Ok(json!({"lines": lines}))
 }
 
 async fn create_session(state: &ServerState, args: &Value) -> Result<Value, CrossSessionError> {
@@ -153,23 +374,6 @@ async fn prompt_session(state: &ServerState, args: &Value) -> Result<Value, Cros
             return Err(CrossSessionError::Wrapped("invalid delivery".to_string()));
         }
     };
-    let target = state
-        .store
-        .get_chat(session_id)
-        .await
-        .map_err(|error| CrossSessionError::Wrapped(error.to_string()))?
-        .ok_or_else(|| CrossSessionError::Wrapped(format!("session not found: {session_id}")))?;
-    let parent = target
-        .get("parentChatId")
-        .or_else(|| target.get("parent_chat_id"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim();
-    if !parent.is_empty() {
-        return Err(CrossSessionError::Message(format!(
-            "Session {session_id} is a subagent. Send it follow-ups with the subagent tool instead."
-        )));
-    }
     let metadata = args
         .get("metadata")
         .filter(|value| value.is_object())

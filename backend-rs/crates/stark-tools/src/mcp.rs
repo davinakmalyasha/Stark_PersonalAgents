@@ -374,7 +374,8 @@ struct McpServer {
     /// Prompt definitions shaped `{server,name,description?,arguments:[{name,description?,required}]}`.
     prompts: RwLock<Vec<Value>>,
     /// Served MCP skills (parsed entries with verified file digests),
-    /// populated when the `mcp_skills` flag is on.
+    /// populated unconditionally (upstream registers skills with the MCP
+    /// client).
     skills: RwLock<Vec<Value>>,
     /// Negotiated server `instructions` (initialize result), preferred
     /// over the config-file text when present.
@@ -737,34 +738,26 @@ impl rmcp::ClientHandler for StarkMcpHandler {
                 .with_form(rmcp::model::FormElicitationCapability::new())
                 .with_url(rmcp::model::UrlElicitationCapability::new()),
         );
-        let mcp_events = stark_config::flags::enabled(stark_config::flags::MCP_EVENTS_FLAG);
-        if stark_config::flags::enabled("mcp_skills")
-            || stark_config::flags::enabled("mcp_apps")
-            || mcp_events
-        {
-            let mut extensions = rmcp::model::ExtensionCapabilities::new();
-            if stark_config::flags::enabled("mcp_skills") {
-                extensions.insert(
-                    rmcp::model::SKILLS_EXTENSION_ID.to_string(),
-                    serde_json::Map::new(),
-                );
-            }
-            if stark_config::flags::enabled("mcp_apps") {
-                let mut ui_caps = serde_json::Map::new();
-                ui_caps.insert(
-                    "mimeTypes".to_string(),
-                    json!(["text/html;profile=mcp-app"]),
-                );
-                extensions.insert("io.modelcontextprotocol/ui".to_string(), ui_caps);
-            }
-            if mcp_events {
-                extensions.insert(
-                    "io.modelcontextprotocol/events".to_string(),
-                    serde_json::Map::new(),
-                );
-            }
-            capabilities.extensions = Some(extensions);
+        // Skills and events extensions are always declared; apps stays behind
+        // the `mcp_apps` flag (upstream Mcp.layer options).
+        let mut extensions = rmcp::model::ExtensionCapabilities::new();
+        extensions.insert(
+            rmcp::model::SKILLS_EXTENSION_ID.to_string(),
+            serde_json::Map::new(),
+        );
+        if stark_config::flags::enabled("mcp_apps") {
+            let mut ui_caps = serde_json::Map::new();
+            ui_caps.insert(
+                "mimeTypes".to_string(),
+                json!(["text/html;profile=mcp-app"]),
+            );
+            extensions.insert("io.modelcontextprotocol/ui".to_string(), ui_caps);
         }
+        extensions.insert(
+            "io.modelcontextprotocol/events".to_string(),
+            serde_json::Map::new(),
+        );
+        capabilities.extensions = Some(extensions);
         rmcp::model::ClientConfig::new(
             capabilities.build(),
             rmcp::model::Implementation::new(CLIENT_NAME, CLIENT_VERSION),
@@ -1340,7 +1333,7 @@ async fn install_session(
     if let Ok(mut guard) = server.prompts.write() {
         *guard = prompts;
     }
-    if stark_config::flags::enabled("mcp_skills") {
+    {
         let served = list_served_skills(&server.name, &session.service).await;
         if let Ok(mut guard) = server.skills.write() {
             *guard = served;
@@ -1650,6 +1643,36 @@ async fn list_served_skills(
 /// before, `structuredContent` fallback, `isError` gate. The JSON shape is
 /// identical to the hand-rolled client's, so truncation and dispatch output
 /// do not change.
+/// Upstream MCP client `isTransient`: retry HTTP 408/429/5xx (except 501)
+/// and connection failures; a JSON-RPC or validation error is not retried.
+fn transient_mcp_read_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    for code in ["408", "429", "500", "502", "503", "504"] {
+        if lower.contains(&format!("http {code}"))
+            || lower.contains(&format!("http/{code}"))
+            || lower.contains(&format!("status {code}"))
+            || lower.contains(&format!("status: {code}"))
+            || lower.contains(&format!("error {code}"))
+        {
+            return true;
+        }
+    }
+    [
+        "timed out",
+        "timeout",
+        "connection",
+        "transport",
+        "connection reset",
+        "broken pipe",
+        "temporarily unavailable",
+        "service unavailable",
+        "unexpected eof",
+        "connection closed",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
 async fn call_tool_raw(
     session: &RmcpSession,
     tool: &str,
@@ -1672,9 +1695,10 @@ async fn call_tool(
     args: Value,
     timeout: Duration,
     media_dir: &Path,
+    codemode: bool,
 ) -> Result<String, String> {
     let value = call_tool_raw(session, tool, args, timeout).await?;
-    shape_tool_result(&value, media_dir)
+    shape_tool_result(&value, media_dir, codemode)
 }
 
 /// DIVERGES FROM vendor/opencode (packages/core/src/tool/mcp.ts):
@@ -1688,7 +1712,7 @@ async fn call_tool(
 /// `[Binary resource ...]` line. Resource links contribute their
 /// URI; embedded text resources render `[Resource <uri>]`.
 /// Errors use only text parts, like upstream's failure message.
-fn shape_tool_result(value: &Value, media_dir: &Path) -> Result<String, String> {
+fn shape_tool_result(value: &Value, media_dir: &Path, codemode: bool) -> Result<String, String> {
     let content = value
         .get("content")
         .and_then(Value::as_array)
@@ -1701,6 +1725,15 @@ fn shape_tool_result(value: &Value, media_dir: &Path) -> Result<String, String> 
             .filter(|text| !text.is_empty())
             .collect::<Vec<_>>()
             .join("\n");
+        // Upstream tool/mcp.ts: structuredContent wins when in Code Mode or
+        // when the server sent no text blocks; otherwise the text error wins.
+        if let Some(structured) = value
+            .get("structuredContent")
+            .filter(|value| !value.is_null())
+            && (codemode || text.is_empty())
+        {
+            return Err(structured.to_string());
+        }
         return Err(if text.is_empty() {
             "MCP tool returned an error".to_string()
         } else {
@@ -2715,12 +2748,8 @@ impl McpManager {
         prompts
     }
 
-    /// All served MCP skills across connected servers (`mcp_skills`
-    /// flag-gated by callers).
+    /// All served MCP skills across connected servers.
     pub fn mcp_skills(&self) -> Vec<Value> {
-        if !stark_config::flags::enabled("mcp_skills") {
-            return Vec::new();
-        }
         let servers = match self.servers.read() {
             Ok(servers) => servers.values().cloned().collect::<Vec<_>>(),
             Err(_) => return Vec::new(),
@@ -3007,11 +3036,32 @@ impl McpManager {
             .as_ref()
             .ok_or_else(|| format!("MCP server '{server_name}' has no session"))?;
         set_bridge(&server, ctx, &format!("read_resource:{uri}")).await;
-        let params = rmcp::model::ReadResourceRequestParams::new(uri.to_string());
-        let result = tokio::time::timeout(timeout, session.service.read_resource(params))
-            .await
-            .map_err(|_| format!("MCP resource {server_name}:{uri} timed out"))?
-            .map_err(|error| error.to_string());
+        // Upstream `read` wrapper retries transient transport failures two
+        // more times (250 ms then 1 s) before giving up.
+        let mut attempt = 0u32;
+        let result = loop {
+            let params = rmcp::model::ReadResourceRequestParams::new(uri.to_string());
+            match tokio::time::timeout(timeout, session.service.read_resource(params)).await {
+                Ok(Ok(result)) => break Ok(result),
+                Ok(Err(error)) => {
+                    let message = error.to_string();
+                    if attempt < 2 && transient_mcp_read_error(&message) {
+                        tokio::time::sleep(Duration::from_millis(if attempt == 0 {
+                            250
+                        } else {
+                            1_000
+                        }))
+                        .await;
+                        attempt += 1;
+                        continue;
+                    }
+                    break Err(message);
+                }
+                Err(_) => {
+                    break Err(format!("MCP resource {server_name}:{uri} timed out"));
+                }
+            }
+        };
         server.clear_bridge().await;
         let result = result?;
         let mut contents = Vec::new();
@@ -3179,7 +3229,15 @@ impl McpManager {
                 .as_ref()
                 .ok_or_else(|| format!("MCP server '{server_name}' has no session"))?;
             set_bridge(&server, ctx, &actual_tool).await;
-            let result = call_tool(session, &actual_tool, args.clone(), timeout, &media_dir).await;
+            let result = call_tool(
+                session,
+                &actual_tool,
+                args.clone(),
+                timeout,
+                &media_dir,
+                ctx.in_program,
+            )
+            .await;
             server.clear_bridge().await;
             let saw_change = server.take_changed();
             (result, saw_change)
@@ -3205,7 +3263,15 @@ impl McpManager {
                 format!("MCP server '{server_name}' has no session after authorization")
             })?;
             set_bridge(&server, ctx, &actual_tool).await;
-            let retry = call_tool(session, &actual_tool, args, timeout, &media_dir).await;
+            let retry = call_tool(
+                session,
+                &actual_tool,
+                args,
+                timeout,
+                &media_dir,
+                ctx.in_program,
+            )
+            .await;
             server.clear_bridge().await;
             return retry;
         }
@@ -3225,7 +3291,15 @@ impl McpManager {
                     format!("MCP server '{server_name}' has no session after refresh")
                 })?;
                 set_bridge(&server, ctx, &retry_tool).await;
-                let out = call_tool(session, &retry_tool, args, timeout, &media_dir).await;
+                let out = call_tool(
+                    session,
+                    &retry_tool,
+                    args,
+                    timeout,
+                    &media_dir,
+                    ctx.in_program,
+                )
+                .await;
                 server.clear_bridge().await;
                 out
             };
@@ -3248,7 +3322,15 @@ impl McpManager {
             .as_ref()
             .ok_or_else(|| format!("MCP server '{server_name}' has no session after restart"))?;
         set_bridge(&server, ctx, &actual_tool).await;
-        let out = call_tool(session, &actual_tool, args, timeout, &media_dir).await;
+        let out = call_tool(
+            session,
+            &actual_tool,
+            args,
+            timeout,
+            &media_dir,
+            ctx.in_program,
+        )
+        .await;
         server.clear_bridge().await;
         out
     }
@@ -4901,6 +4983,7 @@ mod tests {
                 {"type": "resource", "resource": {"uri": "docs://a", "text": "body", "mimeType": "text/plain"}},
             ]}),
             &media,
+            false,
         )
         .unwrap();
         assert_eq!(shaped, "hello\ndocs://guide\n[Resource docs://a]\nbody");
@@ -4912,6 +4995,7 @@ mod tests {
                 {"type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png"},
             ]}),
             &media,
+            false,
         )
         .unwrap();
         assert!(
@@ -4941,9 +5025,40 @@ mod tests {
                 {"type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png"},
             ]}),
             &media,
+            false,
         )
         .unwrap_err();
         assert_eq!(err, "boom");
+
+        // structuredContent wins in Code Mode (even with text), and wins in
+        // direct calls only when no text block exists; no text defaults.
+        let structured = json!({
+            "isError": true,
+            "content": [{"type": "text", "text": "denied"}],
+            "structuredContent": {"code": "E_DENIED", "retry": false}
+        });
+        assert_eq!(
+            shape_tool_result(&structured, &media, true).unwrap_err(),
+            "{\"code\":\"E_DENIED\",\"retry\":false}"
+        );
+        assert_eq!(
+            shape_tool_result(&structured, &media, false).unwrap_err(),
+            "denied"
+        );
+        let structured_only = json!({
+            "isError": true,
+            "content": [],
+            "structuredContent": {"code": "E_EMPTY"}
+        });
+        assert_eq!(
+            shape_tool_result(&structured_only, &media, false).unwrap_err(),
+            "{\"code\":\"E_EMPTY\"}"
+        );
+        let bare = json!({"isError": true, "content": []});
+        assert_eq!(
+            shape_tool_result(&bare, &media, false).unwrap_err(),
+            "MCP tool returned an error"
+        );
     }
 
     #[test]
@@ -5411,7 +5526,6 @@ rl.on('line', (line) => {
         // SAFETY: tests in this binary do not read the environment
         // concurrently in a data-racing way; flag resolution is the
         // only consumer and it re-reads per call.
-        unsafe { std::env::set_var("OPENCODE_FLAGS", "mcp_skills") };
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("fake_mcp.mjs");
         std::fs::write(&script, fake_server_script()).unwrap();

@@ -1,22 +1,16 @@
-//! OpenCode `CodeModeInstructions` update rendering (MIT port of
+//! OpenCode `CodeModeInstructions` rendering and update diffs (MIT port of
 //! `packages/core/src/codemode/instructions.ts`) plus the
 //! `core/codemode-agents` guide texts (`codemode/agents.ts`).
 //!
-//! The summary itself rides general instruction state as the
-//! `core/codemode` source (value = `Catalog.Summary` JSON); there is no
-//! separate per-chat file state. Epoch baselines and chronological updates
-//! are the instruction-state machine's job.
-
-use std::collections::{HashMap, HashSet};
+//! The catalog value rides general instruction state as the `core/codemode`
+//! source (a stored `Catalog` JSON value); epoch baselines and chronological
+//! updates are the instruction-state machine's job.
 
 pub use super::catalog;
-use super::catalog::{CatalogItem, Listing, NamespaceSummary, Summary};
+use super::catalog::{Block, Catalog};
+use super::schema;
 
-const UPDATE_BUDGET: usize = 1_000;
-
-const SEARCH_NOTE: &str = "You can also look up tools that aren't listed with the global `search(...)` function inside `execute`. Before calling a tool that is not listed, find it this way. Do not guess tool names. Each result's `path` is the complete call expression: write it out as code, for example `await tools.ns.tool_name({ ... })`. Do not use it as a key such as `tools[path]`.
-
-- ";
+const EMPTY: &str = "No Code Mode tools are currently available. Later Code Mode catalog updates may add or remove tools. Do not call `execute` unless there is at least one available Code Mode tool.";
 
 pub const REMOVED: &str = "The `execute` tool is no longer available. Permitted tools are now available as direct tool calls.";
 
@@ -43,227 +37,256 @@ Scripts you run with `execute` also have this global:
 pub const AGENTS_REMOVED: &str =
     "agent(), agent.start() and llm() are no longer available in Code Mode scripts.";
 
-/// Upstream `CodeModeCatalog.lookup(inventory)`: every item's listing as the
-/// catalog would show it, keyed by path. Rendered once against the inventory
-/// that produced the current summary and stored with the update.
-pub fn lookup_map(items: &[CatalogItem]) -> HashMap<String, Listing> {
-    items
-        .iter()
-        .map(|item| (item.path.clone(), catalog::listing_for_item(item)))
-        .collect()
+fn standalone(block: &Block) -> bool {
+    matches!(
+        block,
+        Block::Other { .. } | Block::Unlisted { .. } | Block::More { .. }
+    ) || matches!(block, Block::Tool { path, .. } if path.len() == 1)
 }
 
-fn complete(summary: &Summary) -> bool {
-    summary
-        .namespaces
-        .iter()
-        .all(|namespace| namespace.entries.len() == namespace.tools.len())
-}
-
-fn js_len(text: &str) -> usize {
-    text.encode_utf16().count()
-}
-
-/// OpenCode `fit`: the leading listings whose cost fits `budget`, looked up
-/// only until it is spent. Unknown paths are skipped, not fatal.
-fn fit(paths: &[&str], lookup: &HashMap<String, Listing>, budget: usize) -> Vec<Listing> {
-    let mut listings = Vec::new();
-    let mut total = 0usize;
-    for path in paths {
-        let Some(listing) = lookup.get(*path) else {
-            continue;
-        };
-        total += catalog::cost(&listing.line);
-        if total > budget {
-            break;
-        }
-        listings.push(listing.clone());
+fn section(title: &str, body: &str, separator: &str, end: &str) -> Vec<String> {
+    if body.is_empty() {
+        Vec::new()
+    } else {
+        vec![format!("{title}{separator}{body}{end}")]
     }
-    listings
 }
 
-/// OpenCode `CodeModeInstructions.update`: a delta, a full replacement when
-/// the delta is not smaller, or `None` when nothing changed.
-pub fn update(
-    previous: &Summary,
-    current: &Summary,
-    lookup: &HashMap<String, Listing>,
-) -> Option<String> {
+fn strip_two_spaces(text: &str) -> String {
+    text.split('\n')
+        .map(|line| line.strip_prefix("  ").unwrap_or(line))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Port of `CodeModeInstructions.render`: header plus standalone blocks
+/// (`## Tools`) and namespace blocks (`## Namespaces`).
+pub fn render(catalog: &Catalog) -> String {
+    if catalog.blocks.is_empty() {
+        return EMPTY.to_string();
+    }
+    let text = |blocks: Vec<&Block>| {
+        blocks
+            .iter()
+            .map(|block| block.text())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let standalone_blocks: Vec<&Block> = catalog
+        .blocks
+        .iter()
+        .filter(|block| standalone(block))
+        .collect();
+    let namespace_blocks: Vec<&Block> = catalog
+        .blocks
+        .iter()
+        .filter(|block| !standalone(block))
+        .collect();
+    let mut parts: Vec<String> = vec![catalog.header.clone()];
+    parts.extend(section("## Tools\n", &text(standalone_blocks), "\n", ""));
+    parts.extend(section(
+        "## Namespaces\n\nA namespace is not a tool. Call `search({ namespace })` to find its tools.",
+        &text(namespace_blocks),
+        "\n",
+        "",
+    ));
+    parts.join("\n\n")
+}
+
+/// Port of `CodeModeInstructions.update`: changed and new blocks are sent as
+/// they are and removed ones by name, so the model ends up with exactly the
+/// blocks a fresh catalog shows. A changed header or an empty side restates
+/// the whole catalog instead.
+pub fn update(previous: &Catalog, current: &Catalog) -> Option<String> {
+    if previous.blocks.is_empty() && current.blocks.is_empty() {
+        return None;
+    }
     let replacement = format!(
-        "The Code Mode tool catalog has changed. This catalog supersedes the previous Code Mode tool catalog.\n\n{}",
-        catalog::render(current)
+        "Code Mode catalog updated. This catalog replaces the previous one:\n\n{}",
+        render(current)
     );
-    if current.total == 0 || previous.total == 0 {
+    if previous.blocks.is_empty() || current.blocks.is_empty() || previous.header != current.header
+    {
         return Some(replacement);
     }
-
-    // `Instructions.diffByKey` over namespace name + description.
-    let current_names: HashSet<&str> = current
-        .namespaces
+    let before: std::collections::HashMap<String, String> = previous
+        .blocks
         .iter()
-        .map(|namespace| namespace.name.as_str())
+        .map(|block| (block.key(), block.text().to_string()))
         .collect();
-    let previous_by_name: HashMap<&str, &NamespaceSummary> = previous
-        .namespaces
+    let after: std::collections::HashSet<String> = current.blocks.iter().map(Block::key).collect();
+    let upserted: Vec<&Block> = current
+        .blocks
         .iter()
-        .map(|namespace| (namespace.name.as_str(), namespace))
+        .filter(|block| before.get(&block.key()).map(String::as_str) != Some(block.text()))
         .collect();
-    let added_namespaces: Vec<&NamespaceSummary> = current
-        .namespaces
+    let removed: Vec<&Block> = previous
+        .blocks
         .iter()
-        .filter(|namespace| !previous_by_name.contains_key(namespace.name.as_str()))
+        .filter(|block| !after.contains(&block.key()))
         .collect();
-    let changed_namespaces: Vec<&NamespaceSummary> = current
-        .namespaces
+    // A namespace is gone, taking the blocks under it along, only when its
+    // top-level namespace is. A nested one whose line went under a listed
+    // top-level namespace may have been removed or may only have lost its
+    // description: the blocks can't tell, so the model is told to search
+    // instead of not to call.
+    let listed_top: std::collections::HashSet<String> = current
+        .blocks
         .iter()
-        .filter(|namespace| {
-            previous_by_name
-                .get(namespace.name.as_str())
-                .is_some_and(|before| before.description != namespace.description)
+        .filter_map(|block| match block {
+            Block::Namespace { path, .. } if path.len() == 1 => path.first().cloned(),
+            _ => None,
         })
         .collect();
-    let removed_namespaces: Vec<&NamespaceSummary> = previous
-        .namespaces
+    let dropped: Vec<Vec<String>> = removed
         .iter()
-        .filter(|namespace| !current_names.contains(namespace.name.as_str()))
+        .filter_map(|block| match block {
+            Block::Namespace { path, .. } => Some(path.clone()),
+            _ => None,
+        })
         .collect();
-    // A namespace whose description changed is restated as if new.
-    let restated: Vec<&NamespaceSummary> = added_namespaces
+    let gone: Vec<String> = dropped
         .iter()
-        .chain(changed_namespaces.iter())
+        .filter(|path| !path.first().is_some_and(|first| listed_top.contains(first)))
+        .map(|path| path.join("."))
+        .collect();
+    let unlisted_entries: Vec<String> = dropped
+        .iter()
+        .filter(|path| path.first().is_some_and(|first| listed_top.contains(first)))
+        .map(|path| path.join("."))
+        .collect();
+    let outer: Vec<&String> = gone
+        .iter()
+        .filter(|name| {
+            !gone
+                .iter()
+                .any(|parent| name.starts_with(&format!("{parent}.")))
+        })
+        .collect();
+    let kept: Vec<&Block> = removed
+        .iter()
         .copied()
-        .collect();
-    let unchanged: HashSet<&str> = current
-        .namespaces
-        .iter()
-        .map(|namespace| namespace.name.as_str())
-        .filter(|name| !restated.iter().any(|item| item.name == *name))
-        .collect();
-    let kept = |path: &str| unchanged.contains(path.split('.').next().unwrap_or(path));
-    let before: HashSet<&str> = previous
-        .namespaces
-        .iter()
-        .flat_map(|namespace| namespace.tools.iter().map(String::as_str))
-        .collect();
-    let after: HashSet<&str> = current
-        .namespaces
-        .iter()
-        .flat_map(|namespace| namespace.tools.iter().map(String::as_str))
-        .collect();
-    let added: Vec<&str> = current
-        .namespaces
-        .iter()
-        .flat_map(|namespace| namespace.tools.iter().map(String::as_str))
-        .filter(|path| kept(path) && !before.contains(path))
-        .collect();
-    let removed: Vec<&str> = previous
-        .namespaces
-        .iter()
-        .flat_map(|namespace| namespace.tools.iter().map(String::as_str))
-        .filter(|path| kept(path) && !after.contains(path))
-        .collect();
-    // `changed` covers listings the model was shown whose text moved, plus
-    // existing tools shown now for the first time (e.g. newly pinned) whose
-    // current listing was never sent before.
-    let shown_before: HashSet<&str> = previous
-        .namespaces
-        .iter()
-        .flat_map(|namespace| namespace.entries.iter().map(|entry| entry.path.as_str()))
-        .collect();
-    let mut changed: Vec<Listing> = previous
-        .namespaces
-        .iter()
-        .flat_map(|namespace| namespace.entries.iter())
-        .filter(|entry| kept(&entry.path) && after.contains(entry.path.as_str()))
-        .filter_map(|entry| {
-            let listing = lookup.get(&entry.path)?;
-            (listing.line != entry.line).then(|| listing.clone())
+        .filter(|block| {
+            matches!(block, Block::Other { .. } | Block::More { .. })
+                || !gone
+                    .iter()
+                    .any(|name| block.path().join(".").starts_with(&format!("{name}.")))
         })
         .collect();
-    changed.extend(
-        current
-            .namespaces
+    let listed = |tag: &str| -> String {
+        upserted
             .iter()
-            .flat_map(|namespace| namespace.entries.iter())
-            .filter(|entry| {
-                kept(&entry.path)
-                    && before.contains(entry.path.as_str())
-                    && !shown_before.contains(entry.path.as_str())
+            .filter(|block| block.tag() == tag)
+            .map(|block| {
+                if block.path().len() == 1 {
+                    block.text().to_string()
+                } else {
+                    strip_two_spaces(block.text())
+                }
             })
-            .cloned(),
-    );
-
-    let mut parts = vec!["The Code Mode tool catalog has changed.".to_string()];
-    if !restated.is_empty() {
-        // Restated namespaces are always shown in full (upstream `update`).
-        let mut lines = vec!["New tools are available:".to_string()];
-        for namespace in &restated {
-            lines.push(catalog::namespace_line(
-                &namespace.name,
-                namespace.description.as_deref(),
-                &namespace.tools,
-                namespace.entries.len(),
-            ));
-            lines.extend(namespace.entries.iter().map(|entry| entry.line.clone()));
-        }
-        parts.push(lines.join("\n"));
-    }
-    if !added.is_empty() {
-        // Signatures added to existing namespaces share one fixed budget
-        // while the catalog is partial; a complete catalog shows them all.
-        let shown = fit(
-            &added,
-            lookup,
-            if complete(current) {
-                usize::MAX
-            } else {
-                UPDATE_BUDGET
-            },
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let names = |tag: &str| -> String {
+        kept.iter()
+            .filter(|block| block.tag() == tag)
+            .map(|block| schema::tool_expression(&block.path().join(".")))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let heading = current
+        .blocks
+        .iter()
+        .find(|block| matches!(block, Block::Other { .. }));
+    let others: Vec<&Block> = upserted
+        .iter()
+        .copied()
+        .filter(|block| matches!(block.tag(), "unlisted" | "other" | "more"))
+        .collect();
+    let unlisted = if heading.is_some() {
+        names("unlisted")
+    } else {
+        String::new()
+    };
+    let mut parts: Vec<String> = vec!["Code Mode catalog updated.".to_string()];
+    parts.extend(section(
+        "Added or updated tools (replaces any earlier signature):",
+        &listed("tool"),
+        "\n",
+        "",
+    ));
+    parts.extend(section(
+        "Added or updated namespaces (replaces any earlier entry):",
+        &listed("namespace"),
+        "\n",
+        "",
+    ));
+    if let Some(heading) = heading
+        && !others.is_empty()
+    {
+        let mut lines: Vec<String> = vec![heading.text().to_string()];
+        lines.extend(
+            others
+                .iter()
+                .filter(|block| matches!(block, Block::Unlisted { .. }))
+                .map(|block| block.text().to_string()),
         );
-        let rest = added.len() - shown.len();
-        let mut lines =
-            vec!["New tools are available in addition to those previously listed:".to_string()];
-        lines.extend(shown.into_iter().map(|entry| entry.line));
-        if rest > 0 {
-            lines.push(format!("  - {rest} more; search for them"));
-        }
+        lines.extend(
+            others
+                .iter()
+                .filter(|block| matches!(block, Block::More { .. }))
+                .map(|block| block.text().to_string()),
+        );
         parts.push(lines.join("\n"));
     }
-    if complete(previous) && !complete(current) {
-        parts.push(format!("{SEARCH_NOTE}{}", catalog::SEARCH_SIGNATURE));
+    if heading.is_some() && kept.iter().any(|block| matches!(block, Block::More { .. })) {
+        parts.push("Every other tool is listed now.".to_string());
     }
-    if !changed.is_empty() {
-        let mut lines =
-            vec!["Changed tool listings supersede the previously listed ones:".to_string()];
-        lines.extend(changed.into_iter().map(|entry| entry.line));
-        parts.push(lines.join("\n"));
+    if heading.is_none()
+        && kept
+            .iter()
+            .any(|block| matches!(block, Block::Other { .. }))
+    {
+        parts.push("No other tools are listed now.".to_string());
     }
-    if !removed.is_empty() {
-        parts.push(format!(
-            "The following tools are no longer available and must not be called: {}.",
-            removed
-                .iter()
-                .map(|path| super::schema::tool_expression(path))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
-    }
-    if !removed_namespaces.is_empty() {
-        parts.push(format!(
-            "The following tool namespaces are no longer available and must not be used: {}.",
-            removed_namespaces
-                .iter()
-                .map(|namespace| format!("`{}`", namespace.name))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
-    }
+    parts.extend(section(
+        "No longer listed (search before calling; the tool may be gone):",
+        &unlisted,
+        " ",
+        ".",
+    ));
+    parts.extend(section(
+        "Signatures removed (search before calling; the tool may be gone):",
+        &names("tool"),
+        " ",
+        ".",
+    ));
+    parts.extend(section(
+        "Namespaces no longer available (do not call):",
+        &outer
+            .iter()
+            .map(|name| format!("`{name}`"))
+            .collect::<Vec<_>>()
+            .join(", "),
+        " ",
+        ".",
+    ));
+    parts.extend(section(
+        "Namespace entries removed (search before calling):",
+        &unlisted_entries
+            .iter()
+            .map(|name| format!("`{name}`"))
+            .collect::<Vec<_>>()
+            .join(", "),
+        " ",
+        ".",
+    ));
     if parts.len() == 1 {
         return None;
     }
-    let delta = parts.join("\n\n");
-    if js_len(&delta) < js_len(&replacement) {
-        Some(delta)
+    let text = parts.join("\n\n");
+    if text.encode_utf16().count() < replacement.encode_utf16().count() {
+        Some(text)
     } else {
         Some(replacement)
     }
@@ -272,220 +295,68 @@ pub fn update(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codemode::catalog::{Block, Catalog};
 
-    fn ns(name: &str, tools: &[&str]) -> NamespaceSummary {
-        NamespaceSummary {
-            name: name.to_string(),
-            description: None,
-            tools: tools.iter().map(|tool| tool.to_string()).collect(),
-            entries: tools
-                .iter()
-                .map(|tool| Listing {
-                    path: tool.to_string(),
-                    line: format!("  - tools.{tool}(): Promise<string | null>"),
-                })
-                .collect(),
-        }
-    }
-
-    fn summary(namespaces: Vec<NamespaceSummary>) -> Summary {
-        Summary {
-            total: namespaces
-                .iter()
-                .map(|namespace| namespace.tools.len())
-                .sum(),
-            namespaces,
+    fn catalog(blocks: Vec<Block>) -> Catalog {
+        Catalog {
+            header: catalog::header().to_string(),
+            blocks,
         }
     }
 
     #[test]
-    fn added_changed_and_removed_follow_opencode() {
-        let previous = summary(vec![ns("github", &["github.get", "github.old"])]);
-        let current = summary(vec![ns("github", &["github.get", "github.new"])]);
-        let lookup = HashMap::from([
-            (
-                "github.get".to_string(),
-                Listing {
-                    path: "github.get".to_string(),
-                    line: "  - tools.github.get({ id: number }): Promise<string | null>"
-                        .to_string(),
-                },
-            ),
-            (
-                "github.new".to_string(),
-                Listing {
-                    path: "github.new".to_string(),
-                    line: "  - tools.github.new(): Promise<string | null>".to_string(),
-                },
-            ),
+    fn empty_catalog_renders_notice() {
+        assert_eq!(render(&catalog(Vec::new())), EMPTY);
+    }
+
+    #[test]
+    fn updated_tools_namespaces_and_removed_entries() {
+        let previous = catalog(vec![
+            Block::Tool {
+                path: vec!["read".to_string()],
+                text: "- tools.read(): Promise<string>".to_string(),
+            },
+            Block::Namespace {
+                path: vec!["github".to_string()],
+                text: "- github".to_string(),
+            },
+            Block::Tool {
+                path: vec!["github".to_string(), "get".to_string()],
+                text: "  - tools.github.get(): Promise<string>".to_string(),
+            },
         ]);
-        let text = update(&previous, &current, &lookup).expect("update");
+        let current = catalog(vec![
+            Block::Tool {
+                path: vec!["read".to_string()],
+                text: "- tools.read(): Promise<string>".to_string(),
+            },
+            Block::Namespace {
+                path: vec!["github".to_string()],
+                text: "- github".to_string(),
+            },
+            Block::Tool {
+                path: vec!["github".to_string(), "new".to_string()],
+                text: "  - tools.github.new(): Promise<string>".to_string(),
+            },
+        ]);
+        let text = update(&previous, &current).expect("update");
         assert!(
-            text.contains("New tools are available in addition to"),
+            text.contains(
+                "Added or updated tools (replaces any earlier signature):\n- tools.github.new"
+            ),
             "{text}"
         );
-        assert!(text.contains("tools.github.new"), "{text}");
-        assert!(text.contains("Changed tool listings supersede"), "{text}");
-        assert!(text.contains("no longer available"), "{text}");
-        assert!(text.contains("tools.github.old"), "{text}");
-    }
-
-    #[test]
-    fn update_matches_opencode_source() {
-        let fixture: serde_json::Value =
-            serde_json::from_str(include_str!("testdata/opencode_instructions.json")).unwrap();
-        let line = |path: &str| format!("  - tools.{path}(): Promise<string | null>");
-        let github = |entries: &[&str]| NamespaceSummary {
-            name: "github".to_string(),
-            description: None,
-            tools: vec!["github.get".to_string(), "github.new".to_string()],
-            entries: entries
-                .iter()
-                .map(|path| Listing {
-                    path: path.to_string(),
-                    line: line(path),
-                })
-                .collect(),
-        };
-        let read = || NamespaceSummary {
-            name: "read".to_string(),
-            description: None,
-            tools: vec!["read".to_string()],
-            entries: vec![Listing {
-                path: "read".to_string(),
-                line: line("read"),
-            }],
-        };
-        let previous = summary(vec![
-            NamespaceSummary {
-                name: "github".to_string(),
-                description: None,
-                tools: vec!["github.get".to_string(), "github.old".to_string()],
-                entries: vec![
-                    Listing {
-                        path: "github.get".to_string(),
-                        line: line("github.get"),
-                    },
-                    Listing {
-                        path: "github.old".to_string(),
-                        line: line("github.old"),
-                    },
-                ],
-            },
-            read(),
-        ]);
-        let current = summary(vec![github(&["github.get", "github.new"]), read()]);
-        let partial = summary(vec![github(&["github.get"]), read()]);
-        let namespace_removed = summary(vec![read()]);
-        let lookup = HashMap::from([
-            (
-                "github.get".to_string(),
-                Listing {
-                    path: "github.get".to_string(),
-                    line: "  - tools.github.get({ id: number }): Promise<string | null>"
-                        .to_string(),
-                },
-            ),
-            (
-                "github.new".to_string(),
-                Listing {
-                    path: "github.new".to_string(),
-                    line: line("github.new"),
-                },
-            ),
-            (
-                "read".to_string(),
-                Listing {
-                    path: "read".to_string(),
-                    line: line("read"),
-                },
-            ),
-        ]);
-        assert_eq!(
-            update(&previous, &current, &lookup).as_deref(),
-            fixture["added_removed_changed"].as_str()
-        );
-        assert_eq!(
-            update(&current, &partial, &lookup).as_deref(),
-            fixture["partial"].as_str()
-        );
-        assert_eq!(
-            update(&previous, &namespace_removed, &lookup).as_deref(),
-            fixture["namespace_removed"].as_str()
-        );
-        assert_eq!(
-            update(&previous, &previous, &lookup).as_deref(),
-            fixture["unchanged"].as_str()
+        assert!(
+            text.contains("Signatures removed (search before calling; the tool may be gone): tools.github.get."),
+            "{text}"
         );
     }
 
     #[test]
-    fn restated_namespace_is_shown_in_full_not_budget_split() {
-        // Upstream `update`: restated (added/changed) namespaces always show
-        // every entry; only tools added to existing namespaces share the
-        // fixed UPDATE_BUDGET. A namespace whose description changed is
-        // restated as if new.
-        let tools: Vec<String> = (0..30).map(|index| format!("big.t{index}")).collect();
-        let listing = |path: &str| Listing {
-            path: path.to_string(),
-            line: format!(
-                "  - tools.{path}({{}}): Promise<string | null> {}",
-                "y".repeat(160)
-            ),
-        };
-        let previous = summary(vec![NamespaceSummary {
-            name: "big".to_string(),
-            description: Some("Old description.".to_string()),
-            tools: tools.clone(),
-            entries: tools.iter().map(|path| listing(path)).collect(),
+    fn unchanged_catalog_has_no_update() {
+        let one = catalog(vec![Block::Other {
+            text: "Other tools".to_string(),
         }]);
-        let current = summary(vec![NamespaceSummary {
-            name: "big".to_string(),
-            description: Some("New description.".to_string()),
-            tools: tools.clone(),
-            entries: tools.iter().map(|path| listing(path)).collect(),
-        }]);
-        let lookup: HashMap<String, Listing> = tools
-            .iter()
-            .map(|path| (path.clone(), listing(path)))
-            .collect();
-        let text = update(&previous, &current, &lookup).expect("restated update");
-        for path in &tools {
-            assert!(text.contains(&format!("tools.{path}")), "{path} missing");
-        }
-    }
-
-    #[test]
-    fn newly_shown_existing_tool_appears_in_changed() {
-        // Upstream `update` second `changed` clause: a tool that existed
-        // before but was not shown (e.g. newly pinned) is listed as changed
-        // with its current listing.
-        let previous = summary(vec![NamespaceSummary {
-            name: "github".to_string(),
-            description: None,
-            tools: vec!["github.get".to_string()],
-            entries: vec![],
-        }]);
-        let shown = Listing {
-            path: "github.get".to_string(),
-            line: "  - tools.github.get(): Promise<string | null>".to_string(),
-        };
-        let current = summary(vec![NamespaceSummary {
-            name: "github".to_string(),
-            description: None,
-            tools: vec!["github.get".to_string()],
-            entries: vec![shown.clone()],
-        }]);
-        let lookup = HashMap::from([("github.get".to_string(), shown.clone())]);
-        let text = update(&previous, &current, &lookup).expect("newly shown update");
-        assert!(text.contains("Changed tool listings supersede"), "{text}");
-        assert!(text.contains("tools.github.get()"), "{text}");
-    }
-
-    #[test]
-    fn unchanged_catalog_has_no_delta() {
-        let summary = summary(vec![ns("read", &["read"])]);
-        let lookup = HashMap::new();
-        assert_eq!(update(&summary, &summary, &lookup), None);
+        assert_eq!(update(&one, &one.clone()), None);
     }
 }

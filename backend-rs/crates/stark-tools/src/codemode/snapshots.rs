@@ -2,7 +2,7 @@
 //! `packages/core/src/codemode/snapshot-file.ts` (MIT, OpenCode authors).
 //!
 //! File layout: magic + version byte + u32-LE header length + header JSON +
-//! program state bytes. The header records the worker build fingerprint,
+//! program state bytes. The header records the run-state format version,
 //! run/session ids, and the display state (rows/files) the resumed run
 //! restores. A damaged or foreign file reads as missing (and is deleted).
 
@@ -17,6 +17,9 @@ pub const MAGIC: &str = "OPENCODE_CODEMODE_SNAPSHOT";
 pub const VERSION: u8 = 1;
 /// The most a snapshot file may hold, header included.
 pub const MAX_BYTES: usize = 64 * 1024 * 1024;
+/// Upstream `RUN_STATE_FORMAT` in packages/core/src/codemode/tool.ts: saved
+/// state is checked against this format, not the OpenCode build version.
+pub const RUN_STATE_FORMAT: &str = "run-state/1";
 
 const VERSION_OFFSET: usize = MAGIC.len();
 const LENGTH_OFFSET: usize = VERSION_OFFSET + 1;
@@ -27,6 +30,8 @@ const EXTENSION: &str = ".snapshot";
 /// `CodeModeSnapshots.Header`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Header {
+    /// The run state format (`RUN_STATE_FORMAT`); older builds saved their
+    /// OpenCode version here instead.
     pub fingerprint: String,
     #[serde(rename = "runID")]
     pub run_id: String,
@@ -34,6 +39,9 @@ pub struct Header {
     pub session_id: String,
     /// Opaque run display state: step rows, diff files, call sequence.
     pub state: Value,
+    /// Whether `bytes` holds a suspended REPL session snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repl: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -63,10 +71,12 @@ fn safe_run_id(run_id: &str) -> bool {
         && !run_id.contains('\0')
 }
 
-/// Upstream `CodeModeTool.lost`: a wait whose saved state is gone or from
-/// another build fails with this message.
+/// Upstream `CodeModeTool.lost`: a wait whose saved state is gone or cannot
+/// be resumed by this build fails with this message.
 pub fn lost_text(run_id: &str) -> String {
-    format!("Script {run_id} was lost: its saved state is gone or from another OpenCode build.")
+    format!(
+        "Script {run_id} was lost: its saved state is gone or can't be resumed by this OpenCode build."
+    )
 }
 
 pub fn write(harness_root: &Path, header: &Header, bytes: &[u8]) -> Result<(), String> {
@@ -224,10 +234,11 @@ mod tests {
 
     fn header(run_id: &str) -> Header {
         Header {
-            fingerprint: "fp".to_string(),
+            fingerprint: RUN_STATE_FORMAT.to_string(),
             run_id: run_id.to_string(),
             session_id: "chat-1".to_string(),
             state: json!({"toolCalls": []}),
+            repl: None,
         }
     }
 

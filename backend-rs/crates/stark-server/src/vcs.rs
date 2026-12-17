@@ -17,7 +17,7 @@ use std::time::Instant;
 
 const MAX_TOTAL_PATCH_BYTES: usize = 10_000_000;
 const MAX_PATCH_BYTES: usize = 10_000_000;
-const FULL_CONTEXT: usize = 2_147_483_647;
+const FULL_CONTEXT: usize = 1_000_000;
 
 pub(crate) const GIT_CFG: &[&str] = &[
     "--no-optional-locks",

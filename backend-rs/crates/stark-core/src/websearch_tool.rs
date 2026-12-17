@@ -106,11 +106,15 @@ fn search_failure(query: &str, error: &stark_store::websearch::WebSearchError) -
     let message = if error.tool_error {
         format!("Web search failed: {}", error.message)
     } else {
-        match error.status {
-            Some(429) => "Web search rate limited (HTTP 429)".to_string(),
-            Some(401) => "Web search authentication failed (HTTP 401)".to_string(),
-            Some(status) => format!("Web search request failed (HTTP {status})"),
-            None => fallback.clone(),
+        match (error.status, error.provider_id.as_deref()) {
+            (Some(402), Some("opencode")) => {
+                "OpenCode Web Search requires payment (HTTP 402). Check workspace credits in Console → Settings → Billing or choose another websearch.provider."
+                    .to_string()
+            }
+            (Some(429), _) => "Web search rate limited (HTTP 429)".to_string(),
+            (Some(401), _) => "Web search authentication failed (HTTP 401)".to_string(),
+            (Some(status), _) => format!("Web search request failed (HTTP {status})"),
+            (None, _) => fallback.clone(),
         }
     };
     let mut outcome = ToolOutcome::err(message);

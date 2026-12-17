@@ -378,10 +378,26 @@ Mirrors upstream `codemode/*` (tool/catalog/instructions/job/fetch/bun):
   dispatch (documented divergence in `stark-tools/src/todo.rs`).
   The invented `update_plan`/PlanStore are deleted.
 - The catalog rides instruction state as the `core/codemode` source
-  (summary JSON; inline budget 0 — pinned listings only, the rest via
-  `search()`), with `core/codemode-agents` second when agent globals are
-  available. Updates follow upstream `update()` (restated namespaces
-  full, one shared budget for additions, newly-shown tools as changed).
+  (upstream block catalog JSON `{header, blocks}`), with
+  `core/codemode-agents` second when agent globals are available.
+  `CodeModeCatalog.build`: pinned top-level tools are listed with
+  signatures by name first; unpinned top-level tools follow under
+  `Other tools` (up to the 2,000-token budget in registration order,
+  shown sorted by name, `More tools aren't listed here...` without a
+  count when clipped); namespaces are listed recursively — a top-level
+  or described namespace gets a ` - name // description` line with a
+  `(more: search)` suffix when its folded tools mix pinned and
+  unpinned, undocumented nested namespaces fold into the parent, pinned
+  namespace tools list with their full path (indented), and unpinned
+  namespace tools are search-only. `CodeModeInstructions.render` joins
+  the header, `## Tools` (standalone blocks), and `## Namespaces`; an
+  empty catalog renders the "No Code Mode tools..." notice. `update`
+  diffs blocks by key (`tool:<path>`, `namespace:<path>`, `other`,
+  `more`), restating changed tools/namespaces, carrying other-tool
+  headings, naming removed signatures/namespaces/entries, and falling
+  back to a full replacement when a side is empty, the header changed,
+  or the delta is not shorter. Legacy summary catalog values decode
+  through upstream `fromLegacy`.
 - `execute` runs a confined program in the Bun sidecar against the real
   `@opencode/codemode` runtime. Input blocks
   (`// @input: name <<'TAG'`) are lifted to `inputs.<name>` before the
@@ -509,12 +525,22 @@ usage) and usage records to the rollout tagged
 `source:"generate"` (upstream's internal
 `session.usage.recorded` bus event feeds stats; Stark records
 the durable usage directly, folded into totals only, never
-attached to a preceding assistant's figures). Missing sessions
-get the tagged `SessionNotFoundError` 404; provider/model
+attached to a preceding assistant's figures). The payload also
+accepts `files` and `skills` (upstream `SessionPrompt.materialize`
+with `stage:false`): materialized file/skill texts precede the
+prompt in the transient user content, media files ride as image
+parts, non-inlineable attachments (anything but text/plain,
+directories, png/jpeg/gif/webp, PDF, audio, video) fail 400
+`InvalidRequestError` field `files` with
+`Cannot include <name> in a one-shot answer (<mime>).`, missing
+skills fail 400 field `skills` with `Skill not found: <id>`, and
+malformed payload types fail tagged `InvalidRequestError`. Missing
+sessions get the tagged `SessionNotFoundError` 404; provider/model
 failures map to the tagged `ServiceUnavailableError` 503
 (`session generation`). Divergences: fixed temperature 0.0, no
 tools are offered (upstream offers session tools; text result
-ignores tool calls either way), and system assembly uses agent
+ignores tool calls either way), skill load errors are not split
+into the 502 `SkillLoadError` shape, and system assembly uses agent
 preview composition rather than stored instruction state.
 `GET /api/experimental/session/{id}/log` (upstream
 `session.log`) streams durable values after an exclusive
@@ -796,7 +822,7 @@ Canonical alias/debug routes: `GET /api/location` (+ `POST
 `GET /api/config` (bare document entries), `PATCH
 /api/experimental/config` (shell/agents/experimental patch into the
 global document + reload), `GET /api/config/shell`, `GET
-/api/experimental/flag` (resolved registry map), `GET /api/command`
+/api/experimental/flag` (`ConfigFlag.ui` flags only: full_codemode, mcp_apps, env_secrets, sidebar_multi_select, no_project), `GET /api/command`
 (builtins + templates + MCP prompts), `GET /api/skill` +
 `GET /api/experimental/skill/{id}/file/*` (confined reads),
 `GET /api/info` (bare ServerInfo; `persistentPty: true`),
@@ -938,8 +964,8 @@ failure. Protocol negotiation (`2026-07-28` probing) and pooled
 connections are stored config only — rmcp negotiates its default
 revision set (documented divergence).
 
-MCP skills (`mcp_skills` flag): with the flag on, the client
-declares the `io.modelcontextprotocol/skills` extension; listed
+MCP skills (always on, upstream removed the `mcp_skills` flag):
+the client declares the `io.modelcontextprotocol/skills` extension; listed
 skills parse into served entries (safe relative files, required
 `SKILL.md`, upstream version hash; `dynamic` sets rejected) and
 register as virtual `<server>:<name>` skills in the catalog,
@@ -1191,7 +1217,10 @@ event triggers refused over HTTP), list/get,`PATCH` update
 The `schedule` tool keeps Stark's name with extended actions
 (create legacy `at`+`recurrence` or upstream `trigger`+`do`,
 get/update/pause/resume/run/delete) and `/automation` slash
-command dispatches the upstream template. Runner semantics:
+command dispatches the upstream template; list rows append
+`created by <sessionID>`, and an update whose trigger is unchanged
+skips re-authorization (keeps the stored event watch position).
+Runner semantics:
 phase-kept `every` (missed slots skipped), cron fall-back dedup,
 expiry settles `expired`, ≥60s late marks `late`, identical
 pending prompt coalesces to `skipped`, failed prompt retries in
@@ -1199,9 +1228,19 @@ pending prompt coalesces to `skipped`, failed prompt retries in
 receive `{state, now, runs, args}` input and may persist state /
 stop (`done`) / hand off one `send` (steer creator or spawn a
 subagent child `ses_aut_<id>_<run>`); settlement is
-run-count-guarded so mid-run updates win. Divergences: no
+run-count-guarded so mid-run updates win. Wakes are synthetic
+steering notices (`kind: "synthetic"`, `delivery: "steer"`) with a
+`Automation "<name>"` description (event wakes append
+` · server/event: summary`) and metadata
+`{source:"automation", automation:{id,name,run,dueAt?,late?,trigger}}`;
+event prompts render the untrusted event data inside a fenced
+`json` block with backticks and U+0085/U+2028/U+2029 escaped,
+and automation synthetic entries count as task input in the
+compaction recent-verbatim window. Divergences: no
 creation-time AST tool authorization for code actions (runtime
-catalog ACL enforces scope), no leader election (single process).
+catalog ACL enforces scope), no leader election (single process),
+and the schedule tool keeps the `automation_*` namespace under its
+single `schedule` name.
 
 Event-triggered automations: created/updated only from the
 `schedule` tool in a local session (REST refuses with upstream's
@@ -1229,12 +1268,14 @@ assert rides the creating tool call's approval surface instead of
 re-asserting per delivery, and the agent re-check compares the
 recorded agent key with the session's when the chat carries one.
 
-MCP Events (SEP-3415, beta; opt-in `mcp_events` flag): the client
-declares `io.modelcontextprotocol/events` only under the flag and
-only follows servers that declare the extension. `events/list`
-(paginated, malformed/uncompilable schemas skipped with warnings)
-backs the `list_mcp_events` tool (upstream shape: push types only
-as `{server,event,description?,args,data}`); `events/stream`
+MCP Events (SEP-3415, beta; always on, upstream removed the
+`mcp_events` flag): the client declares
+`io.modelcontextprotocol/events` and only follows servers that
+declare the extension. `events/list` (paginated,
+malformed/uncompilable schemas skipped with warnings) backs the
+`opencode.list_mcp_events` tool in the frozen contract (upstream
+shape: push types only as `{server,event,description?,args,data}`,
+idempotent in Code Mode); `events/stream`
 sends name/arguments/cursor(+`maxAgeMs` on resume, default 1h
 replay cap) as an rmcp custom request and routes
 `notifications/events/*` back by `_meta` subscription id
@@ -1309,10 +1350,54 @@ optionals, numeric speed > 0; providers without a `base_url` fail
 typed unavailable and `timestamps:true` is rejected); decisions
 over chat completions with probability validation.
 Tools: `generate_image` (foreground — divergence from upstream's
-background job + synthetic notice), `classify` (decision model
-with chat fallback), `generate_video` (registered only when a
-video-typed model exists; no Stark video provider kind yet, so
-routes resolve-then-fail typed and the tool is filtered out).
+background job + synthetic notice; accepts up to 16 input images,
+optional `aspect` validated against the upstream `width:height`
+pattern and `resolution` size tier, forwarded as the provider size),
+`classify` (decision model with chat fallback), `generate_video`
+(registered only when a video-typed model exists; no Stark video
+provider kind yet, so routes resolve-then-fail typed and the tool is
+filtered out; upstream Meta Muse Video 2 / xAI video providers are
+not ported). `POST /api/experimental/generate/transcription` accepts
+`timestamps: "segment"|"word"`: whisper*/jeff-asr models return both
+segments/words (diarize models segments only; other models fail
+tagged `UnsupportedModelError` capability `media.timestamps`), the
+multipart request uses `response_format=verbose_json` plus
+`timestamp_granularities[]`, and the result includes `segments` and
+`words` arrays of `{text,startSeconds,endSeconds}` only when asked.
+Perplexity is registered as a second websearch provider
+(integration `perplexity`, `PERPLEXITY_API_KEY` or key credential,
+listed only while a non-empty key exists, POST
+`https://api.perplexity.ai/search` max_results 8) and hosted
+OpenCode Console HTTP 402 returns the upstream payment-required
+message.
+
+## Session assets
+
+`GET /api/experimental/session/{id}/asset` (behind `session_asset`;
+503 `ServiceUnavailableError` service `session_asset` while off,
+404 tagged `SessionNotFoundError`) lists the images, videos, audio
+files and documents a session shows: query `type` (repeatable
+image/video/audio/document), `order` asc|desc, `counts`, `source`
+user/tool/generated/reply/written, `messageID`, `distinct`, positive
+`limit` (default 100, no upper bound), `cursor` `seq.position`; the
+response is `{data, cursor:{next?}, counts?}` with counts over the
+post-distinct set before the type filter. `Info` carries `id`
+(`<messageID>:file:<i>` / `:attachment:<i>` / `:tool:<callID>:<i>` /
+`:read:<callID>` / `:generated:<i>` / `:text:<part>:<i>` /
+`:written:<callID>`), `sessionID`, `messageID`, `callID?`, `source`,
+`type`, `mime`, `name?`, `key`, `blobID?`, `path?`, `environmentID?`,
+`bytes?`, `text?`, `time{created,updated}`. Extraction covers user
+files and metadata attachments, generated-save notices (synthetic and
+generate tool outputs), completed `read` documents, `write` outputs,
+and media paths named in finished reply text (backtick/quote/link/
+word mentions with `file://`, `~/` and relative resolution, fenced
+code skipped). DIVERGES FROM vendor/opencode
+(packages/core/src/session/asset.ts): the index is rebuilt per
+request from canonical rollout messages rather than a `session_asset`
+table, so there are no durable `session.asset.*` events,
+`time.updated` equals `time.created`, `size{durationMs}` media
+metadata is omitted, `blobID` is Stark's content hash, and staged
+reverts hide rows at/after the boundary without event invalidation.
 
 ## Machines
 
@@ -1496,14 +1581,45 @@ skipped when the agent defines its own system text, which now
 actually replaces the base prompt), verbosity (`text_verbosity=low`
 for supported OpenAI/Azure/gateway models → chat-completions
 `verbosity` field; model/variant settings win), identity
-(`# Your Model` part after the base), goal (`/goal` command via the
-session command route: set/pause/resume/clear with the upstream
-texts, state in `plugin_kv` under `session:<id>`, context reminder
-splice after the first message, idle judge loop with stall/cap/
-overflow handling at the follow-up drain point, pause on user stop
-and on process restart; state also readable via the `opencode.goal`
-RPC `get` — every write publishes `rpc.opencode.goal.changed`
-`{sessionID, goal}` on the session's event stream), warming (decision port; per-session
+(`# Your Model` part after the base), goal (v2.6 rewrite: `/goal`
+command via the session command route — unquoted
+`set | pause | resume | clear`, ≤4,000-char objective, monotonic
+`updatedAt` revision on pause/resume/continue/settle, kickoff
+synthetic `Goal: …` with description unless prompt attachments
+present, in which case the kickoff is admitted as a prompt row with
+metadata `{source:"goal", goalID}`; root fallback title replacement
+only (`New Chat`/`New session`/timestamped fallback titles);
+state in `plugin_kv` under `session:<id>`; startup sweep pauses
+active goals from an earlier boot and drops deleted sessions'
+goals; state readable via the `opencode.goal` RPC `get` — every write
+publishes `rpc.opencode.goal.changed` `{sessionID, goal}` on the
+session's event stream; `experimental.step` hook records one durable
+hidden synthetic reminder (`metadata:{source:"goal",goalID,reminder:true}`,
+no description) after a compaction that left the round without the
+objective block — detection is the latest assistant/completed
+compaction being a compaction, visibility is checked against
+replayed context, and it respects pending goal inbox items, boot and
+revision; the reminder stays in history so steps, reviews,
+continuations and generate calls share the same prefix; `experimental.idle`
+judge scans stored rollout messages back to the latest goal
+marker, collects that round's user messages (2,000-char shared
+excerpt budget, oldest first), counts assistant tool calls and
+completed compactions as progress, passes the session's own running
+shell jobs as `background` (offering `wait` only then) and offers
+`paused` only when the round has user messages (with the pause rule
+text); one retry on unusable/unoffered verdicts, context overflow
+compacts once per goal revision then pauses `The goal reviewer's
+request is too large for the model`; a pending inbox row admitted
+while judging drops the verdict; continued rounds increment rounds
+and stalls (3 consecutive same-normalized-reason or no-progress
+rounds pause `Not making progress: …`), 50-round cap pauses, and
+errors pause `The goal stopped after an error`; pauses on user
+stop/failure/restart; `session.inbox.cancelled` and
+`session.revert.committed` reconcile/drop goals whose kickoff marker
+is gone when nothing is pending; `session.deleted` removes state;
+the 30-minute wait-limit timer arms on execution success (and
+`touch` on step started/ended restarts a watched ancestor of the
+acting session)), warming (decision port; per-session
 keep-alive loops restarted on each request), home-memory
 (flag-gated reference source + workspace dirs; hourly tick runs
 daily maintenance: root conversations since the watermark are
@@ -1527,49 +1643,65 @@ and read/list `agent`, `model`, `provider`,
 still throw "not available"; the goal
 judge's background list is this session's running
 shells (offering `wait` only while one runs) and idle returns
-early while the session's own subagent is running (image/video/
-codemode background kinds have no Stark idle-event equivalent);
-the 30-minute wait-limit timer arms on execution success and on a
-`wait` verdict, is removed on execution start/delete, is re-armed
-by descendant step activity (`touch`), and settles only the goal
-captured at arm time; warming pings are
+early while the session's own subagent/image/video/codemode job is
+running (job registry + own-child fallback); the 30-minute
+wait-limit timer arms on execution success, is removed on execution
+start/delete, is re-armed by descendant step activity (`touch`), and
+settles only the goal revision captured at arm time; warming pings are
 single-message (no session context) and the cache-miss stop is
 skipped (Stark usage has cache reads but no cache-write count).
 
-## Cross-session and worktree tools
+## Cross-session, wait/cancel and worktree tools
 
 Model tools `opencode.session.create` and `opencode.session.prompt`
-port upstream `tool/plugin/cross-session.ts` and are exposed only
-while the `session_tools` flag is on (Stark is always a local
-environment). Create resolves its optional `directory` against the
-calling session's directory (existing directories only; `~`
-supported), resolves a runnable agent through workspace routing
-when omitted (missing or hidden targets are refused with `Agent
-<name> can't run a session.`; an omitted name renders as `default`
-in that message),
-validates `providerID/modelID[#variant]` with upstream
-`Model.resolveRef` reasons (non-chat kinds refused), copies the
-caller's permissions, creates an independent session, and
-optionally delivers the initial prompt. Prompt refuses subagent
-targets (`Session X is a subagent. Send it follow-ups with the
-subagent tool instead.`), admits through the durable inbox with
-metadata `{sessionOrigin:{sessionID:<caller>}}`, and maps `queue`
-to queued delivery or steer by default (the row is admitted durably
-first; with a live run it attaches as follow-up/steer, otherwise a
-run starts from the row immediately and it stays queued only when
-admission/claim is refused). Both refuse callers at the configured
-`experimental.subagent_depth` limit (default 2) with `Subagent
-depth limit reached (N), so this session can't reach other
-sessions. Put the result in your final response instead.` Messages
-carrying `sessionOrigin` metadata get the user notice
-`[From session <id> — respond normally here, do not reply back
-unless asked]` prepended while `session_tools` is enabled whenever
-LLM history is assembled (context, compaction, generate and live
-steer/follow-up paths); the notice survives reloads via persisted
-message metadata. Divergences:
+port upstream `tool/plugin/cross-session.ts` and are exposed
+unconditionally to local sessions (upstream removed the
+`session_tools` flag; Stark is always a local environment). Create
+resolves its optional `directory` against the calling session's
+directory (existing directories only; `~` supported), resolves a
+runnable agent through workspace routing when omitted (missing or
+hidden targets are refused with `Agent <name> can't run a session.`;
+an omitted name renders as `default` in that message), validates
+`providerID/modelID[#variant]` with upstream `Model.resolveRef`
+reasons (non-chat kinds refused), copies the caller's permissions,
+creates an independent session, and optionally delivers the initial
+prompt. Prompt admits through the durable inbox with metadata
+`{sessionOrigin:{sessionID:<caller>}}` and maps `queue` to queued
+delivery or steer by default; it no longer refuses subagent or
+ancestor targets (upstream removed both refusals). Both refuse
+callers at the configured `experimental.subagent_depth` limit
+(default 2) with `Subagent depth limit reached (N), so this session
+can't reach other sessions. Put the result in your final response
+instead.` Messages carrying `sessionOrigin` metadata get the user
+notice `[From session <id> — respond normally here, do not reply
+back unless asked]` prepended whenever LLM history is assembled
+(context, compaction, generate and live steer/follow-up paths); the
+notice survives reloads via persisted message metadata.
+
+`opencode.session.interrupt` `{sessionID}` interrupts a session
+through the server stop tree (`stop_tree`: jobs, inbox, runs and
+descendants to quiescence) and refuses the caller or an ancestor
+(`A session can't interrupt itself or a session above it`).
+`cancel` `{ids}` (registered while `full_codemode` is enabled) and
+`wait` `{}` (registered only when `full_codemode && codemode_wait &&
+!subagent_join`) port upstream `tool/plugin/{cancel,wait}.ts`:
+cancel stops caller-owned running shell/codemode jobs or child
+subagent sessions and returns upstream `{Cancelled|had already
+finished|No running background work}` lines; wait polls running jobs
+for up to 4.5 minutes (`STARK_WAIT_MAX_MS` test hook), claims
+queued background-result notices inline, wakes early on steering
+user/automation inbox items, and renders the upstream job text.
+`write` was restored to the frozen contract (63→67 tools with
+interrupt/cancel/wait/list_mcp_events): `{path,content}` creates
+missing parent directories, preserves an existing UTF-8 BOM, runs
+the first matching formatter, gates `edit`, and answers
+`Created/Wrote file successfully: <resource>` with a `files` diff in
+metadata. Divergences:
 upstream's agent `mode: "subagent"` category has no Stark
 equivalent (hidden agents are refused instead); agent/model/session/
-prompt work runs through a server-installed host hook.
+prompt work runs through a server-installed host hook; wait's
+inline-result claiming only recognises notices that carry a
+job/shell/child id in inbox metadata.
 
 `opencode.worktree_create` `{name}`, `opencode.worktree_list` `{}`
 and `opencode.worktree_remove` `{directory, force?}` port upstream
@@ -2006,7 +2138,41 @@ compares port-stripped hosts; non-upgrade requests get Axum's
 close. The divergent REST write/output routes remain for
 existing Stark clients.
 
-## Upstream sync notes (f3fc5c1)
+## Upstream sync notes (1b0a3af3)
+
+The vendor pin moved from `f3fc5c1` to dev `1b0a3af3` (v2.6.0/v2.6.1
+Rune release window). Backend-relevant changes ported: flag registry
+resync (upstream 29 keys; `session_tools`/`mcp_skills`/`mcp_events`
+removed and their features now unconditional, `codemode_wait`,
+`subagent_join`, `idle_compaction`, `identity_status`, `session_asset`,
+`no_project` added; `/api/experimental/flag` now reports only
+`ConfigFlag.ui`); `session.generate` files/skills; transcription
+segment/word timings; `generate_image` 16 refs + aspect/resolution;
+`location.scratch` + `no_project`; session asset endpoint; revert
+metadata-only stage omits the snapshot and VCS full context clamps to
+1,000,000; session stats empty project filter; warming auto-skip when
+the full cache TTL covers the window; automation synthetic steer
+notices/event prompt fencing/creator-session view/unchanged-trigger
+reauth skip; Perplexity websearch provider + hosted 402 text;
+structured MCP error prefers `structuredContent` in Code Mode and
+resource reads retry transient failures (250ms/1s); Code Mode durable
+state uses `RUN_STATE_FORMAT = "run-state/1"` and the new execute
+contract text; MCP skills/events unconditional; question guidance;
+Console remote config allow-list extended (model/default_agent/
+compaction/tool_output/media/warming/agents with per-rule permission
+filtering and allow-rule removal). Tool contract grew to 67 tools
+(write, cancel, wait, opencode.session.interrupt,
+opencode.list_mcp_events; read-only spec filtering now uses the
+inventory guard). Remaining upstream changes are the documented
+service dispositions below (provider plugins/gateway discovery,
+Console consumers for the new config keys, idle compaction,
+subagent_join holding/joining machinery, video providers, OIDC
+identities) and the Rune UI parity work tracked in
+docs/ui-parity-ledger.md. Goal judge/reminder rewrite and the block
+Code Mode catalog/instructions port landed with the step hook and
+stored-catalog legacy decoder noted above.
+
+## Previous sync notes (f3fc5c1)
 
 The vendor pin moved from `c02cfe4` to canonical `f3fc5c1`
 (reference sync cherry-pick). Backend-relevant changes ported:
@@ -2053,7 +2219,13 @@ by a Stark-owned mechanism):
   provider client configured from `.deep_agents/config/providers.json`
   with no provider sign-in/OAuth, native protocol adapters or
   per-provider catalog discovery (`GET /api/provider` stays Stark's
-  UI payload; Copilot/Modal model catalogs are not ported).
+  UI payload; Copilot/Modal model catalogs are not ported). The new
+  gateway discovery plugin surfaces, Bifrost input limits, provider
+  TLS client certificates and identity-header auth are likewise not
+  ported; Console remote `model`/`agents`/`compaction`/`tool_output`/
+  `media` keys are sanitized into the integration document but only
+  `warming` has a Stark runtime consumer today. `identity_status`
+  (OIDC sign-in-required reporting) is unported with generic OIDC.
 - Ripgrep binary management: no bundled or downloaded ripgrep;
   content search uses the host `rg` when on PATH and otherwise an
   in-process gitignore walker + regex fallback. `glob` uses

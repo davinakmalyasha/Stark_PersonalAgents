@@ -160,6 +160,9 @@ pub enum EntryKind {
         text: String,
         description: String,
         paths: Vec<String>,
+        /// Message metadata (upstream `metadata`, e.g. `source: "automation"`
+        /// or `source: "goal"` markers).
+        metadata: Option<Value>,
     },
     Compaction(CompactionEntry),
 }
@@ -184,12 +187,9 @@ pub fn origin_from_metadata(metadata: Option<&Value>) -> Option<String> {
 }
 
 /// Prepends the upstream cross-session origin notice before a user message
-/// delivered from another session. Gated by the `session_tools` flag like
-/// upstream's `notice` hook.
+/// delivered from another session (upstream `notice` hook, always active
+/// now that the session_tools flag is gone).
 pub fn push_origin_notice(messages: &mut Vec<ChatMessage>, origin: Option<&str>) {
-    if !stark_config::flags::enabled("session_tools") {
-        return;
-    }
     let Some(origin) = origin.filter(|origin| !origin.is_empty()) else {
         return;
     };
@@ -201,6 +201,18 @@ pub fn push_origin_notice(messages: &mut Vec<ChatMessage>, origin: Option<&str>)
 impl Entry {
     pub fn is_user(&self) -> bool {
         matches!(self.kind, EntryKind::User { .. })
+    }
+
+    /// Upstream compaction `isTaskInput`: user messages plus synthetic
+    /// automation wake notices (`metadata.source === "automation"`), which
+    /// count as user input when choosing the recent verbatim window.
+    pub fn is_task_input(&self) -> bool {
+        self.is_user()
+            || matches!(
+                &self.kind,
+                EntryKind::Synthetic { metadata: Some(metadata), .. }
+                    if metadata.get("source").and_then(Value::as_str) == Some("automation")
+            )
     }
     pub fn is_system(&self) -> bool {
         matches!(self.kind, EntryKind::System { .. })
@@ -399,6 +411,7 @@ pub fn entries_from_rollout(lines: &[RolloutLine]) -> Vec<Entry> {
                                 .as_ref()
                                 .map(synthetic_instruction_paths)
                                 .unwrap_or_default(),
+                            metadata: metadata.clone(),
                         },
                     });
                 } else if let EventMsgPayload::Skill { text, .. } = payload {
@@ -605,6 +618,7 @@ pub fn entries_from_rollout(lines: &[RolloutLine]) -> Vec<Entry> {
                                                         .collect()
                                                 })
                                                 .unwrap_or_default(),
+                                            metadata: metadata.clone(),
                                             text,
                                         },
                                     });

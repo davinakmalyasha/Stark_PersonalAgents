@@ -364,6 +364,35 @@ pub struct ImagePart {
     pub note: String,
 }
 
+/// One timed transcription segment or word (upstream
+/// `TranscriptionSegment`/`Generate.TranscriptionTiming`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TranscriptionTiming {
+    pub text: String,
+    pub start_seconds: f64,
+    pub end_seconds: f64,
+}
+
+impl TranscriptionTiming {
+    pub fn json(&self) -> Value {
+        serde_json::json!({
+            "text": self.text,
+            "startSeconds": self.start_seconds,
+            "endSeconds": self.end_seconds,
+        })
+    }
+}
+
+/// Result of an OpenAI-compatible transcription request.
+#[derive(Debug, Clone, Default)]
+pub struct TranscriptionOutput {
+    pub text: String,
+    pub language: Option<String>,
+    pub duration: Option<f64>,
+    pub segments: Option<Vec<TranscriptionTiming>>,
+    pub words: Option<Vec<TranscriptionTiming>>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ChatMessage {
     pub role: String,
@@ -2029,6 +2058,7 @@ impl Provider {
 
     /// Speech-to-text over the OpenAI-compatible audio API
     /// (`/audio/transcriptions`, multipart file upload).
+    #[allow(clippy::too_many_arguments)]
     pub async fn transcribe_for(
         &self,
         model: &str,
@@ -2037,7 +2067,8 @@ impl Provider {
         mime: &str,
         language: Option<&str>,
         prompt: Option<&str>,
-    ) -> Result<(String, Option<String>, Option<f64>), ProviderError> {
+        timestamps: Option<&str>,
+    ) -> Result<TranscriptionOutput, ProviderError> {
         let part = reqwest::multipart::Part::bytes(audio.to_vec())
             .file_name(filename.to_string())
             .mime_str(mime)
@@ -2050,6 +2081,11 @@ impl Provider {
         }
         if let Some(prompt) = prompt.filter(|value| !value.is_empty()) {
             form = form.text("prompt", prompt.to_string());
+        }
+        if let Some(timestamps) = timestamps {
+            form = form
+                .text("response_format", "verbose_json")
+                .text("timestamp_granularities[]", timestamps.to_string());
         }
         let response = self
             .generate_request(&self.generate_endpoint("audio/transcriptions"))
@@ -2066,9 +2102,38 @@ impl Provider {
         let language = value
             .get("language")
             .and_then(Value::as_str)
-            .map(str::to_string);
+            .map(|language| language.to_lowercase());
         let duration = value.get("duration").and_then(Value::as_f64);
-        Ok((text, language, duration))
+        let timing_list = |key: &str, word: bool| -> Option<Vec<TranscriptionTiming>> {
+            let items = value.get(key).and_then(Value::as_array)?;
+            let mapped: Vec<TranscriptionTiming> = items
+                .iter()
+                .filter_map(|item| {
+                    let text = if word {
+                        item.get("word")
+                            .or_else(|| item.get("text"))
+                            .and_then(Value::as_str)?
+                    } else {
+                        item.get("text").and_then(Value::as_str)?
+                    };
+                    let start = item.get("start").and_then(Value::as_f64)?;
+                    let end = item.get("end").and_then(Value::as_f64)?;
+                    Some(TranscriptionTiming {
+                        text: text.trim().to_string(),
+                        start_seconds: start,
+                        end_seconds: end,
+                    })
+                })
+                .collect();
+            (!mapped.is_empty()).then_some(mapped)
+        };
+        Ok(TranscriptionOutput {
+            text,
+            language,
+            duration,
+            segments: timing_list("segments", false),
+            words: timing_list("words", true),
+        })
     }
 
     /// Text-to-speech over the OpenAI-compatible audio API
@@ -2091,7 +2156,11 @@ impl Provider {
                 retry_after: None,
             });
         }
-        Ok(response.bytes().await.map_err(ProviderError::from)?.to_vec())
+        Ok(response
+            .bytes()
+            .await
+            .map_err(ProviderError::from)?
+            .to_vec())
     }
 
     pub async fn complete_text_for_session(

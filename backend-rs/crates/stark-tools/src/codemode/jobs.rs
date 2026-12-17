@@ -178,9 +178,19 @@ pub fn completion_message(info: &JobInfo) -> String {
 
 /// Upstream receipt for `background: true` (`job.ts`): the script started in
 /// the background at once.
+fn code_mode_waited_hint() -> &'static str {
+    if crate::codemode::wait_offered() {
+        "Do other work meanwhile, or call `wait` when you have nothing else to do; don't poll, sleep, or run it again."
+    } else {
+        "You'll be notified when it finishes. Don't poll, sleep, or run it again."
+    }
+}
+
+/// Upstream job receipt when a script starts in the background at once.
 pub fn background_started_text(id: &str) -> String {
     format!(
-        "Script {id} started in the background. Its result will arrive as a <background-result> message, even after you end your turn."
+        "Script {id} started in the background. {}",
+        code_mode_waited_hint()
     )
 }
 
@@ -207,7 +217,8 @@ pub fn backgrounded_text(id: &str) -> String {
 /// to the background (`job.ts`).
 pub fn background_moved_text(id: &str, timeout_ms: Option<u64>) -> String {
     format!(
-        "Script {id} is still running after {waited} and moved to the background. Its result will arrive as a <background-result> message, even after you end your turn. Do other work or end your turn; don't poll or run it again.",
+        "Script {id} is still running after {waited} and moved to the background. {}",
+        code_mode_waited_hint(),
         waited = waited(timeout_ms)
     )
 }
@@ -730,11 +741,11 @@ mod tests {
     fn background_receipts_match_upstream_job_texts() {
         assert_eq!(
             background_started_text("cm_x"),
-            "Script cm_x started in the background. Its result will arrive as a <background-result> message, even after you end your turn."
+            "Script cm_x started in the background. You'll be notified when it finishes. Don't poll, sleep, or run it again."
         );
         assert_eq!(
             background_moved_text("cm_x", None),
-            "Script cm_x is still running after 2 minutes and moved to the background. Its result will arrive as a <background-result> message, even after you end your turn. Do other work or end your turn; don't poll or run it again."
+            "Script cm_x is still running after 2 minutes and moved to the background. You'll be notified when it finishes. Don't poll, sleep, or run it again."
         );
         assert!(background_moved_text("cm_x", Some(60_000)).contains("after 1 minute and"));
         assert!(background_moved_text("cm_x", Some(180_000)).contains("after 3 minutes and"));

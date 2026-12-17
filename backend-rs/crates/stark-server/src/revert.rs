@@ -437,20 +437,29 @@ pub async fn stage_revert(
         })
         .collect();
     apply_patch_budget(&mut files);
-    let snapshot_id = existing
-        .as_ref()
-        .and_then(|revert| {
-            revert
-                .get("snapshot")
-                .and_then(Value::as_str)
-                .map(str::to_string)
+    let revert = if apply_files {
+        let snapshot_id = existing
+            .as_ref()
+            .and_then(|revert| {
+                revert
+                    .get("snapshot")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| format!("staging-{}", chrono::Utc::now().timestamp_millis()));
+        json!({
+            "messageID": message_id,
+            "snapshot": snapshot_id,
+            "files": files.iter().map(FileDiff::json).collect::<Vec<_>>(),
         })
-        .unwrap_or_else(|| format!("staging-{}", chrono::Utc::now().timestamp_millis()));
-    let revert = json!({
-        "messageID": message_id,
-        "snapshot": snapshot_id,
-        "files": files.iter().map(FileDiff::json).collect::<Vec<_>>(),
-    });
+    } else {
+        // Metadata-only stage: no snapshot is captured or persisted
+        // (upstream `revertFiles ? original : undefined` omits the field).
+        json!({
+            "messageID": message_id,
+            "files": Vec::<Value>::new(),
+        })
+    };
     state
         .store
         .set_revert(chat_id, Some(&revert))
@@ -549,6 +558,7 @@ pub async fn commit_revert(state: &ServerState, chat_id: &str) -> Result<(), Rev
             json!({"sessionID": chat_id, "to": boundary}),
         ),
     );
+    stark_core::plugins::goal_reconcile(&state.store, chat_id).await;
     Ok(())
 }
 

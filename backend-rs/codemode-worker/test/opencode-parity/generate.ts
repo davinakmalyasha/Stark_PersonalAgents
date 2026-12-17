@@ -1,12 +1,12 @@
 // @ts-nocheck -- fixture generator drives OpenCode's untyped runtime source
-// Differential fixture generator: drives the real OpenCode v2.4.1
-// `CodeModeInstructions` + `Instructions` state machine over the shared
+// Differential fixture generator: drives the real OpenCode dev `1b0a3af3`
+// `CodeModeCatalog`/`CodeModeInstructions` + `Instructions` state machine over the shared
 // scenarios and writes the expected blocks for the Rust port's tests.
 //
 // Run from `backend-rs/codemode-worker`:
 //   bun test/opencode-parity/generate.ts
 //
-// The vendored files are byte copies of the OpenCode source at dev 9964772
+// The vendored files are byte copies of the OpenCode source at dev 1b0a3af3
 // (MIT), with import specifiers rewritten to this folder. Attribution:
 // © OpenCode authors, MIT.
 
@@ -21,6 +21,7 @@ import {
   description as executeDescription,
 } from "./vendor/codemode-tool.ts"
 
+import { CodeModeCatalog } from "./vendor/catalog.ts"
 import { CodeModeInstructions } from "./vendor/codemode-instructions.ts"
 import { Instructions } from "./vendor/instructions/index.ts"
 import { wrapSystemUpdate } from "./vendor/system-update.ts"
@@ -142,10 +143,12 @@ for (const scenario of input.scenarios) scenarios.push(await runScenario(scenari
 const executeContract = {
   source: "opencode packages/core/src/codemode/tool.ts (vendor/opencode dev)",
   description: {
-    base: executeDescription(false, false),
-    full: executeDescription(true, false),
-    repl: executeDescription(false, true),
-    full_repl: executeDescription(true, true),
+    base: executeDescription(false, false, false),
+    full: executeDescription(true, false, false),
+    repl: executeDescription(false, true, false),
+    full_repl: executeDescription(true, true, false),
+    full_wait: executeDescription(true, false, true),
+    full_repl_wait: executeDescription(true, true, true),
   },
   timeout_description: TIMEOUT_DESCRIPTION,
   background_description: BACKGROUND_DESCRIPTION,
@@ -165,6 +168,52 @@ const output = {
 const target = join(here, "../../../crates/stark-tools/src/codemode/testdata/opencode_instruction_sequence.json")
 writeFileSync(target, `${JSON.stringify(output, null, 2)}\n`)
 console.log(`wrote ${target} (${scenarios.length} scenarios)`)
+
+// Catalog build/render reference for the Rust catalog test inventory.
+const catalog = CodeModeCatalog.build({
+  tools: [
+    {
+      type: "tool",
+      name: "read",
+      description: "Read a file.\nSecond line.\nThird line.",
+      signature: "tools.read({\n  file_path: string,\n}): Promise<string | null>",
+      pinned: true,
+      order: 0,
+    },
+    {
+      type: "tool",
+      name: "search",
+      description: "Search ünïcode ✨ and a very long first line.",
+      signature: "tools.search({ query: string }): Promise<string | null>",
+      pinned: false,
+      order: 1,
+    },
+    {
+      type: "namespace",
+      name: "github",
+      description: "GitHub issues.",
+      tools: [
+        {
+          type: "tool",
+          name: "create_issue",
+          description: "Create an issue.",
+          signature: "tools.github.create_issue({\n  title: string,\n}): Promise<string | null>",
+          pinned: false,
+        },
+        {
+          type: "tool",
+          name: "get_issue",
+          description: "Get an issue.",
+          signature: "tools.github.get_issue({\n  id: number,\n}): Promise<string | null>",
+          pinned: false,
+        },
+      ],
+    },
+  ],
+})
+const catalogTarget = join(here, "../../../crates/stark-tools/src/codemode/testdata/opencode_catalog.txt")
+writeFileSync(catalogTarget, `${CodeModeInstructions.render(catalog)}\n`)
+console.log(`wrote ${catalogTarget}`)
 
 // OpenCode `OpenAIFreeform` parse/replay/stream differential cases.
 const full = {

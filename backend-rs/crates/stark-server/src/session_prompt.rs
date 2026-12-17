@@ -21,7 +21,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 const MAX_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
-struct MaterializedFile {
+pub(crate) struct MaterializedFile {
     data_b64: String,
     mime: String,
     source: Value,
@@ -31,7 +31,44 @@ struct MaterializedFile {
     bytes: Vec<u8>,
 }
 
+/// Upstream `to-llm-message.ts` `canInline`: only text, directories and
+/// media (the four inline image types, PDF, audio, video) can ride a
+/// one-shot transient generate request.
+pub(crate) fn can_inline_mime(mime: &str) -> bool {
+    matches!(
+        mime,
+        "text/plain"
+            | "application/x-directory"
+            | "image/png"
+            | "image/jpeg"
+            | "image/gif"
+            | "image/webp"
+            | "application/pdf"
+    ) || mime.starts_with("audio/")
+        || mime.starts_with("video/")
+}
+
 impl MaterializedFile {
+    pub(crate) fn data_b64(&self) -> &str {
+        &self.data_b64
+    }
+
+    pub(crate) fn mime(&self) -> &str {
+        &self.mime
+    }
+
+    pub(crate) fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    pub(crate) fn description(&self) -> Option<&Value> {
+        self.description.as_ref()
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
     fn json(&self) -> Value {
         let mut out = json!({
             "data": self.data_b64,
@@ -141,7 +178,10 @@ fn positive_int(raw: Option<&str>) -> Option<usize> {
         .filter(|value| *value > 0)
 }
 
-async fn materialize_file(state: &ServerState, input: &Value) -> Result<MaterializedFile, String> {
+pub(crate) async fn materialize_file(
+    state: &ServerState,
+    input: &Value,
+) -> Result<MaterializedFile, String> {
     let uri = input
         .get("uri")
         .and_then(Value::as_str)
@@ -412,7 +452,7 @@ fn user_inbox_json(record: &stark_store::InboxRecord) -> Value {
     })
 }
 
-async fn prepare_skills(
+pub(crate) async fn prepare_skills(
     state: &ServerState,
     workspace: &std::path::Path,
     session_id: &str,
@@ -757,6 +797,7 @@ pub(crate) async fn session_inbox_cancel_handler(
                 json!({"sessionID": session_id, "inboxID": inbox_id}),
             ),
         );
+        stark_core::plugins::goal_reconcile(&state.store, &session_id).await;
     }
     StatusCode::NO_CONTENT.into_response()
 }

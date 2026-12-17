@@ -1,5 +1,5 @@
 {
-  "source": "opencode v2.4.1 (dev 9964772) packages/core/src/codemode/instructions.ts",
+  "source": "opencode dev 1b0a3af3 packages/core/src/codemode/instructions.ts",
   "scenarios": [
     {
       "name": "initial_grow_remove_reenable",

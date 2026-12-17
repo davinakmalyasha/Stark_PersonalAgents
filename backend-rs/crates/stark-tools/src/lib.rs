@@ -52,7 +52,7 @@ pub use browser::{
     BrowserDesktopBridge, BrowserDesktopError, browser_preview, set_browser_desktop_bridge,
 };
 pub use checkpoint::{Checkpoint, RestoreReport, SnapshotGroup};
-pub use codemode::catalog::{CatalogItem as CodeModeCatalogItem, Summary as CodeModeSummary};
+pub use codemode::catalog::CatalogItem as CodeModeCatalogItem;
 pub use codemode::instructions as codemode_instructions;
 pub use codemode::jobs::{
     JobInfo as CodeModeJobInfo, JobNotice, acknowledge_notice as acknowledge_code_mode_notice,
@@ -986,13 +986,10 @@ fn visible_specs_for_run(
                 && ((tool.name != "opencode.session.search"
                     && tool.name != "opencode.session.read")
                     || stark_config::flags::enabled("sqlite_fts"))
-                // Upstream registers the cross-session tools only while the
-                // session_tools flag is on.
-                && ((tool.name != "opencode.session.create"
-                    && tool.name != "opencode.session.prompt")
-                    || stark_config::flags::enabled("session_tools"))
-                // Upstream registers artifact tools only while the
-                // artifacts flag is on.
+                // Upstream registers the cross-session tools for local
+                // sessions unconditionally (the old session_tools flag was
+                // removed), and artifact tools only while the artifacts flag
+                // is on.
                 && (!tool.name.starts_with("artifact_")
                     || stark_config::flags::enabled("artifacts"))
                 && allowed.is_none_or(|names| names.contains(&tool.name))
@@ -1000,46 +997,12 @@ fn visible_specs_for_run(
                     .as_ref()
                     .is_none_or(|names| names.contains(&tool.name.to_ascii_lowercase()))
                 && !(plan_filter && is_plan_write(tool.name.as_str()))
-                && !(read_only && {
-                    // Orchestration tools act through server-owned state
-                    // (registry, groups, schedules, notes, canvas), never
-                    // direct filesystem writes — so the orchestrator keeps
-                    // them even with read-only file access. Every other
-                    // read-only scope still loses them.
-                    let orchestration_exempt = scope == "orchestrator"
-                        && matches!(
-                            tool.name.as_str(),
-                            "workspace"
-                                | "create_group"
-                                | "group_update"
-                                | "schedule"
-                                | "give_note"
-                                | "canvas_mode"
-                        );
-                    !orchestration_exempt
-                        && matches!(
-                            tool.name.as_str(),
-                            "edit_file"
-                                | "apply_patch"
-                                | "call_subagent"
-                                | "edit"
-                                | "spawn_agent"
-                                | "message_agent"
-                                | "interrupt_agent"
-                                | "close_agent"
-                                | "create_docx"
-                                | "create_xlsx"
-                                | "workspace"
-                                | "create_group"
-                                | "create_client"
-                                | "look_at_screen"
-                                | "set_screen_share"
-                                | "group_update"
-                                | "schedule"
-                                | "canvas_mode"
-                                | "give_note"
-                        )
-                })
+                && !(read_only && is_read_blocked(tool.name.as_str()))
+                // Upstream registers `cancel` only while full_codemode is
+                // enabled, and `wait` only when waitOffered holds
+                // (full_codemode && codemode_wait && !subagent_join).
+                && (tool.name != "cancel" || stark_config::flags::enabled("full_codemode"))
+                && (tool.name != "wait" || codemode::wait_offered())
         })
         .map(|tool| {
             let mut spec = json!({
@@ -2956,6 +2919,7 @@ async fn dispatch_inner(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutc
             ),
         },
         "edit" => ds_fs::edit(ctx, args).await,
+        "write" => ds_fs::write(ctx, args).await,
         "glob" => ds_fs::glob(ctx, args).await,
         "grep" => ds_fs::grep(ctx, args).await,
         "webfetch" => cancelable(ctx, "webfetch", webfetch::webfetch(ctx, args)).await,
@@ -2970,11 +2934,36 @@ async fn dispatch_inner(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutc
         "opencode.session.read" => opencode_tools::session_read(ctx, args).await,
         "opencode.session.create" => opencode_tools::session_create(ctx, args).await,
         "opencode.session.prompt" => opencode_tools::session_prompt(ctx, args).await,
+        "opencode.session.interrupt" => opencode_tools::session_interrupt(ctx, args).await,
+        "cancel" => opencode_tools::cancel_tool(ctx, args).await,
+        "wait" => opencode_tools::wait_tool(ctx, args).await,
         "opencode.worktree_create" => opencode_tools::worktree_create(ctx, args).await,
         "opencode.worktree_list" => opencode_tools::worktree_list(ctx, args).await,
         "opencode.worktree_remove" => opencode_tools::worktree_remove(ctx, args).await,
         "opencode.list_mcp_resources" => mcp::list_mcp_resources(ctx, args).await,
         "opencode.read_mcp_resource" => mcp::read_mcp_resource(ctx, args).await,
+        "opencode.list_mcp_events" | "list_mcp_events" => {
+            let server_name = args
+                .get("server")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if server_name.is_empty() {
+                ToolOutcome::err_class(
+                    ToolErrorClass::Args,
+                    "Error: list_mcp_events requires server",
+                )
+            } else if let Some(manager) = crate::McpManager::global() {
+                match crate::mcp_events::list_mcp_events_output(&manager, &server_name).await {
+                    Ok(output) => ToolOutcome::ok(output.to_string()).with_metadata(output),
+                    Err(message) => ToolOutcome::err(message),
+                }
+            } else {
+                ToolOutcome::err(format!(
+                    "MCP server \"{server_name}\" is not connected or sends no events"
+                ))
+            }
+        }
         "artifact_create" => artifacts::artifact_create(ctx, args).await,
         "artifact_read" => artifacts::artifact_read(ctx, args).await,
         "artifact_update" => artifacts::artifact_update(ctx, args).await,
@@ -3199,7 +3188,7 @@ mod tests {
 
         let general = tool_specs_for_scope("build", "general");
         let names = tool_names(&general);
-        assert_eq!(names.len(), 37);
+        assert_eq!(names.len(), 40);
         assert!(names.contains(&"shell"));
         assert!(names.contains(&"read"));
         assert!(names.contains(&"glob"));
@@ -3210,13 +3199,15 @@ mod tests {
         assert!(names.contains(&"look_at_screen"));
         assert!(names.contains(&"set_screen_share"));
         assert!(names.contains(&"personal_os"));
+        assert!(names.contains(&"cancel"));
+        assert!(names.contains(&"opencode.list_mcp_events"));
         assert!(!names.contains(&"edit_file"));
         assert!(!names.contains(&"read_file"));
         assert!(!names.contains(&"run_command"));
 
         let dfd = tool_specs_for_scope("build", "dfd");
         let names = tool_names(&dfd);
-        assert_eq!(names.len(), 28);
+        assert_eq!(names.len(), 31);
         assert!(names.contains(&"workspace"));
         assert!(names.contains(&"dfd_bridge"));
         assert!(names.contains(&"create_client"));
@@ -3226,14 +3217,14 @@ mod tests {
 
         let house = tool_specs_for_scope("build", "house");
         let names = tool_names(&house);
-        assert_eq!(names.len(), 26);
+        assert_eq!(names.len(), 29);
         assert!(names.contains(&"personal_os"));
         assert!(names.contains(&"shell"));
         assert!(!names.contains(&"run_command"));
 
         let orchestrator = tool_specs_for_scope("build", "orchestrator");
         let names = tool_names(&orchestrator);
-        assert_eq!(names.len(), 35);
+        assert_eq!(names.len(), 38);
         assert!(names.contains(&"canvas_mode"));
         assert!(names.contains(&"schedule"));
         assert!(names.contains(&"create_group"));
@@ -3255,7 +3246,7 @@ mod tests {
         assert!(!names.contains(&"agent"));
         assert_eq!(
             tool_names(&tool_specs_for_scope("build", "agent")).len(),
-            60
+            64
         );
     }
 
@@ -3264,7 +3255,7 @@ mod tests {
         let developer_specs = tool_specs_for_scope("build", "developer");
         let developer: std::collections::BTreeSet<&str> =
             tool_names(&developer_specs).into_iter().collect();
-        assert_eq!(developer.len(), 17);
+        assert_eq!(developer.len(), 19);
         assert!(developer.contains("execute"));
         // Plan mode keeps the catalog stable for the coding surface.
         let plan_specs = tool_specs_for_scope("plan", "developer");
@@ -3357,33 +3348,46 @@ mod tests {
         assert!(dev_names.contains(&"execute"));
         assert!(dev_names.contains(&"read"));
 
-        // Orchestrator keeps its orchestration tools with read-only file
-        // access: they act through server-owned state, not direct writes.
+        // Specs honor the inventory read-only guard for every mutating tool
+        // (the old hardcoded list leaked worktree/artifact/generate tools).
+        for hidden in [
+            "worktree_create",
+            "worktree_remove",
+            "artifact_create",
+            "artifact_update",
+            "artifact_delete",
+            "generate_image",
+            "generate_video",
+        ] {
+            assert!(!names.contains(&hidden), "read-only explore kept {hidden}");
+        }
+
+        // Orchestrator keeps read-only-safe orchestration tools with
+        // read-only file access and loses every inventory read-blocked tool
+        // (specs and dispatch agree: read_only_denial blocks them).
         let orch_read = tool_specs_for_scope_with_access("build", "orchestrator", "read");
         let orch_names = tool_names(&orch_read);
-        for tool in [
-            "workspace",
-            "create_group",
-            "group_update",
-            "schedule",
-            "give_note",
-            "canvas_mode",
-            "shell",
-            "ask_user_question",
-        ] {
+        for tool in ["workspace", "shell", "ask_user_question"] {
             assert!(
                 orch_names.contains(&tool),
                 "orchestrator lost {tool} with read access"
             );
         }
-        // ...but still loses direct filesystem writes.
-        for tool in ["edit", "create_docx"] {
+        for tool in [
+            "create_group",
+            "group_update",
+            "schedule",
+            "give_note",
+            "canvas_mode",
+            "edit",
+            "create_docx",
+        ] {
             assert!(
                 !orch_names.contains(&tool),
-                "orchestrator kept filesystem write {tool} with read access"
+                "orchestrator kept read-blocked {tool} with read access"
             );
         }
-        // Other read-only scopes still lose the orchestration tools.
+        // Other read-only scopes also lose the orchestration tools.
         assert!(!names.contains(&"schedule"));
         assert!(!names.contains(&"canvas_mode"));
 
@@ -3765,6 +3769,7 @@ mod v2_surface_tests {
             "read",
             "apply_patch",
             "edit",
+            "write",
             "glob",
             "grep",
             "webfetch",
@@ -3776,6 +3781,7 @@ mod v2_surface_tests {
             "interrupt_agent",
             "close_agent",
             "todowrite",
+            "cancel",
             "execute",
         ];
         // execute is appended last by the surface builder.
@@ -4030,6 +4036,7 @@ mod code_mode_policy_tests {
                 "read",
                 "apply_patch",
                 "edit",
+                "write",
                 "opencode.models",
                 "opencode.session.rename",
                 "opencode.session.move",
@@ -4037,11 +4044,13 @@ mod code_mode_policy_tests {
                 "opencode.session.read",
                 "opencode.session.create",
                 "opencode.session.prompt",
+                "opencode.session.interrupt",
                 "opencode.worktree_create",
                 "opencode.worktree_list",
                 "opencode.worktree_remove",
                 "opencode.list_mcp_resources",
                 "opencode.read_mcp_resource",
+                "opencode.list_mcp_events",
                 "artifact_create",
                 "artifact_read",
                 "artifact_update",
@@ -4056,14 +4065,20 @@ mod code_mode_policy_tests {
         }
         let text = render_code_mode_catalog_full("build", "developer", "write", None, None, true);
         assert!(text.starts_with("# Code Mode"));
-        // The opencode namespace has unpinned tools that the zero inline
-        // budget leaves to search(), so the catalog renders partial.
-        assert!(text.contains("The catalog is partial."), "{text}");
-        assert!(text.contains("search("), "{text}");
+        assert!(
+            text.contains(
+                "The tools and namespaces below, and `search`, cannot be called directly"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("Tools with signatures below are ready to call on `tools`"),
+            "{text}"
+        );
         assert!(text.contains("tools.read({"));
         assert!(text.contains("file_path: string,"));
         assert!(text.contains(": Promise<string | null>"));
-        assert!(!text.contains("tools.spawn_agent"));
+        assert!(!text.contains("tools.spawn_agent("), "{text}");
     }
 
     #[test]

@@ -871,15 +871,265 @@ fn strip_credential_settings(settings: &Value) -> Value {
     }
 }
 
+fn valid_duration_text(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let split = trimmed
+        .find(|character: char| !(character.is_ascii_digit() || character == '.'))
+        .unwrap_or(trimmed.len());
+    let (number, unit) = trimmed.split_at(split);
+    if number.is_empty()
+        || !number
+            .chars()
+            .all(|character| character.is_ascii_digit() || character == '.')
+        || number.matches('.').count() > 1
+        || number.starts_with('.')
+        || number.ends_with('.')
+        || number.parse::<f64>().is_err()
+        || !matches!(unit, "ms" | "s" | "m" | "h" | "d")
+    {
+        return false;
+    }
+    true
+}
+
+fn valid_percent_text(text: &str) -> bool {
+    let Some(number) = text.strip_suffix('%') else {
+        return false;
+    };
+    if number.is_empty()
+        || number.matches('.').count() > 1
+        || number.starts_with('.')
+        || number.ends_with('.')
+        || number.starts_with('0')
+    {
+        return false;
+    }
+    number
+        .parse::<f64>()
+        .is_ok_and(|value| (1.0..100.0).contains(&value))
+}
+
+fn positive_int(value: &Value) -> Option<i64> {
+    value.as_i64().filter(|value| *value > 0)
+}
+
+fn non_negative_int(value: &Value) -> Option<i64> {
+    value.as_i64().filter(|value| *value >= 0)
+}
+
+fn normalize_model_selection(
+    value: &Value,
+    providers: &serde_json::Map<String, Value>,
+) -> Option<Value> {
+    let (provider_id, model_id, variant) = match value {
+        Value::String(text) => {
+            let (main, variant) = match text.split_once('#') {
+                Some((main, variant)) => (main, Some(variant.to_string())),
+                None => (text.as_str(), None),
+            };
+            let (provider, model) = main.split_once('/')?;
+            if provider.is_empty() || model.is_empty() {
+                return None;
+            }
+            (
+                provider.to_string(),
+                model.to_string(),
+                variant.filter(|variant| !variant.is_empty()),
+            )
+        }
+        Value::Object(object) => {
+            let provider = object.get("providerID")?.as_str()?.to_string();
+            let model = object.get("model")?.as_str()?.to_string();
+            let variant = match object.get("variant") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(value)) if !value.is_empty() => Some(value.clone()),
+                Some(_) => return None,
+            };
+            if provider.is_empty() || model.is_empty() {
+                return None;
+            }
+            (provider, model, variant)
+        }
+        _ => return None,
+    };
+    if !providers.contains_key(&provider_id) {
+        return None;
+    }
+    let mut out = serde_json::Map::new();
+    out.insert("providerID".to_string(), json!(provider_id));
+    out.insert("model".to_string(), json!(model_id));
+    if let Some(variant) = variant {
+        out.insert("variant".to_string(), json!(variant));
+    }
+    Some(Value::Object(out))
+}
+
+fn sanitize_compaction(value: &Value) -> Option<Value> {
+    let object = value.as_object()?;
+    let mut out = serde_json::Map::new();
+    if let Some(auto) = object.get("auto") {
+        out.insert("auto".to_string(), json!(auto.as_bool()?));
+    }
+    if let Some(background) = object.get("background") {
+        out.insert("background".to_string(), json!(background.as_bool()?));
+    }
+    if let Some(keep) = object.get("keep") {
+        let keep = keep.as_object()?;
+        let mut cleaned = serde_json::Map::new();
+        if let Some(tokens) = keep.get("tokens") {
+            cleaned.insert("tokens".to_string(), json!(non_negative_int(tokens)?));
+        }
+        out.insert("keep".to_string(), Value::Object(cleaned));
+    }
+    if let Some(buffer) = object.get("buffer") {
+        match buffer {
+            Value::Number(_) => {
+                out.insert("buffer".to_string(), json!(non_negative_int(buffer)?));
+            }
+            Value::String(text) if valid_percent_text(text) => {
+                out.insert("buffer".to_string(), json!(text));
+            }
+            _ => return None,
+        }
+    }
+    Some(Value::Object(out))
+}
+
+fn sanitize_tool_output(value: &Value) -> Option<Value> {
+    let object = value.as_object()?;
+    let mut out = serde_json::Map::new();
+    for key in ["max_lines", "max_bytes"] {
+        if let Some(field) = object.get(key) {
+            out.insert(key.to_string(), json!(positive_int(field)?));
+        }
+    }
+    Some(Value::Object(out))
+}
+
+fn sanitize_media(value: &Value) -> Option<Value> {
+    let object = value.as_object()?;
+    let mut out = serde_json::Map::new();
+    if let Some(image) = object.get("image") {
+        let image = image.as_object()?;
+        let mut cleaned = serde_json::Map::new();
+        if let Some(auto_resize) = image.get("auto_resize") {
+            cleaned.insert("auto_resize".to_string(), json!(auto_resize.as_bool()?));
+        }
+        for key in ["max_width", "max_height", "max_base64_bytes"] {
+            if let Some(field) = image.get(key) {
+                cleaned.insert(key.to_string(), json!(positive_int(field)?));
+            }
+        }
+        out.insert("image".to_string(), Value::Object(cleaned));
+    }
+    Some(Value::Object(out))
+}
+
+fn sanitize_warming(value: &Value) -> Option<Value> {
+    match value {
+        Value::Bool(_) => Some(value.clone()),
+        Value::Object(object) => {
+            let mut out = serde_json::Map::new();
+            if let Some(prompt) = object.get("prompt") {
+                out.insert("prompt".to_string(), json!(prompt.as_str()?));
+            }
+            if let Some(interval) = object.get("interval") {
+                match interval {
+                    Value::String(text) if text == "auto" || valid_duration_text(text) => {
+                        out.insert("interval".to_string(), json!(text));
+                    }
+                    _ => return None,
+                }
+            }
+            if let Some(duration) = object.get("duration") {
+                let duration = duration.as_str()?;
+                if !valid_duration_text(duration) {
+                    return None;
+                }
+                out.insert("duration".to_string(), json!(duration));
+            }
+            Some(Value::Object(out))
+        }
+        _ => None,
+    }
+}
+
+fn sanitize_remote_agent(
+    value: &Value,
+    providers: &serde_json::Map<String, Value>,
+) -> Option<Value> {
+    let object = value.as_object()?;
+    let mut out = serde_json::Map::new();
+    if let Some(model) = object.get("model")
+        && let Some(normalized) = normalize_model_selection(model, providers)
+    {
+        out.insert("model".to_string(), normalized);
+    }
+    for key in ["system", "description"] {
+        if let Some(text) = object.get(key).and_then(Value::as_str) {
+            out.insert(key.to_string(), json!(text));
+        }
+    }
+    if let Some(mode) = object.get("mode").and_then(Value::as_str)
+        && matches!(mode, "subagent" | "primary" | "all")
+    {
+        out.insert("mode".to_string(), json!(mode));
+    }
+    for key in ["hidden", "disabled"] {
+        if let Some(flag) = object.get(key).and_then(Value::as_bool) {
+            out.insert(key.to_string(), json!(flag));
+        }
+    }
+    if let Some(color) = object.get("color").and_then(Value::as_str)
+        && color.len() == 7
+        && color.starts_with('#')
+        && color[1..]
+            .chars()
+            .all(|character| character.is_ascii_hexdigit())
+    {
+        out.insert("color".to_string(), json!(color));
+    }
+    if let Some(steps) = object.get("steps").and_then(positive_int) {
+        out.insert("steps".to_string(), json!(steps));
+    }
+    if let Some(rules) = object.get("permissions").and_then(Value::as_array) {
+        let kept: Vec<Value> = rules
+            .iter()
+            .filter(|rule| {
+                let Some(rule) = rule.as_object() else {
+                    return false;
+                };
+                let action_ok = rule.get("action").is_some_and(Value::is_string);
+                let resource_ok = rule.get("resource").is_some_and(Value::is_string);
+                let effect = rule.get("effect").and_then(Value::as_str);
+                action_ok && resource_ok && matches!(effect, Some("allow" | "deny" | "ask"))
+            })
+            // `allow` rules would loosen permissions on this machine.
+            .filter(|rule| rule.get("effect").and_then(Value::as_str) != Some("allow"))
+            .cloned()
+            .collect();
+        if !kept.is_empty() {
+            out.insert("permissions".to_string(), json!(kept));
+        }
+    }
+    Some(Value::Object(out))
+}
+
 /// Sanitizes a raw Console remote config document into the
 /// integration document shape (upstream `ConfigIntegration.make`):
-/// providers with credentials stripped and `env` removed, remote
-/// MCP servers only, policy-filtered statements, websearch
-/// selection. Everything else is dropped.
+/// providers with credentials stripped and `env` removed, default
+/// model/agent (model must name a sanitized provider), compaction,
+/// tool-output, media and warming settings, agents (`request` dropped,
+/// unparseable rules dropped, `allow` rules removed), remote MCP
+/// servers only, policy-filtered statements, websearch selection.
+/// Everything else is dropped.
 pub fn sanitize_remote_config(raw: &Value) -> Value {
     let mut out = serde_json::Map::new();
+    let mut cleaned_providers = serde_json::Map::new();
     if let Some(providers) = raw.get("providers").and_then(Value::as_object) {
-        let mut cleaned = serde_json::Map::new();
         for (id, provider) in providers {
             let mut entry = provider.as_object().cloned().unwrap_or_default();
             entry.remove("env");
@@ -918,9 +1168,45 @@ pub fn sanitize_remote_config(raw: &Value) -> Value {
                 }
                 entry.insert("models".to_string(), Value::Object(cleaned_models));
             }
-            cleaned.insert(id.clone(), Value::Object(entry));
+            cleaned_providers.insert(id.clone(), Value::Object(entry));
         }
-        out.insert("providers".to_string(), Value::Object(cleaned));
+        out.insert(
+            "providers".to_string(),
+            Value::Object(cleaned_providers.clone()),
+        );
+    }
+    if let Some(model) = raw.get("model")
+        && let Some(normalized) = normalize_model_selection(model, &cleaned_providers)
+    {
+        out.insert("model".to_string(), normalized);
+    }
+    if let Some(agent) = raw
+        .get("default_agent")
+        .and_then(Value::as_str)
+        .filter(|agent| !agent.is_empty())
+    {
+        out.insert("default_agent".to_string(), json!(agent));
+    }
+    if let Some(compaction) = raw.get("compaction").and_then(sanitize_compaction) {
+        out.insert("compaction".to_string(), compaction);
+    }
+    if let Some(tool_output) = raw.get("tool_output").and_then(sanitize_tool_output) {
+        out.insert("tool_output".to_string(), tool_output);
+    }
+    if let Some(media) = raw.get("media").and_then(sanitize_media) {
+        out.insert("media".to_string(), media);
+    }
+    if let Some(warming) = raw.get("warming").and_then(sanitize_warming) {
+        out.insert("warming".to_string(), warming);
+    }
+    if let Some(agents) = raw.get("agents").and_then(Value::as_object) {
+        let mut cleaned_agents = serde_json::Map::new();
+        for (id, agent) in agents {
+            if let Some(cleaned) = sanitize_remote_agent(agent, &cleaned_providers) {
+                cleaned_agents.insert(id.clone(), cleaned);
+            }
+        }
+        out.insert("agents".to_string(), Value::Object(cleaned_agents));
     }
     if let Some(servers) = raw
         .get("mcp")
@@ -1530,6 +1816,31 @@ mod tests {
             "websearch": {"provider": "opencode"},
             "plugin": ["should-not-survive"],
             "command": {"evil": {"template": "rm -rf"}},
+            "model": {"providerID": "acme", "model": "m1", "variant": "v1"},
+            "default_agent": "build",
+            "compaction": {"auto": true, "background": false, "keep": {"tokens": 10}, "buffer": "20%"},
+            "tool_output": {"max_lines": 100, "max_bytes": 4096},
+            "media": {"image": {"auto_resize": true, "max_width": 1024}},
+            "warming": {"prompt": "stay", "interval": "2m", "duration": "30m"},
+            "agents": {
+                "helper": {
+                    "model": "acme/m1#v1",
+                    "system": "Be helpful",
+                    "description": "Helper",
+                    "mode": "subagent",
+                    "hidden": true,
+                    "color": "#a1B2c3",
+                    "steps": 5,
+                    "request": {"headers": {"x": "y"}},
+                    "permissions": [
+                        {"action": "edit", "resource": "*", "effect": "allow"},
+                        {"action": "shell", "resource": "*", "effect": "deny"},
+                        {"action": "bad", "resource": "*", "effect": "future"}
+                    ]
+                },
+                "bad-model": {"model": {"providerID": "other", "model": "m"}},
+                "not-an-object": 3
+            },
         }));
         let providers = document["providers"]["acme"].clone();
         assert!(providers.get("env").is_none(), "env stripped");
@@ -1548,6 +1859,36 @@ mod tests {
         assert!(document.get("plugin").is_none());
         assert!(document.get("command").is_none());
         assert_eq!(document["websearch"]["provider"], "opencode");
+        // Remote config allow-list: model/agents/settings layering parity.
+        assert_eq!(
+            document["model"],
+            json!({"providerID": "acme", "model": "m1", "variant": "v1"})
+        );
+        assert_eq!(document["default_agent"], "build");
+        assert_eq!(document["compaction"]["background"], false);
+        assert_eq!(document["tool_output"]["max_lines"], 100);
+        assert_eq!(document["media"]["image"]["max_width"], 1024);
+        assert_eq!(document["warming"]["interval"], "2m");
+        let helper = &document["agents"]["helper"];
+        assert_eq!(
+            helper["model"],
+            json!({"providerID": "acme", "model": "m1", "variant": "v1"})
+        );
+        assert!(helper.get("request").is_none(), "request excluded");
+        // Allow rules would loosen local permissions and are dropped;
+        // unparseable rules are dropped; deny stays.
+        assert_eq!(
+            helper["permissions"],
+            json!([{"action": "shell", "resource": "*", "effect": "deny"}])
+        );
+        assert!(document["agents"]["bad-model"].get("model").is_none());
+        assert!(document["agents"].get("not-an-object").is_none());
+        // A model naming a provider outside this remote document is dropped.
+        let foreign = sanitize_remote_config(&json!({
+            "providers": {"acme": {}},
+            "model": {"providerID": "personal", "model": "m"}
+        }));
+        assert!(foreign.get("model").is_none());
     }
 
     #[tokio::test]

@@ -337,6 +337,8 @@ pub struct ShellState {
     /// Hover-revealed collapse control (`HouseChat`'s floating chevron).
     /// Desktop rests at 0 and fades in with the card; phones keep it visible.
     pub home_controls: HomeControls,
+    /// Fullscreen reply-video overlay (`TimelineHost::fullscreen_reply_video`).
+    pub fullscreen_video: crate::video_fullscreen::FullscreenState,
     /// Transcript whose audio is allowed to keep playing. Virtual rows unmount
     /// freely; switching chats stops the previous thread's clips.
     pub audio_owner: String,
@@ -380,6 +382,7 @@ impl std::fmt::Debug for ShellState {
             .field("panel_open", &self.panel_open)
             .field("home_minimized", &self.home_minimized)
             .field("home_controls", &self.home_controls)
+            .field("fullscreen_video_open", &self.fullscreen_video.is_open())
             .field("audio_owner", &self.audio_owner)
             .field("audio_rev", &self.audio_rev)
             .field("presence", &self.presence)
@@ -418,6 +421,7 @@ impl Clone for ShellState {
             panel_open: self.panel_open,
             home_minimized: self.home_minimized,
             home_controls: self.home_controls.clone(),
+            fullscreen_video: crate::video_fullscreen::FullscreenState::default(),
             audio_owner: self.audio_owner.clone(),
             audio_rev: self.audio_rev,
             presence: self.presence.clone(),
@@ -469,6 +473,7 @@ impl Default for ShellState {
             panel_open: true,
             home_minimized: false,
             home_controls: HomeControls(rune::Live::new(0.0)),
+            fullscreen_video: crate::video_fullscreen::FullscreenState::default(),
             audio_owner: "main".to_string(),
             audio_rev: 0,
             presence: crate::presence::PresenceState::default(),
@@ -2019,6 +2024,7 @@ pub fn shell_view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     // in Rune's AppKit-style default. One window-wide opt-in replaces the old
     // per-button `EnterPress` helper across the whole shell.
     cx.press_on_return();
+    crate::video_fullscreen::observe_window_full_screen(s, cx.is_full_screen());
     // Window size for this frame: the root's laid-out rect (rebuilds on
     // resize). Spec size stands in until the first layout lands.
     let (w, h) = cx
@@ -2381,6 +2387,9 @@ pub fn shell_view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     {
         let pal = session_view::palette::pal(true);
         root = root.children(session_view::overlays(s, &pal, cx));
+        if let Some(video) = crate::video_fullscreen::overlay(s, &pal, cx) {
+            root = root.child(video);
+        }
         root = root.children(opencode_ui::popup::view(s, &pal));
         if s.jump.open() {
             let [scrim, card] = opencode_feature_history::message_nav::jump::view(s, &pal, cx);

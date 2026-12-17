@@ -539,6 +539,8 @@ pub struct CanvasState {
     pub toast_stack: opencode_ui::toast::StatusToast<crate::canonical_host::StarkToastAction>,
     /// Drawn popup state (user menu etc., `PopupHost`).
     pub popup: opencode_ui::popup::Popup<CanvasState>,
+    /// Fullscreen reply-video overlay (`TimelineHost::fullscreen_reply_video`).
+    pub fullscreen_video: crate::video_fullscreen::FullscreenState,
 }
 
 impl std::fmt::Debug for CanvasState {
@@ -550,6 +552,7 @@ impl std::fmt::Debug for CanvasState {
             .field("edit", &self.edit.text)
             .field("active_id", &self.active_id)
             .field("voice", &self.voice)
+            .field("fullscreen_video", &self.fullscreen_video)
             .finish()
     }
 }
@@ -609,6 +612,7 @@ impl Clone for CanvasState {
             toast_stack: opencode_ui::toast::StatusToast::default(),
             canonical_knobs: self.canonical_knobs.clone(),
             popup: Default::default(),
+            fullscreen_video: crate::video_fullscreen::FullscreenState::default(),
         }
     }
 }
@@ -676,6 +680,7 @@ impl CanvasState {
             toast_stack: opencode_ui::toast::StatusToast::default(),
             canonical_knobs: rune_knobs::Knobs::default(),
             popup: Default::default(),
+            fullscreen_video: crate::video_fullscreen::FullscreenState::default(),
         }
     }
 
@@ -788,6 +793,7 @@ impl CanvasState {
             toast_stack: opencode_ui::toast::StatusToast::default(),
             canonical_knobs: rune_knobs::Knobs::default(),
             popup: Default::default(),
+            fullscreen_video: crate::video_fullscreen::FullscreenState::default(),
         };
         state.seed_sessions();
         state
@@ -4238,10 +4244,13 @@ fn add_row<S: 'static>(
 
 pub fn canvas_view(s: &CanvasState, cx: &mut Cx<CanvasState>) -> El {
     cx.press_on_return();
+    crate::video_fullscreen::observe_window_full_screen(s, cx.is_full_screen());
     let pal = session_view::palette::pal(true);
-    let mut root = canvas_body::<CanvasState>(s)
-        .children(session_view::overlays(s, &pal, cx))
-        .children(opencode_ui::popup::view(s, &pal));
+    let mut root = canvas_body::<CanvasState>(s).children(session_view::overlays(s, &pal, cx));
+    if let Some(video) = crate::video_fullscreen::overlay(s, &pal, cx) {
+        root = root.child(video);
+    }
+    root = root.children(opencode_ui::popup::view(s, &pal));
     if <CanvasState as opencode_feature_history::ForkHost>::fork(s).is_open() {
         let [scrim, card] = opencode_feature_history::fork::view(s, &pal, cx);
         root = root.child(scrim).child(card);

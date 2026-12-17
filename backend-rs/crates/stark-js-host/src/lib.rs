@@ -6,9 +6,11 @@
 //! `stark-server`'s plugin inventory. A plugin's `setup(ctx)` runs
 //! against a host context with a real `tool` domain
 //! (`transform`/`list`/`hook`/`reload`), `session.form` (core
-//! `FormService` via a host bridge), `storage`, `options`, and
-//! `location`, plus registered `app` and server/read ctx domains
-//! (`permission` list/get/reply/assert, `credential.activate`,
+//! `FormService` via a host bridge), `storage`, `options`,
+//! `location`, and `plugin.list`, plus registered `app` and
+//! server/read ctx domains (`permission` list/get/reply/assert —
+//! `permission.hook` throws explicitly since permission.evaluate
+//! hooks are not consulted, `credential.activate`,
 //! `agent` list/get, `model` list/default, `provider` list/get,
 //! `mcp.list`, `reference.list`, and `skill.list`); other upstream
 //! domains/members are explicit throwing stubs. Registered tools join
@@ -29,7 +31,9 @@
 //! `ctx.tool.reload()` replays the plugin's stored `transform`
 //! callbacks against a fresh editor and re-registers the resulting
 //! tools/overrides/removals/namespaces with `stark-tools`; a failed
-//! replay restores the previous registrations.
+//! replay restores the previous registrations. A successful reload
+//! drops `ctx.tool.hook` registrations from dispatch until
+//! re-registered (a failed reload restores them).
 //!
 //! Scope boundaries (documented divergences from upstream's
 //! Effect/Bun host):

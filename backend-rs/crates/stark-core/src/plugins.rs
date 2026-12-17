@@ -1,6 +1,7 @@
 //! Internal plugin ports — upstream `packages/core/src/plugin/*`
 //! (`optimize`, `verbosity`, `identity`, `goal`, `warming`,
-//! `home-memory`) executed as Rust built-ins behind this host module.
+//! `home-memory`, `fork-notice`) executed as Rust built-ins behind
+//! this host module.
 //!
 //! The host mirrors the upstream shapes that the run loop can honor:
 //! `context`/`compaction`/`generate` hooks mutate the system part 0
@@ -18,8 +19,8 @@
 //! - Goal judge background shells come from the durable shell store
 //!   (this session's running shells only); upstream's idle event also
 //!   carries subagent/image/video/codemode work, which Stark's run
-//!   loop does not enumerate — own-session background jobs gate the
-//!   judge the same way via the job registry poll below.
+//!   loop does not enumerate (no job-registry gate; only own-session
+//!   child runs make the idle hook return early).
 //! - Warming pings are single-message generations (no session
 //!   context) and the cache-miss stop is skipped: Stark's usage
 //!   carries cache reads (`cached_tokens`) but no cache-write count.
@@ -1146,13 +1147,14 @@ async fn judge_error_outcome(
 /// verbatim).
 pub const FORK_NOTICE: &str = "<fork-notice>\nThis conversation is a fork of another conversation, copied up to the previous message. The original conversation keeps going on its own and may be active right now, as may other forks of it.\n- Work started before the fork belongs to the original: background subagents, background shells, schedules, and follow-ups promised there. Their results and notifications go to the original, never here, and you can't continue those subagents. Don't wait for them, redo them, or report their results as yours; if it matters, check what already happened (files, git, PRs, CI).\n- Files, repositories, branches and external services are shared with the original. Before changing something the original was working on (its uncommitted changes, branches, worktrees, PRs, deploys, messages), check its current state, and put work that diverges from it on a new branch or worktree.\n- Otherwise work normally: new tasks need no extra checks, branches or questions.\n- If it's unclear whether this fork or the original should do something, ask.\n</fork-notice>";
 
-/// Admits the fork notice as a queued synthetic (upstream
+/// Admits the fork notice as a parked synthetic (upstream
 /// `session.synthetic({id: msg_fork_notice_<id>, resume: false})`):
-/// delivery waits for the fork's next run via the inbox loop.
-/// Idempotent per fork (same input id).
+/// it never starts a run by itself; it is delivered by the next run
+/// a queued row (or direct admission) triggers. Idempotent per fork
+/// (same input id).
 pub async fn admit_fork_notice(store: &ChatStore, fork_id: &str) {
     let _ = store
-        .admit_input(
+        .admit_input_with_status(
             fork_id,
             &format!("msg_fork_notice_{fork_id}"),
             "synthetic",
@@ -1160,6 +1162,7 @@ pub async fn admit_fork_notice(store: &ChatStore, fork_id: &str) {
             FORK_NOTICE,
             &json!({"description": "Fork notice"}),
             None,
+            "parked",
         )
         .await;
 }
@@ -1171,7 +1174,7 @@ pub async fn admit_fork_notice(store: &ChatStore, fork_id: &str) {
 // currently registered handler (last registration wins). Failures map
 // to upstream error types: `rpc.unavailable` (no registration),
 // `rpc.method_not_found`, `rpc.internal` (handler defect). Declared
-// error schemas are not validated yet (Phase 11 external plugins);
+// error schemas are not validated yet;
 // handlers return typed failures that pass through verbatim.
 // Events publish as `rpc.<definition-id>.<event>` through the sink
 // the server installs at startup (per-session SSE buses).

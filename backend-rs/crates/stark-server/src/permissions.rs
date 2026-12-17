@@ -94,8 +94,11 @@ impl ServerFormBridge {
         }
     }
 
-    /// Upstream `sessionForms` resolves the session before any form
-    /// operation; an unknown session is `Session.NotFoundError`.
+    /// Upstream `sessionForms` resolves the session before the
+    /// operation; checked here for list/create/ask (an unknown
+    /// session is `Session.NotFoundError`). get/state/reply/cancel
+    /// carry no session id over the bridge and enforce ownership in
+    /// the JS host instead.
     async fn require_session(&self, session_id: &str) -> Result<(), FormBridgeError> {
         let Some(store) = &self.store else {
             return Ok(());

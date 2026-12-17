@@ -16,7 +16,7 @@
 //!   updated again (a new prompt) past the turn time.
 //!
 //! Viewed/deleted clears hook their handlers directly. The push
-//! `send` plugin hook is not honored (no plugin host consumer yet).
+//! `send` plugin hook is not honored (no push consumer is wired to the plugin host).
 
 use super::*;
 

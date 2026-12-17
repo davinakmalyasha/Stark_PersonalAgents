@@ -7597,8 +7597,8 @@ fn session_rollout_usage(harness_root: &std::path::Path, chat_id: &str) -> (Valu
     (tokens, cost)
 }
 
-/// `session_info` plus the goal plugin's state (upstream clients read
-/// it via the `opencode.goal` RPC `get`; Stark surfaces it on the\n/// single-session reads until the RPC host lands in Phase 11).
+/// `session_info` plus the goal plugin's state (also readable via the
+/// `opencode.goal` RPC `get`).
 async fn session_info_with_goal(
     state: &ServerState,
     row: &Value,

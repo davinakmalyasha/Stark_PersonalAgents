@@ -513,7 +513,7 @@ async fn close_agent(ctx: &RunContext, args: &Value) -> Result<String, String> {
 /// wait loop re-reads recorded outputs from the child rollout.
 ///
 /// DIVERGES FROM vendor/opencode (packages/core/src/tool/plugin/codemode-agents.ts):
-/// - Spawn depth honors `experimental.subagent_depth` (default 1,
+/// - Spawn depth honors `experimental.subagent_depth` (default 2,
 ///   upstream `SubagentDepth.reached` ancestor walk ≡ Stark
 ///   `AgentRecord.depth`). Upstream's `mode: "primary"` rejection and
 ///   per-agent `subagent` permission assert are not ported: Stark

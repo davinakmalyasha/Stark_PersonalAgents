@@ -11,9 +11,9 @@
 //! that link and revoked with `peer-revoke`.
 //!
 //! DIVERGES FROM vendor/opencode:
-//! - The native `@number0/iroh` binding is not available in this
-//!   Rust build, so peers share the worker link transport the
-//!   workers already have (the home only brokers grants).
+//! - Peer links still ride the existing worker link transport (the
+//!   home brokers peer-accept/connect grants); the home's native
+//!   Iroh home-to-worker reach lives in `stark-server/src/machine_iroh.rs`.
 //! - State is process-global, like the existing connection registry.
 
 use std::collections::{HashMap, HashSet};

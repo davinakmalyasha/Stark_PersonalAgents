@@ -1134,9 +1134,11 @@ remaining divergence is the single-process hub (no
 multi-Location refcount).
 
 Web fetch: the `webfetch` tool (built-in contract tool;
-probe-only `websearch`-style permission action `webfetch` over
-resource `[url]`, saving site patterns `origin` / `origin/*` on
-always-allow) accepts `url`, `format` (`text|markdown|html`,
+permission action `webfetch` over resource `[url]` — the full
+asserting gate on the initial request, probe-only
+`assert_not_denied` (no prompt) on each redirect target — saving
+site patterns `origin` / `origin/*` on always-allow (exact URL when
+there is no parseable origin; nothing for wildcard URLs)) accepts `url`, `format` (`text|markdown|html`,
 default `markdown`) and optional `timeout` seconds (`0 <
 timeout <= 120`, default 30). HTTP/HTTPS URLs only, no
 credentials; redirects (301/302/303/307/308) follow manually up
@@ -1336,14 +1338,17 @@ Ed25519 key by signing `HOME || home-static || h1`, the worker
 proves its key with `MACHINE || worker-static || h2` plus the
 flag byte and 32-byte join secret (zeros for reconnects). A paired
 key reconnects; an unknown key pairs only with a valid unexpired
-join secret (legacy slice-A opaque tokens also accepted). The
+join secret (matching the pending invite's stored
+sha256(secret) base64url digest, spent on the first presenting try;
+legacy slice-A invite hashes are not accepted). The
 home's first transport message is the welcome name (upstream slug
 rules). Rekeying every 2^20 messages both directions; framed
 messages split at 65,518-byte pieces (0x01 more / 0x00 final,
 160 MiB cap). The worker's first framed message must be a valid
 hello (`protocol`, `os`, `arch`, `home`, `instance`, `processes`);
 protocol outside 3–4 gets the best-effort `hello-refused`
-protocol-mismatch hint (with recommended worker version), other
+protocol-mismatch hint (with `recommendedVersion` only when the
+worker protocol is below 3), other
 shapes close silently. Status renders online (hello
 os/arch/version), incompatible (last refusal), offline (paired),
 unpaired. Home identity: raw 32-byte seed at
@@ -1353,7 +1358,8 @@ Protocol 4 (mux-v1) links run the binary channel multiplexer
 control channel JSON messages with MSG_END reassembly and
 half-window updates, dynamic bulk channels with per-channel
 credit budgets and DRR tier scheduling, reset tombstones,
-GOAWAY draining, and resumable snapshots. Driver file operations
+GOAWAY draining, plus resumable-snapshot / cipher-resume primitives
+(no server path persists or restores a resumed link yet). Driver file operations
 use `bulk-read`/`bulk-write` channels on mux links for files over
 64 KiB (and all unbounded reads/streams): `bulk-read` acks carry
 `FileInfo`, buffered reads cap at 64 MiB (16 MiB on workerd
@@ -1503,14 +1509,17 @@ keep-alive loops restarted on each request), home-memory
 daily maintenance: root conversations since the watermark are
 transcribed (upstream cut/limit rules) into an admitted
 maintenance-session prompt, watermark advancing only on
-acceptance), fork-notice (queued synthetic on session fork).
+acceptance), fork-notice (parked synthetic — never starts a run by
+itself; delivered when a later run triggers, upstream `resume:false`).
 
 Documented divergences: external JS plugins load via the QuickJS
 host (`stark-js-host`, activated from `stark-server`'s
 `permissions.rs`); host domains exposed are `tool`, `storage`,
-`options`, `location`, `app`, `ctx.session.form` (over the
-FormService bridge), `permission` (list/get/reply/assert),
-`credential.activate` and read/list `agent`, `model`, `provider`,
+`options`, `location`, `plugin.list`, `app`, `ctx.session.form`
+(over the FormService bridge), `permission`
+(list/get/reply/assert; `permission.hook` throws explicitly —
+permission.evaluate hooks are not consulted), `credential.activate`
+and read/list `agent`, `model`, `provider`,
 `mcp`, `reference`, `skill` — remaining domains (`event`,
 `command`, `session` beyond `form`, `shell`, `rpc`, `worktree`,
 `vcs`, `websearch`, `integration`, `aisdk`, `experimental`,
@@ -1534,8 +1543,10 @@ port upstream `tool/plugin/cross-session.ts` and are exposed only
 while the `session_tools` flag is on (Stark is always a local
 environment). Create resolves its optional `directory` against the
 calling session's directory (existing directories only; `~`
-supported), resolves a runnable agent (missing or hidden agents are
-refused with `Agent <name> can't run a session.`, default `default`),
+supported), resolves a runnable agent through workspace routing
+when omitted (missing or hidden targets are refused with `Agent
+<name> can't run a session.`; an omitted name renders as `default`
+in that message),
 validates `providerID/modelID[#variant]` with upstream
 `Model.resolveRef` reasons (non-chat kinds refused), copies the
 caller's permissions, creates an independent session, and
@@ -1543,16 +1554,19 @@ optionally delivers the initial prompt. Prompt refuses subagent
 targets (`Session X is a subagent. Send it follow-ups with the
 subagent tool instead.`), admits through the durable inbox with
 metadata `{sessionOrigin:{sessionID:<caller>}}`, and maps `queue`
-to queued delivery or steer by default (durable inbox fallback when
-a run is not live). Both refuse callers at the configured
+to queued delivery or steer by default (the row is admitted durably
+first; with a live run it attaches as follow-up/steer, otherwise a
+run starts from the row immediately and it stays queued only when
+admission/claim is refused). Both refuse callers at the configured
 `experimental.subagent_depth` limit (default 2) with `Subagent
 depth limit reached (N), so this session can't reach other
 sessions. Put the result in your final response instead.` Messages
 carrying `sessionOrigin` metadata get the user notice
 `[From session <id> — respond normally here, do not reply back
-unless asked]` prepended whenever LLM history is assembled
-(context, compaction, generate and live steer/follow-up paths); the
-notice survives reloads via persisted message metadata. Divergences:
+unless asked]` prepended while `session_tools` is enabled whenever
+LLM history is assembled (context, compaction, generate and live
+steer/follow-up paths); the notice survives reloads via persisted
+message metadata. Divergences:
 upstream's agent `mode: "subagent"` category has no Stark
 equivalent (hidden agents are refused instead); agent/model/session/
 prompt work runs through a server-installed host hook.
@@ -1832,7 +1846,8 @@ verbatim, replacing prior progress metadata), plus `messageID`/
 `ctx.tool.reload()` replays `tool.transform` callbacks and
 re-registers tools/overrides/removals/namespaces, restoring the
 previous registrations on failure; `ctx.tool.hook` registrations
-are not replayed.
+are not replayed and are dropped from dispatch after a successful
+reload until re-registered (a failed reload restores them).
 Effect-style plugins use a bundled `effect` shim (generators and
 `Effect.fn`/`fnUntraced`, combinator coverage for catch/match/timeout/
 provide/service/fork/schedule, Context services/references and
@@ -1926,8 +1941,11 @@ the owning session's streams. Canonical HTTP surfaces:
 `GET /api/form` (location envelope, pending forms only) and the
 session-scoped routes `GET|POST /api/session/{id}/form`,
 `GET|DELETE …/form/{form_id}` (cancel takes `?message=`), and
-`POST …/form/{form_id}/reply`, answering `{data}` with
-`Form.Info`/`Form.Detail` and upstream's tagged
+`POST …/form/{form_id}/reply`. `GET|POST /api/session/{id}/form`
+answer `{data: Form.Info[]}` / `{data: Form.Info}`,
+`GET …/form/{form_id}` answers `{data: Form.Info + state}`, and
+`POST …/form/{form_id}/reply` and `DELETE …/form/{form_id}?message=`
+answer 204 with no body, with upstream's tagged
 `FormNotFoundError`/`FormAlreadySettledError`/
 `FormInvalidAnswerError` (create conflicts map to
 `ConflictError`, field validation to `InvalidRequestError`).
@@ -2062,7 +2080,9 @@ by a Stark-owned mechanism):
 - Thinking signatures / reasoning replay: no per-part native
   metadata or signed-thinking replay, and no route-level
   `requireSignature` learning (`ThinkingSignature`); reasoning is
-  replayed as text only.
+  not replayed across turns (rollout Reasoning items are ignored by
+  history lowering); within a live run it is appended only to the
+  in-flight messages as plain assistant text.
 - Provider cache affinity: parent-chat fallback only (no
   fork-source chain); gateway affinity headers are sent only in
   `opencode` mode and there is no `prompt_cache_key` request body.

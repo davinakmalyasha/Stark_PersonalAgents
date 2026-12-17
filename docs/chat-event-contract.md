@@ -284,6 +284,27 @@ Compaction follows upstream `session/compaction.ts`:
   (`status`, `reason`, `summary`, `keepID`, model, tokens, error,
   subagent/background lists when the `compaction_jobs` flag is on); the
   kept tail is rebuilt from `keepID` at load, never stored twice.
+- Idle compaction (`idle_compaction`, opt-in): only the final response of
+  a turn calls precompute with `{idle:{started, ttl}}`. Cache lifetime
+  comes from provider usage (`cache_creation.ephemeral_1h/5m_input_tokens`
+  or OpenAI/DeepSeek `input_tokens_details`/`prompt_tokens_details`
+  `cache_write_tokens_details.ttl_30m/12h`, with the shorter lifetime
+  winning for mixed prefixes), else the model's configured `cache.ttl`,
+  else a 1h inactivity window measured from now; lifetimes under 30
+  minutes are ignored. It applies only to root sessions with no running
+  job in their descendants, a non-native model, and a latest measured
+  assistant response of at least 200k prompt tokens on the session model.
+  At the ceiling minus lead the summary starts immediately; otherwise a
+  timer fires at 90% of the TTL, reloads the session/rollout, and verifies
+  the session is not archived, its model/location are unchanged, and the
+  idle anchor still matches. Idle background summaries keep recent context
+  with the normal keep split. A new prompt cancels the pending timer; after
+  the TTL expires and the summary succeeded, resume applies it before the
+  prompt is delivered (same anchor, no outstanding descendant work, tail
+  within budget) and records started/ended compaction events so the next
+  prompt stays a separate user message. Warm or failed summaries are left
+  alone; the background summary usage is reported after draining past the
+  finish event.
 - Live deltas: `compaction_started` `{reason}`, `compaction_completed`
   `{reason, input_tokens, output_tokens, summary}`, `compaction_failed`
   `{reason, error:{type, message}}` (status deltas — the Stark transport
@@ -327,6 +348,12 @@ Shell execution mirrors upstream OpenCode (`Shell`/`Pty` services):
 - The `shell` tool is the model-facing surface: foreground timeouts move
   to the background and notify the session (`<background-result
   kind="shell">`); an explicit background timeout stops the command.
+  With `subagent_join`, the direct and Code Mode schemas/descriptions
+  expose `persistent` (marker and cleanup wording); a persistent shell
+  implies background, has no timeout (durable timeout 0), records
+  `metadata.persistent: true` on the shell record and job row, and is
+  refused inside automations with `Persistent shells cannot be started
+  inside automations.`. Without the flag the marker is ignored.
   Shells run as pipes in the detached persistent-PTY daemon
   (protocol v9, `.deep_agents/pty/`), so they outlive server restarts;
   `STARK_SHELL_DAEMON=0` forces the in-process runner.
@@ -490,7 +517,18 @@ cancel, subagents via the durable-agent cancel.
 Divergences: no `experimental.job.updated` bus events yet (list is
 pull-based); image/video rows are produced only by the generate
 surface's foreground paths (no background job producer — see
-Generate).
+Generate). Shell rows carry `persistent: true` when marked. Under
+`subagent_join`: `cancel` treats pending promotable inbox rows in the
+subtree, descendant running jobs, and a still-running child job row as
+busy before stopping the tree; Code Mode `agent_resume` / worker asks
+join non-persistent owned shells, Code Mode scripts, active descendant
+agents and pending promotable inbox rows while ignoring persistent
+shells; succeeded durable subagent reports and synchronous
+`call_subagent` results hold parent delivery until the same quiescence
+(Stark holds this in the running task and durable-agent mailbox rather
+than upstream persisted held `Job.Service` rows/outbox rehydration);
+closing an agent stops its chat subtree's inbox and background jobs.
+Automation steer wakes read the nested synthetic metadata source.
 
 ## Sessions (`/api/session/*`)
 
@@ -1686,7 +1724,9 @@ descendants to quiescence) and refuses the caller or an ancestor
 `wait` `{}` (registered only when `full_codemode && codemode_wait &&
 !subagent_join`) port upstream `tool/plugin/{cancel,wait}.ts`:
 cancel stops caller-owned running shell/codemode jobs or child
-subagent sessions and returns upstream `{Cancelled|had already
+subagent sessions (under `subagent_join` it also treats pending
+promotable inbox prompts and subtree/own running jobs as busy) and
+returns upstream `{Cancelled|had already
 finished|No running background work}` lines; wait polls running jobs
 for up to 4.5 minutes (`STARK_WAIT_MAX_MS` test hook), claims
 queued background-result notices inline, wakes early on steering
@@ -2163,13 +2203,18 @@ compaction/tool_output/media/warming/agents with per-rule permission
 filtering and allow-rule removal). Tool contract grew to 67 tools
 (write, cancel, wait, opencode.session.interrupt,
 opencode.list_mcp_events; read-only spec filtering now uses the
-inventory guard). Remaining upstream changes are the documented
-service dispositions below (provider plugins/gateway discovery,
-Console consumers for the new config keys, idle compaction,
-subagent_join holding/joining machinery, video providers, OIDC
-identities) and the Rune UI parity work tracked in
-docs/ui-parity-ledger.md. Goal judge/reminder rewrite and the block
-Code Mode catalog/instructions port landed with the step hook and
+inventory guard). Idle compaction end-of-turn timers/cold resume with
+provider cache-TTL reporting; `subagent_join` persistent shells
+(marker wording/schema, background/no-timeout, automation refusal,
+job-row marker), wait-tool suppression, join quiescence in Code Mode
+agents/workers, held reports for durable/synchronous subagents,
+joined cancel busy checks and nested automation wake metadata are all
+ported. Remaining upstream changes are the documented service
+dispositions below (provider plugins/gateway discovery, Console
+consumers for the new config keys, video providers, OIDC identities)
+and the Rune UI parity work tracked in docs/ui-parity-ledger.md. Goal
+judge/reminder rewrite and the block Code Mode
+catalog/instructions port landed with the step hook and
 stored-catalog legacy decoder noted above.
 
 ## Previous sync notes (f3fc5c1)

@@ -97,19 +97,20 @@ async fn interrupt_session(state: &ServerState, args: &Value) -> Result<Value, C
     Ok(json!({"interrupted": true}))
 }
 
-async fn pending_inbox_tree(state: &ServerState, session_id: &str) -> bool {
+async fn pending_inbox_tree(state: &ServerState, session_id: &str, promotable_only: bool) -> bool {
     let mut queue = vec![session_id.to_string()];
     let mut seen = std::collections::HashSet::new();
     while let Some(current) = queue.pop() {
         if !seen.insert(current.clone()) {
             continue;
         }
-        if state
-            .store
-            .list_inputs(&current)
-            .await
-            .is_ok_and(|rows| !rows.is_empty())
-        {
+        if state.store.list_inputs(&current).await.is_ok_and(|rows| {
+            rows.iter().any(|row| {
+                !promotable_only
+                    || (matches!(row.kind.as_str(), "prompt" | "user" | "synthetic")
+                        && matches!(row.delivery.as_str(), "steer" | "queue"))
+            })
+        }) {
             return true;
         }
         if seen.len() > 10_000 {
@@ -178,6 +179,22 @@ async fn cancel_work(state: &ServerState, args: &Value) -> Result<Value, CrossSe
         .and_then(Value::as_array)
         .ok_or_else(|| CrossSessionError::Wrapped("ids are required".to_string()))?;
     let registry = JobRegistry::for_root(state.harness_root.clone());
+    super::refresh_job_statuses(state, &registry).await;
+    let join = stark_config::flags::enabled("subagent_join");
+    let parent_map: std::collections::HashMap<String, String> = state
+        .store
+        .all_chats()
+        .await
+        .iter()
+        .filter_map(|row| {
+            let id = row.get("id").and_then(Value::as_str)?;
+            let parent = row
+                .get("parentChatId")
+                .and_then(Value::as_str)
+                .filter(|parent| !parent.trim().is_empty())?;
+            Some((id.to_string(), parent.to_string()))
+        })
+        .collect();
     let running_own = registry.list(
         &JobFilter {
             session_id: Some(caller_id.to_string()),
@@ -233,11 +250,19 @@ async fn cancel_work(state: &ServerState, args: &Value) -> Result<Value, CrossSe
             &JobFilter {
                 session_id: Some(id.to_string()),
                 status: Some(JobStatus::Running),
+                descendants: true,
                 ..Default::default()
             },
-            &|_| None,
+            &|session| parent_map.get(session).cloned(),
         );
-        let busy = active || !running_jobs.is_empty() || pending_inbox_tree(state, id).await;
+        let join_running = join
+            && registry.all_infos().iter().any(|job| {
+                job.status == JobStatus::Running
+                    && job.kind == JobKind::Subagent
+                    && job.child_session_id.as_deref() == Some(id)
+            });
+        let pending = pending_inbox_tree(state, id, join).await;
+        let busy = active || !running_jobs.is_empty() || pending || join_running;
         if !busy {
             lines.push(if reported {
                 format!("{id} had already finished.")

@@ -526,6 +526,10 @@ pub struct Usage {
     pub total_tokens: u64,
     #[serde(default)]
     pub cost: f64,
+    /// Provider-reported lifetime of new cache writes (Anthropic
+    /// `cache_creation` or OpenAI `cache_write_tokens_details`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_ttl: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -2686,7 +2690,58 @@ fn parse_usage(value: &Value) -> Usage {
             .and_then(Value::as_u64)
             .unwrap_or(input_tokens + output_tokens),
         cost,
+        cache_ttl: usage_cache_ttl(value),
     }
+}
+
+fn cache_ttl_from_raw(raw: &Value) -> Option<String> {
+    if let Some(creation) = raw.get("cache_creation") {
+        if creation
+            .get("ephemeral_1h_input_tokens")
+            .and_then(Value::as_u64)
+            .is_some_and(|tokens| tokens > 0)
+        {
+            return Some("1h".to_string());
+        }
+        if creation
+            .get("ephemeral_5m_input_tokens")
+            .and_then(Value::as_u64)
+            .is_some_and(|tokens| tokens > 0)
+        {
+            return Some("5m".to_string());
+        }
+    }
+    let details = raw
+        .get("input_tokens_details")
+        .or_else(|| raw.get("prompt_tokens_details"));
+    if let Some(writes) = details.and_then(|details| details.get("cache_write_tokens_details")) {
+        // A long-lived prefix can be followed by shorter-lived conversation history.
+        if writes
+            .get("ttl_30m_tokens")
+            .and_then(Value::as_u64)
+            .is_some_and(|tokens| tokens > 0)
+        {
+            return Some("30m".to_string());
+        }
+        if writes
+            .get("ttl_12h_tokens")
+            .and_then(Value::as_u64)
+            .is_some_and(|tokens| tokens > 0)
+        {
+            return Some("12h".to_string());
+        }
+    }
+    None
+}
+
+fn usage_cache_ttl(value: &Value) -> Option<String> {
+    if let Some(found) = cache_ttl_from_raw(value) {
+        return Some(found);
+    }
+    value
+        .get("native")
+        .and_then(Value::as_object)
+        .and_then(|native| native.values().find_map(cache_ttl_from_raw))
 }
 
 #[cfg(test)]
@@ -2748,6 +2803,54 @@ mod tests {
             ProviderEvent::ToolCall { index: 0, id: Some(id), name: Some(name), .. }
             if id == "c1" && name == "read_file"
         ));
+    }
+
+    #[test]
+    fn preserves_cache_write_lifetimes_for_idle_compaction() {
+        let anthropic = parse_usage(&json!({
+            "prompt_tokens": 210000,
+            "completion_tokens": 10,
+            "cache_creation": {
+                "ephemeral_1h_input_tokens": 200000,
+                "ephemeral_5m_input_tokens": 0
+            }
+        }));
+        assert_eq!(anthropic.cache_ttl.as_deref(), Some("1h"));
+        let five = parse_usage(&json!({
+            "cache_creation": {
+                "ephemeral_1h_input_tokens": 0,
+                "ephemeral_5m_input_tokens": 1000
+            }
+        }));
+        assert_eq!(five.cache_ttl.as_deref(), Some("5m"));
+        // Mixed OpenAI prefixes report the shorter lifetime first.
+        let mixed = parse_usage(&json!({
+            "input_tokens_details": {
+                "cache_write_tokens_details": {
+                    "ttl_30m_tokens": 1000,
+                    "ttl_12h_tokens": 20000
+                }
+            }
+        }));
+        assert_eq!(mixed.cache_ttl.as_deref(), Some("30m"));
+        let long = parse_usage(&json!({
+            "prompt_tokens_details": {
+                "cache_write_tokens_details": {
+                    "ttl_30m_tokens": 0,
+                    "ttl_12h_tokens": 20000
+                }
+            }
+        }));
+        assert_eq!(long.cache_ttl.as_deref(), Some("12h"));
+        let zero = parse_usage(&json!({
+            "prompt_tokens_details": {
+                "cache_write_tokens_details": {
+                    "ttl_30m_tokens": 0,
+                    "ttl_12h_tokens": 0
+                }
+            }
+        }));
+        assert_eq!(zero.cache_ttl, None);
     }
 
     #[test]

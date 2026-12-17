@@ -467,15 +467,20 @@ async fn interrupt_agent(ctx: &RunContext, args: &Value) -> Result<String, Strin
     Ok(json!({"previous_status": previous}).to_string())
 }
 
-async fn close_tree(store: &AgentStore, agent: &AgentRecord) -> Result<(), String> {
+async fn close_tree(
+    ctx: &RunContext,
+    store: &AgentStore,
+    agent: &AgentRecord,
+) -> Result<(), String> {
     for child in store
         .list(Some(&agent.id))
         .await
         .map_err(|error| error.to_string())?
     {
-        Box::pin(close_tree(store, &child)).await?;
+        Box::pin(close_tree(ctx, store, &child)).await?;
     }
     crate::cancel_agent_run(&agent.id);
+    stop_chat_work(ctx, &agent.chat_id).await;
     store
         .set_status(&agent.id, "closed", false)
         .await
@@ -495,7 +500,7 @@ async fn close_agent(ctx: &RunContext, args: &Value) -> Result<String, String> {
         return Err("can only close a child agent".to_string());
     }
     let previous = target.status.clone();
-    close_tree(&store, &target).await?;
+    close_tree(ctx, &store, &target).await?;
     Ok(json!({"previous_status": previous}).to_string())
 }
 
@@ -657,14 +662,19 @@ const WORKER_ACK_MESSAGE: &str = "You are a Code Mode worker session. Acknowledg
 /// Upstream `frame()` (codemode-agents.ts): the task prompt a script's
 /// `agent()` child wakes with. The worker recomputes the same text to
 /// count attempts in the child's history.
-fn frame_prompt(prompt: &str, structured: bool) -> String {
+fn frame_prompt(prompt: &str, structured: bool, join: bool) -> String {
     let tail = if structured {
         "- When you are done, call the `structured_output` tool once with your result. Its input schema is the shape the script needs; your turn ends as soon as it is accepted. Do not put the result in a text reply."
     } else {
         "- End with the result itself as your final message: no greetings, confirmations or summary of what you did. If asked for JSON, reply with only the JSON, with no code fence."
     };
+    let background = if join {
+        ""
+    } else {
+        "\n- If a background script or shell command is running and your answer depends on it, wait for it before finishing instead of ending your turn early. Anything still running when the worker closes is stopped."
+    };
     format!(
-        "You are a subagent started by a Code Mode script. The script reads your response as data as soon as you stop; no person reads it.\n- Do the task below, and only that task.\n- If a background script or shell command is running and your answer depends on it, wait for it before finishing instead of ending your turn early. Anything still running when the worker closes is stopped.\n{tail}\n\nTask:\n{prompt}"
+        "You are a subagent started by a Code Mode script. The script reads your response as data as soon as you stop; no person reads it.\n- Do the task below, and only that task.{background}\n{tail}\n\nTask:\n{prompt}"
     )
 }
 
@@ -829,6 +839,7 @@ async fn agent_resume(ctx: &RunContext, input: &Value) -> Result<Value, String> 
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("unknown Code Mode child session {chat_id}"))?;
+    let join = crate::subagent_join_enabled();
     let fresh = loop {
         let Some(current) = store
             .get(&agent.id)
@@ -839,8 +850,13 @@ async fn agent_resume(ctx: &RunContext, input: &Value) -> Result<Value, String> 
         };
         let mut settled = is_terminal(&current.status);
         if settled {
-            let jobs = codemode_worker_jobs(ctx, &chat_id).await;
-            settled = jobs.as_array().is_none_or(|jobs| jobs.is_empty());
+            if join {
+                settled = !crate::child_run_active(&chat_id)
+                    && !subtree_has_join_work(ctx, &store, &chat_id).await;
+            } else {
+                let jobs = codemode_worker_jobs(ctx, &chat_id).await;
+                settled = jobs.as_array().is_none_or(|jobs| jobs.is_empty());
+            }
         }
         if settled {
             break current;
@@ -882,7 +898,11 @@ async fn agent_history(ctx: &RunContext, input: &Value) -> Result<Value, String>
         .collect();
     let only_ack =
         !user_texts.is_empty() && user_texts.iter().all(|text| text == WORKER_ACK_MESSAGE);
-    Ok(json!({"userTexts": user_texts, "onlyAck": only_ack}))
+    Ok(json!({
+        "userTexts": user_texts,
+        "onlyAck": only_ack,
+        "join": crate::subagent_join_enabled(),
+    }))
 }
 
 /// Upstream `recordedOutput`: completed `structured_output` call inputs,
@@ -1273,7 +1293,7 @@ async fn spawn_codemode_child(
     let message = if worker.is_some() {
         WORKER_ACK_MESSAGE.to_string()
     } else {
-        frame_prompt(&prompt, structured)
+        frame_prompt(&prompt, structured, crate::subagent_join_enabled())
     };
     let agent_type = input
         .get("agent")
@@ -1380,7 +1400,12 @@ async fn ask_agent_text(ctx: &RunContext, chat_id: &str, message: &str) -> Resul
             return Err(format!("unknown agent {}", agent.id));
         };
         let changed = fresh.result != before.0 || fresh.updated_at != before.1;
-        if is_terminal(&fresh.status) && changed {
+        if is_terminal(&fresh.status)
+            && changed
+            && (!crate::subagent_join_enabled()
+                || (!crate::child_run_active(chat_id)
+                    && !subtree_has_join_work(ctx, &store, chat_id).await))
+        {
             return agent_final_text(ctx, &fresh).await;
         }
         tokio::select! {
@@ -1391,23 +1416,234 @@ async fn ask_agent_text(ctx: &RunContext, chat_id: &str, message: &str) -> Resul
     }
 }
 
-async fn codemode_worker_jobs(ctx: &RunContext, chat_id: &str) -> Value {
-    let mut jobs: Vec<Value> = Vec::new();
-    if let Ok(store) = stark_store::ShellStore::open(ctx.store.harness_root()).await
-        && let Ok(records) = store.list_by_session(chat_id, 1_000).await
+async fn chat_subtree(ctx: &RunContext, root_chat: &str) -> Vec<String> {
+    use std::collections::{HashSet, VecDeque};
+    let rows = ctx.store.all_chats().await;
+    let mut queue = VecDeque::from([root_chat.to_string()]);
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    while let Some(current) = queue.pop_front() {
+        if !seen.insert(current.clone()) {
+            continue;
+        }
+        out.push(current.clone());
+        for row in &rows {
+            let id = row.get("id").and_then(Value::as_str).unwrap_or("");
+            let parent = row
+                .get("parentChatId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if parent == current && !id.is_empty() && !seen.contains(id) {
+                queue.push_back(id.to_string());
+            }
+        }
+        if seen.len() > 10_000 {
+            break;
+        }
+    }
+    out
+}
+
+fn shell_record_persistent(record: &stark_store::ShellRecord) -> bool {
+    record
+        .metadata
+        .get("persistent")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// Non-persistent background work owned by a session or its descendants:
+/// running shells (skipping persistent shells), running Code Mode scripts,
+/// active descendant agents and pending promotable inbox prompts.
+pub async fn session_join_pending(store: &stark_store::ChatStore, root_chat: &str) -> bool {
+    use std::collections::HashSet;
+    let chats = chat_subtree_store(store, root_chat).await;
+    let chat_set: HashSet<&str> = chats.iter().map(String::as_str).collect();
+
+    // Non-persistent shell work owned by any session in the subtree.
+    if let Ok(shells) = stark_store::ShellStore::open(store.harness_root()).await
+        && let Ok(records) = shells.list_running().await
     {
         for record in records {
+            let owner = record.session_id.as_deref().unwrap_or("");
+            if chat_set.contains(owner) && !shell_record_persistent(&record) {
+                return true;
+            }
+        }
+    }
+
+    // Non-persistent Code Mode scripts still running for the subtree.
+    let dir = store.harness_root().join(".deep_agents").join("codemode");
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(stored) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            let owner = stored.get("chat_id").and_then(Value::as_str).unwrap_or("");
+            if stored.get("status").and_then(Value::as_str) == Some("running")
+                && chat_set.contains(owner)
+                && stored.get("persistent").and_then(Value::as_bool) != Some(true)
+            {
+                return true;
+            }
+        }
+    }
+
+    // Active descendant agents in the subtree (the root's own status is
+    // checked by the caller).
+    if let Ok(agents_store) = stark_store::AgentStore::open(store.harness_root()).await
+        && let Ok(agents) = agents_store.list(None).await
+    {
+        for agent in agents {
+            if agent.chat_id == root_chat {
+                continue;
+            }
+            if chat_set.contains(agent.chat_id.as_str())
+                && !is_terminal(&agent.status)
+                && agent.status != "closed"
+            {
+                return true;
+            }
+        }
+    }
+
+    // Pending promotable inbox prompts in the subtree.
+    for chat in &chats {
+        if let Ok(rows) = store.list_inputs(chat).await
+            && rows.iter().any(|row| {
+                matches!(row.kind.as_str(), "prompt" | "user" | "synthetic")
+                    && matches!(row.delivery.as_str(), "steer" | "queue")
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
+async fn subtree_has_join_work(ctx: &RunContext, _store: &AgentStore, root_chat: &str) -> bool {
+    session_join_pending(&ctx.store, root_chat).await
+}
+
+async fn chat_subtree_store(store: &stark_store::ChatStore, root_chat: &str) -> Vec<String> {
+    use std::collections::{HashSet, VecDeque};
+    let rows = store.all_chats().await;
+    let mut queue = VecDeque::from([root_chat.to_string()]);
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    while let Some(current) = queue.pop_front() {
+        if !seen.insert(current.clone()) {
+            continue;
+        }
+        out.push(current.clone());
+        for row in &rows {
+            let id = row.get("id").and_then(Value::as_str).unwrap_or("");
+            let parent = row
+                .get("parentChatId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if parent == current && !id.is_empty() && !seen.contains(id) {
+                queue.push_back(id.to_string());
+            }
+        }
+        if seen.len() > 10_000 {
+            break;
+        }
+    }
+    out
+}
+
+async fn stop_chat_work(ctx: &RunContext, root_chat: &str) {
+    let chats = chat_subtree(ctx, root_chat).await;
+    let root = ctx.store.harness_root();
+    let shells = stark_store::ShellStore::open(root).await.ok();
+    let shell_manager = stark_tools::shell::ShellManager::for_harness(root).await;
+    let jobs = stark_tools::CodeModeJobManager::for_root(root);
+    let registry = stark_tools::job_registry::JobRegistry::for_root(root.to_path_buf());
+    for chat in &chats {
+        if let Ok(rows) = ctx.store.list_inputs(chat).await {
+            for row in rows {
+                let _ = ctx.store.cancel_input(&row.id).await;
+            }
+        }
+        if let Some(shells) = &shells
+            && let Ok(records) = shells.list_by_session(chat, 1_000).await
+        {
+            for record in records {
+                if record.status == "running" {
+                    let _ = shell_manager.stop(&record.id, "killed").await;
+                }
+            }
+        }
+        let dir = root.join(".deep_agents").join("codemode");
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            let manager = stark_tools::WorkerManager::for_chat(root, chat);
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                    continue;
+                }
+                let Ok(raw) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                let Ok(stored) = serde_json::from_str::<Value>(&raw) else {
+                    continue;
+                };
+                let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                    continue;
+                };
+                if stored.get("chat_id").and_then(Value::as_str) == Some(chat.as_str())
+                    && stored.get("status").and_then(Value::as_str) == Some("running")
+                {
+                    if !manager.cancel(id).await {
+                        jobs.finish(id, stark_tools::CodeModeJobStatus::Cancelled, None, None);
+                    }
+                    registry.update(
+                        id,
+                        stark_tools::job_registry::JobStatus::Cancelled,
+                        None,
+                        None,
+                    );
+                }
+            }
+        }
+    }
+}
+
+async fn codemode_worker_jobs(ctx: &RunContext, chat_id: &str) -> Value {
+    let chats = chat_subtree(ctx, chat_id).await;
+    let chat_set: std::collections::HashSet<&str> = chats.iter().map(String::as_str).collect();
+    let mut jobs: Vec<Value> = Vec::new();
+    if let Ok(store) = stark_store::ShellStore::open(ctx.store.harness_root()).await
+        && let Ok(records) = store.list_running().await
+    {
+        for record in records {
+            let owner = record.session_id.as_deref().unwrap_or("");
+            if !chat_set.contains(owner) {
+                continue;
+            }
             if record.status != "running" {
                 continue;
             }
-            jobs.push(json!({
+            let mut item = json!({
                 "id": record.id,
                 "kind": "shell",
                 "title": record.command.chars().take(80).collect::<String>(),
                 "command": record.command,
                 "status": "running",
                 "startedAt": record.started_ms,
-            }));
+            });
+            if shell_record_persistent(&record) {
+                item["persistent"] = json!(true);
+            }
+            jobs.push(item);
         }
     }
     let dir = ctx
@@ -1427,7 +1663,8 @@ async fn codemode_worker_jobs(ctx: &RunContext, chat_id: &str) -> Value {
             let Ok(stored) = serde_json::from_str::<Value>(&raw) else {
                 continue;
             };
-            if stored.get("chat_id").and_then(Value::as_str) != Some(chat_id)
+            let owner = stored.get("chat_id").and_then(Value::as_str).unwrap_or("");
+            if !chat_set.contains(owner)
                 || stored.get("status").and_then(Value::as_str) != Some("running")
             {
                 continue;
@@ -1816,5 +2053,145 @@ mod tests {
             "{}",
             out.content
         );
+    }
+    #[test]
+    fn subagent_join_frame_drops_background_wait_instruction() {
+        let off = frame_prompt("Do it", true, false);
+        assert!(off.contains("wait for it before finishing"), "{off}");
+        let on = frame_prompt("Do it", true, true);
+        assert!(!on.contains("wait for it before finishing"), "{on}");
+        assert!(on.contains("structured_output"), "{on}");
+    }
+
+    #[tokio::test]
+    async fn codemode_join_waits_for_owned_work_and_skips_persistent_shells() {
+        let _flags = crate::set_subagent_join_flag_for_test(true);
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path()).await;
+        let started = codemode_agents_call(
+            &ctx,
+            "agent_start",
+            &json!([{"prompt": "do it", "runID": "run-join"}]),
+        )
+        .await
+        .expect("agent_start");
+        let child_chat = started["childSessionID"].as_str().unwrap().to_string();
+        let agents = AgentStore::open(dir.path()).await.unwrap();
+        let child = agents.by_chat(&child_chat).await.unwrap().unwrap();
+        agents
+            .finish(&child.id, "completed", "child done", json!({}))
+            .await
+            .unwrap();
+        agents
+            .set_status(&child.id, "completed", false)
+            .await
+            .unwrap();
+
+        let shells = stark_store::ShellStore::open(dir.path()).await.unwrap();
+        let record = |id: &str, persistent: bool| stark_store::ShellRecord {
+            id: id.to_string(),
+            command: "serve".to_string(),
+            cwd: dir.path().to_string_lossy().to_string(),
+            shell: "sh".to_string(),
+            file: dir
+                .path()
+                .join(format!("{id}.out"))
+                .to_string_lossy()
+                .to_string(),
+            pid: None,
+            status: "running".to_string(),
+            exit: None,
+            signal: None,
+            killed: None,
+            metadata: if persistent {
+                json!({"persistent": true})
+            } else {
+                json!({})
+            },
+            tool_call: None,
+            session_id: Some(child_chat.clone()),
+            call_id: None,
+            timeout_deadline_ms: None,
+            stop_reason: None,
+            retain: false,
+            started_ms: 1,
+            completed_ms: None,
+            read_cursor: 0,
+        };
+
+        // A non-persistent shell holds the join until it exits.
+        shells
+            .create(&record("sh_join_owned", false))
+            .await
+            .unwrap();
+        let waiting = {
+            let ctx = context(dir.path()).await;
+            let child_chat = child_chat.clone();
+            tokio::spawn(async move {
+                codemode_agents_call(&ctx, "agent_resume", &json!([child_chat])).await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(
+            !waiting.is_finished(),
+            "non-persistent shell must be joined"
+        );
+        shells
+            .finish("sh_join_owned", "exited", Some(0), None, None, 2)
+            .await
+            .unwrap();
+        let resumed = tokio::time::timeout(Duration::from_secs(3), waiting)
+            .await
+            .expect("join settles")
+            .unwrap()
+            .expect("agent_resume");
+        assert_eq!(resumed["text"], json!("child done"));
+
+        // A persistent shell does not hold the join.
+        shells
+            .create(&record("sh_join_persistent", true))
+            .await
+            .unwrap();
+        let resumed = tokio::time::timeout(
+            Duration::from_secs(1),
+            codemode_agents_call(&ctx, "agent_resume", &json!([child_chat.clone()])),
+        )
+        .await
+        .expect("persistent shell does not block")
+        .expect("agent_resume");
+        assert_eq!(resumed["text"], json!("child done"));
+
+        // A pending promotable inbox row holds it too.
+        ctx.store
+            .admit_input(
+                &child_chat,
+                "msg-join-pending",
+                "synthetic",
+                "queue",
+                "later",
+                &json!({}),
+                None,
+            )
+            .await
+            .unwrap();
+        let waiting = {
+            let ctx = context(dir.path()).await;
+            let child_chat = child_chat.clone();
+            tokio::spawn(async move {
+                codemode_agents_call(&ctx, "agent_resume", &json!([child_chat])).await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(!waiting.is_finished(), "pending inbox must be joined");
+        ctx.store.cancel_input("msg-join-pending").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), waiting)
+            .await
+            .expect("pending inbox release settles")
+            .unwrap()
+            .expect("agent_resume");
+
+        let _ = shells
+            .finish("sh_join_persistent", "killed", None, None, None, 3)
+            .await;
     }
 }

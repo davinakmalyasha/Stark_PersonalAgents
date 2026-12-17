@@ -354,6 +354,30 @@ pub struct CompactOutcome {
     pub spent: Tokens,
 }
 
+/// A ready idle compaction summary applied before delivering the next prompt.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResumedCompaction {
+    pub data: ResultData,
+    pub spent: Tokens,
+}
+
+/// The provider's cache window for the response that ended a turn.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IdleRequest {
+    /// Step start time (epoch millis) when the cache write was made.
+    pub started: i64,
+    /// Provider-reported cache lifetime (for example `"1h"` or `"30m"`).
+    pub ttl: Option<String>,
+}
+
+/// Optional inputs to `precompute`: a current size estimate and/or the idle
+/// cache window from the final response of a turn.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Preparation {
+    pub estimate: Option<Estimate>,
+    pub idle: Option<IdleRequest>,
+}
+
 pub enum Trigger {
     Auto { estimate: Option<Estimate> },
     Overflow { estimate: Option<Estimate> },
@@ -959,15 +983,29 @@ async fn stream_summary(
         Err(error) => return Err(classify_error(&error)),
     };
     let mut text = String::new();
+    let mut finish_seen = false;
     loop {
-        let event = tokio::select! {
-            _ = cancel.cancelled() => {
-                return Err(SendError::Failure(Failure::new("compaction.interrupted", "Compaction was interrupted")));
+        let event = if finish_seen {
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    return Err(SendError::Failure(Failure::new("compaction.interrupted", "Compaction was interrupted")));
+                }
+                event = tokio::time::timeout(std::time::Duration::from_millis(200), stream.next()) => event.unwrap_or_default()
             }
-            event = stream.next() => event,
+        } else {
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    return Err(SendError::Failure(Failure::new("compaction.interrupted", "Compaction was interrupted")));
+                }
+                event = stream.next() => event,
+            }
         };
         match event {
-            Some(Ok(ProviderEvent::Text(chunk))) => text.push_str(&chunk),
+            Some(Ok(ProviderEvent::Text(chunk))) => {
+                if !finish_seen {
+                    text.push_str(&chunk);
+                }
+            }
             Some(Ok(ProviderEvent::Usage(usage))) => {
                 let recorded = tokens_from_usage(&usage);
                 *spend = spend.add(&recorded);
@@ -996,10 +1034,16 @@ async fn stream_summary(
                         retryable: false,
                     });
                 }
-                _ => break,
+                Some(_) => finish_seen = true,
+                None => break,
             },
             Some(Ok(_)) => {}
-            Some(Err(error)) => return Err(classify_error(&error)),
+            Some(Err(error)) => {
+                if finish_seen {
+                    break;
+                }
+                return Err(classify_error(&error));
+            }
             None => break,
         }
     }
@@ -1261,6 +1305,7 @@ fn flatten_and_drop_oldest(
 
 struct BackgroundCtx {
     sink: Option<Arc<Mutex<Vec<Tokens>>>>,
+    idle: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1363,9 +1408,15 @@ async fn summarize_inner(
     store: Option<&stark_store::ChatStore>,
     spend: &mut Tokens,
 ) -> Result<ResultData, Failure> {
-    let keep_id = match split_conversation(entries, keep) {
+    let split_keep_id = match split_conversation(entries, keep) {
         Some(keep_id) => keep_id,
         None => return Err(nothing_to_compact()),
+    };
+    // Near the limit, new messages form the tail. An idle session may only add a single reply, so keep recent context too.
+    let keep_id = if background.as_ref().is_some_and(|context| !context.idle) {
+        None
+    } else {
+        split_keep_id
     };
     let previous = crate::history::previous_compaction(entries);
     let prompt = build_prompt(
@@ -1541,7 +1592,16 @@ async fn summarize_inner(
 // ---------------------------------------------------------------------------
 // Precompute (background summaries held for swap-in)
 
+#[derive(Clone, Debug)]
+struct IdleWindow {
+    id: String,
+    #[allow(dead_code)]
+    start: i64,
+    expires: i64,
+}
+
 pub struct Precomputed {
+    idle: Option<IdleWindow>,
     first_id: Option<String>,
     keep_id: String,
     tail_limit: f64,
@@ -1554,6 +1614,21 @@ pub struct Precomputed {
 fn precomputed_map() -> &'static Mutex<HashMap<String, Precomputed>> {
     static MAP: OnceLock<Mutex<HashMap<String, Precomputed>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn idle_timers() -> &'static Mutex<HashMap<String, tokio::task::JoinHandle<()>>> {
+    static TIMERS: OnceLock<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>> = OnceLock::new();
+    TIMERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cancel_idle_timer(session_id: &str) {
+    if let Some(handle) = idle_timers()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .remove(session_id)
+    {
+        handle.abort();
+    }
 }
 
 fn held_index(held: &Precomputed, loaded: &Loaded) -> Option<usize> {
@@ -1597,41 +1672,233 @@ fn cache_lifetime(ttl: Option<&str>) -> f64 {
     value * multiplier
 }
 
-/// Starts a background summary when the context nears the ceiling. Never
-/// waits for it. Mirrors upstream `precompute` guards (anchor, held
-/// summary reuse/replacement, model switch, cache age).
-#[allow(clippy::too_many_arguments)]
-pub async fn precompute(
-    loaded: Loaded,
-    estimate: Option<Estimate>,
-    provider: Provider,
-    cancel: CancellationToken,
+/// Running background jobs owned by a Session or its descendants. Producer
+/// stores are authoritative when present (the generic mirror can lag).
+async fn descendant_running_jobs(
+    store: &stark_store::ChatStore,
     session_id: &str,
-    affinity: &str,
-    store: Option<stark_store::ChatStore>,
-) {
-    let settings = settings();
-    if !settings.background || !settings.auto || loaded.model.native {
-        return;
+) -> Vec<stark_tools::job_registry::JobInfo> {
+    use stark_tools::job_registry::{JobFilter, JobKind, JobRegistry, JobStatus};
+    let chats = store.all_chats().await;
+    let mut parents: HashMap<String, String> = HashMap::new();
+    for chat in &chats {
+        let Some(id) = chat.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if let Some(parent) = chat
+            .get("parentChatId")
+            .and_then(Value::as_str)
+            .filter(|parent| !parent.trim().is_empty())
+        {
+            parents.insert(id.to_string(), parent.to_string());
+        }
     }
-    let ceiling = calculate_ceiling(&loaded.model.limit, &settings.buffer);
-    let estimate = estimate.unwrap_or_else(|| estimate_prompt(&loaded));
-    let first_measured = loaded
+    let registry = JobRegistry::for_root(store.harness_root());
+    let rows = registry.list(
+        &JobFilter {
+            session_id: Some(session_id.to_string()),
+            status: Some(JobStatus::Running),
+            descendants: true,
+            ..Default::default()
+        },
+        &|id| parents.get(id).cloned(),
+    );
+    if rows.is_empty() {
+        return rows;
+    }
+    let root = store.harness_root();
+    let agents = stark_store::AgentStore::open(root).await.ok();
+    let shells = stark_store::ShellStore::open(root).await.ok();
+    let mut running = Vec::new();
+    for info in rows {
+        match info.kind {
+            JobKind::Shell => {
+                if let Some(shell_id) = info.shell_id.as_deref()
+                    && let Some(shells) = &shells
+                    && let Ok(Some(record)) = shells.get(shell_id).await
+                    && record.status != "running"
+                {
+                    continue;
+                }
+                running.push(info);
+            }
+            JobKind::Subagent => {
+                if let Some(child) = info.child_session_id.as_deref()
+                    && let Some(agents) = &agents
+                    && let Ok(Some(agent)) = agents.by_chat(child).await
+                    && matches!(
+                        agent.status.as_str(),
+                        "completed" | "failed" | "cancelled" | "interrupted" | "closed"
+                    )
+                {
+                    continue;
+                }
+                running.push(info);
+            }
+            _ => running.push(info),
+        }
+    }
+    running
+}
+
+async fn idle_anchor(
+    loaded: &Loaded,
+    store: Option<&stark_store::ChatStore>,
+    session_id: &str,
+) -> Option<String> {
+    let settings = settings();
+    if !settings.auto || !settings.background || loaded.model.native {
+        return None;
+    }
+    let store = store?;
+    let chat = store.get_chat(session_id).await.ok().flatten()?;
+    if !chat
+        .get("parentChatId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .is_empty()
+    {
+        return None;
+    }
+    let anchor = loaded
         .entries
         .iter()
-        .find(|entry| has_measured_prompt(entry, &loaded.model));
-    let cycle_start = first_measured
-        .and_then(|entry| match &entry.kind {
-            EntryKind::Assistant { tokens, .. } => {
-                tokens.map(|tokens| tokens.prompt_tokens() as f64)
-            }
-            _ => None,
-        })
-        .unwrap_or(0.0);
-    let lead = PRECOMPUTE_LEAD.min((ceiling - cycle_start) / 2.0);
-    if (estimate.total() as f64) < ceiling - lead {
-        return;
+        .rev()
+        .find(|entry| matches!(entry.kind, EntryKind::Assistant { .. }))?;
+    let EntryKind::Assistant {
+        tokens,
+        model,
+        errored,
+        ..
+    } = &anchor.kind
+    else {
+        return None;
+    };
+    if *errored {
+        return None;
     }
+    let tokens = tokens.as_ref()?;
+    let model = model.as_ref()?;
+    if model.provider_id != loaded.model.provider_id
+        || model.id != loaded.model.ref_id
+        || model.variant != loaded.model.variant
+    {
+        return None;
+    }
+    if !has_measured_prompt(anchor, &loaded.model) {
+        return None;
+    }
+    if tokens.prompt_tokens() < 200_000 {
+        return None;
+    }
+    if !idle_compaction_enabled() {
+        return None;
+    }
+    if !descendant_running_jobs(store, session_id).await.is_empty() {
+        return None;
+    }
+    Some(anchor.id.clone())
+}
+
+async fn idle_window(
+    loaded: &Loaded,
+    request: &IdleRequest,
+    store: Option<&stark_store::ChatStore>,
+    session_id: &str,
+) -> Option<IdleWindow> {
+    let lifetime = request
+        .ttl
+        .clone()
+        .or_else(|| loaded.model.cache_ttl.clone());
+    // With no cache signal, time inactivity instead. Don't change the normal background cache-age guard.
+    let ttl = cache_lifetime(lifetime.as_deref().or(Some("1h")));
+    if ttl < 30.0 * 60_000.0 {
+        return None;
+    }
+    let id = idle_anchor(loaded, store, session_id).await?;
+    let start = if lifetime.is_some() {
+        request.started
+    } else {
+        now_ms()
+    };
+    Some(IdleWindow {
+        id,
+        start: start + (ttl * 0.9) as i64,
+        expires: start + ttl as i64,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct SessionSnapshot {
+    model: String,
+    workspace_id: String,
+    workspace_path: String,
+}
+
+fn session_snapshot(chat: &Value) -> SessionSnapshot {
+    let text = |key: &str| {
+        chat.get(key)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    SessionSnapshot {
+        model: text("model"),
+        workspace_id: text("workspaceId"),
+        workspace_path: text("workspacePath"),
+    }
+}
+
+async fn reload_idle_loaded(
+    store: &stark_store::ChatStore,
+    session_id: &str,
+    template: &Loaded,
+    snapshot: &SessionSnapshot,
+) -> Option<Loaded> {
+    if store.chat_is_archived(session_id).await {
+        return None;
+    }
+    let chat = store.get_chat(session_id).await.ok().flatten()?;
+    if session_snapshot(&chat) != *snapshot {
+        return None;
+    }
+    let lines = stark_store::rollout::find_rollout(store.harness_root(), session_id)
+        .map(|path| stark_store::rollout::read_rollout(&path))
+        .unwrap_or_default();
+    let epoch = store
+        .instruction_epoch_start(session_id)
+        .await
+        .ok()
+        .flatten();
+    let boundary = crate::history::Boundary::Model(crate::history::ModelRef {
+        provider_id: template.model.provider_id.clone(),
+        id: template.model.ref_id.clone(),
+        variant: template.model.variant.clone(),
+    });
+    let mut entries = crate::history::load_entries(&lines, &boundary, epoch);
+    crate::history::hydrate_entry_images(store, &mut entries).await;
+    Some(Loaded {
+        entries,
+        ..template.clone()
+    })
+}
+
+/// Starts a held background summary of everything before the latest measured
+/// response. Reuses, replaces, or counts failures against an existing held
+/// summary exactly like upstream `startSummary`.
+#[allow(clippy::too_many_arguments)]
+async fn start_summary(
+    loaded: &Loaded,
+    window: Option<IdleWindow>,
+    idle: bool,
+    provider: &Provider,
+    cancel: &CancellationToken,
+    session_id: &str,
+    affinity: &str,
+    store: Option<&stark_store::ChatStore>,
+) {
+    let settings = settings();
     let Some(anchor_index) = loaded
         .entries
         .iter()
@@ -1642,7 +1909,9 @@ pub async fn precompute(
     if anchor_index == 0 {
         return;
     }
-    let anchor = loaded.entries[anchor_index].clone();
+    let Some(anchor) = loaded.entries.get(anchor_index) else {
+        return;
+    };
     let EntryKind::Assistant {
         tokens: anchor_tokens,
         model: anchor_model,
@@ -1654,9 +1923,17 @@ pub async fn precompute(
     if anchor_tokens.is_none() {
         return;
     }
-    // Existing held summary: keep, replace, or count the failure.
+    let anchor_model = match anchor_model {
+        Some(model) => model.clone(),
+        None => return,
+    };
+    let anchor_id = anchor.id.clone();
+
+    let mut failures = 0usize;
     {
-        let mut map = precomputed_map().lock().unwrap();
+        let mut map = precomputed_map()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         if let Some(existing) = map.get(session_id) {
             let finished = existing
                 .handle
@@ -1664,18 +1941,19 @@ pub async fn precompute(
                 .is_some_and(|handle| handle.is_finished());
             let failed =
                 finished && matches!(existing.outcome.lock().unwrap().as_ref(), Some(Err(_)));
-            let failures = existing.failures + usize::from(failed);
-            match held_index(existing, &loaded) {
+            failures = existing.failures + usize::from(failed);
+            match held_index(existing, loaded) {
                 Some(index)
-                    if !failed && tail_tokens(&loaded, index) as f64 <= existing.tail_limit =>
+                    if !failed && tail_tokens(loaded, index) as f64 <= existing.tail_limit =>
                 {
+                    if window.is_some()
+                        && let Some(entry) = map.get_mut(session_id)
+                    {
+                        entry.idle = window;
+                    }
                     return;
                 }
-                Some(index)
-                    if existing.keep_id == anchor.id || failures >= PRECOMPUTE_MAX_FAILURES =>
-                {
-                    let _ = index;
-                    // Update the failure count in place and stop here.
+                Some(_) if existing.keep_id == anchor_id || failures >= PRECOMPUTE_MAX_FAILURES => {
                     if let Some(entry) = map.get_mut(session_id) {
                         entry.failures = failures;
                     }
@@ -1683,29 +1961,28 @@ pub async fn precompute(
                 }
                 _ => {}
             }
+            tracing::info!("background compaction replaced");
             if let Some(mut old) = map.remove(session_id)
                 && let Some(handle) = old.handle.take()
             {
                 handle.abort();
             }
-            // Carry the failure count into the new held summary below by
-            // reinserting a placeholder is overkill; failures reset is a
-            // behavior detail only visible after repeated background
-            // failures, tracked on the new entry.
-            let _ = failures;
         }
     }
-    // After a model switch nothing is cached for the new model yet.
-    if anchor_model
-        .as_ref()
-        .is_some_and(|model| model.id != loaded.model.ref_id)
+    // After a model switch nothing is cached for the new model yet; wait until its first response has written it.
+    if anchor_model.provider_id != loaded.model.provider_id
+        || anchor_model.id != loaded.model.ref_id
+        || anchor_model.variant != loaded.model.variant
     {
         return;
     }
-    let age = now_ms() - anchor.time_ms.max(0);
-    if anchor.time_ms > 0
-        && (age as f64) > cache_lifetime(loaded.model.cache_ttl.as_deref()) - CACHE_MARGIN
-    {
+    let expires = window
+        .as_ref()
+        .map(|window| window.expires)
+        .unwrap_or_else(|| {
+            anchor.time_ms + cache_lifetime(loaded.model.cache_ttl.as_deref()) as i64
+        });
+    if now_ms() > expires - CACHE_MARGIN as i64 {
         return;
     }
     let cap = budget_cap(&loaded.model, &settings.buffer);
@@ -1723,7 +2000,7 @@ pub async fn precompute(
     let task_cancel = cancel.clone();
     let task_session = session_id.to_string();
     let task_affinity = affinity.to_string();
-    let task_store = store.clone();
+    let task_store = store.cloned();
     let keep = settings.keep;
     let handle = tokio::spawn(async move {
         let mut spend = Tokens::default();
@@ -1734,7 +2011,7 @@ pub async fn precompute(
             &context.entries.clone(),
             cap,
             keep,
-            Some(BackgroundCtx { sink }),
+            Some(BackgroundCtx { sink, idle }),
             &task_provider,
             &task_cancel,
             &task_session,
@@ -1745,18 +2022,245 @@ pub async fn precompute(
         .await;
         *task_outcome.lock().unwrap() = Some(result);
     });
-    precomputed_map().lock().unwrap().insert(
-        session_id.to_string(),
-        Precomputed {
-            first_id: loaded.entries.first().map(|entry| entry.id.clone()),
-            keep_id: anchor.id.clone(),
-            tail_limit: (cap * PRECOMPUTED_TAIL_SHARE).floor(),
-            failures: 0,
-            usage,
-            outcome,
-            handle: Some(handle),
-        },
+    precomputed_map()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .insert(
+            session_id.to_string(),
+            Precomputed {
+                idle: window,
+                first_id: loaded.entries.first().map(|entry| entry.id.clone()),
+                keep_id: anchor_id,
+                tail_limit: (cap * PRECOMPUTED_TAIL_SHARE).floor(),
+                failures,
+                usage,
+                outcome,
+                handle: Some(handle),
+            },
+        );
+}
+
+/// Starts a background summary when the context nears the ceiling, or arms
+/// the idle write timer at the end of a turn. Never waits for it.
+#[allow(clippy::too_many_arguments)]
+pub async fn precompute(
+    loaded: Loaded,
+    options: Preparation,
+    provider: Provider,
+    cancel: CancellationToken,
+    session_id: &str,
+    affinity: &str,
+    store: Option<stark_store::ChatStore>,
+) {
+    let settings = settings();
+    if !settings.background || !settings.auto || loaded.model.native {
+        return;
+    }
+    let ceiling = calculate_ceiling(&loaded.model.limit, &settings.buffer);
+    let estimate = options.estimate.unwrap_or_else(|| estimate_prompt(&loaded));
+    let first_measured = loaded
+        .entries
+        .iter()
+        .find(|entry| has_measured_prompt(entry, &loaded.model));
+    let cycle_start = first_measured
+        .and_then(|entry| match &entry.kind {
+            EntryKind::Assistant { tokens, .. } => {
+                tokens.map(|tokens| tokens.prompt_tokens() as f64)
+            }
+            _ => None,
+        })
+        .unwrap_or(0.0);
+    let window = match &options.idle {
+        Some(request) => idle_window(&loaded, request, store.as_ref(), session_id).await,
+        None => None,
+    };
+    let lead = PRECOMPUTE_LEAD.min((ceiling - cycle_start) / 2.0);
+    if (estimate.total() as f64) >= ceiling - lead {
+        start_summary(
+            &loaded,
+            window,
+            false,
+            &provider,
+            &cancel,
+            session_id,
+            affinity,
+            store.as_ref(),
+        )
+        .await;
+        return;
+    }
+    let Some(window) = window else {
+        return;
+    };
+    let Some(store) = store else {
+        return;
+    };
+    let Some(chat) = store.get_chat(session_id).await.ok().flatten() else {
+        return;
+    };
+    let snapshot = session_snapshot(&chat);
+    cancel_idle_timer(session_id);
+    let template = Loaded {
+        entries: Vec::new(),
+        ..loaded.clone()
+    };
+    let task_provider = provider.clone();
+    let task_cancel = cancel.clone();
+    let task_session = session_id.to_string();
+    let task_affinity = affinity.to_string();
+    let timer_window = window;
+    let handle = tokio::spawn(async move {
+        let delay = (timer_window.start - now_ms()).max(0) as u64;
+        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        let Some(fresh) = reload_idle_loaded(&store, &task_session, &template, &snapshot).await
+        else {
+            return;
+        };
+        if idle_anchor(&fresh, Some(&store), &task_session)
+            .await
+            .as_deref()
+            != Some(timer_window.id.as_str())
+        {
+            return;
+        }
+        start_summary(
+            &fresh,
+            Some(timer_window),
+            true,
+            &task_provider,
+            &task_cancel,
+            &task_session,
+            &task_affinity,
+            Some(&store),
+        )
+        .await;
+    });
+    idle_timers()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .insert(session_id.to_string(), handle);
+}
+
+/// Applies a ready idle summary before the next prompt is promoted. A warm or
+/// failed held summary leaves the next prompt alone. Clears the pending idle
+/// timer on any activity (upstream `SessionCompaction.resume`).
+pub async fn resume(
+    loaded: &Loaded,
+    cancel: &CancellationToken,
+    session_id: &str,
+    store: Option<&stark_store::ChatStore>,
+) -> Option<ResumedCompaction> {
+    cancel_idle_timer(session_id);
+    let idle_id = {
+        let map = precomputed_map()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let held = map.get(session_id)?;
+        let idle = held.idle.as_ref()?;
+        if now_ms() < idle.expires {
+            return None;
+        }
+        let ready = held
+            .handle
+            .as_ref()
+            .is_some_and(|handle| handle.is_finished());
+        if !ready {
+            return None;
+        }
+        if !matches!(held.outcome.lock().unwrap().as_ref(), Some(Ok(_))) {
+            return None;
+        }
+        idle.id.clone()
+    };
+    if idle_anchor(loaded, store, session_id).await.as_deref() != Some(idle_id.as_str()) {
+        return None;
+    }
+    let held = precomputed_map()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .remove(session_id)?;
+    let settings = settings();
+    let budget = budget_cap(&loaded.model, &settings.buffer);
+    let (data, usage) = use_precomputed(held, loaded, budget, false, cancel).await?;
+    let spent = usage
+        .iter()
+        .fold(Tokens::default(), |total, recorded| total.add(recorded));
+    Some(ResumedCompaction { data, spent })
+}
+
+#[cfg(test)]
+pub(crate) fn idle_summary_ready_for_test(session_id: &str) -> bool {
+    let map = precomputed_map()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let Some(held) = map.get(session_id) else {
+        return false;
+    };
+    held.idle.is_some() && held.outcome.lock().unwrap().is_some()
+}
+
+#[cfg(test)]
+pub(crate) fn expire_idle_summary_for_test(session_id: &str) -> bool {
+    let mut map = precomputed_map()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let Some(held) = map.get_mut(session_id) else {
+        return false;
+    };
+    let Some(idle) = held.idle.as_mut() else {
+        return false;
+    };
+    idle.expires = now_ms() - 1;
+    true
+}
+
+#[cfg(test)]
+pub(crate) fn clear_idle_summary_for_test(session_id: &str) {
+    precomputed_map()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .remove(session_id);
+    cancel_idle_timer(session_id);
+}
+
+#[cfg(test)]
+static IDLE_FLAG_TEST_LOCK: Mutex<()> = Mutex::new(());
+#[cfg(test)]
+static IDLE_FLAG_TEST_OVERRIDE: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(-1);
+
+#[cfg(test)]
+pub(crate) struct IdleFlagGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl Drop for IdleFlagGuard {
+    fn drop(&mut self) {
+        IDLE_FLAG_TEST_OVERRIDE.store(-1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_idle_flag_for_test(enabled: bool) -> IdleFlagGuard {
+    let lock = IDLE_FLAG_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    IDLE_FLAG_TEST_OVERRIDE.store(
+        if enabled { 1 } else { 0 },
+        std::sync::atomic::Ordering::SeqCst,
     );
+    IdleFlagGuard { _lock: lock }
+}
+
+fn idle_compaction_enabled() -> bool {
+    #[cfg(test)]
+    {
+        let value = IDLE_FLAG_TEST_OVERRIDE.load(std::sync::atomic::Ordering::SeqCst);
+        if value >= 0 {
+            return value == 1;
+        }
+    }
+    stark_config::flags::enabled("idle_compaction")
 }
 
 fn now_ms() -> i64 {
@@ -1805,7 +2309,10 @@ async fn use_precomputed(
     let outcome = held.outcome.lock().unwrap().clone()?;
     match outcome {
         Ok(mut data) => {
-            data.keep_id = Some(held.keep_id.clone());
+            // Background summaries without an explicit kept range retain the
+            // targeted response and everything after it. Idle summaries keep
+            // their own recent-context boundary when present.
+            data.keep_id = data.keep_id.or_else(|| Some(held.keep_id.clone()));
             let usage = held.usage.lock().unwrap().clone();
             Some((data, usage))
         }
@@ -1833,6 +2340,7 @@ pub async fn compact(
     cancel: &CancellationToken,
     call: &CompactCall,
 ) -> Outcome {
+    cancel_idle_timer(&call.session_id);
     let settings = settings();
     let reason = trigger.reason();
     if reason != "manual" && !settings.auto {
@@ -2232,5 +2740,377 @@ mod tests {
     fn boundary_still_loads_latest() {
         // Sanity: history loader boundary enum used by compaction callers.
         let _ = Boundary::Latest;
+    }
+    async fn summary_provider(seen: Arc<Mutex<Vec<Value>>>) -> stark_providers::Provider {
+        use axum::body::Body;
+        use axum::http::header;
+        use axum::response::Response;
+        use axum::routing::post;
+        use axum::{Json, Router};
+
+        async fn handler(
+            axum::extract::State(seen): axum::extract::State<Arc<Mutex<Vec<Value>>>>,
+            Json(body): Json<Value>,
+        ) -> Response {
+            seen.lock().unwrap().push(body);
+            let content = "## Objective\n- manual summary";
+            let mut payload = String::new();
+            for frame in [
+                json!({"choices":[{"delta":{"content":content},"finish_reason":null}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+                json!({"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":5,"total_tokens":105}}),
+            ] {
+                payload.push_str(&format!("data: {frame}\n\n"));
+            }
+            payload.push_str("data: [DONE]\n\n");
+            Response::builder()
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .body(Body::from(payload))
+                .unwrap()
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/chat/completions", post(handler))
+                    .with_state(seen),
+            )
+            .await
+            .unwrap();
+        });
+        stark_providers::Provider::new(stark_providers::ProviderConfig {
+            mode: "deepseek".to_string(),
+            base_url: format!("http://{address}"),
+            api_key: "test".to_string(),
+            model: "mock".to_string(),
+        })
+        .unwrap()
+    }
+
+    async fn append_idle_turn(
+        writer: &mut stark_store::rollout::RolloutWriter,
+        user: &str,
+        assistant: &str,
+        prompt_tokens: u64,
+    ) {
+        use stark_store::rollout::{ResponseItemPayload, RolloutItem, TokenUsagePayload};
+        writer
+            .append(RolloutItem::ResponseItem {
+                payload: ResponseItemPayload::Message {
+                    id: None,
+                    role: "user".to_string(),
+                    content: Value::String(user.to_string()),
+                    provider: None,
+                    model: None,
+                    stop_reason: None,
+                },
+                metadata: None,
+            })
+            .await
+            .unwrap();
+        writer
+            .append(RolloutItem::TokenUsageRecord {
+                payload: TokenUsagePayload {
+                    input_tokens: prompt_tokens,
+                    output_tokens: 10,
+                    cached_tokens: Some(prompt_tokens.saturating_sub(10_000)),
+                    reasoning_tokens: Some(0),
+                    total_tokens: Some(prompt_tokens + 10),
+                    cost: Some(0.0),
+                    source: None,
+                },
+            })
+            .await
+            .unwrap();
+        writer
+            .append(RolloutItem::ResponseItem {
+                payload: ResponseItemPayload::Message {
+                    id: None,
+                    role: "assistant".to_string(),
+                    content: Value::String(assistant.to_string()),
+                    provider: Some("stark-rs".to_string()),
+                    model: Some("mock".to_string()),
+                    stop_reason: Some("stop".to_string()),
+                },
+                metadata: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    fn idle_loaded(entries: Vec<Entry>, cache_ttl: Option<&str>) -> Loaded {
+        Loaded {
+            entries,
+            text_verbosity: None,
+            initial: Vec::new(),
+            system_base: "sys".to_string(),
+            tool_specs: Vec::new(),
+            model: CompactionModel {
+                ref_id: "mock".to_string(),
+                provider_id: "stark-rs".to_string(),
+                variant: None,
+                limit: ModelLimit {
+                    context: 1_000_000,
+                    input: 0,
+                    output: 0,
+                },
+                cache_ttl: cache_ttl.map(str::to_string),
+                native: false,
+            },
+            agent_id: "developer".to_string(),
+        }
+    }
+
+    async fn idle_fixture(
+        input: u64,
+    ) -> (
+        tempfile::TempDir,
+        stark_store::ChatStore,
+        String,
+        Loaded,
+        Arc<Mutex<Vec<Value>>>,
+        stark_providers::Provider,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = stark_store::ChatStore::open(dir.path()).await.unwrap();
+        let chat = store
+            .create_chat("ws-harness", &dir.path().to_string_lossy(), "Idle", "mock")
+            .await
+            .unwrap();
+        let session_id = chat["id"].as_str().unwrap().to_string();
+        {
+            let mut writer = stark_store::rollout::RolloutWriter::open(
+                dir.path(),
+                &session_id,
+                "ws-harness",
+                dir.path(),
+                "mock",
+            )
+            .await
+            .unwrap();
+            append_idle_turn(&mut writer, "First question", "First answer", 80_000).await;
+            append_idle_turn(&mut writer, "Latest question", "Latest answer", input).await;
+        }
+        let path = stark_store::rollout::find_rollout(dir.path(), &session_id).unwrap();
+        let lines = stark_store::rollout::read_rollout(&path);
+        let entries = crate::history::load_entries(
+            &lines,
+            &Boundary::Model(ModelRef {
+                provider_id: "stark-rs".to_string(),
+                id: "mock".to_string(),
+                variant: None,
+            }),
+            None,
+        );
+        let loaded = idle_loaded(entries, None);
+        let seen: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let provider = summary_provider(seen.clone()).await;
+        (dir, store, session_id, loaded, seen, provider)
+    }
+
+    #[tokio::test]
+    async fn idle_compaction_writes_at_window_and_cold_resume_applies_summary() {
+        let _flags = set_idle_flag_for_test(true);
+        let (_dir, store, session_id, loaded, seen, provider) = idle_fixture(210_000).await;
+        let cancel = CancellationToken::new();
+        let started = now_ms() - 27 * 60_000 + 700;
+        precompute(
+            loaded.clone(),
+            Preparation {
+                estimate: None,
+                idle: Some(IdleRequest {
+                    started,
+                    ttl: Some("30m".to_string()),
+                }),
+            },
+            provider,
+            cancel.clone(),
+            &session_id,
+            "",
+            Some(store.clone()),
+        )
+        .await;
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "timer must wait for the idle window"
+        );
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+        while seen.lock().unwrap().is_empty() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(seen.lock().unwrap().len(), 1, "timer started one summary");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+        loop {
+            let ready = {
+                let map = precomputed_map().lock().unwrap();
+                map.get(&session_id)
+                    .and_then(|held| held.outcome.lock().unwrap().clone())
+                    .is_some()
+            };
+            if ready || tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        {
+            let mut map = precomputed_map().lock().unwrap();
+            let held = map.get_mut(&session_id).expect("held summary");
+            assert!(matches!(held.outcome.lock().unwrap().as_ref(), Some(Ok(_))));
+            held.idle.as_mut().unwrap().expires = now_ms() - 1;
+        }
+        let resumed = resume(&loaded, &cancel, &session_id, Some(&store))
+            .await
+            .expect("idle summary applied on cold resume");
+        assert!(resumed.data.text.contains("manual summary"));
+        assert!(resumed.data.keep_id.is_some());
+        assert!(resumed.spent.total() > 0);
+        assert!(
+            resume(&loaded, &cancel, &session_id, Some(&store))
+                .await
+                .is_none(),
+            "held summary is consumed once"
+        );
+        precomputed_map().lock().unwrap().remove(&session_id);
+        cancel_idle_timer(&session_id);
+    }
+
+    #[tokio::test]
+    async fn idle_compaction_cancels_the_pending_timer_on_activity() {
+        let _flags = set_idle_flag_for_test(true);
+        let (_dir, store, session_id, loaded, seen, provider) = idle_fixture(210_000).await;
+        let cancel = CancellationToken::new();
+        let started = now_ms() - 27 * 60_000 + 500;
+        precompute(
+            loaded.clone(),
+            Preparation {
+                estimate: None,
+                idle: Some(IdleRequest {
+                    started,
+                    ttl: Some("30m".to_string()),
+                }),
+            },
+            provider,
+            cancel.clone(),
+            &session_id,
+            "",
+            Some(store.clone()),
+        )
+        .await;
+        assert!(
+            resume(&loaded, &cancel, &session_id, Some(&store))
+                .await
+                .is_none()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "activity before the window cancels the timer"
+        );
+        precomputed_map().lock().unwrap().remove(&session_id);
+        cancel_idle_timer(&session_id);
+    }
+
+    #[tokio::test]
+    async fn idle_compaction_respects_threshold_flag_ttl_and_outstanding_work() {
+        let _flags = set_idle_flag_for_test(true);
+        let (dir, store, session_id, loaded, _seen, _provider) = idle_fixture(210_000).await;
+
+        // Unknown lifetime times inactivity from now, not the step start.
+        let now = now_ms();
+        let window = idle_window(
+            &loaded,
+            &IdleRequest {
+                started: now - 60 * 60_000,
+                ttl: None,
+            },
+            Some(&store),
+            &session_id,
+        )
+        .await
+        .expect("unknown lifetime still arms a window");
+        assert!(window.start > now + 53 * 60_000, "{}", window.start);
+        assert!(window.expires > now + 59 * 60_000, "{}", window.expires);
+
+        // Five-minute reported/configured cache lifetimes do not arm idle compaction.
+        assert!(
+            idle_window(
+                &loaded,
+                &IdleRequest {
+                    started: now,
+                    ttl: Some("5m".to_string()),
+                },
+                Some(&store),
+                &session_id,
+            )
+            .await
+            .is_none()
+        );
+        let short = idle_loaded(loaded.entries.clone(), Some("5m"));
+        assert!(
+            idle_window(
+                &short,
+                &IdleRequest {
+                    started: now,
+                    ttl: None,
+                },
+                Some(&store),
+                &session_id,
+            )
+            .await
+            .is_none()
+        );
+
+        // Prompts below 200k input tokens are skipped.
+        let (_dir2, store2, session_id2, small, _seen2, _provider2) = idle_fixture(199_999).await;
+        assert!(
+            idle_anchor(&small, Some(&store2), &session_id2)
+                .await
+                .is_none()
+        );
+
+        // Descendant background work blocks the idle anchor (and timer).
+        assert!(
+            idle_anchor(&loaded, Some(&store), &session_id)
+                .await
+                .is_some()
+        );
+        let child = store
+            .create_child_chat(
+                "ws-harness",
+                &dir.path().to_string_lossy(),
+                "Child",
+                "mock",
+                &session_id,
+            )
+            .await
+            .unwrap();
+        let child_id = child["id"].as_str().unwrap().to_string();
+        stark_tools::job_registry::JobRegistry::for_root(dir.path().to_path_buf()).register(
+            stark_tools::job_registry::JobInfo::new(
+                "job-idle-child",
+                stark_tools::job_registry::JobKind::Shell,
+                &child_id,
+            ),
+        );
+        assert!(
+            idle_anchor(&loaded, Some(&store), &session_id)
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_compaction_requires_the_experimental_flag() {
+        let _flags = set_idle_flag_for_test(false);
+        let (_dir, store, session_id, loaded, _seen, _provider) = idle_fixture(210_000).await;
+        assert!(
+            idle_anchor(&loaded, Some(&store), &session_id)
+                .await
+                .is_none()
+        );
     }
 }

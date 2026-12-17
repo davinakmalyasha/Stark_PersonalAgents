@@ -269,6 +269,11 @@ impl ShellManager {
         info.title = Some(record.command.clone());
         info.shell_id = Some(record.id.clone());
         info.command = Some(record.command.clone());
+        info.persistent = record
+            .metadata
+            .get("persistent")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         info.time.started = record.started_ms;
         self.registry().register(info);
     }

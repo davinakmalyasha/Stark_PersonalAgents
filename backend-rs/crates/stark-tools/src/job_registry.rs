@@ -132,6 +132,10 @@ pub struct JobInfo {
     pub path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Shell persistent marker (`@opencode/schema/shell-persistent`): the
+    /// process is meant to outlive the task that started it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub persistent: bool,
 }
 
 impl JobInfo {
@@ -153,6 +157,7 @@ impl JobInfo {
             description: None,
             path: None,
             model: None,
+            persistent: false,
         }
     }
 }
@@ -599,5 +604,11 @@ mod tests {
         assert_eq!(value["status"], json!("running"));
         assert!(value.get("title").is_none());
         assert!(value["time"].get("completed").is_none());
+        assert!(value.get("persistent").is_none());
+        info.persistent = true;
+        let marked = serde_json::to_value(&info).unwrap();
+        assert_eq!(marked["persistent"], json!(true));
+        let legacy: JobInfo = serde_json::from_value(value).unwrap();
+        assert!(!legacy.persistent);
     }
 }

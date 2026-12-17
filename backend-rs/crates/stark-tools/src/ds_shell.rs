@@ -27,6 +27,11 @@ pub const DEFAULT_TIMEOUT_MS: i64 = 120_000;
 
 pub const BACKGROUND_INSTRUCTION: &str = "You will be notified automatically when the command finishes. The notification will include the command's output. Unless the user explicitly asks otherwise, DO NOT poll for completion, even if you need the final result to continue. Repeatedly sleeping and reading or searching the output file is polling, not useful work. You may read the current output if it lets you do useful work now, but do not repeatedly check it while waiting for the command to finish. Keep working on anything that does not depend on the result. If you have nothing else to do, end your response; you will be resumed automatically when the command finishes.";
 
+/// Upstream `ShellPersistent.wording.marker`.
+pub const PERSISTENT_MARKER_WORDING: &str = "Set persistent: true only when someone will use the process after you finish your task; a process started only to help you complete the task is not persistent.";
+/// Upstream `ShellPersistent.wording.cleanup`.
+pub const PERSISTENT_CLEANUP_WORDING: &str = "Before your final message, stop any background process you started that nobody needs after you finish.";
+
 /// Upstream `backgroundInstruction(wait)`: what a backgrounded
 /// command's result tells the model once `wait` can block on it.
 pub fn background_instruction(wait: bool) -> &'static str {
@@ -67,6 +72,9 @@ pub fn shell_description(code_mode: bool) -> String {
             "Background commands return immediately, and you will be notified when they complete."
                 .to_string(),
         );
+    }
+    if crate::subagent_join_enabled() {
+        parts.push(PERSISTENT_CLEANUP_WORDING.to_string());
     }
     parts.push(
         "The current session ID is available in the OPENCODE_SESSION_ID environment variable."
@@ -557,6 +565,15 @@ pub async fn shell(ctx: &ToolContext, args: &Value) -> ToolOutcome {
         return crate::cancelled_outcome("shell");
     }
 
+    let join = crate::subagent_join_enabled();
+    let persistent = join
+        && args
+            .get("persistent")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    if persistent && ctx.automation {
+        return ToolOutcome::err("Persistent shells cannot be started inside automations.");
+    }
     let background_arg = args
         .get("background")
         .and_then(Value::as_bool)
@@ -564,15 +581,19 @@ pub async fn shell(ctx: &ToolContext, args: &Value) -> ToolOutcome {
         || args
             .get("run_in_background")
             .and_then(Value::as_bool)
-            .unwrap_or(false);
+            .unwrap_or(false)
+        || persistent;
     let requested_timeout = args
         .get("timeout")
         .and_then(Value::as_i64)
         .or_else(|| args.get("timeoutMs").and_then(Value::as_i64));
     // Upstream: background and Code Mode commands stop at their timeout;
-    // a direct foreground timeout moves to the background instead.
+    // a direct foreground timeout moves to the background instead. A
+    // persistent shell has no timeout.
     let stops = background_arg || ctx.in_program;
-    let timeout: i64 = if stops {
+    let timeout: i64 = if persistent {
+        0
+    } else if stops {
         requested_timeout.unwrap_or(0).max(0)
     } else {
         match requested_timeout {
@@ -587,6 +608,9 @@ pub async fn shell(ctx: &ToolContext, args: &Value) -> ToolOutcome {
     let mut metadata = json!({"sessionID": ctx.chat_id});
     if background_arg {
         metadata["background"] = json!(true);
+    }
+    if persistent {
+        metadata["persistent"] = json!(true);
     }
     let record = match manager
         .create(CreateShellInput {
@@ -1017,5 +1041,102 @@ mod tests {
         assert!(outcome.is_error, "{}", outcome.content);
         assert_eq!(outcome.class, Some(ToolErrorClass::Cancelled));
         let _ = job(&ctx, &json!({"action": "kill", "job_id": job_id})).await;
+    }
+    #[tokio::test]
+    async fn persistent_shells_are_gated_by_join_and_imply_background() {
+        let _flags = crate::set_subagent_join_flag_for_test(true);
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        let outcome = shell(
+            &ctx,
+            &json!({
+                "command": "sleep 5",
+                "timeout": 50,
+                "persistent": true,
+            }),
+        )
+        .await;
+        assert!(!outcome.is_error, "{}", outcome.content);
+        assert!(
+            outcome.content.contains("moved to the background"),
+            "{}",
+            outcome.content
+        );
+        let metadata = outcome.metadata.clone().expect("metadata");
+        assert_eq!(metadata["status"], json!("running"));
+        let shell_id = metadata["shellID"].as_str().unwrap().to_string();
+        let record = stark_store::ShellStore::open(dir.path())
+            .await
+            .unwrap()
+            .get(&shell_id)
+            .await
+            .unwrap()
+            .expect("shell record");
+        assert_eq!(record.metadata["persistent"], json!(true));
+        assert_eq!(record.status, "running");
+        assert_eq!(
+            record.timeout_deadline_ms, None,
+            "persistent shells have no timeout"
+        );
+        let job = crate::job_registry::JobRegistry::for_root(dir.path().to_path_buf())
+            .get(&shell_id)
+            .expect("job row");
+        assert!(job.persistent);
+        let _ = job_tool_kill(&ctx, &shell_id).await;
+    }
+
+    async fn job_tool_kill(ctx: &ToolContext, shell_id: &str) -> ToolOutcome {
+        job(ctx, &json!({"action": "kill", "job_id": shell_id})).await
+    }
+
+    #[tokio::test]
+    async fn persistent_marker_is_ignored_when_join_flag_is_off() {
+        let _flags = crate::set_subagent_join_flag_for_test(false);
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        let outcome = shell(
+            &ctx,
+            &json!({
+                "command": "printf 'foreground-ok\\n'",
+                "persistent": true,
+            }),
+        )
+        .await;
+        assert!(!outcome.is_error, "{}", outcome.content);
+        assert!(
+            outcome.content.contains("foreground-ok"),
+            "{}",
+            outcome.content
+        );
+        let metadata = outcome.metadata.expect("metadata");
+        assert_eq!(metadata["status"], json!("completed"));
+        assert!(metadata.get("fullOutputPath").is_none());
+    }
+
+    #[tokio::test]
+    async fn persistent_shells_are_refused_inside_automations() {
+        let _flags = crate::set_subagent_join_flag_for_test(true);
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path()).with_automation(true);
+        let outcome = shell(
+            &ctx,
+            &json!({
+                "command": "sleep 5",
+                "persistent": true,
+            }),
+        )
+        .await;
+        assert!(outcome.is_error);
+        assert_eq!(
+            outcome.content,
+            "Persistent shells cannot be started inside automations."
+        );
+        let records = stark_store::ShellStore::open(dir.path())
+            .await
+            .unwrap()
+            .list_by_session("v2-shell", 10)
+            .await
+            .unwrap();
+        assert!(records.is_empty());
     }
 }

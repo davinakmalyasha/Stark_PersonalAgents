@@ -1383,7 +1383,15 @@ async fn wait_read_inbox(
         if item.delivery == "steer" {
             if item.kind == "prompt" || item.kind == "user" {
                 state.interrupt.get_or_insert("user_message");
-            } else if item.metadata.get("source").and_then(Value::as_str) == Some("automation") {
+            } else if item.kind == "synthetic"
+                && (item.metadata.get("source").and_then(Value::as_str) == Some("automation")
+                    || item
+                        .metadata
+                        .get("metadata")
+                        .and_then(|metadata| metadata.get("source"))
+                        .and_then(Value::as_str)
+                        == Some("automation"))
+            {
                 state.interrupt.get_or_insert("automation");
             }
             continue;

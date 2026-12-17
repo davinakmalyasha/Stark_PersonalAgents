@@ -200,11 +200,15 @@ const parseAgent = (args: ReadonlyArray<unknown>): AgentInput => {
 }
 
 // Upstream `frame()`/`followUpStructured()` (codemode-agents.ts), verbatim.
-const frame = (prompt: string, structured: boolean) =>
+const frame = (prompt: string, structured: boolean, join = false) =>
   [
     "You are a subagent started by a Code Mode script. The script reads your response as data as soon as you stop; no person reads it.",
     "- Do the task below, and only that task.",
-    "- If a background script or shell command is running and your answer depends on it, wait for it before finishing instead of ending your turn early. Anything still running when the worker closes is stopped.",
+    ...(join
+      ? []
+      : [
+          "- If a background script or shell command is running and your answer depends on it, wait for it before finishing instead of ending your turn early. Anything still running when the worker closes is stopped.",
+        ]),
     structured
       ? `- When you are done, call the \`${OUTPUT_TOOL}\` tool once with your result. Its input schema is the shape the script needs; your turn ends as soon as it is accepted. Do not put the result in a text reply.`
       : "- End with the result itself as your final message: no greetings, confirmations or summary of what you did. If asked for JSON, reply with only the JSON, with no code fence.",
@@ -277,6 +281,12 @@ export function makeAgents(call: HostCall) {
     readonly error?: { readonly message: string; readonly type: string }
   }
 
+  type HistoryResult = {
+    readonly userTexts: string[]
+    readonly onlyAck: boolean
+    readonly join?: boolean
+  }
+
   const resume = async (run: RunShape, childID: string): Promise<ResumeResult> =>
     (await host(run, "agent_resume", [childID])) as ResumeResult
 
@@ -295,7 +305,7 @@ export function makeAgents(call: HostCall) {
   }
 
   const history = async (run: RunShape, childID: string) =>
-    (await host(run, "agent_history", [childID])) as { userTexts: string[]; onlyAck: boolean }
+    (await host(run, "agent_history", [childID])) as HistoryResult
 
   const closeQuiet = async (run: RunShape, childID: string) => {
     try {
@@ -336,16 +346,20 @@ export function makeAgents(call: HostCall) {
     const input = parseAgent(args)
     const childID = data.childSessionID
     const output = input.output
-    const task = frame(input.prompt, output !== undefined)
+    const taskVariants = [
+      frame(input.prompt, output !== undefined, false),
+      frame(input.prompt, output !== undefined, true),
+    ]
     const taskPrompts = async () =>
-      (await history(run, childID)).userTexts.filter((text) => text === task).length
+      (await history(run, childID)).userTexts.filter((text) => taskVariants.includes(text)).length
 
     // A failed attempt retries the task in the same child while retries
     // remain, counting attempts already recorded in its history so a
     // resume never starts the count over (upstream `failed`).
     const failed = async (error: CallError): Promise<boolean> => {
       if (error.limit || (await taskPrompts()) > input.retries) return false
-      await host(run, "agent_prompt", [childID, task])
+      const h = await history(run, childID)
+      await host(run, "agent_prompt", [childID, frame(input.prompt, output !== undefined, h.join === true)])
       return true
     }
 
@@ -424,9 +438,10 @@ export function makeAgents(call: HostCall) {
 
     const runAsk = async (message: string, output: Output | undefined): Promise<unknown> => {
       const before = output === undefined ? 0 : ((await host(run, "agent_recorded", [id])) as unknown[]).length
-      const first = (await history(run, id)).onlyAck
+      const current = await history(run, id)
+      const first = current.onlyAck
       const promptText = first
-        ? frame(message, output !== undefined)
+        ? frame(message, output !== undefined, current.join === true)
         : output === undefined
           ? message
           : followUpStructured(message)

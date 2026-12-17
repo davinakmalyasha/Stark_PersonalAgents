@@ -40,6 +40,7 @@ mod verify;
 pub mod webfetch;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -55,7 +56,8 @@ pub use checkpoint::{Checkpoint, RestoreReport, SnapshotGroup};
 pub use codemode::catalog::CatalogItem as CodeModeCatalogItem;
 pub use codemode::instructions as codemode_instructions;
 pub use codemode::jobs::{
-    JobInfo as CodeModeJobInfo, JobNotice, acknowledge_notice as acknowledge_code_mode_notice,
+    JobInfo as CodeModeJobInfo, JobManager as CodeModeJobManager, JobNotice,
+    JobStatus as CodeModeJobStatus, acknowledge_notice as acknowledge_code_mode_notice,
     notice_id as code_mode_notice_id, recover_notices as recover_code_mode_notices,
     recover_resumable_jobs as recover_resumable_code_mode_jobs,
 };
@@ -147,6 +149,46 @@ pub struct Mode {
 /// Delivers a finished background Code Mode script as a follow-up message
 /// (`<background-result kind="codemode" ...>`). Stark-core wires the run's
 /// `on_job_done` hook here; the worker never blocks on it.
+#[cfg(test)]
+static JOIN_FLAG_TEST_LOCK: Mutex<()> = Mutex::new(());
+#[cfg(test)]
+static JOIN_FLAG_TEST_OVERRIDE: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(-1);
+
+#[cfg(test)]
+pub(crate) struct JoinFlagGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl Drop for JoinFlagGuard {
+    fn drop(&mut self) {
+        JOIN_FLAG_TEST_OVERRIDE.store(-1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_subagent_join_flag_for_test(enabled: bool) -> JoinFlagGuard {
+    let lock = JOIN_FLAG_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    JOIN_FLAG_TEST_OVERRIDE.store(
+        if enabled { 1 } else { 0 },
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    JoinFlagGuard { _lock: lock }
+}
+
+pub(crate) fn subagent_join_enabled() -> bool {
+    #[cfg(test)]
+    {
+        let value = JOIN_FLAG_TEST_OVERRIDE.load(std::sync::atomic::Ordering::SeqCst);
+        if value >= 0 {
+            return value == 1;
+        }
+    }
+    stark_config::flags::enabled("subagent_join")
+}
+
 pub type BackgroundHook = Arc<dyn Fn(String) + Send + Sync>;
 
 /// Host implementation for Code Mode `agent()`/`agent.start()`/`llm()`
@@ -396,6 +438,9 @@ pub struct ToolContext {
     /// Directory keys whose instruction files were already injected this
     /// session (upstream's in-flight claim set, seeded from history).
     pub injected_instruction_dirs: Arc<Mutex<HashSet<String>>>,
+    /// True when this run was admitted by an automation (`context.automation`
+    /// upstream). Persistent shells are refused inside automations.
+    pub automation: bool,
 }
 
 /// One discovered instruction injection: rendered text, the durable
@@ -453,6 +498,7 @@ impl ToolContext {
             synthetic_sink: Arc::new(Mutex::new(Vec::new())),
             injected_instruction_dirs: Arc::new(Mutex::new(HashSet::new())),
             session_env: Arc::new(std::collections::BTreeMap::new()),
+            automation: false,
         }
     }
 
@@ -488,6 +534,11 @@ impl ToolContext {
 
     pub fn with_cwd(self, cwd: impl Into<PathBuf>) -> Self {
         *self.cwd.lock().unwrap_or_else(|p| p.into_inner()) = cwd.into();
+        self
+    }
+
+    pub fn with_automation(mut self, automation: bool) -> Self {
+        self.automation = automation;
         self
     }
 
@@ -1061,6 +1112,20 @@ fn visible_specs_for_run(
                         "type": "string",
                         "enum": ["list", "logs", "kill", "wait", "ready", "send", "kill_all"],
                         "description": "'list' | 'logs' | 'kill' | 'wait' | 'ready' | 'send' | 'kill_all' (command carries a session ID or background process name)."
+                    }),
+                );
+            }
+            if tool.name == "shell"
+                && subagent_join_enabled()
+                && let Some(properties) = spec
+                    .pointer_mut("/function/parameters/properties")
+                    .and_then(Value::as_object_mut)
+            {
+                properties.insert(
+                    "persistent".to_string(),
+                    json!({
+                        "type": "boolean",
+                        "description": ds_shell::PERSISTENT_MARKER_WORDING,
                     }),
                 );
             }
@@ -3115,6 +3180,78 @@ mod tests {
         );
         let names = tool_names(&specs);
         assert_eq!(names, vec!["read", "execute"]);
+    }
+
+    #[test]
+    fn join_flag_exposes_persistent_shell_marker_and_cleanup_wording() {
+        let _flags = crate::set_subagent_join_flag_for_test(true);
+        let specs = tool_specs_for_scope("developer", "developer");
+        let shell = specs
+            .iter()
+            .find(|spec| spec["function"]["name"] == "shell")
+            .expect("shell spec");
+        assert!(
+            shell["function"]["description"]
+                .as_str()
+                .unwrap()
+                .contains(ds_shell::PERSISTENT_CLEANUP_WORDING)
+        );
+        assert_eq!(
+            shell["function"]["parameters"]["properties"]["persistent"]["description"],
+            json!(ds_shell::PERSISTENT_MARKER_WORDING)
+        );
+        let catalog =
+            render_code_mode_catalog_full("build", "developer", "write", None, None, true);
+        assert!(catalog.contains("persistent?:"), "{catalog}");
+        assert!(
+            catalog.contains(ds_shell::PERSISTENT_MARKER_WORDING),
+            "{catalog}"
+        );
+        assert!(
+            catalog.contains(ds_shell::PERSISTENT_CLEANUP_WORDING),
+            "{catalog}"
+        );
+        let program = program_specs_for_run_full("build", "developer", "write", None, None, true);
+        let shell = program
+            .iter()
+            .find(|spec| spec["function"]["name"] == "shell")
+            .expect("codemode shell spec");
+        assert!(
+            shell["function"]["parameters"]["properties"]
+                .get("persistent")
+                .is_some()
+        );
+        assert!(
+            shell["function"]["parameters"]["properties"]
+                .get("background")
+                .is_none()
+        );
+        assert!(
+            shell["function"]["parameters"]["properties"]
+                .get("timeout")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn join_off_keeps_shell_without_persistent_marker() {
+        let _flags = crate::set_subagent_join_flag_for_test(false);
+        let specs = tool_specs_for_scope("developer", "developer");
+        let shell = specs
+            .iter()
+            .find(|spec| spec["function"]["name"] == "shell")
+            .expect("shell spec");
+        assert!(
+            shell["function"]["parameters"]["properties"]
+                .get("persistent")
+                .is_none()
+        );
+        assert!(
+            !shell["function"]["description"]
+                .as_str()
+                .unwrap()
+                .contains(ds_shell::PERSISTENT_CLEANUP_WORDING)
+        );
     }
 
     #[test]

@@ -287,6 +287,16 @@ pub(crate) async fn spawn_agent_run(
             "done",
             json!({"status": status, "error": error}),
         ));
+        // Under subagent_join a succeeded child holds its parent report until
+        // non-persistent owned background work and pending inbox settle.
+        if status == "completed"
+            && agent.parent_id.is_some()
+            && stark_config::flags::enabled("subagent_join")
+        {
+            while stark_core::session_join_pending(&state.store, &agent.chat_id).await {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
         // The parent result is a mailbox row; notify_parent queues the parent
         // in the same transaction. A live parent is requeued by its own
         // finish_with_ack.

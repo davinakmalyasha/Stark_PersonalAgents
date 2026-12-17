@@ -341,7 +341,7 @@ pub fn execute_parameters(full: bool) -> Value {
 pub fn wait_offered() -> bool {
     stark_config::flags::enabled("full_codemode")
         && stark_config::flags::enabled("codemode_wait")
-        && !stark_config::flags::enabled("subagent_join")
+        && !crate::subagent_join_enabled()
 }
 
 /// The `execute` function definition for one agent turn.

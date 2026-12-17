@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
+
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -21,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 pub mod agent_registry;
 mod agent_tools;
 
-pub use agent_tools::has_codemode_marker;
+pub use agent_tools::{has_codemode_marker, session_join_pending};
 mod agents;
 mod agents_tools;
 pub mod canvas;
@@ -71,6 +72,46 @@ pub use agents::{
     AgentSpec, FileAccess, access_from_str, default_access, for_scope as agent_for_scope,
     resolve_agent, workspace_agents,
 };
+
+#[cfg(test)]
+static JOIN_FLAG_TEST_LOCK: Mutex<()> = Mutex::new(());
+#[cfg(test)]
+static JOIN_FLAG_TEST_OVERRIDE: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(-1);
+
+#[cfg(test)]
+pub(crate) struct JoinFlagGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl Drop for JoinFlagGuard {
+    fn drop(&mut self) {
+        JOIN_FLAG_TEST_OVERRIDE.store(-1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_subagent_join_flag_for_test(enabled: bool) -> JoinFlagGuard {
+    let lock = JOIN_FLAG_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    JOIN_FLAG_TEST_OVERRIDE.store(
+        if enabled { 1 } else { 0 },
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    JoinFlagGuard { _lock: lock }
+}
+
+pub(crate) fn subagent_join_enabled() -> bool {
+    #[cfg(test)]
+    {
+        let value = JOIN_FLAG_TEST_OVERRIDE.load(std::sync::atomic::Ordering::SeqCst);
+        if value >= 0 {
+            return value == 1;
+        }
+    }
+    stark_config::flags::enabled("subagent_join")
+}
 
 pub type JobDoneHook = Arc<dyn Fn(String) + Send + Sync>;
 
@@ -1867,6 +1908,7 @@ fn compaction_model_for(ctx: &RunContext) -> compaction::CompactionModel {
                 _ => model,
             })
         });
+    let model_string = override_model.clone().unwrap_or_else(|| ctx.model.clone());
     let (ref_id, provider_id, variant) = match override_model {
         Some(model) => {
             let parts = crate::plugins::parse_model_ref(&model);
@@ -1882,6 +1924,20 @@ fn compaction_model_for(ctx: &RunContext) -> compaction::CompactionModel {
         }
         None => (ctx.model.clone(), "stark-rs".to_string(), None),
     };
+    let lookup = {
+        let parts = crate::plugins::parse_model_ref(&model_string);
+        if parts.provider_id.is_empty() {
+            let mode = ctx.provider.config().mode.trim();
+            if !mode.is_empty() {
+                crate::plugins::parse_model_ref(&format!("{mode}/{model_string}"))
+            } else {
+                parts
+            }
+        } else {
+            parts
+        }
+    };
+    let cache_ttl = crate::plugins::resolve_model_info(ctx.store.harness_root(), &lookup).cache_ttl;
     compaction::CompactionModel {
         limit: compaction::ModelLimit {
             context: stark_providers::context_window(&ref_id).unwrap_or(0),
@@ -1891,7 +1947,7 @@ fn compaction_model_for(ctx: &RunContext) -> compaction::CompactionModel {
         ref_id,
         provider_id,
         variant,
-        cache_ttl: None,
+        cache_ttl,
         native: false,
     }
 }
@@ -2187,6 +2243,27 @@ async fn run_agent_inner(
     let instruction_sources = prepared.sources;
     let mut initial = prepared.initial;
     let system_base = prepared.system_base;
+    // A ready idle summary applies before the next prompt is delivered, so
+    // the new input stays separate from the checkpoint's recent context.
+    let resume_loaded =
+        loaded_for_compaction(&ctx, &entries, &initial, &system_base, &initial_tool_specs);
+    if let Some(resumed) =
+        compaction::resume(&resume_loaded, &ctx.cancel, &ctx.chat_id, Some(&ctx.store)).await
+    {
+        publish_compaction_completed(
+            &ctx,
+            "auto",
+            None,
+            resumed.data,
+            resumed.spent,
+            &mut entries,
+            &mut initial,
+            &instruction_sources,
+            &mut rollout,
+            codemode_available,
+        )
+        .await;
+    }
     let system_text = join_system_parts(&system_base, &initial);
     let run_id = ctx
         .checkpoint
@@ -2419,6 +2496,28 @@ async fn run_agent_inner(
                 .map(stark_tools::instruction_dir_key)
         })
         .collect();
+    let automation_prompt = if let Some(prompt_id) = ctx
+        .checkpoint
+        .as_ref()
+        .and_then(|checkpoint| checkpoint.prompt_id())
+    {
+        ctx.store
+            .input_by_id(&prompt_id)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|record| {
+                record.metadata.get("source").and_then(Value::as_str) == Some("automation")
+                    || record
+                        .metadata
+                        .get("metadata")
+                        .and_then(|metadata| metadata.get("source"))
+                        .and_then(Value::as_str)
+                        == Some("automation")
+            })
+    } else {
+        false
+    };
     let mut tools = ToolContext::new(
         ctx.workspace.clone(),
         ctx.chat_id.clone(),
@@ -2476,7 +2575,8 @@ async fn run_agent_inner(
     .with_audit_hook(Some(audit_hook))
     .with_synthetic_sink(synthetic_sink.clone())
     .with_injected_instruction_dirs(seeded_instruction_dirs)
-    .with_cancel(ctx.cancel.clone());
+    .with_cancel(ctx.cancel.clone())
+    .with_automation(automation_prompt);
     if let Some(checkpoint) = &ctx.checkpoint {
         tools = tools.with_checkpoint(checkpoint.clone());
     }
@@ -2751,6 +2851,7 @@ async fn run_agent_inner(
         };
 
         let step_dispatched_at = chrono::Utc::now().timestamp_millis();
+        let mut step_cache_ttl: Option<String> = None;
         // Shared retry policy counter for this step (upstream
         // ModelRetry: init 1, increment before scheduling → first = 2).
         let mut step_retry_attempt: u64 = 1;
@@ -3042,6 +3143,7 @@ async fn run_agent_inner(
                     let cached = usage.cached_tokens.min(usage.input_tokens);
                     let miss = usage.input_tokens.saturating_sub(cached);
                     step_assistant_open = false;
+                    step_cache_ttl = usage.cache_ttl.clone();
                     step_tokens = Some(crate::history::Tokens::from_provider(
                         usage.input_tokens,
                         usage.cached_tokens,
@@ -3609,7 +3711,9 @@ async fn run_agent_inner(
                     .await as i64;
                     if seq > 0 {
                         entries.push(crate::history::Entry {
-                            id: record_id.unwrap_or_else(|| format!("m{seq}")),
+                            // Entry ids are ordinal-derived, matching history
+                            // reloads; `record_id` is the rollout/UI payload id.
+                            id: format!("m{seq}"),
                             seq,
                             time_ms: chrono::Utc::now().timestamp_millis(),
                             origin: None,
@@ -3766,6 +3870,17 @@ async fn run_agent_inner(
                 )
                 .await;
             }
+            precompute_after_turn(
+                &ctx,
+                &entries,
+                &initial,
+                &system_base,
+                &tool_specs,
+                &affinity,
+                step_dispatched_at,
+                step_cache_ttl.clone(),
+            )
+            .await;
             return Ok(());
         }
 
@@ -3873,7 +3988,9 @@ async fn run_agent_inner(
             .await as i64;
             if seq > 0 {
                 entries.push(crate::history::Entry {
-                    id: record_id.unwrap_or_else(|| format!("m{seq}")),
+                    // Entry ids are ordinal-derived, matching history reloads;
+                    // `record_id` is the rollout/UI payload id.
+                    id: format!("m{seq}"),
                     seq,
                     time_ms: chrono::Utc::now().timestamp_millis(),
                     origin: None,
@@ -4613,6 +4730,17 @@ async fn run_agent_inner(
                 )
                 .await;
             }
+            precompute_after_turn(
+                &ctx,
+                &entries,
+                &initial,
+                &system_base,
+                &tool_specs,
+                &affinity,
+                step_dispatched_at,
+                step_cache_ttl.clone(),
+            )
+            .await;
             return Ok(());
         }
 
@@ -6018,6 +6146,38 @@ async fn publish_compaction_failed(
     );
 }
 
+/// End-of-turn idle precompute: only the final response of a turn arms the
+/// idle timer (upstream runner `Completed` -> `compaction.precompute({idle})`).
+#[allow(clippy::too_many_arguments)]
+async fn precompute_after_turn(
+    ctx: &RunContext,
+    entries: &[crate::history::Entry],
+    initial: &[crate::instructions::Rendered],
+    system_base: &str,
+    tool_specs: &[Value],
+    affinity: &str,
+    started_ms: i64,
+    ttl: Option<String>,
+) {
+    let loaded = loaded_for_compaction(ctx, entries, initial, system_base, tool_specs);
+    compaction::precompute(
+        loaded,
+        compaction::Preparation {
+            estimate: None,
+            idle: Some(compaction::IdleRequest {
+                started: started_ms,
+                ttl,
+            }),
+        },
+        ctx.provider.clone(),
+        ctx.cancel.clone(),
+        &ctx.chat_id,
+        affinity,
+        Some(ctx.store.clone()),
+    )
+    .await;
+}
+
 /// Automatic compaction for the next step; when skipped as not-due, kicks
 /// off a background precompute (upstream runner order).
 #[allow(clippy::too_many_arguments)]
@@ -6051,7 +6211,7 @@ async fn auto_compact_and_precompute(
         let loaded = loaded_for_compaction(ctx, entries, initial, system_base, tool_specs);
         compaction::precompute(
             loaded,
-            None,
+            compaction::Preparation::default(),
             ctx.provider.clone(),
             ctx.cancel.clone(),
             &ctx.chat_id,
@@ -6481,6 +6641,17 @@ async fn run_subagent_tool(ctx: &RunContext, args: &Value) -> ToolOutcome {
             } else {
                 "failed"
             };
+            // Under subagent_join a succeeded child holds its report until its
+            // non-persistent background work and pending inbox settle.
+            if status == "completed" && crate::subagent_join_enabled() {
+                while agent_tools::session_join_pending(&ctx.store, &agent.chat_id).await {
+                    tokio::select! {
+                        biased;
+                        _ = ctx.cancel.cancelled() => break,
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+                    }
+                }
+            }
             let mut report = if result.is_ok() {
                 read_report(&latest)
             } else {
@@ -9771,6 +9942,186 @@ return await tools.read({ file_path: "a.txt" })"#;
             .collect();
         assert_eq!(children.len(), 1);
         assert_eq!(children[0]["title"], "reply DONE");
+    }
+
+    #[tokio::test]
+    async fn idle_compaction_resumes_checkpoint_before_next_prompt() {
+        use axum::body::Body;
+        use axum::http::header;
+        use axum::response::Response;
+        use axum::routing::post;
+        use axum::{Json, Router};
+
+        async fn provider_handler(
+            axum::extract::State(seen): axum::extract::State<Arc<Mutex<Vec<Value>>>>,
+            Json(body): Json<Value>,
+        ) -> Response {
+            seen.lock().unwrap().push(body.clone());
+            let last_user = body["messages"]
+                .as_array()
+                .and_then(|messages| messages.last())
+                .and_then(|message| message["content"].as_str())
+                .unwrap_or("");
+            let summary = last_user.contains("MUST summarize")
+                || last_user.contains("Update the existing checkpoint");
+            let follow_up = last_user == "Follow-up";
+            let (content, usage) = if summary {
+                (
+                    "## Objective\n- idle summary",
+                    json!({"prompt_tokens": 100, "completion_tokens": 5, "total_tokens": 105}),
+                )
+            } else if follow_up {
+                (
+                    "Done",
+                    json!({"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}),
+                )
+            } else {
+                (
+                    "First answer",
+                    json!({
+                        "prompt_tokens": 900_000,
+                        "completion_tokens": 10,
+                        "total_tokens": 900_010,
+                        "cached_tokens": 800_000,
+                        "cache_creation": {"ephemeral_1h_input_tokens": 800_000}
+                    }),
+                )
+            };
+            let mut payload = String::new();
+            for frame in [
+                json!({"choices":[{"delta":{"content":content},"finish_reason":null}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+                json!({"choices":[],"usage":usage}),
+            ] {
+                payload.push_str(&format!("data: {frame}\n\n"));
+            }
+            payload.push_str("data: [DONE]\n\n");
+            Response::builder()
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .body(Body::from(payload))
+                .unwrap()
+        }
+
+        let _flags = compaction::set_idle_flag_for_test(true);
+        let seen: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_seen = seen.clone();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/chat/completions", post(provider_handler))
+                    .with_state(server_seen),
+            )
+            .await
+            .unwrap();
+        });
+        stark_providers::remember_context_window("idle-e2e-model", 1_000_000);
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChatStore::open(dir.path()).await.unwrap();
+        let provider = Provider::new(stark_providers::ProviderConfig {
+            mode: "opencode".to_string(),
+            base_url: format!("http://{address}"),
+            api_key: "test".to_string(),
+            model: "idle-e2e-model".to_string(),
+        })
+        .unwrap();
+        let make_ctx = |store: ChatStore| {
+            let (tx, _rx) = broadcast::channel(256);
+            RunContext {
+                group: None,
+                chat_id: "chat-idle-e2e".to_string(),
+                workspace_id: "ws-harness".to_string(),
+                workspace: dir.path().to_path_buf(),
+                role: None,
+                scope: "agent".to_string(),
+                depth: 0,
+                file_access: crate::FileAccess::Write,
+                model: "idle-e2e-model".to_string(),
+                temperature: 0.0,
+                images: Vec::new(),
+                provider: provider.clone(),
+                store,
+                questions: Arc::new(QuestionBroker::new()),
+                tx,
+                latest: Arc::new(Mutex::new(None)),
+                steering: Arc::new(Mutex::new(VecDeque::new())),
+                follow_up: Arc::new(Mutex::new(VecDeque::new())),
+                checkpoint: None,
+                cancel: CancellationToken::new(),
+                config: None,
+                on_job_done: None,
+                permission_asker: None,
+                message_id: None,
+                tool_call_id: None,
+            }
+        };
+
+        run_agent(make_ctx(store.clone()), "Start work".to_string())
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !compaction::idle_summary_ready_for_test("chat-idle-e2e")
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            compaction::idle_summary_ready_for_test("chat-idle-e2e"),
+            "idle summary was written at the end of the turn"
+        );
+        assert!(compaction::expire_idle_summary_for_test("chat-idle-e2e"));
+
+        run_agent(make_ctx(store.clone()), "Follow-up".to_string())
+            .await
+            .unwrap();
+        let requests = seen.lock().unwrap().clone();
+        let summary_requests = requests
+            .iter()
+            .filter(|body| {
+                let last_user = body["messages"]
+                    .as_array()
+                    .and_then(|messages| messages.last())
+                    .and_then(|message| message["content"].as_str())
+                    .unwrap_or("");
+                last_user.contains("MUST summarize")
+                    || last_user.contains("Update the existing checkpoint")
+            })
+            .count();
+        assert_eq!(summary_requests, 1, "one background summary request");
+        let follow_up = requests
+            .iter()
+            .find(|body| {
+                body["messages"]
+                    .as_array()
+                    .and_then(|messages| messages.last())
+                    .and_then(|message| message["content"].as_str())
+                    == Some("Follow-up")
+            })
+            .expect("follow-up request captured");
+        let messages = follow_up["messages"].as_array().expect("messages");
+        let last = messages.last().expect("last message");
+        assert_eq!(last["role"], json!("user"));
+        assert_eq!(last["content"], json!("Follow-up"));
+        let checkpoint = messages
+            .iter()
+            .rev()
+            .find(|message| {
+                message["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("<conversation-checkpoint>"))
+            })
+            .expect("checkpoint applied before the prompt");
+        assert!(
+            checkpoint["content"]
+                .as_str()
+                .unwrap()
+                .contains("idle summary"),
+            "{}",
+            checkpoint["content"]
+        );
+        compaction::clear_idle_summary_for_test("chat-idle-e2e");
     }
 
     #[tokio::test]

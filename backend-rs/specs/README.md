@@ -38,11 +38,11 @@ Other deviations (unchanged):
 - Stark's `memory` tool, worktree isolation, and merge/discard tools are
   removed from the Developer surface.
 
-## Developer manifest (16)
+## Developer manifest (17)
 
 ```
 bash, job,
-read, apply_patch, edit, glob, grep,
+read, apply_patch, edit, glob, grep, webfetch,
 update_plan, ask_user_question,
 skill,
 spawn_agent, message_agent, wait_agent,
@@ -51,11 +51,11 @@ execute
 ```
 
 The coding agent (`developer`) defaults to OpenCode's **base Code
-Mode**. Core tools (`bash`, `read`, `apply_patch`, `edit`, `glob`, `grep`)
-stay direct; the long-tail tools are catalog-only and run through `execute`
-alongside the direct-only tools (`job`, `update_plan`, `skill`,
-`ask_user_question`, and delegation). Base Code Mode exposes the `fetch`
-global only.
+Mode**. Core tools (`bash`, `read`, `apply_patch`, `edit`, `glob`, `grep`,
+and read-only `webfetch`) stay direct; the long-tail tools are catalog-only
+and run through `execute` alongside the direct-only tools (`job`,
+`update_plan`, `skill`, `ask_user_question`, and delegation). Base Code Mode
+exposes the `fetch` global only.
 
 `full_codemode` is opt-in and defaults off, matching OpenCode release builds.
 Enabling it pins the file/shell tools into the catalog, hides `glob`, `grep`,

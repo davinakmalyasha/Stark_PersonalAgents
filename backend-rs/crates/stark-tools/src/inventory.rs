@@ -462,6 +462,15 @@ pub const INVENTORY: &[ToolMeta] = &[
         summary: "searched code",
     },
     ToolMeta {
+        name: "webfetch",
+        plan_write: false,
+        read_blocked: false,
+        program: true,
+        codemode: false,
+        verb: "Fetched",
+        summary: "fetched URLs",
+    },
+    ToolMeta {
         name: "ask_user_question",
         plan_write: false,
         read_blocked: false,

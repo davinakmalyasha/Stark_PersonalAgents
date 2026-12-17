@@ -37,6 +37,7 @@ mod todo;
 mod tool_repair;
 mod truncate;
 mod verify;
+pub mod webfetch;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1157,7 +1158,7 @@ fn spec_name(spec: &Value) -> &str {
 // `tool.transform((editor) => editor.add(...))`; the host converts each
 // registration into a `DynamicToolDef` here. Dynamic tools join the
 // advertised specs after the frozen contract + MCP surface and dispatch
-// ahead of the contract checks (they are not in the frozen 56-tool
+// ahead of the contract checks (they are not in the frozen built-in tool
 // contract — `backend-rs/specs/tool-specs.json` is unchanged).
 // ---------------------------------------------------------------------------
 
@@ -2863,6 +2864,7 @@ async fn dispatch_inner(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutc
         "edit" => ds_fs::edit(ctx, args).await,
         "glob" => ds_fs::glob(ctx, args).await,
         "grep" => ds_fs::grep(ctx, args).await,
+        "webfetch" => cancelable(ctx, "webfetch", webfetch::webfetch(ctx, args)).await,
         "ask_user_question" => ds_session::ask_user_question(ctx, args).await,
         "skill" => skills::skill(ctx, args).await,
         "tool_search" => mcp::search_tools(ctx, args).await,
@@ -3090,6 +3092,7 @@ mod tests {
         assert!(names.contains(&"edit"));
         assert!(names.contains(&"spawn_agent"));
         assert!(names.contains(&"todowrite"));
+        assert!(names.contains(&"webfetch"));
         assert!(!names.contains(&"web_fetch"));
         assert!(!names.contains(&"web_search"));
         assert!(!names.contains(&"read_file"));
@@ -3097,7 +3100,7 @@ mod tests {
 
         let general = tool_specs_for_scope("build", "general");
         let names = tool_names(&general);
-        assert_eq!(names.len(), 31);
+        assert_eq!(names.len(), 32);
         assert!(names.contains(&"shell"));
         assert!(names.contains(&"read"));
         assert!(names.contains(&"glob"));
@@ -3114,7 +3117,7 @@ mod tests {
 
         let dfd = tool_specs_for_scope("build", "dfd");
         let names = tool_names(&dfd);
-        assert_eq!(names.len(), 22);
+        assert_eq!(names.len(), 23);
         assert!(names.contains(&"workspace"));
         assert!(names.contains(&"dfd_bridge"));
         assert!(names.contains(&"create_client"));
@@ -3124,14 +3127,14 @@ mod tests {
 
         let house = tool_specs_for_scope("build", "house");
         let names = tool_names(&house);
-        assert_eq!(names.len(), 20);
+        assert_eq!(names.len(), 21);
         assert!(names.contains(&"personal_os"));
         assert!(names.contains(&"shell"));
         assert!(!names.contains(&"run_command"));
 
         let orchestrator = tool_specs_for_scope("build", "orchestrator");
         let names = tool_names(&orchestrator);
-        assert_eq!(names.len(), 29);
+        assert_eq!(names.len(), 30);
         assert!(names.contains(&"canvas_mode"));
         assert!(names.contains(&"schedule"));
         assert!(names.contains(&"create_group"));
@@ -3153,7 +3156,7 @@ mod tests {
         assert!(!names.contains(&"agent"));
         assert_eq!(
             tool_names(&tool_specs_for_scope("build", "agent")).len(),
-            54
+            55
         );
     }
 
@@ -3162,7 +3165,7 @@ mod tests {
         let developer_specs = tool_specs_for_scope("build", "developer");
         let developer: std::collections::BTreeSet<&str> =
             tool_names(&developer_specs).into_iter().collect();
-        assert_eq!(developer.len(), 16);
+        assert_eq!(developer.len(), 17);
         assert!(developer.contains("execute"));
         // Plan mode keeps the catalog stable for the coding surface.
         let plan_specs = tool_specs_for_scope("plan", "developer");
@@ -3665,6 +3668,7 @@ mod v2_surface_tests {
             "edit",
             "glob",
             "grep",
+            "webfetch",
             "ask_user_question",
             "skill",
             "spawn_agent",

@@ -114,12 +114,91 @@ fn session_key(action: &str, resources: &[String]) -> String {
     format!("{action}\u{0}{}", resources.join("\u{1}"))
 }
 
+/// Upstream `Permission.site(url)` — what "Allow always" saves for a web URL:
+/// its site (origin with and without a path), or the exact URL when it has no
+/// parseable origin; URLs with wildcard characters save nothing.
+pub fn webfetch_site(url: &str) -> Vec<String> {
+    let has_prefix = |prefix: &str| {
+        url.get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    };
+    let scheme_len = if has_prefix("https://") {
+        Some(8)
+    } else if has_prefix("http://") {
+        Some(7)
+    } else {
+        None
+    };
+    if let Some(scheme_len) = scheme_len {
+        let authority = &url[scheme_len..];
+        let mut end = authority.len();
+        let mut delimiter = None;
+        for (index, character) in authority.char_indices() {
+            if matches!(character, '/' | '\\' | '?' | '#' | '@' | '*') || character.is_whitespace()
+            {
+                end = index;
+                delimiter = Some(character);
+                break;
+            }
+        }
+        let delimiter_ok =
+            delimiter.is_none_or(|character| matches!(character, '/' | '\\' | '?' | '#'));
+        if end > 0 && delimiter_ok {
+            let origin = &url[..scheme_len + end];
+            return vec![origin.to_string(), format!("{origin}/*")];
+        }
+    }
+    if url.contains('*') || url.contains('?') {
+        Vec::new()
+    } else {
+        vec![url.to_string()]
+    }
+}
+
+fn permission_input(
+    ctx: &ToolContext,
+    action: &str,
+    resources: &[String],
+    metadata: Option<Value>,
+    save: Option<Vec<String>>,
+) -> PermissionAskInput {
+    PermissionAskInput {
+        id: None,
+        session_id: ctx.chat_id.clone(),
+        agent: Some(ctx.scope.clone()),
+        action: action.to_string(),
+        resources: resources.to_vec(),
+        save,
+        metadata,
+        source: match (&ctx.message_id, &ctx.tool_call_id) {
+            (Some(message_id), Some(tool_call_id)) => Some(json!({
+                "type": "tool",
+                "messageID": message_id,
+                "id": tool_call_id,
+            })),
+            _ => None,
+        },
+        unattended: None,
+    }
+}
+
 /// Returns `Some(blocked_outcome)` when the call must not run.
 pub async fn gate(
     ctx: &ToolContext,
     action: &str,
     resources: &[String],
     label: &str,
+) -> Option<ToolOutcome> {
+    gate_with_metadata(ctx, action, resources, label, None).await
+}
+
+/// Like [`gate`], carrying request metadata (upstream `Permission.assert`).
+pub async fn gate_with_metadata(
+    ctx: &ToolContext,
+    action: &str,
+    resources: &[String],
+    label: &str,
+    metadata: Option<Value>,
 ) -> Option<ToolOutcome> {
     let key = session_key(action, resources);
     if ctx.approvals.is_session_allowed(&key) {
@@ -133,30 +212,20 @@ pub async fn gate(
     if let Some(asker) = &ctx.permission_asker
         && !sandbox_never
     {
-        let input = PermissionAskInput {
-            id: None,
-            session_id: ctx.chat_id.clone(),
-            agent: Some(ctx.scope.clone()),
-            action: action.to_string(),
-            resources: resources.to_vec(),
-            // Upstream save patterns: path actions save their
-            // resources; glob/grep save the universal pattern.
-            save: match action {
-                "read" | "edit" | "external_directory" => Some(resources.to_vec()),
-                "glob" | "grep" => Some(vec!["*".to_string()]),
-                _ => None,
-            },
-            metadata: None,
-            source: match (&ctx.message_id, &ctx.tool_call_id) {
-                (Some(message_id), Some(tool_call_id)) => Some(json!({
-                    "type": "tool",
-                    "messageID": message_id,
-                    "id": tool_call_id,
-                })),
-                _ => None,
-            },
-            unattended: None,
+        // Upstream save patterns: path actions save their resources;
+        // glob/grep save the universal pattern; webfetch saves the site.
+        let save = match action {
+            "read" | "edit" | "external_directory" => Some(resources.to_vec()),
+            "glob" | "grep" => Some(vec!["*".to_string()]),
+            "webfetch" => Some(
+                resources
+                    .iter()
+                    .flat_map(|resource| webfetch_site(resource))
+                    .collect(),
+            ),
+            _ => None,
         };
+        let input = permission_input(ctx, action, resources, metadata, save);
         if stark_policy::auto_approve(&ctx.harness_root) {
             return match asker.assert_not_denied(input).await {
                 Ok(()) => None,
@@ -217,6 +286,40 @@ pub async fn gate(
                 ))),
             }
         }
+    }
+}
+
+/// Upstream `Permission.assertNotDenied`: redirect hops are denied when the
+/// rules already deny them, but never trigger an approval prompt.
+pub async fn assert_not_denied(
+    ctx: &ToolContext,
+    action: &str,
+    resources: &[String],
+    label: &str,
+    metadata: Option<Value>,
+) -> Option<ToolOutcome> {
+    let sandbox_never = stark_sandbox::SandboxProfile::from_env(&ctx.workspace).approval
+        == stark_sandbox::ApprovalPolicy::Never;
+    if let Some(asker) = &ctx.permission_asker
+        && !sandbox_never
+    {
+        let input = permission_input(ctx, action, resources, metadata, None);
+        return match asker.assert_not_denied(input).await {
+            Ok(()) => None,
+            Err(PermissionAskError::Blocked { message, .. }) => {
+                Some(ToolOutcome::err(format!("[BLOCKED] {message}")))
+            }
+            Err(PermissionAskError::Corrected(feedback)) => Some(ToolOutcome::err(feedback)),
+            Err(_) => Some(ToolOutcome::err(format!(
+                "[BLOCKED] {action} on {label} was not approved."
+            ))),
+        };
+    }
+    match effect(ctx, action, resources).await {
+        Effect::Deny => Some(ToolOutcome::err(format!(
+            "[BLOCKED] {action} denied by permissions.json ({label}). Change the request or update the rule."
+        ))),
+        Effect::Allow | Effect::Ask => None,
     }
 }
 

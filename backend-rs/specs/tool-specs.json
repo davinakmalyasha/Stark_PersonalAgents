@@ -1,7 +1,7 @@
 {
   "contract_version": 10,
   "source": "DeepSeek Harness standard core (f3803c9) + Codex multi-agent v2 (79be2e2); Developer Pi-simplified v3 surface; workspace registry v4",
-  "tool_count": 56,
+  "tool_count": 57,
   "tools": [
     {
       "name": "shell",
@@ -230,6 +230,43 @@
         "pattern"
       ],
       "doc": "Search file contents with a ripgrep regular expression. Returns matching lines with line numbers, grouped by file. Returns up to 250 matches; a larger result reports where the complete match list was saved."
+    },
+    {
+      "name": "webfetch",
+      "description": "Fetch content from an HTTP or HTTPS URL and return it as text, markdown, or HTML. Markdown is the default.\n\nUse a more targeted tool when one is available. This tool is read-only. Large text results may be replaced with a preview while the complete output is retained in managed storage.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "url": {
+            "type": "string",
+            "description": "The HTTP or HTTPS URL to fetch content from"
+          },
+          "format": {
+            "type": "string",
+            "enum": [
+              "text",
+              "markdown",
+              "html"
+            ],
+            "default": "markdown",
+            "description": "The format to return the content in. Defaults to markdown."
+          },
+          "timeout": {
+            "type": "number",
+            "description": "Optional timeout in seconds (maximum: 120)",
+            "exclusiveMinimum": 0,
+            "maximum": 120
+          }
+        },
+        "required": [
+          "url"
+        ]
+      },
+      "exposed": true,
+      "required": [
+        "url"
+      ],
+      "doc": "Fetch content from an HTTP or HTTPS URL and return it as text, markdown, or HTML. Markdown is the default."
     },
     {
       "name": "ask_user_question",
@@ -2233,6 +2270,7 @@
       "edit",
       "glob",
       "grep",
+      "webfetch",
       "todowrite",
       "ask_user_question",
       "skill",
@@ -2262,6 +2300,7 @@
       "read",
       "glob",
       "grep",
+      "webfetch",
       "read_pdf",
       "create_docx",
       "create_xlsx",
@@ -2292,6 +2331,7 @@
     ],
     "house": [
       "shell",
+      "webfetch",
       "browser_act",
       "ask_user_question",
       "todowrite",
@@ -2317,6 +2357,7 @@
       "create_client",
       "workspace",
       "shell",
+      "webfetch",
       "ask_user_question",
       "todowrite",
       "files_changed",
@@ -2352,6 +2393,7 @@
       "canvas_mode",
       "ask_user_question",
       "shell",
+      "webfetch",
       "opencode.models",
       "opencode.list_mcp_resources",
       "opencode.read_mcp_resource",
@@ -2373,6 +2415,7 @@
       "edit",
       "glob",
       "grep",
+      "webfetch",
       "todowrite",
       "opencode.models",
       "opencode.list_mcp_resources",
@@ -2393,6 +2436,7 @@
       "read",
       "glob",
       "grep",
+      "webfetch",
       "shell",
       "opencode.models",
       "opencode.list_mcp_resources",
@@ -2414,6 +2458,7 @@
       "read",
       "glob",
       "grep",
+      "webfetch",
       "shell",
       "edit",
       "ask_user_question",

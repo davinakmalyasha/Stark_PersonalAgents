@@ -531,12 +531,18 @@ async fn fetch_check(host: &RunHost, args: &[Value]) -> Result<Value, HostError>
     let redirect_only = args.get(2).and_then(Value::as_bool).unwrap_or(false);
     let label = format!("{method} {url}");
     if redirect_only {
-        if crate::permissions::effect(&host.ctx, "webfetch", &[url.to_string()]).await
-            == stark_policy::Effect::Deny
+        // Redirect hops use upstream `assertNotDenied`: only already-denied
+        // rules block, matching the `webfetch` tool's redirect policy.
+        if let Some(blocked) = crate::permissions::assert_not_denied(
+            &host.ctx,
+            "webfetch",
+            &[url.to_string()],
+            &label,
+            None,
+        )
+        .await
         {
-            return Err(HostError::message(format!(
-                "[BLOCKED] webfetch denied by permissions.json ({url})."
-            )));
+            return Err(HostError::message(blocked.content));
         }
     } else if let Some(blocked) =
         crate::permissions::gate(&host.ctx, "webfetch", &[url.to_string()], &label).await

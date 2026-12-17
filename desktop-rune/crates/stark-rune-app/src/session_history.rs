@@ -55,6 +55,9 @@ pub struct SnapshotGroup {
 pub struct ForkOk {
     pub workspace_id: String,
     pub chat_id: String,
+    /// Source chat this fork was copied from (for the timeline's
+    /// "Forked from …" breadcrumb).
+    pub source_id: String,
     pub title: String,
     pub prompt: String,
     pub attachments: Vec<ChatAttachment>,
@@ -461,19 +464,20 @@ pub fn start_fork(thread: &mut RuneTranscriptState, message_id: String) {
     thread.fork_inbox = Some(rx);
     let host = thread.api_host.clone();
     let port = thread.api_port;
+    let source_id = chat_id.clone();
     let path = format!("/api/workspaces/{workspace_id}/chats/{chat_id}/fork");
     let body = serde_json::json!({"before": message_id});
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::spawn(move || {
         let result = crate::transport::send_json(&host, port, "POST", &path, &body)
-            .and_then(|value| parse_fork(value, &workspace_id, prompt, attachments));
+            .and_then(|value| parse_fork(value, &workspace_id, &source_id, prompt, attachments));
         let _ = tx.send(result);
     });
     #[cfg(target_arch = "wasm32")]
     wasm_bindgen_futures::spawn_local(async move {
         let result = crate::transport::fetch_send("POST", &path, Some(&body))
             .await
-            .and_then(|value| parse_fork(value, &workspace_id, prompt, attachments));
+            .and_then(|value| parse_fork(value, &workspace_id, &source_id, prompt, attachments));
         let _ = tx.send(result);
     });
 }
@@ -481,6 +485,7 @@ pub fn start_fork(thread: &mut RuneTranscriptState, message_id: String) {
 fn parse_fork(
     value: serde_json::Value,
     workspace_id: &str,
+    source_id: &str,
     prompt: String,
     attachments: Vec<ChatAttachment>,
 ) -> Result<ForkOk, String> {
@@ -503,6 +508,7 @@ fn parse_fork(
     Ok(ForkOk {
         workspace_id: workspace_id.to_string(),
         chat_id,
+        source_id: source_id.to_string(),
         title,
         prompt,
         attachments,

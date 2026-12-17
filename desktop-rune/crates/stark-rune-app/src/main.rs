@@ -19,6 +19,21 @@
 use stark_kit::{draft_id, Role};
 use stark_theme::{color, layout};
 
+/// See the matching module in `lib.rs`: MinGW needs `.ctors` to register
+/// Rune's host/paint hooks before tests or headless scenes build a standalone
+/// `rune::Runtime::new` (upstream uses `.init_array` on non-MSVC Windows).
+#[cfg(all(feature = "rune-real", target_os = "windows", target_env = "gnu"))]
+#[allow(dead_code)]
+mod rune_host_hooks_ctor {
+    extern "C" fn init() {
+        rune::ensure_el_hooks();
+    }
+
+    #[used]
+    #[link_section = ".ctors"]
+    static INIT: extern "C" fn() = init;
+}
+
 #[cfg(feature = "rune-real")]
 mod agent_config;
 #[cfg(feature = "rune-real")]
@@ -677,7 +692,7 @@ fn xml_escape(s: &str) -> String {
 /// Tracks the single Rune rev in `vendor/VENDOR.md` (lockstep rule:
 /// every `[patch.crates-io]` rev in `desktop-rune/Cargo.toml` and the
 /// reference `vendor/opencode/packages/desktop/Cargo.toml` equals this value).
-pub const RUNE_REV: &str = "a3d635d18b546e83f992b14a4a34e982c2214d51";
+pub const RUNE_REV: &str = "867889bac9ed5d1a665f2fe2480d0469c8a65cc6";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn print_usage() {

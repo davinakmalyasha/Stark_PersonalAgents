@@ -12,12 +12,14 @@ stark-rune-app = { path = "../stark-rune-app", default-features = false, feature
 
 [dependencies.rune]
 git = "https://github.com/anomalyco/rune"
-rev = "a3d635d18b546e83f992b14a4a34e982c2214d51"
+rev = "867889bac9ed5d1a665f2fe2480d0469c8a65cc6"
 package = "rune"
 default-features = false
-# Web has no system-font discovery: bundle Inter + Plex Mono. `webgl` lets
-# browsers without WebGPU fall back to WebGL2 instead of failing to start.
-features = ["embedded-fonts", "webgl"]
+# Web has no system-font discovery: bundle Inter + Plex Mono. Mirror the
+# reference `apps/web` Rune features (`jspi`, `web-browser`, `web-video`) for
+# browser Promise-integration fibers, Canvas 2D SVG icons/URL fetches, and
+# `<video>`/`<audio>` playback.
+features = ["embedded-fonts", "jspi", "web-browser", "web-video"]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "=0.2.129"

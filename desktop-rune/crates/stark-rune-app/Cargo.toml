@@ -104,31 +104,37 @@ native-audio = ["rune?/audio-decode"]
 # Linux desktop: tray, theme and global shortcuts through the desktop portal;
 # scalable SVG icons, and X11 (Rune's default-on `x11` feature is not compiled
 # when the app disables default features).
-linux-desktop = ["rune?/dbus", "rune?/svg", "rune?/x11"]
-# macOS desktop: Rune's native Metal backend and SVG icons.
-macos-desktop = ["rune?/metal-backend", "rune?/svg"]
+linux-desktop = ["rune?/dbus", "rune?/svg", "rune?/x11", "rune?/gles"]
+# macOS desktop: Rune's native Metal backend, SVG icons, and the features
+# apps/desktop enables on macOS.
+macos-desktop = ["rune?/metal-backend", "rune?/metal-wgsl-compiler", "rune?/svg", "rune?/ogg-audio", "rune?/wgpu-metal-fallback"]
 
 [dependencies.rune]
 git = "https://github.com/anomalyco/rune"
-rev = "a3d635d18b546e83f992b14a4a34e982c2214d51"
+rev = "867889bac9ed5d1a665f2fe2480d0469c8a65cc6"
 package = "rune"
 default-features = false
 # Features mirror the canonical reference workspace's `rune` dep
-# (`cpu-boot`, `devtools`, `hunspell`, `json`, `media`) plus Stark's:
+# (`vendor/opencode/packages/desktop/Cargo.toml` at rev 867889bac9:
+# animated, cpu-boot, desktop-shell, devtools, hunspell, json, layer-effects,
+# media, partial-damage, retained-paint, text-edit, text-full, uber-shaders,
+# virtual-list; plus apps/desktop's `split`) and Stark's:
 # embedded-fonts: web has no system-font discovery; bundle Inter + Plex Mono
 # so glyphs render in the browser (native keeps working unchanged).
 # accessibility: UIA/VoiceOver/AT-SPI trees for the whole shell.
 # Native audio decoding stays behind the `native-audio` feature.
 # Platform services stay behind the `linux-desktop` / `macos-desktop` features
 # below: `dbus` on Windows would compile zbus for nothing.
-features = ["cpu-boot", "devtools", "hunspell", "json", "media", "embedded-fonts", "accessibility"]
+features = ["animated", "cpu-boot", "desktop-shell", "devtools", "hunspell", "json", "layer-effects", "media", "partial-damage", "retained-paint", "split", "text-edit", "text-full", "uber-shaders", "virtual-list", "embedded-fonts", "accessibility"]
 optional = true
 
 # OpenCode's syntax scanners, diff engine, find bar and date/time fields.
+# Upstream's workspace dependency `rune-kit` is the `rune-kit-core` package
+# (`vendor/opencode/packages/desktop/Cargo.toml`).
 [dependencies.rune-kit]
 git = "https://github.com/anomalyco/rune"
-rev = "a3d635d18b546e83f992b14a4a34e982c2214d51"
-package = "rune-kit"
+rev = "867889bac9ed5d1a665f2fe2480d0469c8a65cc6"
+package = "rune-kit-core"
 default-features = false
 # Code fences, tool diffs and inline code draw with the same 80-language
 # highlighter Desktop uses. Without this feature `rune_kit::syntax::highlight`
@@ -142,7 +148,7 @@ optional = true
 # and text. No JavaScript or web view; the transcript keeps its own surface.
 [dependencies.rune-mermaid]
 git = "https://github.com/anomalyco/rune"
-rev = "a3d635d18b546e83f992b14a4a34e982c2214d51"
+rev = "867889bac9ed5d1a665f2fe2480d0469c8a65cc6"
 package = "rune-mermaid"
 optional = true
 
@@ -153,7 +159,7 @@ optional = true
 # submodule: run `git submodule update --init vendor/opencode` first.
 [dependencies.rune-knobs]
 git = "https://github.com/anomalyco/rune"
-rev = "a3d635d18b546e83f992b14a4a34e982c2214d51"
+rev = "867889bac9ed5d1a665f2fe2480d0469c8a65cc6"
 package = "rune-knobs"
 optional = true
 

@@ -17,23 +17,6 @@ fn style(size: f32, weight: f32) -> TextStyle {
     s
 }
 
-pub(crate) fn chevron(size: f32, down: bool, color: rune::Color) -> rune::Shape {
-    let p = if down {
-        rune::Path::new()
-            .move_to([6.0, 9.0])
-            .line_to([12.0, 15.0])
-            .line_to([18.0, 9.0])
-    } else {
-        rune::Path::new()
-            .move_to([9.0, 18.0])
-            .line_to([15.0, 12.0])
-            .line_to([9.0, 6.0])
-    };
-    rune::Shape::new()
-        .stroke_path(&p, crate::lucide_stroke(size), rune::LineCap::Round, color)
-        .view_box(24.0, 24.0)
-}
-
 #[allow(dead_code)] // native code-link row icon; the wasm branch returns early
 pub(crate) fn tool_icon(kind: tool_labels::IconKind, size: f32, color: rune::Color) -> rune::Shape {
     // Only the file glyph is still constructed (canonical tool rows); the

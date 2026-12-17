@@ -6686,6 +6686,7 @@ mod tests {
         let fork = crate::session_history::ForkOk {
             workspace_id: "ws-harness".to_string(),
             chat_id: "chat-fork".to_string(),
+            source_id: "chat-source".to_string(),
             title: "Source (fork)".to_string(),
             prompt: "Edit this prompt".to_string(),
             attachments: vec![crate::chats::ChatAttachment {

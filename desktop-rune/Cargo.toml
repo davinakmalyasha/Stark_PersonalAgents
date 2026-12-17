@@ -22,17 +22,9 @@ version = "2.7.0"
 
 # Rune upgrade: track the rev the canonical reference pins
 # (`vendor/opencode/packages/desktop/Cargo.toml` at the `vendor/opencode`
-# gitlink; see `vendor/VENDOR.md`). Stark uses git deps like upstream; a
-# dependency's `[patch]` doesn't apply to the workspace that depends on it,
-# so re-patch here at the same rev. Keep every fork rev equal to the `rune`
-# rev. The patch set mirrors the reference workspace's `[patch.crates-io]`
-# (minus its local `libmimalloc-sys` path patch, which only its desktop app
-# allocator uses). AccessKit forks carry no patch lines at this rev upstream
-# either, so the `accessibility` feature resolves them from crates.io.
-[patch.crates-io]
-wgpu = { git = "https://github.com/anomalyco/rune", rev = "a3d635d18b546e83f992b14a4a34e982c2214d51" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "a3d635d18b546e83f992b14a4a34e982c2214d51" }
-winit = { git = "https://github.com/anomalyco/rune", rev = "a3d635d18b546e83f992b14a4a34e982c2214d51" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "a3d635d18b546e83f992b14a4a34e982c2214d51" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "a3d635d18b546e83f992b14a4a34e982c2214d51" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "a3d635d18b546e83f992b14a4a34e982c2214d51" }
+# gitlink; see `vendor/VENDOR.md`). Stark uses git deps like upstream.
+# At Rune rev 867889bac9 upstream dropped its crates.io [patch] forks (wgpu,
+# wgpu-hal, winit, sctk-adwaita, parley_engine, naga, accesskit) and ships the
+# patched crates directly from the Rune workspace; the reference workspace's
+# only remaining patch is its local libmimalloc-sys path patch (desktop
+# allocator only), which Stark does not use. So no `[patch.crates-io]` here.

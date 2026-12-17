@@ -157,6 +157,23 @@ pub mod voice_web;
 #[path = "voice_ws.rs"]
 pub mod voice_ws;
 
+/// Rune rev `867889bac9` moved `Runtime` into `rune-runtime`; standalone
+/// `rune::Runtime::new` callers (tests, headless scenes) rely on the `rune`
+/// crate's pre-main constructor to register host/paint hooks. Upstream wires
+/// that constructor to ELF `.init_array` on non-MSVC Windows, which MinGW's PE
+/// runtime does not run, so mirror it in `.ctors` on `windows-gnu`.
+#[cfg(all(feature = "rune-real", target_os = "windows", target_env = "gnu"))]
+#[allow(dead_code)]
+mod rune_host_hooks_ctor {
+    extern "C" fn init() {
+        rune::ensure_el_hooks();
+    }
+
+    #[used]
+    #[link_section = ".ctors"]
+    static INIT: extern "C" fn() = init;
+}
+
 /// Lucide draws its 2-unit stroke at a 24-unit viewBox and scales it with the
 /// icon. Rune's `view_box` leaves stroke widths in points, so callers pass the
 /// icon's point size here to keep the drawn weight identical to the reference UI.

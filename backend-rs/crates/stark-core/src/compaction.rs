@@ -2025,6 +2025,7 @@ mod tests {
             id: format!("m{seq}"),
             seq,
             time_ms: 0,
+            origin: None,
             kind: EntryKind::User {
                 text: text.to_string(),
                 images: Vec::new(),
@@ -2037,6 +2038,7 @@ mod tests {
             id: format!("m{seq}"),
             seq,
             time_ms: 0,
+            origin: None,
             kind: EntryKind::Assistant {
                 text: text.to_string(),
                 calls: Vec::new(),
@@ -2143,6 +2145,7 @@ mod tests {
             id: "m1".to_string(),
             seq: 1,
             time_ms: 0,
+            origin: None,
             kind: EntryKind::Compaction(crate::history::CompactionEntry {
                 status: "completed".to_string(),
                 reason: "auto".to_string(),

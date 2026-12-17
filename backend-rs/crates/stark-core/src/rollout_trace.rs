@@ -52,6 +52,7 @@ pub async fn record_user(
     chat_id: &str,
     content: &str,
     image_parts: &[Value],
+    metadata: Option<Value>,
 ) -> u64 {
     let content = if image_parts.is_empty() {
         Value::String(content.to_string())
@@ -76,7 +77,7 @@ pub async fn record_user(
                 model: None,
                 stop_reason: None,
             },
-            metadata: None,
+            metadata,
         },
     )
     .await

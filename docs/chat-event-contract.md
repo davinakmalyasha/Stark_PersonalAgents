@@ -1123,7 +1123,7 @@ config application, lists sync, watches, artifacts, search);
 remaining divergence is the single-process hub (no
 multi-Location refcount).
 
-Web fetch: the `webfetch` tool (57th built-in contract tool;
+Web fetch: the `webfetch` tool (built-in contract tool;
 probe-only `websearch`-style permission action `webfetch` over
 resource `[url]`, saving site patterns `origin` / `origin/*` on
 always-allow) accepts `url`, `format` (`text|markdown|html`,
@@ -1249,7 +1249,7 @@ sole file → explicit), inline content caps (64 KiB/file, 256 KiB
 total, omitted sizes listed), and the same-ID/same-URL update
 semantics (omitted files carry over unless replaced; directory
 tool updates are complete). Tools `artifact_create/read/update/
-delete` (57 contract tools) register only while the `artifacts`
+delete` (62 contract tools) register only while the `artifacts`
 flag is on; create's description renders the live provider
 prompt. The Console artifacts provider is also implemented
 (entry must be `index.html`/`index.md`; prepare/blobs/publish/
@@ -1503,6 +1503,54 @@ by descendant step activity (`touch`), and settles only the goal
 captured at arm time; warming pings are
 single-message (no session context) and the cache-miss stop is
 skipped (Stark usage has cache reads but no cache-write count).
+
+## Cross-session and worktree tools
+
+Model tools `opencode.session.create` and `opencode.session.prompt`
+port upstream `tool/plugin/cross-session.ts` and are exposed only
+while the `session_tools` flag is on (Stark is always a local
+environment). Create resolves its optional `directory` against the
+calling session's directory (existing directories only; `~`
+supported), resolves a runnable agent (missing or hidden agents are
+refused with `Agent <name> can't run a session.`, default `default`),
+validates `providerID/modelID[#variant]` with upstream
+`Model.resolveRef` reasons (non-chat kinds refused), copies the
+caller's permissions, creates an independent session, and
+optionally delivers the initial prompt. Prompt refuses subagent
+targets (`Session X is a subagent. Send it follow-ups with the
+subagent tool instead.`), admits through the durable inbox with
+metadata `{sessionOrigin:{sessionID:<caller>}}`, and maps `queue`
+to queued delivery or steer by default (durable inbox fallback when
+a run is not live). Both refuse callers at the configured
+`experimental.subagent_depth` limit (default 2) with `Subagent
+depth limit reached (N), so this session can't reach other
+sessions. Put the result in your final response instead.` Messages
+carrying `sessionOrigin` metadata get the user notice
+`[From session <id> — respond normally here, do not reply back
+unless asked]` prepended whenever LLM history is assembled
+(context, compaction, generate and live steer/follow-up paths); the
+notice survives reloads via persisted message metadata. Divergences:
+upstream's agent `mode: "subagent"` category has no Stark
+equivalent (hidden agents are refused instead); agent/model/session/
+prompt work runs through a server-installed host hook.
+
+`opencode.worktree_create` `{name}`, `opencode.worktree_list` `{}`
+and `opencode.worktree_remove` `{directory, force?}` port upstream
+`opencode.ts` worktree tools over the session repository via the git
+CLI: named detached worktrees are created under
+`.deep_agents/worktree/<first 6 chars of workspace id>` with `-2…-10`
+collision suffixes (`{directory}` output; content `Created worktree
+in <dir>.`); list reads `git worktree list --porcelain` (main
+checkout without strategy, linked worktrees `strategy: "git"`);
+remove resolves relative/absolute paths from the session location
+directory, gates an `edit` permission assertion over the forward-slash
+directory, refuses non-worktrees of the project and dirty worktrees
+without `force`, and uses upstream `removeFailure` messages. They are
+exposed unconditionally (Stark has no non-local environment).
+Divergence: these tools do not read or update the server's
+`.deep_agents/worktree-inventory.json` nor publish `worktree.updated`
+(they are git-live views; the REST worktree routes above still own
+the inventory).
 
 ## Projects and worktrees
 

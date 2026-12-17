@@ -172,6 +172,30 @@ pub struct Entry {
     /// Creation time (epoch millis) when the store recorded it; 0 when
     /// unknown (in-run entries set it, legacy rows parse from rollout).
     pub time_ms: i64,
+    /// Sender session id from message metadata `sessionOrigin.sessionID`
+    /// (upstream cross-session `notice` hook; `None` otherwise).
+    pub origin: Option<String>,
+}
+
+/// Decodes `sessionOrigin.sessionID` from message metadata
+/// (upstream `Schema.decodeUnknownOption(Origin)`).
+pub fn origin_from_metadata(metadata: Option<&Value>) -> Option<String> {
+    metadata.and_then(stark_tools::opencode_tools::session_origin)
+}
+
+/// Prepends the upstream cross-session origin notice before a user message
+/// delivered from another session. Gated by the `session_tools` flag like
+/// upstream's `notice` hook.
+pub fn push_origin_notice(messages: &mut Vec<ChatMessage>, origin: Option<&str>) {
+    if !stark_config::flags::enabled("session_tools") {
+        return;
+    }
+    let Some(origin) = origin.filter(|origin| !origin.is_empty()) else {
+        return;
+    };
+    messages.push(ChatMessage::user(
+        stark_tools::opencode_tools::session_origin_notice(origin),
+    ));
 }
 
 impl Entry {
@@ -324,6 +348,7 @@ pub fn entries_from_rollout(lines: &[RolloutLine]) -> Vec<Entry> {
             id: format!("m{seq}"),
             seq,
             time_ms,
+            origin: None,
             kind: EntryKind::Assistant {
                 text: String::new(),
                 calls: Vec::new(),
@@ -366,6 +391,7 @@ pub fn entries_from_rollout(lines: &[RolloutLine]) -> Vec<Entry> {
                         id: format!("m{seq}"),
                         seq,
                         time_ms,
+                        origin: origin_from_metadata(metadata.as_ref()),
                         kind: EntryKind::Synthetic {
                             text: text.clone(),
                             description: description.clone().unwrap_or_default(),
@@ -383,6 +409,7 @@ pub fn entries_from_rollout(lines: &[RolloutLine]) -> Vec<Entry> {
                         id: format!("m{seq}"),
                         seq,
                         time_ms,
+                        origin: None,
                         kind: EntryKind::User {
                             text: text.clone(),
                             images: Vec::new(),
@@ -414,6 +441,7 @@ pub fn entries_from_rollout(lines: &[RolloutLine]) -> Vec<Entry> {
                             id: format!("m{seq}"),
                             seq,
                             time_ms,
+                            origin: None,
                             kind: EntryKind::User {
                                 text: format!(
                                     "The following shell command was executed by the user:\n\nCommand:\n{command}\n\nOutput:\n{}",
@@ -433,6 +461,7 @@ pub fn entries_from_rollout(lines: &[RolloutLine]) -> Vec<Entry> {
                         id: format!("m{seq}"),
                         seq,
                         time_ms,
+                        origin: None,
                         kind: EntryKind::User {
                             text: format!("The working directory has been changed to {directory}."),
                             images: Vec::new(),
@@ -504,6 +533,7 @@ pub fn entries_from_rollout(lines: &[RolloutLine]) -> Vec<Entry> {
                     id: entry_id,
                     seq,
                     time_ms,
+                    origin: None,
                     kind: EntryKind::Compaction(compaction),
                 });
                 // Legacy compactions stored their retained tail verbatim;
@@ -543,6 +573,7 @@ pub fn entries_from_rollout(lines: &[RolloutLine]) -> Vec<Entry> {
                                     id: format!("m{seq}"),
                                     seq,
                                     time_ms,
+                                    origin: origin_from_metadata(metadata.as_ref()),
                                     kind: EntryKind::User {
                                         text,
                                         images: content_image_parts(content),
@@ -556,6 +587,7 @@ pub fn entries_from_rollout(lines: &[RolloutLine]) -> Vec<Entry> {
                                         id: format!("m{seq}"),
                                         seq,
                                         time_ms,
+                                        origin: origin_from_metadata(metadata.as_ref()),
                                         kind: EntryKind::Synthetic {
                                             description: synthetic
                                                 .get("description")
@@ -581,6 +613,7 @@ pub fn entries_from_rollout(lines: &[RolloutLine]) -> Vec<Entry> {
                                         id: format!("m{seq}"),
                                         seq,
                                         time_ms,
+                                        origin: None,
                                         kind: EntryKind::System {
                                             text,
                                             instructions_notice,
@@ -714,6 +747,7 @@ fn entry_from_value(value: &Value, seq: i64, tail_index: usize) -> Option<Entry>
             id,
             seq,
             time_ms: 0,
+            origin: None,
             kind: EntryKind::User {
                 text: content_text(value.get("content").unwrap_or(&Value::Null)),
                 images: entry_images(value),
@@ -750,6 +784,7 @@ fn entry_from_value(value: &Value, seq: i64, tail_index: usize) -> Option<Entry>
                 id,
                 seq,
                 time_ms: 0,
+                origin: None,
                 kind: EntryKind::Assistant {
                     text: content_text(value.get("content").unwrap_or(&Value::Null)),
                     calls,
@@ -766,6 +801,7 @@ fn entry_from_value(value: &Value, seq: i64, tail_index: usize) -> Option<Entry>
                 id,
                 seq,
                 time_ms: 0,
+                origin: None,
                 kind: EntryKind::Assistant {
                     text: String::new(),
                     calls: vec![Call {
@@ -1144,6 +1180,14 @@ pub fn to_llm_messages(entries: &[Entry]) -> Vec<ChatMessage> {
         }
     }
     for entry in entries {
+        // Upstream cross-session `notice` hook: prepend the origin notice
+        // before user messages delivered from another session.
+        if matches!(
+            &entry.kind,
+            EntryKind::User { .. } | EntryKind::Synthetic { .. }
+        ) {
+            push_origin_notice(&mut out, entry.origin.as_deref());
+        }
         match &entry.kind {
             EntryKind::User { text, images } => {
                 if images.is_empty() {
@@ -1252,6 +1296,7 @@ pub fn to_llm_messages_indexed(entries: &[Entry]) -> Vec<(Option<String>, ChatMe
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use stark_store::rollout::{CompactedPayload, ResponseItemPayload, RolloutItem};
 
     fn line(item: RolloutItem) -> RolloutLine {
@@ -1393,5 +1438,56 @@ mod tests {
         assert!(clipped.ends_with("\n[truncated]"));
         assert_eq!(clipped.chars().count(), 1_250 + "\n[truncated]".len());
         assert_eq!(truncate_tool_output("short"), "short");
+    }
+
+    #[test]
+    fn origin_metadata_prepends_notice_before_user_messages() {
+        let metadata = json!({"sessionOrigin": {"sessionID": "ses_sender"}});
+        let user_from_other = line(RolloutItem::ResponseItem {
+            payload: ResponseItemPayload::Message {
+                id: None,
+                role: "user".to_string(),
+                content: Value::String("hi".to_string()),
+                provider: None,
+                model: None,
+                stop_reason: None,
+            },
+            metadata: Some(metadata.clone()),
+        });
+        let assistant_with_metadata = line(RolloutItem::ResponseItem {
+            payload: ResponseItemPayload::Message {
+                id: None,
+                role: "assistant".to_string(),
+                content: Value::String("hello".to_string()),
+                provider: None,
+                model: None,
+                stop_reason: None,
+            },
+            metadata: Some(metadata),
+        });
+        let entries =
+            entries_from_rollout(&[user_from_other, assistant_with_metadata, user("plain")]);
+        assert_eq!(entries[0].origin.as_deref(), Some("ses_sender"));
+        assert_eq!(entries[1].origin, None);
+        assert_eq!(entries[2].origin, None);
+
+        let messages = to_llm_messages(&entries);
+        assert_eq!(messages.len(), 4, "{messages:?}");
+        assert_eq!(
+            messages[0].content.as_deref(),
+            Some(
+                "[From session ses_sender — respond normally here, do not reply back unless asked]"
+            )
+        );
+        assert_eq!(messages[1].content.as_deref(), Some("hi"));
+        assert_eq!(messages[2].content.as_deref(), Some("hello"));
+        assert_eq!(messages[3].content.as_deref(), Some("plain"));
+
+        assert_eq!(origin_from_metadata(None), None);
+        assert_eq!(
+            origin_from_metadata(Some(&json!({"sessionOrigin": {"sessionID": ""}}))),
+            None
+        );
+        assert_eq!(origin_from_metadata(Some(&json!({"other": 1}))), None);
     }
 }

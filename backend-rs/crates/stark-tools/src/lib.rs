@@ -204,6 +204,51 @@ pub fn api_fetch_hook() -> Option<ApiFetchHook> {
     API_FETCH_HOOK.get().cloned()
 }
 
+/// Failure from the cross-session host (`opencode.session.create` /
+/// `opencode.session.prompt`). Mirrors upstream's `ToolFailure` distinction:
+/// explicit model-facing failures pass through unwrapped, everything else is
+/// wrapped by the tool's fixed message.
+#[derive(Debug, Clone)]
+pub enum CrossSessionError {
+    /// Upstream `ToolFailure`: already model-facing, passed through unchanged.
+    Message(String),
+    /// Infrastructure failure; the tool wraps it with its fixed message.
+    Wrapped(String),
+}
+
+/// Host implementation for cross-session tools: the server resolves agents
+/// and models, creates chats, and delivers prompts through the run manager
+/// (stark-tools cannot depend on stark-core's registry or the server state).
+/// `operation` is `"create"` or `"prompt"`; the returned value is JSON.
+pub type CrossSessionHook = Arc<
+    dyn Fn(
+            String,
+            serde_json::Value,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<serde_json::Value, CrossSessionError>>
+                    + Send,
+            >,
+        > + Send
+        + Sync,
+>;
+
+static CROSS_SESSION_HOOK: OnceLock<Mutex<Option<CrossSessionHook>>> = OnceLock::new();
+
+/// Installs the server's cross-session host hook (last install wins; tests
+/// replace it between cases).
+pub fn set_cross_session_hook(hook: CrossSessionHook) {
+    let cell = CROSS_SESSION_HOOK.get_or_init(|| Mutex::new(None));
+    *cell.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(hook);
+}
+
+/// The registered cross-session host hook, if any.
+pub fn cross_session_hook() -> Option<CrossSessionHook> {
+    CROSS_SESSION_HOOK
+        .get()
+        .and_then(|cell| cell.lock().ok().and_then(|guard| guard.clone()))
+}
+
 impl Mode {
     /// Upstream `CodeModeTool.plain`.
     pub const PLAIN: Mode = Mode {
@@ -941,6 +986,11 @@ fn visible_specs_for_run(
                 && ((tool.name != "opencode.session.search"
                     && tool.name != "opencode.session.read")
                     || stark_config::flags::enabled("sqlite_fts"))
+                // Upstream registers the cross-session tools only while the
+                // session_tools flag is on.
+                && ((tool.name != "opencode.session.create"
+                    && tool.name != "opencode.session.prompt")
+                    || stark_config::flags::enabled("session_tools"))
                 // Upstream registers artifact tools only while the
                 // artifacts flag is on.
                 && (!tool.name.starts_with("artifact_")
@@ -2874,6 +2924,11 @@ async fn dispatch_inner(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutc
         "opencode.session.move" => opencode_tools::session_move(ctx, args).await,
         "opencode.session.search" => opencode_tools::session_search(ctx, args).await,
         "opencode.session.read" => opencode_tools::session_read(ctx, args).await,
+        "opencode.session.create" => opencode_tools::session_create(ctx, args).await,
+        "opencode.session.prompt" => opencode_tools::session_prompt(ctx, args).await,
+        "opencode.worktree_create" => opencode_tools::worktree_create(ctx, args).await,
+        "opencode.worktree_list" => opencode_tools::worktree_list(ctx, args).await,
+        "opencode.worktree_remove" => opencode_tools::worktree_remove(ctx, args).await,
         "opencode.list_mcp_resources" => mcp::list_mcp_resources(ctx, args).await,
         "opencode.read_mcp_resource" => mcp::read_mcp_resource(ctx, args).await,
         "artifact_create" => artifacts::artifact_create(ctx, args).await,
@@ -3100,7 +3155,7 @@ mod tests {
 
         let general = tool_specs_for_scope("build", "general");
         let names = tool_names(&general);
-        assert_eq!(names.len(), 32);
+        assert_eq!(names.len(), 37);
         assert!(names.contains(&"shell"));
         assert!(names.contains(&"read"));
         assert!(names.contains(&"glob"));
@@ -3117,7 +3172,7 @@ mod tests {
 
         let dfd = tool_specs_for_scope("build", "dfd");
         let names = tool_names(&dfd);
-        assert_eq!(names.len(), 23);
+        assert_eq!(names.len(), 28);
         assert!(names.contains(&"workspace"));
         assert!(names.contains(&"dfd_bridge"));
         assert!(names.contains(&"create_client"));
@@ -3127,14 +3182,14 @@ mod tests {
 
         let house = tool_specs_for_scope("build", "house");
         let names = tool_names(&house);
-        assert_eq!(names.len(), 21);
+        assert_eq!(names.len(), 26);
         assert!(names.contains(&"personal_os"));
         assert!(names.contains(&"shell"));
         assert!(!names.contains(&"run_command"));
 
         let orchestrator = tool_specs_for_scope("build", "orchestrator");
         let names = tool_names(&orchestrator);
-        assert_eq!(names.len(), 30);
+        assert_eq!(names.len(), 35);
         assert!(names.contains(&"canvas_mode"));
         assert!(names.contains(&"schedule"));
         assert!(names.contains(&"create_group"));
@@ -3156,7 +3211,7 @@ mod tests {
         assert!(!names.contains(&"agent"));
         assert_eq!(
             tool_names(&tool_specs_for_scope("build", "agent")).len(),
-            55
+            60
         );
     }
 
@@ -3936,6 +3991,11 @@ mod code_mode_policy_tests {
                 "opencode.session.move",
                 "opencode.session.search",
                 "opencode.session.read",
+                "opencode.session.create",
+                "opencode.session.prompt",
+                "opencode.worktree_create",
+                "opencode.worktree_list",
+                "opencode.worktree_remove",
                 "opencode.list_mcp_resources",
                 "opencode.read_mcp_resource",
                 "artifact_create",
@@ -4080,6 +4140,96 @@ There is no \"read\" tool"
         .expect("opencode fetch timed out");
         assert!(!outcome.is_error, "{}", outcome.content);
         assert!(outcome.content.contains("pong"), "{}", outcome.content);
+    }
+
+    #[tokio::test]
+    async fn cross_session_and_worktree_tools_dispatch() {
+        use crate::CrossSessionError;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_hook = seen.clone();
+        crate::set_cross_session_hook(Arc::new(move |operation, args| {
+            let seen = seen_hook.clone();
+            Box::pin(async move {
+                seen.lock().unwrap().push((operation.clone(), args.clone()));
+                match operation.as_str() {
+                    "create" => Ok(json!({"sessionID": "chat-new", "directory": "/tmp/new"})),
+                    "prompt" => Ok(json!({"delivered": true})),
+                    _ => Err(CrossSessionError::Wrapped("unknown operation".to_string())),
+                }
+            })
+        }));
+        let dir = tempfile::tempdir().unwrap();
+        let store = stark_store::ChatStore::open(dir.path()).await.unwrap();
+        let caller = store
+            .create_chat(
+                "ws-harness",
+                &dir.path().to_string_lossy(),
+                "caller",
+                "model",
+            )
+            .await
+            .unwrap();
+        let caller_id = caller["id"].as_str().unwrap().to_string();
+        let target = store
+            .create_chat(
+                "ws-harness",
+                &dir.path().to_string_lossy(),
+                "target",
+                "model",
+            )
+            .await
+            .unwrap();
+        let target_id = target["id"].as_str().unwrap().to_string();
+        let ctx = ToolContext::new(
+            dir.path(),
+            caller_id.clone(),
+            Arc::new(QuestionBroker::new()),
+        )
+        .with_scope("developer")
+        .with_workspace_id("ws-harness");
+        let created = dispatch(
+            "opencode.session.create",
+            &json!({"directory": dir.path().to_string_lossy(), "prompt": "hi"}),
+            &ctx,
+        )
+        .await;
+        assert!(!created.is_error, "{}", created.content);
+        assert_eq!(created.metadata.unwrap()["sessionID"], "chat-new");
+        let prompted = dispatch(
+            "opencode.session.prompt",
+            &json!({"sessionID": target_id, "text": "hello", "queue": true}),
+            &ctx,
+        )
+        .await;
+        assert!(!prompted.is_error, "{}", prompted.content);
+        assert_eq!(prompted.metadata.unwrap(), json!({"delivered": true}));
+        let calls = seen.lock().unwrap().clone();
+        assert_eq!(calls[0].0, "create");
+        assert_eq!(calls[1].0, "prompt");
+        assert_eq!(calls[1].1["delivery"], "queue");
+        assert_eq!(
+            calls[1].1["metadata"]["sessionOrigin"]["sessionID"],
+            caller_id
+        );
+
+        let listed = dispatch("opencode.worktree_list", &json!({}), &ctx).await;
+        assert!(listed.is_error);
+        assert_eq!(listed.content, "Unable to list worktrees");
+        let invalid = dispatch("opencode.worktree_create", &json!({"name": "  "}), &ctx).await;
+        assert!(invalid.is_error);
+        assert!(
+            invalid.content.contains("non-empty string"),
+            "{}",
+            invalid.content
+        );
+        let invalid_remove =
+            dispatch("opencode.worktree_remove", &json!({"directory": ""}), &ctx).await;
+        assert!(invalid_remove.is_error);
+        assert!(
+            invalid_remove.content.contains("non-empty string"),
+            "{}",
+            invalid_remove.content
+        );
     }
 
     #[tokio::test]

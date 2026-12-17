@@ -1585,6 +1585,7 @@ async fn prepare_instructions(
                     id: format!("m{seq}"),
                     seq,
                     time_ms: chrono::Utc::now().timestamp_millis(),
+                    origin: None,
                     kind: crate::history::EntryKind::System {
                         text: update.to_string(),
                         instructions_notice: true,
@@ -2218,7 +2219,10 @@ async fn run_agent_inner(
                 .await?;
             let delivered = match prompt_id.as_deref() {
                 Some(prompt_id) => classify_delivery(&ctx, prompt_id).await,
-                None => DeliveredKind::User,
+                None => DeliveredKind::User {
+                    metadata: None,
+                    origin: None,
+                },
             };
             record_delivered_message(
                 &ctx,
@@ -2546,6 +2550,7 @@ async fn run_agent_inner(
                 .flatten()
                 .is_some();
             let input_images = run_input_images(&input);
+            let mut delivered_origin: Option<String> = None;
             if delivered {
                 let _ = ctx
                     .store
@@ -2560,14 +2565,15 @@ async fn run_agent_inner(
                         }),
                     )
                     .await;
-                let delivered = classify_delivery(&ctx, &input.id).await;
+                let delivered_kind = classify_delivery(&ctx, &input.id).await;
+                delivered_origin = delivered_kind.origin().map(str::to_string);
                 record_delivered_message(
                     &ctx,
                     &mut rollout,
                     &mut entries,
                     &input.text,
                     input_images.clone(),
-                    &delivered,
+                    &delivered_kind,
                 )
                 .await;
                 ctx.emit(
@@ -2575,6 +2581,7 @@ async fn run_agent_inner(
                     json!({"chat_id": ctx.chat_id, "inbox_id": input.id, "delivery": "steer"}),
                 );
             }
+            crate::history::push_origin_notice(&mut messages, delivered_origin.as_deref());
             if input_images.is_empty() {
                 messages.push(ChatMessage::user(&input.text));
             } else {
@@ -3592,6 +3599,7 @@ async fn run_agent_inner(
                             id: record_id.unwrap_or_else(|| format!("m{seq}")),
                             seq,
                             time_ms: chrono::Utc::now().timestamp_millis(),
+                            origin: None,
                             kind: crate::history::EntryKind::Assistant {
                                 text: final_text.clone(),
                                 calls: Vec::new(),
@@ -3685,6 +3693,7 @@ async fn run_agent_inner(
                         .is_some()
                 };
                 let input_images = run_input_images(&input);
+                let mut delivered_origin: Option<String> = None;
                 if delivered && !internal {
                     ctx.store
                         .append_session_entry_for(
@@ -3694,14 +3703,15 @@ async fn run_agent_inner(
                             json!({"type": "message", "role": "user", "content": input.text}),
                         )
                         .await?;
-                    let delivered = classify_delivery(&ctx, &input.id).await;
+                    let delivered_kind = classify_delivery(&ctx, &input.id).await;
+                    delivered_origin = delivered_kind.origin().map(str::to_string);
                     record_delivered_message(
                         &ctx,
                         &mut rollout,
                         &mut entries,
                         &input.text,
                         input_images.clone(),
-                        &delivered,
+                        &delivered_kind,
                     )
                     .await;
                     ctx.emit(
@@ -3709,6 +3719,7 @@ async fn run_agent_inner(
                         json!({"chat_id": ctx.chat_id, "inbox_id": input.id, "delivery": "queue"}),
                     );
                 }
+                crate::history::push_origin_notice(&mut messages, delivered_origin.as_deref());
                 if input_images.is_empty() {
                     messages.push(ChatMessage::user(&input.text));
                 } else {
@@ -3851,6 +3862,7 @@ async fn run_agent_inner(
                     id: record_id.unwrap_or_else(|| format!("m{seq}")),
                     seq,
                     time_ms: chrono::Utc::now().timestamp_millis(),
+                    origin: None,
                     kind: crate::history::EntryKind::Assistant {
                         text: assistant_text.clone(),
                         calls: Vec::new(),
@@ -4634,7 +4646,10 @@ async fn run_agent_inner(
                 &mut entries,
                 "[Inline image(s) from tool result]",
                 images.clone(),
-                &DeliveredKind::User,
+                &DeliveredKind::User {
+                    metadata: None,
+                    origin: None,
+                },
             )
             .await;
             messages.push(ChatMessage::user_with_images(
@@ -5020,10 +5035,16 @@ fn failure_repair(
 /// Classification of a delivered inbox input by its durable row
 /// kind (delivery queues carry only id+text).
 enum DeliveredKind {
-    User,
+    User {
+        /// Prompt payload metadata (upstream `message.metadata`), e.g. the
+        /// cross-session `{ sessionOrigin: { sessionID } }` marker.
+        metadata: Option<Value>,
+        origin: Option<String>,
+    },
     Synthetic {
         description: Option<String>,
         metadata: Option<Value>,
+        origin: Option<String>,
     },
     Skill {
         skill_id: String,
@@ -5035,6 +5056,37 @@ enum DeliveredKind {
     SkillWake,
 }
 
+impl DeliveredKind {
+    /// Sender session id for the cross-session origin notice hook.
+    fn origin(&self) -> Option<&str> {
+        match self {
+            Self::User { origin, .. } | Self::Synthetic { origin, .. } => origin.as_deref(),
+            _ => None,
+        }
+    }
+}
+
+/// Message metadata carried by a delivered prompt row: HTTP prompts nest it
+/// under `.prompt.metadata`; internal producers may store a flat document.
+fn prompt_message_metadata(record: &stark_store::InboxRecord) -> Option<Value> {
+    if let Some(nested) = record
+        .metadata
+        .get("prompt")
+        .and_then(|prompt| prompt.get("metadata"))
+        .filter(|value| value.is_object())
+    {
+        return Some(nested.clone());
+    }
+    if record
+        .metadata
+        .get(stark_tools::opencode_tools::SESSION_ORIGIN_KEY)
+        .is_some()
+    {
+        return Some(record.metadata.clone());
+    }
+    None
+}
+
 async fn classify_delivery(ctx: &RunContext, input_id: &str) -> DeliveredKind {
     let record = match ctx.store.input_by_id(input_id).await {
         Ok(record) => record,
@@ -5044,7 +5096,10 @@ async fn classify_delivery(ctx: &RunContext, input_id: &str) -> DeliveredKind {
         }
     };
     let Some(record) = record else {
-        return DeliveredKind::User;
+        return DeliveredKind::User {
+            metadata: None,
+            origin: None,
+        };
     };
     match record.kind.as_str() {
         "synthetic" => {
@@ -5069,9 +5124,11 @@ async fn classify_delivery(ctx: &RunContext, input_id: &str) -> DeliveredKind {
                         .then_some(flat)
                 }
             };
+            let origin = crate::history::origin_from_metadata(metadata.as_ref());
             DeliveredKind::Synthetic {
                 description,
                 metadata,
+                origin,
             }
         }
         "skill" => {
@@ -5093,7 +5150,10 @@ async fn classify_delivery(ctx: &RunContext, input_id: &str) -> DeliveredKind {
                     "skill delivery {} has no skillID; recording as user",
                     record.id
                 );
-                return DeliveredKind::User;
+                return DeliveredKind::User {
+                    metadata: None,
+                    origin: None,
+                };
             }
             DeliveredKind::Skill {
                 skill_id,
@@ -5101,7 +5161,11 @@ async fn classify_delivery(ctx: &RunContext, input_id: &str) -> DeliveredKind {
             }
         }
         "skill-wake" => DeliveredKind::SkillWake,
-        _ => DeliveredKind::User,
+        _ => {
+            let metadata = prompt_message_metadata(&record);
+            let origin = crate::history::origin_from_metadata(metadata.as_ref());
+            DeliveredKind::User { metadata, origin }
+        }
     }
 }
 
@@ -5249,6 +5313,7 @@ async fn record_delivered_message(
             id: format!("m{seq}"),
             seq,
             time_ms: chrono::Utc::now().timestamp_millis(),
+            origin: None,
             kind: crate::history::EntryKind::User {
                 text: text.to_string(),
                 images: Vec::new(),
@@ -5263,6 +5328,7 @@ async fn record_delivered_message(
         DeliveredKind::Synthetic {
             description,
             metadata,
+            origin,
         } => {
             let seq = rollout_trace::record_synthetic_message(
                 &ctx.store,
@@ -5277,6 +5343,7 @@ async fn record_delivered_message(
                 id: format!("m{seq}"),
                 seq,
                 time_ms: chrono::Utc::now().timestamp_millis(),
+                origin: origin.clone(),
                 kind: crate::history::EntryKind::Synthetic {
                     text: text.to_string(),
                     description: description.clone().unwrap_or_default(),
@@ -5312,6 +5379,7 @@ async fn record_delivered_message(
                 id: format!("m{seq}"),
                 seq,
                 time_ms: chrono::Utc::now().timestamp_millis(),
+                origin: None,
                 kind: crate::history::EntryKind::User {
                     text: text.to_string(),
                     images: Vec::new(),
@@ -5327,11 +5395,17 @@ async fn record_delivered_message(
                 }),
             );
         }
-        DeliveredKind::User => {
+        DeliveredKind::User { metadata, origin } => {
             let (stored_images, hashes) = externalize_user_images(&ctx.store, &images).await;
-            let seq =
-                rollout_trace::record_user(&ctx.store, writer, &ctx.chat_id, text, &stored_images)
-                    .await as i64;
+            let seq = rollout_trace::record_user(
+                &ctx.store,
+                writer,
+                &ctx.chat_id,
+                text,
+                &stored_images,
+                metadata.clone(),
+            )
+            .await as i64;
             if seq > 0
                 && !hashes.is_empty()
                 && let Err(error) = ctx
@@ -5345,6 +5419,7 @@ async fn record_delivered_message(
                 id: format!("m{seq}"),
                 seq,
                 time_ms: chrono::Utc::now().timestamp_millis(),
+                origin: origin.clone(),
                 kind: crate::history::EntryKind::User {
                     text: text.to_string(),
                     images,
@@ -5389,6 +5464,7 @@ async fn drain_synthetics(
             id: format!("m{seq}"),
             seq,
             time_ms: chrono::Utc::now().timestamp_millis(),
+            origin: None,
             kind: crate::history::EntryKind::Synthetic {
                 description: item.description.clone(),
                 paths: item.paths.clone(),
@@ -5475,6 +5551,7 @@ fn entry_add_call(
             id: format!("m{seq}"),
             seq,
             time_ms: chrono::Utc::now().timestamp_millis(),
+            origin: None,
             kind: crate::history::EntryKind::Assistant {
                 text: String::new(),
                 calls: Vec::new(),
@@ -5827,6 +5904,7 @@ async fn publish_compaction_completed(
             .unwrap_or_else(|| format!("m{running_seq}")),
         seq,
         time_ms: chrono::Utc::now().timestamp_millis(),
+        origin: None,
         kind: crate::history::EntryKind::Compaction(crate::history::CompactionEntry {
             status: "completed".to_string(),
             reason: reason.to_string(),

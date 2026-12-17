@@ -1,7 +1,7 @@
 {
   "contract_version": 10,
   "source": "DeepSeek Harness standard core (f3803c9) + Codex multi-agent v2 (79be2e2); Developer Pi-simplified v3 surface; workspace registry v4",
-  "tool_count": 57,
+  "tool_count": 62,
   "tools": [
     {
       "name": "shell",
@@ -2016,6 +2016,129 @@
       "doc": null
     },
     {
+      "name": "opencode.session.create",
+      "description": "Create independent sessions in existing directories only when explicitly requested by the user. Use the built-in subagent tool for ordinary delegation; subagents return results through their normal final response, not session prompting tools.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string",
+            "minLength": 1
+          },
+          "directory": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Existing directory for the new session, relative to this session's directory or absolute. Supports ~."
+          },
+          "agent": {
+            "type": "string",
+            "minLength": 1
+          },
+          "model": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Model reference: \"providerID/modelID\" or \"providerID/modelID#variant\". Defaults to this session's."
+          },
+          "prompt": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "exposed": true,
+      "required": [],
+      "doc": null
+    },
+    {
+      "name": "opencode.session.prompt",
+      "description": "Send a user-requested instruction to another independent session, immediately or queued. Use only when the user asks for cross-session communication or it is necessary within an explicitly requested cross-session workflow. Do not use for subagent reporting, progress updates, or parent/child coordination; subagents return results through their normal final response.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "sessionID": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1
+          },
+          "queue": {
+            "type": "boolean",
+            "description": "Wait until the session's current work is done."
+          }
+        },
+        "required": [
+          "sessionID",
+          "text"
+        ]
+      },
+      "exposed": true,
+      "required": [
+        "sessionID",
+        "text"
+      ],
+      "doc": null
+    },
+    {
+      "name": "opencode.worktree_create",
+      "description": "Create a named worktree. Returns its directory.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Worktree name."
+          }
+        },
+        "required": [
+          "name"
+        ]
+      },
+      "exposed": true,
+      "required": [
+        "name"
+      ],
+      "doc": null
+    },
+    {
+      "name": "opencode.worktree_list",
+      "description": "List a repository's worktrees.",
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      },
+      "exposed": true,
+      "required": [],
+      "doc": null
+    },
+    {
+      "name": "opencode.worktree_remove",
+      "description": "Remove a worktree. The repository location selects configuration; directory identifies the worktree to remove.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "directory": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Absolute path of the worktree to remove."
+          },
+          "force": {
+            "type": "boolean",
+            "description": "Discard modified and untracked files. Only set this when the user has confirmed forced removal."
+          }
+        },
+        "required": [
+          "directory"
+        ]
+      },
+      "exposed": true,
+      "required": [
+        "directory"
+      ],
+      "doc": null
+    },
+    {
       "name": "opencode.list_mcp_resources",
       "description": "List documents, records, and other data exposed by MCP servers. Use this when the user refers to something that is not a local file, such as a URI with a custom scheme, then load a match with opencode.read_mcp_resource. Each entry names the server to read it from. Templates are resources addressed by a parameter such as a record ID; fill in the uriTemplate placeholders before reading.",
       "parameters": {
@@ -2293,7 +2416,12 @@
       "opencode.session.rename",
       "opencode.session.move",
       "opencode.session.search",
-      "opencode.session.read"
+      "opencode.session.read",
+      "opencode.session.create",
+      "opencode.session.prompt",
+      "opencode.worktree_create",
+      "opencode.worktree_list",
+      "opencode.worktree_remove"
     ],
     "general": [
       "shell",
@@ -2327,7 +2455,12 @@
       "opencode.session.rename",
       "opencode.session.move",
       "opencode.session.search",
-      "opencode.session.read"
+      "opencode.session.read",
+      "opencode.session.create",
+      "opencode.session.prompt",
+      "opencode.worktree_create",
+      "opencode.worktree_list",
+      "opencode.worktree_remove"
     ],
     "house": [
       "shell",
@@ -2350,7 +2483,12 @@
       "opencode.session.rename",
       "opencode.session.move",
       "opencode.session.search",
-      "opencode.session.read"
+      "opencode.session.read",
+      "opencode.session.create",
+      "opencode.session.prompt",
+      "opencode.worktree_create",
+      "opencode.worktree_list",
+      "opencode.worktree_remove"
     ],
     "dfd": [
       "dfd_bridge",
@@ -2375,7 +2513,12 @@
       "opencode.session.rename",
       "opencode.session.move",
       "opencode.session.search",
-      "opencode.session.read"
+      "opencode.session.read",
+      "opencode.session.create",
+      "opencode.session.prompt",
+      "opencode.worktree_create",
+      "opencode.worktree_list",
+      "opencode.worktree_remove"
     ],
     "orchestrator": [
       "workspace",
@@ -2407,7 +2550,12 @@
       "opencode.session.rename",
       "opencode.session.move",
       "opencode.session.search",
-      "opencode.session.read"
+      "opencode.session.read",
+      "opencode.session.create",
+      "opencode.session.prompt",
+      "opencode.worktree_create",
+      "opencode.worktree_list",
+      "opencode.worktree_remove"
     ],
     "devops": [
       "shell",
@@ -2430,7 +2578,12 @@
       "opencode.session.rename",
       "opencode.session.move",
       "opencode.session.search",
-      "opencode.session.read"
+      "opencode.session.read",
+      "opencode.session.create",
+      "opencode.session.prompt",
+      "opencode.worktree_create",
+      "opencode.worktree_list",
+      "opencode.worktree_remove"
     ],
     "explore": [
       "read",
@@ -2451,7 +2604,12 @@
       "opencode.session.rename",
       "opencode.session.move",
       "opencode.session.search",
-      "opencode.session.read"
+      "opencode.session.read",
+      "opencode.session.create",
+      "opencode.session.prompt",
+      "opencode.worktree_create",
+      "opencode.worktree_list",
+      "opencode.worktree_remove"
     ],
     "ui": [
       "browser_act",
@@ -2477,7 +2635,12 @@
       "opencode.session.rename",
       "opencode.session.move",
       "opencode.session.search",
-      "opencode.session.read"
+      "opencode.session.read",
+      "opencode.session.create",
+      "opencode.session.prompt",
+      "opencode.worktree_create",
+      "opencode.worktree_list",
+      "opencode.worktree_remove"
     ]
   },
   "missing_docs": [

@@ -71,6 +71,7 @@ mod revert;
 mod schedule_runner;
 mod screen_routes;
 mod session_prompt;
+mod session_tools;
 mod space_store;
 mod vcs;
 mod voice;
@@ -919,6 +920,9 @@ async fn main() -> anyhow::Result<()> {
             }),
         );
     }
+    // Cross-session tools (`opencode.session.create` / `.prompt`): server
+    // hook for agent/model resolution, session creation, and prompt delivery.
+    session_tools::install(&state);
     mcp_manager.attach_store(state.store.clone());
     {
         let sink_state = state.clone();
@@ -20456,6 +20460,224 @@ mod tests {
             ui_state_path: root.join(".deep_agents").join("ui_state.json"),
             harness_root: root.to_path_buf(),
             voice: None,
+        }
+    }
+
+    fn rollout_user_origins(root: &std::path::Path, chat_id: &str) -> Vec<(String, Option<Value>)> {
+        use stark_store::rollout::{ResponseItemPayload, RolloutItem};
+        let Some(path) = stark_store::rollout::find_rollout(root, chat_id) else {
+            return Vec::new();
+        };
+        stark_store::rollout::read_rollout(&path)
+            .into_iter()
+            .filter_map(|line| match line.item {
+                RolloutItem::ResponseItem {
+                    payload: ResponseItemPayload::Message { role, content, .. },
+                    metadata,
+                } if role == "user" => Some((content.to_string(), metadata)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn cross_session_tool_host_creates_and_prompts_sessions() {
+        use stark_tools::CrossSessionError;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = group_test_state(dir.path(), group_provider(false).await).await;
+        let caller = state
+            .store
+            .create_chat(
+                "ws-harness",
+                &dir.path().to_string_lossy(),
+                "Caller",
+                "opencode/mock",
+            )
+            .await
+            .unwrap();
+        let caller_id = caller["id"].as_str().unwrap().to_string();
+        let permissions = json!([{"action": "edit", "resource": "*", "effect": "allow"}]);
+        state
+            .store
+            .set_chat_permissions(&caller_id, &permissions)
+            .await
+            .unwrap();
+
+        let created = session_tools::handle(
+            &state,
+            "create",
+            json!({
+                "callerSessionID": caller_id,
+                "directory": dir.path().to_string_lossy(),
+                "title": "Work",
+                "agent": "developer",
+                "model": "opencode/mock",
+                "prompt": "hi from caller",
+            }),
+        )
+        .await
+        .expect("create session");
+        let created_id = created["sessionID"].as_str().unwrap().to_string();
+        assert_eq!(
+            created["directory"].as_str().unwrap(),
+            dir.path().to_string_lossy()
+        );
+        let row = state.store.get_chat(&created_id).await.unwrap().unwrap();
+        assert_eq!(row["title"], "Work");
+        assert_eq!(row["agentKey"], "developer");
+        assert_eq!(row["model"], "opencode/mock");
+        assert_eq!(row["permissions"], permissions);
+
+        // Initial prompt is delivered with the calling session as origin.
+        let mut found = false;
+        for _ in 0..240 {
+            let origins = rollout_user_origins(&state.harness_root, &created_id);
+            if origins.iter().any(|(content, metadata)| {
+                content.contains("hi from caller")
+                    && metadata
+                        .as_ref()
+                        .and_then(|meta| meta["sessionOrigin"]["sessionID"].as_str())
+                        == Some(caller_id.as_str())
+            }) {
+                found = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(found, "initial prompt delivery/origin metadata missing");
+
+        // Prompt another independent session (queue delivery).
+        let target = state
+            .store
+            .create_chat(
+                "ws-harness",
+                &dir.path().to_string_lossy(),
+                "Target",
+                "opencode/mock",
+            )
+            .await
+            .unwrap();
+        let target_id = target["id"].as_str().unwrap().to_string();
+        state
+            .store
+            .set_chat_agent(&target_id, "developer")
+            .await
+            .unwrap();
+        let prompted = session_tools::handle(
+            &state,
+            "prompt",
+            json!({
+                "callerSessionID": caller_id,
+                "sessionID": target_id,
+                "text": "please check",
+                "delivery": "queue",
+                "metadata": stark_tools::opencode_tools::session_origin_metadata(&caller_id),
+            }),
+        )
+        .await
+        .expect("prompt session");
+        assert_eq!(prompted, json!({"delivered": true}));
+        let mut delivered = false;
+        for _ in 0..240 {
+            let origins = rollout_user_origins(&state.harness_root, &target_id);
+            if origins.iter().any(|(content, metadata)| {
+                content.contains("please check")
+                    && metadata
+                        .as_ref()
+                        .and_then(|meta| meta["sessionOrigin"]["sessionID"].as_str())
+                        == Some(caller_id.as_str())
+            }) {
+                delivered = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(delivered, "prompt delivery/origin metadata missing");
+
+        // Explicit ToolFailure-style errors pass through unchanged.
+        match session_tools::handle(
+            &state,
+            "create",
+            json!({
+                "callerSessionID": caller_id,
+                "directory": dir.path().to_string_lossy(),
+                "agent": "nope",
+            }),
+        )
+        .await
+        {
+            Err(CrossSessionError::Message(message)) => {
+                assert_eq!(message, "Agent nope can't run a session.")
+            }
+            other => panic!("expected agent message, got {other:?}"),
+        }
+        match session_tools::handle(
+            &state,
+            "create",
+            json!({
+                "callerSessionID": caller_id,
+                "directory": dir.path().to_string_lossy(),
+                "model": "opencode/nope",
+            }),
+        )
+        .await
+        {
+            Err(CrossSessionError::Message(message)) => assert!(
+                message.contains("Model \"opencode/nope\" is not available"),
+                "{message}"
+            ),
+            other => panic!("expected model message, got {other:?}"),
+        }
+        match session_tools::handle(
+            &state,
+            "create",
+            json!({
+                "callerSessionID": caller_id,
+                "directory": dir.path().to_string_lossy(),
+                "model": "missing-slash",
+            }),
+        )
+        .await
+        {
+            Err(CrossSessionError::Message(message)) => assert!(
+                message.contains("Invalid model \"missing-slash\""),
+                "{message}"
+            ),
+            other => panic!("expected invalid model message, got {other:?}"),
+        }
+        // Subagent targets are refused by the hook as well (tool checks
+        // first; direct callers get the upstream message).
+        let child = state
+            .store
+            .create_child_chat(
+                "ws-harness",
+                &dir.path().to_string_lossy(),
+                "Child",
+                "opencode/mock",
+                &caller_id,
+            )
+            .await
+            .unwrap();
+        let child_id = child["id"].as_str().unwrap().to_string();
+        match session_tools::handle(
+            &state,
+            "prompt",
+            json!({
+                "callerSessionID": caller_id,
+                "sessionID": child_id,
+                "text": "hi",
+            }),
+        )
+        .await
+        {
+            Err(CrossSessionError::Message(message)) => assert_eq!(
+                message,
+                format!(
+                    "Session {child_id} is a subagent. Send it follow-ups with the subagent tool instead."
+                )
+            ),
+            other => panic!("expected subagent refusal, got {other:?}"),
         }
     }
 

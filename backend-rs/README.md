@@ -32,7 +32,7 @@ cargo test --workspace
 ## Tool contract
 
 `specs/tool-specs.json` is the model-facing contract: `contract_version` 10,
-57 tools, eight scopes (`developer`, `general`, `house`, `dfd`,
+62 tools, eight scopes (`developer`, `general`, `house`, `dfd`,
 `orchestrator`, `devops`, `explore`, `ui`). It is validated by
 `stark-contract`; implementations are registered in
 `stark-tools/src/inventory.rs`. The Rust inventory is the source of truth for

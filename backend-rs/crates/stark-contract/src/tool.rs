@@ -169,10 +169,10 @@ mod tests {
         let file = ToolSpecFile::load(fixture()).expect("tool contract");
 
         assert_eq!(file.contract_version, 10);
-        assert_eq!(file.tool_count, 57);
-        assert_eq!(file.tools.len(), 57);
+        assert_eq!(file.tool_count, 62);
+        assert_eq!(file.tools.len(), 62);
         assert_eq!(file.scope_map.len(), 8);
-        assert_eq!(file.exposed_tools().count(), 57);
+        assert_eq!(file.exposed_tools().count(), 62);
 
         let hidden: BTreeSet<&str> = file
             .tools
@@ -186,15 +186,15 @@ mod tests {
         assert_eq!(file.orphan_docs, vec!["browser_click", "browser_fill"]);
         assert!(file.tool("propose_plan").is_none());
 
-        assert_eq!(file.scope_map["developer"].len(), 31);
+        assert_eq!(file.scope_map["developer"].len(), 36);
         assert!(file.scope_map["developer"].contains(&"execute".to_string()));
-        assert_eq!(file.scope_map["general"].len(), 32);
-        assert_eq!(file.scope_map["house"].len(), 21);
-        assert_eq!(file.scope_map["dfd"].len(), 23);
-        assert_eq!(file.scope_map["orchestrator"].len(), 30);
-        assert_eq!(file.scope_map["devops"].len(), 21);
-        assert_eq!(file.scope_map["explore"].len(), 19);
-        assert_eq!(file.scope_map["ui"].len(), 24);
+        assert_eq!(file.scope_map["general"].len(), 37);
+        assert_eq!(file.scope_map["house"].len(), 26);
+        assert_eq!(file.scope_map["dfd"].len(), 28);
+        assert_eq!(file.scope_map["orchestrator"].len(), 35);
+        assert_eq!(file.scope_map["devops"].len(), 26);
+        assert_eq!(file.scope_map["explore"].len(), 24);
+        assert_eq!(file.scope_map["ui"].len(), 29);
 
         assert_eq!(
             file.tool("read").unwrap().required,

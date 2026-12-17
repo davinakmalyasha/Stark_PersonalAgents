@@ -108,6 +108,7 @@ pub fn tool_defs_for_context(ctx: &ToolContext) -> Vec<WorkerToolDef> {
             idempotent: name == "read"
                 || name == "artifact_read"
                 || name == "classify"
+                || name == "opencode.worktree_list"
                 || (name.starts_with("opencode.") && name.ends_with("_mcp_resource"))
                 || crate::mcp::tool_idempotent_global(name),
         });
@@ -216,6 +217,10 @@ pub fn pinned_program_tools() -> Vec<&'static str> {
         "edit",
         "apply_patch",
         "opencode.session.move",
+        "opencode.session.create",
+        "opencode.worktree_create",
+        "opencode.worktree_list",
+        "opencode.worktree_remove",
     ]
 }
 

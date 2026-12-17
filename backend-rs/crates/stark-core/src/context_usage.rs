@@ -1586,6 +1586,7 @@ mod tests {
             id: format!("m{seq}"),
             seq,
             time_ms: 0,
+            origin: None,
             kind,
         }
     }

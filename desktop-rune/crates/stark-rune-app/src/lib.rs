@@ -145,6 +145,9 @@ pub mod tts_clean;
 #[path = "updater.rs"]
 pub mod updater;
 #[cfg(feature = "rune-real")]
+#[path = "video_fullscreen.rs"]
+pub mod video_fullscreen;
+#[cfg(feature = "rune-real")]
 #[path = "voice.rs"]
 pub mod voice;
 #[cfg(feature = "rune-real")]

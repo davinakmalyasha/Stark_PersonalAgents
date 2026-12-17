@@ -149,6 +149,18 @@ fn with_thread_transcript<R>(
     Some(f(&transcript))
 }
 
+/// Per-child `ModelRef` lookup over a host's thread maps (populated from canonical session
+/// metadata by `poll_child_runs`), backing `TimelineHost::subagent_model_ref`.
+fn child_model_ref<'a>(
+    threads: impl IntoIterator<Item = &'a RuneTranscriptState>,
+    child: &str,
+) -> Option<&'a opencode_kit::model::ModelRef> {
+    threads
+        .into_iter()
+        .find_map(|thread| thread.child_models.get(child))
+        .filter(|model| !model.id.is_empty())
+}
+
 fn find_key(
     threads: &std::collections::HashMap<String, RuneTranscriptState>,
     session: &str,
@@ -427,6 +439,9 @@ impl SvTimelineHost for RuneTranscriptState {
     fn subagent_waiting(&self, child: &str) -> bool {
         child == self.chat_id.as_str() && subagent_waiting_in(self)
     }
+    fn subagent_model_ref(&self, child: &str) -> Option<&opencode_kit::model::ModelRef> {
+        child_model_ref(std::iter::once(self), child)
+    }
     fn user_actions(
         &self,
         p: &session_view::palette::Pal,
@@ -530,6 +545,14 @@ impl SvTimelineHost for RuneTranscriptState {
         status: &opencode_kit::model::ToolStatus,
     ) -> session_view::subagent_card::Run {
         subagent_run_in(self, child, status)
+    }
+    fn fullscreen_reply_video(
+        &mut self,
+        name: &str,
+        clip: std::rc::Rc<dyn AsRef<rune::Player>>,
+        tx: &mut Tx,
+    ) {
+        crate::video_fullscreen::enter_reply_fullscreen(self, name, clip, tx);
     }
     fn open_link(&mut self, url: &str, tx: &mut Tx) {
         open_link_shared(url, tx);
@@ -3434,6 +3457,12 @@ impl SvTimelineHost for ShellState {
             None => session_view::subagent_card::Run::from_status(status),
         }
     }
+    fn subagent_model_ref(&self, child: &str) -> Option<&opencode_kit::model::ModelRef> {
+        child_model_ref(
+            std::iter::once(&self.transcript).chain(self.canvas.sessions.threads.values()),
+            child,
+        )
+    }
     fn session_directory(&self, session: &str) -> Option<&str> {
         let thread = self.shell_thread(session)?;
         self.chats
@@ -3618,6 +3647,14 @@ impl SvTimelineHost for ShellState {
     }
     fn reply_media_version(&self, session: &str) -> u64 {
         reply_media_version_for(self.session_directory(session))
+    }
+    fn fullscreen_reply_video(
+        &mut self,
+        name: &str,
+        clip: std::rc::Rc<dyn AsRef<rune::Player>>,
+        tx: &mut Tx,
+    ) {
+        crate::video_fullscreen::enter_reply_fullscreen(self, name, clip, tx);
     }
     fn load_reply_media(
         &mut self,
@@ -3934,6 +3971,9 @@ impl SvTimelineHost for CanvasState {
             None => session_view::subagent_card::Run::from_status(status),
         }
     }
+    fn subagent_model_ref(&self, child: &str) -> Option<&opencode_kit::model::ModelRef> {
+        child_model_ref(self.sessions.threads.values(), child)
+    }
     fn session_directory(&self, session: &str) -> Option<&str> {
         let thread = thread_by_chat_id(&self.sessions.threads, session)?;
         self.workspaces
@@ -4070,6 +4110,14 @@ impl SvTimelineHost for CanvasState {
     }
     fn reply_media_version(&self, session: &str) -> u64 {
         reply_media_version_for(self.session_directory(session))
+    }
+    fn fullscreen_reply_video(
+        &mut self,
+        name: &str,
+        clip: std::rc::Rc<dyn AsRef<rune::Player>>,
+        tx: &mut Tx,
+    ) {
+        crate::video_fullscreen::enter_reply_fullscreen(self, name, clip, tx);
     }
     fn load_reply_media(
         &mut self,
@@ -4703,7 +4751,9 @@ pub fn setup_canvas(s: &mut CanvasState, waker: Waker) {
 
 /// Advance canonical timeline animations/timers for one shell frame.
 pub fn poll_shell(s: &mut ShellState, now: f64, tx: &mut Tx) -> bool {
-    opencode_ui::popup::poll(s, tx) | session_view::poll(s, now, tx)
+    opencode_ui::popup::poll(s, tx)
+        | session_view::poll(s, now, tx)
+        | crate::video_fullscreen::poll(s, tx)
 }
 
 /// Advance canonical timeline animations/timers for one canvas frame.
@@ -4721,6 +4771,7 @@ pub fn poll_canvas(s: &mut CanvasState, now: f64, tx: &mut Tx) -> bool {
         | opencode_feature_history::rewind::revert_timeouts(s, tx)
         | opencode_ui::popup::poll(s, tx)
         | session_view::poll(s, now, tx)
+        | crate::video_fullscreen::poll(s, tx)
 }
 
 /// Advance canonical timeline animations/timers for one transcript frame.
@@ -4745,7 +4796,9 @@ pub fn poll_transcript(s: &mut RuneTranscriptState, now: f64, tx: &mut Tx) -> bo
     if session_view::dock::shown(s) != shown_before {
         session_view::dock::morph(s, tx);
     }
-    opencode_ui::popup::poll(s, tx) | session_view::poll(s, now, tx)
+    opencode_ui::popup::poll(s, tx)
+        | session_view::poll(s, now, tx)
+        | crate::video_fullscreen::poll(s, tx)
 }
 
 #[cfg(test)]
@@ -5120,6 +5173,89 @@ mod tests {
         assert!(
             s.ask_pending_form().is_none(),
             "dismissed batch leaves the canonical pending queue"
+        );
+    }
+
+    #[test]
+    fn child_model_parses_from_canonical_session_metadata() {
+        let parsed = crate::rune_transcript::child_model_from_session_json(&serde_json::json!({
+            "data": {
+                "id": "child-1",
+                "model": {
+                    "providerID": "anthropic",
+                    "id": "claude-sonnet-4-5",
+                    "variant": "high",
+                },
+            },
+        }));
+        assert_eq!(
+            parsed,
+            Some(opencode_kit::model::ModelRef {
+                id: "claude-sonnet-4-5".to_string(),
+                provider: "anthropic".to_string(),
+                variant: "high".to_string(),
+            })
+        );
+        assert_eq!(
+            crate::rune_transcript::child_model_from_session_json(
+                &serde_json::json!({"data": {"id": "child-1", "model": {}}})
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn subagent_model_ref_reads_child_model_map_on_all_hosts() {
+        let model = opencode_kit::model::ModelRef {
+            id: "claude-sonnet-4-5".to_string(),
+            provider: "anthropic".to_string(),
+            variant: String::new(),
+        };
+        let mut thread = RuneTranscriptState::new_empty();
+        thread
+            .child_models
+            .insert("child-1".to_string(), model.clone());
+        thread.child_models.insert(
+            "child-empty".to_string(),
+            opencode_kit::model::ModelRef::default(),
+        );
+        assert_eq!(
+            SvTimelineHost::subagent_model_ref(&thread, "child-1"),
+            Some(&model)
+        );
+        assert_eq!(
+            SvTimelineHost::subagent_model_ref(&thread, "child-empty"),
+            None
+        );
+        assert_eq!(SvTimelineHost::subagent_model_ref(&thread, "missing"), None);
+
+        let mut shell = ShellState::default();
+        shell
+            .transcript
+            .child_models
+            .insert("child-2".to_string(), model.clone());
+        assert_eq!(
+            SvTimelineHost::subagent_model_ref(&shell, "child-2"),
+            Some(&model)
+        );
+        shell
+            .canvas
+            .thread_mut("chat:ws:parent")
+            .child_models
+            .insert("child-3".to_string(), model.clone());
+        assert_eq!(
+            SvTimelineHost::subagent_model_ref(&shell, "child-3"),
+            Some(&model)
+        );
+
+        let mut canvas = CanvasState::new_empty();
+        canvas
+            .thread_mut("chat:ws:parent")
+            .child_models
+            .insert("child-4".to_string(), model.clone());
+        assert_eq!(
+            SvTimelineHost::subagent_model_ref(&canvas, "child-4"),
+            Some(&model)
         );
     }
 }

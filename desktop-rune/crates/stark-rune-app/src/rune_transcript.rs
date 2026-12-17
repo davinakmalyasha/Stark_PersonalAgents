@@ -1078,6 +1078,9 @@ pub struct RuneTranscriptState {
     pub attachments_dragging: bool,
     /// Full-viewport image preview (`message-lightbox`).
     pub attachment_preview: Option<ChatAttachment>,
+    /// Fullscreen reply-video overlay for the standalone transcript host
+    /// (`TimelineHost::fullscreen_reply_video`).
+    pub fullscreen_video: crate::video_fullscreen::FullscreenState,
     /// Full-window Office/text attachment preview and its request.
     pub document: crate::document_preview::AttachmentDocumentState,
     /// Session-keyed drill view (`SubagentSessionView`): `Some` replaces the
@@ -1094,6 +1097,13 @@ pub struct RuneTranscriptState {
     /// `/api/workspaces/{ws}/chats/{parent}/subagents` + `/api/runs/active`.
     /// Concept only — Stark keeps its own durable agents backend.
     pub child_runs: std::collections::HashMap<String, (bool, String)>,
+    /// Per-child subagent model metadata from canonical session info
+    /// (`GET /api/session/{child}`), read by `TimelineHost::subagent_model_ref`
+    /// so canonical subagent timeline tiles render their provider mark.
+    pub child_models: std::collections::HashMap<String, opencode_kit::model::ModelRef>,
+    /// Last child-model lookup attempt per child (ms), so a missing session or
+    /// transient error retries on a 30s cadence instead of every poll.
+    pub child_model_tries: std::collections::HashMap<String, u64>,
     /// Ask the shell to refresh the sidebar after create/rewind.
     pub refresh_list: bool,
     /// `chat` SSE frame landed: the shell rekeys a `chat:local:*` card to the
@@ -1264,6 +1274,8 @@ impl std::fmt::Debug for RuneTranscriptState {
             .field("drill_inbox", &self.drill_inbox.is_some())
             .field("draft_attachments", &self.draft_attachments.len())
             .field("attachment_preview", &self.attachment_preview.is_some())
+            .field("fullscreen_video", &self.fullscreen_video)
+            .field("child_models", &self.child_models.len())
             .field("document", &self.document)
             .field("seen_rows", &self.seen_rows.len())
             .field("scroll_place", &self.scroll_place)
@@ -1339,10 +1351,13 @@ impl Clone for RuneTranscriptState {
             drill_inbox: None,
             drill_key: self.drill_key.clone(),
             child_runs: self.child_runs.clone(),
+            child_models: self.child_models.clone(),
+            child_model_tries: self.child_model_tries.clone(),
             draft_attachments: self.draft_attachments.clone(),
             attachments_error: self.attachments_error.clone(),
             attachments_dragging: false,
             attachment_preview: None,
+            fullscreen_video: crate::video_fullscreen::FullscreenState::default(),
             document: self.document.clone(),
             refresh_list: self.refresh_list,
             pending_rekey: self.pending_rekey.clone(),
@@ -1523,10 +1538,13 @@ impl RuneTranscriptState {
             drill_inbox: None,
             drill_key: None,
             child_runs: std::collections::HashMap::new(),
+            child_models: std::collections::HashMap::new(),
+            child_model_tries: std::collections::HashMap::new(),
             draft_attachments: Vec::new(),
             attachments_error: None,
             attachments_dragging: false,
             attachment_preview: None,
+            fullscreen_video: crate::video_fullscreen::FullscreenState::default(),
             document: crate::document_preview::AttachmentDocumentState::default(),
             refresh_list: false,
             pending_rekey: None,
@@ -1654,10 +1672,13 @@ impl RuneTranscriptState {
             drill_inbox: None,
             drill_key: None,
             child_runs: std::collections::HashMap::new(),
+            child_models: std::collections::HashMap::new(),
+            child_model_tries: std::collections::HashMap::new(),
             draft_attachments: Vec::new(),
             attachments_error: None,
             attachments_dragging: false,
             attachment_preview: None,
+            fullscreen_video: crate::video_fullscreen::FullscreenState::default(),
             document: crate::document_preview::AttachmentDocumentState::default(),
             refresh_list: false,
             pending_rekey: None,
@@ -1790,10 +1811,13 @@ impl RuneTranscriptState {
             drill_inbox: None,
             drill_key: None,
             child_runs: std::collections::HashMap::new(),
+            child_models: std::collections::HashMap::new(),
+            child_model_tries: std::collections::HashMap::new(),
             draft_attachments: Vec::new(),
             attachments_error: None,
             attachments_dragging: false,
             attachment_preview: None,
+            fullscreen_video: crate::video_fullscreen::FullscreenState::default(),
             document: crate::document_preview::AttachmentDocumentState::default(),
             refresh_list: false,
             pending_rekey: None,
@@ -4026,6 +4050,7 @@ impl crate::settings::SettingsHost for RuneTranscriptState {
 
 pub fn transcript_view(s: &RuneTranscriptState, cx: &mut Cx<RuneTranscriptState>) -> El {
     cx.press_on_return();
+    crate::video_fullscreen::observe_window_full_screen(s, cx.is_full_screen());
     let (w, h) = cx
         .window_layout("stark-transcript")
         .map(|r| (r[2], r[3]))
@@ -4038,6 +4063,9 @@ pub fn transcript_view(s: &RuneTranscriptState, cx: &mut Cx<RuneTranscriptState>
     let mut root = transcript_body::<RuneTranscriptState>(s, Thread::Main);
     let pal = session_view::palette::pal(true);
     root = root.children(session_view::overlays(s, &pal, cx));
+    if let Some(video) = crate::video_fullscreen::overlay(s, &pal, cx) {
+        root = root.child(video);
+    }
     root = root.children(opencode_ui::popup::view(s, &pal));
     if s.jump.open() {
         let [scrim, card] = opencode_feature_history::message_nav::jump::view(s, &pal, cx);
@@ -5017,6 +5045,30 @@ pub fn sync_canonical_inbox(s: &mut RuneTranscriptState) {
     s.canonical_inbox = Some(inbox);
 }
 
+/// Parse a child session's canonical `ModelRef` from `GET /api/session/{id}` wire JSON
+/// (`{"data": {...}}` or bare session info). Empty models count as absent.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn child_model_from_session_json(
+    v: &serde_json::Value,
+) -> Option<opencode_kit::model::ModelRef> {
+    let data = v.get("data").unwrap_or(v);
+    let info = opencode_kit::model::parse_session(data);
+    info.model
+        .as_deref()
+        .filter(|model| !model.id.is_empty())
+        .cloned()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn fetch_child_session_model(
+    host: &str,
+    port: u16,
+    child_id: &str,
+) -> Option<opencode_kit::model::ModelRef> {
+    let value = crate::transport::get_json(host, port, &format!("/api/session/{child_id}")).ok()?;
+    child_model_from_session_json(&value)
+}
+
 /// Refresh parent delegation map from the subagents endpoint. Called from the
 /// shell poll so trace cards show Running while the child runs, not Completed
 /// on tool Done. Mirrors opencode-rune `running_subagents` filtering.
@@ -5047,6 +5099,7 @@ pub fn poll_child_runs(s: &mut RuneTranscriptState) -> bool {
         if list.is_empty() {
             return false;
         }
+        let now_ms = crate::clock::now_millis();
         let mut changed = false;
         for item in list {
             let Some(child_id) = item.get("child_id").and_then(|c| c.as_str()) else {
@@ -5072,6 +5125,19 @@ pub fn poll_child_runs(s: &mut RuneTranscriptState) -> bool {
             if s.child_runs.get(child_id) != Some(&entry) {
                 s.child_runs.insert(child_id.to_string(), entry);
                 changed = true;
+            }
+            // Canonical subagent tiles read the child's provider/model ref for
+            // their provider mark. Fetch session metadata once per child (and
+            // retry misses every 30s).
+            if !s.child_models.contains_key(child_id) {
+                let last_try = s.child_model_tries.get(child_id).copied().unwrap_or(0);
+                if last_try == 0 || now_ms.saturating_sub(last_try) >= 30_000 {
+                    s.child_model_tries.insert(child_id.to_string(), now_ms);
+                    if let Some(model) = fetch_child_session_model(&api_host, api_port, child_id) {
+                        s.child_models.insert(child_id.to_string(), model);
+                        changed = true;
+                    }
+                }
             }
             // Keep open drill in sync.
             if let Some(drill) = s.active_subagent.as_mut() {

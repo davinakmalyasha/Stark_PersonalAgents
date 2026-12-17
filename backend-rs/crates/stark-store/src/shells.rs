@@ -277,6 +277,24 @@ impl ShellStore {
         Ok(rows.iter().map(row_record).collect())
     }
 
+    /// Rows finished as killed with a specific reason at/after a
+    /// completion timestamp (the boot shell sweep finds shells the
+    /// local manager reconciled at startup).
+    pub async fn list_killed_since(
+        &self,
+        killed_reason: &str,
+        since_ms: i64,
+    ) -> Result<Vec<ShellRecord>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT * FROM shell_commands WHERE status = 'killed' AND killed = ? AND completed_ms >= ? ORDER BY completed_ms ASC",
+        )
+        .bind(killed_reason)
+        .bind(since_ms)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(row_record).collect())
+    }
+
     pub async fn list_by_session(
         &self,
         session_id: &str,

@@ -384,7 +384,7 @@ fn background_outcome(record: &ShellRecord, timeout_ms: Option<i64>) -> ToolOutc
     ToolOutcome::ok(content).with_metadata(metadata)
 }
 
-fn finished_outcome(
+pub fn finished_outcome(
     record: &ShellRecord,
     capture: Option<&crate::shell::Capture>,
     timeout_ms: Option<i64>,

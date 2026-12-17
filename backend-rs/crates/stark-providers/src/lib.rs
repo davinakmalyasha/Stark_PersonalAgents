@@ -2071,6 +2071,29 @@ impl Provider {
         Ok((text, language, duration))
     }
 
+    /// Text-to-speech over the OpenAI-compatible audio API
+    /// (`/audio/speech`): posts the prepared request body and returns
+    /// the raw audio bytes. Callers build the body (model resolution
+    /// and request mapping live in `stark-core::generate`).
+    pub async fn speech_for(&self, body: &Value) -> Result<Vec<u8>, ProviderError> {
+        let response = self
+            .generate_request(&self.generate_endpoint("audio/speech"))
+            .json(body)
+            .send()
+            .await
+            .map_err(ProviderError::from)?;
+        let status = response.status().as_u16();
+        if !(200..300).contains(&status) {
+            let body_text = response.text().await.unwrap_or_default();
+            return Err(ProviderError::HttpStatus {
+                status,
+                body: body_text.chars().take(2000).collect(),
+                retry_after: None,
+            });
+        }
+        Ok(response.bytes().await.map_err(ProviderError::from)?.to_vec())
+    }
+
     pub async fn complete_text_for_session(
         &self,
         messages: &[ChatMessage],

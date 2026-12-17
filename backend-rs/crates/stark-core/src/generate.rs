@@ -11,6 +11,10 @@
 //!   kind exists): the REST video routes resolve models and fail
 //!   with the typed not-found/provider errors, and no video tool is
 //!   registered until a video-capable provider kind lands.
+//! - Speech generation runs over the OpenAI-compatible
+//!   `/audio/speech` endpoint only: providers without a `base_url`
+//!   (native SDK providers) fail with the typed unavailable error,
+//!   and `timestamps: true` is rejected (no timestamp channel).
 //! - Permission assertions (`generate_image`, `edit` on the target)
 //!   map to Stark's sandbox/approval checks: writes outside the
 //!   workspace need broker approval, `approval: never` refuses.
@@ -392,6 +396,146 @@ pub async fn transcription(
         out["duration"] = json!(duration);
     }
     Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Speech
+
+/// Media type for a speech format (upstream core `speechTypes`;
+/// unset defaults to mp3, unknown formats are octet-stream).
+pub fn speech_media_type(format: Option<&str>) -> &'static str {
+    match format
+        .map(|value| value.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("wav") => "audio/wav",
+        Some("pcm") => "audio/pcm",
+        Some("opus") => "audio/ogg",
+        Some("aac") => "audio/aac",
+        Some("flac") => "audio/flac",
+        Some("mp3") | None => "audio/mpeg",
+        Some(_) => "application/octet-stream",
+    }
+}
+
+const SPEECH_FORMATS: &[&str] = &["mp3", "opus", "aac", "flac", "wav", "pcm"];
+
+/// OpenAI-compatible `/audio/speech` request body (upstream
+/// openai-speech protocol mapping): `native` keys merge last.
+#[allow(clippy::too_many_arguments)]
+pub fn speech_request_body(
+    model: &str,
+    text: &str,
+    voice: Option<&str>,
+    format: Option<&str>,
+    speed: Option<f64>,
+    language: Option<&str>,
+    instructions: Option<&str>,
+    native: Option<&Value>,
+) -> Value {
+    let mut body = json!({"model": model, "input": text});
+    if let Some(voice) = voice.filter(|value| !value.is_empty()) {
+        body["voice"] = json!(voice);
+    }
+    if let Some(instructions) = instructions.filter(|value| !value.is_empty()) {
+        body["instructions"] = json!(instructions);
+    }
+    if let Some(format) = format.filter(|value| !value.is_empty()) {
+        body["response_format"] = json!(format);
+    }
+    if let Some(speed) = speed {
+        body["speed"] = json!(speed);
+    }
+    if let Some(language) = language.filter(|value| !value.is_empty()) {
+        body["language"] = json!(language);
+    }
+    if let Some(native) = native.and_then(Value::as_object) {
+        for (key, value) in native {
+            body[key.clone()] = value.clone();
+        }
+    }
+    body
+}
+
+/// Stateless speech generation (upstream `Generate.speech`): returns
+/// the audio bytes and the format's media type.
+#[allow(clippy::too_many_arguments)]
+pub async fn speech(
+    harness_root: &Path,
+    workspace: Option<&Path>,
+    explicit_model: Option<&str>,
+    session_model: Option<&str>,
+    text: &str,
+    voice: Option<&str>,
+    format: Option<&str>,
+    speed: Option<f64>,
+    language: Option<&str>,
+    instructions: Option<&str>,
+    timestamps: bool,
+    native: Option<&Value>,
+) -> Result<(Vec<u8>, String), GenerateError> {
+    if text.trim().is_empty() {
+        return Err(GenerateError::Invalid {
+            message: "text is required".to_string(),
+            field: Some("text".to_string()),
+        });
+    }
+    if let Some(format) = format.filter(|value| !value.is_empty())
+        && !SPEECH_FORMATS.contains(&format.trim().to_ascii_lowercase().as_str())
+    {
+        return Err(GenerateError::Invalid {
+            message: format!(
+                "speech supports the mp3, opus, aac, flac, wav, and pcm formats, not \"{format}\""
+            ),
+            field: Some("format".to_string()),
+        });
+    }
+    if let Some(speed) = speed
+        && (!speed.is_finite() || speed <= 0.0)
+    {
+        return Err(GenerateError::Invalid {
+            message: "speed must be greater than 0".to_string(),
+            field: Some("speed".to_string()),
+        });
+    }
+    if timestamps {
+        return Err(GenerateError::Invalid {
+            message: "the OpenAI-compatible speech endpoint does not return timestamps".to_string(),
+            field: Some("timestamps".to_string()),
+        });
+    }
+    let resolved = resolve_generate_model(
+        harness_root,
+        workspace,
+        "speech",
+        explicit_model,
+        session_model,
+    )?;
+    let provider = build_provider(harness_root, &resolved)?;
+    if provider.config().base_url.trim().is_empty() {
+        return Err(GenerateError::Unavailable {
+            message: format!(
+                "provider '{}' has no base_url; speech generation needs an OpenAI-compatible endpoint",
+                resolved.provider_id
+            ),
+            service: Some("provider".to_string()),
+        });
+    }
+    let body = speech_request_body(
+        &resolved.canonical_id,
+        text,
+        voice,
+        format,
+        speed,
+        language,
+        instructions,
+        native,
+    );
+    let bytes = provider
+        .speech_for(&body)
+        .await
+        .map_err(|error| GenerateError::provider(&resolved.provider_id, error))?;
+    Ok((bytes, speech_media_type(format).to_string()))
 }
 
 // ---------------------------------------------------------------------------
@@ -1101,7 +1245,8 @@ mod tests {
                         "models": {
                             "chatty": {"id": "chat-1", "label": "Chat"},
                             "painter": {"id": "img-1", "label": "Painter", "type": "image"},
-                            "whisperer": {"id": "tr-1", "label": "Whisper", "type": "transcription"}
+                            "whisperer": {"id": "tr-1", "label": "Whisper", "type": "transcription"},
+                            "speaker": {"id": "tts-1", "label": "Speaker", "type": "speech"}
                         },
                         "default_model": "chatty"
                     }
@@ -1140,6 +1285,166 @@ mod tests {
         assert_eq!(resolved.canonical_id, "img-1");
         assert!(catalog_has_kind(dir.path(), "image"));
         assert!(!catalog_has_kind(dir.path(), "video"));
+        // Speech models resolve by the "speech" kind like the others.
+        let resolved =
+            resolve_generate_model(dir.path(), None, "speech", Some("main/tts-1"), None).unwrap();
+        assert_eq!(resolved.canonical_id, "tts-1");
+        assert!(catalog_has_kind(dir.path(), "speech"));
+        let wrong = resolve_generate_model(dir.path(), None, "speech", Some("main/chat-1"), None)
+            .unwrap_err();
+        assert!(
+            matches!(wrong, GenerateError::Unsupported { .. }),
+            "{wrong:?}"
+        );
+    }
+
+    #[test]
+    fn speech_media_types_and_request_body() {
+        // Upstream core speechTypes mapping (opus rides audio/ogg).
+        assert_eq!(speech_media_type(None), "audio/mpeg");
+        assert_eq!(speech_media_type(Some("mp3")), "audio/mpeg");
+        assert_eq!(speech_media_type(Some("wav")), "audio/wav");
+        assert_eq!(speech_media_type(Some("pcm")), "audio/pcm");
+        assert_eq!(speech_media_type(Some("opus")), "audio/ogg");
+        assert_eq!(speech_media_type(Some("aac")), "audio/aac");
+        assert_eq!(speech_media_type(Some("flac")), "audio/flac");
+        assert_eq!(speech_media_type(Some("xyz")), "application/octet-stream");
+
+        let body = speech_request_body(
+            "tts-1",
+            "hello",
+            Some("alloy"),
+            Some("wav"),
+            Some(1.25),
+            Some("en"),
+            Some("say it warmly"),
+            Some(&json!({"stream_format": "audio", "extra": 1})),
+        );
+        assert_eq!(
+            body,
+            json!({
+                "model": "tts-1",
+                "input": "hello",
+                "voice": "alloy",
+                "instructions": "say it warmly",
+                "response_format": "wav",
+                "speed": 1.25,
+                "language": "en",
+                "stream_format": "audio",
+                "extra": 1,
+            })
+        );
+        // Unset optionals are omitted (provider defaults apply).
+        let minimal = speech_request_body("tts-1", "hello", None, None, None, None, None, None);
+        assert_eq!(minimal, json!({"model": "tts-1", "input": "hello"}));
+    }
+
+    #[tokio::test]
+    async fn speech_rejects_bad_input_and_missing_base_url() {
+        let dir = tempfile::tempdir().unwrap();
+        write_providers(dir.path());
+        // Validation rejects before any provider call.
+        let empty = speech(
+            dir.path(),
+            None,
+            None,
+            None,
+            "  ",
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&empty, GenerateError::Invalid { field: Some(f), .. } if f == "text"),
+            "{empty:?}"
+        );
+        let stamps = speech(
+            dir.path(),
+            None,
+            None,
+            None,
+            "hello",
+            None,
+            None,
+            None,
+            None,
+            None,
+            true,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&stamps, GenerateError::Invalid { field: Some(f), .. } if f == "timestamps"),
+            "{stamps:?}"
+        );
+        let bad_format = speech(
+            dir.path(),
+            None,
+            None,
+            None,
+            "hello",
+            None,
+            Some("xyz"),
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&bad_format, GenerateError::Invalid { field: Some(f), .. } if f == "format"),
+            "{bad_format:?}"
+        );
+
+        // A speech model on a provider without base_url fails typed
+        // (unavailable) instead of posting to a relative URL.
+        let config_dir = dir.path().join(".deep_agents").join("config");
+        std::fs::write(
+            config_dir.join("providers.json"),
+            json!({
+                "version": 1,
+                "active": "native",
+                "providers": {
+                    "native": {
+                        "kind": "native",
+                        "models": {
+                            "speaker": {"id": "tts-1", "label": "Speaker", "type": "speech"}
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let unavailable = speech(
+            dir.path(),
+            None,
+            Some("native/tts-1"),
+            None,
+            "hello",
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(unavailable, GenerateError::Unavailable { .. }),
+            "{unavailable:?}"
+        );
     }
 
     #[test]

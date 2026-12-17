@@ -2613,6 +2613,19 @@ impl McpManager {
             .collect()
     }
 
+    /// Whether `name` is a known server (live runtime entry or
+    /// present in the persisted/merged config). The upstream
+    /// remove/connect/disconnect routes 404 unknown servers, while
+    /// `remove_server` itself is idempotent — callers check first.
+    pub fn has_server(&self, name: &str) -> bool {
+        let live = self
+            .servers
+            .read()
+            .map(|servers| servers.contains_key(name))
+            .unwrap_or(false);
+        live || self.load_config().servers.contains_key(name)
+    }
+
     /// Remote servers that register as OAuth integrations (upstream
     /// `register()`): `(name, url)` pairs, skipping `oauth: false`
     /// and identity servers (Stark identities are not implemented;

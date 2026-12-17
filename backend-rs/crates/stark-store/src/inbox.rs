@@ -94,6 +94,38 @@ impl ChatStore {
         command_id: Option<&str>,
         status: &str,
     ) -> Result<bool, StoreError> {
+        self.admit_input_at(
+            chat_id,
+            id,
+            kind,
+            delivery,
+            body,
+            metadata,
+            command_id,
+            status,
+            &now_iso(),
+        )
+        .await
+    }
+
+    /// `admit_input_with_status` with an explicit `created_at`
+    /// (RFC3339 millis, the `now_iso` format). The boot restart
+    /// sweep admits its synthetic notice retimed just before the
+    /// interrupted turn's rows so the resumed run claims the notice
+    /// first (upstream publishes the synthetic before resuming).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn admit_input_at(
+        &self,
+        chat_id: &str,
+        id: &str,
+        kind: &str,
+        delivery: &str,
+        body: &str,
+        metadata: &Value,
+        command_id: Option<&str>,
+        status: &str,
+        created_at: &str,
+    ) -> Result<bool, StoreError> {
         validate_chat_id(chat_id)?;
         if id.trim().is_empty() {
             return Err(StoreError::Invalid("inbox id is empty".to_string()));
@@ -113,7 +145,7 @@ impl ChatStore {
         .bind(body)
         .bind(metadata.to_string())
         .bind(command_id)
-        .bind(now_iso())
+        .bind(created_at)
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected() == 1)
@@ -338,6 +370,93 @@ impl ChatStore {
         .await?;
         Ok(result.rows_affected())
     }
+
+    /// Counts one durable restart-resume attempt for a chat's turn
+    /// (upstream `SessionStore.countResume`): incremented BEFORE the
+    /// resumed turn runs, so a crash inside it is counted by the
+    /// next boot. A different turn_id starts the budget over; a
+    /// terminal event clears the row via `clear_resume`.
+    pub async fn count_resume(&self, chat_id: &str, turn_id: &str) -> Result<i64, StoreError> {
+        validate_chat_id(chat_id)?;
+        sqlx::query(
+            r#"
+            INSERT INTO execution_resume (chat_id, turn_id, attempts) VALUES (?, ?, 1)
+            ON CONFLICT(chat_id) DO UPDATE SET
+                attempts = CASE
+                    WHEN execution_resume.turn_id = excluded.turn_id
+                    THEN execution_resume.attempts + 1
+                    ELSE 1
+                END,
+                turn_id = excluded.turn_id
+            "#,
+        )
+        .bind(chat_id)
+        .bind(turn_id)
+        .execute(&self.pool)
+        .await?;
+        let attempts: i64 =
+            sqlx::query_scalar("SELECT attempts FROM execution_resume WHERE chat_id = ?")
+                .bind(chat_id)
+                .fetch_one(&self.pool)
+                .await?;
+        Ok(attempts)
+    }
+
+    /// Clears a chat's resume counter (terminal event, or the boot
+    /// sweep finding the chat settled).
+    pub async fn clear_resume(&self, chat_id: &str) -> Result<(), StoreError> {
+        sqlx::query("DELETE FROM execution_resume WHERE chat_id = ?")
+            .bind(chat_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Every resume counter row `(chat_id, turn_id, attempts)` (the
+    /// boot sweep prunes rows for chats no longer suspended).
+    pub async fn resume_counters(&self) -> Result<Vec<(String, String, i64)>, StoreError> {
+        let rows = sqlx::query("SELECT chat_id, turn_id, attempts FROM execution_resume")
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                (
+                    row.get::<String, _>("chat_id"),
+                    row.get::<String, _>("turn_id"),
+                    row.get::<i64, _>("attempts"),
+                )
+            })
+            .collect())
+    }
+
+    /// The oldest `delivering` (claimed by the dead process) row's
+    /// `created_at` for a chat, if any.
+    pub async fn oldest_delivering_created_at(
+        &self,
+        chat_id: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let created: Option<String> = sqlx::query_scalar(
+            "SELECT MIN(created_at) FROM chat_inbox WHERE chat_id = ? AND status = 'delivering'",
+        )
+        .bind(chat_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(created)
+    }
+
+    /// Cancels a chat's `delivering` rows (the exhausted-resume
+    /// terminal path: the dead turn's claims are dropped, never
+    /// requeued). Returns rows cancelled.
+    pub async fn cancel_delivering_inputs(&self, chat_id: &str) -> Result<u64, StoreError> {
+        let result = sqlx::query(
+            "UPDATE chat_inbox SET status = 'cancelled', claimed_at = NULL WHERE chat_id = ? AND status = 'delivering'",
+        )
+        .bind(chat_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
 }
 
 #[cfg(test)]
@@ -544,6 +663,83 @@ mod tests {
                 .update_input_delivery(&chat_id, "parked-1", "steer")
                 .await
                 .unwrap()
+        );
+    }
+    #[tokio::test]
+    async fn resume_counter_increments_per_turn_and_clears() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChatStore::open(dir.path()).await.unwrap();
+        assert_eq!(store.count_resume("chat1", "turn-a").await.unwrap(), 1);
+        assert_eq!(store.count_resume("chat1", "turn-a").await.unwrap(), 2);
+        assert_eq!(store.count_resume("chat1", "turn-a").await.unwrap(), 3);
+        // A new turn starts the budget over.
+        assert_eq!(store.count_resume("chat1", "turn-b").await.unwrap(), 1);
+        let counters = store.resume_counters().await.unwrap();
+        assert_eq!(
+            counters,
+            vec![("chat1".to_string(), "turn-b".to_string(), 1)]
+        );
+        store.clear_resume("chat1").await.unwrap();
+        assert!(store.resume_counters().await.unwrap().is_empty());
+        assert_eq!(store.count_resume("chat1", "turn-b").await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn admit_at_retimes_before_delivering_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChatStore::open(dir.path()).await.unwrap();
+        let created = store
+            .admit_input(
+                "chat1",
+                "row-1",
+                "prompt",
+                "steer",
+                "hello",
+                &json!({}),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(created);
+        // Claim it (delivering), then admit an earlier-retimed synthetic.
+        let claimed = store.claim_input("row-1", "run-1").await.unwrap();
+        assert!(claimed);
+        let first = store
+            .oldest_delivering_created_at("chat1")
+            .await
+            .unwrap()
+            .expect("delivering row");
+        let synthetic_at = "2000-01-01T00:00:00.000Z";
+        let admitted = store
+            .admit_input_at(
+                "chat1",
+                "row-0",
+                "synthetic",
+                "queue",
+                "notice",
+                &json!({}),
+                None,
+                "queued",
+                synthetic_at,
+            )
+            .await
+            .unwrap();
+        assert!(admitted);
+        assert!(synthetic_at < first.as_str());
+        // Requeue the delivering row; the synthetic claims first.
+        assert_eq!(store.recover_inputs().await.unwrap(), 1);
+        let next = store.next_input("chat1").await.unwrap().expect("next");
+        assert_eq!(next.id, "row-0");
+        // Terminalize path: cancel delivering only.
+        let claimed = store.claim_input("row-1", "run-2").await.unwrap();
+        assert!(claimed);
+        assert_eq!(store.cancel_delivering_inputs("chat1").await.unwrap(), 1);
+        assert!(
+            store
+                .oldest_delivering_created_at("chat1")
+                .await
+                .unwrap()
+                .is_none()
         );
     }
 }

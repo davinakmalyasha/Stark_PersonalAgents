@@ -20,6 +20,8 @@ use tokio_util::sync::CancellationToken;
 
 pub mod agent_registry;
 mod agent_tools;
+
+pub use agent_tools::has_codemode_marker;
 mod agents;
 mod agents_tools;
 pub mod canvas;
@@ -52,6 +54,8 @@ mod prompt;
 pub mod push;
 pub mod references;
 mod rollout_trace;
+
+pub use rollout_trace::{record_idle, record_turn_aborted};
 pub use rollout_trace::{record_instructions_update, record_usage, record_usage_with_source};
 mod schedules;
 mod status_budget;

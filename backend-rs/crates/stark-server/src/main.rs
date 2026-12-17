@@ -944,6 +944,14 @@ async fn main() -> anyhow::Result<()> {
         tracing::info!("canonicalized {rewritten_origins} group origin workspace(s)");
     }
     recover_command_admissions(&state).await;
+    // Upstream SessionRestart boot sweep: resume turns orphaned by
+    // the previous process (durable claim signature in the rollout)
+    // before the inbox loop starts claiming.
+    resume_suspended_sessions(&state).await;
+    let shell_state = state.clone();
+    background.push(tokio::spawn(async move {
+        recover_running_shells(&shell_state).await;
+    }));
     let codemode_state = state.clone();
     background.push(tokio::spawn(async move {
         deliver_code_mode_restart_notices(codemode_state).await;
@@ -1022,6 +1030,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/chats/{chat_id}/log", get(chat_log_handler))
         .route("/api/abort", post(abort_handler))
         .route("/api/health", get(health_handler))
+        .route("/openapi.json", get(openapi_json_handler))
         .route("/api/audit", get(audit_handler))
         .route("/api/state", get(state_handler))
         .route("/api/history", get(history_handler))
@@ -1077,6 +1086,18 @@ async fn main() -> anyhow::Result<()> {
         .route(
             "/api/session/{session_id}/generate",
             post(session_generate_handler),
+        )
+        .route(
+            "/api/session/{session_id}/form",
+            get(session_form_list_handler).post(session_form_create_handler),
+        )
+        .route(
+            "/api/session/{session_id}/form/{form_id}",
+            get(session_form_get_handler).delete(session_form_cancel_handler),
+        )
+        .route(
+            "/api/session/{session_id}/form/{form_id}/reply",
+            post(session_form_reply_handler),
         )
         .route(
             "/api/experimental/session/{session_id}/log",
@@ -1577,6 +1598,7 @@ async fn main() -> anyhow::Result<()> {
             post(agent_discard_handler),
         )
         .route("/api/mcp/servers", get(mcp_servers_handler))
+        .route("/api/mcp", get(mcp_list_upstream_handler))
         .route("/api/mcp/resource", get(mcp_resource_catalog_handler))
         .route(
             "/api/experimental/mcp/{server}/app/resource",
@@ -1669,6 +1691,18 @@ async fn main() -> anyhow::Result<()> {
             post(mcp_disconnect_handler),
         )
         .route(
+            "/api/experimental/mcp/{server}",
+            put(mcp_add_upstream_handler).delete(mcp_remove_upstream_handler),
+        )
+        .route(
+            "/api/experimental/mcp/{server}/connect",
+            post(mcp_connect_upstream_handler),
+        )
+        .route(
+            "/api/experimental/mcp/{server}/disconnect",
+            post(mcp_disconnect_upstream_handler),
+        )
+        .route(
             "/api/groups/{project_id}/update",
             post(group_update_handler),
         )
@@ -1756,6 +1790,10 @@ async fn main() -> anyhow::Result<()> {
         .route(
             "/api/experimental/generate/transcription",
             post(generate_transcription_handler),
+        )
+        .route(
+            "/api/experimental/generate/speech",
+            post(generate_speech_handler),
         )
         .route(
             "/api/experimental/generate/video",
@@ -3290,6 +3328,400 @@ fn job_hook(state: ServerState, target: RunTarget) -> stark_core::JobDoneHook {
             let _ = spawn_follow_up_run(state, target, message).await;
         });
     })
+}
+
+// ---------------------------------------------------------------------------
+// Boot restart sweep (upstream SessionRestart.resumeSuspendedSessions)
+//
+// A turn the previous process died in leaves a durable signature in
+// the rollout: a TurnStarted with no TurnComplete/TurnAborted, or a
+// last Idle of Interrupted (graceful shutdown settles that way in
+// Stark; upstream preserves the claim instead — resume applies to
+// both here because Stark's cancel token carries no reason, the
+// documented execution-lifecycle divergence). Each resume is
+// counted durably BEFORE the turn runs again (per-chat counter
+// keyed by turn id); past the budget the turn is terminalized with
+// RESUME_EXHAUSTED instead of looping across restarts. This runs
+// before the inbox loop spawns, so the synthetic notice (retimed
+// just before the interrupted turn's rows) is claimed first when
+// the loop starts and its recover_inputs requeues delivering rows.
+
+const RESUME_MAX_ATTEMPTS: i64 = 10;
+const CONTINUE_AFTER_SERVER_RESTART: &str = "The server restarted while you were working. Continue from where you left off without repeating completed work.";
+const RESUME_EXHAUSTED_MESSAGE: &str =
+    "Execution was interrupted repeatedly and will not be resumed automatically.";
+
+/// Chats whose last turn never reached a natural terminal, with
+/// the turn id the resume counter keys on. Archived chats and
+/// Code Mode marker sessions are left alone (markers belong to the
+/// Code Mode restart path; dead-worker cleanup is not ported).
+async fn suspended_turns(state: &ServerState) -> Vec<(String, String, Value)> {
+    let mut suspended = Vec::new();
+    for row in state.store.all_chats().await {
+        let Some(chat_id) = row.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(traces) = stark_store::rollout::find_rollout(&state.harness_root, chat_id) else {
+            continue;
+        };
+        let lines = stark_store::rollout::read_rollout(&traces);
+        if lines.is_empty() {
+            continue;
+        }
+        let mut last_idle: Option<stark_store::rollout::IdleOutcome> = None;
+        let mut last_turn_started: Option<String> = None;
+        for line in &lines {
+            if let stark_store::rollout::RolloutItem::EventMsg { payload } = &line.item {
+                match payload {
+                    stark_store::rollout::EventMsgPayload::Idle { outcome, .. } => {
+                        last_idle = Some(*outcome);
+                    }
+                    stark_store::rollout::EventMsgPayload::TurnStarted { turn_id, .. } => {
+                        last_turn_started = Some(turn_id.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let turn_id = stark_store::rollout::unfinished_turn(&lines).or_else(|| {
+            if last_idle == Some(stark_store::rollout::IdleOutcome::Interrupted) {
+                last_turn_started
+            } else {
+                None
+            }
+        });
+        let Some(turn_id) = turn_id else {
+            continue;
+        };
+        if state.store.chat_is_archived(chat_id).await {
+            continue;
+        }
+        if stark_core::has_codemode_marker(&state.harness_root, chat_id) {
+            continue;
+        }
+        suspended.push((chat_id.to_string(), turn_id, row));
+    }
+    suspended
+}
+
+/// RFC3339-minus-one-second in the store's `now_iso` format (used
+/// to retime the restart synthetic just before the interrupted
+/// turn's oldest row); falls back to now on unparsable input.
+fn one_second_before(created_at: &str) -> String {
+    match chrono::DateTime::parse_from_rfc3339(created_at) {
+        Ok(parsed) => (parsed - chrono::Duration::seconds(1))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        Err(_) => chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+    }
+}
+
+/// Terminalizes a turn that exhausted its restart-resume budget:
+/// cancels the dead turn's delivering rows, settles the turn as
+/// aborted + failed in the rollout, publishes
+/// `session.execution.failed` with RESUME_EXHAUSTED, pauses any
+/// goal, and clears the counter. Idempotent across boots (the
+/// aborted record settles `unfinished_turn`).
+async fn terminalize_exhausted_resume(state: &ServerState, row: &Value, turn_id: &str) {
+    let chat_id = row.get("id").and_then(Value::as_str).unwrap_or("");
+    if chat_id.is_empty() {
+        return;
+    }
+    let _ = state.store.cancel_delivering_inputs(chat_id).await;
+    let payload = stark_store::rollout::CompactionErrorPayload {
+        ty: "aborted".to_string(),
+        message: RESUME_EXHAUSTED_MESSAGE.to_string(),
+        status: None,
+        response_body: None,
+        retry_after_ms: None,
+    };
+    let workspace_id = row.get("workspaceId").and_then(Value::as_str).unwrap_or("");
+    let workspace_path = row
+        .get("workspacePath")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let model = row.get("model").and_then(Value::as_str).unwrap_or("");
+    if stark_store::rollout::find_rollout(&state.harness_root, chat_id).is_some()
+        && let Ok(mut writer) = stark_store::rollout::RolloutWriter::open(
+            &state.harness_root,
+            chat_id,
+            workspace_id,
+            std::path::Path::new(workspace_path),
+            model,
+        )
+        .await
+    {
+        stark_core::record_turn_aborted(
+            &state.store,
+            &mut writer,
+            chat_id,
+            Some(turn_id),
+            "restart_resume_exhausted",
+            Some((RESUME_EXHAUSTED_MESSAGE.to_string(), None)),
+        )
+        .await;
+        stark_core::record_idle(
+            &state.store,
+            &mut writer,
+            chat_id,
+            stark_store::rollout::IdleOutcome::Failed,
+            Some(payload.clone()),
+        )
+        .await;
+    }
+    emit_session_event(
+        state,
+        chat_id,
+        ServerEvent::new(
+            "session.execution.failed",
+            json!({
+                "sessionID": chat_id,
+                "error": stark_store::rollout::session_error_value(&payload),
+            }),
+        ),
+    );
+    stark_core::plugins::pause_goal_on_stop(
+        &state.store,
+        chat_id,
+        &format!("The session failed: {RESUME_EXHAUSTED_MESSAGE}"),
+    )
+    .await;
+    let _ = state.store.clear_resume(chat_id).await;
+    tracing::warn!(
+        chat_id,
+        turn_id,
+        "restart resume budget exhausted; turn terminalized"
+    );
+}
+
+/// Upstream `resumeSuspendedSessions`: counts each suspended turn's
+/// durable resume attempt, terminalizes past the budget, and
+/// otherwise admits the `Continuing after restart` synthetic the
+/// resumed run claims first.
+async fn resume_suspended_sessions(state: &ServerState) {
+    let suspended = suspended_turns(state).await;
+    let suspended_ids: std::collections::HashSet<&str> = suspended
+        .iter()
+        .map(|(chat_id, _, _)| chat_id.as_str())
+        .collect();
+    // Settled chats lose their counters (a terminal event happened
+    // in the previous life; lazy boot-time cleanup).
+    if let Ok(counters) = state.store.resume_counters().await {
+        for (chat_id, _, _) in counters {
+            if !suspended_ids.contains(chat_id.as_str()) {
+                let _ = state.store.clear_resume(&chat_id).await;
+            }
+        }
+    }
+    for (chat_id, turn_id, row) in &suspended {
+        let attempts = match state.store.count_resume(chat_id, turn_id).await {
+            Ok(attempts) => attempts,
+            Err(error) => {
+                tracing::warn!(chat_id, turn_id, "could not count restart resume: {error}");
+                continue;
+            }
+        };
+        if attempts > RESUME_MAX_ATTEMPTS {
+            terminalize_exhausted_resume(state, row, turn_id).await;
+            continue;
+        }
+        let created_at = match state.store.oldest_delivering_created_at(chat_id).await {
+            Ok(Some(oldest)) => one_second_before(&oldest),
+            _ => chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        };
+        let metadata = json!({
+            "description": "Continuing after restart",
+            "metadata": {"notice": "restart"},
+        });
+        match state
+            .store
+            .admit_input_at(
+                chat_id,
+                &next_input_id(),
+                "synthetic",
+                "steer",
+                CONTINUE_AFTER_SERVER_RESTART,
+                &metadata,
+                None,
+                "queued",
+                &created_at,
+            )
+            .await
+        {
+            Ok(true) => tracing::info!(
+                chat_id,
+                turn_id,
+                attempts,
+                "resuming turn interrupted by the previous process"
+            ),
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(chat_id, "could not admit restart synthetic: {error}")
+            }
+        }
+    }
+}
+
+/// Boot shell recovery (upstream `recoverShellJob`): shells the
+/// daemon still knows are watched again and report on completion;
+/// shells lost with the previous process are settled cancelled
+/// with a parked synthetic notice (upstream restart notice,
+/// `resume: false`). The local backend reconciles running rows to
+/// killed at manager creation, so recently-killed local rows are
+/// owed the same notice; deterministic inbox ids dedupe re-boots.
+/// Foreground calls the daemon still runs keep their running part
+/// (history lowering synthesizes the interrupted result) while the
+/// watcher delivers the completion notice — upstream settles the
+/// part as backgrounded instead; see chat-event-contract.md.
+async fn recover_running_shells(state: &ServerState) {
+    let shells = state.shells.clone();
+    if shells.is_daemon() {
+        match shells.list().await {
+            Ok(running) => {
+                for record in running {
+                    spawn_shell_reattach_watcher(state.clone(), record);
+                }
+            }
+            Err(_) => {
+                // Daemon unreachable: its shells are lost with it.
+                if let Ok(store) = stark_store::ShellStore::open(&state.harness_root).await
+                    && let Ok(running) = store.list_running().await
+                {
+                    for record in running {
+                        settle_shell_restart_notice(state, &record, true).await;
+                    }
+                }
+            }
+        }
+        return;
+    }
+    // Local backend: manager creation already reconciled running
+    // rows to killed/LOCAL_LOST inside this boot window.
+    let Ok(store) = stark_store::ShellStore::open(&state.harness_root).await else {
+        return;
+    };
+    let since_ms = chrono::Utc::now().timestamp_millis() - 3_600_000;
+    let Ok(rows) = store
+        .list_killed_since(stark_tools::shell::LOCAL_LOST, since_ms)
+        .await
+    else {
+        return;
+    };
+    for record in rows {
+        admit_shell_restart_notice(state, &record).await;
+    }
+}
+
+/// Settles a lost shell row and admits its parked restart notice
+/// when the row still owes one (daemon-lost path; the local path
+/// rows are already settled by reconcile).
+async fn settle_shell_restart_notice(
+    state: &ServerState,
+    record: &stark_store::ShellRecord,
+    finish_row: bool,
+) {
+    if finish_row && let Ok(store) = stark_store::ShellStore::open(&state.harness_root).await {
+        let _ = store
+            .finish(
+                &record.id,
+                "killed",
+                None,
+                None,
+                Some("Command cancelled because the server restarted"),
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .await;
+    }
+    admit_shell_restart_notice(state, record).await;
+}
+
+/// Admits the parked `Command cancelled because the server
+/// restarted` synthetic for a lost shell (idempotent by id).
+async fn admit_shell_restart_notice(state: &ServerState, record: &stark_store::ShellRecord) {
+    let Some(session_id) = record.session_id.as_deref() else {
+        return;
+    };
+    if !matches!(state.store.get_chat(session_id).await, Ok(Some(_))) {
+        return;
+    }
+    let text = format!(
+        "<background-result kind=\"shell\" id=\"{}\" state=\"cancelled\" command=\"{}\">\nCommand cancelled because the server restarted\n</background-result>",
+        record.id, record.command
+    );
+    let metadata = json!({
+        "description": record.command,
+        "metadata": {"source": "shell", "shellID": record.id, "state": "cancelled"},
+    });
+    if let Err(error) = state
+        .store
+        .admit_input_with_status(
+            session_id,
+            &format!("synthetic_shell_{}", record.id),
+            "synthetic",
+            "steer",
+            &text,
+            &metadata,
+            None,
+            "parked",
+        )
+        .await
+    {
+        tracing::warn!(shell_id = %record.id, "could not admit shell restart notice: {error}");
+    }
+}
+
+/// Watches a daemon-known shell again after reboot; completion
+/// admits the usual queued background-result notice.
+fn spawn_shell_reattach_watcher(state: ServerState, record: stark_store::ShellRecord) {
+    let shells = state.shells.clone();
+    tokio::spawn(async move {
+        let Ok(settled) = shells.wait(&record.id).await else {
+            let _ = shells.release(&record.id).await;
+            return;
+        };
+        let Some(session_id) = settled.session_id.clone() else {
+            let _ = shells.release(&settled.id).await;
+            return;
+        };
+        let cancelled = settled.status == "killed";
+        let state_str = if cancelled { "cancelled" } else { "completed" };
+        let text = if cancelled {
+            "Cancelled".to_string()
+        } else {
+            match shells
+                .result(&settled, Some(0))
+                .await
+                .ok()
+                .and_then(|r| r.capture)
+            {
+                Some(capture) => {
+                    stark_tools::ds_shell::finished_outcome(&settled, Some(&capture), None).content
+                }
+                None => stark_tools::shell::UNAVAILABLE_OUTPUT.to_string(),
+            }
+        };
+        let rendered = format!(
+            "<background-result kind=\"shell\" id=\"{}\" state=\"{state_str}\" command=\"{}\">\n{text}\n</background-result>",
+            settled.id, settled.command
+        );
+        let metadata = json!({
+            "description": settled.command,
+            "metadata": {"source": "shell", "shellID": settled.id, "state": state_str},
+        });
+        let _ = state
+            .store
+            .admit_input_with_status(
+                &session_id,
+                &format!("synthetic_shell_{}", settled.id),
+                "synthetic",
+                "steer",
+                &rendered,
+                &metadata,
+                None,
+                "queued",
+            )
+            .await;
+        let _ = shells.release(&settled.id).await;
+    });
 }
 
 /// OpenCode's `SessionRestart` Code Mode branch: scripts whose handoff
@@ -5377,6 +5809,15 @@ fn unmark_stopping(session_id: &str) {
 
 pub(crate) fn is_stopping(session_id: &str) -> bool {
     stopping_marks().lock().unwrap().contains(session_id)
+}
+
+/// Embedded upstream protocol spec (byte-identical copy of
+/// `vendor/opencode/packages/protocol/openapi.json`; the ~1.1 MiB
+/// embed is intentional).
+const OPENAPI_JSON: &str = include_str!("../openapi.json");
+
+async fn openapi_json_handler() -> Response {
+    ([(header::CONTENT_TYPE, "application/json")], OPENAPI_JSON).into_response()
 }
 
 async fn health_handler(State(state): State<ServerState>) -> Json<Value> {
@@ -9040,6 +9481,233 @@ async fn tagged_session_row(state: &ServerState, session_id: &str) -> Result<Val
                 .into_response(),
         )),
         Err(error) => Err(Box::new(bad_request(error.to_string()).into_response())),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Session forms (upstream `session.form.*`): session-scoped Form
+// routes over `state.forms`, with upstream tagged error shapes.
+
+fn form_not_found_response(form_id: &str) -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({
+            "_tag": "FormNotFoundError",
+            "id": form_id,
+            "message": format!("Form not found: {form_id}"),
+        })),
+    )
+        .into_response()
+}
+
+fn form_error_response(error: &stark_core::FormError) -> Response {
+    use stark_core::FormError as F;
+    match error {
+        F::NotFound(id) => form_not_found_response(id),
+        F::AlreadySettled(id) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "_tag": "FormAlreadySettledError",
+                "id": id,
+                "message": error.to_string(),
+            })),
+        )
+            .into_response(),
+        F::AlreadyExists(id) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "_tag": "ConflictError",
+                "resource": id,
+                "message": error.to_string(),
+            })),
+        )
+            .into_response(),
+        F::InvalidAnswer { id, message } => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "_tag": "FormInvalidAnswerError",
+                "id": id,
+                "message": message,
+            })),
+        )
+            .into_response(),
+        F::InvalidForm(message) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "_tag": "InvalidRequestError",
+                "message": message,
+                "field": "fields",
+            })),
+        )
+            .into_response(),
+        F::Interrupted => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "_tag": "InvalidRequestError",
+                "message": error.to_string(),
+            })),
+        )
+            .into_response(),
+    }
+}
+
+fn form_invalid_request(message: String, field: &str) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "_tag": "InvalidRequestError",
+            "message": message,
+            "field": field,
+        })),
+    )
+        .into_response()
+}
+
+/// The form when it exists and belongs to `session_id`; a form of
+/// another session reads as not found (upstream `requireOwnedForm`).
+async fn owned_session_form(
+    state: &ServerState,
+    session_id: &str,
+    form_id: &str,
+) -> Result<stark_core::FormInfo, Box<Response>> {
+    match state.forms.get(form_id).await {
+        Ok(info) if info.session_id == session_id => Ok(info),
+        Ok(_) => Err(Box::new(form_not_found_response(form_id))),
+        Err(stark_core::FormError::NotFound(_)) => Err(Box::new(form_not_found_response(form_id))),
+        Err(error) => Err(Box::new(form_error_response(&error))),
+    }
+}
+
+/// `GET /api/session/{id}/form` (upstream `session.form.list`).
+async fn session_form_list_handler(
+    State(state): State<ServerState>,
+    Path(session_id): Path<String>,
+) -> Response {
+    if let Err(response) = tagged_session_row(&state, &session_id).await {
+        return *response;
+    }
+    let forms: Vec<Value> = state
+        .forms
+        .list(Some(&session_id))
+        .await
+        .iter()
+        .map(stark_core::FormInfo::to_json)
+        .collect();
+    Json(json!({"data": forms})).into_response()
+}
+
+/// `POST /api/session/{id}/form` (upstream `session.form.create`,
+/// payload `Form.CreatePayload`).
+async fn session_form_create_handler(
+    State(state): State<ServerState>,
+    Path(session_id): Path<String>,
+    Json(request): Json<Value>,
+) -> Response {
+    // Payload decode first (upstream schema), then the session.
+    let Some(title) = request.get("title").and_then(Value::as_str) else {
+        return form_invalid_request("title must be a string".to_string(), "title");
+    };
+    let title = title.to_string();
+    let Some(fields) = request.get("fields").and_then(Value::as_array) else {
+        return form_invalid_request("fields must be an array".to_string(), "fields");
+    };
+    let fields = fields.clone();
+    let id = match request.get("id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(id)) if id.is_empty() => None,
+        Some(Value::String(id)) if id.starts_with("frm_") => Some(id.clone()),
+        Some(_) => {
+            return form_invalid_request(
+                "id must be a form id starting with frm_".to_string(),
+                "id",
+            );
+        }
+    };
+    let metadata = match request.get("metadata") {
+        None | Some(Value::Null) => None,
+        Some(value @ Value::Object(_)) => Some(value.clone()),
+        Some(_) => {
+            return form_invalid_request("metadata must be an object".to_string(), "metadata");
+        }
+    };
+    if let Err(response) = tagged_session_row(&state, &session_id).await {
+        return *response;
+    }
+    match state
+        .forms
+        .create(stark_core::FormCreateInput {
+            id,
+            session_id: session_id.clone(),
+            title,
+            metadata,
+            fields,
+        })
+        .await
+    {
+        Ok(info) => Json(json!({"data": info.to_json()})).into_response(),
+        Err(error) => form_error_response(&error),
+    }
+}
+
+/// `GET /api/session/{id}/form/{form_id}` (upstream
+/// `session.form.get`): `Form.Info` plus its current `state`.
+async fn session_form_get_handler(
+    State(state): State<ServerState>,
+    Path((session_id, form_id)): Path<(String, String)>,
+) -> Response {
+    if let Err(response) = tagged_session_row(&state, &session_id).await {
+        return *response;
+    }
+    let info = match owned_session_form(&state, &session_id, &form_id).await {
+        Ok(info) => info,
+        Err(response) => return *response,
+    };
+    let form_state = match state.forms.state(&form_id).await {
+        Ok(form_state) => form_state,
+        Err(error) => return form_error_response(&error),
+    };
+    let mut detail = info.to_json();
+    detail["state"] = form_state.to_json();
+    Json(json!({"data": detail})).into_response()
+}
+
+/// `POST /api/session/{id}/form/{form_id}/reply` (upstream
+/// `session.form.reply`, payload `Form.Reply`).
+async fn session_form_reply_handler(
+    State(state): State<ServerState>,
+    Path((session_id, form_id)): Path<(String, String)>,
+    Json(request): Json<Value>,
+) -> Response {
+    if let Err(response) = tagged_session_row(&state, &session_id).await {
+        return *response;
+    }
+    if let Err(response) = owned_session_form(&state, &session_id, &form_id).await {
+        return *response;
+    }
+    let answer = request.get("answer").cloned().unwrap_or(Value::Null);
+    match state.forms.reply(&form_id, answer).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => form_error_response(&error),
+    }
+}
+
+/// `DELETE /api/session/{id}/form/{form_id}?message=` (upstream
+/// `session.form.cancel`).
+async fn session_form_cancel_handler(
+    State(state): State<ServerState>,
+    Path((session_id, form_id)): Path<(String, String)>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    if let Err(response) = tagged_session_row(&state, &session_id).await {
+        return *response;
+    }
+    if let Err(response) = owned_session_form(&state, &session_id, &form_id).await {
+        return *response;
+    }
+    let message = query.get("message").cloned();
+    match state.forms.cancel(&form_id, message.as_deref()).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => form_error_response(&error),
     }
 }
 
@@ -12764,6 +13432,16 @@ async fn env_secret_list_handler(
     if !stark_config::flags::enabled("env_secrets") {
         return env_secrets_disabled();
     }
+    env_secret_list_inner(&state, &params).await
+}
+
+/// Flag-free body of `env_secret_list_handler`. The `env_secrets`
+/// flag is a process-global layer that any parallel config refresh
+/// replaces, so route tests exercise this inner surface directly.
+async fn env_secret_list_inner(
+    state: &ServerState,
+    params: &std::collections::HashMap<String, String>,
+) -> Response {
     let scope = params.get("scope").map(String::as_str);
     if let Some(scope) = scope
         && !matches!(scope, "global" | "project")
@@ -12790,6 +13468,11 @@ async fn env_secret_set_handler(
     if !stark_config::flags::enabled("env_secrets") {
         return env_secrets_disabled();
     }
+    env_secret_set_inner(&state, &request).await
+}
+
+/// Flag-free body of `env_secret_set_handler`.
+async fn env_secret_set_inner(state: &ServerState, request: &Value) -> Response {
     let name = request.get("name").and_then(Value::as_str).unwrap_or("");
     let value = request.get("value").and_then(Value::as_str).unwrap_or("");
     let scope = request.get("scope").and_then(Value::as_str).unwrap_or("");
@@ -12824,6 +13507,14 @@ async fn env_secret_remove_handler(
     if !stark_config::flags::enabled("env_secrets") {
         return env_secrets_disabled();
     }
+    env_secret_remove_inner(&state, &params).await
+}
+
+/// Flag-free body of `env_secret_remove_handler`.
+async fn env_secret_remove_inner(
+    state: &ServerState,
+    params: &std::collections::HashMap<String, String>,
+) -> Response {
     let name = params.get("name").map(String::as_str).unwrap_or("");
     let scope = params.get("scope").map(String::as_str).unwrap_or("");
     let project_id = params
@@ -13203,6 +13894,206 @@ async fn mcp_disconnect_handler(Path(server_name): Path<String>) -> Response {
 
 fn mcp_error(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({"error": message}))).into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Upstream MCP routes (`mcp.list` / `experimental.mcp.*`): location
+// envelope + upstream `Mcp.Server` shapes and 204s. The legacy
+// `/api/mcp/servers/*` handlers above keep Stark's `{servers}` shape.
+
+/// Maps one Stark `status_snapshot()` item to upstream `Mcp.Server`
+/// (`{name, status, title?}`): the status union is an object,
+/// `auth_required` reads `needs_auth`, mid-transition reads
+/// `pending`, and snapshot-only fields (transport, tool_count, ...)
+/// drop. `title` is omitted when the snapshot fell back to the name.
+fn mcp_server_info(item: &Value) -> Value {
+    let name = item
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let error = item
+        .get("error")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let status = match item.get("status").and_then(Value::as_str).unwrap_or("") {
+        "connected" => json!({"status": "connected"}),
+        "disabled" => json!({"status": "disabled"}),
+        "failed" => json!({"status": "failed", "error": error}),
+        "auth_required" => json!({"status": "needs_auth", "error": error}),
+        _ => json!({"status": "pending"}),
+    };
+    let mut info = json!({"name": name, "status": status});
+    if let Some(title) = item
+        .get("title")
+        .and_then(Value::as_str)
+        .filter(|title| !title.is_empty() && *title != name)
+    {
+        info["title"] = json!(title);
+    }
+    info
+}
+
+fn mcp_server_not_found_response(server: &str) -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({
+            "_tag": "McpServerNotFoundError",
+            "server": server,
+            "message": format!("MCP server not found: {server}"),
+        })),
+    )
+        .into_response()
+}
+
+fn mcp_invalid_request(message: String) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "_tag": "InvalidRequestError",
+            "message": message,
+        })),
+    )
+        .into_response()
+}
+
+fn upstream_mcp_manager() -> Result<Arc<stark_tools::McpManager>, Box<Response>> {
+    stark_tools::McpManager::global().ok_or_else(|| {
+        Box::new(
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "_tag": "ServiceUnavailableError",
+                    "message": "MCP manager is not initialized",
+                    "service": "mcp",
+                })),
+            )
+                .into_response(),
+        )
+    })
+}
+
+/// `GET /api/mcp` (upstream `mcp.list`): `Location.response` over
+/// the status snapshot (Stark's location ref carries `project`, as
+/// on `GET /api/location`).
+async fn mcp_list_upstream_handler(
+    State(state): State<ServerState>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let directory = aliases::query_directory(&state, &query);
+    if !std::path::Path::new(&directory).is_dir() {
+        return permissions::location_not_found(&directory);
+    }
+    let project = permissions::location_project(&state, &directory);
+    let data: Vec<Value> = stark_tools::McpManager::global()
+        .map(|manager| {
+            manager
+                .status_snapshot()
+                .iter()
+                .map(mcp_server_info)
+                .collect()
+        })
+        .unwrap_or_default();
+    Json(json!({
+        "location": {"directory": directory, "project": project},
+        "data": data,
+    }))
+    .into_response()
+}
+
+/// `PUT /api/experimental/mcp/{server}` (upstream `mcp.add`):
+/// payload `{config: ServerConfig}`, 204 on success.
+async fn mcp_add_upstream_handler(
+    Path(server): Path<String>,
+    Json(request): Json<Value>,
+) -> Response {
+    let Some(config_value) = request.get("config") else {
+        return mcp_invalid_request("config is required".to_string());
+    };
+    if !config_value.is_object() {
+        return mcp_invalid_request("config must be an object".to_string());
+    }
+    if let Some(kind) = config_value.get("type").and_then(Value::as_str)
+        && !matches!(kind, "local" | "remote")
+    {
+        return mcp_invalid_request(format!(
+            "config type must be local or remote, not \"{kind}\""
+        ));
+    }
+    let config = serde_json::from_value::<stark_tools::McpServerConfig>(config_value.clone())
+        .map_err(|error| error.to_string());
+    let config = match config {
+        Ok(config) => config,
+        Err(message) => return mcp_invalid_request(message),
+    };
+    let manager = match upstream_mcp_manager() {
+        Ok(manager) => manager,
+        Err(response) => return *response,
+    };
+    match manager.upsert_server(&server, config).await {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(message) => mcp_invalid_request(message),
+    }
+}
+
+/// `DELETE /api/experimental/mcp/{server}` (upstream `mcp.remove`).
+async fn mcp_remove_upstream_handler(Path(server): Path<String>) -> Response {
+    let manager = match upstream_mcp_manager() {
+        Ok(manager) => manager,
+        Err(response) => return *response,
+    };
+    if !manager.has_server(&server) {
+        return mcp_server_not_found_response(&server);
+    }
+    match manager.remove_server(&server).await {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(message) => mcp_invalid_request(message),
+    }
+}
+
+/// `POST /api/experimental/mcp/{server}/connect` (upstream
+/// `mcp.connect`).
+async fn mcp_connect_upstream_handler(Path(server): Path<String>) -> Response {
+    let manager = match upstream_mcp_manager() {
+        Ok(manager) => manager,
+        Err(response) => return *response,
+    };
+    if !manager.has_server(&server) {
+        return mcp_server_not_found_response(&server);
+    }
+    match manager.connect_server_runtime(&server).await {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(message) => {
+            if message.contains("unknown MCP server") {
+                mcp_server_not_found_response(&server)
+            } else {
+                mcp_invalid_request(message)
+            }
+        }
+    }
+}
+
+/// `POST /api/experimental/mcp/{server}/disconnect` (upstream
+/// `mcp.disconnect`).
+async fn mcp_disconnect_upstream_handler(Path(server): Path<String>) -> Response {
+    let manager = match upstream_mcp_manager() {
+        Ok(manager) => manager,
+        Err(response) => return *response,
+    };
+    if !manager.has_server(&server) {
+        return mcp_server_not_found_response(&server);
+    }
+    match manager.disconnect_server_runtime(&server).await {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(message) => {
+            if message.contains("unknown MCP server") {
+                mcp_server_not_found_response(&server)
+            } else {
+                mcp_invalid_request(message)
+            }
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -16266,6 +17157,61 @@ async fn generate_transcription_handler(
     .await
     {
         Ok(result) => Json(json!({"data": result})).into_response(),
+        Err(error) => generate_error_response(&error),
+    }
+}
+
+/// `POST /api/experimental/generate/speech` (upstream
+/// `generate.speech`): raw audio bytes with the format's media
+/// type, stateless. Payload `Generate.SpeechRequest` (`{model,
+/// text, voice?, format?, speed?, language?, instructions?}` plus
+/// tolerated AI-layer `timestamps?`/`native?`).
+async fn generate_speech_handler(
+    State(state): State<ServerState>,
+    Json(request): Json<Value>,
+) -> Response {
+    let text = request.get("text").and_then(Value::as_str).unwrap_or("");
+    if text.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "_tag": "InvalidRequestError",
+                "message": "text is required",
+                "field": "text",
+            })),
+        )
+            .into_response();
+    }
+    let model_ref = generate_model_ref(&request);
+    // AI-layer voice may be `{id}`; the protocol shape is a string.
+    let voice = request.get("voice").and_then(|voice| {
+        voice
+            .as_str()
+            .map(str::to_string)
+            .or_else(|| voice.get("id").and_then(Value::as_str).map(str::to_string))
+    });
+    let timestamps = request
+        .get("timestamps")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let native = request.get("native").cloned();
+    match stark_core::generate::speech(
+        &state.harness_root,
+        None,
+        model_ref.as_deref(),
+        None,
+        text,
+        voice.as_deref(),
+        request.get("format").and_then(Value::as_str),
+        request.get("speed").and_then(Value::as_f64),
+        request.get("language").and_then(Value::as_str),
+        request.get("instructions").and_then(Value::as_str),
+        timestamps,
+        native.as_ref(),
+    )
+    .await
+    {
+        Ok((bytes, mime)) => ([(header::CONTENT_TYPE, mime)], bytes).into_response(),
         Err(error) => generate_error_response(&error),
     }
 }
@@ -21640,14 +22586,11 @@ mod tests {
 
     #[tokio::test]
     async fn env_secret_routes_validate_projects_and_publish_events() {
+        // Calls the flag-free inner handlers: the `env_secrets` flag
+        // is a process-global config layer that any parallel test's
+        // config refresh replaces, so asserting the route behavior
+        // here must not depend on it staying set.
         let dir = tempfile::tempdir().unwrap();
-        let config_dir = dir.path().join(".deep_agents").join("config");
-        std::fs::create_dir_all(&config_dir).unwrap();
-        std::fs::write(
-            config_dir.join("opencode.json"),
-            r#"{"experimental":{"env_secrets":true}}"#,
-        )
-        .unwrap();
         let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
         let project_dir = dir.path().join("secret-project");
         std::fs::create_dir_all(&project_dir).unwrap();
@@ -21664,14 +22607,14 @@ mod tests {
 
         // Validation order: malformed names win before project lookup;
         // unknown projects are rejected with the upstream message/field.
-        let invalid_name = env_secret_set_handler(
-            State(state.clone()),
-            Json(json!({
+        let invalid_name = env_secret_set_inner(
+            &state,
+            &json!({
                 "name": "lower",
                 "value": "secret123",
                 "scope": "project",
                 "projectID": "ws_missing",
-            })),
+            }),
         )
         .await;
         assert_eq!(invalid_name.status(), StatusCode::BAD_REQUEST);
@@ -21689,14 +22632,14 @@ mod tests {
             "{value}"
         );
 
-        let unknown = env_secret_set_handler(
-            State(state.clone()),
-            Json(json!({
+        let unknown = env_secret_set_inner(
+            &state,
+            &json!({
                 "name": "API_KEY",
                 "value": "secret123",
                 "scope": "project",
                 "projectID": "ws_missing",
-            })),
+            }),
         )
         .await;
         assert_eq!(unknown.status(), StatusCode::BAD_REQUEST);
@@ -21708,14 +22651,14 @@ mod tests {
         assert_eq!(value["field"], "projectID");
         assert_eq!(value["error"], "Unknown project: ws_missing");
 
-        let set = env_secret_set_handler(
-            State(state.clone()),
-            Json(json!({
+        let set = env_secret_set_inner(
+            &state,
+            &json!({
                 "name": "API_KEY",
                 "value": "secret123",
                 "scope": "project",
                 "projectID": workspace.id,
-            })),
+            }),
         )
         .await;
         assert_eq!(set.status(), StatusCode::OK);
@@ -21741,7 +22684,7 @@ mod tests {
         query.insert("name".to_string(), "API_KEY".to_string());
         query.insert("scope".to_string(), "project".to_string());
         query.insert("projectID".to_string(), workspace.id.clone());
-        let removed = env_secret_remove_handler(State(state.clone()), Query(query.clone())).await;
+        let removed = env_secret_remove_inner(&state, &query).await;
         assert_eq!(removed.status(), StatusCode::NO_CONTENT);
         let frame = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
             .await
@@ -21753,7 +22696,7 @@ mod tests {
         assert_eq!(event["data"]["projectID"], workspace.id);
 
         // Removing an absent secret publishes nothing.
-        let removed = env_secret_remove_handler(State(state.clone()), Query(query)).await;
+        let removed = env_secret_remove_inner(&state, &query).await;
         assert_eq!(removed.status(), StatusCode::NO_CONTENT);
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(80), rx.recv())
@@ -21761,6 +22704,409 @@ mod tests {
                 .is_err()
         );
         state.event_feed.unsubscribe(&stream_id);
+    }
+
+    #[tokio::test]
+    async fn mcp_upstream_routes_envelope_and_lifecycle() {
+        // Pure mapping: snapshot items -> upstream Mcp.Server shape.
+        let connected = mcp_server_info(
+            &json!({"name": "a", "title": "a", "status": "connected", "transport": "stdio", "tool_count": 3}),
+        );
+        assert_eq!(
+            connected,
+            json!({"name": "a", "status": {"status": "connected"}})
+        );
+        let failed = mcp_server_info(
+            &json!({"name": "b", "title": "Bee", "status": "failed", "error": "boom"}),
+        );
+        assert_eq!(
+            failed,
+            json!({"name": "b", "status": {"status": "failed", "error": "boom"}, "title": "Bee"})
+        );
+        let auth =
+            mcp_server_info(&json!({"name": "c", "status": "auth_required", "error": "401"}));
+        assert_eq!(
+            auth["status"],
+            json!({"status": "needs_auth", "error": "401"})
+        );
+        let starting = mcp_server_info(&json!({"name": "d", "status": "starting"}));
+        assert_eq!(starting["status"], json!({"status": "pending"}));
+
+        let dir = tempfile::tempdir().unwrap();
+        // The upstream handlers ride the process-global manager like
+        // the legacy ones; initialize it at this temp root.
+        let _manager = stark_tools::init_mcp(dir.path());
+        let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
+
+        // List: location envelope + data array of Mcp.Server items.
+        let listed = mcp_list_upstream_handler(
+            State(state.clone()),
+            Query(std::collections::HashMap::new()),
+        )
+        .await;
+        assert_eq!(listed.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(listed.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            value["location"]["directory"],
+            dir.path().to_string_lossy().to_string()
+        );
+        assert!(value["location"]["project"]["id"].is_string(), "{value}");
+        assert!(value["data"].is_array(), "{value}");
+
+        // PUT with a bogus config type: tagged InvalidRequestError.
+        let bogus = mcp_add_upstream_handler(
+            Path("parity-test".to_string()),
+            Json(json!({"config": {"type": "bogus"}})),
+        )
+        .await;
+        assert_eq!(bogus.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(bogus.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["_tag"], "InvalidRequestError");
+
+        // PUT upserts and answers 204 with an empty body.
+        let added = mcp_add_upstream_handler(
+            Path("parity-test".to_string()),
+            Json(json!({
+                "config": {
+                    "type": "local",
+                    "command": ["nonexistent-mcp-binary-parity"],
+                    "disabled": true,
+                },
+            })),
+        )
+        .await;
+        assert_eq!(added.status(), StatusCode::NO_CONTENT);
+        let body = axum::body::to_bytes(added.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert!(body.is_empty());
+
+        // The new server lists in upstream shape (status object, no
+        // Stark-only snapshot fields).
+        let listed = mcp_list_upstream_handler(
+            State(state.clone()),
+            Query(std::collections::HashMap::new()),
+        )
+        .await;
+        let body = axum::body::to_bytes(listed.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let item = value["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["name"] == "parity-test")
+            .expect("parity-test server listed")
+            .clone();
+        assert_eq!(item["status"], json!({"status": "disabled"}), "{item}");
+        assert!(item.get("transport").is_none(), "{item}");
+        assert!(item.get("tool_count").is_none(), "{item}");
+
+        // Runtime disconnect of a known server: 204.
+        let disconnected = mcp_disconnect_upstream_handler(Path("parity-test".to_string())).await;
+        assert_eq!(disconnected.status(), StatusCode::NO_CONTENT);
+
+        // DELETE removes (204); a second DELETE is the tagged
+        // McpServerNotFoundError, as are connect/disconnect of
+        // unknown servers.
+        let removed = mcp_remove_upstream_handler(Path("parity-test".to_string())).await;
+        assert_eq!(removed.status(), StatusCode::NO_CONTENT);
+        for response in [
+            mcp_remove_upstream_handler(Path("parity-test".to_string())).await,
+            mcp_connect_upstream_handler(Path("parity-test".to_string())).await,
+            mcp_disconnect_upstream_handler(Path("parity-test".to_string())).await,
+        ] {
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let value: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(value["_tag"], "McpServerNotFoundError", "{value}");
+            assert_eq!(value["server"], "parity-test", "{value}");
+            assert_eq!(
+                value["message"], "MCP server not found: parity-test",
+                "{value}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn session_form_routes_lifecycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
+        let workspace = dir.path().to_string_lossy().to_string();
+        let chat = state
+            .store
+            .create_chat("ws-harness", &workspace, "Form Session", "mock")
+            .await
+            .unwrap();
+        let session_id = chat["id"].as_str().unwrap().to_string();
+        let other = state
+            .store
+            .create_chat("ws-harness", &workspace, "Other Session", "mock")
+            .await
+            .unwrap();
+        let other_id = other["id"].as_str().unwrap().to_string();
+
+        let payload = |id: &str| {
+            json!({
+                "id": id,
+                "title": "Pick",
+                "fields": [{"key": "name", "type": "string", "required": true}],
+            })
+        };
+
+        // Missing session: tagged SessionNotFoundError on list + create.
+        let missing =
+            session_form_list_handler(State(state.clone()), Path("ses_missing".to_string())).await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        let body = axum::body::to_bytes(missing.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["_tag"], "SessionNotFoundError");
+        assert_eq!(value["sessionID"], "ses_missing");
+        let missing = session_form_create_handler(
+            State(state.clone()),
+            Path("ses_missing".to_string()),
+            Json(payload("frm_parity1")),
+        )
+        .await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        // Invalid fields: InvalidRequestError with field "fields".
+        let invalid = session_form_create_handler(
+            State(state.clone()),
+            Path(session_id.clone()),
+            Json(json!({"title": "Pick", "fields": []})),
+        )
+        .await;
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(invalid.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["_tag"], "InvalidRequestError");
+        assert_eq!(value["field"], "fields");
+
+        // Create happy path: {data: Form.Info}.
+        let created = session_form_create_handler(
+            State(state.clone()),
+            Path(session_id.clone()),
+            Json(payload("frm_parity1")),
+        )
+        .await;
+        assert_eq!(created.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(created.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["data"]["id"], "frm_parity1");
+        assert_eq!(value["data"]["sessionID"], session_id);
+        assert_eq!(value["data"]["title"], "Pick");
+        assert_eq!(value["data"]["fields"][0]["key"], "name");
+
+        // Duplicate id: ConflictError with the form id as resource.
+        let dup = session_form_create_handler(
+            State(state.clone()),
+            Path(session_id.clone()),
+            Json(payload("frm_parity1")),
+        )
+        .await;
+        assert_eq!(dup.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(dup.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["_tag"], "ConflictError");
+        assert_eq!(value["resource"], "frm_parity1");
+
+        // List shows the pending form; get shows pending state.
+        let listed =
+            session_form_list_handler(State(state.clone()), Path(session_id.clone())).await;
+        assert_eq!(listed.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(listed.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["data"].as_array().unwrap().len(), 1, "{value}");
+        assert_eq!(value["data"][0]["id"], "frm_parity1");
+        let got = session_form_get_handler(
+            State(state.clone()),
+            Path((session_id.clone(), "frm_parity1".to_string())),
+        )
+        .await;
+        assert_eq!(got.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(got.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            value["data"]["state"],
+            json!({"status": "pending"}),
+            "{value}"
+        );
+
+        // Invalid answer: FormInvalidAnswerError; valid reply: 204.
+        let bad_reply = session_form_reply_handler(
+            State(state.clone()),
+            Path((session_id.clone(), "frm_parity1".to_string())),
+            Json(json!({"answer": {}})),
+        )
+        .await;
+        assert_eq!(bad_reply.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(bad_reply.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["_tag"], "FormInvalidAnswerError");
+        assert_eq!(value["id"], "frm_parity1");
+        assert_eq!(value["message"], "Missing required form field: name");
+        let replied = session_form_reply_handler(
+            State(state.clone()),
+            Path((session_id.clone(), "frm_parity1".to_string())),
+            Json(json!({"answer": {"name": "Ada"}})),
+        )
+        .await;
+        assert_eq!(replied.status(), StatusCode::NO_CONTENT);
+
+        // Settled: detail shows the answer; re-reply and cancel both
+        // hit FormAlreadySettledError.
+        let got = session_form_get_handler(
+            State(state.clone()),
+            Path((session_id.clone(), "frm_parity1".to_string())),
+        )
+        .await;
+        let body = axum::body::to_bytes(got.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            value["data"]["state"],
+            json!({"status": "answered", "answer": {"name": "Ada"}}),
+            "{value}"
+        );
+        let settled = session_form_reply_handler(
+            State(state.clone()),
+            Path((session_id.clone(), "frm_parity1".to_string())),
+            Json(json!({"answer": {"name": "Bob"}})),
+        )
+        .await;
+        assert_eq!(settled.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(settled.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["_tag"], "FormAlreadySettledError");
+        assert_eq!(value["id"], "frm_parity1");
+        let settled = session_form_cancel_handler(
+            State(state.clone()),
+            Path((session_id.clone(), "frm_parity1".to_string())),
+            Query(std::collections::HashMap::new()),
+        )
+        .await;
+        assert_eq!(settled.status(), StatusCode::CONFLICT);
+
+        // Cancel with message on a fresh (generated-id) form: 204 and
+        // the detail state carries the message.
+        let created = session_form_create_handler(
+            State(state.clone()),
+            Path(session_id.clone()),
+            Json(json!({
+                "title": "Again",
+                "fields": [{"key": "name", "type": "string", "required": true}],
+            })),
+        )
+        .await;
+        assert_eq!(created.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(created.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let generated_id = value["data"]["id"].as_str().unwrap().to_string();
+        assert!(generated_id.starts_with("frm_"), "{value}");
+        let mut query = std::collections::HashMap::new();
+        query.insert("message".to_string(), "no thanks".to_string());
+        let cancelled = session_form_cancel_handler(
+            State(state.clone()),
+            Path((session_id.clone(), generated_id.clone())),
+            Query(query),
+        )
+        .await;
+        assert_eq!(cancelled.status(), StatusCode::NO_CONTENT);
+        let got = session_form_get_handler(
+            State(state.clone()),
+            Path((session_id.clone(), generated_id.clone())),
+        )
+        .await;
+        let body = axum::body::to_bytes(got.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            value["data"]["state"],
+            json!({"status": "cancelled", "message": "no thanks"}),
+            "{value}"
+        );
+
+        // Another session's form reads as not found (get and cancel),
+        // as does an unknown form id.
+        for response in [
+            session_form_get_handler(
+                State(state.clone()),
+                Path((other_id.clone(), generated_id.clone())),
+            )
+            .await,
+            session_form_cancel_handler(
+                State(state.clone()),
+                Path((other_id.clone(), generated_id.clone())),
+                Query(std::collections::HashMap::new()),
+            )
+            .await,
+            session_form_get_handler(
+                State(state.clone()),
+                Path((session_id.clone(), "frm_missing".to_string())),
+            )
+            .await,
+        ] {
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let value: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(value["_tag"], "FormNotFoundError", "{value}");
+        }
+    }
+
+    #[tokio::test]
+    async fn openapi_json_route_serves_embedded_spec() {
+        let response = openapi_json_handler().await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("application/json")
+        );
+        let body = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert!(value["openapi"].is_string(), "openapi field present");
+        assert!(value["paths"].is_object(), "paths object present");
+        assert!(value["paths"]["/api/mcp"].is_object(), "mcp route in spec");
+        assert!(
+            value["paths"]["/api/experimental/generate/speech"].is_object(),
+            "speech route in spec"
+        );
     }
 
     #[tokio::test]
@@ -27948,6 +29294,240 @@ mod tests {
         assert_eq!(
             state.store.list_inputs("chat-resume").await.unwrap().len(),
             1
+        );
+    }
+
+    #[tokio::test]
+    async fn boot_shell_recovery_admits_parked_notice_for_locally_killed_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = group_test_state(dir.path(), "http://127.0.0.1:9".to_string()).await;
+        // Local backend in the test harness (no daemon file): seed a
+        // running row, then settle it the way manager creation's
+        // reconcile would (killed/LOCAL_LOST at boot time).
+        let chat = state
+            .store
+            .create_chat("ws-test", dir.path().to_str().unwrap(), "T", "mock/mock")
+            .await
+            .unwrap();
+        let chat_id = chat["id"].as_str().unwrap().to_string();
+        let store = stark_store::ShellStore::open(dir.path()).await.unwrap();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let record = stark_store::ShellRecord {
+            id: "sh_boot_test_1".to_string(),
+            command: "sleep 60".to_string(),
+            cwd: dir.path().to_string_lossy().to_string(),
+            shell: "sh".to_string(),
+            file: String::new(),
+            pid: None,
+            status: "running".to_string(),
+            exit: None,
+            signal: None,
+            killed: None,
+            metadata: json!({}),
+            tool_call: None,
+            session_id: Some(chat_id.clone()),
+            call_id: None,
+            timeout_deadline_ms: None,
+            stop_reason: None,
+            retain: false,
+            started_ms: now_ms - 5_000,
+            completed_ms: None,
+            read_cursor: 0,
+        };
+        store.create(&record).await.unwrap();
+        store
+            .finish(
+                &record.id,
+                "killed",
+                None,
+                None,
+                Some(stark_tools::shell::LOCAL_LOST),
+                now_ms,
+            )
+            .await
+            .unwrap();
+        recover_running_shells(&state).await;
+        let rows = state.store.list_inputs(&chat_id).await.unwrap();
+        let notice = rows
+            .iter()
+            .find(|row| row.id == "synthetic_shell_sh_boot_test_1")
+            .expect("parked restart notice admitted");
+        assert_eq!(notice.status, "parked");
+        assert_eq!(notice.kind, "synthetic");
+        assert!(
+            notice
+                .body
+                .contains("Command cancelled because the server restarted")
+        );
+        assert_eq!(notice.metadata["metadata"]["state"], "cancelled");
+        // Idempotent across boots (deterministic id).
+        recover_running_shells(&state).await;
+        let rows = state.store.list_inputs(&chat_id).await.unwrap();
+        assert_eq!(rows.iter().filter(|row| row.kind == "synthetic").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn boot_sweep_resumes_suspended_turn_with_restart_synthetic() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = group_test_state(dir.path(), "http://127.0.0.1:9".to_string()).await;
+        let chat = state
+            .store
+            .create_chat("ws-test", dir.path().to_str().unwrap(), "T", "mock/mock")
+            .await
+            .unwrap();
+        let chat_id = chat["id"].as_str().unwrap().to_string();
+        let mut writer = stark_store::rollout::RolloutWriter::open(
+            dir.path(),
+            &chat_id,
+            "ws-test",
+            dir.path(),
+            "mock/mock",
+        )
+        .await
+        .unwrap();
+        writer
+            .append(stark_store::rollout::RolloutItem::EventMsg {
+                payload: stark_store::rollout::EventMsgPayload::TurnStarted {
+                    turn_id: "turn-1".to_string(),
+                    root_turn_id: None,
+                    started_at: None,
+                },
+            })
+            .await
+            .unwrap();
+        drop(writer);
+        state
+            .store
+            .admit_input(
+                &chat_id,
+                "in-1",
+                "prompt",
+                "steer",
+                "hello",
+                &json!({}),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(state.store.claim_input("in-1", "run-dead").await.unwrap());
+        resume_suspended_sessions(&state).await;
+        let rows = state.store.list_inputs(&chat_id).await.unwrap();
+        let synthetic = rows
+            .iter()
+            .find(|row| row.kind == "synthetic")
+            .expect("restart synthetic admitted");
+        assert_eq!(synthetic.body, CONTINUE_AFTER_SERVER_RESTART);
+        assert_eq!(
+            synthetic.metadata["description"],
+            "Continuing after restart"
+        );
+        assert_eq!(synthetic.metadata["metadata"]["notice"], "restart");
+        let delivering = rows.iter().find(|row| row.id == "in-1").unwrap();
+        assert!(synthetic.created_at < delivering.created_at);
+        assert_eq!(
+            state.store.resume_counters().await.unwrap(),
+            vec![(chat_id.clone(), "turn-1".to_string(), 1)]
+        );
+        // A second boot counts again (crash inside the resumed turn).
+        resume_suspended_sessions(&state).await;
+        assert_eq!(
+            state.store.resume_counters().await.unwrap()[0].2,
+            2,
+            "attempt counted durably before resume"
+        );
+    }
+
+    #[tokio::test]
+    async fn boot_sweep_terminalizes_exhausted_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = group_test_state(dir.path(), "http://127.0.0.1:9".to_string()).await;
+        let chat = state
+            .store
+            .create_chat("ws-test", dir.path().to_str().unwrap(), "T", "mock/mock")
+            .await
+            .unwrap();
+        let chat_id = chat["id"].as_str().unwrap().to_string();
+        let mut writer = stark_store::rollout::RolloutWriter::open(
+            dir.path(),
+            &chat_id,
+            "ws-test",
+            dir.path(),
+            "mock/mock",
+        )
+        .await
+        .unwrap();
+        writer
+            .append(stark_store::rollout::RolloutItem::EventMsg {
+                payload: stark_store::rollout::EventMsgPayload::TurnStarted {
+                    turn_id: "turn-9".to_string(),
+                    root_turn_id: None,
+                    started_at: None,
+                },
+            })
+            .await
+            .unwrap();
+        drop(writer);
+        state
+            .store
+            .admit_input(
+                &chat_id,
+                "in-9",
+                "prompt",
+                "steer",
+                "hello",
+                &json!({}),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(state.store.claim_input("in-9", "run-dead").await.unwrap());
+        for _ in 0..RESUME_MAX_ATTEMPTS {
+            state.store.count_resume(&chat_id, "turn-9").await.unwrap();
+        }
+        resume_suspended_sessions(&state).await;
+        // list_inputs excludes cancelled rows; read the row directly.
+        let dead = state
+            .store
+            .input_by_id("in-9")
+            .await
+            .unwrap()
+            .expect("terminalized row still exists");
+        assert_eq!(dead.status, "cancelled", "exhausted turn rows cancelled");
+        assert!(
+            state
+                .store
+                .resume_counters()
+                .await
+                .unwrap()
+                .iter()
+                .all(|(chat, _, _)| chat != &chat_id),
+            "counter cleared on terminalize"
+        );
+        let path =
+            stark_store::rollout::find_rollout(dir.path(), &chat_id).expect("rollout exists");
+        let lines = stark_store::rollout::read_rollout(&path);
+        assert!(
+            stark_store::rollout::unfinished_turn(&lines).is_none(),
+            "turn settled by the aborted record"
+        );
+        assert!(
+            lines.iter().any(|line| matches!(
+                &line.item,
+                stark_store::rollout::RolloutItem::EventMsg {
+                    payload: stark_store::rollout::EventMsgPayload::Idle {
+                        outcome: stark_store::rollout::IdleOutcome::Failed,
+                        ..
+                    }
+                }
+            )),
+            "idle failed recorded"
+        );
+        // Next boot: settled, no synthetic, nothing resurrected.
+        resume_suspended_sessions(&state).await;
+        let rows = state.store.list_inputs(&chat_id).await.unwrap();
+        assert!(
+            rows.iter().all(|row| row.kind != "synthetic"),
+            "no restart synthetic after terminalize"
         );
     }
 

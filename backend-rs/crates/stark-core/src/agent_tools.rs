@@ -689,6 +689,14 @@ fn marker_path(harness_root: &std::path::Path, chat_id: &str) -> std::path::Path
 /// Upstream `sessionMarker`: the marker is only valid for its own child
 /// and when `structured` is a boolean. Stark keeps markers in sidecar
 /// files keyed by chat id instead of session metadata.
+/// Whether a chat carries a valid Code Mode agent marker
+/// (upstream `CodeModeAgents.sessionMarker` presence). The boot
+/// restart sweep leaves such sessions to the Code Mode restart
+/// path, mirroring upstream's dead-worker classification.
+pub fn has_codemode_marker(harness_root: &std::path::Path, chat_id: &str) -> bool {
+    read_marker(harness_root, chat_id).is_some()
+}
+
 fn read_marker(harness_root: &std::path::Path, chat_id: &str) -> Option<Value> {
     let raw = std::fs::read_to_string(marker_path(harness_root, chat_id)).ok()?;
     let value: Value = serde_json::from_str(&raw).ok()?;

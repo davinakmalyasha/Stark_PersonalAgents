@@ -178,7 +178,7 @@ pub struct ModelSpec {
     #[serde(default)]
     pub variants: Vec<ModelVariantSpec>,
     /// Upstream model type (`chat` default, `image`, `video`,
-    /// `decision`, `transcription`) — drives generate resolution.
+    /// `decision`, `transcription`, `speech`) — drives generate resolution.
     #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
     pub model_type: Option<String>,
     /// Input modalities this model accepts beyond text (upstream

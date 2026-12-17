@@ -162,6 +162,7 @@ const MODEL_TYPES: &[&str] = &[
     "realtime",
     "embedding",
     "transcription",
+    "speech",
 ];
 
 fn parse_types(raw: &Option<String>, types: &mut Vec<String>) {

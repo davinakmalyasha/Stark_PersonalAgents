@@ -617,6 +617,17 @@ impl ChatStore {
         .await?;
         sqlx::query(
             r#"
+            CREATE TABLE IF NOT EXISTS execution_resume (
+                chat_id TEXT PRIMARY KEY,
+                turn_id TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0
+            )
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            r#"
             CREATE TABLE IF NOT EXISTS permission_saved (
                 id TEXT PRIMARY KEY,
                 project_id TEXT NOT NULL,
@@ -1984,6 +1995,19 @@ impl ChatStore {
                 item
             })
             .collect()
+    }
+
+    /// Whether a chat is archived (boot restart sweep skips
+    /// archived sessions; `all_chats` carries no archived key).
+    pub async fn chat_is_archived(&self, chat_id: &str) -> bool {
+        sqlx::query_scalar::<_, Option<String>>("SELECT archived_at FROM chats WHERE id = ?")
+            .bind(chat_id)
+            .fetch_optional(&self.pool)
+            .await
+            .ok()
+            .flatten()
+            .flatten()
+            .is_some_and(|archived| !archived.is_empty())
     }
 
     pub async fn create_chat(

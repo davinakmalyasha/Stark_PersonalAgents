@@ -1840,11 +1840,26 @@ session-scoped routes `GET|POST /api/session/{id}/form`,
 `FormNotFoundError`/`FormAlreadySettledError`/
 `FormInvalidAnswerError` (create conflicts map to
 `ConflictError`, field validation to `InvalidRequestError`).
-`ask` remains a producer API with no production producers yet
-(the plugin host exposes no form domain yet and MCP elicitation
-migration is queued — Stark elicitation still routes through the
-question broker). The `question` tool keeps
-its divergent broker path for now. The list route accepts
+`ask` is exposed to JS plugins: `stark-server` installs a
+`ServerFormBridge` over the process-global `FormService` at
+startup, and `stark-js-host` exposes upstream's
+`ctx.session.form` (`list({sessionID})`, `create({id?,
+sessionID, title, metadata?, fields})`, `get({sessionID,
+formID})` returning `Form.Info` plus `state`, `reply(...)`,
+`cancel(...)`; ownership mismatch reads as `Form.NotFoundError`),
+plus a Stark extension `ask({id?, sessionID, title, metadata?,
+fields})` returning a promise for the terminal state. Bridge
+errors carry upstream `Form.*Error` tags (`Form.NotFoundError`,
+`Form.AlreadySettledError`, `Form.AlreadyExistsError`,
+`Form.InvalidAnswerError`, `Form.InvalidFormError`;
+interrupted asks map to `Form.InterruptedError`). Long-lived asks
+use a pending-promise pump that releases the plugin runtime lock
+between polls; cancellation tokens cancel asks on plugin cleanup
+or owning-call failure. Upstream has no top-level `ctx.form`, so
+only `ctx.session.form` is exposed; other `ctx.session` members
+remain throwing stubs. MCP elicitation migration is queued (Stark
+elicitation still routes through the question broker) and the
+`question` tool keeps its divergent broker path for now. The list route accepts
 Stark's flat `directory=` parameter (not upstream's canonical
 `location[directory]`/header, which are ignored) and echoes
 `project` in the location envelope; an explicitly named

@@ -6661,6 +6661,7 @@ dependencies = [
  "stark-tools",
  "tempfile",
  "tokio",
+ "tokio-util",
  "tracing",
 ]
 

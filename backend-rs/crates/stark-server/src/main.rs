@@ -853,6 +853,7 @@ async fn main() -> anyhow::Result<()> {
     // session's event bus as `rpc.<id>.<event>`.
     let _goal_rpc = stark_core::plugins::register_goal_rpc(state.store.clone());
     let _browser_runtime = browser_runtime::register(state.clone());
+    stark_js_host::set_form_bridge(Some(permissions::server_form_bridge(state.forms.clone())));
     // Upstream boots the home Iroh endpoint at start when machines are
     // enabled and any are already known (lazy otherwise, on first invite).
     if stark_config::flags::enabled("machines") {

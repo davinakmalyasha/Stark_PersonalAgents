@@ -10,6 +10,7 @@
 use super::*;
 
 use stark_core::PermissionService;
+use stark_js_host::{FormBridge, FormBridgeError, FormBridgeFuture};
 use stark_tools::PermissionAskInput;
 
 /// Builds the permission service with its event relay channel.
@@ -61,6 +62,174 @@ pub(crate) fn build_form_service() -> (
         let _ = tx.send(event);
     }));
     (service, rx)
+}
+
+/// Bridges the server's shared `FormService` to JS plugins
+/// (`ctx.session.form` / host `formCall` + `formAskStart`). Error tags
+/// follow upstream `Form.*Error` names; `Interrupted` maps to
+/// `Form.InterruptedError`.
+pub(crate) struct ServerFormBridge {
+    forms: Arc<stark_core::FormService>,
+}
+
+impl ServerFormBridge {
+    pub(crate) fn new(forms: Arc<stark_core::FormService>) -> Self {
+        Self { forms }
+    }
+}
+
+pub(crate) fn server_form_bridge(forms: Arc<stark_core::FormService>) -> Arc<dyn FormBridge> {
+    Arc::new(ServerFormBridge::new(forms))
+}
+
+fn form_bridge_invalid(message: impl Into<String>, field: Option<&str>) -> FormBridgeError {
+    let mut error = FormBridgeError::new("Form.InvalidFormError", message);
+    if let Some(field) = field {
+        error = error.with_field(field);
+    }
+    error
+}
+
+fn form_create_input_from_json(
+    input: &Value,
+) -> Result<stark_core::FormCreateInput, FormBridgeError> {
+    let object = input
+        .as_object()
+        .ok_or_else(|| form_bridge_invalid("form create input must be an object", None))?;
+    let id = match object.get("id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(id)) if id.is_empty() => None,
+        Some(Value::String(id)) => Some(id.clone()),
+        Some(_) => return Err(form_bridge_invalid("id must be a string", Some("id"))),
+    };
+    let session_id = object
+        .get("sessionID")
+        .and_then(Value::as_str)
+        .ok_or_else(|| form_bridge_invalid("sessionID must be a string", Some("sessionID")))?
+        .to_string();
+    let title = object
+        .get("title")
+        .and_then(Value::as_str)
+        .ok_or_else(|| form_bridge_invalid("title must be a string", Some("title")))?
+        .to_string();
+    let metadata = match object.get("metadata") {
+        None | Some(Value::Null) => None,
+        Some(value @ Value::Object(_)) => Some(value.clone()),
+        Some(_) => {
+            return Err(form_bridge_invalid(
+                "metadata must be an object",
+                Some("metadata"),
+            ));
+        }
+    };
+    let fields = object
+        .get("fields")
+        .and_then(Value::as_array)
+        .cloned()
+        .ok_or_else(|| form_bridge_invalid("fields must be an array", Some("fields")))?;
+    Ok(stark_core::FormCreateInput {
+        id,
+        session_id,
+        title,
+        metadata,
+        fields,
+    })
+}
+
+fn form_bridge_error(error: stark_core::FormError) -> FormBridgeError {
+    use stark_core::FormError as F;
+    match error {
+        F::NotFound(id) => {
+            FormBridgeError::new("Form.NotFoundError", format!("Form not found: {id}")).with_id(id)
+        }
+        F::AlreadySettled(id) => FormBridgeError::new(
+            "Form.AlreadySettledError",
+            format!("Form already settled: {id}"),
+        )
+        .with_id(id),
+        F::AlreadyExists(id) => FormBridgeError::new(
+            "Form.AlreadyExistsError",
+            format!("Form already exists: {id}"),
+        )
+        .with_id(id),
+        F::InvalidAnswer { id, message } => {
+            FormBridgeError::new("Form.InvalidAnswerError", message).with_id(id)
+        }
+        F::InvalidForm(message) => {
+            FormBridgeError::new("Form.InvalidFormError", message).with_field("fields")
+        }
+        F::Interrupted => FormBridgeError::new("Form.InterruptedError", "Form ask interrupted"),
+    }
+}
+
+impl FormBridge for ServerFormBridge {
+    fn create<'a>(&'a self, input: Value) -> FormBridgeFuture<'a, Value> {
+        Box::pin(async move {
+            let input = form_create_input_from_json(&input)?;
+            let info = self.forms.create(input).await.map_err(form_bridge_error)?;
+            Ok(info.to_json())
+        })
+    }
+
+    fn ask<'a>(&'a self, input: Value, cancel: CancellationToken) -> FormBridgeFuture<'a, Value> {
+        Box::pin(async move {
+            let input = form_create_input_from_json(&input)?;
+            let state = stark_core::FormService::ask(&self.forms, input, cancel)
+                .await
+                .map_err(form_bridge_error)?;
+            Ok(state.to_json())
+        })
+    }
+
+    fn get<'a>(&'a self, id: &'a str) -> FormBridgeFuture<'a, Value> {
+        Box::pin(async move {
+            let info = self.forms.get(id).await.map_err(form_bridge_error)?;
+            let state = self.forms.state(id).await.map_err(form_bridge_error)?;
+            let mut detail = info.to_json();
+            detail["state"] = state.to_json();
+            Ok(detail)
+        })
+    }
+
+    fn state<'a>(&'a self, id: &'a str) -> FormBridgeFuture<'a, Value> {
+        Box::pin(async move {
+            let state = self.forms.state(id).await.map_err(form_bridge_error)?;
+            Ok(state.to_json())
+        })
+    }
+
+    fn list<'a>(&'a self, session_id: Option<&'a str>) -> FormBridgeFuture<'a, Value> {
+        Box::pin(async move {
+            let forms: Vec<Value> = self
+                .forms
+                .list(session_id)
+                .await
+                .iter()
+                .map(stark_core::FormInfo::to_json)
+                .collect();
+            Ok(Value::Array(forms))
+        })
+    }
+
+    fn reply<'a>(&'a self, id: &'a str, answer: Value) -> FormBridgeFuture<'a, Value> {
+        Box::pin(async move {
+            self.forms
+                .reply(id, answer)
+                .await
+                .map_err(form_bridge_error)?;
+            Ok(Value::Null)
+        })
+    }
+
+    fn cancel<'a>(&'a self, id: &'a str, message: Option<&'a str>) -> FormBridgeFuture<'a, Value> {
+        Box::pin(async move {
+            self.forms
+                .cancel(id, message)
+                .await
+                .map_err(form_bridge_error)?;
+            Ok(Value::Null)
+        })
+    }
 }
 
 /// `GET /api/form` (upstream `form.list`): location envelope +
@@ -2982,5 +3151,192 @@ mod catalog_tests {
             None => unsafe { std::env::remove_var("STARK_MODELS_DEV_URL") },
         }
         assert_eq!(catalog.voices.get("openai").map(Vec::len), Some(1));
+    }
+}
+
+#[cfg(test)]
+mod form_bridge_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn server_form_bridge_maps_form_service_calls_and_errors() {
+        let (forms, _forms_rx) = build_form_service();
+        let bridge = ServerFormBridge::new(forms.clone());
+        let fields = json!([{"key": "name", "type": "string", "required": true}]);
+        let created = bridge
+            .create(json!({
+                "id": "frm_bridge1",
+                "sessionID": "ses-bridge",
+                "title": "Deploy",
+                "metadata": {"source": "plugin"},
+                "fields": fields,
+            }))
+            .await
+            .expect("create");
+        assert_eq!(created["id"], "frm_bridge1");
+        assert_eq!(created["sessionID"], "ses-bridge");
+        assert_eq!(created["metadata"]["source"], "plugin");
+        assert_eq!(created["fields"][0]["key"], "name");
+
+        let listed = bridge.list(Some("ses-bridge")).await.expect("list");
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+        assert_eq!(listed[0]["id"], "frm_bridge1");
+        assert_eq!(bridge.list(Some("ses-other")).await.unwrap(), json!([]));
+        assert_eq!(
+            bridge.list(None).await.unwrap().as_array().unwrap().len(),
+            1
+        );
+
+        let detail = bridge.get("frm_bridge1").await.expect("get");
+        assert_eq!(detail["id"], "frm_bridge1");
+        assert_eq!(detail["title"], "Deploy");
+        assert_eq!(detail["state"], json!({"status": "pending"}));
+        assert_eq!(
+            bridge.state("frm_bridge1").await.expect("state"),
+            json!({"status": "pending"})
+        );
+
+        let invalid = bridge
+            .reply("frm_bridge1", json!({"nope": "x"}))
+            .await
+            .expect_err("invalid answer");
+        assert_eq!(invalid.tag, "Form.InvalidAnswerError");
+        assert_eq!(invalid.id.as_deref(), Some("frm_bridge1"));
+        assert_eq!(invalid.message, "Unknown form field: nope");
+
+        bridge
+            .reply("frm_bridge1", json!({"name": "Ada"}))
+            .await
+            .expect("reply");
+        assert_eq!(
+            bridge.state("frm_bridge1").await.expect("state"),
+            json!({"status": "answered", "answer": {"name": "Ada"}})
+        );
+        assert_eq!(
+            bridge.get("frm_bridge1").await.unwrap()["state"]["status"],
+            "answered"
+        );
+
+        let settled = bridge
+            .reply("frm_bridge1", json!({"name": "Bo"}))
+            .await
+            .expect_err("already settled");
+        assert_eq!(settled.tag, "Form.AlreadySettledError");
+        assert_eq!(settled.id.as_deref(), Some("frm_bridge1"));
+
+        bridge
+            .create(json!({
+                "id": "frm_bridge2",
+                "sessionID": "ses-bridge",
+                "title": "Later",
+                "fields": fields,
+            }))
+            .await
+            .expect("create second");
+        bridge
+            .cancel("frm_bridge2", Some("Not needed"))
+            .await
+            .expect("cancel");
+        assert_eq!(
+            bridge.state("frm_bridge2").await.unwrap(),
+            json!({"status": "cancelled", "message": "Not needed"})
+        );
+
+        let duplicate = bridge
+            .create(json!({
+                "id": "frm_bridge2",
+                "sessionID": "ses-bridge",
+                "title": "Duplicate",
+                "fields": fields,
+            }))
+            .await
+            .expect_err("duplicate create");
+        assert_eq!(duplicate.tag, "Form.AlreadyExistsError");
+        assert_eq!(duplicate.id.as_deref(), Some("frm_bridge2"));
+
+        let invalid_form = bridge
+            .create(json!({
+                "sessionID": "ses-bridge",
+                "title": "Bad",
+                "fields": [],
+            }))
+            .await
+            .expect_err("invalid form");
+        assert_eq!(invalid_form.tag, "Form.InvalidFormError");
+        assert_eq!(invalid_form.field.as_deref(), Some("fields"));
+        assert_eq!(invalid_form.message, "Form must have at least one field");
+
+        let missing = bridge.get("frm_missing").await.expect_err("missing");
+        assert_eq!(missing.tag, "Form.NotFoundError");
+        assert_eq!(missing.id.as_deref(), Some("frm_missing"));
+        assert_eq!(missing.message, "Form not found: frm_missing");
+    }
+
+    #[tokio::test]
+    async fn server_form_bridge_ask_resolves_on_reply_and_token_cancel() {
+        let (forms, _forms_rx) = build_form_service();
+        let bridge = Arc::new(ServerFormBridge::new(forms.clone()));
+        let fields = json!([{"key": "name", "type": "string", "required": true}]);
+
+        let ask_bridge = bridge.clone();
+        let ask_fields = fields.clone();
+        let waiting = tokio::spawn(async move {
+            ask_bridge
+                .ask(
+                    json!({
+                        "id": "frm_ask1",
+                        "sessionID": "ses-ask",
+                        "title": "Who?",
+                        "fields": ask_fields,
+                    }),
+                    CancellationToken::new(),
+                )
+                .await
+        });
+        wait_for_form(&forms, "frm_ask1").await;
+        forms
+            .reply("frm_ask1", json!({"name": "Ada"}))
+            .await
+            .expect("reply");
+        let answered = waiting.await.unwrap().expect("ask answered");
+        assert_eq!(answered["status"], "answered");
+        assert_eq!(answered["answer"]["name"], "Ada");
+
+        let token = CancellationToken::new();
+        let ask_bridge = bridge.clone();
+        let ask_fields = fields.clone();
+        let token_for_task = token.clone();
+        let waiting = tokio::spawn(async move {
+            ask_bridge
+                .ask(
+                    json!({
+                        "id": "frm_ask2",
+                        "sessionID": "ses-ask",
+                        "title": "Cancelled",
+                        "fields": ask_fields,
+                    }),
+                    token_for_task,
+                )
+                .await
+        });
+        wait_for_form(&forms, "frm_ask2").await;
+        token.cancel();
+        let interrupted = waiting.await.unwrap().expect_err("ask interrupted");
+        assert_eq!(interrupted.tag, "Form.InterruptedError");
+        assert_eq!(interrupted.message, "Form ask interrupted");
+        assert!(matches!(
+            forms.state("frm_ask2").await.unwrap(),
+            stark_core::FormState::Cancelled(None)
+        ));
+    }
+
+    async fn wait_for_form(forms: &Arc<stark_core::FormService>, id: &str) {
+        for _ in 0..100 {
+            if forms.get(id).await.is_ok() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("form {id} was not created");
     }
 }

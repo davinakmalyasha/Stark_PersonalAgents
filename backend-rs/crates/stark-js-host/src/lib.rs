@@ -5,8 +5,9 @@
 //! `@opencode/plugin/promise` shape) discovered by
 //! `stark-server`'s plugin inventory. A plugin's `setup(ctx)` runs
 //! against a host context with a real `tool` domain
-//! (`transform`/`list`/`hook`), `storage`, `options`, and `location`;
-//! other upstream domains are explicit throwing stubs. Registered
+//! (`transform`/`list`/`hook`), `session.form` (core `FormService`
+//! via a host bridge), `storage`, `options`, and `location`;
+//! other upstream domains/members are explicit throwing stubs. Registered
 //! tools join the `stark-tools` dynamic-tool registry so they are
 //! advertised to models and dispatch like built-ins.
 //!
@@ -51,8 +52,11 @@
 mod ts_strip;
 
 use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use rquickjs::{
     Ctx, Error as JsError, Function, Module, Object, Promise, Result as JsResult, Runtime,
@@ -61,6 +65,7 @@ use rquickjs::{
 };
 use rquickjs_core as rquickjs;
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 
 /// What to load: a local plugin file or directory source.
 pub struct LocalTarget {
@@ -104,10 +109,118 @@ pub struct LoadedPlugin {
     pub(crate) namespaces: Vec<(String, String)>,
 }
 
+// ---------------------------------------------------------------------------
+// Form bridge (core FormService exposed to JS `ctx.session.form`)
+
+/// Error returned by the host form bridge. Tags mirror upstream
+/// `Form.*Error` Effect TaggedErrors (`Form.NotFoundError`,
+/// `Form.AlreadySettledError`, `Form.AlreadyExistsError`,
+/// `Form.InvalidAnswerError`, `Form.InvalidFormError`); Stark's
+/// `Interrupted` maps to `Form.InterruptedError` and malformed host
+/// calls to `InvalidRequestError` (plus `ServiceUnavailableError`
+/// when no bridge is installed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormBridgeError {
+    pub tag: String,
+    pub message: String,
+    pub id: Option<String>,
+    pub field: Option<String>,
+}
+
+impl FormBridgeError {
+    pub fn new(tag: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            tag: tag.into(),
+            message: message.into(),
+            id: None,
+            field: None,
+        }
+    }
+
+    pub fn with_id(mut self, id: impl Into<String>) -> Self {
+        self.id = Some(id.into());
+        self
+    }
+
+    pub fn with_field(mut self, field: impl Into<String>) -> Self {
+        self.field = Some(field.into());
+        self
+    }
+
+    pub fn to_json(&self) -> Value {
+        let mut value = json!({"_tag": self.tag, "message": self.message});
+        if let Some(id) = &self.id {
+            value["id"] = json!(id);
+        }
+        if let Some(field) = &self.field {
+            value["field"] = json!(field);
+        }
+        value
+    }
+}
+
+impl std::fmt::Display for FormBridgeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.tag, self.message)
+    }
+}
+
+impl std::error::Error for FormBridgeError {}
+
+pub type FormBridgeFuture<'a, T> =
+    Pin<Box<dyn Future<Output = Result<T, FormBridgeError>> + Send + 'a>>;
+
+/// Bridge from the JS host to the server's `FormService`. Implemented
+/// by `stark-server`; tests may install a fake on the global slot.
+pub trait FormBridge: Send + Sync {
+    fn create<'a>(&'a self, input: Value) -> FormBridgeFuture<'a, Value>;
+    fn ask<'a>(&'a self, input: Value, cancel: CancellationToken) -> FormBridgeFuture<'a, Value>;
+    fn get<'a>(&'a self, id: &'a str) -> FormBridgeFuture<'a, Value>;
+    fn state<'a>(&'a self, id: &'a str) -> FormBridgeFuture<'a, Value>;
+    fn list<'a>(&'a self, session_id: Option<&'a str>) -> FormBridgeFuture<'a, Value>;
+    fn reply<'a>(&'a self, id: &'a str, answer: Value) -> FormBridgeFuture<'a, Value>;
+    fn cancel<'a>(&'a self, id: &'a str, message: Option<&'a str>) -> FormBridgeFuture<'a, Value>;
+}
+
+fn form_bridge_slot() -> &'static Mutex<Option<Arc<dyn FormBridge>>> {
+    static SLOT: OnceLock<Mutex<Option<Arc<dyn FormBridge>>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+/// Installs (or clears) the process-global form bridge used by JS
+/// host `formCall`/`formAskStart` callbacks.
+pub fn set_form_bridge(bridge: Option<Arc<dyn FormBridge>>) {
+    *form_bridge_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = bridge;
+}
+
+fn form_bridge() -> Option<Arc<dyn FormBridge>> {
+    form_bridge_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
 struct InstanceState {
     // The Context owns a clone of the Runtime handle internally, so
     // no separate runtime field is needed to keep it alive.
     context: rquickjs::Context,
+}
+
+struct PendingFormAsk {
+    cancel: CancellationToken,
+    call_id: Option<u64>,
+}
+
+struct FormAskCompletion {
+    id: u64,
+    ok: bool,
+    json: String,
+}
+
+thread_local! {
+    static ACTIVE_FORM_CALL: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 /// # Safety invariant
@@ -127,6 +240,16 @@ pub struct PluginInstance {
     plugin_id: Mutex<Option<String>>,
     /// Thread currently inside `call_promise` (re-entry guard).
     active_thread: Mutex<Option<std::thread::ThreadId>>,
+    /// Monotonic id for active JS promise pumps.
+    next_call_id: AtomicU64,
+    /// Monotonic id for async `FormBridge::ask` requests.
+    next_form_ask_id: AtomicU64,
+    /// Pending `ask` cancellation tokens keyed by ask id.
+    form_pending: Mutex<HashMap<u64, PendingFormAsk>>,
+    /// Completions pushed by background ask tasks and drained by the
+    /// JS pump (`__starkHostResolveFormAsk`).
+    form_completions: Mutex<Vec<FormAskCompletion>>,
+    form_completion_signal: Condvar,
 }
 
 unsafe impl Send for PluginInstance {}
@@ -496,31 +619,68 @@ fn js_to_json<'js>(ctx: &Ctx<'js>, value: &JsValue<'js>) -> JsResult<Value> {
     }
 }
 
-fn settle(ctx: &Ctx, promise: &Promise) -> Result<(), String> {
-    for _ in 0..100_000 {
+fn rejected_promise_message(ctx: &Ctx, promise: &Promise) -> String {
+    // Extract the JS rejection (message + stack) instead of
+    // discarding it behind a generic string.
+    match promise.result::<JsValue>() {
+        Some(Err(error)) => caught_message(ctx, error),
+        _ => "promise rejected".to_string(),
+    }
+}
+
+fn drain_form_completions(ctx: &Ctx, instance: &PluginInstance) -> JsResult<()> {
+    for completion in instance.take_form_completions() {
+        instance.remove_pending_form_ask(completion.id);
+        let id_literal = serde_json::to_string(&completion.id.to_string())
+            .unwrap_or_else(|_| "\"0\"".to_string());
+        let json_literal =
+            serde_json::to_string(&completion.json).unwrap_or_else(|_| "\"null\"".to_string());
+        let script = format!(
+            "globalThis.__starkHostResolveFormAsk({id_literal}, {}, {json_literal})",
+            if completion.ok { "true" } else { "false" },
+        );
+        let _: JsValue = ctx.eval(script)?;
+    }
+    Ok(())
+}
+
+fn settle_with(
+    ctx: &Ctx,
+    promise: &Promise,
+    instance: Option<&PluginInstance>,
+) -> Result<(), String> {
+    loop {
+        if let Some(instance) = instance {
+            drain_form_completions(ctx, instance).map_err(|error| caught_message(ctx, error))?;
+        }
+        for _ in 0..100_000 {
+            match promise.state() {
+                rquickjs::promise::PromiseState::Resolved => return Ok(()),
+                rquickjs::promise::PromiseState::Rejected => {
+                    return Err(rejected_promise_message(ctx, promise));
+                }
+                rquickjs::promise::PromiseState::Pending => {}
+            }
+            if !ctx.execute_pending_job() {
+                break;
+            }
+        }
         match promise.state() {
             rquickjs::promise::PromiseState::Resolved => return Ok(()),
             rquickjs::promise::PromiseState::Rejected => {
-                // Extract the JS rejection (message + stack) instead
-                // of discarding it behind a generic string.
-                return match promise.result::<JsValue>() {
-                    Some(Err(error)) => Err(caught_message(ctx, error)),
-                    _ => Err("promise rejected".to_string()),
-                };
+                return Err(rejected_promise_message(ctx, promise));
             }
             rquickjs::promise::PromiseState::Pending => {}
         }
-        if !ctx.execute_pending_job() {
-            break;
+        if let Some(instance) = instance
+            && instance.has_pending_form_asks()
+        {
+            // A long-lived form ask resolves from a background task;
+            // keep draining completions/jobs until it settles.
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            continue;
         }
-    }
-    match promise.state() {
-        rquickjs::promise::PromiseState::Resolved => Ok(()),
-        rquickjs::promise::PromiseState::Rejected => match promise.result::<JsValue>() {
-            Some(Err(error)) => Err(caught_message(ctx, error)),
-            _ => Err("promise rejected".to_string()),
-        },
-        _ => Err("plugin promise did not settle".to_string()),
+        return Err("plugin promise did not settle".to_string());
     }
 }
 
@@ -576,6 +736,31 @@ globalThis.__starkToolFns = {};
 globalThis.__starkOverrides = {};
 globalThis.__starkRemovedForeign = new Set();
 globalThis.__starkHooks = { "execute.before": [], "execute.after": [] };
+globalThis.__starkActivePromises = {};
+globalThis.__starkFormAsks = {};
+globalThis.__starkFormError = (error) => {
+  const details = error && typeof error === "object" ? error : { message: String(error) };
+  const result = new Error(details.message === undefined ? "form error" : String(details.message));
+  for (const key of Object.keys(details)) {
+    if (key === "message") continue;
+    try { result[key] = details[key]; } catch {}
+  }
+  if (details._tag !== undefined) result._tag = details._tag;
+  if (details.id !== undefined) result.id = details.id;
+  if (details.field !== undefined) result.field = details.field;
+  return result;
+};
+globalThis.__starkHostResolveFormAsk = (id, ok, json) => {
+  const key = String(id);
+  const entry = globalThis.__starkFormAsks[key];
+  if (!entry) return;
+  delete globalThis.__starkFormAsks[key];
+  if (ok) {
+    entry.resolve(json === undefined ? undefined : JSON.parse(json));
+  } else {
+    entry.reject(globalThis.__starkFormError(JSON.parse(json)));
+  }
+};
 globalThis.__starkMakeToolContext = (call) => ({
   sessionID: call.sessionID || "",
   agent: call.agent || "",
@@ -621,6 +806,80 @@ globalThis.__starkMakeContext = (options, location) => {
       return stub(path + "." + String(prop));
     },
     apply() { throw new Error("ctx." + path + " is not available in the Stark JS host yet"); },
+  });
+  const formCall = (method, payload) => {
+    const envelope = JSON.parse(host.formCall(method, JSON.stringify(payload === undefined ? {} : payload)));
+    if (!envelope.ok) throw globalThis.__starkFormError(envelope.error);
+    return envelope.value;
+  };
+  const ownedForm = (sessionID, formID) => {
+    const detail = formCall("get", { id: formID });
+    if (!detail || detail.sessionID !== sessionID) {
+      throw globalThis.__starkFormError({
+        _tag: "Form.NotFoundError",
+        id: formID,
+        message: "Form not found: " + formID,
+      });
+    }
+    return detail;
+  };
+  const createPayload = (input) => {
+    const value = input || {};
+    return {
+      id: value.id,
+      sessionID: value.sessionID,
+      title: value.title,
+      metadata: value.metadata,
+      fields: value.fields,
+    };
+  };
+  const sessionForm = {
+    list: async (input) => {
+      const value = input || {};
+      return formCall("list", { sessionID: value.sessionID });
+    },
+    create: async (input) => formCall("create", createPayload(input)),
+    get: async (input) => {
+      const value = input || {};
+      return ownedForm(value.sessionID, value.formID);
+    },
+    reply: async (input) => {
+      const value = input || {};
+      ownedForm(value.sessionID, value.formID);
+      formCall("reply", { id: value.formID, answer: value.answer });
+    },
+    cancel: async (input) => {
+      const value = input || {};
+      ownedForm(value.sessionID, value.formID);
+      formCall("cancel", { id: value.formID, message: value.message });
+    },
+    ask: (input) => {
+      const payload = createPayload(input);
+      return new Promise((resolve, reject) => {
+        let started;
+        try {
+          started = JSON.parse(host.formAskStart(JSON.stringify(payload)));
+        } catch (error) {
+          reject(error);
+          return;
+        }
+        if (!started || !started.ok) {
+          reject(globalThis.__starkFormError(started && started.error ? started.error : {
+            _tag: "ServiceUnavailableError",
+            message: "form ask failed",
+          }));
+          return;
+        }
+        globalThis.__starkFormAsks[String(started.id)] = { resolve, reject };
+      });
+    },
+  };
+  const session = new Proxy({ form: sessionForm }, {
+    get(target, prop) {
+      if (prop === "form") return target.form;
+      if (prop === "then" || typeof prop === "symbol") return undefined;
+      return stub("session")[prop];
+    },
   });
   const normalizeName = (name) => String(name).replace(/[^a-zA-Z0-9_-]/g, "_");
   const effectiveId = (tool) => {
@@ -771,7 +1030,7 @@ globalThis.__starkMakeContext = (options, location) => {
     event: stub("event"),
     agent: stub("agent"),
     command: stub("command"),
-    session: stub("session"),
+    session,
     model: stub("model"),
     provider: stub("provider"),
     mcp: stub("mcp"),
@@ -885,41 +1144,206 @@ impl PluginInstance {
         }
     }
 
+    fn take_form_completions(&self) -> Vec<FormAskCompletion> {
+        std::mem::take(
+            &mut *self
+                .form_completions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+
+    fn remove_pending_form_ask(&self, id: u64) {
+        self.form_pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&id);
+    }
+
+    fn has_pending_form_asks(&self) -> bool {
+        !self
+            .form_pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty()
+    }
+
+    fn cancel_pending_form_asks(&self) {
+        let pending = self
+            .form_pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for ask in pending.values() {
+            ask.cancel.cancel();
+        }
+    }
+
+    fn cancel_pending_form_asks_for_call(&self, call_id: u64) {
+        let pending = self
+            .form_pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for ask in pending.values() {
+            if ask.call_id == Some(call_id) {
+                ask.cancel.cancel();
+            }
+        }
+    }
+
+    fn finish_form_ask(&self, id: u64, result: Result<Value, FormBridgeError>) {
+        let completion = match result {
+            Ok(value) => FormAskCompletion {
+                id,
+                ok: true,
+                json: serde_json::to_string(&value).unwrap_or_else(|_| "null".to_string()),
+            },
+            Err(error) => FormAskCompletion {
+                id,
+                ok: false,
+                json: serde_json::to_string(&error.to_json()).unwrap_or_else(|_| "{}".to_string()),
+            },
+        };
+        let mut completions = self
+            .form_completions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        completions.push(completion);
+        self.form_completion_signal.notify_all();
+    }
+
+    fn wait_for_form_progress(&self, timeout: std::time::Duration) {
+        let completions = self
+            .form_completions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !completions.is_empty() {
+            return;
+        }
+        let _ = self
+            .form_completion_signal
+            .wait_timeout(completions, timeout);
+    }
+
     fn call_promise(
         &self,
         build: impl for<'js> FnOnce(&Ctx<'js>) -> JsResult<Promise<'js>>,
     ) -> Result<Value, String> {
+        let current_thread = std::thread::current().id();
         {
             let active = self
                 .active_thread
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if *active == Some(std::thread::current().id()) {
+            if *active == Some(current_thread) {
                 return Err("re-entrant plugin execution".to_string());
             }
         }
-        let state = self.lock_state()?;
-        *self
-            .active_thread
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(std::thread::current().id());
-        let result = state.context.with(|ctx| -> Result<Value, String> {
-            let attempt = || -> JsResult<Value> {
-                let promise = build(&ctx)?;
-                settle(&ctx, &promise).map_err(|message| msg_error(&ctx, &message))?;
-                let value: JsValue = promise_value(&promise)?;
-                js_to_json(&ctx, &value)
-            };
-            match attempt() {
-                Ok(value) => Ok(value),
-                Err(error) => Err(caught_message(&ctx, error)),
-            }
-        });
-        *self
-            .active_thread
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        let call_id = self.next_call_id.fetch_add(1, Ordering::SeqCst) + 1;
+        let result = self.call_promise_pump(call_id, current_thread, build);
+        if result.is_err() {
+            self.cancel_pending_form_asks_for_call(call_id);
+        }
         result
+    }
+
+    fn call_promise_pump(
+        &self,
+        call_id: u64,
+        current_thread: std::thread::ThreadId,
+        build: impl for<'js> FnOnce(&Ctx<'js>) -> JsResult<Promise<'js>>,
+    ) -> Result<Value, String> {
+        enum PumpOutcome {
+            Resolved(Value),
+            Rejected(String),
+            Pending,
+        }
+        let mut build = Some(build);
+        let mut first = true;
+        let key = serde_json::to_string(&call_id.to_string()).unwrap_or_else(|_| "\"0\"".into());
+        loop {
+            let state = self.lock_state()?;
+            {
+                let mut active = self
+                    .active_thread
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if *active == Some(current_thread) {
+                    return Err("re-entrant plugin execution".to_string());
+                }
+                *active = Some(current_thread);
+            }
+            let previous_call = ACTIVE_FORM_CALL.with(|cell| cell.replace(Some(call_id)));
+            let step = state.context.with(|ctx| -> Result<PumpOutcome, String> {
+                let mut attempt = || -> JsResult<PumpOutcome> {
+                    if first {
+                        let promise = (build.take().expect("build closure"))(&ctx)?;
+                        ctx.globals().set("__starkPumpPromise", promise)?;
+                        let _: JsValue = ctx.eval(format!(
+                            "globalThis.__starkActivePromises[{key}] = globalThis.__starkPumpPromise; delete globalThis.__starkPumpPromise;"
+                        ))?;
+                    }
+                    drain_form_completions(&ctx, self)?;
+                    for _ in 0..100_000 {
+                        if !ctx.execute_pending_job() {
+                            break;
+                        }
+                    }
+                    let promise: Promise =
+                        ctx.eval(format!("globalThis.__starkActivePromises[{key}]"))?;
+                    match promise.state() {
+                        rquickjs::promise::PromiseState::Resolved => {
+                            let value: JsValue = promise_value(&promise)?;
+                            let json = js_to_json(&ctx, &value)?;
+                            let _: JsValue = ctx.eval(format!(
+                                "delete globalThis.__starkActivePromises[{key}]"
+                            ))?;
+                            Ok(PumpOutcome::Resolved(json))
+                        }
+                        rquickjs::promise::PromiseState::Rejected => {
+                            let message = rejected_promise_message(&ctx, &promise);
+                            let _: JsValue = ctx.eval(format!(
+                                "delete globalThis.__starkActivePromises[{key}]"
+                            ))?;
+                            Ok(PumpOutcome::Rejected(message))
+                        }
+                        rquickjs::promise::PromiseState::Pending => {
+                            if !self.has_pending_form_asks() {
+                                let _: JsValue = ctx.eval(format!(
+                                    "delete globalThis.__starkActivePromises[{key}]"
+                                ))?;
+                                Ok(PumpOutcome::Rejected(
+                                    "plugin promise did not settle".to_string(),
+                                ))
+                            } else {
+                                Ok(PumpOutcome::Pending)
+                            }
+                        }
+                    }
+                };
+                match attempt() {
+                    Ok(outcome) => Ok(outcome),
+                    Err(error) => Err(caught_message(&ctx, error)),
+                }
+            });
+            ACTIVE_FORM_CALL.with(|cell| cell.set(previous_call));
+            *self
+                .active_thread
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            drop(state);
+            first = false;
+            match step {
+                Ok(PumpOutcome::Resolved(value)) => return Ok(value),
+                Ok(PumpOutcome::Rejected(error)) => return Err(error),
+                Ok(PumpOutcome::Pending) => {
+                    // Release the JS state lock between pump iterations
+                    // so a long-lived `form.ask` does not block other
+                    // callers of the plugin.
+                    self.wait_for_form_progress(std::time::Duration::from_millis(10));
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     pub fn call_tool(&self, name: &str, input: Value, call: Value) -> Result<Value, String> {
@@ -1039,6 +1463,11 @@ pub fn load_local(target: &LocalTarget) -> Result<LoadedPlugin, String> {
         override_call_stack: Mutex::new(Vec::new()),
         plugin_id: Mutex::new(None),
         active_thread: Mutex::new(None),
+        next_call_id: AtomicU64::new(0),
+        next_form_ask_id: AtomicU64::new(0),
+        form_pending: Mutex::new(HashMap::new()),
+        form_completions: Mutex::new(Vec::new()),
+        form_completion_signal: Condvar::new(),
     });
 
     let (plugin_id, gui) = {
@@ -1060,7 +1489,8 @@ pub fn load_local(target: &LocalTarget) -> Result<LoadedPlugin, String> {
                     let declared =
                         Module::declare(ctx.clone(), module_name.as_str(), module_source)?;
                     let (module, promise) = declared.eval()?;
-                    settle(&ctx, &promise).map_err(|message| msg_error(&ctx, &message))?;
+                    settle_with(&ctx, &promise, Some(&instance))
+                        .map_err(|message| msg_error(&ctx, &message))?;
                     let namespace: Object = module.namespace()?;
                     let default: Object = namespace
                         .get("default")
@@ -1089,7 +1519,8 @@ pub fn load_local(target: &LocalTarget) -> Result<LoadedPlugin, String> {
                         let effect_result: JsValue = effect_fn.call((plugin_context,))?;
                         let run: Function = ctx.globals().get("__starkRunMaybeEffect")?;
                         let promise: Promise = run.call((effect_result,))?;
-                        settle(&ctx, &promise).map_err(|message| msg_error(&ctx, &message))?;
+                        settle_with(&ctx, &promise, Some(&instance))
+                            .map_err(|message| msg_error(&ctx, &message))?;
                     } else {
                         let setup: Option<Function> = default.get("setup")?;
                         let Some(setup) = setup else {
@@ -1101,7 +1532,8 @@ pub fn load_local(target: &LocalTarget) -> Result<LoadedPlugin, String> {
                             // cleanup on unload; keep it reachable by name.
                             ctx.globals().set("__starkCleanup", setup_result)?;
                         } else if let Some(promise) = setup_result.into_promise() {
-                            settle(&ctx, &promise).map_err(|message| msg_error(&ctx, &message))?;
+                            settle_with(&ctx, &promise, Some(&instance))
+                                .map_err(|message| msg_error(&ctx, &message))?;
                         }
                     }
                     // A sync setup may queue tool.transform callbacks as
@@ -1257,6 +1689,7 @@ impl PluginInstance {
     /// Runs the plugin's setup cleanup (if it returned one), best
     /// effort — cleanup failures are logged, never propagated.
     pub fn run_cleanup(&self) {
+        self.cancel_pending_form_asks();
         let state = self
             .state
             .lock()
@@ -1267,7 +1700,7 @@ impl PluginInstance {
             ) {
                 // The promise may reject; settle's error is ignored
                 // (cleanup is best-effort) but jobs are pumped.
-                let _ = settle(&ctx, &promise);
+                let _ = settle_with(&ctx, &promise, Some(self));
             }
         });
     }
@@ -1275,6 +1708,109 @@ impl PluginInstance {
 
 const MODULE_SHAPE_ERROR: &str =
     "Plugin must export a default definition with an id and an effect or setup function.";
+
+fn form_unavailable_error() -> FormBridgeError {
+    FormBridgeError::new(
+        "ServiceUnavailableError",
+        "Form service is not available in the Stark JS host",
+    )
+}
+
+fn form_payload_id(payload: &Value) -> Result<String, FormBridgeError> {
+    payload
+        .get("id")
+        .or_else(|| payload.get("formID"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| {
+            FormBridgeError::new("InvalidRequestError", "form id must be a non-empty string")
+                .with_field("id")
+        })
+}
+
+fn run_form_call(
+    bridge: Arc<dyn FormBridge>,
+    method: String,
+    payload: Value,
+) -> Result<Value, FormBridgeError> {
+    let future = async move {
+        match method.as_str() {
+            "list" => {
+                let session_id = match payload.get("sessionID") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(session_id)) => Some(session_id.clone()),
+                    Some(_) => {
+                        return Err(FormBridgeError::new(
+                            "InvalidRequestError",
+                            "sessionID must be a string",
+                        )
+                        .with_field("sessionID"));
+                    }
+                };
+                bridge.list(session_id.as_deref()).await
+            }
+            "create" => bridge.create(payload.clone()).await,
+            "get" => {
+                let id = form_payload_id(&payload)?;
+                bridge.get(&id).await
+            }
+            "state" => {
+                let id = form_payload_id(&payload)?;
+                bridge.state(&id).await
+            }
+            "reply" => {
+                let id = form_payload_id(&payload)?;
+                let answer = payload.get("answer").cloned().unwrap_or(Value::Null);
+                bridge.reply(&id, answer).await
+            }
+            "cancel" => {
+                let id = form_payload_id(&payload)?;
+                let message = payload
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                bridge.cancel(&id, message.as_deref()).await
+            }
+            other => Err(FormBridgeError::new(
+                "InvalidRequestError",
+                format!("unknown form method: {other}"),
+            )),
+        }
+    };
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => handle.block_on(future),
+        Err(_) => {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("throwaway runtime for form.call");
+            runtime.block_on(future)
+        }
+    }
+}
+
+fn form_call_envelope(result: Result<Value, FormBridgeError>) -> String {
+    let envelope = match result {
+        Ok(value) => json!({"ok": true, "value": value}),
+        Err(error) => json!({"ok": false, "error": error.to_json()}),
+    };
+    serde_json::to_string(&envelope).unwrap_or_else(|_| {
+        "{\"ok\":false,\"error\":{\"_tag\":\"InvalidRequestError\",\"message\":\"form bridge serialization failed\"}}"
+            .to_string()
+    })
+}
+
+async fn run_form_ask(
+    instance: Arc<PluginInstance>,
+    id: u64,
+    bridge: Arc<dyn FormBridge>,
+    input: Value,
+    cancel: CancellationToken,
+) {
+    let result = bridge.ask(input, cancel).await;
+    instance.finish_form_ask(id, result);
+}
 
 fn install_host<'js>(
     ctx: Ctx<'js>,
@@ -1689,6 +2225,87 @@ fn install_host<'js>(
             )?,
         )?;
     }
+    {
+        host_obj.set(
+            "formCall",
+            Function::new(
+                ctx.clone(),
+                move |method: String, payload_json: String| -> JsResult<String> {
+                    let Some(bridge) = form_bridge() else {
+                        return Ok(form_call_envelope(Err(form_unavailable_error())));
+                    };
+                    let payload: Value =
+                        serde_json::from_str(&payload_json).unwrap_or_else(|_| json!({}));
+                    Ok(form_call_envelope(run_form_call(bridge, method, payload)))
+                },
+            )?,
+        )?;
+    }
+    {
+        let instance = instance.clone();
+        host_obj.set(
+            "formAskStart",
+            Function::new(
+                ctx.clone(),
+                move |payload_json: String| -> JsResult<String> {
+                    let Some(bridge) = form_bridge() else {
+                        return Ok(json!({
+                            "ok": false,
+                            "error": form_unavailable_error().to_json(),
+                        })
+                        .to_string());
+                    };
+                    let input: Value =
+                        serde_json::from_str(&payload_json).unwrap_or_else(|_| json!({}));
+                    let cancel = CancellationToken::new();
+                    let id = instance.next_form_ask_id.fetch_add(1, Ordering::SeqCst) + 1;
+                    let call_id = ACTIVE_FORM_CALL.with(|cell| cell.get());
+                    instance
+                        .form_pending
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .insert(
+                            id,
+                            PendingFormAsk {
+                                cancel: cancel.clone(),
+                                call_id,
+                            },
+                        );
+                    match tokio::runtime::Handle::try_current() {
+                        Ok(handle) => {
+                            handle.spawn(run_form_ask(
+                                instance.clone(),
+                                id,
+                                bridge.clone(),
+                                input.clone(),
+                                cancel.clone(),
+                            ));
+                        }
+                        Err(_) => {
+                            let thread_instance = instance.clone();
+                            let thread_bridge = bridge.clone();
+                            let thread_input = input.clone();
+                            let thread_cancel = cancel.clone();
+                            std::thread::spawn(move || {
+                                let runtime = tokio::runtime::Builder::new_current_thread()
+                                    .enable_all()
+                                    .build()
+                                    .expect("throwaway runtime for form.ask");
+                                runtime.block_on(run_form_ask(
+                                    thread_instance,
+                                    id,
+                                    thread_bridge,
+                                    thread_input,
+                                    thread_cancel,
+                                ));
+                            });
+                        }
+                    }
+                    Ok(json!({"ok": true, "id": id.to_string()}).to_string())
+                },
+            )?,
+        )?;
+    }
     ctx.globals().set("__starkHost", host_obj)?;
     Ok(())
 }
@@ -1979,7 +2596,7 @@ mod tests {
             let declared =
                 Module::declare(ctx.clone(), "mod.js", "export default { id: \"x\" };").unwrap();
             let (module, promise) = declared.eval().unwrap();
-            settle(&ctx, &promise).unwrap();
+            settle_with(&ctx, &promise, None).unwrap();
             let ns: Object = module.namespace().unwrap();
             let default: Object = ns.get("default").unwrap();
             let id: String = default.get("id").unwrap();
@@ -2810,5 +3427,570 @@ export default {
             "{parameters}"
         );
         assert_eq!(parameters["required"], json!(["title"]), "{parameters}");
+    }
+
+    static FORM_BRIDGE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    struct FormBridgeReset;
+    impl Drop for FormBridgeReset {
+        fn drop(&mut self) {
+            set_form_bridge(None);
+        }
+    }
+
+    struct FakeFormBridge {
+        calls: Mutex<Vec<(String, Value)>>,
+        ask_receiver: Mutex<Option<tokio::sync::oneshot::Receiver<Result<Value, FormBridgeError>>>>,
+        ask_sender: Mutex<Option<tokio::sync::oneshot::Sender<Result<Value, FormBridgeError>>>>,
+    }
+
+    impl FakeFormBridge {
+        fn new() -> Arc<Self> {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            Arc::new(Self {
+                calls: Mutex::new(Vec::new()),
+                ask_receiver: Mutex::new(Some(rx)),
+                ask_sender: Mutex::new(Some(tx)),
+            })
+        }
+
+        fn record(&self, method: &str, payload: Value) {
+            self.calls
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push((method.to_string(), payload));
+        }
+
+        fn resolve_ask(&self, result: Result<Value, FormBridgeError>) {
+            if let Some(tx) = self
+                .ask_sender
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+            {
+                let _ = tx.send(result);
+            }
+        }
+
+        fn calls(&self) -> Vec<(String, Value)> {
+            self.calls
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        }
+
+        fn call(&self, method: &str) -> Option<Value> {
+            self.calls()
+                .into_iter()
+                .find(|(name, _)| name == method)
+                .map(|(_, payload)| payload)
+        }
+
+        fn calls_of(&self, method: &str) -> Vec<Value> {
+            self.calls()
+                .into_iter()
+                .filter(|(name, _)| name == method)
+                .map(|(_, payload)| payload)
+                .collect()
+        }
+    }
+
+    fn fake_form_info() -> Value {
+        json!({
+            "id": "frm_1",
+            "sessionID": "ses-1",
+            "title": "Deploy",
+            "metadata": {"source": "plugin"},
+            "fields": [{"key": "name", "type": "string", "required": true}],
+        })
+    }
+
+    impl FormBridge for FakeFormBridge {
+        fn create<'a>(&'a self, input: Value) -> FormBridgeFuture<'a, Value> {
+            self.record("create", input.clone());
+            let id = input
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("frm_1")
+                .to_string();
+            let fields = input.get("fields").cloned().unwrap_or_else(|| json!([]));
+            let mut info = json!({
+                "id": id,
+                "sessionID": input["sessionID"],
+                "title": input["title"],
+                "fields": fields,
+            });
+            if let Some(metadata) = input.get("metadata")
+                && !metadata.is_null()
+            {
+                info["metadata"] = metadata.clone();
+            }
+            Box::pin(async move { Ok(info) })
+        }
+
+        fn ask<'a>(
+            &'a self,
+            input: Value,
+            cancel: CancellationToken,
+        ) -> FormBridgeFuture<'a, Value> {
+            self.record("ask", input);
+            let receiver = self
+                .ask_receiver
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            Box::pin(async move {
+                let Some(receiver) = receiver else {
+                    return Err(FormBridgeError::new(
+                        "Form.Error",
+                        "ask called more than once",
+                    ));
+                };
+                tokio::select! {
+                    outcome = receiver => outcome.unwrap_or_else(|_| {
+                        Err(FormBridgeError::new("Form.Error", "ask channel closed"))
+                    }),
+                    _ = cancel.cancelled() => Err(FormBridgeError::new(
+                        "Form.InterruptedError",
+                        "Form ask interrupted",
+                    )),
+                }
+            })
+        }
+
+        fn get<'a>(&'a self, id: &'a str) -> FormBridgeFuture<'a, Value> {
+            self.record("get", json!({"id": id}));
+            let id = id.to_string();
+            Box::pin(async move {
+                if id != "frm_1" {
+                    return Err(FormBridgeError::new(
+                        "Form.NotFoundError",
+                        format!("Form not found: {id}"),
+                    )
+                    .with_id(id));
+                }
+                let mut detail = fake_form_info();
+                detail["state"] = json!({"status": "pending"});
+                Ok(detail)
+            })
+        }
+
+        fn state<'a>(&'a self, id: &'a str) -> FormBridgeFuture<'a, Value> {
+            self.record("state", json!({"id": id}));
+            Box::pin(async move { Ok(json!({"status": "pending"})) })
+        }
+
+        fn list<'a>(&'a self, session_id: Option<&'a str>) -> FormBridgeFuture<'a, Value> {
+            self.record("list", json!({"sessionID": session_id}));
+            let session_id = session_id.map(str::to_string);
+            Box::pin(async move {
+                if session_id.as_deref() == Some("ses-1") {
+                    Ok(json!([fake_form_info()]))
+                } else {
+                    Ok(json!([]))
+                }
+            })
+        }
+
+        fn reply<'a>(&'a self, id: &'a str, answer: Value) -> FormBridgeFuture<'a, Value> {
+            self.record("reply", json!({"id": id, "answer": answer}));
+            let id = id.to_string();
+            let valid = answer.get("name").and_then(Value::as_str) == Some("Ada");
+            Box::pin(async move {
+                if valid {
+                    return Ok(Value::Null);
+                }
+                let key = answer
+                    .as_object()
+                    .and_then(|object| object.keys().next())
+                    .cloned()
+                    .unwrap_or_else(|| "name".to_string());
+                let message = if key == "name" {
+                    "Missing required form field: name".to_string()
+                } else {
+                    format!("Unknown form field: {key}")
+                };
+                Err(FormBridgeError::new("Form.InvalidAnswerError", message).with_id(id))
+            })
+        }
+
+        fn cancel<'a>(
+            &'a self,
+            id: &'a str,
+            message: Option<&'a str>,
+        ) -> FormBridgeFuture<'a, Value> {
+            self.record("cancel", json!({"id": id, "message": message}));
+            Box::pin(async move { Ok(Value::Null) })
+        }
+    }
+
+    async fn wait_for_bridge_call(bridge: &FakeFormBridge, method: &str) {
+        for _ in 0..400 {
+            if bridge.calls().iter().any(|(name, _)| name == method) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("fake form bridge did not receive {method}");
+    }
+
+    #[tokio::test]
+    async fn form_bridge_plugin_calls_session_form_methods() {
+        let _guard = FORM_BRIDGE_TEST_LOCK.lock().await;
+        let _reset = FormBridgeReset;
+        let bridge = FakeFormBridge::new();
+        set_form_bridge(Some(bridge.clone()));
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("p.js");
+        std::fs::write(
+            &entry,
+            r#"
+export default {
+  id: "acme.forms-flow",
+  async setup(ctx) {
+    await ctx.tool.transform((editor) => {
+      editor.add({
+        name: "form_ops",
+        description: "Form ops",
+        input: { type: "object" },
+        execute: async () => {
+          const fields = [{ key: "name", type: "string", required: true }];
+          const created = await ctx.session.form.create({
+            sessionID: "ses-1",
+            title: "Deploy",
+            metadata: { source: "plugin" },
+            fields,
+          });
+          const listed = await ctx.session.form.list({ sessionID: "ses-1" });
+          const detail = await ctx.session.form.get({ sessionID: "ses-1", formID: created.id });
+          const foreign = await ctx.session.form.get({ sessionID: "other", formID: created.id }).then(
+            (value) => ({ ok: true, value }),
+            (error) => ({ ok: false, tag: error._tag, id: error.id, message: error.message }),
+          );
+          const missing = await ctx.session.form.get({ sessionID: "ses-1", formID: "frm_missing" }).then(
+            (value) => ({ ok: true, value }),
+            (error) => ({ ok: false, tag: error._tag, id: error.id, message: error.message }),
+          );
+          const invalid = await ctx.session.form.reply({
+            sessionID: "ses-1",
+            formID: created.id,
+            answer: { nope: "x" },
+          }).then(
+            () => ({ ok: true }),
+            (error) => ({ ok: false, tag: error._tag, id: error.id, message: error.message }),
+          );
+          const replied = await ctx.session.form.reply({
+            sessionID: "ses-1",
+            formID: created.id,
+            answer: { name: "Ada" },
+          });
+          const cancelled = await ctx.session.form.cancel({
+            sessionID: "ses-1",
+            formID: created.id,
+            message: "Not needed",
+          });
+          let sessionFallback = null;
+          try { ctx.session.list(); } catch (error) { sessionFallback = error.message; }
+          return {
+            content: JSON.stringify({
+              created,
+              listed,
+              detail,
+              foreign,
+              missing,
+              invalid,
+              repliedUndefined: replied === undefined,
+              cancelledUndefined: cancelled === undefined,
+              sessionFallback,
+              topLevelFormAbsent: ctx.form === undefined,
+            }),
+          };
+        },
+      });
+    });
+  },
+};
+"#,
+        )
+        .unwrap();
+        let loaded = load_local(&target_for(dir.path(), entry)).expect("load form plugin");
+        activate(&loaded);
+        let ctx = stark_tools::ToolContext::new(
+            dir.path().to_path_buf(),
+            "chat-forms",
+            std::sync::Arc::new(stark_tools::QuestionBroker::default()),
+        );
+        let outcome = stark_tools::dispatch("form_ops", &json!({}), &ctx).await;
+        stark_tools::unregister_plugin_tools("acme.forms-flow");
+        assert!(!outcome.is_error, "{outcome:?}");
+        let parsed: Value = serde_json::from_str(&outcome.content).expect("form ops json");
+        assert_eq!(parsed["created"]["id"], "frm_1");
+        assert_eq!(parsed["created"]["sessionID"], "ses-1");
+        assert_eq!(parsed["created"]["metadata"]["source"], "plugin");
+        assert_eq!(parsed["listed"][0]["id"], "frm_1");
+        assert_eq!(parsed["detail"]["state"]["status"], "pending");
+        assert_eq!(parsed["foreign"]["ok"], false);
+        assert_eq!(parsed["foreign"]["tag"], "Form.NotFoundError");
+        assert_eq!(parsed["foreign"]["id"], "frm_1");
+        assert_eq!(parsed["missing"]["ok"], false);
+        assert_eq!(parsed["missing"]["tag"], "Form.NotFoundError");
+        assert_eq!(parsed["missing"]["id"], "frm_missing");
+        assert_eq!(parsed["invalid"]["ok"], false);
+        assert_eq!(parsed["invalid"]["tag"], "Form.InvalidAnswerError");
+        assert_eq!(parsed["invalid"]["id"], "frm_1");
+        assert!(
+            parsed["invalid"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Unknown form field: nope"),
+            "{parsed}"
+        );
+        assert_eq!(parsed["repliedUndefined"], true);
+        assert_eq!(parsed["cancelledUndefined"], true);
+        assert_eq!(
+            parsed["sessionFallback"],
+            "ctx.session.list is not available in the Stark JS host yet"
+        );
+        assert_eq!(parsed["topLevelFormAbsent"], true);
+
+        let create_call = bridge.call("create").expect("create call");
+        assert_eq!(create_call["sessionID"], "ses-1");
+        assert_eq!(create_call["title"], "Deploy");
+        assert_eq!(create_call["metadata"]["source"], "plugin");
+        assert_eq!(create_call["fields"][0]["key"], "name");
+        assert!(create_call.get("id").is_none(), "{create_call}");
+        let list_call = bridge.call("list").expect("list call");
+        assert_eq!(list_call["sessionID"], "ses-1");
+        let reply_calls = bridge.calls_of("reply");
+        assert!(
+            reply_calls
+                .iter()
+                .any(|call| call["answer"]["name"] == "Ada"),
+            "{reply_calls:?}"
+        );
+        assert!(
+            reply_calls.iter().any(|call| call["answer"]["nope"] == "x"),
+            "{reply_calls:?}"
+        );
+        let cancel_call = bridge.call("cancel").expect("cancel call");
+        assert_eq!(cancel_call["id"], "frm_1");
+        assert_eq!(cancel_call["message"], "Not needed");
+        assert!(bridge.calls_of("get").len() >= 2);
+    }
+
+    #[tokio::test]
+    async fn form_ask_resolves_from_pending_promise_pump() {
+        let _guard = FORM_BRIDGE_TEST_LOCK.lock().await;
+        let _reset = FormBridgeReset;
+        let bridge = FakeFormBridge::new();
+        set_form_bridge(Some(bridge.clone()));
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("p.js");
+        std::fs::write(
+            &entry,
+            r#"
+export default {
+  id: "acme.forms-ask",
+  async setup(ctx) {
+    await ctx.tool.transform((editor) => {
+      editor.add({
+        name: "ask_form",
+        description: "Ask form",
+        input: { type: "object" },
+        execute: async () => {
+          try {
+            const state = await ctx.session.form.ask({
+              id: "frm_ask",
+              sessionID: "ses-1",
+              title: "Who?",
+              fields: [{ key: "name", type: "string", required: true }],
+            });
+            return { content: JSON.stringify({ ok: true, state }) };
+          } catch (error) {
+            return {
+              content: JSON.stringify({
+                ok: false,
+                tag: error._tag,
+                id: error.id,
+                field: error.field,
+                message: error.message,
+              }),
+            };
+          }
+        },
+      });
+    });
+  },
+};
+"#,
+        )
+        .unwrap();
+        let loaded = load_local(&target_for(dir.path(), entry)).expect("load ask plugin");
+        activate(&loaded);
+        let ctx = stark_tools::ToolContext::new(
+            dir.path().to_path_buf(),
+            "chat-forms-ask",
+            std::sync::Arc::new(stark_tools::QuestionBroker::default()),
+        );
+        let resolver_bridge = bridge.clone();
+        let resolver = tokio::spawn(async move {
+            wait_for_bridge_call(&resolver_bridge, "ask").await;
+            resolver_bridge.resolve_ask(Ok(json!({
+                "status": "answered",
+                "answer": {"name": "Ada"},
+            })));
+        });
+        let outcome = stark_tools::dispatch("ask_form", &json!({}), &ctx).await;
+        resolver.await.unwrap();
+        stark_tools::unregister_plugin_tools("acme.forms-ask");
+        assert!(!outcome.is_error, "{outcome:?}");
+        let parsed: Value = serde_json::from_str(&outcome.content).unwrap();
+        assert_eq!(parsed["ok"], true, "{parsed}");
+        assert_eq!(parsed["state"]["status"], "answered");
+        assert_eq!(parsed["state"]["answer"]["name"], "Ada");
+        let ask_call = bridge.call("ask").expect("ask call");
+        assert_eq!(ask_call["id"], "frm_ask");
+        assert_eq!(ask_call["sessionID"], "ses-1");
+        assert_eq!(ask_call["title"], "Who?");
+        assert_eq!(ask_call["fields"][0]["key"], "name");
+    }
+
+    #[tokio::test]
+    async fn form_ask_rejects_with_bridge_error() {
+        let _guard = FORM_BRIDGE_TEST_LOCK.lock().await;
+        let _reset = FormBridgeReset;
+        let bridge = FakeFormBridge::new();
+        set_form_bridge(Some(bridge.clone()));
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("p.js");
+        std::fs::write(
+            &entry,
+            r#"
+export default {
+  id: "acme.forms-ask-reject",
+  async setup(ctx) {
+    await ctx.tool.transform((editor) => {
+      editor.add({
+        name: "ask_form_reject",
+        description: "Ask form",
+        input: { type: "object" },
+        execute: async () => {
+          try {
+            const state = await ctx.session.form.ask({
+              sessionID: "ses-1",
+              title: "Bad",
+              fields: [],
+            });
+            return { content: JSON.stringify({ ok: true, state }) };
+          } catch (error) {
+            return {
+              content: JSON.stringify({
+                ok: false,
+                tag: error._tag,
+                field: error.field,
+                message: error.message,
+              }),
+            };
+          }
+        },
+      });
+    });
+  },
+};
+"#,
+        )
+        .unwrap();
+        let loaded = load_local(&target_for(dir.path(), entry)).expect("load reject plugin");
+        activate(&loaded);
+        let ctx = stark_tools::ToolContext::new(
+            dir.path().to_path_buf(),
+            "chat-forms-ask-reject",
+            std::sync::Arc::new(stark_tools::QuestionBroker::default()),
+        );
+        let resolver_bridge = bridge.clone();
+        let resolver = tokio::spawn(async move {
+            wait_for_bridge_call(&resolver_bridge, "ask").await;
+            resolver_bridge.resolve_ask(Err(FormBridgeError::new(
+                "Form.InvalidFormError",
+                "Form must have at least one field",
+            )
+            .with_field("fields")));
+        });
+        let outcome = stark_tools::dispatch("ask_form_reject", &json!({}), &ctx).await;
+        resolver.await.unwrap();
+        stark_tools::unregister_plugin_tools("acme.forms-ask-reject");
+        assert!(!outcome.is_error, "{outcome:?}");
+        let parsed: Value = serde_json::from_str(&outcome.content).unwrap();
+        assert_eq!(parsed["ok"], false, "{parsed}");
+        assert_eq!(parsed["tag"], "Form.InvalidFormError");
+        assert_eq!(parsed["field"], "fields");
+        assert_eq!(parsed["message"], "Form must have at least one field");
+    }
+
+    #[tokio::test]
+    async fn form_ask_cancels_on_plugin_cleanup() {
+        let _guard = FORM_BRIDGE_TEST_LOCK.lock().await;
+        let _reset = FormBridgeReset;
+        let bridge = FakeFormBridge::new();
+        set_form_bridge(Some(bridge.clone()));
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("p.js");
+        std::fs::write(
+            &entry,
+            r#"
+export default {
+  id: "acme.forms-ask-cancel",
+  async setup(ctx) {
+    await ctx.tool.transform((editor) => {
+      editor.add({
+        name: "ask_form_cancel",
+        description: "Ask form",
+        input: { type: "object" },
+        execute: async () => {
+          try {
+            const state = await ctx.session.form.ask({
+              sessionID: "ses-1",
+              title: "Cancelled",
+              fields: [{ key: "name", type: "string", required: true }],
+            });
+            return { content: JSON.stringify({ ok: true, state }) };
+          } catch (error) {
+            return {
+              content: JSON.stringify({
+                ok: false,
+                tag: error._tag,
+                message: error.message,
+              }),
+            };
+          }
+        },
+      });
+    });
+  },
+};
+"#,
+        )
+        .unwrap();
+        let loaded = load_local(&target_for(dir.path(), entry)).expect("load cancel plugin");
+        activate(&loaded);
+        let ctx = stark_tools::ToolContext::new(
+            dir.path().to_path_buf(),
+            "chat-forms-ask-cancel",
+            std::sync::Arc::new(stark_tools::QuestionBroker::default()),
+        );
+        let cleanup_instance = loaded.instance.clone();
+        let cleanup_bridge = bridge.clone();
+        let resolver = tokio::spawn(async move {
+            wait_for_bridge_call(&cleanup_bridge, "ask").await;
+            cleanup_instance.run_cleanup();
+        });
+        let outcome = stark_tools::dispatch("ask_form_cancel", &json!({}), &ctx).await;
+        resolver.await.unwrap();
+        stark_tools::unregister_plugin_tools("acme.forms-ask-cancel");
+        assert!(!outcome.is_error, "{outcome:?}");
+        let parsed: Value = serde_json::from_str(&outcome.content).unwrap();
+        assert_eq!(parsed["ok"], false, "{parsed}");
+        assert_eq!(parsed["tag"], "Form.InterruptedError");
+        assert_eq!(parsed["message"], "Form ask interrupted");
     }
 }

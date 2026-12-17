@@ -17,4 +17,5 @@ rquickjs-core = { version = "0.14", features = ["loader"] }
 serde_json.workspace = true
 stark-tools = { path = "../stark-tools" }
 tokio.workspace = true
+tokio-util.workspace = true
 tracing.workspace = true

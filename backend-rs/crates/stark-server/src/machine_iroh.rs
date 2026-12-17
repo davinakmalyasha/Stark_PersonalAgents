@@ -199,6 +199,14 @@ async fn listen(
         endpoint.close().await;
         return Err("Iroh endpoint id does not match the home key".to_string());
     }
+    // Upstream `machines.configureRelays`: custom mode only when
+    // production relays were given as a non-empty list.
+    let custom = !offline && matches!(setting, MachineRelays::Custom(urls) if !urls.is_empty());
+    stark_core::machine_policy::configure_relays(if custom {
+        stark_core::machine_policy::RelayMode::Custom
+    } else {
+        stark_core::machine_policy::RelayMode::Public
+    });
     let relays = match setting {
         MachineRelays::Custom(urls) if !urls.is_empty() => Some(urls.clone()),
         _ => None,

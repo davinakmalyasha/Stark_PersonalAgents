@@ -13,7 +13,8 @@
 //!   legacy path falls back to the broker question surface (no
 //!   persisted permission rules).
 
-use std::path::PathBuf;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
@@ -21,6 +22,7 @@ use stark_store::ChatStore;
 use stark_tools::{ToolContext, ToolOutcome};
 
 use crate::RunContext;
+use crate::machine_policy::TransferPolicy;
 
 /// Upstream namespace description, verbatim (plugin/machine.ts).
 pub const MACHINE_NAMESPACE_DESCRIPTION: &str = "The other computers this server can work on. See which machines exist and which are connected, to pick one or to run the same thing on several. Use a machine by naming it in a path, such as `gpu:~/project`, for the file tools or as the shell tool's workdir. Copy or move a file between two machines, or between a machine and this server (an unprefixed path, or `local:...`), or map a port on one to a port on another. Two machines connect to each other directly for a transfer; a transfer with this server streams through the server.";
@@ -396,8 +398,412 @@ fn endpoint_parent(endpoint: &Endpoint) -> Endpoint {
     }
 }
 
-/// Upstream `relayCopy`: stream through this server via a sibling
-/// temp file, atomically moved into place; temp removed on failure.
+const LOCAL_STREAM_CHUNK: usize = 64 * 1024;
+const FIRST_READ_AHEAD: usize = 256 * 1024;
+const READ_AHEAD_IN_FLIGHT: usize = 3 * 1024 * 1024;
+const READ_AHEAD_CONCURRENCY: usize = 3;
+const REMOTE_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
+fn endpoint_machine_name(endpoint: &Endpoint) -> Option<&str> {
+    match endpoint {
+        Endpoint::Machine { name, .. } => Some(name),
+        Endpoint::Local(_) => None,
+    }
+}
+
+/// Upstream `environment.files.stream` / `writeStream` availability:
+/// the local driver always has both; the machine driver exposes them
+/// only while its live link runs mux-v1 (`link()?.mux`).
+fn endpoint_has_stream(endpoint: &Endpoint) -> bool {
+    match endpoint {
+        Endpoint::Local(_) => true,
+        Endpoint::Machine { name, .. } => {
+            crate::machine_link::live_connection(name).is_some_and(|c| c.mux.is_some())
+        }
+    }
+}
+
+struct LocalChunks {
+    file: tokio::fs::File,
+    done: bool,
+}
+
+impl LocalChunks {
+    async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, String> {
+        use tokio::io::AsyncReadExt as _;
+        if self.done {
+            return Ok(None);
+        }
+        let mut buffer = vec![0u8; LOCAL_STREAM_CHUNK];
+        let mut filled = 0;
+        while filled < buffer.len() {
+            let read = self
+                .file
+                .read(&mut buffer[filled..])
+                .await
+                .map_err(|error| error.to_string())?;
+            if read == 0 {
+                break;
+            }
+            filled += read;
+        }
+        if filled == 0 {
+            self.done = true;
+            return Ok(None);
+        }
+        buffer.truncate(filled);
+        if filled < LOCAL_STREAM_CHUNK {
+            self.done = true;
+        }
+        Ok(Some(buffer))
+    }
+}
+
+struct PaginatedChunks {
+    source: Endpoint,
+    policy: TransferPolicy,
+    offset: u64,
+    done: bool,
+}
+
+impl PaginatedChunks {
+    async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, String> {
+        if self.done {
+            return Ok(None);
+        }
+        let length = self.policy.chunk_bytes();
+        if length == 0 {
+            self.done = true;
+            return Ok(None);
+        }
+        let bytes = self
+            .policy
+            .gate_read(endpoint_read_range(&self.source, self.offset, length))
+            .await?;
+        if bytes.is_empty() {
+            self.done = true;
+            return Ok(None);
+        }
+        let short = bytes.len() < length;
+        self.offset = self.offset.saturating_add(bytes.len() as u64);
+        if short {
+            self.done = true;
+        }
+        Ok(Some(bytes))
+    }
+}
+
+type ReadAheadHandle = tokio::task::JoinHandle<Result<(usize, Vec<u8>), String>>;
+
+struct ReadAheadChunks {
+    source: Endpoint,
+    policy: TransferPolicy,
+    largest: usize,
+    first_pending: bool,
+    offset: u64,
+    size: usize,
+    outstanding: VecDeque<ReadAheadHandle>,
+    done: bool,
+}
+
+impl ReadAheadChunks {
+    fn new(source: Endpoint, policy: TransferPolicy) -> Self {
+        let mut largest = REMOTE_CHUNK_BYTES;
+        while largest > 1 && largest * READ_AHEAD_CONCURRENCY > READ_AHEAD_IN_FLIGHT {
+            largest /= 2;
+        }
+        Self {
+            source,
+            policy,
+            largest,
+            first_pending: true,
+            offset: 0,
+            size: 0,
+            outstanding: VecDeque::new(),
+            done: false,
+        }
+    }
+
+    fn cap(&self) -> usize {
+        self.largest.min(self.policy.chunk_bytes())
+    }
+
+    fn spawn_read(&mut self, offset: u64, length: usize) {
+        let source = self.source.clone();
+        let policy = self.policy.clone();
+        self.outstanding.push_back(tokio::spawn(async move {
+            let bytes = policy
+                .gate_read(endpoint_read_range(&source, offset, length))
+                .await?;
+            Ok::<_, String>((length, bytes))
+        }));
+    }
+
+    fn abort_outstanding(&mut self) {
+        for handle in self.outstanding.drain(..) {
+            handle.abort();
+        }
+    }
+
+    async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, String> {
+        if self.done {
+            return Ok(None);
+        }
+        if self.first_pending {
+            self.first_pending = false;
+            let first = FIRST_READ_AHEAD.min(self.cap());
+            if first == 0 {
+                self.done = true;
+                return Ok(None);
+            }
+            let bytes = self
+                .policy
+                .gate_read(endpoint_read_range(&self.source, 0, first))
+                .await?;
+            let short = bytes.len() < first;
+            self.offset = first as u64;
+            self.size = (FIRST_READ_AHEAD * 2).min(self.largest);
+            if bytes.is_empty() {
+                self.done = true;
+                return Ok(None);
+            }
+            if short {
+                self.done = true;
+            }
+            return Ok(Some(bytes));
+        }
+        while !self.done && self.outstanding.len() < READ_AHEAD_CONCURRENCY {
+            let length = self.size.min(self.cap());
+            if length == 0 {
+                self.done = true;
+                break;
+            }
+            let offset = self.offset;
+            self.offset = self.offset.saturating_add(length as u64);
+            self.spawn_read(offset, length);
+            self.size = self.size.saturating_mul(2).min(self.largest);
+        }
+        let Some(handle) = self.outstanding.pop_front() else {
+            return Ok(None);
+        };
+        let (requested, bytes) = handle
+            .await
+            .map_err(|error| format!("read task failed: {error}"))??;
+        if bytes.is_empty() {
+            self.done = true;
+            self.abort_outstanding();
+            return Ok(None);
+        }
+        if bytes.len() < requested {
+            self.done = true;
+            self.abort_outstanding();
+        }
+        Ok(Some(bytes))
+    }
+}
+
+impl Drop for ReadAheadChunks {
+    fn drop(&mut self) {
+        self.abort_outstanding();
+    }
+}
+
+enum SourceChunks {
+    Empty,
+    Local(LocalChunks),
+    Mux {
+        stream: crate::machine_driver::FileReadStream,
+        done: bool,
+    },
+    Paginated(PaginatedChunks),
+    ReadAhead(ReadAheadChunks),
+}
+
+impl SourceChunks {
+    async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, String> {
+        match self {
+            SourceChunks::Empty => Ok(None),
+            SourceChunks::Local(local) => local.next_chunk().await,
+            SourceChunks::Mux { stream, done } => {
+                if *done {
+                    return Ok(None);
+                }
+                loop {
+                    match stream.next_chunk().await {
+                        Some(Ok(chunk)) if chunk.is_empty() => continue,
+                        Some(Ok(chunk)) => return Ok(Some(chunk)),
+                        Some(Err(error)) => {
+                            *done = true;
+                            return Err(error.message);
+                        }
+                        None => {
+                            *done = true;
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
+            SourceChunks::Paginated(paginated) => paginated.next_chunk().await,
+            SourceChunks::ReadAhead(read_ahead) => read_ahead.next_chunk().await,
+        }
+    }
+}
+
+fn lost_connection_message(name: &str) -> String {
+    format!("Lost connection to {name}. The command may or may not have started.")
+}
+
+async fn open_source_chunks(
+    source: &Endpoint,
+    source_stream: bool,
+    policy: &TransferPolicy,
+) -> Result<SourceChunks, String> {
+    if source_stream {
+        return match source {
+            Endpoint::Local(path) => {
+                let file = tokio::fs::File::open(path)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                Ok(SourceChunks::Local(LocalChunks { file, done: false }))
+            }
+            Endpoint::Machine { name, inner } => {
+                let Some(connection) = crate::machine_link::live_connection(name) else {
+                    return Err(lost_connection_message(name));
+                };
+                match crate::machine_driver::read_file_stream(&connection, inner, None, None)
+                    .await
+                    .map_err(|error| error.message)?
+                {
+                    Some(stream) => Ok(SourceChunks::Mux {
+                        stream,
+                        done: false,
+                    }),
+                    None => Ok(SourceChunks::Empty),
+                }
+            }
+        };
+    }
+    let non_relayed_remote = matches!(source, Endpoint::Machine { .. }) && !policy.relayed();
+    if non_relayed_remote {
+        Ok(SourceChunks::ReadAhead(ReadAheadChunks::new(
+            source.clone(),
+            policy.clone(),
+        )))
+    } else {
+        Ok(SourceChunks::Paginated(PaginatedChunks {
+            source: source.clone(),
+            policy: policy.clone(),
+            offset: 0,
+            done: false,
+        }))
+    }
+}
+
+/// Removes the staged local temporary unless it was moved into place.
+struct LocalTempCleanup {
+    path: PathBuf,
+    moved: bool,
+}
+
+impl Drop for LocalTempCleanup {
+    fn drop(&mut self) {
+        if !self.moved {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Upstream local driver `writeStream`: stage chunks in a private
+/// sibling temporary (0600 when replacing an existing file, 0666 for a
+/// new file), preserve an existing file's permission bits on Unix,
+/// ignore empty chunks, then rename into place.
+async fn write_local_stream(target: &Path, chunks: &mut SourceChunks) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt as _;
+    let parent = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let temporary = parent.join(format!(".opencode-copy-{}.tmp", uuid::Uuid::new_v4()));
+    let existing_before = tokio::fs::symlink_metadata(target).await.ok();
+    let replacing_file = existing_before.as_ref().is_some_and(|meta| meta.is_file());
+    #[cfg(not(unix))]
+    let _ = replacing_file;
+    let mut cleanup = LocalTempCleanup {
+        path: temporary.clone(),
+        moved: false,
+    };
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(if replacing_file { 0o600 } else { 0o666 });
+    }
+    let std_file = options
+        .open(&temporary)
+        .map_err(|error| error.to_string())?;
+    let mut file = tokio::fs::File::from_std(std_file);
+    while let Some(chunk) = chunks.next_chunk().await? {
+        if chunk.is_empty() {
+            continue;
+        }
+        file.write_all(&chunk)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Some(meta) = tokio::fs::symlink_metadata(target)
+            .await
+            .ok()
+            .filter(|meta| meta.is_file())
+        {
+            file.set_permissions(std::fs::Permissions::from_mode(
+                meta.permissions().mode() & 0o777,
+            ))
+            .await
+            .map_err(|error| error.to_string())?;
+        }
+    }
+    let std_file = file.into_std().await;
+    drop(std_file);
+    tokio::fs::rename(&temporary, target)
+        .await
+        .map_err(|error| error.to_string())?;
+    cleanup.moved = true;
+    Ok(())
+}
+
+/// Upstream `muxWriteStream`: stream chunks over one `bulk-write`
+/// channel while the worker's outcome is read concurrently.
+async fn write_machine_stream(
+    name: &str,
+    inner: &str,
+    chunks: &mut SourceChunks,
+) -> Result<(), String> {
+    let Some(connection) = crate::machine_link::live_connection(name) else {
+        return Err(lost_connection_message(name));
+    };
+    let mut writer = crate::machine_driver::open_file_write_stream(&connection, inner, "write")
+        .await
+        .map_err(|error| error.message)?;
+    while let Some(chunk) = chunks.next_chunk().await? {
+        if chunk.is_empty() {
+            continue;
+        }
+        writer
+            .send_chunk(&chunk)
+            .await
+            .map_err(|error| error.message)?;
+    }
+    writer.finish().await.map_err(|error| error.message)?;
+    Ok(())
+}
+
+/// Upstream `relayCopy`: stream through this server in policy-sized
+/// chunks, using each side's native stream when available and a sibling
+/// temporary + atomic move otherwise; temp removed on failure.
 #[allow(clippy::result_large_err)]
 async fn relay_copy(
     source: &Endpoint,
@@ -435,39 +841,82 @@ async fn relay_copy(
             target.resource()
         )));
     }
-    let temporary = sibling_temp(target);
-    let mut offset: u64 = 0;
-    let mut created = false;
-    let mut moved = false;
-    let result = async {
-        loop {
-            let chunk = endpoint_read_range(source, offset, 1024 * 1024).await?;
-            if chunk.is_empty() {
-                break;
+
+    let policy = TransferPolicy::new(endpoint_machine_name(source), endpoint_machine_name(target));
+    let target_write_stream = endpoint_has_stream(target);
+    let source_stream = target_write_stream && endpoint_has_stream(source);
+    let result: Result<(), String> = if target_write_stream {
+        // Upstream `gateWrite(writeStream(...))` wrapped by `gateRead`
+        // when the source stream is used: read gate acquired first, then
+        // the write gate, held for the whole streamed transfer.
+        let read_permit = if source_stream {
+            policy.acquire_read().await
+        } else {
+            None
+        };
+        let write_permit = policy.acquire_write().await;
+        let read_gated = read_permit.is_some();
+        let write_gated = write_permit.is_some();
+        let outcome = async {
+            let mut chunks = open_source_chunks(source, source_stream, &policy).await?;
+            match target {
+                Endpoint::Local(path) => write_local_stream(path, &mut chunks).await,
+                Endpoint::Machine { name, inner } => {
+                    write_machine_stream(name, inner, &mut chunks).await
+                }
             }
-            if created {
-                endpoint_append(&temporary, &chunk).await?;
-            } else {
-                endpoint_write(&temporary, &chunk).await?;
+        }
+        .await;
+        drop(read_permit);
+        drop(write_permit);
+        if read_gated || write_gated {
+            tokio::task::yield_now().await;
+        }
+        outcome
+    } else {
+        // No target write stream (non-mux machine): per-chunk gated
+        // write/append into a sibling temporary, then atomic move.
+        let temporary = sibling_temp(target);
+        let mut chunks = open_source_chunks(source, false, &policy)
+            .await
+            .map_err(ToolOutcome::err)?;
+        let mut created = false;
+        let mut moved = false;
+        let outcome = async {
+            while let Some(chunk) = chunks.next_chunk().await? {
+                if chunk.is_empty() {
+                    continue;
+                }
+                if created {
+                    policy
+                        .gate_write(endpoint_append(&temporary, &chunk))
+                        .await?;
+                } else {
+                    policy
+                        .gate_write(endpoint_write(&temporary, &chunk))
+                        .await?;
+                    created = true;
+                }
+            }
+            if !created {
+                endpoint_write(&temporary, &[]).await?;
                 created = true;
             }
-            offset += chunk.len() as u64;
+            endpoint_move(&temporary, target).await?;
+            moved = true;
+            Ok::<(), String>(())
         }
-        if !created {
-            endpoint_write(&temporary, &[]).await?;
-            created = true;
+        .await;
+        if let Err(error) = outcome {
+            if created && !moved {
+                let _ = endpoint_remove(&temporary).await;
+            }
+            Err(error)
+        } else {
+            Ok(())
         }
-        endpoint_move(&temporary, target).await?;
-        moved = true;
-        Ok::<(), String>(())
-    }
-    .await;
-    if let Err(error) = result {
-        if created && !moved {
-            let _ = endpoint_remove(&temporary).await;
-        }
-        return Err(ToolOutcome::err(error));
-    }
+    };
+    result.map_err(ToolOutcome::err)?;
     if is_move {
         endpoint_remove(source).await.map_err(ToolOutcome::err)?;
     }
@@ -1469,5 +1918,651 @@ mod tests {
         assert_eq!(again.content, "{\"removed\":false}");
         drop_peer(gpu);
         drop_peer(pro);
+    }
+
+    type RecordedCalls = Arc<Mutex<Vec<(String, Option<usize>)>>>;
+    type CallHook = Arc<dyn Fn(&str, Option<usize>) + Send + Sync>;
+
+    struct RelayPeer {
+        connection: Arc<MachineConnection>,
+        calls: RecordedCalls,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for RelayPeer {
+        fn drop(&mut self) {
+            unregister_connection(&self.connection.machine, &self.connection.key_b64);
+            crate::machine_driver::on_disconnect(&self.connection.machine);
+            self.task.abort();
+        }
+    }
+
+    fn relay_peer(
+        machine: &str,
+        root: &std::path::Path,
+        describe: Option<crate::machine_link::ConnectionDescribe>,
+        on_call: Option<CallHook>,
+    ) -> RelayPeer {
+        let home = root.to_string_lossy().replace('\\', "/");
+        let hello = json!({
+            "type": "hello", "protocol": 3, "os": "linux", "arch": "x64",
+            "home": home, "instance": "inst-relay-test", "processes": [],
+        });
+        let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let calls_task = calls.clone();
+        let machine_name = machine.to_string();
+        let hello_task = hello.clone();
+        let task = tokio::spawn(async move {
+            while let Some(message) = rx.recv().await {
+                if message.get("type").and_then(Value::as_str) != Some("fs")
+                    || message.get("call").is_none()
+                {
+                    continue;
+                }
+                let call = message
+                    .get("call")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let size = if matches!(call.as_str(), "write" | "append") {
+                    use base64::Engine as _;
+                    message
+                        .get("bytes")
+                        .and_then(Value::as_str)
+                        .and_then(|encoded| {
+                            base64::engine::general_purpose::STANDARD
+                                .decode(encoded)
+                                .ok()
+                        })
+                        .map(|bytes| bytes.len())
+                } else {
+                    message
+                        .pointer("/range/length")
+                        .and_then(Value::as_u64)
+                        .map(|value| value as usize)
+                };
+                calls_task.lock().unwrap().push((call.clone(), size));
+                if let Some(hook) = &on_call {
+                    hook(&call, size);
+                }
+                let reply = crate::machine_driver::execute_fs_call(&hello_task, &message).await;
+                crate::machine_driver::handle_worker_message(&machine_name, &reply);
+            }
+        });
+        let abort = task.abort_handle();
+        let connection = Arc::new(MachineConnection {
+            machine: machine.to_string(),
+            hello,
+            key_b64: "cmVsYXk".to_string(),
+            outbox: tx,
+            abort,
+            mux: None,
+            links: Default::default(),
+            describe,
+        });
+        register_connection(connection.clone());
+        RelayPeer {
+            connection,
+            calls,
+            task,
+        }
+    }
+
+    fn relay_call_sizes(peer: &RelayPeer, calls: &[&str]) -> Vec<(String, Option<usize>)> {
+        peer.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(name, _)| calls.contains(&name.as_str()))
+            .cloned()
+            .collect()
+    }
+
+    fn remote_path(root: &std::path::Path, name: &str) -> String {
+        format!("{}/{}", root.to_string_lossy().replace('\\', "/"), name)
+    }
+
+    fn relayed_describe() -> crate::machine_link::ConnectionDescribe {
+        Arc::new(|| json!({"type": "iroh", "route": {"path": "relayed", "rtt": 180}}))
+    }
+
+    #[tokio::test]
+    async fn relay_copy_machine_to_local_uses_read_ahead_atomic_stage_and_move() {
+        let dir = tempfile::tempdir().unwrap();
+        let worker_root = dir.path().join("worker");
+        std::fs::create_dir_all(&worker_root).unwrap();
+        let local_dir = dir.path().join("local");
+        std::fs::create_dir_all(&local_dir).unwrap();
+        let peer = relay_peer("relay-src-a", &worker_root, None, None);
+        let source = Endpoint::Machine {
+            name: "relay-src-a".to_string(),
+            inner: remote_path(&worker_root, "data.bin"),
+        };
+        let payload: Vec<u8> = (0..(2 * 1024 * 1024 + 100))
+            .map(|index| (index % 251) as u8)
+            .collect();
+        std::fs::write(worker_root.join("data.bin"), &payload).unwrap();
+
+        // Existing destination is replaced atomically, preserving its mode.
+        let target_path = local_dir.join("out.bin");
+        std::fs::write(&target_path, b"old").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&target_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        relay_copy(&source, &Endpoint::Local(target_path.clone()), false)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&target_path).unwrap(), payload);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(&target_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+        let leftover: Vec<String> = std::fs::read_dir(&local_dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| name.starts_with(".opencode-copy-"))
+            .collect();
+        assert!(leftover.is_empty(), "{leftover:?}");
+        let read_lengths: Vec<Option<usize>> = relay_call_sizes(&peer, &["read"])
+            .into_iter()
+            .map(|(_, size)| size)
+            .collect();
+        // First read alone (256 KiB), then three-in-flight rest reads
+        // doubling to 1 MiB; the short read stops further emission.
+        assert_eq!(
+            read_lengths,
+            vec![
+                Some(256 * 1024),
+                Some(512 * 1024),
+                Some(1024 * 1024),
+                Some(1024 * 1024),
+                Some(1024 * 1024),
+                Some(1024 * 1024)
+            ]
+        );
+
+        // Empty files create an empty destination; moves remove the source.
+        std::fs::write(worker_root.join("empty.bin"), b"").unwrap();
+        let empty_source = Endpoint::Machine {
+            name: "relay-src-a".to_string(),
+            inner: remote_path(&worker_root, "empty.bin"),
+        };
+        let empty_target = local_dir.join("empty.bin");
+        relay_copy(&empty_source, &Endpoint::Local(empty_target.clone()), false)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::metadata(&empty_target).unwrap().len(), 0);
+
+        std::fs::write(worker_root.join("moved.bin"), b"move me").unwrap();
+        let moved_source = Endpoint::Machine {
+            name: "relay-src-a".to_string(),
+            inner: remote_path(&worker_root, "moved.bin"),
+        };
+        let moved_target = local_dir.join("moved.bin");
+        relay_copy(&moved_source, &Endpoint::Local(moved_target.clone()), true)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&moved_target).unwrap(), b"move me");
+        assert!(!worker_root.join("moved.bin").exists());
+    }
+
+    #[tokio::test]
+    async fn relay_copy_local_to_relayed_machines_uses_policy_chunks_and_gates() {
+        let _guard = crate::machine_policy::test_lock().lock().await;
+        crate::machine_policy::configure_relays(crate::machine_policy::RelayMode::Public);
+        let dir = tempfile::tempdir().unwrap();
+        let local_root = dir.path().join("local");
+        std::fs::create_dir_all(&local_root).unwrap();
+        let source_payload: Vec<u8> = (0..150_000u32).map(|i| (i % 249) as u8).collect();
+        let source_path = local_root.join("source.bin");
+        std::fs::write(&source_path, &source_payload).unwrap();
+
+        // Public relayed target: paginated 64 KiB chunks through the
+        // non-mux write/append temporary path.
+        let worker_root = dir.path().join("worker-b");
+        std::fs::create_dir_all(&worker_root).unwrap();
+        let peer = relay_peer("relay-dst-b", &worker_root, Some(relayed_describe()), None);
+        let target = Endpoint::Machine {
+            name: "relay-dst-b".to_string(),
+            inner: remote_path(&worker_root, "out.bin"),
+        };
+        relay_copy(&Endpoint::Local(source_path.clone()), &target, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(worker_root.join("out.bin")).unwrap(),
+            source_payload
+        );
+        assert_eq!(
+            relay_call_sizes(&peer, &["write", "append"]),
+            vec![
+                ("write".to_string(), Some(64 * 1024)),
+                ("append".to_string(), Some(64 * 1024)),
+                ("append".to_string(), Some(150_000 - 128 * 1024)),
+            ]
+        );
+
+        // Custom relays switch existing policy handles to 256 KiB chunks.
+        crate::machine_policy::configure_relays(crate::machine_policy::RelayMode::Custom);
+        let worker_c = dir.path().join("worker-c");
+        std::fs::create_dir_all(&worker_c).unwrap();
+        let peer_c = relay_peer("relay-dst-c", &worker_c, Some(relayed_describe()), None);
+        let custom_payload: Vec<u8> = (0..300_000u32).map(|i| (i % 241) as u8).collect();
+        let custom_source = local_root.join("custom.bin");
+        std::fs::write(&custom_source, &custom_payload).unwrap();
+        let target_c = Endpoint::Machine {
+            name: "relay-dst-c".to_string(),
+            inner: remote_path(&worker_c, "out.bin"),
+        };
+        relay_copy(&Endpoint::Local(custom_source), &target_c, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(worker_c.join("out.bin")).unwrap(),
+            custom_payload
+        );
+        assert_eq!(
+            relay_call_sizes(&peer_c, &["write", "append"]),
+            vec![
+                ("write".to_string(), Some(256 * 1024)),
+                ("append".to_string(), Some(300_000 - 256 * 1024)),
+            ]
+        );
+
+        // Mid-copy failover from relayed to direct widens the next chunk.
+        crate::machine_policy::configure_relays(crate::machine_policy::RelayMode::Public);
+        let worker_d = dir.path().join("worker-d");
+        std::fs::create_dir_all(&worker_d).unwrap();
+        let relayed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let relayed_flag = relayed.clone();
+        let describe: crate::machine_link::ConnectionDescribe = Arc::new(move || {
+            if relayed_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                json!({"type": "iroh", "route": {"path": "relayed", "rtt": 180}})
+            } else {
+                json!({"type": "iroh", "route": {"path": "direct", "rtt": 12}})
+            }
+        });
+        let failover_flag = relayed.clone();
+        let peer_d = relay_peer(
+            "relay-dst-d",
+            &worker_d,
+            Some(describe),
+            Some(Arc::new(move |call, _| {
+                if call == "write" {
+                    failover_flag.store(false, std::sync::atomic::Ordering::SeqCst);
+                }
+            })),
+        );
+        let failover_payload: Vec<u8> = (0..200_000u32).map(|i| (i % 233) as u8).collect();
+        let failover_source = local_root.join("failover.bin");
+        std::fs::write(&failover_source, &failover_payload).unwrap();
+        let target_d = Endpoint::Machine {
+            name: "relay-dst-d".to_string(),
+            inner: remote_path(&worker_d, "out.bin"),
+        };
+        relay_copy(&Endpoint::Local(failover_source), &target_d, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(worker_d.join("out.bin")).unwrap(),
+            failover_payload
+        );
+        assert_eq!(
+            relay_call_sizes(&peer_d, &["write", "append"]),
+            vec![
+                ("write".to_string(), Some(64 * 1024)),
+                ("append".to_string(), Some(200_000 - 64 * 1024)),
+            ]
+        );
+
+        // Home-global relayed write gate serializes a second copy.
+        let worker_e = dir.path().join("worker-e");
+        std::fs::create_dir_all(&worker_e).unwrap();
+        let peer_e = relay_peer("relay-dst-e", &worker_e, Some(relayed_describe()), None);
+        let gate_policy = TransferPolicy::new(None, Some("relay-dst-e"));
+        let permit = gate_policy
+            .acquire_write()
+            .await
+            .expect("relayed write permit");
+        let target_e = Endpoint::Machine {
+            name: "relay-dst-e".to_string(),
+            inner: remote_path(&worker_e, "gated.bin"),
+        };
+        let gated_source = local_root.join("gated.bin");
+        let gated_payload: Vec<u8> = (0..100_000u32).map(|i| (i % 227) as u8).collect();
+        std::fs::write(&gated_source, &gated_payload).unwrap();
+        let copy_task = {
+            let source_endpoint = Endpoint::Local(gated_source);
+            tokio::spawn(async move { relay_copy(&source_endpoint, &target_e, false).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert!(
+            relay_call_sizes(&peer_e, &["write", "append"]).is_empty(),
+            "copy must wait for the relayed write permit"
+        );
+        drop(permit);
+        copy_task.await.unwrap().unwrap();
+        assert_eq!(
+            std::fs::read(worker_e.join("gated.bin")).unwrap(),
+            gated_payload
+        );
+        assert!(!relay_call_sizes(&peer_e, &["write", "append"]).is_empty());
+        crate::machine_policy::configure_relays(crate::machine_policy::RelayMode::Public);
+    }
+
+    fn mux_relay_ciphers() -> (crate::machine_link::Rekeying, crate::machine_link::Rekeying) {
+        use crate::machine_link::REKEY_INTERVAL;
+        use crate::machine_noise::{Handshake, key_pair};
+        let mut initiator = Handshake::new(
+            true,
+            b"opencode-link-v1",
+            key_pair(&[7u8; 32]).unwrap(),
+            Some(key_pair(&[11u8; 32]).unwrap()),
+        )
+        .unwrap();
+        let mut responder = Handshake::new(
+            false,
+            b"opencode-link-v1",
+            key_pair(&[9u8; 32]).unwrap(),
+            Some(key_pair(&[13u8; 32]).unwrap()),
+        )
+        .unwrap();
+        let m1 = initiator.write(&[]).unwrap();
+        responder.read(&m1).unwrap();
+        let m2 = responder.write(&[]).unwrap();
+        initiator.read(&m2).unwrap();
+        let m3 = initiator.write(&[]).unwrap();
+        responder.read(&m3).unwrap();
+        (
+            crate::machine_link::Rekeying::new(initiator.split().unwrap(), REKEY_INTERVAL),
+            crate::machine_link::Rekeying::new(responder.split().unwrap(), REKEY_INTERVAL),
+        )
+    }
+
+    struct MuxRelayPeer {
+        connection: Arc<MachineConnection>,
+        dir: tempfile::TempDir,
+        calls: Arc<Mutex<Vec<String>>>,
+        write_chunks: Arc<Mutex<Vec<usize>>>,
+        tasks: Vec<tokio::task::AbortHandle>,
+    }
+
+    impl MuxRelayPeer {
+        fn remote(&self, name: &str) -> Endpoint {
+            Endpoint::Machine {
+                name: self.connection.machine.clone(),
+                inner: remote_path(self.dir.path(), name),
+            }
+        }
+    }
+
+    impl Drop for MuxRelayPeer {
+        fn drop(&mut self) {
+            for task in &self.tasks {
+                task.abort();
+            }
+            unregister_connection(&self.connection.machine, &self.connection.key_b64);
+            crate::machine_driver::on_disconnect(&self.connection.machine);
+        }
+    }
+
+    async fn mux_relay_peer(
+        machine: &str,
+        describe: Option<crate::machine_link::ConnectionDescribe>,
+    ) -> MuxRelayPeer {
+        use crate::machine_mux as mux;
+        let dir = tempfile::tempdir().unwrap();
+        let home_dir = dir.path().to_string_lossy().replace('\\', "/");
+        let hello = json!({
+            "type": "hello", "protocol": 4, "os": "linux", "arch": "x64",
+            "home": home_dir, "instance": "inst-relay-mux", "processes": [],
+        });
+        let (home_ciphers, worker_ciphers) = mux_relay_ciphers();
+        let (home_tx, worker_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4096);
+        let (worker_tx, home_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4096);
+        let write_chunks = Arc::new(Mutex::new(Vec::new()));
+        let recorded_chunks = write_chunks.clone();
+        let hello_worker = hello.clone();
+        let on_open: mux::OnOpenFn = Arc::new(move |incoming: mux::IncomingChannel| {
+            let recorded_chunks = recorded_chunks.clone();
+            let hello = hello_worker.clone();
+            Box::pin(async move {
+                if let mux::OpenPayload::BulkWrite { path, .. } = &incoming.open {
+                    let path = path.clone();
+                    let Some(channel) = incoming.accept(256 * 1024, None).await else {
+                        return;
+                    };
+                    let mut body = Vec::new();
+                    loop {
+                        match channel.recv().await {
+                            Some(Ok(chunk)) => {
+                                if !chunk.is_empty() {
+                                    recorded_chunks.lock().unwrap().push(chunk.len());
+                                }
+                                body.extend_from_slice(&chunk);
+                            }
+                            Some(Err(_)) => return,
+                            None => break,
+                        }
+                    }
+                    let outcome = match tokio::fs::write(&path, &body).await {
+                        Ok(()) => mux::BulkWriteOutcome::Ok,
+                        Err(error) => mux::BulkWriteOutcome::Err(
+                            json!({"kind": "failed", "message": error.to_string()}),
+                        ),
+                    };
+                    let text = mux::encode_bulk_write_outcome(&outcome).unwrap_or_else(|_| {
+                        "{\"ok\":false,\"error\":{\"kind\":\"failed\",\"message\":\"write failed\"}}"
+                            .to_string()
+                    });
+                    let _ = channel.send(text.as_bytes(), true).await;
+                    let _ = channel.finish().await;
+                } else {
+                    crate::machine_driver::serve_incoming_channel(&hello, incoming).await;
+                }
+            })
+        });
+        let worker = mux::MuxSession::open_session(
+            worker_tx,
+            Arc::new(tokio::sync::Mutex::new(worker_rx)),
+            Arc::new(tokio::sync::Mutex::new(worker_ciphers)),
+            mux::MuxOptions {
+                on_open: Some(on_open),
+                ..mux::MuxOptions::new(mux::Role::Worker)
+            },
+        )
+        .await;
+        let home = mux::MuxSession::open_session(
+            home_tx,
+            Arc::new(tokio::sync::Mutex::new(home_rx)),
+            Arc::new(tokio::sync::Mutex::new(home_ciphers)),
+            mux::MuxOptions::new(mux::Role::Home),
+        )
+        .await;
+        let (outbox_tx, mut outbox_rx) = mpsc::unbounded_channel::<Value>();
+        let abort = tokio::spawn(async {}).abort_handle();
+        let connection = Arc::new(MachineConnection {
+            machine: machine.to_string(),
+            hello: hello.clone(),
+            key_b64: "bXV4".to_string(),
+            outbox: outbox_tx,
+            abort,
+            mux: Some(home.clone()),
+            links: Default::default(),
+            describe,
+        });
+        register_connection(connection.clone());
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut tasks = Vec::new();
+        let outbox_home = home.clone();
+        tasks.push(
+            tokio::spawn(async move {
+                while let Some(message) = outbox_rx.recv().await {
+                    outbox_home.send(message);
+                }
+            })
+            .abort_handle(),
+        );
+        let home_pump = home.clone();
+        let machine_name = machine.to_string();
+        tasks.push(
+            tokio::spawn(async move {
+                while let Some(message) = home_pump.next_message().await {
+                    crate::machine_driver::handle_worker_message(&machine_name, &message);
+                }
+            })
+            .abort_handle(),
+        );
+        let worker_pump = worker.clone();
+        let hello_for_pump = hello.clone();
+        let calls_pump = calls.clone();
+        tasks.push(
+            tokio::spawn(async move {
+                while let Some(message) = worker_pump.next_message().await {
+                    if message.get("type").and_then(Value::as_str) == Some("fs")
+                        && message.get("call").is_some()
+                    {
+                        calls_pump.lock().unwrap().push(
+                            message
+                                .get("call")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                        );
+                        let reply =
+                            crate::machine_driver::execute_fs_call(&hello_for_pump, &message).await;
+                        worker_pump.send(reply);
+                    }
+                }
+            })
+            .abort_handle(),
+        );
+        MuxRelayPeer {
+            connection,
+            dir,
+            calls,
+            write_chunks,
+            tasks,
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_copy_streams_over_mux_write_and_read_streams() {
+        let _guard = crate::machine_policy::test_lock().lock().await;
+        crate::machine_policy::configure_relays(crate::machine_policy::RelayMode::Public);
+        let dir = tempfile::tempdir().unwrap();
+        let local_root = dir.path().join("local");
+        std::fs::create_dir_all(&local_root).unwrap();
+        let payload: Vec<u8> = (0..150_000u32).map(|i| (i % 239) as u8).collect();
+        let source_path = local_root.join("source.bin");
+        std::fs::write(&source_path, &payload).unwrap();
+
+        // Local source -> mux machine target uses a single bulk-write
+        // stream with the local driver's 64 KiB chunks.
+        let peer = mux_relay_peer("relay-mux-a", None).await;
+        let target = peer.remote("out.bin");
+        relay_copy(&Endpoint::Local(source_path.clone()), &target, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(peer.dir.path().join("out.bin")).unwrap(),
+            payload
+        );
+        // Chunks ride one bulk-write stream; the mux frame layer splits
+        // large pieces at its payload cap, so assert total bytes.
+        assert_eq!(
+            peer.write_chunks.lock().unwrap().iter().sum::<usize>(),
+            payload.len()
+        );
+        assert!(
+            !peer
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|call| call == "write" || call == "append"),
+            "bulk-write stream must not fall back to control writes"
+        );
+
+        // Mux machine source -> local target uses the bulk-read stream.
+        let peer_b = mux_relay_peer("relay-mux-b", None).await;
+        std::fs::write(peer_b.dir.path().join("source.bin"), &payload).unwrap();
+        let target_b = local_root.join("from-mux.bin");
+        relay_copy(
+            &peer_b.remote("source.bin"),
+            &Endpoint::Local(target_b.clone()),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&target_b).unwrap(), payload);
+        assert!(
+            !peer_b
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|call| call == "read"),
+            "bulk-read stream must not fall back to control reads"
+        );
+
+        // Whole-transfer write gate holds before opening the bulk stream.
+        let peer_c = mux_relay_peer("relay-mux-c", Some(relayed_describe())).await;
+        let gate_policy = TransferPolicy::new(None, Some("relay-mux-c"));
+        let permit = gate_policy
+            .acquire_write()
+            .await
+            .expect("relayed write permit");
+        let target_c = peer_c.remote("gated.bin");
+        let copy_task = {
+            let source_endpoint = Endpoint::Local(source_path.clone());
+            tokio::spawn(async move { relay_copy(&source_endpoint, &target_c, false).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert!(
+            peer_c.write_chunks.lock().unwrap().is_empty(),
+            "streamed upload must wait for the relayed write permit"
+        );
+        drop(permit);
+        copy_task.await.unwrap().unwrap();
+        assert_eq!(
+            std::fs::read(peer_c.dir.path().join("gated.bin")).unwrap(),
+            payload
+        );
+
+        // Whole-transfer read gate holds before opening the mux read stream.
+        let peer_d = mux_relay_peer("relay-mux-d", Some(relayed_describe())).await;
+        std::fs::write(peer_d.dir.path().join("source.bin"), &payload).unwrap();
+        let gate_policy = TransferPolicy::new(Some("relay-mux-d"), None);
+        let permit = gate_policy
+            .acquire_read()
+            .await
+            .expect("relayed read permit");
+        let target_d = local_root.join("from-gated-mux.bin");
+        let copy_task = {
+            let source_endpoint = peer_d.remote("source.bin");
+            let target_endpoint = Endpoint::Local(target_d.clone());
+            tokio::spawn(async move { relay_copy(&source_endpoint, &target_endpoint, false).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert!(
+            !target_d.exists(),
+            "streamed download must wait for the relayed read permit"
+        );
+        drop(permit);
+        copy_task.await.unwrap().unwrap();
+        assert_eq!(std::fs::read(&target_d).unwrap(), payload);
     }
 }

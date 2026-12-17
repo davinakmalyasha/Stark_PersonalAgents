@@ -1313,9 +1313,20 @@ fails tracked processes `Restarted`; same instance re-attaches
 from delivered offsets (attach messages are sent by the link
 handler after registration). Tools: `machine_list` (Info list),
 `machine_copy`/`machine_move` (two paired machines copy over the
-peer link; transfers with this server stream through it via sibling
-temp + atomic move; source removed on move; broker approval for
-external endpoints), `machine_forward`/`machine_unforward`
+peer link; transfers with this server stream through it under the live
+transfer policy: direct links 4 MiB chunks, public Iroh relays 64 KiB
+and one home-global read/write permit per direction, custom relays
+256 KiB and four permits, re-evaluated on route failover; sources
+stream natively over mux `bulk-read` or 64 KiB local reads when the
+target has a write stream, else non-relayed remote sources read ahead
+first 256 KiB then doubling to 1 MiB with three reads in flight while
+relayed pagination follows the policy chunk size; target write streams
+are `bulk-write` over mux or local staged `0600`/`0666` sibling temp
+with existing Unix mode preservation and atomic rename, and non-mux
+targets use per-chunk gated write/append into a sibling temp then
+atomic move; empty files create zero-byte targets; temp removed on
+failure; source removed on move; broker approval for external
+endpoints), `machine_forward`/`machine_unforward`
 (`machine_forward` permission action with resource `"from to"`,
 peers exchange `peer-allow`/`peer-forward`, unforward revokes both
 ends), `cd` (session cwd override in plugin_kv `opencode.session`,
@@ -1330,10 +1341,9 @@ to `sh`; policy preparation stays in the tools layer; env =
 session overlay without secrets — the worker injects its own);
 foreground races completion/cancel/timeout exactly like local
 shell, background/timeout detach with `<background-result>`
-notification. Divergences: no link failover/draining, no direct
-worker-to-worker transfers (all relayed), approvals ride the
-broker question instead of permission rules (machine_forward uses
-the canonical asker when attached), `cd` external
+notification. Divergences: no link failover/draining, approvals
+ride the broker question instead of permission rules
+(machine_forward uses the canonical asker when attached), `cd` external
 authorization is not enforced (documented), machine shell env
 does not forward caller `env_extra` beyond the session overlay.
 

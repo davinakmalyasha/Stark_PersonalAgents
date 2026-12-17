@@ -1070,6 +1070,172 @@ pub async fn bulk_write_stream(
     bulk_write_slices(connection, path, mode, &slices).await
 }
 
+/// Incremental `bulk-write` stream (upstream `muxWriteStream` /
+/// `bulkWriteStream`): chunks are sent as they arrive while the worker's
+/// outcome is read concurrently so a mid-write disk error interrupts a
+/// blocked sender. Dropping an unfinished stream resets the channel with
+/// `Cancel, "Write aborted"`.
+pub struct FileWriteStream {
+    channel: Arc<MuxChannel>,
+    path: String,
+    outcome: Option<tokio::task::JoinHandle<Result<(), FileOpError>>>,
+    outcome_result: Option<Result<(), FileOpError>>,
+    armed: bool,
+}
+
+fn outcome_join_result(
+    joined: Result<Result<(), FileOpError>, tokio::task::JoinError>,
+    path: &str,
+) -> Result<(), FileOpError> {
+    match joined {
+        Ok(result) => result,
+        Err(error) => Err(FileOpError::failed(
+            path,
+            format!("write outcome task failed: {error}"),
+            false,
+        )),
+    }
+}
+
+enum WriteSelect {
+    Outcome(Result<Result<(), FileOpError>, tokio::task::JoinError>),
+    Send(Result<(), mux::ChannelError>),
+    Finish(Result<(), mux::ChannelError>),
+}
+
+/// Opens a streaming `bulk-write` channel (`mode` is `"write"` or `"append"`).
+pub async fn open_file_write_stream(
+    connection: &Arc<MachineConnection>,
+    path: &str,
+    mode: &str,
+) -> Result<FileWriteStream, FileOpError> {
+    let Some(session) = connection.mux.as_ref() else {
+        return Err(FileOpError::failed(
+            path,
+            "Link does not support mux bulk",
+            false,
+        ));
+    };
+    let channel = session
+        .open(
+            OpenPayload::BulkWrite {
+                path: path.to_string(),
+                mode: mode.to_string(),
+                initial_credit: 4096,
+            },
+            ChannelClass::Bulk,
+        )
+        .await
+        .map_err(|error| map_channel_write_error(path, &error))?;
+    let outcome_channel = channel.clone();
+    let outcome_path = path.to_string();
+    let outcome =
+        tokio::spawn(async move { read_bulk_write_outcome(&outcome_path, &outcome_channel).await });
+    Ok(FileWriteStream {
+        channel,
+        path: path.to_string(),
+        outcome: Some(outcome),
+        outcome_result: None,
+        armed: true,
+    })
+}
+
+impl FileWriteStream {
+    pub async fn send_chunk(&mut self, chunk: &[u8]) -> Result<(), FileOpError> {
+        let path = self.path.clone();
+        if let Some(Err(error)) = &self.outcome_result {
+            return Err(error.clone());
+        }
+        let channel = self.channel.clone();
+        let mut send = Box::pin(channel.send(chunk, false));
+        if let Some(mut handle) = self.outcome.take() {
+            let selected = tokio::select! {
+                biased;
+                outcome = &mut handle => WriteSelect::Outcome(outcome),
+                result = &mut send => WriteSelect::Send(result),
+            };
+            match selected {
+                WriteSelect::Outcome(outcome) => {
+                    let result = outcome_join_result(outcome, &path);
+                    self.outcome_result = Some(result.clone());
+                    result?;
+                    return send
+                        .await
+                        .map_err(|error| map_channel_write_error(&path, &error));
+                }
+                WriteSelect::Send(result) => {
+                    self.outcome = Some(handle);
+                    return result.map_err(|error| map_channel_write_error(&path, &error));
+                }
+                WriteSelect::Finish(_) => unreachable!(),
+            }
+        }
+        send.await
+            .map_err(|error| map_channel_write_error(&path, &error))
+    }
+
+    pub async fn finish(mut self) -> Result<(), FileOpError> {
+        let path = self.path.clone();
+        let mut finish = Box::pin(self.channel.finish());
+        let mut outcome_handle = self.outcome.take();
+        let mut stored_outcome: Option<Result<(), FileOpError>> = None;
+        if let Some(handle) = outcome_handle.as_mut() {
+            let selected = tokio::select! {
+                biased;
+                outcome = handle => WriteSelect::Outcome(outcome),
+                result = &mut finish => WriteSelect::Finish(result),
+            };
+            match selected {
+                WriteSelect::Outcome(outcome) => {
+                    let result = outcome_join_result(outcome, &path);
+                    outcome_handle = None;
+                    stored_outcome = Some(result.clone());
+                    result?;
+                    finish
+                        .await
+                        .map_err(|error| map_channel_write_error(&path, &error))?;
+                }
+                WriteSelect::Finish(result) => {
+                    let result = result.map_err(|error| map_channel_write_error(&path, &error));
+                    if let Err(error) = result {
+                        if let Some(handle) = outcome_handle.take() {
+                            handle.abort();
+                        }
+                        return Err(error);
+                    }
+                }
+                WriteSelect::Send(_) => unreachable!(),
+            }
+        } else {
+            finish
+                .await
+                .map_err(|error| map_channel_write_error(&path, &error))?;
+        }
+        let outcome_result = match stored_outcome {
+            Some(result) => result,
+            None => match outcome_handle.take() {
+                Some(handle) => outcome_join_result(handle.await, &path),
+                None => self.outcome_result.take().unwrap_or(Ok(())),
+            },
+        };
+        outcome_result?;
+        self.armed = false;
+        Ok(())
+    }
+}
+
+impl Drop for FileWriteStream {
+    fn drop(&mut self) {
+        if let Some(handle) = self.outcome.take() {
+            handle.abort();
+        }
+        if self.armed {
+            self.channel
+                .reset(reset_code::CANCEL, Some("Write aborted"));
+        }
+    }
+}
+
 /// Reads a file through a machine connection (upstream driver
 /// `files.read` override): files over `BULK_THRESHOLD` (and all
 /// unbounded reads) use `bulk-read` when the link is mux-v1.

@@ -251,6 +251,7 @@ pub(crate) fn row_from_chat(r: &crate::chats::ChatMsgRow) -> crate::rune_transcr
         run_usage: r.run_usage.clone(),
         artifacts: r.artifacts.clone(),
         attachments: r.attachments.clone(),
+        metadata: r.metadata.clone(),
         ..crate::rune_transcript::RowData::default()
     }
 }
@@ -518,6 +519,26 @@ pub struct CanvasState {
     /// `open_tabs` may not list yet. Snapshots keep them open and local UI
     /// state stays the source of truth until the tab is closed.
     pub manual_cards: std::collections::HashSet<String>,
+    /// Canonical OpenCode timeline window state + knobs for the standalone
+    /// canvas app host (`docs/ui-parity-ledger.md`).
+    pub canonical_view: session_view::ViewState,
+    pub canonical_knobs: rune_knobs::Knobs,
+    /// Canonical fork machine state + forked-session infos (standalone
+    /// canvas window).
+    pub fork_state: opencode_feature_history::ForkState,
+    pub fork_sessions: Vec<opencode_kit::model::SessionInfo>,
+    /// Canonical rewind machine state (standalone canvas window).
+    pub rewind_state: opencode_feature_history::RewindState,
+    /// Queued upstream rewind settlements to deliver on the next poll.
+    pub rewind_settle_pending: Vec<(String, u32, Result<(), String>)>,
+    /// Settlement channel for server-backed revert writes (see the thread
+    /// field of the same name; drained into `rewind_settle_pending`).
+    pub rewind_http_tx: Option<std::sync::mpsc::Sender<crate::canonical_host::RewindSettlement>>,
+    pub rewind_http_rx: Option<std::sync::mpsc::Receiver<crate::canonical_host::RewindSettlement>>,
+    /// Canonical toast stack (standalone canvas window).
+    pub toast_stack: opencode_ui::toast::StatusToast<crate::canonical_host::StarkToastAction>,
+    /// Drawn popup state (user menu etc., `PopupHost`).
+    pub popup: opencode_ui::popup::Popup<CanvasState>,
 }
 
 impl std::fmt::Debug for CanvasState {
@@ -578,6 +599,16 @@ impl Clone for CanvasState {
             card_attachment_errors: self.card_attachment_errors.clone(),
             card_drop: self.card_drop.clone(),
             card_menu: self.card_menu.clone(),
+            canonical_view: session_view::ViewState::default(),
+            fork_state: opencode_feature_history::ForkState::default(),
+            fork_sessions: Vec::new(),
+            rewind_state: opencode_feature_history::RewindState::default(),
+            rewind_settle_pending: Vec::new(),
+            rewind_http_tx: None,
+            rewind_http_rx: None,
+            toast_stack: opencode_ui::toast::StatusToast::default(),
+            canonical_knobs: self.canonical_knobs.clone(),
+            popup: Default::default(),
         }
     }
 }
@@ -635,6 +666,16 @@ impl CanvasState {
             card_attachment_errors: std::collections::HashMap::new(),
             card_drop: None,
             card_menu: None,
+            canonical_view: session_view::ViewState::default(),
+            fork_state: opencode_feature_history::ForkState::default(),
+            fork_sessions: Vec::new(),
+            rewind_state: opencode_feature_history::RewindState::default(),
+            rewind_settle_pending: Vec::new(),
+            rewind_http_tx: None,
+            rewind_http_rx: None,
+            toast_stack: opencode_ui::toast::StatusToast::default(),
+            canonical_knobs: rune_knobs::Knobs::default(),
+            popup: Default::default(),
         }
     }
 
@@ -737,6 +778,16 @@ impl CanvasState {
             card_attachment_errors: std::collections::HashMap::new(),
             card_drop: None,
             card_menu: None,
+            canonical_view: session_view::ViewState::default(),
+            fork_state: opencode_feature_history::ForkState::default(),
+            fork_sessions: Vec::new(),
+            rewind_state: opencode_feature_history::RewindState::default(),
+            rewind_settle_pending: Vec::new(),
+            rewind_http_tx: None,
+            rewind_http_rx: None,
+            toast_stack: opencode_ui::toast::StatusToast::default(),
+            canonical_knobs: rune_knobs::Knobs::default(),
+            popup: Default::default(),
         };
         state.seed_sessions();
         state
@@ -1137,10 +1188,7 @@ impl CanvasState {
         } else {
             self.sessions.order.first().cloned().unwrap_or_default()
         };
-        if old != self.active_id {
-            let active = self.active_id.clone();
-            self.request_scroll_restore(&active);
-        }
+        let _ = old;
         self.sessions.sheet = if self.active_id.is_empty() {
             None
         } else {
@@ -1445,22 +1493,12 @@ impl CanvasState {
         self.cam_auto = false;
     }
 
-    /// Ask `id`'s thread to land its saved reading place on the next poll.
-    fn request_scroll_restore(&mut self, id: &str) {
-        if let Some(thread) = self.sessions.threads.get_mut(id) {
-            thread.scroll_place.request_restore();
-        }
-    }
-
     /// Select a session: active row + camera focus + home chat overlay.
     /// Selecting a spawned child auto-expands its parent group so the top
     /// bar never hides the active tab.
     pub fn select_card(&mut self, id: &str) {
         if self.card(id).is_none() {
             return;
-        }
-        if self.active_id != id {
-            self.request_scroll_restore(id);
         }
         self.active_id = id.to_string();
         self.ensure_tab_group_for(id);
@@ -1979,8 +2017,6 @@ impl CanvasState {
                 .or_else(|| self.sessions.order.first().cloned())
                 .or_else(|| self.cards.first().map(|c| c.id.clone()))
                 .unwrap_or_default();
-            let active = self.active_id.clone();
-            self.request_scroll_restore(&active);
         }
         // An expanded group whose parent closed (or emptied) collapses.
         if let Some(expanded) = self.sessions.expanded_tab_group.clone() {
@@ -2422,6 +2458,17 @@ impl crate::rune_transcript::TranscriptHost for CanvasState {
             }
         }
     }
+    fn commit_staged_revert(&mut self, which: crate::rune_transcript::Thread) -> bool {
+        let (session, deferred) = {
+            let thread =
+                <CanvasState as crate::rune_transcript::TranscriptHost>::thread_mut(self, which);
+            (thread.chat_id.clone(), thread.begin_revert_commit())
+        };
+        if deferred {
+            opencode_feature_history::rewind::commit_staged_revert(self, &session);
+        }
+        deferred
+    }
 }
 
 /// Commit (or drop) an inline rename once the field lost focus, the reference UI's
@@ -2453,6 +2500,10 @@ pub fn commit_sidebar_rename<S: CanvasHost + 'static>(s: &mut S) {
 impl crate::projects::ProjectsHost for CanvasState {
     fn projects_mut(&mut self) -> &mut crate::projects::ProjectsState {
         &mut self.projects
+    }
+
+    fn projects(&self) -> &crate::projects::ProjectsState {
+        &self.projects
     }
 }
 
@@ -3353,6 +3404,11 @@ fn card_view<S: CanvasHost + crate::rune_transcript::TranscriptHost + 'static>(
             .and_then(|t| t.ask.visible_batch(&t.chat_id).cloned())
             .zip(thread)
     };
+    let permission_thread = if active {
+        None
+    } else {
+        thread.filter(|t| !t.permission_pending.is_empty())
+    };
     let dock = if let Some((batch, t)) = ask_batch {
         col()
             .key(format!("{id}-dock"))
@@ -3366,6 +3422,17 @@ fn card_view<S: CanvasHost + crate::rune_transcript::TranscriptHost + 'static>(
                 crate::rune_transcript::Thread::Card(card_index),
                 true,
                 h,
+            ))
+    } else if let Some(t) = permission_thread {
+        col()
+            .key(format!("{id}-dock"))
+            .w_full()
+            .px(14.0)
+            .pt(4.0)
+            .pb(14.0)
+            .child(crate::permission_prompt::permission_panel::<S>(
+                t,
+                crate::rune_transcript::Thread::Card(card_index),
             ))
     } else {
         // Card dock (`canvas-card-dock`): 4/14/14 padding around the bordered
@@ -4171,7 +4238,18 @@ fn add_row<S: 'static>(
 
 pub fn canvas_view(s: &CanvasState, cx: &mut Cx<CanvasState>) -> El {
     cx.press_on_return();
-    canvas_body::<CanvasState>(s)
+    let pal = session_view::palette::pal(true);
+    let mut root = canvas_body::<CanvasState>(s)
+        .children(session_view::overlays(s, &pal, cx))
+        .children(opencode_ui::popup::view(s, &pal));
+    if <CanvasState as opencode_feature_history::ForkHost>::fork(s).is_open() {
+        let [scrim, card] = opencode_feature_history::fork::view(s, &pal, cx);
+        root = root.child(scrim).child(card);
+    }
+    if let Some(toast) = opencode_ui::toast::view(s, &pal) {
+        root = root.child(toast);
+    }
+    root
 }
 
 /// Canvas body shared by the standalone view and the shell.
@@ -6342,7 +6420,8 @@ pub fn canvas_spec() -> AppSpec<CanvasState> {
     AppSpec {
         fonts: &[include_bytes!("../assets/InterVariable.ttf")],
         families: ("Inter", "ui-monospace"),
-        setup: Some(crate::image_cache::setup::<CanvasState>),
+        setup: Some(crate::canonical_host::setup_canvas),
+        poll: Some(crate::canonical_host::poll_canvas),
         ..AppSpec::new(
             "Stark Canvas",
             (MAP_W, MAP_H),
@@ -6511,6 +6590,52 @@ mod tests {
             rect[3] <= 250.5,
             "canvas ask panel respects its 250pt cap, got {}",
             rect[3]
+        );
+    }
+
+    #[test]
+    fn background_card_mounts_permission_panel() {
+        let mut s = CanvasState::map();
+        let background = s.cards[1].id.clone();
+        s.active_id = s.cards[0].id.clone();
+        s.sessions.sheet = Some(s.active_id.clone());
+        let chat_id = s.sessions.threads[&background].chat_id.clone();
+        let thread = s.sessions.threads.get_mut(&background).unwrap();
+        thread.api_port = 1; // closed: the reply POST never lands
+        thread.permission_pending =
+            vec![opencode_kit::model::parse_permission(&serde_json::json!({
+                "id": "perm-card",
+                "sessionID": chat_id,
+                "action": "edit",
+                "resources": ["src/main.rs"],
+                "message": "Allow editing this file?",
+                "save": ["src/**"],
+            }))
+            .expect("canonical permission parse")];
+        let env = Env::new(true, 1.0);
+        let mut rt = Runtime::new(s, canvas_view, (1280.0, 900.0), env);
+        rt.frame(0.0);
+        assert!(
+            rt.find("permission-panel").is_some(),
+            "background card permission panel mounted"
+        );
+        assert!(
+            rt.find("permission-allow-once").is_some(),
+            "allow once mounted"
+        );
+        let (x, y) = rt.find("permission-allow-once").expect("allow placed");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        let thread = rt
+            .state
+            .sessions
+            .threads
+            .get(&background)
+            .expect("background thread");
+        assert!(
+            thread.permission_pending.is_empty(),
+            "allow clears the card ask optimistically"
         );
     }
 

@@ -19,9 +19,12 @@ independently by its own static host or dev proxy.
 
 ## Rune client
 
-Core UI behavior is ported byte-identical from the vendored
-`vendor/opencode/packages/desktop` tree (see `vendor/VENDOR.md`); only Stark's
-visual design (tokens, dark theme) may differ. Backend behavior and protocol
+Core UI behavior is byte-identical from the vendored
+`vendor/opencode/packages/desktop` tree (see `vendor/VENDOR.md` and
+`docs/ui-parity-ledger.md`): the chat transcript path-depends on the canonical
+`session-view`/`opencode-kit`/`opencode-ui` crates in the pinned submodule
+and is fed by a Stark bridge + timeline host, never a reimplementation.
+Backend behavior and protocol
 (run lifecycle, stream/SSE, tool calling, shell/PTY, memory/context, codemode)
 follow the same vendored `vendor/opencode` tree byte-identical. Stark-owned
 concepts are only: modular multi-level agents, island/live mode, cloud, and

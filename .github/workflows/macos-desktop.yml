@@ -24,6 +24,8 @@ jobs:
       APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: true
 
       - name: Rust toolchain
         uses: dtolnay/rust-toolchain@master

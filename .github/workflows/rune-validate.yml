@@ -19,6 +19,10 @@ jobs:
         working-directory: desktop-rune
     steps:
       - uses: actions/checkout@v4
+        with:
+          # desktop-rune path-depends on the canonical transcript crates in
+          # the pinned vendor/opencode submodule (docs/ui-parity-ledger.md).
+          submodules: true
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.99.1

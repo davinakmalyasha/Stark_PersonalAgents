@@ -442,7 +442,12 @@ fn header<S: ProjectsHost + 'static>(
     }
 }
 
-pub fn group_modal<S: ProjectsHost + 'static>(g: &GroupState, w: f32, h: f32) -> El {
+pub fn group_modal<S: ProjectsHost + session_view::TimelineHost + 'static>(
+    host: &S,
+    w: f32,
+    h: f32,
+) -> El {
+    let g = &host.projects().group;
     let compact = w <= 900.0;
     let panel_w = if compact {
         (w - 24.0).max(320.0)
@@ -480,7 +485,7 @@ pub fn group_modal<S: ProjectsHost + 'static>(g: &GroupState, w: f32, h: f32) ->
         if compact && rail_visible {
             body = body.child(super::rail::rail_panel::<S>(g, detail, panel_w, true));
         } else if compact {
-            body = body.child(super::chat::chat_panel::<S>(g, detail, true));
+            body = body.child(super::chat::chat_panel::<S>(host, g, detail, true));
         } else {
             body = body.child(
                 row()
@@ -488,7 +493,7 @@ pub fn group_modal<S: ProjectsHost + 'static>(g: &GroupState, w: f32, h: f32) ->
                     .w_full()
                     .grow(1.0)
                     .min_h(0.0)
-                    .child(super::chat::chat_panel::<S>(g, detail, false))
+                    .child(super::chat::chat_panel::<S>(host, g, detail, false))
                     .child(super::rail::rail_panel::<S>(g, detail, panel_w, false)),
             );
         }

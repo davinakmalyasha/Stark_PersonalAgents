@@ -26,10 +26,14 @@ Rune framework revs:
 | Consumer | Rune rev |
 |---|---|
 | reference (`vendor/opencode/packages/desktop/Cargo.toml`) pins | `a3d635d18b546e83f992b14a4a34e982c2214d51` |
-| `desktop-rune` pins (`desktop-rune/Cargo.toml` + `Cargo.lock`, this branch's baseline; UI alignment to the reference rev pending) | `3c6fb2a3f0a5a0d528fc260517f177b041e9f9fa` |
+| `desktop-rune` pins (`desktop-rune/Cargo.toml` + `Cargo.lock`) | `a3d635d18b546e83f992b14a4a34e982c2214d51` |
 
-`desktop-rune` is intentionally unchanged by the reference-only sync; the UI
-workstream aligns it to the reference Rune rev when porting.
+`desktop-rune` is aligned to the reference Rune rev by the UI workstream
+(branch `feat/rune-ui-polishment`); `desktop-rune/crates/stark-rune-app`
+path-depends on the canonical transcript crates in this submodule
+(`packages/desktop/crates/session-view`, `opencode-kit`, `opencode-ui`) so
+the chat renderer is byte-identical by construction. See
+`docs/ui-parity-ledger.md`.
 
 ## What follows upstream byte-identical
 

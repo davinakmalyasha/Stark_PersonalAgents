@@ -18,16 +18,14 @@
 use serde_json::Value;
 use std::borrow::Cow;
 
-use rune::{col, row, text, AppSpec, Cx, El, GrowthSpec, ScrollFade, ScrollSpec, TextEdit};
-use rune_kit::{ScrollBar, ScrollBarStyle};
-#[cfg(any(test, feature = "rune-snap"))]
-use stark_kit::transcript::TranscriptRow;
-use stark_kit::transcript::ESTIMATED_ROW_H;
-
 use crate::chats::{ChatAttachment, ChatMsgRow};
 use crate::stream_accum::{
     RetryNotice, RunStatusNotice, RunUsage, StreamAccum, StreamSegment, TraceStep,
 };
+use rune::{col, row, text, AppSpec, Cx, El, GrowthSpec, ScrollFade, ScrollSpec, TextEdit};
+use rune_kit::{ScrollBar, ScrollBarStyle};
+#[cfg(any(test, feature = "rune-snap"))]
+use stark_kit::transcript::TranscriptRow;
 
 /// Result of the blocking `/rewind` + `GET chat` work: the restored prompt
 /// and the canonical truncated history. The clicked id is kept so the UI can
@@ -43,7 +41,7 @@ pub struct RewindOk {
 }
 
 #[path = "rune_transcript/activity.rs"]
-mod activity;
+pub(crate) mod activity;
 #[path = "rune_transcript/md_render.rs"]
 mod md_render;
 
@@ -121,6 +119,9 @@ pub struct RowData {
     /// Every run in this user turn, in order. Only the turn owner carries
     /// them; one run is left empty and built from this row's activity/text.
     pub turn_runs: Vec<TurnRun>,
+    /// Raw persisted `metadata` (mentions/secrets/quotes for canonical
+    /// user parse); `Null` for live/demo rows that never carried it.
+    pub metadata: serde_json::Value,
 }
 
 /// One run's work inside a turn, kept whole so commentary and the answer stay
@@ -636,49 +637,6 @@ pub fn clock(iso: &str) -> String {
     format!("{h12:02}:{mi:02} {ap}")
 }
 
-/// Local calendar day key (`YYYY-MM-DD`) — the transcript's divider grouping
-/// (`MessageStream.dayKey`, `Date.toDateString` in local time).
-pub fn day_key(iso: &str) -> String {
-    local_parts(iso)
-        .map(|(y, m, d, _, _)| format!("{y:04}-{m:02}-{d:02}"))
-        .unwrap_or_default()
-}
-
-/// Date divider label (`MessageStream.dayLabel`): `Today`, `Yesterday`, or
-/// `Mon D` (adds the year only when it differs from today's).
-pub fn day_label(iso: &str) -> String {
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    let Some((y, m, d, _, _)) = local_parts(iso) else {
-        return String::new();
-    };
-    let today = local_parts_from_secs((crate::notes::now_millis() / 1000) as i64);
-    if let Some((ty, tm, td, _, _)) = today {
-        if (y, m, d) == (ty, tm, td) {
-            return "Today".to_string();
-        }
-        let yesterday = days_from_civil(ty as i64, tm as i64, td as i64) - 1;
-        if days_from_civil(y as i64, m as i64, d as i64) == yesterday {
-            return "Yesterday".to_string();
-        }
-        let month = MONTHS
-            .get(m.saturating_sub(1) as usize)
-            .copied()
-            .unwrap_or("");
-        return if y == ty {
-            format!("{month} {d}")
-        } else {
-            format!("{month} {d}, {y}")
-        };
-    }
-    let month = MONTHS
-        .get(m.saturating_sub(1) as usize)
-        .copied()
-        .unwrap_or("");
-    format!("{month} {d}")
-}
-
 /// Parse the server's ISO stamp to UTC epoch seconds.
 /// Calendar fields from a server timestamp plus whether it carried a zone.
 /// Server chat stamps come in both shapes: `...Z` (UTC) and a naive
@@ -922,72 +880,49 @@ impl SubagentDrill {
     }
 }
 
-/// Each row's drawn rect, by row key.
-type RowRects =
-    std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, rune::Live<[f32; 4]>>>>;
+/// Live-follow state for one background shell (`shell_follow` in the
+/// canonical host): output paged in by cursor, plus its running flag.
+#[derive(Debug, Clone, Default)]
+pub struct ShellFollow {
+    pub output: String,
+    pub cursor: u64,
+    pub running: bool,
+}
 
 /// Where one thread's timeline was last read, so switching away and back
 /// lands on the same row instead of snapping to the newest message.
 ///
-/// Mirrors opencode-rune's `recall.rs`: the viewport and each row publish their
-/// drawn rect through `El::drawn_rect_into`; `on_visible_rows` records which
-/// rows the frame showed; the place is the first visible row and how far below
-/// the viewport's top it sat. A restore is handed to `Tx::scroll_key_to` on the
-/// next poll, which lands the row even when the virtual list has not mounted it.
+/// The viewport publishes its drawn rect through `El::drawn_rect_into`
+/// (Stark's content-width host reads it). Row-level place capture retired
+/// with the legacy renderer: the canonical timeline owns scroll place via
+/// `Ends::recall`.
 pub struct ScrollPlace {
     /// The transcript viewport's drawn rect.
     pub viewport: rune::Live<[f32; 4]>,
-    /// Each row's drawn rect, by row key.
-    pub rows: RowRects,
-    /// Keys of the rows the last frame showed, in order.
-    pub visible: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
     /// The viewport is at (or within a point of) its bottom. `at_end_live`
     /// is written by `on_scroll_offset` on every frame; `at_end` is the copy
     /// the place reader uses after the visible-range report.
     pub at_end: bool,
     /// 1 at the bottom, 0 otherwise; the paint-only scroll callback's copy.
     pub at_end_live: rune::Live<f32>,
-    /// The place read before the thread was last hidden.
-    pub last: Option<(String, f32)>,
-    /// A place waiting for the next poll to land.
-    pub restore: Option<(String, f32)>,
-    /// A place is landing: the viewport must not stick to the bottom until
-    /// the reader reaches it again.
-    pub restoring: bool,
 }
 
 impl Default for ScrollPlace {
     fn default() -> Self {
         Self {
             viewport: rune::Live::new([0.0; 4]),
-            rows: std::rc::Rc::new(std::cell::RefCell::new(std::collections::HashMap::new())),
-            visible: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
             at_end: true,
             at_end_live: rune::Live::new(1.0),
-            last: None,
-            restore: None,
-            restoring: false,
         }
     }
 }
 
 impl Clone for ScrollPlace {
     fn clone(&self) -> Self {
-        let rows = self
-            .rows
-            .borrow()
-            .iter()
-            .map(|(key, rect)| (key.clone(), rune::Live::new(rect.get())))
-            .collect();
         Self {
             viewport: rune::Live::new(self.viewport.get()),
-            rows: std::rc::Rc::new(std::cell::RefCell::new(rows)),
-            visible: std::rc::Rc::new(std::cell::RefCell::new(self.visible.borrow().clone())),
             at_end: self.at_end,
             at_end_live: rune::Live::new(self.at_end_live.get()),
-            last: self.last.clone(),
-            restore: self.restore.clone(),
-            restoring: self.restoring,
         }
     }
 }
@@ -997,70 +932,7 @@ impl std::fmt::Debug for ScrollPlace {
         f.debug_struct("ScrollPlace")
             .field("at_end", &self.at_end)
             .field("at_end_live", &self.at_end_live.get())
-            .field("last", &self.last)
-            .field("restore", &self.restore)
-            .field("restoring", &self.restoring)
-            .field("visible", &self.visible.borrow().len())
             .finish()
-    }
-}
-
-impl ScrollPlace {
-    /// The stable live rect for row `key`; a row that mounts again reuses it.
-    pub fn row(&self, key: &str) -> rune::Live<[f32; 4]> {
-        let mut rows = self.rows.borrow_mut();
-        rows.entry(key.to_string())
-            .or_insert_with(|| rune::Live::new([0.0; 4]))
-            .clone()
-    }
-
-    /// Record the rows the frame showed. The visible list changes only when
-    /// the window does, so a scroll that keeps the same rows allocates nothing.
-    pub fn shown<'a>(&self, keys: impl Iterator<Item = &'a str> + Clone) {
-        let mut visible = self.visible.borrow_mut();
-        if visible.iter().map(String::as_str).eq(keys.clone()) {
-            return;
-        }
-        visible.clear();
-        visible.extend(keys.map(str::to_owned));
-    }
-
-    /// The first row showing under the viewport's top and how far below that
-    /// top it starts. `None` while the thread follows its end.
-    pub fn place(&self) -> Option<(String, f32)> {
-        if self.at_end {
-            return None;
-        }
-        let [_, top, _, h] = self.viewport.get();
-        if h <= 0.0 {
-            return None;
-        }
-        let rows = self.rows.borrow();
-        self.visible.borrow().iter().find_map(|key| {
-            let [_, y, _, rh] = rows.get(key)?.get();
-            (rh > 0.0 && y + rh > top + 0.5).then(|| (key.clone(), y - top))
-        })
-    }
-
-    /// Remember where the reader is; called after each visible-range report.
-    pub fn capture(&mut self) {
-        // A scroll that left the end wins; never force `at_end` back on from
-        // a stale live value. `on_at_bottom_if` is the authority for true.
-        if self.at_end_live.get() <= 0.5 {
-            self.at_end = false;
-        }
-        self.last = self.place();
-    }
-
-    /// Ask the next poll to land the saved place.
-    pub fn request_restore(&mut self) {
-        self.restore = self.last.clone();
-        self.restoring = self.restore.is_some();
-    }
-
-    /// Take the pending place for `Tx::scroll_key_to`.
-    pub fn take_restore(&mut self) -> Option<(String, f32)> {
-        self.restore.take()
     }
 }
 
@@ -1244,6 +1116,111 @@ pub struct RuneTranscriptState {
     /// are memoized on this, so a check icon or an expanded diff rebuilds the
     /// block without rebuilding every other message body.
     pub body_rev: u64,
+    /// Canonical OpenCode transcript cache (`docs/ui-parity-ledger.md`): the
+    /// bridged `opencode_kit::model::Transcript` for `rows`, rebuilt only
+    /// when the rows fingerprint changes. `RefCell` because the canonical
+    /// host reads it through `&self` (`session_view::TimelineHost`).
+    pub canonical_cache: std::cell::RefCell<Option<crate::transcript_bridge::CanonicalCache>>,
+    /// Knob table for the canonical timeline (`session_view::TimelineHost::knobs`).
+    pub canonical_knobs: rune_knobs::Knobs,
+    /// Per-window canonical timeline state (disclosures, copied, working,
+    /// media, line-reveal, jump ends, math) for the standalone host; the
+    /// shell host delegates to its own `ViewState` instead.
+    pub canonical_view: session_view::ViewState,
+    /// Drawn popup state for the canonical user menu (`PopupHost`).
+    pub popup: opencode_ui::popup::Popup<RuneTranscriptState>,
+    /// Background-shell follow cache (shell id -> paged output + running),
+    /// refreshed by `poll_shell_follow` for the canonical console follow.
+    pub shell_follow: std::collections::HashMap<String, ShellFollow>,
+    /// Canonical inbox mirror of `queue.items` (pending steer/queue rows
+    /// render in-timeline); rebuilt by `sync_canonical_inbox` on change.
+    pub canonical_inbox: Option<opencode_kit::model::Inbox>,
+    /// Signature of the queue items the mirror was built from.
+    pub inbox_sig: Vec<(String, String, String)>,
+    /// Wall-clock seconds of the last shell-follow fetch (poll throttle).
+    pub shell_fetched_at: f64,
+    /// Server `full_codemode` flag (`/api/experimental/flag`), fetched once
+    /// by the shell-follow poll; `None` while loading (canonical default).
+    pub full_codemode: Option<bool>,
+    /// Pending backend permission asks in FIFO order (canonical
+    /// `Pending::Permission`s; the canonical permission dock owns the
+    /// prompt dock while non-empty); refreshed by `poll_permission_ask`.
+    pub permission_pending: Vec<opencode_kit::model::Pending>,
+    /// Wall-clock seconds of the last permission-list fetch (poll throttle).
+    pub permission_fetched_at: f64,
+    /// Wasm permission-list fetch channel (native polls synchronously).
+    #[allow(dead_code)] // read only by the wasm poll path
+    pub permission_inbox:
+        Option<std::sync::mpsc::Receiver<Result<Vec<opencode_kit::model::Pending>, String>>>,
+    /// Synthetic child thread backing the canonical drill timeline
+    /// (rows mirrored from the open drill; see `sync_drill_canonical`).
+    pub drill_canonical: std::cell::RefCell<Option<Box<RuneTranscriptState>>>,
+    /// Signature of the rows the synthetic drill thread was synced from.
+    pub drill_canonical_sig: std::cell::Cell<u64>,
+    /// Canonical dock state for this thread (question picks/typed/custom,
+    /// permission FIFO pin, arrival guard) — `session_view::dock::Dock`,
+    /// the same state the reference app keeps in its window slot.
+    pub dock: session_view::dock::Dock,
+    /// Canonical session-Find state for standalone windows
+    /// (`opencode-feature-find`); the shell window keeps its own on
+    /// `ShellState` (one Find per window, like the reference slot).
+    pub canonical_find: opencode_feature_find::Find,
+    /// Owned bridged transcript for `FindHost::transcript` (rebuilt when
+    /// the bridge fingerprint moves; see `sync_find_transcript`).
+    pub find_transcript: Option<opencode_kit::model::Transcript>,
+    /// Bridge fingerprint `find_transcript` was built from.
+    pub find_transcript_fp: u64,
+    /// Canonical todo-panel open flag (standalone window; the shell
+    /// window keeps its own on `ShellState`).
+    pub todo_open: bool,
+    /// Canonical todo completion-fill animation state.
+    pub todo_ticks: opencode_feature_timeline_extras::todos::Ticks,
+    /// Synthesized canonical turn-diff files by run-start message id
+    /// (rebuilt from run artifacts; see `sync_turn_diffs`).
+    pub turn_diff_cache:
+        std::collections::HashMap<String, Vec<session_view::turn_diff::TurnDiffFile>>,
+    /// Bridge fingerprint `turn_diff_cache` was built from.
+    pub turn_diff_fp: u64,
+    /// Canonical message-navigation state (prev/next prompt stepping).
+    pub message_nav: opencode_feature_history::MessageNav,
+    /// Canonical Jump-to-message dialog state (standalone window; the
+    /// shell window keeps its own on `ShellState`).
+    pub jump: opencode_feature_history::message_nav::JumpState,
+    /// Canonical toast stack (standalone window; the shell window keeps
+    /// its own on `ShellState`).
+    pub toast_stack: opencode_ui::toast::StatusToast<crate::canonical_host::StarkToastAction>,
+    /// Canonical fork machine state (standalone window).
+    pub fork_state: opencode_feature_history::ForkState,
+    /// Forked-session infos upserted by the fork machine (front = newest).
+    pub fork_sessions: Vec<opencode_kit::model::SessionInfo>,
+    /// Upstream fork attempt in flight on this thread (settled via poll).
+    pub fork_attempt: Option<u32>,
+    /// Canonical rewind machine state (menu-grade adoption; staged
+    /// revert execution stays Stark's immediate truncate for now).
+    pub rewind_state: opencode_feature_history::RewindState,
+    /// Locally staged revert point (message id), when the upstream
+    /// machine stages one; hidden by the bridge until commit/cancel.
+    pub rewind_staged: Option<String>,
+    /// Draft remembered by the rewind machine for undo restore.
+    pub rewind_saved_draft: Option<opencode_feature_history::SavedDraft>,
+    /// Prompt deferred while a committed revert's server truncate is in
+    /// flight (sent on rewind completion, restored to draft on failure).
+    pub rewind_pending_prompt: Option<(String, Vec<ChatAttachment>)>,
+    /// Pre-commit rows backup, restored if the commit truncate fails.
+    pub rewind_backup_rows: Option<Vec<RowData>>,
+    /// Queued upstream rewind settlements (attempt, result) to deliver
+    /// into the machine on the next poll.
+    pub rewind_settle_pending: Vec<(String, u32, Result<(), String>)>,
+    /// Settlement channel for server-backed revert stage/clear/commit
+    /// writes: worker threads land `(session, attempt, result)` here and
+    /// the poll drains them into `rewind_settle_pending` (gap 11 endpoints).
+    pub rewind_http_tx: Option<std::sync::mpsc::Sender<crate::canonical_host::RewindSettlement>>,
+    pub rewind_http_rx: Option<std::sync::mpsc::Receiver<crate::canonical_host::RewindSettlement>>,
+    /// Canonical-composer attachment cache converted from
+    /// `draft_attachments`, synced in polls (see `sync_canonical_attachments`).
+    pub canonical_attachments: Vec<opencode_kit::model::Attachment>,
+    pub canonical_paths: Vec<opencode_kit::client::PathAttachment>,
+    pub canonical_attach_sig: u64,
 }
 
 impl std::fmt::Debug for RuneTranscriptState {
@@ -1373,6 +1350,45 @@ impl Clone for RuneTranscriptState {
             scroll_place: self.scroll_place.clone(),
             image_zoom: rune_kit::ImageZoom::new(),
             body_rev: self.body_rev,
+            canonical_cache: std::cell::RefCell::new(self.canonical_cache.borrow().clone()),
+            canonical_knobs: self.canonical_knobs.clone(),
+            canonical_view: session_view::ViewState::default(),
+            popup: Default::default(),
+            shell_follow: std::collections::HashMap::new(),
+            shell_fetched_at: 0.0,
+            full_codemode: self.full_codemode,
+            permission_pending: self.permission_pending.clone(),
+            permission_fetched_at: 0.0,
+            permission_inbox: None,
+            drill_canonical: std::cell::RefCell::new(None),
+            drill_canonical_sig: std::cell::Cell::new(0),
+            dock: session_view::dock::Dock::default(),
+            canonical_find: opencode_feature_find::Find::default(),
+            find_transcript: None,
+            find_transcript_fp: 0,
+            todo_open: false,
+            todo_ticks: opencode_feature_timeline_extras::todos::Ticks::default(),
+            turn_diff_cache: std::collections::HashMap::new(),
+            turn_diff_fp: 0,
+            message_nav: opencode_feature_history::MessageNav::default(),
+            jump: opencode_feature_history::message_nav::JumpState::default(),
+            toast_stack: opencode_ui::toast::StatusToast::default(),
+            fork_state: opencode_feature_history::ForkState::default(),
+            fork_sessions: Vec::new(),
+            fork_attempt: None,
+            rewind_state: opencode_feature_history::RewindState::default(),
+            rewind_staged: None,
+            rewind_saved_draft: None,
+            rewind_pending_prompt: None,
+            rewind_backup_rows: None,
+            rewind_settle_pending: Vec::new(),
+            rewind_http_tx: None,
+            rewind_http_rx: None,
+            canonical_attachments: Vec::new(),
+            canonical_paths: Vec::new(),
+            canonical_attach_sig: 0,
+            canonical_inbox: None,
+            inbox_sig: Vec::new(),
         }
     }
 }
@@ -1518,6 +1534,45 @@ impl RuneTranscriptState {
             scroll_place: ScrollPlace::default(),
             image_zoom: rune_kit::ImageZoom::new(),
             body_rev: 0,
+            canonical_cache: std::cell::RefCell::new(None),
+            canonical_knobs: rune_knobs::Knobs::default(),
+            canonical_view: session_view::ViewState::default(),
+            popup: Default::default(),
+            shell_follow: std::collections::HashMap::new(),
+            shell_fetched_at: 0.0,
+            full_codemode: None,
+            permission_pending: Vec::new(),
+            permission_fetched_at: 0.0,
+            permission_inbox: None,
+            drill_canonical: std::cell::RefCell::new(None),
+            drill_canonical_sig: std::cell::Cell::new(0),
+            dock: session_view::dock::Dock::default(),
+            canonical_find: opencode_feature_find::Find::default(),
+            find_transcript: None,
+            find_transcript_fp: 0,
+            todo_open: false,
+            todo_ticks: opencode_feature_timeline_extras::todos::Ticks::default(),
+            turn_diff_cache: std::collections::HashMap::new(),
+            turn_diff_fp: 0,
+            message_nav: opencode_feature_history::MessageNav::default(),
+            jump: opencode_feature_history::message_nav::JumpState::default(),
+            toast_stack: opencode_ui::toast::StatusToast::default(),
+            fork_state: opencode_feature_history::ForkState::default(),
+            fork_sessions: Vec::new(),
+            fork_attempt: None,
+            rewind_state: opencode_feature_history::RewindState::default(),
+            rewind_staged: None,
+            rewind_saved_draft: None,
+            rewind_pending_prompt: None,
+            rewind_backup_rows: None,
+            rewind_settle_pending: Vec::new(),
+            rewind_http_tx: None,
+            rewind_http_rx: None,
+            canonical_attachments: Vec::new(),
+            canonical_paths: Vec::new(),
+            canonical_attach_sig: 0,
+            canonical_inbox: None,
+            inbox_sig: Vec::new(),
         }
     }
 
@@ -1610,6 +1665,45 @@ impl RuneTranscriptState {
             scroll_place: ScrollPlace::default(),
             image_zoom: rune_kit::ImageZoom::new(),
             body_rev: 0,
+            canonical_cache: std::cell::RefCell::new(None),
+            canonical_knobs: rune_knobs::Knobs::default(),
+            canonical_view: session_view::ViewState::default(),
+            popup: Default::default(),
+            shell_follow: std::collections::HashMap::new(),
+            shell_fetched_at: 0.0,
+            full_codemode: None,
+            permission_pending: Vec::new(),
+            permission_fetched_at: 0.0,
+            permission_inbox: None,
+            drill_canonical: std::cell::RefCell::new(None),
+            drill_canonical_sig: std::cell::Cell::new(0),
+            dock: session_view::dock::Dock::default(),
+            canonical_find: opencode_feature_find::Find::default(),
+            find_transcript: None,
+            find_transcript_fp: 0,
+            todo_open: false,
+            todo_ticks: opencode_feature_timeline_extras::todos::Ticks::default(),
+            turn_diff_cache: std::collections::HashMap::new(),
+            turn_diff_fp: 0,
+            message_nav: opencode_feature_history::MessageNav::default(),
+            jump: opencode_feature_history::message_nav::JumpState::default(),
+            toast_stack: opencode_ui::toast::StatusToast::default(),
+            fork_state: opencode_feature_history::ForkState::default(),
+            fork_sessions: Vec::new(),
+            fork_attempt: None,
+            rewind_state: opencode_feature_history::RewindState::default(),
+            rewind_staged: None,
+            rewind_saved_draft: None,
+            rewind_pending_prompt: None,
+            rewind_backup_rows: None,
+            rewind_settle_pending: Vec::new(),
+            rewind_http_tx: None,
+            rewind_http_rx: None,
+            canonical_attachments: Vec::new(),
+            canonical_paths: Vec::new(),
+            canonical_attach_sig: 0,
+            canonical_inbox: None,
+            inbox_sig: Vec::new(),
         }
     }
 
@@ -1707,6 +1801,45 @@ impl RuneTranscriptState {
             scroll_place: ScrollPlace::default(),
             image_zoom: rune_kit::ImageZoom::new(),
             body_rev: 0,
+            canonical_cache: std::cell::RefCell::new(None),
+            canonical_knobs: rune_knobs::Knobs::default(),
+            canonical_view: session_view::ViewState::default(),
+            popup: Default::default(),
+            shell_follow: std::collections::HashMap::new(),
+            shell_fetched_at: 0.0,
+            full_codemode: None,
+            permission_pending: Vec::new(),
+            permission_fetched_at: 0.0,
+            permission_inbox: None,
+            drill_canonical: std::cell::RefCell::new(None),
+            drill_canonical_sig: std::cell::Cell::new(0),
+            dock: session_view::dock::Dock::default(),
+            canonical_find: opencode_feature_find::Find::default(),
+            find_transcript: None,
+            find_transcript_fp: 0,
+            todo_open: false,
+            todo_ticks: opencode_feature_timeline_extras::todos::Ticks::default(),
+            turn_diff_cache: std::collections::HashMap::new(),
+            turn_diff_fp: 0,
+            message_nav: opencode_feature_history::MessageNav::default(),
+            jump: opencode_feature_history::message_nav::JumpState::default(),
+            toast_stack: opencode_ui::toast::StatusToast::default(),
+            fork_state: opencode_feature_history::ForkState::default(),
+            fork_sessions: Vec::new(),
+            fork_attempt: None,
+            rewind_state: opencode_feature_history::RewindState::default(),
+            rewind_staged: None,
+            rewind_saved_draft: None,
+            rewind_pending_prompt: None,
+            rewind_backup_rows: None,
+            rewind_settle_pending: Vec::new(),
+            rewind_http_tx: None,
+            rewind_http_rx: None,
+            canonical_attachments: Vec::new(),
+            canonical_paths: Vec::new(),
+            canonical_attach_sig: 0,
+            canonical_inbox: None,
+            inbox_sig: Vec::new(),
         }
     }
 
@@ -1802,7 +1935,7 @@ impl RuneTranscriptState {
             ms: Some(3_000),
         };
         let tool = StreamSegment::Tool {
-            ev: crate::stream_accum::LiveToolEvent {
+            ev: Box::new(crate::stream_accum::LiveToolEvent {
                 id: "trace-tool".to_string(),
                 name: "grep".to_string(),
                 args: Some(r#"{"pattern":"Cinnamon Girl","path":"music/"}"#.to_string()),
@@ -1814,7 +1947,8 @@ impl RuneTranscriptState {
                 children: Vec::new(),
                 child_session: None,
                 background_status: None,
-            },
+                metadata: None,
+            }),
         };
         let answer = "Playing **Cinnamon Girl** in your YouTube tab now — the track is at 04:48.";
         state.rows = vec![
@@ -1860,7 +1994,7 @@ impl RuneTranscriptState {
         state.title = "Trace".to_string();
         state.live = false;
         let delegate = StreamSegment::Tool {
-            ev: crate::stream_accum::LiveToolEvent {
+            ev: Box::new(crate::stream_accum::LiveToolEvent {
                 id: "delegate-78".to_string(),
                 name: "delegate".to_string(),
                 args: Some(
@@ -1880,7 +2014,8 @@ impl RuneTranscriptState {
                 }],
                 child_session: None,
                 background_status: None,
-            },
+                metadata: None,
+            }),
         };
         let first = "I've called Dev with the question — it's queued now (`del-78ce63e531`). I'll relay its answer as soon as it reports back.";
         let answer = "Dev came back: **1 + 1 = 2**. Anything else you want it to handle?";
@@ -1966,33 +2101,9 @@ pub(crate) fn with_kit<R>(f: impl FnOnce(&rune_kit::Kit) -> R) -> R {
 /// through every transcript builder.
 static mut TRANSCRIPT_WINDOW: (f32, f32) = (468.0, 720.0);
 
-fn transcript_window() -> (f32, f32) {
+pub(crate) fn transcript_window() -> (f32, f32) {
     // SAFETY: views run single-threaded on the UI thread.
     unsafe { TRANSCRIPT_WINDOW }
-}
-
-/// Markdown block rendering lives in `md_render` (a direct `Markdown.tsx` port).
-fn render_body<S: TranscriptHost + 'static>(
-    s: &S,
-    which: Thread,
-    key: &str,
-    body: &str,
-    body_ink: &'static str,
-) -> El {
-    md_render::render_body(s, which, key, body, body_ink)
-}
-
-/// Markdown at a caller-chosen type scale (home rows are 15.5pt, the sheet
-/// keeps 12.5pt).
-fn render_body_styled<S: TranscriptHost + 'static>(
-    s: &S,
-    which: Thread,
-    key: &str,
-    body: &str,
-    body_ink: &'static str,
-    body_style: rune::tok::TextStyle,
-) -> El {
-    md_render::render_body_styled(s, which, key, body, body_ink, body_style)
 }
 
 /// PromptDock's file limits (`MAX_FILES` / `MAX_FILE_SIZE`).
@@ -2008,7 +2119,7 @@ pub fn stage_send(s: &mut RuneTranscriptState) -> bool {
     stage_send_with_mode(s, crate::stream::SubmitMode::Default)
 }
 
-/// Mode-aware send. Follows `vendor/opencode-rune/.../session/inbox/send.rs:218-220`.
+/// Mode-aware send. Follows `vendor/opencode/packages/desktop/.../session/inbox/send.rs:218-220`.
 /// Stark-owned UI note: modifier wiring (Mod/Alt+Enter) is not yet exposed by
 /// every composer surface, so callers pass `Default` unless they know the mode.
 pub fn stage_send_with_mode(s: &mut RuneTranscriptState, mode: crate::stream::SubmitMode) -> bool {
@@ -2157,10 +2268,6 @@ pub fn remove_attachment_from(
     {
         *error = None;
     }
-}
-
-pub fn remove_draft_attachment(s: &mut RuneTranscriptState, target: &str) {
-    remove_attachment_from(&mut s.draft_attachments, &mut s.attachments_error, target);
 }
 
 /// The dock's attach button / dashed tile: one native file dialog per pick
@@ -2529,6 +2636,7 @@ fn recover_native(
     if !catch_up_native(
         host,
         port,
+        chat_id,
         &log_base,
         state_path,
         active_path,
@@ -2593,6 +2701,36 @@ fn probe_settled_native(
     true
 }
 
+/// After a durable replay pass, forward the canonical companions
+/// (step identity, tool completions) from the projector-derived session
+/// log so replayed tool rows enrich to full outputs and real call ids
+/// (ledger gap 7, incremental adoption). Best-effort: any failure here
+/// leaves the Stark replay exactly as it was.
+#[cfg(not(target_arch = "wasm32"))]
+fn forward_canonical_enrichment(
+    host: &str,
+    port: u16,
+    chat_id: &str,
+    tx: &std::sync::mpsc::Sender<crate::stream::SseFrame>,
+) {
+    use crate::stream::SseFrame;
+    let path = format!("/api/experimental/session/{chat_id}/log");
+    let mut on_frame = |frame: SseFrame| -> bool {
+        if frame.event == "log.synced" {
+            return false;
+        }
+        if matches!(
+            frame.event.as_str(),
+            "session.step.started" | "session.tool.success" | "session.tool.failed"
+        ) {
+            tx.send(frame).is_ok()
+        } else {
+            true
+        }
+    };
+    let _ = crate::transport::get_sse(host, port, &path, &mut on_frame);
+}
+
 /// Durable catch-up: replay `/log` from the machine's cursor, apply the
 /// durable frames the machine keeps, drain the buffered live handoff, and
 /// reconcile when the machine asks for the final state. Returns false when
@@ -2602,6 +2740,7 @@ fn probe_settled_native(
 fn catch_up_native(
     host: &str,
     port: u16,
+    chat_id: &str,
     log_base: &str,
     state_path: &str,
     active_path: &str,
@@ -2703,6 +2842,11 @@ fn catch_up_native(
         }
         if stop || driver.is_terminal() {
             return false;
+        }
+        // The replay pass landed (log.synced seen): enrich it with the
+        // canonical companions before any fetch-state/resync/live step.
+        if synced {
+            forward_canonical_enrichment(host, port, chat_id, tx);
         }
         // Interpret the pass's terminal effects before looping.
         let mut saw_fetch_state = false;
@@ -3046,7 +3190,17 @@ async fn recover_wasm(
         }
     }
     let log_base = format!("/api/chats/{chat_id}/log");
-    if !catch_up_wasm(&log_base, state_path, active_path, driver, tx, budget).await {
+    if !catch_up_wasm(
+        chat_id,
+        &log_base,
+        state_path,
+        active_path,
+        driver,
+        tx,
+        budget,
+    )
+    .await
+    {
         return false;
     }
     sleep_ms(RUN_RECOVERY_BASE_MS as i32).await;
@@ -3100,9 +3254,37 @@ async fn probe_settled_wasm(
     true
 }
 
+/// Wasm twin of the native canonical-enrichment forward (gap 7).
+#[cfg(target_arch = "wasm32")]
+async fn forward_canonical_enrichment_wasm(
+    chat_id: &str,
+    tx: &std::sync::mpsc::Sender<crate::stream::SseFrame>,
+) {
+    use crate::stream::SseFrame;
+    let path = format!("/api/experimental/session/{chat_id}/log");
+    let mut on_frame = |frame: SseFrame| -> bool {
+        if frame.event == "log.synced" {
+            return false;
+        }
+        if matches!(
+            frame.event.as_str(),
+            "session.step.started" | "session.tool.success" | "session.tool.failed"
+        ) {
+            tx.send(frame).is_ok()
+        } else {
+            true
+        }
+    };
+    if let Ok(response) = crate::transport::open_sse(&path).await {
+        let _ = crate::transport::read_sse(response, &mut on_frame).await;
+    }
+}
+
 /// Wasm twin of [`catch_up_native`].
 #[cfg(target_arch = "wasm32")]
+#[allow(clippy::too_many_arguments)]
 async fn catch_up_wasm(
+    chat_id: &str,
     log_base: &str,
     state_path: &str,
     active_path: &str,
@@ -3199,6 +3381,11 @@ async fn catch_up_wasm(
         }
         if stop || driver.is_terminal() {
             return false;
+        }
+        // The replay pass landed (log.synced seen): enrich it with the
+        // canonical companions before any fetch-state/resync/live step.
+        if synced {
+            forward_canonical_enrichment_wasm(chat_id, tx).await;
         }
         let mut saw_fetch_state = false;
         let mut saw_settle = false;
@@ -3381,7 +3568,7 @@ fn admit_busy_prompt(
 }
 
 /// Byte-identical submit-mode entry point for dock sends.
-/// Follows `vendor/opencode-rune/apps/desktop/src/session/inbox/send.rs:9-22,218-220`:
+/// Follows `vendor/opencode/packages/desktop/apps/desktop/src/session/inbox/send.rs:9-22,218-220`:
 /// `Default` follows the follow-up preference (Stark default `steer`),
 /// `Alternate` (Mod+Enter) flips it, `QueueFirst` (Alt+Enter) always queues
 /// while busy, `InPlace` sends without scrolling (same delivery as `Default`).
@@ -3403,7 +3590,7 @@ pub fn stage_send_with_mode_and_attachments(
     // `send.rs:226`. No second live bubble, no second driver: the live run's
     // step loop picks the row up (`stark-core/src/lib.rs` steer intake top of
     // `turn_loop`, follow-up at turn end — mirrors `SessionInbox.plan`).
-    // DIVERGES FROM vendor/opencode-rune (apps/desktop/src/session/inbox/send.rs):
+    // DIVERGES FROM vendor/opencode/packages/desktop (apps/desktop/src/session/inbox/send.rs):
     // Stark has no follow-up preference UI yet, so `Default` while busy is
     // always `steer`; `Alternate` flips to `queue`. The preference itself is
     // Stark-owned UI to be added later.
@@ -3645,7 +3832,10 @@ pub fn finalize_run(s: &mut RuneTranscriptState, error: Option<String>, stopped:
         return false;
     };
     if let Some(accum) = s.rows[index].accum.as_mut() {
-        accum.close_reasoning(crate::clock::monotonic_millis() as u64);
+        // Same clock domain as the delta stamps (`stream.rs` applies with
+        // wall `now_millis`): mixing the monotonic domain here zeroed the
+        // final thought's duration on every run.
+        accum.close_reasoning(crate::clock::now_millis());
     }
     let Some(accum) = s.rows[index].accum.take() else {
         return false;
@@ -3801,6 +3991,12 @@ pub enum Thread {
 pub trait TranscriptHost {
     fn thread(&self, which: Thread) -> &RuneTranscriptState;
     fn thread_mut(&mut self, which: Thread) -> &mut RuneTranscriptState;
+    /// Commit a staged revert before sending (upstream
+    /// `commit_staged_revert`): truncates locally + server-side and
+    /// defers the prompt until the truncate lands. True when deferred.
+    fn commit_staged_revert(&mut self, _which: Thread) -> bool {
+        false
+    }
 }
 
 impl TranscriptHost for RuneTranscriptState {
@@ -3809,6 +4005,14 @@ impl TranscriptHost for RuneTranscriptState {
     }
     fn thread_mut(&mut self, _which: Thread) -> &mut RuneTranscriptState {
         self
+    }
+    fn commit_staged_revert(&mut self, _which: Thread) -> bool {
+        let session = self.chat_id.clone();
+        let deferred = self.begin_revert_commit();
+        if deferred {
+            opencode_feature_history::rewind::commit_staged_revert(self, &session);
+        }
+        deferred
     }
 }
 impl crate::settings::SettingsHost for RuneTranscriptState {
@@ -3831,15 +4035,77 @@ pub fn transcript_view(s: &RuneTranscriptState, cx: &mut Cx<RuneTranscriptState>
     unsafe {
         TRANSCRIPT_WINDOW = (w, h);
     }
-    transcript_body::<RuneTranscriptState>(s, Thread::Main)
+    let mut root = transcript_body::<RuneTranscriptState>(s, Thread::Main);
+    let pal = session_view::palette::pal(true);
+    root = root.children(session_view::overlays(s, &pal, cx));
+    root = root.children(opencode_ui::popup::view(s, &pal));
+    if s.jump.open() {
+        let [scrim, card] = opencode_feature_history::message_nav::jump::view(s, &pal, cx);
+        root = root.child(scrim).child(card);
+    }
+    if <RuneTranscriptState as opencode_feature_history::ForkHost>::fork(s).is_open() {
+        let [scrim, card] = opencode_feature_history::fork::view(s, &pal, cx);
+        root = root.child(scrim).child(card);
+    }
+    if let Some(toast) = opencode_ui::toast::view(s, &pal) {
+        root = root.child(toast);
+    }
+    // Canonical Find shortcuts + question keys (arrows/Enter/digits)
+    // while a question shows.
+    root.on_key(
+        |s: &mut RuneTranscriptState, key: &rune::KeyEvent, tx: &mut rune::Tx| {
+            if s.jump.open() && opencode_feature_history::message_nav::jump::key(s, key, tx) {
+                return true;
+            }
+            if opencode_ui::keymap::Bind::JumpToMessage.matches_tx(key, tx) {
+                return opencode_feature_history::message_nav::jump::open(s, tx);
+            }
+            if opencode_ui::keymap::Bind::MessagePrev.matches_tx(key, tx) {
+                opencode_feature_history::message_nav::navigate(s, -1, tx);
+                return true;
+            }
+            if opencode_ui::keymap::Bind::MessageNext.matches_tx(key, tx) {
+                opencode_feature_history::message_nav::navigate(s, 1, tx);
+                return true;
+            }
+            if opencode_ui::keymap::Bind::AutoAccept.matches_tx(key, tx) {
+                let next = !s.settings.live.auto_accept_permissions;
+                s.settings.set_auto_accept_permissions(next);
+                let (title, description) = if next {
+                    (
+                        opencode_i18n::t!("toast.permissions.autoaccept.on.title"),
+                        opencode_i18n::t!("toast.permissions.autoaccept.on.description"),
+                    )
+                } else {
+                    (
+                        opencode_i18n::t!("toast.permissions.autoaccept.off.title"),
+                        opencode_i18n::t!("toast.permissions.autoaccept.off.description"),
+                    )
+                };
+                opencode_ui::toast::say(s, title, description);
+                return true;
+            }
+            opencode_feature_find::shortcut(s, key, tx)
+                || opencode_feature_find::dismiss_key(s, key, tx)
+                || session_view::dock::question::key(s, key, tx)
+        },
+    )
 }
 
 /// Transcript body shared by the standalone view and the shell: rows read
 /// `s`, handlers resolve through `S: TranscriptHost` for `which` thread.
-pub fn transcript_body<S: TranscriptHost + crate::settings::SettingsHost + 'static>(
-    s: &RuneTranscriptState,
+pub fn transcript_body<
+    S: TranscriptHost
+        + crate::settings::SettingsHost
+        + session_view::TimelineHost
+        + session_view::dock::DockHost
+        + opencode_feature_timeline_extras::TodosHost
+        + 'static,
+>(
+    host: &S,
     which: Thread,
 ) -> El {
+    let s = host.thread(which);
     // Thread-local running banner lives in `transcript_body` (the shell's
     // sheet drops its own when the thread is live — see `sheet_running`).
     if s.live {
@@ -3849,47 +4115,39 @@ pub fn transcript_body<S: TranscriptHost + crate::settings::SettingsHost + 'stat
             .grow(1.0)
             .min_h(0.0)
             .fill(bg())
-            .child(transcript_view_body::<S>(s, which));
+            .child(transcript_view_body::<S>(host, which));
     }
-    transcript_view_body::<S>(s, which)
+    transcript_view_body::<S>(host, which)
 }
 
 /// The body without the live banner (sheet uses this + its own banner).
-pub fn transcript_view_body<S: TranscriptHost + crate::settings::SettingsHost + 'static>(
-    s: &RuneTranscriptState,
+pub fn transcript_view_body<
+    S: TranscriptHost
+        + crate::settings::SettingsHost
+        + session_view::TimelineHost
+        + session_view::dock::DockHost
+        + opencode_feature_timeline_extras::TodosHost
+        + 'static,
+>(
+    host: &S,
     which: Thread,
 ) -> El {
-    let mut root = transcript_body_with::<S>(s, which, true, false, true, 0.0, 0.0, false);
-    // The app docks this beside the chat; the standalone transcript overlays
-    // it on the right edge so the drill still has a home outside the shell.
-    if let Some(panel) = subagent_panel::<S>(s, which, None, 420.0) {
-        root = root.child(
-            col()
-                .key("subagent-panel-overlay")
-                .pin(None, Some(0.0), Some(0.0), Some(0.0))
-                .h_full()
-                .child(panel),
-        );
+    let s = host.thread(which);
+    let mut root = transcript_body_with::<S>(host, which, true, false, true, 0.0, 0.0, false);
+    // The drill replaces the standalone view while open: composing the
+    // canonical virtual scroll beside/over the legacy drill scroll trips
+    // a Rune layout store bug (taffy index panic in growth computation).
+    // The shell docks the same panel beside its sheet without the panic
+    // (different composition); the standalone window is a dev surface.
+    if let Some(panel) = subagent_panel::<S>(host, s, which, None, 420.0) {
+        root = panel;
     }
     root
 }
 
-/// Deduped home transcript state (`MessageStream`): agent rows that merely
-/// repeat an error row disappear, and rows group under local-day dividers.
-struct HomeRows {
-    visible: Vec<bool>,
-    dividers: Vec<Option<String>>,
-    /// `retryMap`: the last user prompt at or before each row. The reference UI builds it
-    /// over the deduped list, so hidden internal/duplicate rows never leak a
-    /// prompt. Empty prompt is a valid value (the retry button is still shown).
-    retry_prompts: Vec<String>,
-}
-
 #[cfg(test)]
 thread_local! {
-    /// Transcript view builds on this thread.
-    /// `scrolling_a_settled_home_transcript_does_not_rebuild_the_view` resets
-    /// it before a scroll and expects Rune to reuse every mounted row.
+    /// Transcript view builds on this thread (test instrumentation).
     static TRANSCRIPT_VIEW_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -3899,502 +4157,6 @@ fn raw_of(row: &RowData) -> &str {
     } else {
         &row.raw_body
     }
-}
-
-/// FNV-1a over the row keys, with a separator between keys. A cheap version
-/// for `virtual_rows_version`: any append, replace or reorder changes it, so
-/// Rune may skip calling `key` for every row without risking stale keys.
-fn row_keys_fingerprint(rows: &[RowData]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for row in rows {
-        for &b in row.key.as_bytes() {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        h ^= 0xff;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
-}
-
-/// `MessageBubble`'s `src`: the persisted URL or the chat attachment endpoint.
-/// The native image cache can also decode the upload's local path.
-fn attachment_has_src(s: &RuneTranscriptState, file: &ChatAttachment) -> bool {
-    file.url.as_deref().is_some_and(|url| !url.is_empty())
-        || (!s.workspace_id.is_empty() && !s.chat_id.is_empty() && !file.id.is_empty())
-        || (!file.path.is_empty() && std::path::Path::new(&file.path).exists())
-}
-
-/// Open a message attachment the way the reference UI's anchor does: the explicit URL,
-/// or the local upload path as a `file:` URL. Server-only attachments have
-/// no native download endpoint, so they keep the anchor's visual but no press.
-fn attachment_open_url(s: &RuneTranscriptState, file: &ChatAttachment) -> Option<String> {
-    let _ = s;
-    #[cfg(target_arch = "wasm32")]
-    let absolute = |url: &str| {
-        if url.starts_with('/') {
-            crate::transport::api_url(url)
-        } else {
-            url.to_string()
-        }
-    };
-    #[cfg(not(target_arch = "wasm32"))]
-    let absolute = |url: &str| url.to_string();
-    if let Some(url) = file.url.as_deref().filter(|url| !url.is_empty()) {
-        return Some(absolute(url));
-    }
-    if !file.path.is_empty() && std::path::Path::new(&file.path).exists() {
-        let path = file.path.replace('\\', "/");
-        return Some(format!("file:///{}", path.trim_start_matches('/')));
-    }
-    #[cfg(target_arch = "wasm32")]
-    if !s.workspace_id.is_empty() && !s.chat_id.is_empty() && !file.id.is_empty() {
-        return Some(absolute(&format!(
-            "/api/workspaces/{}/chats/{}/attachments/{}",
-            s.workspace_id, s.chat_id, file.id
-        )));
-    }
-    None
-}
-
-fn attachment_image(
-    s: &RuneTranscriptState,
-    file: &ChatAttachment,
-    size: f32,
-) -> Option<rune::Image> {
-    crate::image_cache::attachment(file, size, &s.workspace_id, &s.chat_id)
-}
-
-/// Where an audio row can play from. Local files stay local; API/remote
-/// sources are resolved by the engine (native cache or web Blob URL).
-fn audio_source(
-    t: &RuneTranscriptState,
-    file: &ChatAttachment,
-) -> Option<crate::audio::AudioSource> {
-    if !file.path.is_empty() && std::path::Path::new(&file.path).is_file() {
-        return Some(crate::audio::AudioSource::File(std::path::PathBuf::from(
-            &file.path,
-        )));
-    }
-    if let Some(url) = attachment_open_url(t, file) {
-        if let Some(path) = url.strip_prefix("file://") {
-            let path = path.trim_start_matches('/');
-            return Some(crate::audio::AudioSource::File(std::path::PathBuf::from(
-                path,
-            )));
-        }
-        if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("blob:") {
-            return Some(crate::audio::AudioSource::Url(url));
-        }
-        #[cfg(target_arch = "wasm32")]
-        return Some(crate::audio::AudioSource::Url(crate::transport::api_url(
-            &url,
-        )));
-        #[cfg(not(target_arch = "wasm32"))]
-        if !t.workspace_id.is_empty() && !t.chat_id.is_empty() && !file.id.is_empty() {
-            return Some(crate::audio::AudioSource::Url(format!(
-                "http://{}:{}/api/workspaces/{}/chats/{}/attachments/{}",
-                t.api_host, t.api_port, t.workspace_id, t.chat_id, file.id
-            )));
-        }
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    if !t.workspace_id.is_empty() && !t.chat_id.is_empty() && !file.id.is_empty() {
-        return Some(crate::audio::AudioSource::Url(format!(
-            "http://{}:{}/api/workspaces/{}/chats/{}/attachments/{}",
-            t.api_host, t.api_port, t.workspace_id, t.chat_id, file.id
-        )));
-    }
-    None
-}
-
-fn audio_clock(seconds: f64) -> String {
-    if !seconds.is_finite() || seconds < 0.0 {
-        return "--:--".to_string();
-    }
-    let total = seconds.floor() as u64;
-    format!("{}:{:02}", total / 60, total % 60)
-}
-
-/// Inline player for one attachment. The row keeps the reference UI's `.message-audio`
-/// container; the controls are Stark-native, so play/pause, seek, time and
-/// mute read the same on every desktop.
-fn home_audio_row<S: TranscriptHost + 'static>(
-    s: &S,
-    which: Thread,
-    file: &ChatAttachment,
-    id: &str,
-    key: String,
-) -> El {
-    use crate::audio::AudioStatus;
-
-    let t = s.thread(which);
-    let snapshot = t.audio.snapshot(id).unwrap_or_default();
-    let status = snapshot.status;
-    let playing = status == AudioStatus::Playing;
-    let loading = status == AudioStatus::Loading;
-    let failed = status == AudioStatus::Failed;
-    let duration = snapshot.duration;
-    let progress = snapshot.progress();
-    let muted = snapshot.muted;
-    let source = audio_source(t, file);
-    let open_url = attachment_open_url(t, file);
-    let border = t.hover.border(
-        format!("{key}-hover-border"),
-        home_rgba(255.0, 255.0, 255.0, 0.1),
-    );
-    let set_border = border.clone();
-    let play_id = id.to_string();
-    let play_source = source.clone();
-    let seek_id = id.to_string();
-    let mute_id = id.to_string();
-    let mut player = row()
-        .key(key.clone())
-        .role("group")
-        .label(format!("Audio: {}", file.name))
-        .help(file.name.clone())
-        .items_center()
-        .gap(6.0)
-        .w(280.0)
-        .max_w(280.0)
-        .px(7.0)
-        .py(5.0)
-        .radius(9.0)
-        .border(1.0, home_rgba(255.0, 255.0, 255.0, 0.1))
-        .border_layout()
-        .fill(home_rgba(0.0, 0.0, 0.0, 0.18))
-        .hover(home_rgba(255.0, 255.0, 255.0, 0.045))
-        .live_border(border.smooth(crate::motion::HOVER_SPRING))
-        .hover_group()
-        .on_hover_change(move |_s: &mut S, inside, tx| {
-            set_border.set(if inside {
-                home_rgba(255.0, 255.0, 255.0, 0.22)
-            } else {
-                home_rgba(255.0, 255.0, 255.0, 0.1)
-            });
-            tx.live_only();
-        })
-        .child(
-            rune::el()
-                .size(14.0, 14.0)
-                .inert()
-                .shape(crate::lucide_audio_lines(14.0, home_ink("#cfcfd6"))),
-        )
-        .child(
-            rune::el()
-                .key(format!("{key}-play"))
-                .role("button")
-                .focusable(true)
-                .label(if playing { "Pause audio" } else { "Play audio" })
-                .help(if playing { "Pause" } else { "Play" })
-                .size(22.0, 22.0)
-                .radius(6.0)
-                .center()
-                .hover(home_rgba(255.0, 255.0, 255.0, 0.075))
-                .hover_group()
-                .disabled(loading)
-                .opacity(if loading { 0.45 } else { 1.0 })
-                .on_press(move |s: &mut S| {
-                    if loading {
-                        return;
-                    }
-                    let thread = s.thread_mut(which);
-                    match thread.audio.snapshot(&play_id).map(|snap| snap.status) {
-                        Some(AudioStatus::Playing) => thread.audio.pause(&play_id),
-                        Some(AudioStatus::Paused | AudioStatus::Ready | AudioStatus::Ended) => {
-                            thread.audio.resume(&play_id)
-                        }
-                        _ => {
-                            if let Some(source) = play_source.clone() {
-                                thread.audio.play(&play_id, source);
-                            }
-                        }
-                    }
-                })
-                .child(if playing {
-                    rune::el()
-                        .size(12.0, 12.0)
-                        .inert()
-                        .shape(crate::icons::pause(12.0, home_ink("#e4e4e7")))
-                } else {
-                    rune::el()
-                        .size(12.0, 12.0)
-                        .inert()
-                        .shape(crate::icons::play(12.0, home_ink("#e4e4e7")))
-                }),
-        );
-    if failed {
-        player = player.child(
-            text(
-                snapshot
-                    .error
-                    .clone()
-                    .unwrap_or_else(|| "Can't play this audio.".to_string()),
-            )
-            .grow(1.0)
-            .min_w(0.0)
-            .font(rune::tok::TextStyle::new(10.0, 400.0))
-            .wrap()
-            .color(home_ink("#fda4af")),
-        );
-        if let Some(url) = open_url {
-            player = player.child(
-                rune::el()
-                    .key(format!("{key}-open"))
-                    .role("button")
-                    .focusable(true)
-                    .label("Open audio")
-                    .help("Open externally")
-                    .h(20.0)
-                    .px(6.0)
-                    .radius(5.0)
-                    .center()
-                    .hover(home_rgba(255.0, 255.0, 255.0, 0.08))
-                    .hover_group()
-                    .on_press(move |_s: &mut S, tx: &mut rune::Tx| {
-                        let _ = tx.open_url(&url);
-                    })
-                    .child(
-                        text("Open")
-                            .font(rune::tok::TextStyle::new(10.0, 600.0))
-                            .color(home_ink("#e4e4e7")),
-                    ),
-            );
-        }
-    } else {
-        let seek_duration = duration;
-        let track = row()
-            .key(format!("{key}-seek"))
-            .role("slider")
-            .label("Audio position")
-            .grow(1.0)
-            .min_w(56.0)
-            .h(18.0)
-            .items_center()
-            .on_drag(
-                move |s: &mut S, drag: &mut rune::Drag, _tx: &mut rune::Tx| {
-                    let Some(duration) = seek_duration else {
-                        return;
-                    };
-                    if !matches!(drag.phase, rune::Phase::Down | rune::Phase::Move) {
-                        return;
-                    }
-                    let fraction = if drag.w > 0.0 {
-                        (drag.x / drag.w).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    s.thread_mut(which)
-                        .audio
-                        .seek(&seek_id, duration * fraction as f64);
-                },
-            )
-            .child(
-                rune::el()
-                    .w_full()
-                    .h(4.0)
-                    .radius(2.0)
-                    .fill(home_rgba(255.0, 255.0, 255.0, 0.12))
-                    .child(
-                        rune::el()
-                            .w_frac(progress)
-                            .h(4.0)
-                            .radius(2.0)
-                            .fill(home_rgba(255.0, 255.0, 255.0, 0.58)),
-                    ),
-            );
-        player = player.child(track).child(
-            text(format!(
-                "{} / {}",
-                audio_clock(snapshot.position),
-                duration.map_or("--:--".to_string(), audio_clock)
-            ))
-            .key(format!("{key}-time"))
-            .w(58.0)
-            .font(crate::motion::tabular(rune::tok::TextStyle::new(
-                9.5, 400.0,
-            )))
-            .color(home_ink("#8d8d96")),
-        );
-    }
-    player = player.child(
-        rune::el()
-            .key(format!("{key}-mute"))
-            .role("button")
-            .focusable(true)
-            .label(if muted { "Unmute audio" } else { "Mute audio" })
-            .help(if muted { "Unmute" } else { "Mute" })
-            .size(18.0, 18.0)
-            .radius(4.0)
-            .center()
-            .hover(home_rgba(255.0, 255.0, 255.0, 0.075))
-            .hover_group()
-            .on_press(move |s: &mut S| {
-                let thread = s.thread_mut(which);
-                let muted = thread
-                    .audio
-                    .snapshot(&mute_id)
-                    .is_some_and(|snapshot| snapshot.muted);
-                thread.audio.set_muted(&mute_id, !muted);
-            })
-            .child(rune::el().size(12.0, 12.0).inert().shape(if muted {
-                crate::icons::volume_x(12.0, home_ink("#8d8d96"))
-            } else {
-                crate::icons::volume(12.0, home_ink("#8d8d96"))
-            })),
-    );
-    player
-}
-
-/// `MessageBubble`’s `.message-attachments`: 86×66 image buttons, inline
-/// audio players and file chips.
-fn home_message_attachments<S: TranscriptHost + 'static>(
-    s: &S,
-    which: Thread,
-    r: &RowData,
-) -> Option<El> {
-    if r.attachments.is_empty() {
-        return None;
-    }
-    let t = s.thread(which);
-    let mut deck = row()
-        .key(format!("{}-attachments", r.key))
-        .flex_wrap()
-        .items_center()
-        .gap(6.0)
-        .mt(9.0);
-    for (index, file) in r.attachments.iter().enumerate() {
-        let id = if file.id.is_empty() {
-            index.to_string()
-        } else {
-            file.id.clone()
-        };
-        let key = format!("{}-file-{}", r.key, id);
-        let has_src = attachment_has_src(t, file);
-        if file.is_image && has_src {
-            let image = attachment_image(t, file, 86.0);
-            let mut button = rune::el()
-                .key(key.clone())
-                .role("button")
-                .focusable(true)
-                .label(format!("Open {}", file.name))
-                .size(86.0, 66.0)
-                .radius(9.0)
-                .border(1.0, home_rgba(255.0, 255.0, 255.0, 0.11))
-                .border_layout()
-                .fill(home_rgba(0.0, 0.0, 0.0, 0.2))
-                .clip_rounded(9.0);
-            if let Some(image) = image {
-                // `.message-image:hover img { transform: scale(1.04) }`.
-                // The button clips; only the image scales, so the 1 px frame
-                // and the deck geometry stay put.
-                let scale = t.hover.scale(format!("{key}-zoom"), 1.0);
-                let on_hover = scale.clone();
-                button = button
-                    .on_hover_change(move |_s: &mut S, inside, tx| {
-                        on_hover.set(if inside { 1.04 } else { 1.0 });
-                        tx.live_only();
-                    })
-                    .child(
-                        rune::el()
-                            .size(84.0, 64.0)
-                            .radius(8.0)
-                            .live_scale(scale.smooth(crate::motion::HOVER_SPRING))
-                            .pixels_fit(image.pixels(), rune::SurfaceFit::Fill)
-                            .inert(),
-                    );
-            } else {
-                button = button.center().child(
-                    rune::el()
-                        .size(16.0, 16.0)
-                        .inert()
-                        .shape(crate::lucide_image(16.0, home_ink("#c9c9d1"))),
-                );
-            }
-            let file = file.clone();
-            deck = deck.child(button.on_press(move |s: &mut S| {
-                s.thread_mut(which).attachment_preview = Some(file.clone());
-            }));
-            continue;
-        }
-        if file.is_audio() && has_src {
-            deck = deck.child(home_audio_row::<S>(s, which, file, &id, key));
-            continue;
-        }
-        let src = has_src;
-        let previewable = crate::document_preview::is_previewable(file);
-        let open = attachment_open_url(t, file);
-        let border = t.hover.border(
-            format!("{key}-hover-border"),
-            home_rgba(255.0, 255.0, 255.0, 0.1),
-        );
-        let set_border = border.clone();
-        let mut chip = row()
-            .key(key)
-            .role(if previewable { "button" } else { "link" })
-            .label(if previewable {
-                format!("Preview {}", file.name)
-            } else {
-                format!("Download {}", file.name)
-            })
-            .items_center()
-            .gap(5.0)
-            .max_w(220.0)
-            .px(7.0)
-            .py(5.0)
-            .radius(8.0)
-            .border(1.0, home_rgba(255.0, 255.0, 255.0, 0.1))
-            .border_layout()
-            .fill(home_rgba(0.0, 0.0, 0.0, 0.16))
-            .hover(home_rgba(255.0, 255.0, 255.0, 0.055))
-            .live_border(border.smooth(crate::motion::HOVER_SPRING))
-            .hover_group()
-            .on_hover_change(move |_s: &mut S, inside, tx| {
-                set_border.set(if inside {
-                    home_rgba(255.0, 255.0, 255.0, 0.22)
-                } else {
-                    home_rgba(255.0, 255.0, 255.0, 0.1)
-                });
-                tx.live_only();
-            })
-            .child(rune::el().size(14.0, 14.0).inert().shape(if file.is_image {
-                crate::lucide_image(14.0, home_ink("#cdcdd4"))
-            } else {
-                crate::lucide_file_text(14.0, home_ink("#cdcdd4"))
-            }))
-            .child(
-                text(file.name.clone())
-                    .min_w(0.0)
-                    .grow(1.0)
-                    .truncate()
-                    .font(rune::tok::TextStyle::new(11.0, 400.0))
-                    .color(home_ink("#cdcdd4"))
-                    .group_color(home_ink("#ffffff")),
-            );
-        if src && !previewable {
-            chip = chip.child(
-                rune::el()
-                    .size(12.0, 12.0)
-                    .opacity(0.6)
-                    .inert()
-                    .shape(crate::lucide_download(12.0, home_ink("#cdcdd4"))),
-            );
-        }
-        if previewable {
-            let file = file.clone();
-            chip = chip
-                .help(format!("Preview {}", file.name))
-                .on_press(move |s: &mut S| {
-                    crate::document_preview::start(s.thread_mut(which), file.clone());
-                });
-        } else if let Some(url) = open {
-            chip = chip.on_press(move |_: &mut S, tx: &mut rune::Tx| {
-                let _ = tx.open_url(&url);
-            });
-        }
-        deck = deck.child(chip);
-    }
-    Some(deck)
 }
 
 /// `message-lightbox`: fixed full-viewport preview with Rune-Kit's zoom/pan
@@ -4514,33 +4276,6 @@ pub fn attachment_lightbox<S: TranscriptHost + 'static>(
     })
 }
 
-/// `MessageBubble.copyMessage`: write the row's raw text and hold the
-/// reference UI's 1.5s Check state. Every role gets the same confirmation —
-/// user, error and agent copy feel identical.
-fn copy_message<S: TranscriptHost + 'static>(
-    s: &mut S,
-    which: Thread,
-    key: &str,
-    text: String,
-    tx: &mut rune::Tx,
-) {
-    tx.copy(text);
-    s.thread_mut(which)
-        .copied_messages
-        .insert(key.to_string(), crate::clock::now_millis());
-    // Poll again when the 1.5s window ends even if nothing else moves.
-    tx.wake_after(std::time::Duration::from_millis(50));
-}
-
-/// First press arms the row; the 3.2s poll timeout disarms it. The reference UI keeps
-/// this state local to each `MessageBubble`.
-fn arm_rewind<S: TranscriptHost + 'static>(s: &mut S, which: Thread, key: &str, tx: &mut rune::Tx) {
-    s.thread_mut(which)
-        .rewind_armed
-        .insert(key.to_string(), crate::clock::now_millis());
-    tx.wake_after(std::time::Duration::from_millis(50));
-}
-
 /// Detach the active stream before `/rewind`: like `abortRef.current.abort()`
 /// followed by `resetStream()`, no partial is finalized or persisted. The
 /// server truncates and the fetched history replaces these rows.
@@ -4636,6 +4371,84 @@ fn start_rewind(s: &mut RuneTranscriptState, row_id: String, attachments: Vec<Ch
             Ok(RewindOk {
                 row_id: row_id.clone(),
                 prompt,
+                attachments,
+                rows: crate::chats::parse_messages(&page),
+            })
+        }
+        .await;
+        let _ = tx.send(result);
+    });
+}
+
+/// Commit a staged revert server-side (gap 11 `POST /revert/commit`)
+/// instead of Stark's destructive `/rewind`: the staged boundary the
+/// machine staged is what commits, then the truncated page refetches into
+/// the same `RewindOk` settlement `apply_rewind` consumes.
+pub fn commit_revert_row(
+    s: &mut RuneTranscriptState,
+    row_id: &str,
+    attachments: Vec<ChatAttachment>,
+) {
+    start_revert_commit(s, row_id.to_string(), attachments);
+}
+
+fn start_revert_commit(
+    s: &mut RuneTranscriptState,
+    row_id: String,
+    attachments: Vec<ChatAttachment>,
+) {
+    if s.rewind_inbox.is_some() {
+        return;
+    }
+    s.rewind_armed.remove(&row_id);
+    detach_live_run(s);
+    if s.chat_id.trim().is_empty() {
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let (host, port) = (s.api_host.clone(), s.api_port);
+    let (workspace, chat) = (s.workspace_id.clone(), s.chat_id.clone());
+    let (tx, rx) = std::sync::mpsc::channel();
+    s.rewind_inbox = Some(rx);
+    #[cfg(not(target_arch = "wasm32"))]
+    std::thread::spawn(move || {
+        let result = (|| -> Result<RewindOk, String> {
+            crate::transport::send_json(
+                &host,
+                port,
+                "POST",
+                &format!("/api/session/{chat}/revert/commit"),
+                &serde_json::json!({}),
+            )?;
+            let page = crate::transport::get_json(
+                &host,
+                port,
+                &format!("/api/workspaces/{workspace}/chats/{chat}"),
+            )?;
+            Ok(RewindOk {
+                row_id: row_id.clone(),
+                prompt: String::new(),
+                attachments,
+                rows: crate::chats::parse_messages(&page),
+            })
+        })();
+        let _ = tx.send(result);
+    });
+    #[cfg(target_arch = "wasm32")]
+    wasm_bindgen_futures::spawn_local(async move {
+        let result = async {
+            crate::transport::fetch_send(
+                "POST",
+                &format!("/api/session/{chat}/revert/commit"),
+                Some(&serde_json::json!({})),
+            )
+            .await?;
+            let page =
+                crate::transport::fetch_json(&format!("/api/workspaces/{workspace}/chats/{chat}"))
+                    .await?;
+            Ok(RewindOk {
+                row_id: row_id.clone(),
+                prompt: String::new(),
                 attachments,
                 rows: crate::chats::parse_messages(&page),
             })
@@ -4803,7 +4616,92 @@ fn drill_row_from_msg(r: &ChatMsgRow) -> RowData {
         run_usage: r.run_usage.clone(),
         artifacts: r.artifacts.clone(),
         attachments: r.attachments.clone(),
+        metadata: r.metadata.clone(),
         ..RowData::default()
+    }
+}
+
+/// Cheap signature over drill rows + identity (sync guard for the
+/// synthetic canonical drill thread).
+fn drill_rows_sig(rows: &[RowData], child_id: &str, live: bool) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut mix = |v: u64| {
+        h ^= v.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    for b in child_id.bytes() {
+        mix(u64::from(b));
+    }
+    mix(rows.len() as u64);
+    mix(live as u64);
+    let mut total = 0u64;
+    for row in rows {
+        total = total.wrapping_add(row.body.len() as u64);
+        total = total.wrapping_add(row.timeline.len() as u64);
+    }
+    mix(total);
+    if let Some(last) = rows.last() {
+        for b in last.key.bytes() {
+            mix(u64::from(b));
+        }
+        mix(last.body.len() as u64);
+    }
+    h
+}
+
+impl RuneTranscriptState {
+    /// Sync the synthetic drill thread from `rows` (child history) and
+    /// return its bridged canonical transcript. Interior-mutable so the
+    /// drill view (which only has `&self`) can maintain it per frame.
+    pub fn sync_drill_canonical(
+        &self,
+        rows: &[RowData],
+        child_id: &str,
+        workspace_id: &str,
+        model: &str,
+        live: bool,
+    ) -> std::rc::Rc<opencode_kit::model::Transcript> {
+        let sig = drill_rows_sig(rows, child_id, live);
+        let mut slot = self.drill_canonical.borrow_mut();
+        let thread = slot.get_or_insert_with(|| Box::new(RuneTranscriptState::new_empty()));
+        if self.drill_canonical_sig.get() != sig {
+            thread.rows = rows.to_vec();
+            thread.chat_id = child_id.to_string();
+            thread.workspace_id = workspace_id.to_string();
+            thread.model = model.to_string();
+            thread.live = live;
+            // The synthetic thread's own caches start clean per sync.
+            *thread.canonical_cache.borrow_mut() = None;
+            self.drill_canonical_sig.set(sig);
+        }
+        crate::transcript_bridge::canonical_transcript(thread)
+    }
+
+    /// The open drill's canonical transcript + fingerprint, when `session`
+    /// is the drill's child (host `with_transcript` fallback).
+    pub fn drill_canonical(
+        &self,
+        session: &str,
+    ) -> Option<(std::rc::Rc<opencode_kit::model::Transcript>, u64)> {
+        let drill = self.active_subagent.as_ref()?;
+        if drill.child_id != session {
+            return None;
+        }
+        let rows = drill.rows.clone();
+        let transcript = self.sync_drill_canonical(
+            &rows,
+            &drill.child_id,
+            &drill.workspace_id,
+            &self.model.clone(),
+            drill.child_running,
+        );
+        let fingerprint = self
+            .drill_canonical
+            .borrow()
+            .as_ref()
+            .map(|thread| crate::transcript_bridge::fingerprint(thread))
+            .unwrap_or(0);
+        Some((transcript, fingerprint))
     }
 }
 
@@ -4963,6 +4861,162 @@ pub fn poll_drill_live(s: &mut RuneTranscriptState) -> bool {
     } // cfg(not wasm)
 }
 
+/// Page background-shell output into the thread's follow cache (canonical
+/// `TimelineHost::shell_output`/`shell_running` read it), throttled like the
+/// other thread polls. Native only, mirroring `poll_child_runs`: known
+/// shell ids come from tool metadata on this thread's rows.
+pub fn poll_shell_follow(s: &mut RuneTranscriptState) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = s;
+        return false;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let now = crate::clock::now_millis() as f64 / 1000.0;
+        if now - s.shell_fetched_at < 0.25 {
+            return false;
+        }
+        s.shell_fetched_at = now;
+        let mut ids: Vec<String> = Vec::new();
+        let mut collect = |ev: &crate::stream_accum::LiveToolEvent| {
+            if let Some(id) = ev
+                .metadata
+                .as_ref()
+                .and_then(|m| m.get("shellID"))
+                .and_then(serde_json::Value::as_str)
+            {
+                if !id.is_empty() && !ids.iter().any(|known| known == id) {
+                    ids.push(id.to_string());
+                }
+            }
+        };
+        for row in &s.rows {
+            if let Some(accum) = &row.accum {
+                for ev in &accum.tool_events {
+                    collect(ev);
+                }
+            }
+            for segment in row.timeline.iter().chain(row.activity.iter()) {
+                if let crate::stream_accum::StreamSegment::Tool { ev } = segment {
+                    collect(ev);
+                }
+            }
+        }
+        if ids.is_empty() {
+            return false;
+        }
+        let (api_host, api_port) = (s.api_host.clone(), s.api_port);
+        // One-shot server flag read (canonical `full_codemode` host hook).
+        if s.full_codemode.is_none() {
+            if let Ok(flags) =
+                crate::transport::get_json(&api_host, api_port, "/api/experimental/flag")
+            {
+                s.full_codemode = flags
+                    .get("data")
+                    .and_then(|data| data.get("full_codemode"))
+                    .and_then(serde_json::Value::as_bool);
+            }
+        }
+        let mut changed = false;
+        for id in ids {
+            let known = s.shell_follow.get(&id).cloned().unwrap_or_default();
+            if known.cursor > 0 && !known.running {
+                continue;
+            }
+            let Ok(page) = crate::transport::get_json(
+                &api_host,
+                api_port,
+                &format!("/api/shell/{id}/output?cursor={}&limit=65536", known.cursor),
+            ) else {
+                continue;
+            };
+            let text = page
+                .get("output")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let cursor = page.get("cursor").and_then(serde_json::Value::as_u64);
+            let size = page.get("size").and_then(serde_json::Value::as_u64);
+            let entry = s.shell_follow.entry(id.clone()).or_default();
+            if !text.is_empty() {
+                entry.output.push_str(&text);
+                changed = true;
+            }
+            if let Some(cursor) = cursor {
+                entry.cursor = cursor;
+            }
+            entry.running = matches!((entry.cursor, size), (cursor, Some(size)) if cursor < size);
+            if entry.cursor >= size.unwrap_or(0) {
+                // Caught up: the record is the running truth.
+                if let Ok(record) =
+                    crate::transport::get_json(&api_host, api_port, &format!("/api/shell/{id}"))
+                {
+                    let running =
+                        record.get("status").and_then(serde_json::Value::as_str) == Some("running");
+                    if running != entry.running {
+                        entry.running = running;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
+    }
+}
+
+/// Mirror the Stark queue (`queue.items`) into the canonical inbox the
+/// timeline renders pending prompts from. Rebuilt only when the queue
+/// signature changes; ids are the client-minted admission ids the server
+/// keeps, so delivery lands on the same canonical row.
+pub fn sync_canonical_inbox(s: &mut RuneTranscriptState) {
+    let sig: Vec<(String, String, String)> = s
+        .queue
+        .items
+        .iter()
+        .map(|item| (item.id.clone(), item.text.clone(), item.delivery.clone()))
+        .collect();
+    if s.inbox_sig == sig {
+        return;
+    }
+    s.inbox_sig = sig;
+    if s.queue.items.is_empty() {
+        s.canonical_inbox = None;
+        return;
+    }
+    let mut inbox = opencode_kit::model::Inbox::default();
+    inbox.synced = true;
+    inbox.items = s
+        .queue
+        .items
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| {
+            let id = if item.id.is_empty() {
+                format!("queue-{index}")
+            } else {
+                item.id.clone()
+            };
+            let delivery = if item.delivery.is_empty() {
+                if item.kind == "follow_up" {
+                    "queue"
+                } else {
+                    "steer"
+                }
+            } else {
+                item.delivery.as_str()
+            };
+            opencode_kit::model::parse_inbox_item(&serde_json::json!({
+                "id": id,
+                "type": "user",
+                "delivery": delivery,
+                "payload": { "text": item.text },
+            }))
+        })
+        .collect();
+    s.canonical_inbox = Some(inbox);
+}
+
 /// Refresh parent delegation map from the subagents endpoint. Called from the
 /// shell poll so trace cards show Running while the child runs, not Completed
 /// on tool Done. Mirrors opencode-rune `running_subagents` filtering.
@@ -5031,69 +5085,6 @@ pub fn poll_child_runs(s: &mut RuneTranscriptState) -> bool {
     } // cfg(not wasm)
 }
 
-impl HomeRows {
-    fn new(rows: &[RowData]) -> Self {
-        // `normalizeError`: trim, collapse whitespace, lowercase.
-        fn normalize(text: &str) -> String {
-            text.split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .to_lowercase()
-        }
-        let errors: Vec<String> = rows
-            .iter()
-            .filter(|r| r.role == "error" && !raw_of(r).trim().is_empty())
-            .map(|r| normalize(raw_of(r)))
-            .collect();
-        let mut visible = vec![true; rows.len()];
-        for (i, r) in rows.iter().enumerate() {
-            if crate::stream_presentation::is_internal_transport(raw_of(r)) {
-                visible[i] = false;
-                continue;
-            }
-            if r.role != "agent" || raw_of(r).trim().is_empty() || errors.is_empty() {
-                continue;
-            }
-            let text = normalize(raw_of(r));
-            if errors.iter().any(|e| e == &text) {
-                visible[i] = false;
-                continue;
-            }
-            if let Some(rest) = text.strip_prefix("error:") {
-                let rest = rest.trim();
-                if errors.iter().any(|e| {
-                    e.contains(rest) || text.contains(e.trim_start_matches("error:").trim())
-                }) {
-                    visible[i] = false;
-                }
-            }
-        }
-        let mut dividers = vec![None; rows.len()];
-        let mut retry_prompts = vec![String::new(); rows.len()];
-        let mut previous_day = String::new();
-        let mut last_user = String::new();
-        for i in 0..rows.len() {
-            if !visible[i] {
-                continue;
-            }
-            if rows[i].role == "user" && !raw_of(&rows[i]).trim().is_empty() {
-                last_user = raw_of(&rows[i]).to_string();
-            }
-            retry_prompts[i] = last_user.clone();
-            let day = day_key(&rows[i].at);
-            if !day.is_empty() && day != previous_day {
-                dividers[i] = Some(day_label(&rows[i].at));
-            }
-            previous_day = day;
-        }
-        Self {
-            visible,
-            dividers,
-            retry_prompts,
-        }
-    }
-}
-
 fn home_ink(hex: &'static str) -> rune::Color {
     rune::color::hex(hex).unwrap_or(rune::Color::BLACK)
 }
@@ -5114,13 +5105,6 @@ fn home_rgba(r: f32, g: f32, b: f32, a: f32) -> rune::Color {
         b: linear(b),
         a,
     }
-}
-
-/// Home message type scale: 15.5pt at the reference UI's `leading-[1.85]`.
-fn home_body_style() -> rune::tok::TextStyle {
-    let mut style = rune::tok::TextStyle::new(15.5, 400.0);
-    style.line_height = 15.5 * 1.85;
-    style
 }
 
 /// Lucide `Copy` at a 24-unit box.
@@ -5175,460 +5159,6 @@ pub(crate) fn home_icon_rotate(size: f32, color: rune::Color) -> rune::Shape {
     rune::Shape::new()
         .stroke_path(&p, crate::lucide_stroke(size), rune::LineCap::Round, color)
         .view_box(24.0, 24.0)
-}
-
-/// Lucide `CircleAlert` at a 24-unit box.
-fn home_icon_alert(size: f32, color: rune::Color) -> rune::Shape {
-    let circle = rune::Path::new()
-        .move_to([12.0, 2.0])
-        .cubic_to([17.5, 2.0], [22.0, 6.5], [22.0, 12.0])
-        .cubic_to([22.0, 17.5], [17.5, 22.0], [12.0, 22.0])
-        .cubic_to([6.5, 22.0], [2.0, 17.5], [2.0, 12.0])
-        .cubic_to([2.0, 6.5], [6.5, 2.0], [12.0, 2.0])
-        .close();
-    rune::Shape::new()
-        .stroke_path(
-            &circle,
-            crate::lucide_stroke(size),
-            rune::LineCap::Round,
-            color,
-        )
-        .line(
-            [12.0, 8.0],
-            [12.0, 12.0],
-            crate::lucide_stroke(size),
-            rune::LineCap::Round,
-            color,
-        )
-        .line(
-            [12.0, 16.0],
-            [12.01, 16.0],
-            crate::lucide_stroke(size),
-            rune::LineCap::Round,
-            color,
-        )
-        .view_box(24.0, 24.0)
-}
-
-/// `chat-date-divider`: hairlines fading from the edges + uppercase pill.
-fn home_divider(label: &str) -> El {
-    let line = || {
-        rune::el().grow(1.0).h(1.0).linear_gradient(
-            std::f32::consts::FRAC_PI_2,
-            [
-                (0.0, home_ink("#ffffff00")),
-                (0.5, home_ink("#ffffff12")),
-                (1.0, home_ink("#ffffff00")),
-            ],
-        )
-    };
-    row()
-        .w_full()
-        .items_center()
-        .gap(10.0)
-        .mt(6.0)
-        .mb(18.0)
-        .child(line())
-        .child(
-            text(label.to_ascii_uppercase())
-                .font({
-                    let mut style = rune::tok::TextStyle::new(9.0, 600.0);
-                    style.line_height = 13.5;
-                    // `.chat-date-label` `letter-spacing: .05em`.
-                    style.tracking = 0.45;
-                    style
-                })
-                .color(home_ink("#5f5f68"))
-                .px(8.0)
-                .py(2.0)
-                .radius(999.0)
-                .border(1.0, home_ink("#ffffff0f"))
-                .border_layout()
-                .fill(home_ink("#ffffff05")),
-        )
-        .child(line())
-}
-
-fn home_user_row<S: TranscriptHost + 'static>(s: &S, which: Thread, r: &RowData, max_w: f32) -> El {
-    let stamp = clock(&r.at);
-    let copied = s.thread(which).copied_messages.contains_key(&r.key);
-    let armed = s.thread(which).rewind_armed.contains_key(&r.key);
-    let forking = s.thread(which).fork_busy.as_deref() == Some(r.key.as_str());
-    let mut bubble = col()
-        .key(format!("{}-bubble", r.key))
-        .radius(14.0)
-        .linear_gradient(
-            145.0_f32.to_radians(),
-            [
-                (0.0, home_rgba(48.0, 48.0, 51.0, 0.92)),
-                (1.0, home_rgba(35.0, 35.0, 38.0, 0.95)),
-            ],
-        )
-        .border(1.0, home_ink("#ffffff17"))
-        // `.user-message-premium`: inset top-light over the gradient.
-        .box_shadow(crate::motion::inset_top_light(0.04))
-        .border_layout()
-        .px(16.0)
-        .py(10.0)
-        .max_w(max_w);
-    if !r.body.trim().is_empty() {
-        bubble = bubble.child(
-            render_body_styled::<S>(s, which, &r.key, &r.body, "#e4e4e7", home_body_style())
-                .pt(12.0)
-                .pb(12.0),
-        );
-    }
-    if let Some(attachments) = home_message_attachments::<S>(s, which, r) {
-        bubble = bubble.child(attachments);
-    }
-    // Copy and rewind belong to user turns only; the whole message band is
-    // the hover trigger, so the strip appears without aiming at the bubble.
-    let mut actions = row()
-        .key(format!("{}-actions", r.key))
-        .w_full()
-        .justify_end()
-        .items_center()
-        .gap(4.0)
-        .mt(4.0)
-        .pr(2.0)
-        .group_opacity(0.0, 1.0);
-    if !stamp.is_empty() {
-        actions = actions.child(
-            text(stamp)
-                .key(format!("{}-time", r.key))
-                .font({
-                    let mut style = rune::tok::TextStyle::new(10.0, 400.0);
-                    style.line_height = 15.0;
-                    style
-                })
-                .color(home_ink("#52525b")),
-        );
-    }
-    let copy_key = r.key.clone();
-    let copy_text = raw_of(r).to_string();
-    actions = actions.child(
-        rune::el()
-            .key(format!("{}-copy", r.key))
-            .role("button")
-            .focusable(true)
-            .label(if copied { "Copied" } else { "Copy message" })
-            .help(if copied { "Copied" } else { "Copy message" })
-            .size(24.0, 24.0)
-            .radius(6.0)
-            .center()
-            .hover(home_rgba(255.0, 255.0, 255.0, 0.07))
-            .hover_group()
-            .on_press(move |s: &mut S, tx: &mut rune::Tx| {
-                copy_message(s, which, &copy_key, copy_text.clone(), tx);
-            })
-            .child(if copied {
-                rune::el()
-                    .size(12.0, 12.0)
-                    .inert()
-                    .shape(crate::lucide_check(12.0, 2.0, home_ink("#34d399")))
-            } else {
-                crate::motion::hover_icon(
-                    12.0,
-                    home_icon_copy(12.0, home_ink("#52525b")),
-                    home_icon_copy(12.0, home_ink("#d4d4d8")),
-                )
-            }),
-    );
-    // Fork sits between copy and rewind, the reference timeline's order. It
-    // branches the chat before this prompt and returns the prompt to the new
-    // chat's composer; the shell opens it on the next poll.
-    let fork_key = r.key.clone();
-    actions = actions.child(
-        rune::el()
-            .key(format!("{}-fork", r.key))
-            .role("button")
-            .focusable(true)
-            .label(if forking {
-                "Forking session"
-            } else {
-                "Fork from this message"
-            })
-            .help(if forking {
-                "Forking…"
-            } else {
-                "Fork from this message"
-            })
-            .disabled(forking)
-            .size(24.0, 24.0)
-            .radius(6.0)
-            .center()
-            .opacity(if forking { 0.45 } else { 1.0 })
-            .hover(home_rgba(255.0, 255.0, 255.0, 0.07))
-            .hover_group()
-            .on_press(move |s: &mut S| {
-                crate::session_history::start_fork(s.thread_mut(which), fork_key.clone());
-            })
-            .child(crate::motion::hover_icon(
-                12.0,
-                crate::icons::git_branch(12.0, home_ink("#52525b")),
-                crate::icons::git_branch(12.0, home_ink("#d4d4d8")),
-            )),
-    );
-    if armed {
-        let rewind_key = r.key.clone();
-        let rewind_attachments = r.attachments.clone();
-        actions = actions.child(
-            row()
-                .key(format!("{}-rewind", r.key))
-                .role("button")
-                .focusable(true)
-                .label("Confirm rewind")
-                .items_center()
-                .gap(4.0)
-                .h(24.0)
-                .px(8.0)
-                .radius(6.0)
-                .fill(home_rgba(239.0, 68.0, 68.0, 0.15))
-                // The reference UI's confirm button has no hover state of its own.
-                .on_press(move |s: &mut S, _tx: &mut rune::Tx| {
-                    start_rewind(
-                        s.thread_mut(which),
-                        rewind_key.clone(),
-                        rewind_attachments.clone(),
-                    );
-                })
-                .child(
-                    rune::el()
-                        .size(11.0, 11.0)
-                        .inert()
-                        .shape(home_icon_rotate(11.0, home_ink("#fca5a5"))),
-                )
-                .child(
-                    text("Rewind?".to_string())
-                        .font({
-                            let mut style = rune::tok::TextStyle::new(10.0, 600.0);
-                            style.line_height = 15.0;
-                            style
-                        })
-                        .color(home_ink("#fca5a5")),
-                ),
-        );
-    } else {
-        let rewind_key = r.key.clone();
-        actions = actions.child(
-            rune::el()
-                .key(format!("{}-rewind", r.key))
-                .role("button")
-                .focusable(true)
-                .label("Rewind to this message")
-                .focus_ring(2.0, 2.0, home_rgba(255.0, 255.0, 255.0, 0.7))
-                .size(24.0, 24.0)
-                .radius(6.0)
-                .center()
-                .hover(home_rgba(239.0, 68.0, 68.0, 0.1))
-                .hover_group()
-                .on_press(move |s: &mut S, tx: &mut rune::Tx| {
-                    arm_rewind(s, which, &rewind_key, tx);
-                })
-                .child(crate::motion::hover_icon(
-                    12.0,
-                    home_icon_rotate(12.0, home_ink("#52525b")),
-                    home_icon_rotate(12.0, home_ink("#fca5a5")),
-                )),
-        );
-    }
-    col()
-        .key(format!("{}-group", r.key))
-        .w_full()
-        .mb(24.0)
-        .hover_group()
-        .child(row().w_full().justify_end().child(bubble))
-        .child(actions)
-}
-
-fn home_agent_row<S: TranscriptHost + 'static>(
-    s: &S,
-    which: Thread,
-    r: &RowData,
-    live: bool,
-    _retry_prompt: &str,
-) -> El {
-    let streaming = r.is_streaming || (live && r.accum.is_some());
-    let presentation = if let Some(acc) = &r.accum {
-        crate::stream_presentation::present_stream(&acc.segments, &acc.text, true, &[])
-    } else if r.final_text.is_empty() && r.activity.is_empty() {
-        // Seed/demo rows carry only `body` (no cached presentation).
-        crate::stream_presentation::present_stream(&r.timeline, &r.body, false, &[])
-    } else {
-        crate::stream_presentation::Presentation {
-            final_text: r.final_text.clone(),
-            activity: r.activity.clone(),
-        }
-    };
-    let final_text = presentation.final_text;
-    let activity = presentation.activity;
-    let retry = r.accum.as_ref().and_then(|acc| acc.retry.as_ref());
-    let live_status = r.accum.as_ref().and_then(|acc| acc.status.as_ref());
-    let mut group = col()
-        .key(format!("{}-group", r.key))
-        .w_full()
-        .mb(24.0)
-        .hover_group();
-
-    if !r.agent_name.is_empty() {
-        group = group.child(
-            text(r.agent_name.to_uppercase())
-                .key(format!("{}-agent-name", r.key))
-                .font({
-                    let mut style = rune::tok::TextStyle::new(11.0, 700.0);
-                    style.line_height = 16.5;
-                    style.tracking = 0.55;
-                    style
-                })
-                .color(home_ink("#71717a"))
-                .mb(6.0),
-        );
-    }
-
-    if streaming {
-        if let Some(retry) = retry {
-            group = group.child(activity::retry_status(&r.key, retry));
-        }
-        if let Some(status) = live_status {
-            group = group.child(activity::live_compaction_status(&r.key, status));
-        }
-        if !activity.is_empty() {
-            let runs = vec![TurnRun {
-                activity: activity.clone(),
-                final_text: String::new(),
-                duration: "active".to_string(),
-                agent_name: r.agent_name.clone(),
-                stopped: false,
-            }];
-            group = group.child(activity::turn_timeline::<S>(
-                s, which, &r.key, &runs, true, r,
-            ));
-        }
-        if let Some(cards) =
-            activity::live_delegation_cards::<S>(s, which, r, &activity, &s.thread(which).hover)
-        {
-            group = group.child(cards);
-        }
-    } else if r.show_trace {
-        group = group.child(activity::trace_accordion::<S>(s, which, r));
-    }
-
-    if !final_text.trim().is_empty() && !r.hide_body {
-        if !streaming && r.show_trace {
-            group = group.child(
-                text("FINAL RESPONSE".to_string())
-                    .key(format!("{}-kicker", r.key))
-                    .font({
-                        let mut style = rune::tok::TextStyle::new(10.0, 700.0);
-                        style.line_height = 15.0;
-                        style.tracking = 0.8;
-                        style
-                    })
-                    .color(home_ink("#8d9099"))
-                    .mb(5.0),
-            );
-        }
-        let response = if streaming {
-            md_render::render_body_streaming::<S>(
-                s,
-                which,
-                &r.key,
-                &final_text,
-                "#e4e4e7",
-                home_body_style(),
-            )
-        } else {
-            render_body_styled::<S>(s, which, &r.key, &final_text, "#e4e4e7", home_body_style())
-        }
-        .pt(12.0)
-        // The reference UI's `.agent-message-response` ends after the last block's
-        // own bottom margin (`mb-12`/`mb-20`), not at the final glyph.
-        .pb(md_render::last_margin(&final_text));
-        group = group.child(response);
-        if streaming {
-            group = group.child(
-                text("▍".to_string())
-                    .key(format!("{}-caret", r.key))
-                    .font(home_body_style())
-                    .color(home_ink("#a1a1aa"))
-                    .ml(1.0)
-                    .looping(rune::LoopSpec::cycle(crate::motion::CARET)),
-            );
-        }
-    }
-
-    // File summary panel (`MessageBubble.ArtifactSummary`): live rows read
-    // The accumulator's copy, completed rows the persisted metadata.
-    let artifacts = r
-        .accum
-        .as_ref()
-        .and_then(|acc| acc.artifacts.as_ref())
-        .and_then(crate::chats::RunArtifacts::from_json)
-        .or_else(|| r.artifacts.clone());
-    if let Some(art) = artifacts {
-        if !art.is_empty() {
-            group = group.child(artifact_panel::<S>(s, which, &r.key, &art));
-        }
-    }
-
-    // One status lane for the whole live turn: radar + Working / Thinking /
-    // Waiting for output / Delegating agent / Retrying / Compacting, with a
-    // paint-only shimmer. Legacy demo rows without an accumulator get
-    // "Working" too. While the turn's last row is a thought, that row owns
-    // "Thinking"; upstream suppresses the lane there instead of saying it
-    // twice.
-    let live_thought = activity
-        .last()
-        .is_some_and(|segment| matches!(segment, StreamSegment::Reasoning { .. }));
-    if (streaming || live) && !live_thought {
-        group = group.child(activity::live_status_lane(r));
-    }
-
-    if !streaming {
-        let mono = {
-            let mut style = rune::tok::TextStyle::new(10.5, 400.0).mono();
-            // `.agent-message-footer`: text-[10.5px] at leading 1.5.
-            style.line_height = 15.75;
-            style
-        };
-        // Tokens, time and copy share one left-aligned strip. It stays
-        // invisible at rest (but occupies its line) and fades in with the
-        // row's hover; agents offer copy only.
-        let mut footer = row()
-            .key(format!("{}-footer", r.key))
-            .w_full()
-            .items_center()
-            .gap(10.0)
-            .mt(8.0)
-            .group_opacity(0.0, 1.0);
-        if r.has_usage {
-            footer = footer
-                .child(
-                    text(format!("↑{}", thousands(r.tokens_in)))
-                        .key(format!("{}-in", r.key))
-                        .font(mono)
-                        .color(home_ink("#52525b")),
-                )
-                .child(
-                    text(format!("↓{}", thousands(r.tokens_out)))
-                        .key(format!("{}-out", r.key))
-                        .font(mono)
-                        .color(home_ink("#52525b")),
-                );
-            let stamp = clock(&r.at);
-            if !stamp.is_empty() {
-                footer = footer.child(
-                    text(stamp)
-                        .key(format!("{}-time", r.key))
-                        .font(mono)
-                        .color(home_ink("#52525b")),
-                );
-            }
-        }
-        footer = footer.child(agent_copy_action::<S>(s, which, r, &final_text));
-        group = group.child(footer);
-    }
-    group
 }
 
 /// Undo pill state per artifact row is `ArtifactUndo` (`idle` = absent).
@@ -5803,13 +5333,16 @@ fn artifact_chevron(size: f32, down: bool, color: rune::Color) -> rune::Shape {
 /// list (first three + expander), and stats colors per status. Rune builds it
 /// like `collapsible`: the expander swaps conditional content, no height
 /// animation.
-fn artifact_panel<S: TranscriptHost + 'static>(
+pub(crate) fn artifact_panel<S: TranscriptHost + 'static>(
     s: &S,
     which: Thread,
     row_key: &str,
     art: &crate::chats::RunArtifacts,
 ) -> El {
     let t = s.thread(which);
+    // With canonical turn diffs on, the TurnDiff row owns counts + file
+    // list; this panel keeps only the icon/actions chrome.
+    let turn_diffs_on = t.settings.live.show_turn_diffs;
     let expanded = t.expanded_artifacts.contains(row_key);
     let undo = t
         .artifact_undo
@@ -5978,16 +5511,16 @@ fn artifact_panel<S: TranscriptHost + 'static>(
                         .grow(1.0)
                         .min_w(0.0)
                         .gap(6.0)
-                        .child(
+                        .children((!turn_diffs_on).then(|| {
                             text(format!(
                                 "Edited {} file{}",
                                 art.files.len(),
                                 if art.files.len() == 1 { "" } else { "s" }
                             ))
                             .font(rune::tok::TextStyle::new(17.0, 600.0))
-                            .color(home_ink("#f1f1f2")),
-                        )
-                        .child({
+                            .color(home_ink("#f1f1f2"))
+                        }))
+                        .children((!turn_diffs_on).then(|| {
                             let mut totals = row().items_center().gap(7.0);
                             totals = totals
                                 .child(
@@ -6017,7 +5550,7 @@ fn artifact_panel<S: TranscriptHost + 'static>(
                                 );
                             }
                             totals
-                        }),
+                        })),
                 )
                 .child(
                     row()
@@ -6044,8 +5577,8 @@ fn artifact_panel<S: TranscriptHost + 'static>(
                         ),
                 ),
         )
-        .child(list);
-    if !art.files.is_empty() && art.files.len() > 3 {
+        .children((!turn_diffs_on).then_some(list));
+    if !turn_diffs_on && !art.files.is_empty() && art.files.len() > 3 {
         let more_key = row_key.to_string();
         card = card.child(
             row()
@@ -6330,561 +5863,6 @@ fn artifact_review_overlay<S: TranscriptHost + 'static>(
         )
 }
 
-/// `toLocaleString()` token grouping (en-US): `1234` → `1,234`.
-fn thousands(n: u64) -> String {
-    let digits = n.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (i, ch) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
-}
-
-/// Agent copy action, placed in the footer beside the token/time strip.
-/// Agents never offer rewind or retry here; their turn is already complete.
-fn agent_copy_action<S: TranscriptHost + 'static>(
-    s: &S,
-    which: Thread,
-    r: &RowData,
-    response: &str,
-) -> El {
-    let copied = s.thread(which).copied_messages.contains_key(&r.key);
-    let copy_text = response.to_string();
-    let copy_key = r.key.clone();
-    rune::el()
-        .key(format!("{}-copy", r.key))
-        .role("button")
-        .focusable(true)
-        .label(if copied {
-            "Copied"
-        } else {
-            "Copy to clipboard"
-        })
-        .help(if copied {
-            "Copied"
-        } else {
-            "Copy to clipboard"
-        })
-        .size(25.0, 25.0)
-        .radius(6.0)
-        .center()
-        .hover(home_ink("#27272a"))
-        .hover_group()
-        .on_press(move |s: &mut S, tx: &mut rune::Tx| {
-            copy_message(s, which, &copy_key, copy_text.clone(), tx);
-        })
-        .press_scale(0.96)
-        .child(if copied {
-            rune::el()
-                .key(format!("{}-copy-check", r.key))
-                .size(12.0, 12.0)
-                .inert()
-                .shape(crate::lucide_check(12.0, 2.0, home_ink("#34d399")))
-        } else {
-            crate::motion::hover_icon(
-                12.0,
-                home_icon_copy(12.0, home_ink("#71717a")),
-                home_icon_copy(12.0, home_ink("#d4d4d8")),
-            )
-        })
-}
-
-/// `MessageBubble` system note (`.system-message-note`).
-fn home_system_row(r: &RowData) -> El {
-    col()
-        .key(format!("{}-group", r.key))
-        .w_full()
-        .mb(24.0)
-        .child(
-            row()
-                .key(format!("{}-note", r.key))
-                .items_center()
-                .gap(7.0)
-                .mt(2.0)
-                .px(9.0)
-                .py(6.0)
-                .radius(8.0)
-                .border(1.0, home_rgba(255.0, 255.0, 255.0, 0.06))
-                .border_layout()
-                .fill(home_rgba(255.0, 255.0, 255.0, 0.018))
-                .child(
-                    rune::el()
-                        .key(format!("{}-dot", r.key))
-                        .size(5.0, 5.0)
-                        .radius(2.5)
-                        .fill(home_ink("#777780")),
-                )
-                .child(
-                    text(r.body.clone())
-                        .key(format!("{}-text", r.key))
-                        .font({
-                            let mut style = rune::tok::TextStyle::new(11.0, 400.0);
-                            style.line_height = 15.4;
-                            style
-                        })
-                        .color(home_ink("#777780")),
-                ),
-        )
-}
-
-fn home_error_row<S: TranscriptHost + 'static>(
-    s: &S,
-    which: Thread,
-    r: &RowData,
-    retry_prompt: &str,
-) -> El {
-    let copied = s.thread(which).copied_messages.contains_key(&r.key);
-    let mut body_style = rune::tok::TextStyle::new(13.0, 400.0);
-    body_style.line_height = 13.0 * 1.625;
-    let body = text(r.body.clone())
-        .key(format!("{}-error-text", r.key))
-        .font(body_style)
-        .wrap_anywhere()
-        .color(home_rgba(252.0, 165.0, 165.0, 0.9));
-    let retry_prompt = retry_prompt.to_string();
-    let retry = row()
-        .key(format!("{}-retry", r.key))
-        .role("button")
-        .focusable(true)
-        .label("Retry")
-        .items_center()
-        .gap(4.0)
-        .px(8.0)
-        .py(4.0)
-        .radius(6.0)
-        .border(1.0, home_rgba(248.0, 113.0, 113.0, 0.15))
-        .border_layout()
-        .fill(home_rgba(248.0, 113.0, 113.0, 0.06))
-        .on_press(move |s: &mut S, _tx: &mut rune::Tx| {
-            stage_send_prompt(s.thread_mut(which), retry_prompt.clone());
-        })
-        .child(
-            rune::el()
-                .size(10.0, 10.0)
-                .inert()
-                .shape(home_icon_rotate(10.0, home_rgba(254.0, 202.0, 202.0, 0.9))),
-        )
-        .child(
-            text("Retry".to_string())
-                .font({
-                    let mut style = rune::tok::TextStyle::new(10.0, 500.0);
-                    style.line_height = 15.0;
-                    style
-                })
-                .color(home_rgba(254.0, 202.0, 202.0, 0.9)),
-        );
-    let copy_key = r.key.clone();
-    let copy_text = r.body.clone();
-    let copy = row()
-        .key(format!("{}-copy", r.key))
-        .role("button")
-        .focusable(true)
-        .label(if copied { "Copied" } else { "Copy" })
-        .items_center()
-        .gap(4.0)
-        .px(8.0)
-        .py(4.0)
-        .radius(6.0)
-        .hover(home_rgba(255.0, 255.0, 255.0, 0.06))
-        .on_press(move |s: &mut S, tx: &mut rune::Tx| {
-            copy_message(s, which, &copy_key, copy_text.clone(), tx);
-        })
-        .child(rune::el().size(10.0, 10.0).inert().shape(if copied {
-            crate::lucide_check(10.0, 2.0, home_ink("#34d399"))
-        } else {
-            home_icon_copy(10.0, home_ink("#71717a"))
-        }))
-        .child(
-            text(if copied { "Copied" } else { "Copy" }.to_string())
-                .font({
-                    let mut style = rune::tok::TextStyle::new(10.0, 400.0);
-                    style.line_height = 15.0;
-                    style
-                })
-                .color(home_ink("#71717a")),
-        );
-    col()
-        .key(format!("{}-group", r.key))
-        .w_full()
-        .mb(24.0)
-        .child(
-            row()
-                .w_full()
-                .gap(10.0)
-                .py(4.0)
-                .child(
-                    rune::el()
-                        .key(format!("{}-alert", r.key))
-                        .size(15.0, 15.0)
-                        .mt(3.0)
-                        .inert()
-                        .shape(home_icon_alert(15.0, home_rgba(248.0, 113.0, 113.0, 0.9))),
-                )
-                .child(
-                    col().grow(1.0).min_w(0.0).child(body).child(
-                        row()
-                            .items_center()
-                            .gap(4.0)
-                            .mt(6.0)
-                            .child(retry)
-                            .child(copy),
-                    ),
-                ),
-        )
-}
-
-/// Lucide `Square` at a 24-unit box.
-fn home_icon_square(size: f32, color: rune::Color) -> rune::Shape {
-    let p = rune::Path::new()
-        .move_to([5.0, 3.0])
-        .line_to([19.0, 3.0])
-        .cubic_to([20.1, 3.0], [21.0, 3.9], [21.0, 5.0])
-        .line_to([21.0, 19.0])
-        .cubic_to([21.0, 20.1], [20.1, 21.0], [19.0, 21.0])
-        .line_to([5.0, 21.0])
-        .cubic_to([3.9, 21.0], [3.0, 20.1], [3.0, 19.0])
-        .line_to([3.0, 5.0])
-        .cubic_to([3.0, 3.9], [3.9, 3.0], [5.0, 3.0])
-        .close();
-    rune::Shape::new()
-        .stroke_path(&p, crate::lucide_stroke(size), rune::LineCap::Round, color)
-        .view_box(24.0, 24.0)
-}
-
-/// Lucide `Archive` at a 24-unit box.
-fn home_icon_archive(size: f32, color: rune::Color) -> rune::Shape {
-    let p = rune::Path::new()
-        .move_to([3.0, 3.0])
-        .line_to([21.0, 3.0])
-        .line_to([21.0, 8.0])
-        .line_to([3.0, 8.0])
-        .close()
-        .move_to([5.0, 8.0])
-        .line_to([5.0, 19.0])
-        .cubic_to([5.0, 20.1], [5.9, 21.0], [7.0, 21.0])
-        .line_to([17.0, 21.0])
-        .cubic_to([18.1, 21.0], [19.0, 20.1], [19.0, 19.0])
-        .line_to([19.0, 8.0])
-        .move_to([10.0, 12.0])
-        .line_to([14.0, 12.0]);
-    rune::Shape::new()
-        .stroke_path(&p, crate::lucide_stroke(size), rune::LineCap::Round, color)
-        .view_box(24.0, 24.0)
-}
-
-/// `SessionEventDivider` (`MessageBubble.tsx` + `.session-event*` CSS): the
-/// hairline-framed "Session aborted / compacted" status row.
-fn home_session_event<S: TranscriptHost + 'static>(
-    s: &S,
-    r: &RowData,
-    which: Thread,
-    retry_prompt: &str,
-) -> El {
-    let aborted = r.event == "aborted";
-    let failed = r.event_status == "failed";
-    // Upstream quiet-compaction outcome labels
-    // (`ui.messagePart.compaction.*`): completed reads "Compacted";
-    // failures name how they ended.
-    let label = if aborted {
-        "Session aborted".to_string()
-    } else if failed {
-        match r.event_error_type.as_str() {
-            "aborted" => "Session compaction cancelled".to_string(),
-            "compaction.interrupted" => "Session compaction interrupted".to_string(),
-            _ => "Session compaction failed".to_string(),
-        }
-    } else {
-        "Compacted".to_string()
-    };
-    let line = || {
-        rune::el().grow(1.0).h(1.0).linear_gradient(
-            std::f32::consts::FRAC_PI_2,
-            [
-                (0.0, home_rgba(255.0, 255.0, 255.0, 0.0)),
-                (0.5, home_rgba(255.0, 255.0, 255.0, 0.09)),
-                (1.0, home_rgba(255.0, 255.0, 255.0, 0.0)),
-            ],
-        )
-    };
-    let icon = if aborted {
-        home_icon_square(10.0, home_ink("#a1a1aa"))
-    } else {
-        home_icon_archive(11.0, home_ink("#8b8b94"))
-    };
-    let icon_box = rune::el()
-        .key(format!("{}-icon", r.key))
-        .size(18.0, 18.0)
-        .radius(6.0)
-        .border(
-            1.0,
-            if aborted || failed {
-                home_rgba(252.0, 211.0, 77.0, 0.2)
-            } else {
-                home_rgba(255.0, 255.0, 255.0, 0.08)
-            },
-        )
-        .fill(if aborted || failed {
-            home_rgba(252.0, 211.0, 77.0, 0.06)
-        } else {
-            home_rgba(255.0, 255.0, 255.0, 0.035)
-        })
-        .center()
-        .inert()
-        .child(rune::el().size(10.0, 10.0).inert().shape(icon));
-    let expandable = !aborted && !failed && !r.event_summary.trim().is_empty();
-    let expand_key = format!("cmp-{}", r.key);
-    let expanded = expandable && s.thread(which).expanded_compactions.contains(&expand_key);
-    let mut main = row()
-        .key(format!("{}-main", r.key))
-        .items_center()
-        .gap(6.0)
-        .shrink()
-        .child(icon_box)
-        .child(
-            text(label)
-                .font({
-                    let mut style = rune::tok::TextStyle::new(10.5, 600.0);
-                    style.line_height = 14.0;
-                    // `.session-event-label` `letter-spacing: .01em`.
-                    style.tracking = 0.105;
-                    style
-                })
-                .color(if aborted {
-                    home_ink("#e4c46a")
-                } else if failed {
-                    home_ink("#f0a6b1")
-                } else {
-                    home_ink("#a1a1a9")
-                }),
-        );
-    if !aborted && !failed && (r.event_input > 0 || r.event_output > 0) {
-        // Upstream usage line: "{{input}} in · {{output}} out" with Intl
-        // compact numbers (only counts that were actually spent).
-        let meta = format!(
-            "{} in · {} out",
-            crate::token_stats::compact(r.event_input),
-            crate::token_stats::compact(r.event_output)
-        );
-        main = main.child(
-            text(meta)
-                .font({
-                    let mut style = rune::tok::TextStyle::new(9.5, 400.0).mono();
-                    style.line_height = 9.5;
-                    style
-                })
-                .color(home_ink("#5f5f68")),
-        );
-    }
-    if aborted {
-        main = main.child(
-            text("partial response kept".to_string())
-                .font({
-                    let mut style = rune::tok::TextStyle::new(9.5, 400.0).mono();
-                    style.line_height = 9.5;
-                    style
-                })
-                .color(home_ink("#5f5f68")),
-        );
-    }
-    if aborted {
-        let retry_prompt = retry_prompt.to_string();
-        main = main.child(
-            row()
-                .key(format!("{}-retry", r.key))
-                .role("button")
-                .focusable(true)
-                .label("Retry")
-                .items_center()
-                .gap(3.0)
-                .ml(3.0)
-                .px(6.0)
-                .py(3.0)
-                .radius(6.0)
-                .border(1.0, home_rgba(255.0, 255.0, 255.0, 0.1))
-                .border_layout()
-                .fill(home_rgba(255.0, 255.0, 255.0, 0.04))
-                .hover(home_rgba(255.0, 255.0, 255.0, 0.1))
-                .on_press(move |s: &mut S, _tx: &mut rune::Tx| {
-                    stage_send_prompt(s.thread_mut(which), retry_prompt.clone());
-                })
-                .child(
-                    rune::el()
-                        .size(10.0, 10.0)
-                        .inert()
-                        .shape(home_icon_rotate(10.0, home_ink("#cfcfd6"))),
-                )
-                .child(
-                    text("Retry".to_string())
-                        .font({
-                            let mut style = rune::tok::TextStyle::new(9.0, 400.0);
-                            style.line_height = 12.0;
-                            style
-                        })
-                        .color(home_ink("#cfcfd6")),
-                ),
-        );
-    }
-    if expandable {
-        let toggle_key = expand_key.clone();
-        main = main
-            .role("button")
-            .focusable(true)
-            .label("Toggle compaction summary")
-            .on_press(move |s: &mut S| {
-                let thread = s.thread_mut(which);
-                if !thread.expanded_compactions.remove(&toggle_key) {
-                    thread.expanded_compactions.insert(toggle_key.clone());
-                }
-            });
-    }
-    let divider = row()
-        .key(format!("{}-session-event", r.key))
-        .role("status")
-        .live_region(rune::LiveRegion::Polite)
-        .w_full()
-        .items_center()
-        .gap(10.0)
-        .mt(10.0)
-        .mb(24.0)
-        .child(line())
-        .child(main)
-        .child(line());
-    let mut out = col()
-        .key(format!("{}-session-event-col", r.key))
-        .w_full()
-        .child(divider);
-    if expanded {
-        out = out.child(
-            text(r.event_summary.trim().to_string())
-                .key(format!("{}-summary", r.key))
-                .font(rune::tok::TextStyle::new(12.0, 400.0))
-                .color(home_ink("#a1a1a9"))
-                .wrap_anywhere()
-                .w_full()
-                .mb(16.0),
-        );
-    }
-    // Failed compactions carry the upstream error card (suppressed for
-    // cancellations/interruptions, which the divider label already says).
-    if failed
-        && !r.event_error_message.is_empty()
-        && !matches!(
-            r.event_error_type.as_str(),
-            "aborted" | "compaction.interrupted"
-        )
-    {
-        out = out.child(
-            row()
-                .key(format!("{}-error", r.key))
-                .w_full()
-                .pt(10.0)
-                .pb(10.0)
-                .pl(10.0)
-                .pr(12.0)
-                .child(
-                    rune::el()
-                        .key("accent")
-                        .pin(Some(0.0), Some(8.0), None, Some(8.0))
-                        .w(2.0)
-                        .radius(2.0)
-                        .fill(home_ink("#fda4af")),
-                )
-                .child(
-                    text(r.event_error_message.clone())
-                        .font(rune::tok::TextStyle::new(12.0, 400.0))
-                        .color(home_ink("#e4e4e7"))
-                        .wrap_anywhere()
-                        .w_full(),
-                ),
-        );
-    }
-    out
-}
-
-/// Which entrance a row gets the first time it appears. `None` once the row has
-/// been seen, so a virtual remount or a history refresh cannot replay it.
-fn row_entrance(
-    row: &RowData,
-    seen: &std::collections::HashSet<String>,
-) -> Option<rune::Transition> {
-    if seen.contains(&row.key) {
-        return None;
-    }
-    // `MessageBubble.tsx` keys the class off the role only: a session event
-    // that arrives as an agent message still uses `msg-agent-enter`.
-    let role = match row.role {
-        "user" => "user",
-        "agent" => "agent",
-        _ => "fade",
-    };
-    Some(crate::motion::row_enter(role))
-}
-
-/// One home row (`MessageStream` + `MessageBubble`): local-day divider, then
-/// The role's flat layout — no avatars, no bubble names, 24pt group spacing.
-fn home_row<S: TranscriptHost + 'static>(
-    s: &S,
-    which: Thread,
-    i: usize,
-    meta: &HomeRows,
-    max_w: f32,
-) -> El {
-    let t = s.thread(which);
-    let r = &t.rows[i];
-    let mut root = col()
-        .key(r.key.clone())
-        .w_full()
-        // A row leaving the window or a refreshed history unmounts at once,
-        // like the reference UI. The entrance belongs to the message group below, so the
-        // day divider stays put and the row never leaves a fading ghost.
-        .transition(rune::Transition::none());
-    if r.event == "aborted" {
-        // The red error row is the one abort notice; the persisted divider
-        // and the stopped badge are duplicates kept for old history only.
-        return root;
-    }
-    if r.role == "user" {
-        root = root.arrives_whole();
-    } else if r.is_streaming {
-        root = root.streaming(true);
-    }
-    if r.show_trace && !r.is_streaming {
-        // `.trace-collapsible` collapses its grid row over 280 ms. A
-        // completed trace row is a growth-stack row, so `fold_glide` gives
-        // The row the same disclosure curve while the body fades.
-        root = root.fold_glide(crate::motion::TRACE_FOLD);
-    }
-    if let Some(label) = &meta.dividers[i] {
-        root = root.child(home_divider(label));
-    }
-    if !meta.visible[i] {
-        return root;
-    }
-    let live = t.live && i + 1 == t.rows.len() && r.role != "user" && r.role != "error";
-    let retry_prompt = meta.retry_prompts[i].clone();
-    // The day divider stays put; the entrance belongs to the message group.
-    let entrance = row_entrance(r, &t.seen_rows);
-    let mut group = if !r.event.is_empty() {
-        home_session_event::<S>(s, r, which, &retry_prompt)
-    } else {
-        match r.role {
-            "user" => home_user_row::<S>(s, which, r, max_w),
-            "error" => home_error_row::<S>(s, which, r, &retry_prompt),
-            "system" => home_system_row(r),
-            _ => home_agent_row::<S>(s, which, r, live, &retry_prompt),
-        }
-    };
-    if let Some(entrance) = entrance {
-        // Seen bookkeeping runs once for the whole visible range on the list.
-        group = group.transition(entrance);
-    }
-    let rect = s.thread(which).scroll_place.row(&r.key);
-    root.child(group).drawn_rect_into(&rect)
-}
-
 /// One-line preview for the rail card: collapse whitespace and clip.
 fn user_preview(body: &str) -> String {
     let flat: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -6943,7 +5921,9 @@ fn conversation_rail<S: TranscriptHost + 'static>(
         } else {
             0.28
         };
-        let jump_key = msg.key.clone();
+        // Canonical user rows key `u-{id}` (the rail only rides canonical
+        // viewports now; the legacy stack is empty-state only).
+        let jump_key = format!("u-{}", msg.key);
         let mut tick = row()
             .key(format!("conversation-mark-{slot}"))
             .w(24.0)
@@ -7026,8 +6006,15 @@ fn conversation_rail<S: TranscriptHost + 'static>(
 
 /// Home chat card body (`HouseChat` `variant="home"`): no header row — the
 /// card is the floating conversation panel, just messages + prompt dock.
-pub fn home_transcript_body<S: TranscriptHost + crate::settings::SettingsHost + 'static>(
-    s: &RuneTranscriptState,
+pub fn home_transcript_body<
+    S: TranscriptHost
+        + crate::settings::SettingsHost
+        + session_view::TimelineHost
+        + session_view::dock::DockHost
+        + opencode_feature_timeline_extras::TodosHost
+        + 'static,
+>(
+    host: &S,
     which: Thread,
     card_w: f32,
     window_h: f32,
@@ -7036,7 +6023,7 @@ pub fn home_transcript_body<S: TranscriptHost + crate::settings::SettingsHost + 
     // The reference UI caps the user bubble at 85% of the message column: card width
     // minus its 8pt side gutters, hairlines, and the scroll area's pl-8/pr-4.
     let max_w = ((card_w - 18.0 - 48.0) * 0.85).max(120.0);
-    transcript_body_with::<S>(s, which, false, true, false, max_w, window_h, minimized)
+    transcript_body_with::<S>(host, which, false, true, false, max_w, window_h, minimized)
 }
 
 /// Lucide `ArrowLeft` (15pt) for the drill back button.
@@ -7316,11 +6303,14 @@ fn drill_rows<S: TranscriptHost + 'static>(
 /// notice. Stark visuals (same bubbles as the parent); Rune builds it like
 /// `collapsible`/`dialog` conditional content — open state mounts the layer,
 /// no height animation.
-fn subagent_drill_view<S: TranscriptHost + crate::settings::SettingsHost + 'static>(
+fn subagent_drill_view<
+    S: TranscriptHost + crate::settings::SettingsHost + session_view::TimelineHost + 'static,
+>(
+    host: &S,
     s: &RuneTranscriptState,
     which: Thread,
     chat: Option<Thread>,
-    max_w: f32,
+    _max_w: f32,
     panel: bool,
 ) -> El {
     let Some(drill) = s.active_subagent.as_ref() else {
@@ -7336,7 +6326,8 @@ fn subagent_drill_view<S: TranscriptHost + crate::settings::SettingsHost + 'stat
     let retry_label = drill.label.clone();
     let retry_ws = drill.workspace_id.clone();
     let loading = drill.loading;
-    let row_count = drill_rows::<RuneTranscriptState>(s, which, chat).map_or(0, <[RowData]>::len);
+    let source_rows: &[RowData] = drill_rows::<S>(host, which, chat).unwrap_or(&[]);
+    let row_count = source_rows.len();
     let has_error = drill.error.is_some();
     // Header (`.subagent-session-view-header`): 52pt, 14px sides, hairline.
     let mut header = row()
@@ -7525,63 +6516,61 @@ fn subagent_drill_view<S: TranscriptHost + crate::settings::SettingsHost + 'stat
                     .color(home_ink("#70727b")),
             )
     } else {
+        // Canonical child transcript: the same upstream timeline as the
+        // main surface, fed by the synthetic drill thread synced from
+        // these rows (see `sync_drill_canonical`).
+        let pal = session_view::palette::pal(true);
+        let transcript = s.sync_drill_canonical(
+            source_rows,
+            &drill.child_id,
+            &drill.workspace_id,
+            &s.model,
+            drill.child_running,
+        );
         col()
             .key("subagent-view-rows")
             .w_full()
-            .pl(if panel { 16.0 } else { 32.0 })
-            .pr(16.0)
-            .pt(12.0)
-            .pb(12.0)
-            .growth(GrowthSpec::default())
-            .selection_group(true)
-            .virtual_rows(
-                row_count,
-                ESTIMATED_ROW_H,
-                move |s: &S, i| {
-                    let key = drill_rows::<S>(s, which, chat)
-                        .and_then(|rows| rows.get(i))
-                        .map(|r| r.key.clone())
-                        .unwrap_or_default();
-                    Cow::Owned(key)
-                },
-                move |s: &S, i| {
-                    let Some(r) = drill_rows::<S>(s, which, chat).and_then(|rows| rows.get(i))
-                    else {
-                        return col().key(format!("subagent-row-missing-{i}"));
-                    };
-                    // Same builders as the parent body (Stark bubbles); drill
-                    // tool toggles resolve through `toggle_tool`'s drill-row
-                    // search (see `activity.rs`).
-                    let group = match r.role {
-                        "user" => home_user_row::<S>(s, which, r, max_w),
-                        "error" => {
-                            let retry = String::new();
-                            home_error_row::<S>(s, which, r, &retry)
-                        }
-                        "system" => home_system_row(r),
-                        _ => home_agent_row::<S>(s, which, r, false, ""),
-                    };
-                    col()
-                        .key(format!("subagent-row-{}", r.key))
-                        .w_full()
-                        .child(group)
-                },
-            )
+            .grow(1.0)
+            .min_h(0.0)
+            .child(session_view::timeline_area(
+                host,
+                &pal,
+                &drill.child_id,
+                Some(&transcript),
+                Vec::new(),
+                None,
+            ))
     };
     // Child prompt dock: the same composer as the main chat, bound to the
-    // child's card thread so sends stream into this panel.
+    // child's card thread so sends stream into this panel. A pending
+    // question/permission on the child owns the dock instead (canonical
+    // precedence question > permission; these Stark surfaces cannot mount
+    // the canonical dock face, which resolves one active session).
     let dock = match chat {
-        Some(chat) => col()
-            .key("subagent-view-dock")
-            .w_full()
-            .border_sides([0.0, 1.0, 0.0, 0.0], home_rgba(255.0, 255.0, 255.0, 0.07))
-            .border_layout()
-            .fill(home_ink("#0b0b0b"))
-            .px(12.0)
-            .pt(8.0)
-            .pb(10.0)
-            .child(subagent_status_line::<S>(s, drill, Some(chat), which))
-            .child(subagent_composer::<S>(s, chat)),
+        Some(chat) => {
+            let child = host.thread(chat);
+            let ask_batch = child.ask.visible_batch(&child.chat_id).cloned();
+            let mut dock_col = col()
+                .key("subagent-view-dock")
+                .w_full()
+                .border_sides([0.0, 1.0, 0.0, 0.0], home_rgba(255.0, 255.0, 255.0, 0.07))
+                .border_layout()
+                .fill(home_ink("#0b0b0b"))
+                .px(12.0)
+                .pt(8.0)
+                .pb(10.0)
+                .child(subagent_status_line::<S>(s, drill, Some(chat), which));
+            dock_col = if let Some(batch) = ask_batch {
+                dock_col.child(crate::ask::ask_panel::<S>(
+                    &batch, &child.ask, chat, true, 720.0,
+                ))
+            } else if !child.permission_pending.is_empty() {
+                dock_col.child(crate::permission_prompt::permission_panel::<S>(child, chat))
+            } else {
+                dock_col.child(subagent_composer::<S>(s, chat))
+            };
+            dock_col
+        }
         None => col()
             .key("subagent-view-dock")
             .w_full()
@@ -7613,13 +6602,19 @@ fn subagent_drill_view<S: TranscriptHost + crate::settings::SettingsHost + 'stat
         .fill(home_ink("#0b0b0b"))
         .child(header)
         .child(
-            col()
-                .key("subagent-view-body")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec { stick_bottom: true })
-                .child(body),
+            // Canonical rows carry their own scroll viewport; the legacy
+            // loading/error/empty states keep Stark's stick-bottom wrapper.
+            if !(loading && row_count == 0) && !has_error && row_count > 0 {
+                body
+            } else {
+                col()
+                    .key("subagent-view-body")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec { stick_bottom: true })
+                    .child(body)
+            },
         )
         .child(dock)
 }
@@ -7627,7 +6622,10 @@ fn subagent_drill_view<S: TranscriptHost + crate::settings::SettingsHost + 'stat
 /// Right-hand subagent session panel (`SubagentSessionView` docked like the
 /// reference split view): the main chat stays visible and the child session
 /// slides in beside it. Desktop only; phones keep the full-width drill.
-pub fn subagent_panel<S: TranscriptHost + crate::settings::SettingsHost + 'static>(
+pub fn subagent_panel<
+    S: TranscriptHost + crate::settings::SettingsHost + session_view::TimelineHost + 'static,
+>(
+    host: &S,
     s: &RuneTranscriptState,
     which: Thread,
     chat: Option<Thread>,
@@ -7645,6 +6643,7 @@ pub fn subagent_panel<S: TranscriptHost + crate::settings::SettingsHost + 'stati
             .border_sides([1.0, 0.0, 0.0, 0.0], home_rgba(255.0, 255.0, 255.0, 0.10))
             .border_layout()
             .child(subagent_drill_view::<S>(
+                host,
                 s,
                 which,
                 chat,
@@ -7657,119 +6656,71 @@ pub fn subagent_panel<S: TranscriptHost + crate::settings::SettingsHost + 'stati
 /// Prompt dock for one thread. Shared by the home card and the docked
 /// subagent session so the child gets the same composer (send/stop, provider,
 /// usage, attachments) as the main chat.
-fn thread_composer<S: TranscriptHost + crate::settings::SettingsHost + 'static>(
-    s: &RuneTranscriptState,
-    which: Thread,
-    dock_compact: bool,
+fn thread_composer<
+    S: TranscriptHost + crate::settings::SettingsHost + session_view::dock::DockHost + 'static,
+>(
+    host: &S,
+    _which: Thread,
 ) -> El {
-    let t = s.thread(which);
-    super::composer::composer_card(
-        &t.edit,
-        std::rc::Rc::new(move |s: &mut S| &mut s.thread_mut(which).edit),
-        t.voice.meter(),
-        t.live,
-        super::composer::ComposerMeta {
-            target: &t.run_target,
-            usage: &t.usage,
-            usage_open: t.usage_open,
-            provider_label: &t.provider.label,
-            provider_warn: t.provider.warn,
-            model: &t.model,
-            // HouseChat's PromptDock never passes `onModelChange`, so the
-            // home card has no model dropup (the reference UI renders provider only).
-            models: if dock_compact { &[] } else { &t.models },
-            model_open: t.model_open,
-            attachments: &t.draft_attachments,
-            attachments_error: t.attachments_error.as_deref(),
-            attachments_dragging: t.attachments_dragging,
-            workspace_id: &t.workspace_id,
-            chat_id: &t.chat_id,
-            hover: &t.hover,
-        },
-        super::composer::ComposerButtons {
-            voice: std::rc::Rc::new(move |s: &mut S| {
-                // The dock only arms live mode (warms models, shows the
-                // island idle). Capture starts from the island's mic, or
-                // from Ctrl+Space while armed — never here. Web has no
-                // island, so its dock keeps the direct capture toggle.
-                #[cfg(target_arch = "wasm32")]
-                {
-                    let bus = &mut s.thread_mut(which).voice;
-                    if bus.live {
-                        bus.stop_capture();
-                    } else {
-                        bus.start_capture();
-                    }
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    let bus = &mut s.thread_mut(which).voice;
-                    bus.set_armed(!bus.armed && !bus.live);
-                }
-            }),
-            cancel: std::rc::Rc::new(move |s: &mut S| stage_abort(s.thread_mut(which))),
-            local: std::rc::Rc::new(move |s: &mut S| {
-                s.thread_mut(which).run_target = "local".to_string();
-            }),
-            cloud: std::rc::Rc::new(move |s: &mut S| {
-                s.thread_mut(which).run_target = "cloud".to_string();
-            }),
-            usage: std::rc::Rc::new(move |s: &mut S| {
-                let open = s.thread_mut(which).usage_open;
-                s.thread_mut(which).usage_open = !open;
-            }),
-            send: std::rc::Rc::new(move |s: &mut S| {
-                stage_send(s.thread_mut(which));
-            }),
-            model_menu: std::rc::Rc::new(move |s: &mut S| {
-                let open = s.thread_mut(which).model_open;
-                s.thread_mut(which).model_open = !open;
-            }),
-            model_pick: std::rc::Rc::new(move |s: &mut S, id: String| {
-                s.thread_mut(which).model = id;
-                s.thread_mut(which).model_open = false;
-            }),
-            stats: std::rc::Rc::new(move |s: &mut S| {
-                s.thread_mut(which).stats_open = true;
-                s.thread_mut(which).usage_open = false;
-            }),
-            config: std::rc::Rc::new(move |s: &mut S| {
-                let (host, port) = {
-                    let thread = s.thread(which);
-                    (thread.api_host.clone(), thread.api_port)
-                };
-                let thread = s.thread_mut(which);
-                thread.agent_config.open = false;
-                crate::provider_keys::open_provider_keys(&mut thread.provider_keys, host, port);
-            }),
-            attach: std::rc::Rc::new(move |s: &mut S, tx: &mut rune::Tx| {
-                open_attachment_picker(s, which, tx);
-            }),
-            remove_attachment: std::rc::Rc::new(move |s: &mut S, target: String| {
-                remove_draft_attachment(s.thread_mut(which), &target);
-            }),
-            drop_files: std::rc::Rc::new(move |s: &mut S, files: &[std::path::PathBuf]| {
-                drop_attachment_files(s.thread_mut(which), files);
-            }),
-            drop_hover: std::rc::Rc::new(move |s: &mut S, over: bool| {
-                s.thread_mut(which).attachments_dragging = over;
-            }),
-        },
-    )
+    // Canonical composer (`session_view::composer`): upstream editor,
+    // attachment chips, submit/stop, and dock-face morph. Stark controls
+    // ride the toolbar hooks (see canonical_host::stark_toolbar_items);
+    // send/stop commit staged reverts via ComposerHost.
+    let pal = session_view::palette::pal(true);
+    session_view::composer::composer(host, &pal)
+}
+
+fn canonical_viewport<
+    S: TranscriptHost + crate::settings::SettingsHost + session_view::TimelineHost + 'static,
+>(
+    host: &S,
+    thread: &RuneTranscriptState,
+) -> El {
+    let session_id = if thread.chat_id.trim().is_empty() {
+        "stark-thread".to_string()
+    } else {
+        thread.chat_id.clone()
+    };
+    let transcript = crate::transcript_bridge::canonical_transcript(thread);
+    let pal = session_view::palette::pal(true);
+    col()
+        .key("transcript-viewport")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        // Publish the drawn rect like the legacy viewport did: Stark's
+        // content-width host reads and scroll-place capture depend on it.
+        .drawn_rect_into(&thread.scroll_place.viewport)
+        .child(session_view::timeline_area(
+            host,
+            &pal,
+            &session_id,
+            Some(&transcript),
+            Vec::new(),
+            None,
+        ))
 }
 
 // Layout flags stay explicit: head, dock, sheets, home width, window height, fold.
 #[allow(clippy::too_many_arguments)]
-fn transcript_body_with<S: TranscriptHost + crate::settings::SettingsHost + 'static>(
-    s: &RuneTranscriptState,
+fn transcript_body_with<
+    S: TranscriptHost
+        + crate::settings::SettingsHost
+        + session_view::TimelineHost
+        + session_view::dock::DockHost
+        + opencode_feature_timeline_extras::TodosHost
+        + 'static,
+>(
+    host: &S,
     which: Thread,
     show_head: bool,
     dock_compact: bool,
     show_sheets: bool,
-    home_max_w: f32,
+    _home_max_w: f32,
     window_h: f32,
     folded: bool,
 ) -> El {
+    let s = host.thread(which);
     #[cfg(test)]
     TRANSCRIPT_VIEW_BUILDS.with(|count| count.set(count.get() + 1));
     // Index-built rows: layout builds only the mounted window (viewport + up to
@@ -7780,8 +6731,6 @@ fn transcript_body_with<S: TranscriptHost + crate::settings::SettingsHost + 'sta
     // `.canvas-bubble-row.is-user`; agent bubbles `grow` full width.
     let home = !show_head;
     // The reference UI's home scroll area is `pl-8 pr-4 py-3`; the sheet keeps 12pt.
-    // One selection group around the virtual list: a drag crosses messages,
-    // and Rune pins offscreen rows so the selection survives the window.
     let mut stack = col()
         .key("transcript-stack")
         .growth(GrowthSpec::default())
@@ -7791,19 +6740,16 @@ fn transcript_body_with<S: TranscriptHost + crate::settings::SettingsHost + 'sta
     } else {
         stack.px(12.0)
     };
-    let home_rows = if home {
-        Some(HomeRows::new(&s.rows))
-    } else {
-        None
-    };
     // Empty home thread (`MessageStream` isEmpty): a 60vh drop surface with
-    // The centered "What to do Boss?" prompt. It lives inside the scroll
+    // the centered "What to do Boss?" prompt. It lives inside the scroll
     // area, so the card caps at 74vh and the prompt sits at the bottom
-    // (stick-to-bottom), exactly like the reference UI. A live voice bubble counts as
-    // content: speaking into an empty chat shows the interim bubble, not the
-    // empty surface (the reference UI's `voice-live-input` is a real message).
+    // (stick-to-bottom), exactly like the reference UI. A live voice bubble
+    // counts as content: speaking into an empty chat shows the interim
+    // bubble, not the empty surface (the reference UI's `voice-live-input`
+    // is a real message) — that case already routes canonical below.
+    // Legacy row builders are retired: rows render through the canonical
+    // timeline everywhere; this stack only ever carries the empty surface.
     let voice_extra = usize::from(home && s.voice.live && !s.voice.live_text.trim().is_empty());
-    let row_total = s.rows.len() + voice_extra;
     let stack = if home && s.rows.is_empty() && voice_extra == 0 {
         stack.child(
             col()
@@ -7824,317 +6770,76 @@ fn transcript_body_with<S: TranscriptHost + crate::settings::SettingsHost + 'sta
         )
     } else {
         stack
-            .virtual_rows(
-                s.rows.len() + voice_extra,
-                ESTIMATED_ROW_H,
-                // Typed to the window state `S` (Rune checks the registration):
-                // read rows through the host, never by closing over `s`.
-                move |s: &S, i| {
-                    if i < s.thread(which).rows.len() {
-                        Cow::Borrowed(s.thread(which).rows[i].key.as_str())
-                    } else {
-                        // The reference UI's stable `voice-live-input` id for the interim
-                        // bubble (overwritten in place per `transcript` event).
-                        Cow::Owned("voice-live-input".to_string())
-                    }
-                },
-                move |s: &S, i| {
-                    let t = s.thread(which);
-                    if i >= t.rows.len() {
-                        // Trailing interim dictation bubble (no meta entry, no
-                        // actions — like the reference UI's plain live bubble).
-                        return voice_live_bubble::<S>(s, which, &t.voice.live_text, home_max_w);
-                    }
-                    if let Some(meta) = &home_rows {
-                        return home_row::<S>(s, which, i, meta, home_max_w);
-                    }
-                    // Live row: the streaming agent row (last, non-user, non-error)
-                    // while a run is in flight. Mirrors
-                    // `.canvas-bubble-row.is-live .canvas-bubble` (`#1b1b20`, .10
-                    // hairline) plus the 3-dot `.canvas-bubble-typing` bounce
-                    // (1.1s period, .14s stagger).
-                    let live_row = t.live
-                        && i + 1 == t.rows.len()
-                        && t.rows[i].role != "user"
-                        && t.rows[i].role != "error";
-                    let r = &s.thread(which).rows[i];
-                    // Role palette from `canvas.css` `.canvas-bubble*`: per-role
-                    // fills, hairlines (agent .05 / user .075 / live .10), and
-                    // The translucent rose error system; 22px avatars, 11px/650
-                    // `#f0f0f3` name headers, role-tinted 12.5px bodies
-                    // (`#dedee5` user, `#d2d2da` agent).
-                    let (fill, hair_a, avatar_bg, initial, initial_ink, name, body_ink) =
-                        match r.role {
-                            "user" => (
-                                "#28282f", 0.075, "#303038", "Y", "#e6e6ec", "You", "#dedee5",
-                            ),
-                            "error" => (
-                                "#fb718511",
-                                0.24,
-                                "#3a2226",
-                                "!",
-                                "#f0f0f3",
-                                "Error",
-                                "#d2d2da",
-                            ),
-                            "system" => (
-                                "#101013", 0.05, "#24242a", "S", "#c9c9d1", "System", "#d2d2da",
-                            ),
-                            _ => (
-                                "#19191e", 0.05, "#24242a", "A", "#c9c9d1", "Agent", "#d2d2da",
-                            ),
-                        };
-                    let ink =
-                        |hex: &'static str| rune::color::hex(hex).unwrap_or(rune::Color::BLACK);
-                    let hairline = if live_row {
-                        rune::Color {
-                            r: 1.0,
-                            g: 1.0,
-                            b: 1.0,
-                            a: 0.10,
-                        }
-                    } else if r.role == "error" {
-                        rune::color::hex("#fb71853d").unwrap_or(rune::Color::BLACK)
-                    } else {
-                        rune::Color {
-                            r: 1.0,
-                            g: 1.0,
-                            b: 1.0,
-                            a: hair_a,
-                        }
-                    };
-                    let name_style = rune::tok::TextStyle::new(11.0, 650.0);
-                    let initial_style = rune::tok::TextStyle::new(9.5, 700.0);
-                    let bubble = col()
-                        .key(format!("{}-bubble", r.key))
-                        .radius(14.0)
-                        .fill(ink(if live_row { "#1b1b20" } else { fill }))
-                        .border(1.0, hairline)
-                        .px(13.0)
-                        .py(10.0)
-                        .child(
-                            text(name.to_string())
-                                .key(format!("{}-name", r.key))
-                                .font(name_style)
-                                .color(ink("#f0f0f3")),
-                        )
-                        .child(render_body::<S>(s, which, &r.key, &r.body, body_ink));
-                    // Bubble foot (`canvas-bubble-foot`): `hh:MM AM/PM`, nothing
-                    // else. The compact card bubble stays display-only; the
-                    // full transcript owns copy/rewind, as the reference UI's card does.
-                    let bubble = match clock(&r.at) {
-                        t if t.is_empty() => bubble,
-                        t => bubble.child(
-                            text(t)
-                                .key(format!("{}-time", r.key))
-                                .font(rune::tok::TextStyle::new(10.0, 400.0))
-                                .color(ink("#71717a")),
-                        ),
-                    };
-                    // Typing bounce on the live row only (`.canvas-bubble-typing`).
-                    let bubble = if live_row {
-                        let mut dots = row()
-                            .key(format!("{}-typing", r.key))
-                            .items_center()
-                            .gap(3.0)
-                            .pt(4.0);
-                        for (n, delay) in [0.0, 0.14, 0.28].into_iter().enumerate() {
-                            dots = dots.child(
-                                rune::el()
-                                    .key(format!("{}-typing-{n}", r.key))
-                                    .size(3.0, 3.0)
-                                    .radius(1.5)
-                                    .fill(ink("#9b9ba5"))
-                                    .looping(rune::LoopSpec::opacity(1.1, delay, 0.35, 1.0)),
-                            );
-                        }
-                        bubble.child(dots)
-                    } else {
-                        bubble
-                    };
-                    let bubble = if r.role == "user" {
-                        // Content-sized (no `grow`) + `justify_end` row hugs right
-                        // like `.canvas-bubble-row.is-user`. `max_w` bounds the
-                        // wrap: 468 viewport − 24 stack px − 22 avatar − 8 gap.
-                        // Without it the bubble measures max-content and overflows.
-                        bubble.max_w(414.0)
-                    } else {
-                        bubble.grow(1.0).min_h(0.0)
-                    };
-                    let message = row()
-                        .key(r.key.clone())
-                        .role("bubble")
-                        .label(r.role.to_string())
-                        .w_full()
-                        .gap(8.0)
-                        .child(
-                            rune::el()
-                                .key(format!("{}-avatar", r.key))
-                                .size(22.0, 22.0)
-                                .radius(11.0)
-                                .fill(ink(avatar_bg))
-                                .center()
-                                .child(
-                                    text(initial.to_string())
-                                        .font(initial_style)
-                                        .color(ink(initial_ink)),
-                                ),
-                        )
-                        .child(bubble);
-                    let rect = s.thread(which).scroll_place.row(&r.key);
-                    let message = if r.role == "user" {
-                        message.justify_end()
-                    } else {
-                        message
-                    };
-                    message.drawn_rect_into(&rect)
-                },
-            )
-            // Skip the per-row key calls when the key sequence cannot have
-            // changed. The fingerprint catches appends, same-count
-            // replacements and reorders; the chat id catches a thread swap.
-            // One screen of rows plus a small overscan, like the reference
-            // timeline: a single reply can be screens tall, and Rune's pinned
-            // default would mount 32 of them on every tab visit.
-            .virtual_overscan(0.5, 0.25)
-            // Seed unmounted rows with the same per-role/content estimate the
-            // pure transcript window uses, instead of one uniform 96 pt row.
-            // Mounted rows replace it with their real extent after layout.
-            .virtual_row_heights(move |s: &S, i| {
-                let t = s.thread(which);
-                let Some(row) = t.rows.get(i) else {
-                    return Some(ESTIMATED_ROW_H);
-                };
-                let role = match row.role {
-                    "user" => stark_kit::Role::User,
-                    "error" => stark_kit::Role::Error,
-                    "system" => stark_kit::Role::System,
-                    _ => stark_kit::Role::Agent,
-                };
-                Some(stark_kit::transcript::estimate_row_height(
-                    role,
-                    row.body.len(),
-                ))
-            })
-            .virtual_row_heights_version({
-                let total_body: usize = s.rows.iter().map(|row| row.body.len()).sum();
-                (row_total, row_keys_fingerprint(&s.rows), total_body)
-            })
-            // Assistive technology reads the mounted rows as one ordered set.
-            // The live dictation bubble is the last item while it exists.
-            .virtual_row_set_pos(move |i| (i < row_total).then_some((i + 1, Some(row_total))))
-            .virtual_rows_version({
-                let thread = match &which {
-                    Thread::Main => "main",
-                    Thread::Open => "open",
-                    // `s.chat_id` below distinguishes one card from another.
-                    Thread::Card(_) => "card",
-                };
-                (
-                    thread,
-                    s.rows.len(),
-                    row_keys_fingerprint(&s.rows),
-                    s.chat_id.as_str(),
-                )
-            })
-            // One callback for the visible range, instead of one handler per row.
-            // Record only, as opencode-rune's timeline does (`on_visible_rows`
-            // returns false): a row that scrolls into view was built in this
-            // commit with its entrance, and the set keeps a remount from
-            // replaying it. Returning true here would make Rune re-run the whole
-            // transcript view in the same frame on every new row, which is what
-            // made long chats stutter while scrolling.
-            .on_visible_rows(move |s: &mut S, range| {
-                let t = s.thread_mut(which);
-                t.scroll_place.shown(
-                    range
-                        .clone()
-                        .filter_map(|i| t.rows.get(i).map(|row| row.key.as_str())),
-                );
-                // The bottom's own callback and the scroll offset are the
-                // authority; this is the fallback for frames where the
-                // visible window ends before the last row.
-                if range.end < t.rows.len() {
-                    t.scroll_place.at_end = false;
-                    t.scroll_place.at_end_live.set(0.0);
-                }
-                for i in range {
-                    let Some(row) = t.rows.get(i) else { continue };
-                    if !t.seen_rows.contains(&row.key) {
-                        t.seen_rows.insert(row.key.clone());
-                    }
-                }
-                t.scroll_place.capture();
-                false
-            })
     };
     // Bounded root (window height) + growing viewport: the viewport takes the
     // free space between title and composer instead of pushing the composer
     // off-screen (an `h_full` viewport in an auto-height column does that).
+    // Canonical timeline everywhere except the folded dock-only card and
+    // the empty home surface (Stark-owned "What to do Boss?" empty state).
+    // The legacy stack below remains built for the empty case only; the
+    // canonical path ignores it (its row builders never run unmounted).
+    let canonical = !folded && !(home && s.rows.is_empty() && voice_extra == 0);
     let pill = s.scroll_pill.clone();
     let end_live = s.scroll_place.at_end_live.clone();
-    let viewport = col()
-        .key("transcript-viewport")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        // While a saved place is landing, do not stick to the bottom: the
-        // restore puts the row where the reader left it, and only reaching
-        // the end again resumes following.
-        .scroll(ScrollSpec {
-            stick_bottom: !s.scroll_place.restoring,
-        })
-        // Known virtual-row heights: keep the reader's proportion of the
-        // transcript across window and pane resizes instead of jumping to the
-        // old absolute offset.
-        .scroll_resize_proportion(true)
-        .on_scroll_offset(move |at| {
-            // The reference UI shows the pill past 120pt from the bottom; fade it in
-            // over the following 40pt so it never pops.
-            let distance = (at.max[1] - at.offset[1]).max(0.0);
-            pill.set(((distance - 120.0) / 40.0).clamp(0.0, 1.0));
-            // `on_visible_rows` uses this on the same frame: capture() copies
-            // it into the place reader, so a text-only wheel that leaves the
-            // end is not mistaken for following it.
-            end_live.set(if distance <= 1.0 { 1.0 } else { 0.0 });
-        })
-        // The place reader: at the end there is no place to remember, and
-        // `on_visible_rows` captures one whenever the window moves.
-        .on_at_bottom_if(move |s: &mut S, at| {
-            let place = &mut s.thread_mut(which).scroll_place;
-            place.at_end = at;
-            place.at_end_live.set(if at { 1.0 } else { 0.0 });
-            if at {
-                place.restoring = false;
-            }
-            false
-        })
-        // Desktop's 20px four-stop bottom mask (`index.css:96-107`). Only
-        // the bottom fades: the top meets the card edge.
-        .scroll_fade(
-            ScrollFade::strength(20.0)
-                .stops(&[(0.25, 0.16), (0.5, 0.5), (0.75, 0.84)])
-                .end_only(),
-        )
-        .drawn_rect_into(&s.scroll_place.viewport)
-        .child(stack)
-        // Chromium's 8pt gutter bar: a 4pt pill that shows while the pointer
-        // is over the transcript. It wraps the viewport *after* its stack, so
-        // the virtual rows still see the scroll ancestor Rune requires.
-        .scroll_bar_styled(
-            ScrollBarStyle::native(
-                home_rgba(255.0, 255.0, 255.0, 0.10),
-                home_rgba(255.0, 255.0, 255.0, 0.28),
+    let viewport = if canonical {
+        canonical_viewport::<S>(host, s)
+    } else {
+        col()
+            .key("transcript-viewport")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec { stick_bottom: true })
+            // Known virtual-row heights: keep the reader's proportion of the
+            // transcript across window and pane resizes instead of jumping to the
+            // old absolute offset.
+            .scroll_resize_proportion(true)
+            .on_scroll_offset(move |at| {
+                // The reference UI shows the pill past 120pt from the bottom; fade it in
+                // over the following 40pt so it never pops.
+                let distance = (at.max[1] - at.offset[1]).max(0.0);
+                pill.set(((distance - 120.0) / 40.0).clamp(0.0, 1.0));
+                // `on_visible_rows` uses this on the same frame: capture() copies
+                // it into the place reader, so a text-only wheel that leaves the
+                // end is not mistaken for following it.
+                end_live.set(if distance <= 1.0 { 1.0 } else { 0.0 });
+            })
+            // End-of-scroll tracking for the jump pill / follow state.
+            .on_at_bottom_if(move |s: &mut S, at| {
+                let place = &mut s.thread_mut(which).scroll_place;
+                place.at_end = at;
+                place.at_end_live.set(if at { 1.0 } else { 0.0 });
+                false
+            })
+            // Desktop's 20px four-stop bottom mask (`index.css:96-107`). Only
+            // the bottom fades: the top meets the card edge.
+            .scroll_fade(
+                ScrollFade::strength(20.0)
+                    .stops(&[(0.25, 0.16), (0.5, 0.5), (0.75, 0.84)])
+                    .end_only(),
             )
-            .inside(),
-        );
+            .drawn_rect_into(&s.scroll_place.viewport)
+            .child(stack)
+            // Chromium's 8pt gutter bar: a 4pt pill that shows while the pointer
+            // is over the transcript. It wraps the viewport *after* its stack, so
+            // the virtual rows still see the scroll ancestor Rune requires.
+            .scroll_bar_styled(
+                ScrollBarStyle::native(
+                    home_rgba(255.0, 255.0, 255.0, 0.10),
+                    home_rgba(255.0, 255.0, 255.0, 0.28),
+                )
+                .inside(),
+            )
+    };
     let mut root = col()
         .key("stark-transcript")
         .w_full()
         // `grow`, not `h_full`: fills a standalone window and shares a shell
-        // column with the tab bar without overflowing it.
+        // column with the tab bar without overflowing it. `min_w(0)`: the
+        // docked drill panel row must be able to squeeze this column.
         .grow(1.0)
         .min_h(0.0)
+        .min_w(0.0)
         .hover_motion_within(crate::motion::HOVER, crate::motion::HOVER);
     // The home card supplies the surface (rgba 13,13,16/.94); the standalone
     // sheet still paints its own opaque page background.
@@ -8174,6 +6879,14 @@ fn transcript_body_with<S: TranscriptHost + crate::settings::SettingsHost + 'sta
                         .on_press(move |s: &mut S| {
                             let thread = s.thread_mut(which);
                             let (host, port) = (thread.api_host.clone(), thread.api_port);
+                            // No chats snapshot on this surface: seed the
+                            // auto-accept rows with this thread's workspace.
+                            let workspaces = if thread.workspace_id.is_empty() {
+                                Vec::new()
+                            } else {
+                                vec![(thread.workspace_id.clone(), thread.workspace_id.clone())]
+                            };
+                            thread.settings.set_workspaces(workspaces);
                             thread.settings.open(host, port);
                         }),
                 ),
@@ -8187,6 +6900,9 @@ fn transcript_body_with<S: TranscriptHost + crate::settings::SettingsHost + 'sta
         .grow(1.0)
         .min_h(0.0)
         .child(viewport);
+    // Stark's conversation rail rides beside the canonical viewport too
+    // (its ticks jump by canonical user-row key); only the jump lane is
+    // legacy-only (canonical owns jump-to-latest inside `jump::over`).
     if let Some(rail) = conversation_rail::<S>(s, which) {
         view = view.child(rail);
     }
@@ -8194,58 +6910,60 @@ fn transcript_body_with<S: TranscriptHost + crate::settings::SettingsHost + 'sta
     // the viewport, above the composer, so the pill never covers the last
     // message. The lane keeps its height while the pill is hidden, so the
     // transcript does not jump when it fades in.
-    view = view.child(
-        row()
-            .key("jump-lane")
-            .w_full()
-            .h(40.0)
-            .items_center()
-            .justify_center()
-            .child(
-                row()
-                    .key("scroll-bottom-pill")
-                    .role("button")
-                    .focusable(true)
-                    .label("Jump to latest")
-                    .items_center()
-                    .gap(6.0)
-                    .px(12.0)
-                    .py(6.0)
-                    .radius(999.0)
-                    .border(1.0, home_rgba(255.0, 255.0, 255.0, 0.12))
-                    .border_layout()
-                    .fill(home_rgba(24.0, 24.0, 28.0, 0.92))
-                    .shadow(
-                        10.0,
-                        30.0,
-                        rune::Color {
-                            r: 0.0,
-                            g: 0.0,
-                            b: 0.0,
-                            a: 0.4,
-                        },
-                    )
-                    .live_opacity(&s.scroll_pill)
-                    .on_press(|_: &mut S, tx: &mut rune::Tx| {
-                        tx.scroll_to_bottom("transcript-viewport");
-                    })
-                    .child(
-                        rune::el()
-                            .size(13.0, 13.0)
-                            .inert()
-                            .shape(home_icon_arrow_down(13.0, home_ink("#cfcfd6"))),
-                    )
-                    .child(
-                        text("Latest".to_string())
-                            .font({
-                                let mut style = rune::tok::TextStyle::new(11.5, 600.0);
-                                style.line_height = 17.25;
-                                style
-                            })
-                            .color(home_ink("#cfcfd6")),
-                    ),
-            ),
-    );
+    if !canonical {
+        view = view.child(
+            row()
+                .key("jump-lane")
+                .w_full()
+                .h(40.0)
+                .items_center()
+                .justify_center()
+                .child(
+                    row()
+                        .key("scroll-bottom-pill")
+                        .role("button")
+                        .focusable(true)
+                        .label("Jump to latest")
+                        .items_center()
+                        .gap(6.0)
+                        .px(12.0)
+                        .py(6.0)
+                        .radius(999.0)
+                        .border(1.0, home_rgba(255.0, 255.0, 255.0, 0.12))
+                        .border_layout()
+                        .fill(home_rgba(24.0, 24.0, 28.0, 0.92))
+                        .shadow(
+                            10.0,
+                            30.0,
+                            rune::Color {
+                                r: 0.0,
+                                g: 0.0,
+                                b: 0.0,
+                                a: 0.4,
+                            },
+                        )
+                        .live_opacity(&s.scroll_pill)
+                        .on_press(|_: &mut S, tx: &mut rune::Tx| {
+                            tx.scroll_to_bottom("transcript-viewport");
+                        })
+                        .child(
+                            rune::el()
+                                .size(13.0, 13.0)
+                                .inert()
+                                .shape(home_icon_arrow_down(13.0, home_ink("#cfcfd6"))),
+                        )
+                        .child(
+                            text("Latest".to_string())
+                                .font({
+                                    let mut style = rune::tok::TextStyle::new(11.5, 600.0);
+                                    style.line_height = 17.25;
+                                    style
+                                })
+                                .color(home_ink("#cfcfd6")),
+                        ),
+                ),
+        );
+    }
     if !folded {
         root = root.child(view);
     }
@@ -8260,18 +6978,29 @@ fn transcript_body_with<S: TranscriptHost + crate::settings::SettingsHost + 'sta
                 .color(rune::color::hex("#ededf0").unwrap_or(rune::Color::BLACK)),
         );
     }
-    // A pending question replaces the whole prompt dock (`PromptDock`'s early
-    // return) instead of stacking above it. The composer is not built at all
-    // while the panel is up, so its draft/state stays untouched for later.
-    let ask_batch = s.ask.visible_batch(&s.chat_id).cloned();
+    // Canonical dock face (question > permission, upstream
+    // `session_view::dock`) owns the prompt dock while a request waits:
+    // the composer is not built at all while the face is up, so its draft
+    // stays untouched for later. The face renders through the root host's
+    // active session (ShellState: sheet thread when open, else main), so
+    // only the body that IS the active session mounts it.
+    let dock_pal = session_view::palette::pal(true);
+    let is_active_body =
+        <S as session_view::TimelineHost>::active_session_id(host) == Some(s.chat_id.as_str());
+    let dock_face = if is_active_body {
+        session_view::composer::request_dock(host, &dock_pal)
+    } else {
+        None
+    };
+    let face_up = dock_face.is_some();
     // Composer card: shared `.premium-surface` dock (see `composer.rs`).
     // Send (button or Enter) stages the field as a user row, marks the run
     // live, and spawns the blocking chat-run thread; frames land in
     // `inbox`, drained by the `poll` hook before every frame.
-    let composer_card = if ask_batch.is_some() {
+    let composer_card = if face_up {
         None
     } else {
-        Some(thread_composer::<S>(s, which, dock_compact))
+        Some(thread_composer::<S>(host, which))
     };
     let dock = if dock_compact {
         // Inside the home chat card the outer card owns the 8pt gutter and
@@ -8280,7 +7009,7 @@ fn transcript_body_with<S: TranscriptHost + crate::settings::SettingsHost + 'sta
         // The ask slot has the same 6pt top/bottom (its inline paddingBottom
         // overrides `md:pb-2`), while the composer dock keeps the tuned 10pt
         // top the transcript math above already proved out.
-        let ask_up = ask_batch.is_some();
+        let ask_up = face_up;
         rune::el()
             .key("composer-dock")
             .w_full()
@@ -8294,16 +7023,24 @@ fn transcript_body_with<S: TranscriptHost + crate::settings::SettingsHost + 'sta
             .px(16.0)
             .pt(6.0)
             .pb(14.0)
-    };
-    let ask_up = ask_batch.is_some();
-    let dock_child = match ask_batch {
-        Some(batch) => {
-            // The home card's PromptDock renders the ask panel without the
-            // canvas card's `compact` variant (only `CanvasItemCard` passes
-            // `compact`), so its type scale stays full-size inside the card.
-            super::ask::ask_panel::<S>(&batch, &s.ask, which, false, window_h)
+    }
+    .accepts_files(|_| true)
+    .on_drop_files({
+        let w = which;
+        move |s: &mut S, files: &[std::path::PathBuf], _tx: &mut rune::Tx| {
+            drop_attachment_files(s.thread_mut(w), files);
         }
-        None => composer_card.expect("composer built when no question is pending"),
+    })
+    .on_drop_hover({
+        let w = which;
+        move |s: &mut S, over: bool, _tx: &mut rune::Tx| {
+            s.thread_mut(w).attachments_dragging = over;
+        }
+    });
+    let ask_up = face_up;
+    let dock_child = match dock_face {
+        Some(face) => face,
+        None => composer_card.expect("composer built when no dock request is pending"),
     };
     // The queue pullout attaches to the top edge of the composer, matching
     // the reference `SessionQueuePanel`. A pending question owns the dock, so
@@ -8314,6 +7051,22 @@ fn transcript_body_with<S: TranscriptHost + crate::settings::SettingsHost + 'sta
         let mut stack = col().key("composer-dock-stack").w_full();
         if let Some(panel) = super::session_history::queue_panel(s) {
             stack = stack.child(panel);
+        }
+        // Canonical plan pill/panel over the composer (upstream hides
+        // `todowrite` calls in the timeline; this is where the plan
+        // lives). Active body only, like the dock face.
+        if is_active_body {
+            let pal = session_view::palette::pal(true);
+            if let Some(panel) =
+                opencode_feature_timeline_extras::todos::panel::<S>(host, &pal, &s.chat_id)
+            {
+                stack = stack.child(panel);
+            }
+            if let Some(pill) =
+                opencode_feature_timeline_extras::todos::pill::<S>(host, &pal, &s.chat_id)
+            {
+                stack = stack.child(row().key("todo-pill-row").w_full().child(pill));
+            }
         }
         stack.child(dock_child)
     };
@@ -8392,56 +7145,6 @@ fn transcript_body_with<S: TranscriptHost + crate::settings::SettingsHost + 'sta
         root = root.child(artifact_review_overlay::<S>(s, which));
     }
     root
-}
-
-/// Interim dictation bubble (`voice-live-input`): the trailing user bubble
-/// while the mic is live. Same Stark user-bubble visuals, no actions — the reference UI
-/// renders the interim words as a plain bubble, overwritten per event.
-fn voice_live_bubble<S: TranscriptHost + 'static>(
-    s: &S,
-    which: Thread,
-    text: &str,
-    max_w: f32,
-) -> El {
-    let body = if text.trim().is_empty() {
-        "Listening…".to_string()
-    } else {
-        text.to_string()
-    };
-    let bubble = col()
-        .key("voice-live-input-bubble")
-        .radius(14.0)
-        .linear_gradient(
-            145.0_f32.to_radians(),
-            [
-                (0.0, home_rgba(48.0, 48.0, 51.0, 0.92)),
-                (1.0, home_rgba(35.0, 35.0, 38.0, 0.95)),
-            ],
-        )
-        .border(1.0, home_ink("#ffffff17"))
-        .border_layout()
-        .px(16.0)
-        .py(10.0)
-        .max_w(max_w)
-        .child(
-            render_body_styled::<S>(
-                s,
-                which,
-                "voice-live-input",
-                &body,
-                "#e4e4e7",
-                home_body_style(),
-            )
-            .pt(12.0)
-            .pb(12.0),
-        );
-    row()
-        .key("voice-live-input")
-        .role("bubble")
-        .label("Voice input")
-        .w_full()
-        .justify_end()
-        .child(bubble)
 }
 
 /// Voice overlay: dim backdrop + centred card while the mic is live (or a
@@ -8775,19 +7478,8 @@ pub fn set_frame_millis(ms: u64) {
 pub fn drain_run_inbox(s: &mut RuneTranscriptState, clock: f64, tx: &mut rune::Tx) -> bool {
     set_frame_millis((clock.max(0.0) * 1000.0) as u64);
     let mut changed = false;
-    // A canvas tab that opens again lands where it was left. `scroll_key_to`
-    // resolves the virtual row even when the list has not mounted it yet.
-    if let Some((row, at)) = s.scroll_place.take_restore() {
-        if s.rows.iter().any(|message| message.key == row) {
-            tx.scroll_key_to(row, at);
-            changed = true;
-        } else {
-            // The row the reader was on left (rewind, delete): follow the
-            // end again instead of opening a detached empty viewport.
-            s.scroll_place.restoring = false;
-            changed = true;
-        }
-    }
+    // Scroll place on reopen is canonical `Ends::recall`'s job (the
+    // timeline view state already carries it per session).
     // The image preview's zoom/pan glide runs on the app poll, like upstream.
     changed |= s.image_zoom.poll(clock, tx);
     changed |= crate::settings::poll_settings(&mut s.settings);
@@ -8845,15 +7537,35 @@ pub fn drain_run_inbox(s: &mut RuneTranscriptState, clock: f64, tx: &mut rune::T
         Some(Ok(Ok(result))) => {
             s.rewind_inbox = None;
             apply_rewind(s, result);
+            s.rewind_backup_rows = None;
+            // A prompt deferred behind a staged-revert commit sends now
+            // that the truncate has landed server-side.
+            if let Some((prompt, atts)) = s.rewind_pending_prompt.take() {
+                let _ = stage_send_prompt_with_attachments(s, prompt, atts);
+            }
             changed = true;
         }
         Some(Ok(Err(_message))) => {
-            // No visible error banner in the reference UI's HouseChat.
             s.rewind_inbox = None;
+            // Commit truncate failed: restore the pre-commit rows; the
+            // deferred prompt stays in the composer untouched.
+            if let Some(backup) = s.rewind_backup_rows.take() {
+                s.rows = backup;
+            }
+            s.rewind_pending_prompt = None;
+            opencode_ui::toast::fail(
+                s,
+                "Rewind failed",
+                "The staged revert could not be applied.",
+            );
             changed = true;
         }
         Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
             s.rewind_inbox = None;
+            if let Some(backup) = s.rewind_backup_rows.take() {
+                s.rows = backup;
+            }
+            s.rewind_pending_prompt = None;
             changed = true;
         }
         Some(Err(std::sync::mpsc::TryRecvError::Empty)) | None => {}
@@ -8936,8 +7648,11 @@ pub fn spec() -> AppSpec<RuneTranscriptState> {
     let scenes: &[(&str, SceneFn)] = &[];
     AppSpec {
         scenes,
-        poll: Some(drain_run_inbox),
-        setup: Some(crate::image_cache::setup::<RuneTranscriptState>),
+        poll: Some(|s, clock, tx| {
+            let changed = drain_run_inbox(s, clock, tx);
+            changed | crate::canonical_host::poll_transcript(s, clock, tx)
+        }),
+        setup: Some(crate::canonical_host::setup_transcript),
         fonts: &[include_bytes!("../assets/InterVariable.ttf")],
         families: ("Inter", "ui-monospace"),
         ..AppSpec::new(
@@ -8958,6 +7673,35 @@ pub fn run_headless_or_windowed(extra_args: Vec<String>) {
 
 #[cfg(test)]
 mod tests {
+    /// Canonical-timeline assertions find rendered *text*, not Stark's
+    /// retired row keys: upstream owns row keys/layout now. Bidi isolates
+    /// (U+2066..U+2069) and narrow no-break spaces are stripped so text
+    /// split around inline runs still matches whole phrases.
+    fn has_text(rt: &rune::Runtime<RuneTranscriptState>, needle: &str) -> bool {
+        rt.elements().iter().any(|e| {
+            e.text.as_deref().is_some_and(|t| {
+                let cleaned: String = t
+                    .chars()
+                    .filter(|c| !matches!(c, '\u{2066}'..='\u{2069}' | '\u{202f}'))
+                    .collect();
+                cleaned.contains(needle)
+            })
+        })
+    }
+
+    fn find_text(rt: &rune::Runtime<RuneTranscriptState>, needle: &str) -> Option<(f32, f32)> {
+        let element = rt.elements().into_iter().find(|e| {
+            e.text.as_deref().is_some_and(|t| {
+                let cleaned: String = t
+                    .chars()
+                    .filter(|c| !matches!(c, '\u{2066}'..='\u{2069}' | '\u{202f}'))
+                    .collect();
+                cleaned.contains(needle)
+            })
+        })?;
+        rt.find(&element.path)
+    }
+
     #[test]
     fn usage_totals_rebuild_from_history_rows() {
         use super::*;
@@ -8983,12 +7727,12 @@ mod tests {
     }
 
     #[test]
-    fn agent_footer_is_copy_only_and_user_keeps_rewind() {
+    fn canonical_copy_actions_on_user_and_agent_rows() {
         use super::*;
         use rune::{Env, Runtime};
         let mut init = RuneTranscriptState::screenshot();
         init.live = false;
-        // A short pair keeps both footers inside the virtual window.
+        init.chat_ready = true; // saved chat: Fork enables in the menu
         init.rows = vec![
             RowData {
                 key: "short-user".to_string(),
@@ -9014,40 +7758,151 @@ mod tests {
                 ..RowData::default()
             },
         ];
-        // The home card is the flat transcript (the sheet uses the canvas
-        // bubble renderer), so render that variant.
-        fn home_view(s: &RuneTranscriptState, _cx: &mut Cx<RuneTranscriptState>) -> El {
+        // Upstream message_items reads the owned bridged transcript
+        // (prod polls sync it every frame before interactions).
+        init.sync_find_transcript();
+        fn home_view(s: &RuneTranscriptState, cx: &mut Cx<RuneTranscriptState>) -> El {
+            // Mirror the app roots: canonical overlays + drawn popups ride
+            // alongside the transcript body.
+            let pal = session_view::palette::pal(true);
             home_transcript_body::<RuneTranscriptState>(s, Thread::Main, 468.0, 720.0, false)
+                .children(session_view::overlays(s, &pal, cx))
+                .children(opencode_ui::popup::view(s, &pal))
         }
         let mut rt = Runtime::new(init, home_view, (900.0, 700.0), Env::new(true, 1.0));
         rt.frame(0.0);
-        // Agents: copy only, no retry/rewind in the completed footer.
-        assert!(rt.find("short-agent-copy").is_some(), "agent copy");
-        assert!(rt.find("short-agent-retry").is_none(), "no agent retry");
-        assert!(rt.find("short-agent-rewind").is_none(), "no agent rewind");
-        assert!(rt.find("short-agent-fork").is_none(), "no agent fork");
-        // Users keep copy, fork and rewind.
-        assert!(rt.find("short-user-copy").is_some(), "user copy");
-        assert!(rt.find("short-user-fork").is_some(), "user fork");
-        assert!(rt.find("short-user-rewind").is_some(), "user rewind");
-
-        // Agent copy gets the same 1.5s check confirmation as user copy.
-        let (x, y) = rt.find("short-agent-copy").expect("agent copy placed");
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(0.0);
+        assert!(has_text(&rt, "hello"), "user bubble renders");
+        assert!(has_text(&rt, "Hi."), "agent answer renders");
         assert!(
-            rt.state.copied_messages.contains_key("short-agent"),
-            "agent copy records feedback"
+            !rt.find_all_by_role("button", "Copy response").is_empty(),
+            "agent footer copy mounted"
         );
+        // The user bubble's corner chevron ("More actions") opens the
+        // canonical popup menu: Copy / Fork / Undo-or-Revert, wired to
+        // Stark's fork/rewind flows.
+        let mut buttons = rt.find_all_by_role("button", "More actions");
         assert!(
-            rt.find("short-agent-copy-check").is_some(),
-            "agent copy shows the check"
+            !buttons.is_empty(),
+            "user menu chevron mounted ({} buttons)",
+            rt.elements()
+                .iter()
+                .filter(|e| e.role == "button")
+                .map(|e| e.label.clone().unwrap_or_default())
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let path = buttons.remove(0).path.clone();
+        rt.click(&path);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let item = |rt: &Runtime<RuneTranscriptState>, label: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.label.as_deref() == Some(label))
+                .map(|e| e.path.clone())
+        };
+        assert!(item(&rt, "Copy message").is_some(), "menu copy mounted");
+        assert!(item(&rt, "Fork from here").is_some(), "menu fork mounted");
+        assert!(
+            item(&rt, "Undo").is_some(),
+            "latest prompt offers Undo (not Revert)"
+        );
+        // Fork from the menu starts Stark's fork flow for this prompt.
+        // (Prod polls sync the owned transcript every frame; the fork
+        // machine reads it to resolve the boundary.)
+        rt.state.sync_find_transcript();
+        let fork_path = item(&rt, "Fork from here").expect("fork item");
+        rt.click(&fork_path);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.fork_busy.as_deref(),
+            Some("short-user"),
+            "fork starts from the menu"
         );
     }
 
     #[test]
-    fn rail_keeps_six_newest_user_messages() {
+    fn pending_message_menu_moves_to_queue_and_deletes() {
+        use rune::{Env, Runtime};
+        let mut init = RuneTranscriptState::new_empty();
+        init.chat_id = "chat-1".to_string();
+        init.workspace_id = "ws-1".to_string();
+        init.api_port = 1; // closed: inbox mutations never land, local state leads
+        init.live = false;
+        init.rows = vec![RowData {
+            key: "u0".to_string(),
+            role: "user",
+            body: "first prompt".to_string(),
+            raw_body: "first prompt".to_string(),
+            ..RowData::default()
+        }];
+        init.queue.items = vec![crate::session_history::QueueItem {
+            kind: "steering".to_string(),
+            text: "go on".to_string(),
+            id: "msg-queue-1".to_string(),
+            delivery: "steer".to_string(),
+        }];
+        sync_canonical_inbox(&mut init);
+        init.sync_find_transcript();
+        fn home_view(s: &RuneTranscriptState, cx: &mut Cx<RuneTranscriptState>) -> El {
+            let pal = session_view::palette::pal(true);
+            home_transcript_body::<RuneTranscriptState>(s, Thread::Main, 468.0, 720.0, false)
+                .children(session_view::overlays(s, &pal, cx))
+                .children(opencode_ui::popup::view(s, &pal))
+        }
+        let mut rt = Runtime::new(init, home_view, (468.0, 720.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let item = |rt: &Runtime<RuneTranscriptState>, label: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.label.as_deref() == Some(label))
+                .map(|e| e.path.clone())
+        };
+        let buttons = rt.find_all_by_role("button", "More actions");
+        assert!(!buttons.is_empty(), "pending row chevron mounted");
+        // The pending steer renders after the settled prompt: last chevron.
+        let path = buttons.last().expect("chevron").path.clone();
+        rt.click(&path);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        assert!(has_text(&rt, "Pending"), "pending header group mounted");
+        assert!(
+            item(&rt, "Move to queue").is_some(),
+            "upstream Move-to-queue item mounted"
+        );
+        assert!(
+            item(&rt, "Delete").is_some(),
+            "upstream Delete item mounted"
+        );
+        let queue_path = item(&rt, "Move to queue").expect("move to queue item");
+        rt.click(&queue_path);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.queue.items[0].delivery, "queue",
+            "move-to-queue flips local delivery"
+        );
+        assert_eq!(rt.state.queue.items[0].kind, "follow_up");
+        // Reopen and delete the pending prompt.
+        let buttons = rt.find_all_by_role("button", "More actions");
+        assert!(!buttons.is_empty(), "chevron still mounted");
+        let path = buttons.last().expect("chevron").path.clone();
+        rt.click(&path);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let delete_path = item(&rt, "Delete").expect("delete item");
+        rt.click(&delete_path);
+        rt.frame(0.0);
+        assert!(
+            rt.state.queue.items.is_empty(),
+            "delete withdrew the pending prompt"
+        );
+    }
+
+    #[test]
+    fn conversation_rail_rides_the_canonical_viewport() {
         use super::*;
         use rune::{Env, Runtime};
         let mut init = RuneTranscriptState::screenshot();
@@ -9066,45 +7921,17 @@ mod tests {
         }
         let mut rt = Runtime::new(init, home_view, (900.0, 700.0), Env::new(true, 1.0));
         rt.frame(0.0);
-        let marks = [
-            "conversation-mark-0",
-            "conversation-mark-1",
-            "conversation-mark-2",
-            "conversation-mark-3",
-            "conversation-mark-4",
-            "conversation-mark-5",
-        ];
-        for key in marks {
-            assert!(rt.find(key).is_some(), "{key} mounted");
+        rt.settle_all();
+        rt.frame(0.0);
+        for slot in 0..6 {
+            assert!(
+                rt.find(&format!("conversation-mark-{slot}")).is_some(),
+                "six newest ticks mount (slot {slot})"
+            );
         }
         assert!(
             rt.find("conversation-mark-6").is_none(),
             "only the newest six ticks mount"
-        );
-    }
-
-    #[test]
-    fn rail_tick_hover_shows_the_message_preview() {
-        use super::*;
-        use rune::{Env, Runtime};
-        let mut init = RuneTranscriptState::screenshot();
-        init.live = false;
-        let mut rt = Runtime::new(init, transcript_view, (900.0, 700.0), Env::new(true, 1.0));
-        rt.frame(0.0);
-        assert!(rt.find("conversation-rail").is_some());
-        assert!(
-            rt.find("conversation-preview").is_none(),
-            "preview rests hidden"
-        );
-        let (x, y) = rt.find("conversation-mark-0").expect("user tick");
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        for _ in 0..6 {
-            rt.frame(1.0 / 60.0);
-        }
-        assert!(
-            rt.find("conversation-preview").is_some(),
-            "hover reveals the preview"
         );
     }
 
@@ -9114,8 +7941,7 @@ mod tests {
     #[test]
     fn clock_shapes() {
         // The clock is local time (the reference UI `toLocaleTimeString`), so only the
-        // shape is timezone-independent; the date math itself is covered by
-        // `day_label_groups_a_fresh_stamp_as_today`.
+        // shape is timezone-independent.
         for iso in [
             "2026-11-09T14:44:00Z",
             "2026-11-09T00:05:00Z",
@@ -9132,14 +7958,6 @@ mod tests {
         assert_eq!(clock("garbage"), "");
         // Naive stamps are local wall time (the reference UI `new Date()`), not UTC.
         assert_eq!(clock("2026-11-09T14:44:00"), "02:44 PM");
-        assert_eq!(day_label("2026-11-01T14:44:00"), "Nov 1");
-    }
-
-    #[test]
-    fn day_label_groups_a_fresh_stamp_as_today() {
-        let iso = now_iso();
-        assert_eq!(day_key(&iso).len(), 10);
-        assert_eq!(day_label(&iso), "Today");
     }
 
     #[test]
@@ -9161,30 +7979,26 @@ mod tests {
             env,
         );
         rt.frame(0.0);
-        for row in ["msg-0", "msg-1"] {
-            assert!(rt.find(row).is_some(), "row {row} laid out");
-            let presented = rt.presented(row).unwrap();
-            assert!(
-                presented.0[2] > 0.0 && presented.0[3] > 0.0,
-                "row {row} has size"
-            );
-        }
-        assert!(rt.find("composer-card").is_some());
-        assert!(rt.find("composer-input").is_some());
-        // Scene rows carry stamps, so bubble feet render the clock.
-        assert!(rt.find("msg-0-time").is_some());
+        // Canonical rows lay out under upstream keys; assert rendered text.
+        assert!(
+            has_text(&rt, "can you use a music api"),
+            "user row laid out"
+        );
+        assert!(has_text(&rt, "massive green day"), "agent row laid out");
+        assert!(rt.find("composer").is_some());
+        assert!(rt.find("prompt").is_some());
         // The screenshot scene is mid-run (`live: true`), so the dock shows
-        // Stop, not Send (`.send-button.stop`).
-        assert!(rt.find("composer-stop").is_some());
-        assert!(rt.find("composer-send").is_none());
-        // PromptDock toolbar: run target, usage orb, provider pill.
+        // Stop, not Send (upstream stop-glyph swap).
+        assert!(rt.find("stop-glyph").is_some());
+        assert!(rt.find("send-glyph").is_none());
+        // Stark toolbar controls ride the canonical toolbar: run target,
+        // usage orb, provider pill.
         for key in [
             "composer-target",
             "composer-target-local",
             "composer-target-cloud",
             "composer-usage",
             "composer-provider",
-            "composer-div",
         ] {
             assert!(rt.find(key).is_some(), "{key} mounted");
         }
@@ -9321,8 +8135,8 @@ mod tests {
         init.live = false;
         let mut rt = Runtime::new(init, transcript_view, (468.0, 800.0), env);
         rt.frame(0.0);
-        assert!(rt.find("composer-send").is_some());
-        assert!(rt.find("composer-stop").is_none());
+        assert!(rt.find("submit").is_some());
+        assert!(rt.find("stop-glyph").is_none());
     }
 
     #[test]
@@ -9447,7 +8261,7 @@ mod tests {
         let n = init.rows.len();
         let mut rt = Runtime::new(init, transcript_view, (468.0, 720.0), env);
         rt.frame(0.0);
-        let (x, y) = rt.find("composer-send").unwrap();
+        let (x, y) = rt.find("submit").unwrap();
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.0);
@@ -9457,7 +8271,10 @@ mod tests {
         assert_eq!(rt.state.rows[n + 1].key, crate::stream::LIVE_ROW_KEY);
         assert!(rt.state.live);
         assert!(rt.state.edit.text.is_empty());
-        assert!(rt.find(&rt.state.rows[n].key).is_some());
+        assert!(
+            has_text(&rt, "hello agent"),
+            "staged prompt renders as a user bubble"
+        );
         assert!(rt.state.inbox.is_some(), "run thread owns the inbox");
     }
 
@@ -9508,7 +8325,7 @@ mod tests {
         // Background is inert: tapping send dismisses the sheet (backdrop)
         // instead of staging a row.
         let n = rt.state.rows.len();
-        let (sx, sy) = rt.find("composer-send").unwrap();
+        let (sx, sy) = rt.find("submit").unwrap();
         rt.pointer_down(sx, sy);
         rt.pointer_up(sx, sy);
         rt.frame(0.0);
@@ -9526,6 +8343,67 @@ mod tests {
         });
         rt.frame(0.0);
         assert!(!rt.state.settings.open, "Escape dismisses");
+    }
+
+    #[test]
+    fn settings_workspace_auto_accept_rows_cycle_overrides() {
+        let mut s = RuneTranscriptState::screenshot();
+        s.settings.open = true;
+        s.settings.live.auto_accept_permissions = true;
+        s.settings.set_workspaces(vec![
+            ("ws-a".to_string(), "Alpha".to_string()),
+            ("ws-b".to_string(), "Beta".to_string()),
+        ]);
+        s.settings
+            .live
+            .auto_accept_by_workspace
+            .insert("ws-a".to_string(), false);
+        let mut rt = Runtime::new(s, transcript_view, (468.0, 720.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        for key in [
+            "settings-auto-accept-ws-ws-a",
+            "settings-auto-accept-ws-ws-b",
+        ] {
+            assert!(rt.find(key).is_some(), "{key} mounted");
+        }
+        assert!(has_text(&rt, "Alpha"), "workspace name renders");
+        assert!(has_text(&rt, "Off"), "explicit-off state renders");
+        assert!(
+            has_text(&rt, "Use default (On)"),
+            "inheriting workspace names the global state"
+        );
+        // The rows sit below the sheet's fold in this harness (a coordinate
+        // press cannot reach them), so drive the same setter the row press
+        // calls and let the rebuild render the new state.
+        // ws-b inherits: first cycle pins explicit on, second flips off.
+        rt.state.settings.cycle_auto_accept_workspace("ws-b");
+        rt.invalidate();
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.settings.live.auto_accept_by_workspace.get("ws-b"),
+            Some(&true),
+            "inherit cycles to explicit on"
+        );
+        rt.state.settings.cycle_auto_accept_workspace("ws-b");
+        rt.invalidate();
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.settings.live.auto_accept_by_workspace.get("ws-b"),
+            Some(&false),
+            "explicit on cycles to off"
+        );
+        // ws-a was explicit off: one press returns it to inherit.
+        rt.state.settings.cycle_auto_accept_workspace("ws-a");
+        rt.invalidate();
+        rt.frame(0.0);
+        assert!(
+            !rt.state
+                .settings
+                .live
+                .auto_accept_by_workspace
+                .contains_key("ws-a"),
+            "explicit off cycles back to inherit"
+        );
     }
 
     #[test]
@@ -9609,9 +8487,8 @@ mod tests {
             env,
         );
         rt.frame(0.0);
-        for key in ["msg-1-b0-p", "msg-1-b1-code", "msg-1-b1-code-body"] {
-            assert!(rt.find(key).is_some(), "{key} mounted");
-        }
+        assert!(has_text(&rt, "massive green day"), "paragraph renders");
+        assert!(has_text(&rt, "track is running"), "code block renders");
     }
 
     #[test]
@@ -9648,51 +8525,70 @@ mod tests {
                 url: None,
             },
         ];
+        init.sync_canonical_attachments();
         let mut rt = Runtime::new(init, transcript_view, (468.0, 720.0), env);
         rt.frame(0.0);
-        for key in [
-            "composer-attachment-deck",
-            "composer-file-att-1",
-            "composer-file-local-1",
-            "composer-file-local-2",
-            "composer-file-thumb-local-1",
-            "composer-file-thumb-local-2",
-            "composer-attachment-add",
-            "composer-attachment-count",
-        ] {
+        // Canonical chips: uploaded drafts render inline (`chip-<identity>`),
+        // local picks render as path cards (`path-<path>`).
+        for key in ["attachments", "attachments-strip", "path-no-such-photo.png"] {
             assert!(rt.find(key).is_some(), "{key} mounted");
         }
-        // Local draft cards have no upload id yet; the index keeps their
-        // thumbs and copy blocks keyed uniquely.
-        assert!(rt.find("composer-file-thumb-").is_none());
-        // Attachments count as content: the violet send arrow, not Stop.
-        assert!(rt.find("composer-send").is_some());
-        assert!(rt.find("composer-stop").is_none());
-        // Remove the local card (index target) then the restored upload.
-        let (x, y) = rt.find("composer-file-remove-local-1").unwrap();
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
+        let keys: Vec<String> = rt
+            .elements()
+            .into_iter()
+            .filter_map(|element| element.key)
+            .collect();
+        assert_eq!(
+            keys.iter().filter(|k| k.starts_with("chip-")).count(),
+            1,
+            "one inline chip for the uploaded draft: {keys:?}"
+        );
+        assert_eq!(
+            keys.iter().filter(|k| *k == "remove").count(),
+            3,
+            "one remove button per chip: {keys:?}"
+        );
+        // Attachments count as content: the send arrow, not Stop.
+        assert!(rt.find("submit").is_some());
+        assert!(rt.find("stop-glyph").is_none());
+        // Chips render inline files before path cards, so the first remove
+        // button belongs to the restored upload. `click` settles exit
+        // transitions first, so a departing chip never steals the press.
+        rt.click("remove");
         rt.frame(0.0);
         assert_eq!(rt.state.draft_attachments.len(), 2);
-        assert_eq!(rt.state.draft_attachments[0].id, "att-1");
-        assert_eq!(rt.state.draft_attachments[1].name, "notes.md");
-        // The surviving local pick reindexes from 2 to 1.
-        let (x, y) = rt.find("composer-file-remove-local-1").unwrap();
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
+        assert!(
+            rt.state.draft_attachments.iter().all(|f| f.id != "att-1"),
+            "uploaded draft removed via its canonical chip: {:?}",
+            rt.state.draft_attachments
+        );
+        // The unit harness mounts the view without the production poll, so
+        // drive the poll's cache sync explicitly after each removal.
+        rt.state.sync_canonical_attachments();
+        rt.invalidate();
+        rt.frame(0.0);
+        // Next first remove is the photo path card.
+        rt.click("remove");
         rt.frame(0.0);
         assert_eq!(rt.state.draft_attachments.len(), 1);
-        assert_eq!(rt.state.draft_attachments[0].id, "att-1");
-        let (x, y) = rt.find("composer-file-remove-att-1").unwrap();
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
+        assert_eq!(rt.state.draft_attachments[0].name, "notes.md");
+        rt.state.sync_canonical_attachments();
+        rt.invalidate();
+        rt.frame(0.0);
+        // Last remove clears the remaining local pick.
+        rt.click("remove");
         rt.frame(0.0);
         assert!(rt.state.draft_attachments.is_empty());
-        assert!(rt.find("composer-attachment-deck").is_none());
-        assert!(rt.find("composer-file-att-1").is_none());
+        rt.state.sync_canonical_attachments();
+        rt.invalidate();
+        // Let the strip's exit settle before asserting it left the tree.
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.find("attachments-strip").is_none());
         // The empty deck drops back to the disabled arrow, never Stop.
-        assert!(rt.find("composer-send").is_some());
-        assert!(rt.find("composer-stop").is_none());
+        assert!(rt.find("submit").is_some());
+        assert!(rt.find("stop-glyph").is_none());
     }
 
     /// The home transcript with the shell's root lightbox, for tests that need
@@ -9721,134 +8617,6 @@ mod tests {
             ));
         }
         root
-    }
-
-    fn tiny_wav() -> std::path::PathBuf {
-        let path =
-            std::env::temp_dir().join(format!("stark-transcript-audio-{}.wav", std::process::id()));
-        let sample_rate = 8_000u32;
-        let samples: Vec<i16> = (0..800)
-            .map(|i| ((i as f32 * 0.2).sin() * 4_000.0) as i16)
-            .collect();
-        let data_len = (samples.len() * 2) as u32;
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(b"RIFF");
-        bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
-        bytes.extend_from_slice(b"WAVEfmt ");
-        bytes.extend_from_slice(&16u32.to_le_bytes());
-        bytes.extend_from_slice(&1u16.to_le_bytes());
-        bytes.extend_from_slice(&1u16.to_le_bytes());
-        bytes.extend_from_slice(&sample_rate.to_le_bytes());
-        bytes.extend_from_slice(&(sample_rate * 2).to_le_bytes());
-        bytes.extend_from_slice(&2u16.to_le_bytes());
-        bytes.extend_from_slice(&16u16.to_le_bytes());
-        bytes.extend_from_slice(b"data");
-        bytes.extend_from_slice(&data_len.to_le_bytes());
-        for sample in samples {
-            bytes.extend_from_slice(&sample.to_le_bytes());
-        }
-        std::fs::write(&path, bytes).unwrap();
-        path
-    }
-
-    #[test]
-    fn audio_attachment_mounts_inline_player_controls() {
-        let wav = tiny_wav();
-        let env = Env::new(true, 2.0);
-        let mut init = RuneTranscriptState::screenshot();
-        init.live = false;
-        init.rows.clear();
-        let mut row = RowData::default();
-        row.key = "u-audio".to_string();
-        row.role = "user";
-        row.body = "Listen.".to_string();
-        row.raw_body = row.body.clone();
-        row.at = "2026-11-12T12:04:00Z".to_string();
-        row.attachments = vec![ChatAttachment {
-            id: "audio-1".to_string(),
-            name: "voice-note.wav".to_string(),
-            file_type: "audio/wav".to_string(),
-            size: std::fs::metadata(&wav).map(|m| m.len()).unwrap_or(0),
-            path: wav.to_string_lossy().into_owned(),
-            is_image: false,
-            url: None,
-        }];
-        init.rows.push(row);
-        let mut rt = Runtime::new(init, home_attachments_view, (468.0, 720.0), env);
-        rt.frame(0.0);
-        for key in [
-            "u-audio-attachments",
-            "u-audio-file-audio-1",
-            "u-audio-file-audio-1-play",
-            "u-audio-file-audio-1-seek",
-            "u-audio-file-audio-1-time",
-            "u-audio-file-audio-1-mute",
-        ] {
-            assert!(rt.find(key).is_some(), "{key} mounted");
-        }
-        let (rect, _) = rt.presented("u-audio-file-audio-1").unwrap();
-        assert!(
-            (rect[2] - 280.0).abs() < 0.6,
-            "reference .message-audio max width, got {}",
-            rect[2]
-        );
-        let _ = std::fs::remove_file(wav);
-    }
-
-    #[test]
-    fn message_image_opens_and_closes_lightbox() {
-        let env = Env::new(true, 2.0);
-        let mut init = RuneTranscriptState::screenshot();
-        init.live = false;
-        let mut row = RowData::default();
-        row.key = "u-att".to_string();
-        row.role = "user";
-        row.body = "Here are the files.".to_string();
-        row.raw_body = row.body.clone();
-        row.at = "2026-11-12T12:04:00Z".to_string();
-        row.attachments = vec![
-            ChatAttachment {
-                id: "img-1".to_string(),
-                name: "attachment-sample.png".to_string(),
-                file_type: "image/png".to_string(),
-                size: 667,
-                path: concat!(env!("CARGO_MANIFEST_DIR"), "/assets/attachment-sample.png")
-                    .to_string(),
-                is_image: true,
-                url: None,
-            },
-            ChatAttachment {
-                id: "pdf-1".to_string(),
-                name: "quarterly-plan.pdf".to_string(),
-                file_type: "application/pdf".to_string(),
-                size: 1_240_000,
-                path: String::new(),
-                is_image: false,
-                url: None,
-            },
-        ];
-        init.rows.push(row);
-        let mut rt = Runtime::new(init, home_attachments_view, (468.0, 720.0), env);
-        rt.frame(0.0);
-        for key in ["u-att-attachments", "u-att-file-img-1", "u-att-file-pdf-1"] {
-            assert!(rt.find(key).is_some(), "{key} mounted");
-        }
-        let (x, y) = rt.find("u-att-file-img-1").unwrap();
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(0.0);
-        assert_eq!(
-            rt.state.attachment_preview.as_ref().map(|f| f.id.as_str()),
-            Some("img-1")
-        );
-        assert!(rt.find("message-lightbox").is_some());
-        assert!(rt.find(rune_kit::image_zoom::CLOSE_KEY).is_some());
-        let (x, y) = rt.find(rune_kit::image_zoom::CLOSE_KEY).unwrap();
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(0.0);
-        assert!(rt.state.attachment_preview.is_none());
-        assert!(rt.find("message-lightbox").is_none());
     }
 
     #[test]
@@ -9906,11 +8674,19 @@ mod tests {
             s.attachments_error.as_deref(),
             Some("You can attach up to 8 files at once.")
         );
-        remove_draft_attachment(&mut s, "local:0");
+        remove_attachment_from(
+            &mut s.draft_attachments,
+            &mut s.attachments_error,
+            "local:0",
+        );
         assert_eq!(s.draft_attachments.len(), MAX_ATTACHMENTS - 1);
         assert!(s.attachments_error.is_none(), "cap note clears");
         // Unknown ids are a no-op.
-        remove_draft_attachment(&mut s, "att-missing");
+        remove_attachment_from(
+            &mut s.draft_attachments,
+            &mut s.attachments_error,
+            "att-missing",
+        );
         assert_eq!(s.draft_attachments.len(), MAX_ATTACHMENTS - 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -9994,64 +8770,15 @@ mod tests {
         let env = Env::new(true, 2.0);
         let mut rt = Runtime::new(s, transcript_view, (468.0, 900.0), env);
         rt.frame(0.0);
-        assert!(rt.find("msg-9999").is_some(), "tail row mounted");
-        assert!(rt.find("msg-0").is_none(), "head row virtualized out");
-        assert!(rt.find("composer-send").is_some());
-    }
-
-    #[test]
-    fn selection_crosses_virtual_messages_and_survives_scroll() {
-        use rune::{Mods, PhysicalInput};
-        let env = Env::new(true, 1.0);
-        let mut s = RuneTranscriptState::screenshot();
-        s.live = false;
-        s.rows = (0..80)
-            .map(|i| RowData {
-                key: format!("sel-{i}"),
-                role: "agent",
-                body: format!("Selection row {i} body text."),
-                ..RowData::default()
-            })
-            .collect();
-        // Every row is already seen: the visible-range callback stays a
-        // no-op, so the test exercises selection rather than reveal work.
-        s.seen_rows = s.rows.iter().map(|row| row.key.clone()).collect();
-        let mut rt = Runtime::new(s, transcript_view, (468.0, 720.0), env);
-        rt.frame(0.0);
-        // Stick-to-bottom opens at the tail; anchor the selection on the last row.
-        let (x, y) = rt.find("sel-79-blocks").expect("tail row mounted");
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(0.0);
-        // Scroll to the top so the anchor row leaves the mounted window.
-        for _ in 0..20 {
-            rt.wheel(234.0, 360.0, 200.0);
-            rt.frame(1.0 / 60.0);
-        }
         assert!(
-            rt.find("sel-79-blocks").is_none(),
-            "anchor row scrolled out"
-        );
-        // Shift-click an early visible row: the range must include every
-        // unmounted row between, not restart at the click.
-        rt.physical_input(PhysicalInput::Modifiers(Mods {
-            shift: true,
-            ..Mods::default()
-        }));
-        let (x, y) = rt.find("sel-1-blocks").expect("head row mounted");
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
-        rt.frame(0.0);
-        let selected = rt.selected_text().expect("cross-row selection");
-        assert!(
-            selected.contains("Selection row 40 body text."),
-            "unmounted rows between the ends are collected: {selected:?}"
+            has_text(&rt, "prompt 9999: please summarize"),
+            "tail row mounted"
         );
         assert!(
-            selected.contains("Selection row 60 body text."),
-            "later unmounted rows are collected: {selected:?}"
+            !has_text(&rt, "prompt 0: please summarize"),
+            "head row virtualized out"
         );
+        assert!(rt.find("submit").is_some());
     }
 
     #[test]
@@ -10134,7 +8861,7 @@ mod tests {
         };
         let tool = |id: &str, name: &str, children: Vec<crate::stream_accum::ChildRef>| {
             StreamSegment::Tool {
-                ev: LiveToolEvent {
+                ev: Box::new(LiveToolEvent {
                     id: id.to_string(),
                     name: name.to_string(),
                     args: Some(r#"{"id":"x"}"#.to_string()),
@@ -10146,7 +8873,8 @@ mod tests {
                     children,
                     child_session: None,
                     background_status: None,
-                },
+                    metadata: None,
+                }),
             }
         };
         let mut s = RuneTranscriptState::screenshot();
@@ -10198,28 +8926,52 @@ mod tests {
                 ..RowData::default()
             },
         ];
-        let env = Env::new(true, 2.0);
-        let mut rt = Runtime::new(s, home_test_view, (468.0, 720.0), env);
-        rt.frame(0.0);
+        // Canonical projection: bridge -> entries -> fold_with keeps every
+        // run's tools (upstream grouping replaces Stark's trace accordion).
+        let transcript = crate::transcript_bridge::build_transcript(&s);
+        let detail = session_view::detail::Detail::default();
+        let entries = session_view::timeline::entries(&transcript.messages, &detail);
+        let blocks = session_view::turns::fold_with(&entries, false, &detail);
+        let mut tool_ids: Vec<String> = Vec::new();
+        let mut texts: Vec<String> = Vec::new();
+        for block in &blocks {
+            let steps: Vec<&session_view::turns::Step<'_>> = match block {
+                session_view::turns::Block::Group { steps, .. }
+                | session_view::turns::Block::Events { steps, .. }
+                | session_view::turns::Block::Thought { steps, .. }
+                | session_view::turns::Block::Calls { steps, .. } => steps.iter().collect(),
+                session_view::turns::Block::Subagent { step, .. } => vec![step],
+                session_view::turns::Block::Text { body, .. } => {
+                    texts.push(body.with_str(|t| t.to_owned()));
+                    Vec::new()
+                }
+                _ => Vec::new(),
+            };
+            for step in steps {
+                if let Some(tool) = step.tool_ref() {
+                    tool_ids.push(tool.id.to_string());
+                }
+            }
+        }
         assert!(
-            rt.find("turn-tools-status-1-head").is_some(),
-            "tool group header"
+            tool_ids.iter().any(|id| id == "delegate-1"),
+            "subagent call survives: {tool_ids:?}"
         );
         assert!(
-            rt.find("turn-call-status-1-row").is_some(),
-            "first delegation_status call survives"
+            tool_ids.iter().any(|id| id == "status-1"),
+            "first delegation_status survives"
         );
         assert!(
-            rt.find("turn-call-status-2-row").is_some(),
-            "second delegation_status call survives"
+            tool_ids.iter().any(|id| id == "status-2"),
+            "second delegation_status survives"
         );
         assert!(
-            rt.find("delegate-1-delegation-0").is_some(),
-            "the delegate is its own subagent card"
+            texts.iter().any(|t| t.contains("dispatched")),
+            "first run answer renders"
         );
         assert!(
-            !rt.find("turn-update").is_some(),
-            "no synthetic Update row exists"
+            texts.iter().any(|t| t.contains("final")),
+            "second run answer renders"
         );
     }
 
@@ -10227,7 +8979,10 @@ mod tests {
     fn tapping_delegation_card_opens_drill() {
         use crate::stream_accum::{ChildRef, LiveToolEvent, StreamSegment, ToolStatus};
         fn home_view(s: &RuneTranscriptState, _cx: &mut Cx<RuneTranscriptState>) -> El {
-            let mut root = col().key("test-home").w_full().h_full();
+            // Shell composition: canonical main transcript with the drill
+            // panel docked beside it in a row (guards the dual-scroll
+            // layout composition the standalone pin used to panic on).
+            let mut root = row().key("test-home").w_full().h_full().min_h(0.0);
             root = root.child(home_transcript_body::<RuneTranscriptState>(
                 s,
                 Thread::Main,
@@ -10235,7 +8990,8 @@ mod tests {
                 720.0,
                 false,
             ));
-            if let Some(panel) = subagent_panel::<RuneTranscriptState>(s, Thread::Main, None, 420.0)
+            if let Some(panel) =
+                subagent_panel::<RuneTranscriptState>(s, s, Thread::Main, None, 420.0)
             {
                 root = root.child(panel);
             }
@@ -10246,7 +9002,7 @@ mod tests {
         s.title = "Parent".to_string();
         s.live = false;
         let delegation = StreamSegment::Tool {
-            ev: LiveToolEvent {
+            ev: Box::new(LiveToolEvent {
                 id: "ev-1".to_string(),
                 name: "delegate".to_string(),
                 args: Some(r#"{"task":"help out"}"#.to_string()),
@@ -10264,7 +9020,8 @@ mod tests {
                 }],
                 child_session: None,
                 background_status: None,
-            },
+                metadata: None,
+            }),
         };
         s.rows = vec![RowData {
             key: "a1".to_string(),
@@ -10280,8 +9037,7 @@ mod tests {
         let mut rt = Runtime::new(s, home_view, (468.0, 720.0), env);
         rt.frame(0.0);
         // Delegation card renders pressable with the Open affordance.
-        assert!(rt.find("ev-1-delegation-0").is_some(), "card placed");
-        let (cx, cy) = rt.find("ev-1-delegation-0").expect("card placed");
+        let (cx, cy) = find_text(&rt, "help out").expect("subagent row placed");
         rt.pointer_down(cx, cy);
         rt.pointer_up(cx, cy);
         rt.frame(1.0 / 60.0);
@@ -10415,8 +9171,9 @@ mod tests {
         let env = Env::new(true, 2.0);
         let mut rt = Runtime::new(s, home_attachments_view, (468.0, 720.0), env);
         rt.frame(0.0);
-        // Interim words render as the trailing bubble (the reference UI id kept).
-        assert!(rt.find("voice-live-input").is_some(), "bubble placed");
+        // Interim words render as the trailing bubble (bridged as the
+        // `voice-live-input` user message; canonical owns the bubble).
+        assert!(has_text(&rt, "hello world"), "bubble placed");
         assert!(
             rt.find("transcript-empty").is_none(),
             "bubble counts as content"
@@ -10484,6 +9241,355 @@ mod tests {
         }
     }
 
+    #[test]
+    fn canonical_inbox_mirrors_queue_items() {
+        let mut s = RuneTranscriptState::empty_home();
+        s.queue.items = vec![
+            crate::session_history::QueueItem {
+                kind: "steering".to_string(),
+                text: "go on".to_string(),
+                id: "msg-queue-1".to_string(),
+                delivery: "steer".to_string(),
+            },
+            crate::session_history::QueueItem {
+                kind: "follow_up".to_string(),
+                text: "later".to_string(),
+                id: "msg-queue-2".to_string(),
+                delivery: "queue".to_string(),
+            },
+        ];
+        sync_canonical_inbox(&mut s);
+        let inbox = s.canonical_inbox.as_ref().expect("inbox synced");
+        assert_eq!(inbox.items.len(), 2);
+        assert_eq!(inbox.items[0].id, "msg-queue-1");
+        assert_eq!(inbox.items[0].text, "go on");
+        assert_eq!(
+            inbox.items[0].delivery,
+            opencode_kit::model::Delivery::Steer
+        );
+        assert_eq!(
+            inbox.items[1].delivery,
+            opencode_kit::model::Delivery::Queue
+        );
+        // Unchanged queue: sync is a no-op (same rebuilt inbox retained).
+        let before = s.canonical_inbox.as_ref().map(|i| i.revision());
+        sync_canonical_inbox(&mut s);
+        assert_eq!(s.canonical_inbox.as_ref().map(|i| i.revision()), before);
+    }
+
+    #[test]
+    fn error_row_retry_replays_last_prompt() {
+        use super::*;
+        use rune::{Env, Runtime};
+        let mut init = RuneTranscriptState::screenshot();
+        init.live = false;
+        init.api_port = 1; // closed port: staging never reaches a server
+        init.rows = vec![
+            RowData {
+                key: "u1".to_string(),
+                role: "user",
+                body: "do it".to_string(),
+                at: "2026-11-24T10:00:00Z".to_string(),
+                ..RowData::default()
+            },
+            RowData {
+                key: "e1".to_string(),
+                role: "error",
+                body: "boom".to_string(),
+                at: "2026-11-24T10:00:01Z".to_string(),
+                ..RowData::default()
+            },
+        ];
+        fn home_view(s: &RuneTranscriptState, _cx: &mut Cx<RuneTranscriptState>) -> El {
+            home_transcript_body::<RuneTranscriptState>(s, Thread::Main, 468.0, 720.0, false)
+        }
+        let mut rt = Runtime::new(init, home_view, (468.0, 720.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let (x, y) = rt
+            .find("e1-retry")
+            .expect("retry button in the turn footer");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(
+            rt.state
+                .rows
+                .iter()
+                .rev()
+                .any(|r| r.role == "user" && r.body == "do it" && r.key != "u1"),
+            "retry replays the last prompt as a new user row: {:?}",
+            rt.state
+                .rows
+                .iter()
+                .map(|r| (r.key.as_str(), r.role))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn permission_panel_replaces_dock_and_allow_clears() {
+        use super::*;
+        use rune::{Env, Runtime};
+        let mut init = RuneTranscriptState::screenshot();
+        init.live = false;
+        init.api_port = 1; // closed port: the reply POST never lands
+        init.permission_pending = vec![opencode_kit::model::parse_permission(&serde_json::json!({
+            "id": "perm-1",
+            "sessionID": init.chat_id.clone(),
+            "action": "edit",
+            "resources": ["src/main.rs"],
+            "message": "Allow editing this file?",
+            "save": ["src/**"],
+        }))
+        .expect("canonical permission parse")];
+        fn home_view(s: &RuneTranscriptState, _cx: &mut Cx<RuneTranscriptState>) -> El {
+            home_transcript_body::<RuneTranscriptState>(s, Thread::Main, 468.0, 720.0, false)
+        }
+        let mut rt = Runtime::new(init, home_view, (468.0, 720.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(
+            rt.find("permission-card").is_some(),
+            "canonical permission dock owns the dock"
+        );
+        assert!(rt.find("perm-once").is_some(), "allow once mounted");
+        assert!(
+            rt.find("perm-always").is_some(),
+            "always mounted when saveable"
+        );
+        assert!(rt.find("perm-deny").is_some(), "deny mounted");
+        assert!(
+            rt.find("prompt").is_none(),
+            "composer editor not built while the ask is pending"
+        );
+        let (x, y) = rt.find("perm-once").expect("allow placed");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(
+            rt.state.permission_pending.is_empty(),
+            "allow clears the ask optimistically"
+        );
+    }
+
+    #[test]
+    fn ask_dock_replaces_composer_with_canonical_face() {
+        use rune::{Env, Runtime};
+        let mut init = RuneTranscriptState::screenshot();
+        init.live = false;
+        init.chat_id = "chat-a".to_string();
+        let batches = crate::ask::AskBatch::list_from_json(&serde_json::json!({
+            "batches": [{
+                "batch_id": "b1",
+                "chat_id": "chat-a",
+                "created": 42,
+                "questions": [{
+                    "id": "q1",
+                    "question": "Which branch?",
+                    "options": ["main", "dev"],
+                }]
+            }]
+        }));
+        init.ask.adopt(batches);
+        assert!(init.ask.bind_visible("chat-a"));
+        fn home_view(s: &RuneTranscriptState, _cx: &mut Cx<RuneTranscriptState>) -> El {
+            home_transcript_body::<RuneTranscriptState>(s, Thread::Main, 468.0, 720.0, false)
+        }
+        let mut rt = Runtime::new(init, home_view, (468.0, 720.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(
+            rt.find("prompt").is_none(),
+            "composer editor not built while a question is pending"
+        );
+        assert!(
+            rt.find("q-opt-0").is_some() || rt.find("q-options-0").is_some(),
+            "canonical question face mounted (option rows present)"
+        );
+    }
+
+    #[test]
+    fn todo_pill_shows_plan_over_composer() {
+        use crate::stream_accum::{LiveToolEvent, StreamSegment, ToolStatus};
+        use rune::{Env, Runtime};
+        let mut init = RuneTranscriptState::screenshot();
+        init.live = true;
+        init.chat_id = "chat-a".to_string();
+        init.rows.push(RowData {
+            key: "todo-row".to_string(),
+            role: "assistant",
+            timeline: vec![StreamSegment::Tool {
+                ev: Box::new(LiveToolEvent {
+                    id: "todo-call".to_string(),
+                    name: "todowrite".to_string(),
+                    args: Some(
+                        r#"{"todos":[{"content":"Wire the thing","status":"in_progress","priority":"high"},{"content":"Ship it","status":"pending","priority":"low"}]}"#
+                            .to_string(),
+                    ),
+                    status: ToolStatus::Completed,
+                    ok: Some(true),
+                    ms: Some(5),
+                    preview: None,
+                    agent: None,
+                    children: Vec::new(),
+                    child_session: None,
+                    background_status: None,
+                    metadata: None,
+                }),
+            }],
+            ..RowData::default()
+        });
+        init.sync_find_transcript();
+        let shown = opencode_feature_timeline_extras::todos::shown_todos(&init, "chat-a");
+        assert_eq!(
+            shown.len(),
+            2,
+            "plan read from the todowrite call: {shown:?}"
+        );
+        assert_eq!(shown[0].content, "Wire the thing");
+        fn home_view(s: &RuneTranscriptState, _cx: &mut Cx<RuneTranscriptState>) -> El {
+            home_transcript_body::<RuneTranscriptState>(s, Thread::Main, 468.0, 720.0, false)
+        }
+        let mut rt = Runtime::new(init, home_view, (468.0, 720.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(
+            rt.find("todo-pill-chat-a").is_some(),
+            "canonical todo pill mounted over the composer while running"
+        );
+        assert!(
+            rt.find("prompt").is_some(),
+            "composer still mounted under the pill"
+        );
+    }
+
+    #[test]
+    fn drill_dock_shows_child_permission_and_ask_panels() {
+        use rune::{Env, Runtime};
+        fn drill_view(s: &RuneTranscriptState, _cx: &mut Cx<RuneTranscriptState>) -> El {
+            subagent_panel::<RuneTranscriptState>(s, s, Thread::Main, Some(Thread::Main), 420.0)
+                .unwrap_or_else(|| col().key("drill-none"))
+        }
+        fn drill_state() -> RuneTranscriptState {
+            let mut s = RuneTranscriptState::screenshot();
+            s.workspace_id = "ws-harness".to_string();
+            s.title = "Parent".to_string();
+            s.chat_id = "child-1".to_string();
+            s.api_port = 1;
+            open_subagent(&mut s, "child-1", "Worker", None);
+            s.drill_inbox = None;
+            let drill = s.active_subagent.as_mut().expect("drill");
+            drill.loading = false;
+            drill.rows = vec![RowData {
+                key: "c-a1".to_string(),
+                role: "agent",
+                body: "hello from child".to_string(),
+                raw_body: "hello from child".to_string(),
+                ..RowData::default()
+            }];
+            s
+        }
+        // Permission pending on the child owns the drill dock.
+        let mut s = drill_state();
+        s.permission_pending = vec![opencode_kit::model::parse_permission(&serde_json::json!({
+            "id": "perm-drill",
+            "sessionID": "child-1",
+            "action": "shell",
+            "resources": ["cargo test"],
+            "message": "Allow this command?",
+        }))
+        .expect("canonical permission parse")];
+        let mut rt = Runtime::new(s, drill_view, (468.0, 720.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(
+            rt.find("permission-panel").is_some(),
+            "child permission panel mounted in the drill dock"
+        );
+        let (x, y) = rt.find("permission-allow-once").expect("allow placed");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(
+            rt.state.permission_pending.is_empty(),
+            "allow clears the child ask"
+        );
+        // Question pending on the child owns the drill dock too.
+        let mut s = drill_state();
+        s.ask
+            .adopt(crate::ask::AskBatch::list_from_json(&serde_json::json!({
+                "batches": [{
+                    "batch_id": "b-drill",
+                    "chat_id": "child-1",
+                    "created": 1,
+                    "questions": [{
+                        "id": "q1",
+                        "question": "Which branch?",
+                        "options": ["main", "dev"]
+                    }]
+                }]
+            })));
+        assert!(s.ask.bind_visible("child-1"));
+        let mut rt = Runtime::new(s, drill_view, (468.0, 720.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(
+            rt.find("ask-panel").is_some(),
+            "child ask panel mounted in the drill dock"
+        );
+    }
+
+    #[test]
+    fn jump_dialog_mounts_over_the_transcript_when_open() {
+        use rune::{Env, Runtime};
+        let mut s = RuneTranscriptState::screenshot();
+        s.chat_id = "chat-x".to_string();
+        s.sync_find_transcript();
+        let env = Env::new(true, 2.0);
+        let mut rt = Runtime::new(s, transcript_view, (468.0, 720.0), env);
+        rt.frame(0.0);
+        assert!(
+            rt.find("jump-dialog").is_none(),
+            "no jump dialog while closed"
+        );
+        // Open directly, then invalidate: the retained tree does not
+        // rebuild on untracked field mutation alone (in prod the key
+        // handler + poll-dirty path does this).
+        let mut tx0 = rune::Tx::default();
+        assert!(
+            opencode_feature_history::message_nav::jump::open(&mut rt.state, &mut tx0),
+            "jump opens"
+        );
+        rt.invalidate();
+        // The dialog machine settles Opening -> Open on poll cycles.
+        let mut tx = rune::Tx::default();
+        for _ in 0..30 {
+            opencode_feature_history::message_nav::poll(&mut rt.state, &mut tx);
+            rt.invalidate();
+            rt.frame(0.0);
+            if rt.find("jump-input").is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(
+            rt.find("jump-scrim").is_some(),
+            "jump dialog scrim mounted over the transcript"
+        );
+        assert!(rt.find("jump-input").is_some(), "jump search field mounted");
+    }
+
+    #[test]
+    fn toast_mounts_over_the_transcript_when_shown() {
+        use rune::{Env, Runtime};
+        let mut s = RuneTranscriptState::screenshot();
+        opencode_ui::toast::say(&mut s, "Auto-accepting permissions", "");
+        let env = Env::new(true, 2.0);
+        let mut rt = Runtime::new(s, transcript_view, (468.0, 720.0), env);
+        rt.frame(0.0);
+        assert!(
+            rt.find("status-toast-1").is_some(),
+            "canonical toast mounted over the transcript"
+        );
+    }
+
     fn artifact_row(key: &str, run_id: &str) -> RowData {
         use crate::chats::{ArtifactFile, ArtifactStatus, RunArtifacts};
         let mut files = Vec::new();
@@ -10519,6 +9625,411 @@ mod tests {
             }),
             ..RowData::default()
         }
+    }
+
+    #[test]
+    fn turn_diffs_project_when_enabled_and_gate_the_artifacts_panel() {
+        use rune::{Env, Runtime};
+        use session_view::TimelineHost as _;
+        let mut s = RuneTranscriptState::screenshot();
+        s.chat_id = "chat-x".to_string();
+        s.rows = vec![
+            RowData {
+                key: "u1".to_string(),
+                role: "user",
+                body: "edit it".to_string(),
+                raw_body: "edit it".to_string(),
+                ..RowData::default()
+            },
+            artifact_row("a1", "run-1"),
+        ];
+        s.sync_turn_diffs();
+        // Provider: synthesized files keyed by the run's first user id.
+        match s.turn_diff("chat-x", "u1") {
+            session_view::turn_diff::State::Ready(files) => {
+                assert_eq!(files.len(), 4);
+                assert_eq!(
+                    files[0].file.as_deref(),
+                    Some("src/main.rs"),
+                    "artifact synthesized to canonical turn-diff file"
+                );
+            }
+            _ => panic!("turn diff ready from artifacts"),
+        }
+        assert!(
+            matches!(
+                s.turn_diff("chat-x", "nope"),
+                session_view::turn_diff::State::Failed
+            ),
+            "unknown run fails (retry surface)"
+        );
+        // Pref drives projection + panel gating.
+        assert!(!s.turn_diffs(), "upstream default is off");
+        s.settings.live.show_turn_diffs = true;
+        assert!(s.turn_diffs());
+        let env = Env::new(true, 2.0);
+        let mut rt = Runtime::new(s, home_attachments_view, (468.0, 720.0), env);
+        rt.frame(0.0);
+        assert!(
+            rt.find("td-a1-idle").is_some(),
+            "canonical TurnDiff row projected at the idle notice"
+        );
+        assert!(
+            rt.find("a1-artifact-files").is_none(),
+            "artifacts panel file list gated off when turn diffs own it"
+        );
+        assert!(
+            rt.find("a1-artifact-undo").is_some(),
+            "undo action retained on the gated panel"
+        );
+    }
+
+    fn staged_state() -> RuneTranscriptState {
+        let mut s = RuneTranscriptState::screenshot();
+        s.chat_id = "chat-x".to_string();
+        s.workspace_id = "ws-1".to_string();
+        s.live = false;
+        s.rows = vec![
+            RowData {
+                key: "u1".to_string(),
+                role: "user",
+                body: "first prompt".to_string(),
+                raw_body: "first prompt".to_string(),
+                at: "2026-11-24T10:00:00Z".to_string(),
+                ..RowData::default()
+            },
+            RowData {
+                key: "a1".to_string(),
+                role: "agent",
+                body: "answer one".to_string(),
+                final_text: "answer one".to_string(),
+                at: "2026-11-24T10:00:02Z".to_string(),
+                ..RowData::default()
+            },
+            RowData {
+                key: "u2".to_string(),
+                role: "user",
+                body: "second prompt".to_string(),
+                raw_body: "second prompt".to_string(),
+                at: "2026-11-24T10:01:00Z".to_string(),
+                ..RowData::default()
+            },
+            RowData {
+                key: "a2".to_string(),
+                role: "agent",
+                body: "answer two".to_string(),
+                final_text: "answer two".to_string(),
+                at: "2026-11-24T10:01:02Z".to_string(),
+                ..RowData::default()
+            },
+        ];
+        s.sync_find_transcript();
+        s
+    }
+
+    /// One-shot HTTP responder for the server-backed revert endpoints:
+    /// stage/clear answer 200 {}, commit answers 204 (or 500 when
+    /// `commit_ok` is false), history GETs answer the truncated page.
+    fn mini_revert_server(commit_ok: bool) -> u16 {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for _ in 0..12 {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    return;
+                };
+                let timeout = Some(std::time::Duration::from_secs(10));
+                let _ = sock.set_read_timeout(timeout);
+                let _ = sock.set_write_timeout(timeout);
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    match sock.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            raw.extend_from_slice(&buf[..n]);
+                            if let Some(head_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let head = String::from_utf8_lossy(&raw[..head_end]).to_string();
+                                let len = head
+                                    .lines()
+                                    .find_map(|line| line.strip_prefix("Content-Length: "))
+                                    .and_then(|v| v.parse::<usize>().ok())
+                                    .unwrap_or(0);
+                                if raw.len() >= head_end + 4 + len {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                let request = String::from_utf8_lossy(&raw).to_string();
+                let (status, body) = if request.contains("/revert/commit") {
+                    if commit_ok {
+                        ("204 No Content", "")
+                    } else {
+                        ("500 Internal Server Error", "{}")
+                    }
+                } else if request.starts_with("GET") {
+                    (
+                        "200 OK",
+                        r#"{"messages":[{"id":"u1","role":"user","content":"first prompt"},{"id":"a1","role":"assistant","content":"answer one"}]}"#,
+                    )
+                } else {
+                    ("200 OK", "{}")
+                };
+                let _ = sock.write_all(
+                    format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        port
+    }
+
+    /// Settlements land async from the HTTP workers; drain until one lands.
+    fn drain_until_settled(s: &mut RuneTranscriptState, tx: &mut rune::Tx) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !s.drain_rewind_settled(tx) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "rewind settlement never landed"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn staged_revert_hides_tail_and_undo_restores() {
+        use rune::Tx;
+        let mut s = staged_state();
+        s.api_host = "127.0.0.1".to_string();
+        s.api_port = mini_revert_server(true);
+        s.edit = rune::TextEdit::new("my draft");
+        let mut tx = Tx::default();
+        opencode_feature_history::rewind::rewind_to(&mut s, "chat-x", "u2", &mut tx);
+        assert_eq!(s.rewind_staged.as_deref(), Some("u2"), "boundary staged");
+        assert_eq!(
+            s.edit.text, "second prompt",
+            "prompt restored into composer"
+        );
+        // Bridge hides the staged tail.
+        let bridged = crate::transcript_bridge::canonical_transcript(&s);
+        let ids: Vec<&str> = bridged.messages.iter().map(|m| m.id()).collect();
+        assert!(
+            ids.contains(&"u1") && !ids.contains(&"u2"),
+            "tail hidden: {ids:?}"
+        );
+        // Settlement lands the machine in Restored; toast carries the undo.
+        drain_until_settled(&mut s, &mut tx);
+        let undo = s
+            .toast_stack
+            .stack
+            .entries()
+            .iter()
+            .find_map(|e| match &e.options {
+                opencode_ui::toast::Shown::Status(entry) => match &entry.action {
+                    Some(opencode_ui::toast::ToastAction::Custom(
+                        crate::canonical_host::StarkToastAction::UndoRewind(u),
+                    )) => Some(u.clone()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("rewound toast with Undo action");
+        opencode_feature_history::rewind::undo_rewind(&mut s, undo, &mut tx);
+        assert_eq!(s.rewind_staged, None, "undo clears the boundary");
+        assert_eq!(s.edit.text, "my draft", "prior draft restored");
+        drain_until_settled(&mut s, &mut tx);
+        let bridged = crate::transcript_bridge::canonical_transcript(&s);
+        assert!(
+            bridged.messages.iter().any(|m| m.id() == "u2"),
+            "tail visible again after undo"
+        );
+    }
+
+    #[test]
+    fn commit_failure_restores_rows_and_keeps_draft() {
+        use crate::rune_transcript::TranscriptHost as _;
+        use rune::Tx;
+        let mut s = staged_state();
+        // Stage succeeds, commit refuses: the failure-restore path.
+        s.api_host = "127.0.0.1".to_string();
+        s.api_port = mini_revert_server(false);
+        let mut tx = Tx::default();
+        opencode_feature_history::rewind::rewind_to(&mut s, "chat-x", "u2", &mut tx);
+        drain_until_settled(&mut s, &mut tx);
+        s.edit = rune::TextEdit::new("follow up");
+        assert!(
+            s.commit_staged_revert(Thread::Main),
+            "send deferred behind the commit truncate"
+        );
+        assert_eq!(s.rows.len(), 2, "local rows truncated at the boundary");
+        assert!(s.rewind_pending_prompt.is_some(), "prompt parked");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while s.rewind_inbox.is_some() {
+            drain_run_inbox(&mut s, 1.0, &mut tx);
+            assert!(std::time::Instant::now() < deadline, "rewind never settled");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        drain_run_inbox(&mut s, 2.0, &mut tx);
+        assert_eq!(s.rows.len(), 4, "pre-commit rows restored on failure");
+        assert!(s.rewind_pending_prompt.is_none(), "parked prompt dropped");
+        assert_eq!(s.edit.text, "follow up", "draft untouched by the failure");
+        assert!(
+            s.toast_stack
+                .stack
+                .entries()
+                .iter()
+                .any(|e| matches!(&e.options, opencode_ui::toast::Shown::Status(en) if en.title == "Rewind failed")),
+            "failure toasted"
+        );
+    }
+
+    #[test]
+    fn commit_sends_parked_prompt_after_truncate_lands() {
+        use crate::rune_transcript::TranscriptHost as _;
+        use rune::Tx;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for _ in 0..10 {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    return;
+                };
+                let timeout = Some(std::time::Duration::from_secs(10));
+                let _ = sock.set_read_timeout(timeout);
+                let _ = sock.set_write_timeout(timeout);
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    match sock.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            raw.extend_from_slice(&buf[..n]);
+                            if let Some(head_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let head = String::from_utf8_lossy(&raw[..head_end]).to_string();
+                                let len = head
+                                    .lines()
+                                    .find_map(|line| line.strip_prefix("Content-Length: "))
+                                    .and_then(|v| v.parse::<usize>().ok())
+                                    .unwrap_or(0);
+                                if raw.len() >= head_end + 4 + len {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                let request = String::from_utf8_lossy(&raw).to_string();
+                let body = if request.contains("/rewind") {
+                    r#"{"prompt":"second prompt"}"#
+                } else if request.starts_with("GET") {
+                    r#"{"messages":[{"id":"u1","role":"user","content":"first prompt"},{"id":"a1","role":"assistant","content":"answer one"}]}"#
+                } else {
+                    "{}"
+                };
+                let _ = sock.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        let mut s = staged_state();
+        s.api_host = "127.0.0.1".to_string();
+        s.api_port = port;
+        let mut tx = Tx::default();
+        opencode_feature_history::rewind::rewind_to(&mut s, "chat-x", "u2", &mut tx);
+        drain_until_settled(&mut s, &mut tx);
+        s.edit = rune::TextEdit::new("follow up");
+        assert!(
+            s.commit_staged_revert(Thread::Main),
+            "commit defers the send"
+        );
+        assert_eq!(s.rows.len(), 2, "local truncate at the boundary");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            drain_run_inbox(&mut s, 1.0, &mut tx);
+            if s.rewind_pending_prompt.is_none() && s.rows.iter().any(|r| r.body == "follow up") {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "parked prompt never sent (inbox={:?} pending={:?} edit={:?})",
+                s.rewind_inbox.is_some(),
+                s.rewind_pending_prompt.is_some(),
+                s.edit.text
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let keys: Vec<&str> = s.rows.iter().map(|r| r.key.as_str()).collect();
+        assert_eq!(keys[..2], vec!["u1", "a1"], "server page applied");
+    }
+
+    #[test]
+    fn rewind_stage_settles_active_run_before_staging() {
+        let server = MockServer::start(|_method, path, _body| {
+            if path.contains("/revert/stage") {
+                (
+                    200,
+                    r#"{"data":{"messageID":"u2","snapshot":"snap","files":[]}}"#.to_string(),
+                )
+            } else {
+                (200, "{}".to_string())
+            }
+        });
+        // Rewind (settle: true) mirrors upstream `revert_to`: interrupt the
+        // active run, wait for it to settle, then stage.
+        let mut s = staged_state();
+        s.api_host = "127.0.0.1".to_string();
+        s.api_port = server.port;
+        let mut tx = rune::Tx::default();
+        s.stage_revert_http("chat-x".to_string(), 1, "u2".to_string(), true);
+        drain_until_settled(&mut s, &mut tx);
+        let requests = server.requests();
+        let at = |needle: &str| {
+            requests
+                .iter()
+                .position(|line| line.starts_with(needle))
+                .unwrap_or_else(|| panic!("missing {needle}: {requests:?}"))
+        };
+        let interrupt = at("POST /api/session/chat-x/interrupt");
+        let wait = at("POST /api/experimental/session/chat-x/wait");
+        let stage = at("POST /api/session/chat-x/revert/stage");
+        assert!(
+            interrupt < wait && wait < stage,
+            "settle sequence order: {requests:?}"
+        );
+
+        // Undo (settle: false) stages directly without interrupting.
+        let direct = MockServer::start(|_method, _path, _body| (200, "{}".to_string()));
+        let mut s = staged_state();
+        s.api_host = "127.0.0.1".to_string();
+        s.api_port = direct.port;
+        s.stage_revert_http("chat-x".to_string(), 2, "u1".to_string(), false);
+        drain_until_settled(&mut s, &mut tx);
+        let requests = direct.requests();
+        assert!(
+            requests
+                .iter()
+                .any(|line| line.starts_with("POST /api/session/chat-x/revert/stage")),
+            "direct stage sent: {requests:?}"
+        );
+        assert!(
+            !requests
+                .iter()
+                .any(|line| line.contains("/interrupt") || line.contains("/wait")),
+            "undo stages without settling: {requests:?}"
+        );
     }
 
     #[test]
@@ -10656,16 +10167,13 @@ mod tests {
         let env = Env::new(true, 2.0);
         let mut rt = Runtime::new(s, home_attachments_view, (468.0, 720.0), env);
         rt.frame(0.0);
-        // Top-level items plus the nested leaf all lay out (checked and
-        // unchecked share the same row shape; only the box fill differs).
-        // Block-index namespacing: the list is block 0 of the body.
-        assert!(rt.find("t1-b0-li-0").is_some(), "first item placed");
-        assert!(rt.find("t1-b0-li-1").is_some(), "second item placed");
-        // The nested list is the item's second block (b1): para is b0.
-        assert!(
-            rt.find("t1-b0-li-1-b1-li-0").is_some(),
-            "nested item placed"
-        );
+        rt.settle_all();
+        rt.frame(0.0);
+        // Top-level items plus the nested leaf all lay out (canonical
+        // markdown owns the task-list rendering now).
+        assert!(has_text(&rt, "Freeze the numbers"), "checked item renders");
+        assert!(has_text(&rt, "Re-run the capture"), "open item renders");
+        assert!(has_text(&rt, "Nested follow-up"), "nested item renders");
     }
 
     #[test]
@@ -10684,91 +10192,10 @@ mod tests {
         let env = Env::new(true, 2.0);
         let mut rt = Runtime::new(s, home_attachments_view, (468.0, 720.0), env);
         rt.frame(0.0);
-        // Right-aligned columns stay left-aligned (the reference UI `text-left` carries
-        // no alignment override either); the well, header and rows mount.
-        assert!(rt.find("t1-b0-table-wrap").is_some(), "well placed");
-        assert!(rt.find("t1-b0-thead").is_some(), "header placed");
-        assert!(rt.find("t1-b0-tr-0").is_some(), "first row placed");
-        assert!(rt.find("t1-b0-tr-1").is_some(), "second row placed");
-    }
-
-    #[test]
-    fn row_key_fingerprint_detects_reorder_and_same_count_replacement() {
-        let row = |key: &str| RowData {
-            key: key.to_string(),
-            ..RowData::default()
-        };
-        let ab = [row("a"), row("b")];
-        let ba = [row("b"), row("a")];
-        let ac = [row("a"), row("c")];
-        assert_ne!(row_keys_fingerprint(&ab), row_keys_fingerprint(&ba));
-        assert_ne!(row_keys_fingerprint(&ab), row_keys_fingerprint(&ac));
-        assert_eq!(row_keys_fingerprint(&ab), row_keys_fingerprint(&ab));
-    }
-
-    #[test]
-    fn entrance_only_for_a_key_the_list_has_not_shown() {
-        use std::collections::HashSet;
-        let user = RowData {
-            key: "u".to_string(),
-            role: "user",
-            ..RowData::default()
-        };
-        let agent = RowData {
-            key: "a".to_string(),
-            role: "agent",
-            ..RowData::default()
-        };
-        let system = RowData {
-            key: "s".to_string(),
-            role: "system",
-            event: "aborted".to_string(),
-            ..RowData::default()
-        };
-        let agent_event = RowData {
-            key: "ae".to_string(),
-            role: "agent",
-            event: "aborted".to_string(),
-            ..RowData::default()
-        };
-        let mut seen = HashSet::new();
-        let user_enter = row_entrance(&user, &seen).expect("new user row animates");
-        assert_eq!(user_enter.insertion.offset.x, 14.0);
-        assert_eq!(row_entrance(&agent, &seen).unwrap().insertion.offset.y, 8.0);
-        assert_eq!(
-            row_entrance(&system, &seen).unwrap().insertion.offset.y,
-            2.0,
-            "system rows use the generic fade"
-        );
-        assert_eq!(
-            row_entrance(&agent_event, &seen)
-                .unwrap()
-                .insertion
-                .offset
-                .y,
-            8.0,
-            "MessageBubble keys the entrance off the role, not the event kind"
-        );
-        seen.insert("u".to_string());
-        assert!(
-            row_entrance(&user, &seen).is_none(),
-            "a virtual remount must not replay the entrance"
-        );
-    }
-
-    #[test]
-    fn history_reload_marks_every_landed_row_seen() {
-        let mut s = RuneTranscriptState::screenshot();
-        let keys: Vec<String> = s.rows.iter().map(|row| row.key.clone()).collect();
-        // The same call `apply_chat_messages` makes after replacing rows.
-        s.mark_history_seen();
-        for key in &keys {
-            assert!(s.seen_rows.contains(key), "{key} landed as history");
-        }
-        assert!(
-            row_entrance(&s.rows[0], &s.seen_rows).is_none(),
-            "history appears as it is, not with a mount entrance"
-        );
+        // Header and both rows render through canonical markdown.
+        assert!(has_text(&rt, "Surface"), "header renders");
+        assert!(has_text(&rt, "Paragraph"), "first row renders");
+        assert!(has_text(&rt, "0.000"), "values render");
     }
 
     fn home_test_view(s: &RuneTranscriptState, _: &mut rune::Cx<RuneTranscriptState>) -> El {
@@ -10776,259 +10203,45 @@ mod tests {
     }
 
     #[test]
-    fn scrolling_a_settled_home_transcript_does_not_rebuild_the_view() {
-        use std::cell::Cell;
-
-        let env = Env::new(true, 1.0);
-        let mut s = RuneTranscriptState::screenshot();
-        s.live = false;
-        s.rows = (0..240)
-            .map(|i| RowData {
-                key: format!("scroll-{i}"),
-                role: if i % 4 == 0 { "user" } else { "agent" },
-                body: format!("Scroll row {i} body text."),
-                raw_body: format!("Scroll row {i} body text."),
-                at: format!("2026-11-12T12:{:02}:00Z", i % 60),
-                ..RowData::default()
-            })
-            .collect();
-        s.mark_history_seen();
-        let mut rt = Runtime::new(s, home_test_view, (468.0, 720.0), env);
-        rt.frame(0.0);
-        for _ in 0..4 {
-            rt.frame(1.0 / 60.0);
-        }
-        TRANSCRIPT_VIEW_BUILDS.with(|count| count.set(0));
-        for _ in 0..30 {
-            rt.wheel(234.0, 360.0, 120.0);
-            rt.frame(1.0 / 60.0);
-        }
-        let builds = TRANSCRIPT_VIEW_BUILDS.with(Cell::get);
-        assert_eq!(
-            builds, 0,
-            "scrolling a settled transcript must reuse mounted rows, not re-run the view"
-        );
-    }
-
-    #[test]
-    fn scrolling_up_records_a_place_for_the_next_open() {
-        let env = Env::new(true, 1.0);
-        let mut s = RuneTranscriptState::screenshot();
-        s.live = false;
-        s.rows = (0..240)
-            .map(|i| RowData {
-                key: format!("place-{i}"),
-                role: if i % 4 == 0 { "user" } else { "agent" },
-                body: format!("Place row {i} body text."),
-                raw_body: format!("Place row {i} body text."),
-                at: format!("2026-11-12T12:{:02}:00Z", i % 60),
-                ..RowData::default()
-            })
-            .collect();
-        s.mark_history_seen();
-        let mut rt = Runtime::new(s, home_test_view, (468.0, 720.0), env);
-        rt.frame(0.0);
-        for _ in 0..4 {
-            rt.frame(1.0 / 60.0);
-        }
-        for _ in 0..8 {
-            rt.wheel(234.0, 360.0, 120.0);
-            rt.frame(1.0 / 60.0);
-        }
-        assert!(
-            rt.state.scroll_place.at_end_live.get() < 0.5,
-            "the scroll offset left the end"
-        );
-        assert!(!rt.state.scroll_place.at_end, "the wheel left the end");
-        assert!(
-            rt.state.scroll_place.last.is_some(),
-            "the first visible row became the saved place"
-        );
-        rt.state.scroll_place.request_restore();
-        assert!(
-            rt.state.scroll_place.take_restore().is_some(),
-            "the saved place is handed to the next open"
-        );
-    }
-
-    #[test]
-    fn live_status_shimmer_does_not_rebuild_the_view() {
-        use crate::stream_accum::{StreamAccum, StreamSegment};
-        use std::cell::Cell;
-
-        let env = Env::new(true, 1.0);
-        let mut s = RuneTranscriptState::screenshot();
-        s.live = false;
-        s.rows = vec![RowData {
-            key: "live-status".to_string(),
-            role: "agent",
-            is_streaming: true,
-            accum: Some(StreamAccum {
-                text: "answer".to_string(),
-                segments: vec![StreamSegment::Text {
-                    text: "answer".to_string(),
-                    agent: None,
-                }],
-                ..StreamAccum::default()
-            }),
-            ..RowData::default()
-        }];
-        s.mark_history_seen();
-        let mut rt = Runtime::new(s, home_test_view, (468.0, 720.0), env);
-        rt.frame(0.0);
-        for _ in 0..4 {
-            rt.frame(1.0 / 60.0);
-        }
-        assert!(
-            rt.find("live-status-status-lane").is_some(),
-            "the radar/shimmer lane mounted"
-        );
-        TRANSCRIPT_VIEW_BUILDS.with(|count| count.set(0));
-        for _ in 0..12 {
-            rt.frame(1.0 / 60.0);
-        }
-        let builds = TRANSCRIPT_VIEW_BUILDS.with(Cell::get);
-        assert_eq!(
-            builds, 0,
-            "radar and shimmer loops must paint, not rebuild the view"
-        );
-    }
-
-    #[test]
     fn live_reasoning_and_tool_rows_carry_their_own_labels() {
         let env = Env::new(true, 1.0);
         let mut s = RuneTranscriptState::stream_demo();
         s.mark_history_seen();
+        // Canonical model first: the live row carries its reasoning part
+        // and the grep tool part, in order. (In the Compact detail the
+        // folded group trigger carries the activity label; the thought
+        // heading itself only shows once the group opens upstream.)
+        let transcript = crate::transcript_bridge::build_transcript(&s);
+        let assistant = transcript
+            .messages
+            .iter()
+            .find_map(|m| match m {
+                opencode_kit::model::Message::Assistant(a) => Some(a),
+                _ => None,
+            })
+            .expect("live assistant step");
+        assert!(
+            assistant
+                .parts
+                .iter()
+                .any(|p| matches!(p, opencode_kit::model::Part::Reasoning { .. })),
+            "reasoning part present"
+        );
+        assert!(
+            assistant.parts.iter().any(|p| matches!(
+                p,
+                opencode_kit::model::Part::Tool(t) if t.name.as_str() == "grep"
+            )),
+            "grep tool part present"
+        );
         let mut rt = Runtime::new(s, home_test_view, (468.0, 720.0), env);
         rt.frame(0.0);
         for _ in 0..6 {
             rt.frame(1.0 / 60.0);
         }
-        assert!(
-            rt.find("stream-live-reasoning-0-label").is_some(),
-            "the reasoning row says Thinking"
-        );
-        let tool_id = rt.state.rows[1]
-            .accum
-            .as_ref()
-            .and_then(|accum| {
-                accum.segments.iter().find_map(|segment| match segment {
-                    crate::stream_accum::StreamSegment::Tool { ev } => Some(ev.id.clone()),
-                    _ => None,
-                })
-            })
-            .expect("stream demo has a tool");
-        assert!(
-            rt.find(&format!("stream-live-tools-{tool_id}-state"))
-                .is_some(),
-            "the tool group says whether it is running or completed"
-        );
-    }
-
-    #[test]
-    fn duration_only_trace_mounts_the_worked_for_header() {
-        let env = Env::new(true, 1.0);
-        let mut s = RuneTranscriptState::trace_demo();
-        s.mark_history_seen();
-        let row = &mut s.rows[1];
-        row.activity.clear();
-        row.timeline.clear();
-        row.show_trace = true;
-        row.trace_open = true;
-        let mut rt = Runtime::new(s, home_test_view, (468.0, 720.0), env);
+        rt.settle_all();
         rt.frame(0.0);
-        for _ in 0..8 {
-            rt.frame(1.0 / 60.0);
-        }
-        assert!(
-            rt.find("trace-agent-trace-head").is_some(),
-            "Worked for header mounts even without a saved timeline"
-        );
-        assert!(
-            rt.find("trace-agent-trace-empty").is_some(),
-            "an empty trace explains itself instead of opening blank"
-        );
-    }
-
-    #[test]
-    fn a_new_user_row_slides_in_once_and_never_replays_on_remount() {
-        let env = Env::new(true, 1.0);
-        let mut s = RuneTranscriptState::screenshot();
-        s.rows.clear();
-        s.live = false;
-        let mut rt = Runtime::new(s, home_test_view, (468.0, 720.0), env);
-        rt.frame(0.0);
-        let row = || RowData {
-            key: "enter-u".to_string(),
-            role: "user",
-            body: "hello".to_string(),
-            raw_body: "hello".to_string(),
-            at: "2026-11-12T12:00:00Z".to_string(),
-            ..RowData::default()
-        };
-        rt.state.rows = vec![row()];
-        rt.invalidate();
-        rt.frame(0.0);
-        for _ in 0..4 {
-            rt.frame(1.0 / 60.0);
-        }
-        let entering = rt
-            .elements()
-            .into_iter()
-            .find(|element| element.key.as_deref() == Some("enter-u-group"))
-            .expect("user group mounted");
-        let entering_x = entering.rect[0];
-        assert!(
-            entering.opacity > 0.0 && entering.opacity < 1.0,
-            "the first appearance fades in, got {}",
-            entering.opacity
-        );
-        for _ in 0..40 {
-            rt.frame(1.0 / 60.0);
-        }
-        let settled = rt
-            .elements()
-            .into_iter()
-            .find(|element| element.key.as_deref() == Some("enter-u-group"))
-            .expect("user group settled");
-        let rest_x = settled.rect[0];
-        assert!(
-            entering_x - rest_x > 3.0,
-            "the row starts to the right and slides in (entering {entering_x}, rest {rest_x})"
-        );
-        assert!(
-            rt.state.seen_rows.contains("enter-u"),
-            "the visible row is marked seen"
-        );
-
-        // Virtual remount: same key, after the first appearance.
-        rt.state.rows.clear();
-        rt.invalidate();
-        rt.frame(1.0 / 60.0);
-        assert!(
-            rt.elements()
-                .iter()
-                .all(|element| element.key.as_deref() != Some("enter-u-group")),
-            "a removed row unmounts in its frame, without a fading ghost"
-        );
-        rt.state.rows = vec![row()];
-        rt.invalidate();
-        rt.frame(0.0);
-        let remount = rt
-            .elements()
-            .into_iter()
-            .find(|element| element.key.as_deref() == Some("enter-u-group"))
-            .expect("user group remounted");
-        assert!(
-            (remount.rect[0] - rest_x).abs() < 0.51,
-            "a seen row must not replay its slide (remount {}, rest {rest_x})",
-            remount.rect[0]
-        );
-        assert!(
-            remount.opacity >= 1.0,
-            "a seen row must not replay its fade, got {}",
-            remount.opacity
-        );
+        assert!(has_text(&rt, "Playing"), "live answer text renders");
     }
 
     fn ask_test_view(s: &RuneTranscriptState, _: &mut rune::Cx<RuneTranscriptState>) -> El {
@@ -11056,32 +10269,6 @@ mod tests {
             );
         }
         assert!(rt.find("ask-option-scope-1").is_some());
-    }
-
-    #[test]
-    fn quote_well_mounts_content_at_its_top_pad() {
-        let body = "> quoted words here\n";
-        let mut s = RuneTranscriptState::screenshot();
-        s.rows = vec![RowData {
-            key: "t1".to_string(),
-            role: "agent",
-            body: body.to_string(),
-            raw_body: body.to_string(),
-            final_text: body.to_string(),
-            ..RowData::default()
-        }];
-        let env = Env::new(true, 2.0);
-        let mut rt = Runtime::new(s, home_attachments_view, (468.0, 720.0), env);
-        rt.frame(0.0);
-        let row = rt.presented("t1-b0-quote").expect("quote placed");
-        let inner = rt.presented("t1-b0-quote-blocks").expect("inner placed");
-        // py-8: the content block starts exactly 8pt below the well top.
-        assert!(
-            (inner.0[1] - row.0[1] - 8.0).abs() < 0.6,
-            "inner at pad, got row {:?} inner {:?}",
-            row,
-            inner
-        );
     }
 
     /// Minimal one-request-at-a-time HTTP server for run-client tests. Not
@@ -11302,6 +10489,89 @@ mod tests {
                 .count(),
             2,
             "{requests:?}"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn dropped_feed_catch_up_forwards_canonical_enrichment() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let events = std::sync::Arc::new(AtomicUsize::new(0));
+        let handler_events = events.clone();
+        let full = "a".repeat(400);
+        let preview = "a".repeat(300);
+        let server = MockServer::start(move |method, path, _body| {
+            match (method, path) {
+            ("POST", "/api/chats/c1/run") => (
+                202,
+                r#"{"accepted":true,"chat_id":"c1","run_id":"run-1","after_seq":5}"#
+                    .to_string(),
+            ),
+            ("GET", "/api/chats/c1/events") => {
+                let count = handler_events.fetch_add(1, Ordering::SeqCst);
+                if count == 0 {
+                    (
+                        200,
+                        "data: {\"type\":\"server.connected\",\"data\":{\"chat_id\":\"c1\",\"running\":true,\"seq\":5}}\n\n".to_string(),
+                    )
+                } else {
+                    (
+                        200,
+                        concat!(
+                            "data: {\"type\":\"server.connected\",\"data\":{\"chat_id\":\"c1\",\"running\":true,\"seq\":6}}\n\n",
+                            "data: {\"type\":\"done\",\"data\":{\"status\":\"complete\"}}\n\n"
+                        )
+                        .to_string(),
+                    )
+                }
+            }
+            ("GET", p) if p.starts_with("/api/runs/active") => {
+                (200, r#"{"running":true,"chat_id":"c1"}"#.to_string())
+            }
+            ("GET", p) if p.starts_with("/api/state") => (
+                200,
+                r#"{"active_node":"agent","outputs":{},"token_usage":{}}"#.to_string(),
+            ),
+            ("GET", p) if p.starts_with("/api/chats/c1/log") => (
+                200,
+                format!(
+                    "data: {{\"type\":\"delta\",\"durable\":{{\"aggregateID\":\"c1\",\"seq\":6,\"version\":1}},\"data\":{{\"kind\":\"tool_finished\",\"role\":\"assistant\",\"tool\":\"read_file\",\"ok\":true,\"ms\":42,\"text\":\"{preview}\"}}}}\n\ndata: {{\"type\":\"log.synced\",\"aggregateID\":\"c1\",\"seq\":6}}\n\n"
+                ),
+            ),
+            ("GET", p) if p.starts_with("/api/experimental/session/c1/log") => (
+                200,
+                format!(
+                    "data: {{\"type\":\"session.step.started\",\"data\":{{\"sessionID\":\"c1\",\"assistantMessageID\":\"step-1\",\"agent\":\"dev\",\"model\":{{\"providerID\":\"p\",\"id\":\"m\"}}}}}}\n\ndata: {{\"type\":\"session.tool.success\",\"data\":{{\"sessionID\":\"c1\",\"assistantMessageID\":\"step-1\",\"id\":\"call-42\",\"content\":[{{\"type\":\"text\",\"text\":\"{full}\"}}]}}}}\n\ndata: {{\"type\":\"log.synced\",\"data\":{{}}}}\n\n"
+                ),
+            ),
+            _ => (404, "{}".to_string()),
+        }
+        });
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        drive_chat_run_native("127.0.0.1", server.port, "c1", run_request("hello"), tx);
+        let frames: Vec<_> = rx.try_iter().collect();
+        let snapshot_at = frames.iter().position(|frame| {
+            frame.event == "delta" && frame.data["kind"] == serde_json::json!("tool_finished")
+        });
+        let enriched_at = frames
+            .iter()
+            .position(|frame| frame.event == "session.tool.success");
+        assert!(
+            snapshot_at.is_some() && enriched_at.is_some() && snapshot_at < enriched_at,
+            "stark snapshot replays first, canonical enrichment follows: {frames:?}"
+        );
+        let enriched = &frames[enriched_at.unwrap()];
+        assert_eq!(enriched.data["id"], serde_json::json!("call-42"));
+        assert_eq!(frames.last().unwrap().event, "done");
+        assert!(
+            server
+                .requests()
+                .iter()
+                .any(|line| line == "GET /api/experimental/session/c1/log"),
+            "{:?}",
+            server.requests()
         );
     }
 
@@ -11550,44 +10820,5 @@ mod tests {
                 .any(|row| row.role == "error" && row.body == "Run aborted."),
             "the red error notice survives"
         );
-    }
-}
-
-#[cfg(test)]
-mod scroll_place_tests {
-    use super::ScrollPlace;
-
-    #[test]
-    fn place_is_the_first_row_under_the_viewport_top() {
-        let mut p = ScrollPlace::default();
-        p.viewport.set([0.0, 100.0, 0.0, 400.0]);
-        p.row("a").set([0.0, 0.0, 0.0, 80.0]);
-        p.row("b").set([0.0, 80.0, 0.0, 80.0]);
-        p.visible
-            .borrow_mut()
-            .extend(["a".to_string(), "b".to_string()]);
-        p.at_end = false;
-        assert_eq!(p.place(), Some(("b".to_string(), -20.0)));
-    }
-
-    #[test]
-    fn at_end_has_no_place_and_restore_copies_the_last_one() {
-        let mut p = ScrollPlace::default();
-        p.viewport.set([0.0, 100.0, 0.0, 400.0]);
-        p.row("a").set([0.0, 90.0, 0.0, 80.0]);
-        p.visible.borrow_mut().push("a".to_string());
-        p.at_end = false;
-        p.at_end_live.set(0.0);
-        assert_eq!(p.at_end_live.get(), 0.0, "end live is not at the end");
-        assert_eq!(
-            p.place(),
-            Some(("a".to_string(), -10.0)),
-            "place before capture"
-        );
-        p.capture();
-        assert_eq!(p.last, Some(("a".to_string(), -10.0)));
-        p.request_restore();
-        assert_eq!(p.take_restore(), Some(("a".to_string(), -10.0)));
-        assert!(p.take_restore().is_none());
     }
 }

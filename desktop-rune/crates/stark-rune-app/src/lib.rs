@@ -18,6 +18,9 @@ pub mod audio;
 #[path = "browser_pane.rs"]
 pub mod browser_pane;
 #[cfg(feature = "rune-real")]
+#[path = "canonical_host.rs"]
+pub mod canonical_host;
+#[cfg(feature = "rune-real")]
 #[path = "chats.rs"]
 pub mod chats;
 #[cfg(feature = "rune-real")]
@@ -40,9 +43,6 @@ pub mod dictation_text;
 #[path = "document_preview.rs"]
 pub mod document_preview;
 #[cfg(feature = "rune-real")]
-#[path = "find.rs"]
-pub mod find;
-#[cfg(feature = "rune-real")]
 #[path = "group/mod.rs"]
 pub mod group;
 #[cfg(feature = "rune-real")]
@@ -60,6 +60,9 @@ pub mod motion;
 #[cfg(feature = "rune-real")]
 #[path = "notes.rs"]
 pub mod notes;
+#[cfg(feature = "rune-real")]
+#[path = "permission_prompt.rs"]
+pub mod permission_prompt;
 #[cfg(feature = "rune-real")]
 #[path = "prefs.rs"]
 pub mod prefs;
@@ -120,6 +123,9 @@ pub mod token_stats;
 #[cfg(feature = "rune-real")]
 #[path = "tool_labels.rs"]
 pub mod tool_labels;
+#[cfg(feature = "rune-real")]
+#[path = "transcript_bridge.rs"]
+pub mod transcript_bridge;
 #[cfg(feature = "rune-real")]
 #[path = "transport.rs"]
 pub mod transport;
@@ -296,26 +302,6 @@ pub(crate) fn lucide_audio_lines(size: f32, color: rune::Color) -> rune::Shape {
         .line_to([18.0, 18.0])
         .move_to([22.0, 10.0])
         .line_to([22.0, 13.0]);
-    rune::Shape::new()
-        .stroke_path(&p, crate::lucide_stroke(size), rune::LineCap::Round, color)
-        .view_box(24.0, 24.0)
-}
-
-/// Lucide `Download` (tray + arrow).
-#[cfg(feature = "rune-real")]
-pub(crate) fn lucide_download(size: f32, color: rune::Color) -> rune::Shape {
-    let p = rune::Path::new()
-        .move_to([21.0, 15.0])
-        .line_to([21.0, 19.0])
-        .cubic_to([21.0, 20.1], [20.1, 21.0], [19.0, 21.0])
-        .line_to([5.0, 21.0])
-        .cubic_to([3.9, 21.0], [3.0, 20.1], [3.0, 19.0])
-        .line_to([3.0, 15.0])
-        .move_to([7.0, 10.0])
-        .line_to([12.0, 15.0])
-        .line_to([17.0, 10.0])
-        .move_to([12.0, 15.0])
-        .line_to([12.0, 3.0]);
     rune::Shape::new()
         .stroke_path(&p, crate::lucide_stroke(size), rune::LineCap::Round, color)
         .view_box(24.0, 24.0)

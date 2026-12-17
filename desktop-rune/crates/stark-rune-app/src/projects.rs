@@ -515,6 +515,9 @@ impl Default for ProjectsState {
 /// Host access for the board.
 pub trait ProjectsHost {
     fn projects_mut(&mut self) -> &mut ProjectsState;
+    /// Shared access for view builders that also need the window host
+    /// itself (the group room's canonical timeline).
+    fn projects(&self) -> &ProjectsState;
 }
 
 /// Spawn a worker refresh. No-op while one is in flight.

@@ -299,16 +299,6 @@ fn margins_compact(block: &stark_kit::markdown::Block, compact: bool) -> (f32, f
     }
 }
 
-/// Bottom margin the reference UI keeps inside an agent response after its final block
-/// (`Markdown.tsx` block `mb-*`); the response box ends there, not at the
-/// last glyph.
-pub(super) fn last_margin(body: &str) -> f32 {
-    parse_cached(body)
-        .last()
-        .map(|block| margins(block).1)
-        .unwrap_or(0.0)
-}
-
 fn heading_style(level: u8) -> TextStyle {
     let (size, weight) = match level {
         1 => (21.0, 600.0),
@@ -600,52 +590,6 @@ fn blocks_inner<S: TranscriptHost + 'static>(
     stack
 }
 
-/// Render a message body as markdown blocks.
-pub(super) fn render_body<S: TranscriptHost + 'static>(
-    s: &S,
-    which: Thread,
-    key: &str,
-    body: &str,
-    body_ink: &'static str,
-) -> El {
-    render_body_styled(s, which, key, body, body_ink, TextStyle::new(12.5, 400.0))
-}
-
-/// Markdown renderer at a caller-chosen type scale (home rows are 15.5pt,
-/// The sheet keeps 12.5pt).
-pub(super) fn render_body_styled<S: TranscriptHost + 'static>(
-    s: &S,
-    which: Thread,
-    key: &str,
-    body: &str,
-    _body_ink: &'static str,
-    body_style: TextStyle,
-) -> El {
-    // A message body is the expensive subtree: markdown parse, syntax spans,
-    // text shaping and dozens of handlers. Memoize it per row and rebuild only
-    // when its source, style, or code-copy/diff UI state changes. Theme and
-    // scale are part of Rune's memo environment already.
-    // The memo id becomes the root key (Rune reuses the subtree by it), so
-    // use the key the block column already had. Style and copy/diff state are
-    // in the version; the memo scope separates home, sheet and drill trees.
-    let id = format!("{key}-blocks");
-    let version = (body, _body_ink, body_style, s.thread(which).body_rev);
-    rune::memo(id, version, || {
-        let blocks = parse_cached(body);
-        if blocks.is_empty() {
-            return col().key(format!("{key}-md"));
-        }
-        let body_color = ink(_body_ink);
-        // Selection belongs to the transcript's virtual list, not the row:
-        // Rune's virtual selection needs one group around the list so a drag
-        // can cross messages and pin rows that scroll out (a browser selects
-        // The whole message stream the same way).
-        blocks_inner::<S>(
-            s, which, key, &blocks, body_style, 0, false, false, body_color, false, false,
-        )
-    })
-}
-
 /// Standalone markdown for surfaces outside the transcript (group chat and
 /// board item reports). Code copy still works; its feedback lives on a
 /// throwaway thread because these surfaces have no message row.
@@ -689,149 +633,6 @@ pub(crate) fn render_body_standalone_open(
     style: TextStyle,
 ) -> El {
     standalone_blocks(key, body, body_ink, style)
-}
-
-/// `.markdown-compact`: activity notes (12.5pt / 1.7, 4pt paragraphs).
-pub(super) fn render_body_compact<S: TranscriptHost + 'static>(
-    s: &S,
-    which: Thread,
-    key: &str,
-    body: &str,
-    _body_ink: &'static str,
-    size: f32,
-) -> El {
-    let blocks = parse_cached(body);
-    if blocks.is_empty() {
-        return col().key(format!("{key}-md"));
-    }
-    let mut style = TextStyle::new(size, 400.0);
-    style.line_height = size * 1.7;
-    let body_color = ink(_body_ink);
-    blocks_inner::<S>(
-        s, which, key, &blocks, style, 0, false, true, body_color, false, false,
-    )
-}
-
-/// `StreamingMarkdown` from `MessageBubble.tsx`: parse the stable prefix,
-/// keep an unfinished fence as a real code card, and drop a dangling inline
-/// opener so it cannot swallow the rest of the message.
-pub(super) fn render_body_streaming<S: TranscriptHost + 'static>(
-    s: &S,
-    which: Thread,
-    key: &str,
-    body: &str,
-    body_ink: &'static str,
-    body_style: TextStyle,
-) -> El {
-    if body.is_empty() {
-        return col().key(format!("{key}-stream"));
-    }
-    let split = stream_split(body);
-    let stable = &body[..split];
-    let trailing = &body[split..];
-    if trailing.is_empty() {
-        return render_body_styled(s, which, key, stable, body_ink, body_style);
-    }
-    let mut out = col().key(format!("{key}-stream")).w_full();
-    if !stable.is_empty() {
-        out = out.child(render_body_styled::<S>(
-            s, which, key, stable, body_ink, body_style,
-        ));
-    }
-    if let Some((lang, code)) = parse_open_fence(trailing) {
-        out = out.child(open_fence_card(key, &lang, &code));
-        return out;
-    }
-    // Unclosed inline code / bold: drop the dangling opener when the stable
-    // prefix already opened one.
-    let safe_trailing = strip_dangling_marker(trailing, stable);
-    out.child(
-        text(safe_trailing)
-            .key(format!("{key}-stream-tail"))
-            .font(body_style)
-            .color(ink(body_ink)),
-    )
-}
-
-/// Index where the stable prefix ends (the reference UI's `StreamingMarkdown` split).
-fn stream_split(body: &str) -> usize {
-    let fences: Vec<usize> = body.match_indices("```").map(|(at, _)| at).collect();
-    if fences.len() % 2 == 1 {
-        let open = *fences.last().unwrap_or(&0);
-        body[..open].rfind('\n').map_or(open, |at| at + 1)
-    } else {
-        body.len()
-    }
-}
-
-/// Drop a trailing `**`/`~~`/`` ` `` opener only when the stable prefix has
-/// already opened that construct.
-fn strip_dangling_marker(trailing: &str, stable: &str) -> String {
-    let mut safe = trailing.to_string();
-    for marker in ["**", "~~", "`"] {
-        let trimmed = safe.trim_end();
-        if trimmed.ends_with(marker) && stable.contains(marker) {
-            let end = trimmed.len() - marker.len();
-            safe = safe[..end].to_string();
-            break;
-        }
-    }
-    safe
-}
-
-fn parse_open_fence(trailing: &str) -> Option<(String, String)> {
-    let rest = trailing.strip_prefix("```")?;
-    let newline = rest.find('\n')?;
-    let lang = &rest[..newline];
-    if !lang
-        .chars()
-        .all(|c| c.is_alphanumeric() || c == '_' || c == '+' || c == '-')
-    {
-        return None;
-    }
-    Some((lang.to_string(), rest[newline + 1..].to_string()))
-}
-
-fn open_fence_card(key: &str, lang: &str, code: &str) -> El {
-    let mut header = row()
-        .key(format!("{key}-stream-head"))
-        .items_center()
-        .px(12.0)
-        .py(4.0)
-        .border_sides([0.0, 0.0, 1.0, 0.0], rgba(39.0, 39.0, 42.0, 0.6))
-        .border_layout()
-        .fill(rgba(24.0, 24.0, 27.0, 0.7));
-    header = header.child(
-        text(if lang.is_empty() { "text" } else { lang })
-            .font({
-                let mut style = TextStyle::new(10.0, 400.0).mono();
-                style.line_height = 15.0;
-                style.tracking = 0.5;
-                style
-            })
-            .color(ink("#71717a")),
-    );
-    col()
-        .key(format!("{key}-stream-fence"))
-        .w_full()
-        .my(16.0)
-        .radius(12.0)
-        .border(1.0, rgba(39.0, 39.0, 42.0, 0.6))
-        .border_layout()
-        .fill(ink("#09090b"))
-        .child(header)
-        .child(
-            text(code.to_string())
-                .key(format!("{key}-stream-code"))
-                .font({
-                    let mut style = TextStyle::new(13.0, 400.0).mono();
-                    style.line_height = 19.5;
-                    style
-                })
-                .color(ink("#d4d4d8"))
-                .px(16.0)
-                .py(16.0),
-        )
 }
 
 /// Bounded parse cache for unchanged markdown (completed rows and repeated
@@ -1870,41 +1671,5 @@ mod streaming_tests {
             row,
             DiffRow::Line { line, .. } if !line.changes.is_empty()
         )));
-    }
-
-    #[test]
-    fn unclosed_fence_splits_at_its_line_start() {
-        let body = "Intro\n\n```rust\nfn main() {\n";
-        let split = stream_split(body);
-        assert_eq!(&body[..split], "Intro\n\n");
-        assert_eq!(&body[split..], "```rust\nfn main() {\n");
-        assert_eq!(
-            parse_open_fence(&body[split..]),
-            Some(("rust".to_string(), "fn main() {\n".to_string()))
-        );
-    }
-
-    #[test]
-    fn closed_fences_stay_whole() {
-        let body = "```rust\nfn main() {}\n```\n\nafter";
-        assert_eq!(stream_split(body), body.len());
-    }
-
-    #[test]
-    fn fence_without_a_language_or_newline_is_not_a_card() {
-        assert_eq!(parse_open_fence("```"), None);
-        assert_eq!(parse_open_fence("```   \ncode"), None);
-        assert_eq!(
-            parse_open_fence("```text\ncode"),
-            Some(("text".to_string(), "code".to_string()))
-        );
-    }
-
-    #[test]
-    fn dangling_marker_drops_only_when_the_prefix_opened_it() {
-        assert_eq!(strip_dangling_marker("and **", "an **open** bold"), "and ");
-        assert_eq!(strip_dangling_marker("and **", "plain text"), "and **");
-        assert_eq!(strip_dangling_marker("code `", "an `open` span"), "code ");
-        assert_eq!(strip_dangling_marker("tilde ~~", "a ~~strike"), "tilde ");
     }
 }

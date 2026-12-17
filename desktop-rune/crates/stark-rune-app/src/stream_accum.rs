@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde_json::{json, Value};
 
 /// One tool call in the live timeline (`LiveToolEvent`).
-/// Follows `vendor/opencode-rune/crates/opencode-kit/src/model/mod.rs:270-276`.
+/// Follows `vendor/opencode/packages/desktop/crates/opencode-kit/src/model/mod.rs:270-276`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LiveToolEvent {
     pub id: String,
@@ -28,9 +28,14 @@ pub struct LiveToolEvent {
     /// `metadata.status` for background subagent calls (`"running"` while
     /// the child execution continues after the tool part completes).
     pub background_status: Option<String>,
+    /// Full structured tool metadata from the live `tool_finished` delta
+    /// (`metadata`: shell output/exit, edit/patch file diffs, subagent
+    /// session, …), retained verbatim so the canonical transcript bridge can
+    /// build byte-identical tool payloads and so reloads keep them.
+    pub metadata: Option<Value>,
 }
 
-/// Follows `vendor/opencode-rune/crates/opencode-kit/src/model/mod.rs:270-276`:
+/// Follows `vendor/opencode/packages/desktop/crates/opencode-kit/src/model/mod.rs:270-276`:
 /// `Pending` (input streaming) -> `Running` -> `Completed|Error`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolStatus {
@@ -86,8 +91,10 @@ pub enum StreamSegment {
         text: String,
         agent: Option<String>,
     },
+    // Boxed like upstream `Part::Tool(Box<ToolPart>)`: the payload dwarfs
+    // the text variants (clippy `large_enum_variant`).
     Tool {
-        ev: LiveToolEvent,
+        ev: Box<LiveToolEvent>,
     },
 }
 
@@ -223,6 +230,11 @@ pub struct StreamAccum {
     /// next tool, commentary, or final answer arrives.
     pub reasoning_since: Option<u64>,
     pub agent: String,
+    /// Canonical step model (`session.step.started`'s `model` object:
+    /// `{providerID, id, variant?}`), stamped onto the row metadata at
+    /// sync so settled footers name the model that actually ran (ledger
+    /// gap 9; Stark deltas carry no model identity).
+    pub model: Option<Value>,
     pub segments: Vec<StreamSegment>,
     pub tool_events: Vec<LiveToolEvent>,
     pub retry: Option<RetryNotice>,
@@ -267,6 +279,9 @@ pub struct Delta {
     pub child_session: Option<String>,
     /// Background subagent status (`metadata.status == "running"`).
     pub background_status: Option<String>,
+    /// Structured tool metadata (`metadata` on `tool_finished`): file diffs,
+    /// shell records, subagent linkage — kept whole for the canonical bridge.
+    pub metadata: Option<Value>,
 }
 
 impl Delta {
@@ -315,6 +330,7 @@ impl Delta {
             preview: s("preview"),
             child_session,
             background_status,
+            metadata: v.get("metadata").cloned(),
         }
     }
 }
@@ -366,6 +382,48 @@ pub fn parse_status(v: &Value) -> Option<RunStatusNotice> {
             .and_then(|error| error.get("message"))
             .and_then(Value::as_str)
             .map(ToString::to_string),
+    })
+}
+
+/// Append one Code Mode inner-call row to an execute event's
+/// `metadata.toolCalls`, creating the metadata object on first use.
+fn push_inner_call(ev: &mut LiveToolEvent, row: Value) {
+    let metadata = ev.metadata.get_or_insert_with(|| json!({}));
+    if !metadata.is_object() {
+        *metadata = json!({});
+    }
+    let calls = metadata
+        .as_object_mut()
+        .expect("execute metadata object")
+        .entry("toolCalls".to_string())
+        .or_insert_with(|| json!([]));
+    if !calls.is_array() {
+        *calls = json!([]);
+    }
+    calls.as_array_mut().expect("toolCalls array").push(row);
+}
+
+/// The newest still-open inner-call row for `name` (by id when the wire
+/// carried one), for folding a finish onto its start.
+fn find_inner_call_mut<'a>(
+    ev: &'a mut LiveToolEvent,
+    id: Option<&str>,
+    name: &str,
+) -> Option<&'a mut Value> {
+    let calls = ev
+        .metadata
+        .as_mut()?
+        .as_object_mut()?
+        .get_mut("toolCalls")?
+        .as_array_mut()?;
+    calls.iter_mut().rev().find(|row| {
+        let row_id = row.get("id").and_then(Value::as_str);
+        let row_tool = row.get("tool").and_then(Value::as_str);
+        let row_status = row.get("status").and_then(Value::as_str);
+        row_tool == Some(name)
+            && row_status != Some("completed")
+            && row_status != Some("error")
+            && id.is_none_or(|want| row_id == Some(want))
     })
 }
 
@@ -437,8 +495,75 @@ impl StreamAccum {
             let excess = self.tool_events.len() - 50;
             self.tool_events.drain(..excess);
         }
-        self.segments.push(StreamSegment::Tool { ev });
+        self.segments.push(StreamSegment::Tool { ev: Box::new(ev) });
         self.cap_segments();
+    }
+
+    /// Record a canonical `session.step.started` identity (model + scope
+    /// agent). Later steps win, matching the wire order.
+    pub fn note_step_model(&mut self, model: Option<Value>, agent: Option<String>) {
+        if model.is_some() {
+            self.model = model;
+        }
+        if let Some(agent) = agent.filter(|a| !a.is_empty()) {
+            self.agent = agent;
+        }
+    }
+
+    /// Enrich a settled tool event from its canonical
+    /// `session.tool.success`/`session.tool.failed` counterpart, which
+    /// arrives right after the Stark `tool_finished` delta on the same
+    /// stream carrying the call id and the *full* output (the delta's
+    /// text is a 300-char preview — ledger gap 8). Matching is by call id
+    /// when the delta carried one, else the last settled event whose
+    /// preview is a prefix of the full text (arrival order is sequential
+    /// per call, so that is the same call).
+    pub fn enrich_tool(&mut self, call_id: &str, full_text: &str, metadata: Option<Value>) {
+        let by_id = (!call_id.is_empty())
+            .then(|| self.tool_events.iter().rposition(|ev| ev.id == call_id))
+            .flatten();
+        let index = by_id.or_else(|| {
+            self.tool_events.iter().rposition(|ev| {
+                ev.status.is_done()
+                    && ev
+                        .preview
+                        .as_deref()
+                        .is_some_and(|p| p.is_empty() || full_text.starts_with(p))
+            })
+        });
+        let Some(index) = index else { return };
+        let old_id = self.tool_events[index].id.clone();
+        {
+            let ev = &mut self.tool_events[index];
+            if !call_id.is_empty() {
+                ev.id = call_id.to_string();
+            }
+            if full_text.len() > ev.preview.as_deref().map_or(0, str::len) {
+                ev.preview = Some(full_text.to_string());
+            }
+            match (&mut ev.metadata, metadata) {
+                (slot @ None, incoming) => *slot = incoming,
+                (Some(current), Some(incoming)) => {
+                    if let (Value::Object(cur), Value::Object(inc)) = (&mut *current, &incoming) {
+                        for (key, value) in inc {
+                            cur.entry(key.clone()).or_insert_with(|| value.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // The segment copy still carries the pre-enrichment id; re-sync by
+        // either id so the timeline segment picks up the enrichment.
+        let updated = self.tool_events[index].clone();
+        for segment in &mut self.segments {
+            if let StreamSegment::Tool { ev } = segment {
+                if ev.id == old_id || ev.id == updated.id {
+                    **ev = updated.clone();
+                    break;
+                }
+            }
+        }
     }
 
     fn sync_tool(&mut self, id: &str) {
@@ -448,7 +573,7 @@ impl StreamAccum {
         for segment in &mut self.segments {
             if let StreamSegment::Tool { ev: current } = segment {
                 if current.id == id {
-                    *current = ev;
+                    **current = ev;
                     return;
                 }
             }
@@ -521,6 +646,65 @@ impl StreamAccum {
         if delta.kind != "reasoning" {
             self.close_reasoning(now);
         }
+        // Code Mode inner calls fold into the open `execute` call's
+        // `metadata.toolCalls` (canonical flattening reads them there);
+        // sibling segments would double-count every inner call beside the
+        // execute card. Inner deltas carry no call id on Stark's wire, so
+        // finishes match the newest open row with the same tool name.
+        let inner_index = if matches!(delta.kind.as_str(), "tool_started" | "tool_finished")
+            && delta.tool.as_deref() != Some("execute")
+        {
+            self.tool_events
+                .iter()
+                .rposition(|ev| ev.name == "execute" && !ev.status.is_done())
+        } else {
+            None
+        };
+        if let Some(index) = inner_index {
+            self.retry = None;
+            let parent_id = self.tool_events[index].id.clone();
+            let ev = &mut self.tool_events[index];
+            let name = delta.tool.clone().unwrap_or_else(|| "tool".to_string());
+            if delta.kind == "tool_started" {
+                let input = delta
+                    .args
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                    .unwrap_or_else(|| json!({}));
+                push_inner_call(
+                    ev,
+                    json!({
+                        "id": delta.id.clone(),
+                        "tool": name,
+                        "status": "running",
+                        "input": input,
+                    }),
+                );
+            } else if let Some(row) = find_inner_call_mut(ev, delta.id.as_deref(), &name) {
+                let object = row.as_object_mut().expect("inner call row object");
+                object.insert(
+                    "status".to_string(),
+                    json!(if delta.ok == Some(false) {
+                        "error"
+                    } else {
+                        "completed"
+                    }),
+                );
+                let output = if !delta.text.is_empty() {
+                    delta.text.clone()
+                } else {
+                    delta.preview.clone().unwrap_or_default()
+                };
+                if !output.is_empty() {
+                    object.insert("output".to_string(), json!(output));
+                }
+                if let Some(metadata) = &delta.metadata {
+                    object.insert("metadata".to_string(), metadata.clone());
+                }
+            }
+            self.sync_tool(&parent_id);
+            return rate.rounded();
+        }
         match delta.kind.as_str() {
             "reasoning" => {
                 self.retry = None;
@@ -561,6 +745,42 @@ impl StreamAccum {
             "status" => {
                 if let Some(status) = &delta.status {
                     self.status = Some(status.clone());
+                }
+            }
+            // Code Mode `execute` progress publication: call rows/file diffs
+            // ride in `metadata` (upstream `context.progress`). Fold them
+            // onto the running execute call so its card (and the persisted
+            // timeline) carries the same facts Desktop shows; a progress
+            // frame with no open call is dropped, never a phantom card.
+            "tool_progress" => {
+                self.retry = None;
+                if let Some(metadata) = &delta.metadata {
+                    let target = delta.id.as_ref().and_then(|id| {
+                        self.tool_events
+                            .iter()
+                            .rposition(|ev| ev.id == *id && !ev.status.is_done())
+                    });
+                    let target = target.or_else(|| {
+                        self.tool_events
+                            .iter()
+                            .rposition(|ev| !ev.status.is_done() && ev.name == "execute")
+                    });
+                    if let Some(index) = target {
+                        let ev = &mut self.tool_events[index];
+                        // Merge, never replace: progress publications carry
+                        // fresh call rows/files over prior metadata (inner
+                        // `toolCalls` from started calls must survive).
+                        match (&mut ev.metadata, metadata) {
+                            (Some(Value::Object(existing)), Value::Object(progress)) => {
+                                for (key, value) in progress.iter() {
+                                    existing.insert(key.clone(), value.clone());
+                                }
+                            }
+                            (slot, progress) => *slot = Some(progress.clone()),
+                        }
+                        let id = ev.id.clone();
+                        self.sync_tool(&id);
+                    }
                 }
             }
             "end" => {
@@ -610,6 +830,7 @@ impl StreamAccum {
                         children: Vec::new(),
                         child_session: delta.child_session.clone(),
                         background_status: delta.background_status.clone(),
+                        metadata: delta.metadata.clone(),
                     });
                 }
             }
@@ -655,6 +876,9 @@ impl StreamAccum {
                         ev.child_session = delta.child_session.clone();
                     }
                     ev.background_status = delta.background_status.clone();
+                    if delta.metadata.is_some() {
+                        ev.metadata = delta.metadata.clone();
+                    }
                     let id = ev.id.clone();
                     self.sync_tool(&id);
                 } else {
@@ -679,6 +903,7 @@ impl StreamAccum {
                         children,
                         child_session: delta.child_session.clone(),
                         background_status: delta.background_status.clone(),
+                        metadata: delta.metadata.clone(),
                     });
                 }
             }
@@ -942,6 +1167,15 @@ pub fn segment_to_json(segment: &StreamSegment) -> Value {
             if let Some(agent) = &ev.agent {
                 event["agent"] = json!(agent);
             }
+            if let Some(metadata) = &ev.metadata {
+                event["metadata"] = metadata.clone();
+            }
+            if let Some(child_session) = &ev.child_session {
+                event["child_session"] = json!(child_session);
+            }
+            if let Some(background_status) = &ev.background_status {
+                event["background_status"] = json!(background_status);
+            }
             if !ev.children.is_empty() {
                 event["children"] = Value::Array(
                     ev.children
@@ -1008,10 +1242,14 @@ pub fn parse_segments(v: &Value) -> Vec<StreamSegment> {
                 let Some(name) = ev.get("name").and_then(Value::as_str) else {
                     continue;
                 };
-                let status = if ev.get("status").and_then(Value::as_str) == Some("running") {
-                    ToolStatus::Running
-                } else {
-                    ToolStatus::Completed
+                // Wire vocabulary (`ToolStatus::wire`): pending/running/
+                // completed/error must round-trip — collapsing error to
+                // completed flipped failed tools to successes on reload.
+                let status = match ev.get("status").and_then(Value::as_str) {
+                    Some("pending") => ToolStatus::Pending,
+                    Some("running") => ToolStatus::Running,
+                    Some("error") => ToolStatus::Error,
+                    _ => ToolStatus::Completed,
                 };
                 let children = ev
                     .get("children")
@@ -1019,7 +1257,7 @@ pub fn parse_segments(v: &Value) -> Vec<StreamSegment> {
                     .map(|rows| rows.iter().filter_map(parse_child).collect())
                     .unwrap_or_default();
                 segments.push(StreamSegment::Tool {
-                    ev: LiveToolEvent {
+                    ev: Box::new(LiveToolEvent {
                         id: ev
                             .get("id")
                             .and_then(Value::as_str)
@@ -1042,9 +1280,16 @@ pub fn parse_segments(v: &Value) -> Vec<StreamSegment> {
                             .and_then(Value::as_str)
                             .map(ToString::to_string),
                         children,
-                        child_session: None,
-                        background_status: None,
-                    },
+                        child_session: ev
+                            .get("child_session")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string),
+                        background_status: ev
+                            .get("background_status")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string),
+                        metadata: ev.get("metadata").cloned(),
+                    }),
                 });
             }
             _ => {}
@@ -1261,5 +1506,63 @@ mod tests {
         let back = Value::Array(segments.iter().map(segment_to_json).collect());
         let again = parse_segments(&back);
         assert_eq!(segments, again);
+    }
+
+    #[test]
+    fn persisted_tool_statuses_round_trip() {
+        // Error/Pending must survive the persisted timeline (regression:
+        // everything non-running used to collapse to Completed on reload).
+        for (wire, expect) in [
+            ("pending", ToolStatus::Pending),
+            ("running", ToolStatus::Running),
+            ("completed", ToolStatus::Completed),
+            ("error", ToolStatus::Error),
+        ] {
+            let v = json!([{"type": "tool", "ev": {"id": "1", "name": "grep", "status": wire}}]);
+            let segments = parse_segments(&v);
+            let StreamSegment::Tool { ev } = &segments[0] else {
+                panic!("tool segment");
+            };
+            assert_eq!(ev.status, expect, "{wire}");
+        }
+    }
+
+    #[test]
+    fn execute_inner_calls_fold_into_tool_calls() {
+        let mut acc = StreamAccum::default();
+        let mut rate = RateAccum::default();
+        let started = |tool: &str, args: &str| Delta {
+            kind: "tool_started".to_string(),
+            tool: Some(tool.to_string()),
+            args: Some(args.to_string()),
+            ..Delta::default()
+        };
+        let finished = |tool: &str, text: &str| Delta {
+            kind: "tool_finished".to_string(),
+            tool: Some(tool.to_string()),
+            text: text.to_string(),
+            ok: Some(true),
+            ms: Some(5),
+            ..Delta::default()
+        };
+        acc.apply(&mut rate, &started("execute", r#"{"code":"x"}"#), 1);
+        acc.apply(&mut rate, &started("read", r#"{"file_path":"a.rs"}"#), 2);
+        acc.apply(&mut rate, &finished("read", "contents"), 3);
+        acc.apply(&mut rate, &finished("execute", "done"), 4);
+        assert_eq!(acc.segments.len(), 1, "inner call is not a sibling segment");
+        let StreamSegment::Tool { ev } = &acc.segments[0] else {
+            panic!("execute segment");
+        };
+        assert_eq!(ev.name, "execute");
+        let calls = ev
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get("toolCalls"))
+            .and_then(Value::as_array)
+            .expect("toolCalls folded into execute metadata");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["tool"], json!("read"));
+        assert_eq!(calls[0]["status"], json!("completed"));
+        assert_eq!(calls[0]["output"], json!("contents"));
     }
 }

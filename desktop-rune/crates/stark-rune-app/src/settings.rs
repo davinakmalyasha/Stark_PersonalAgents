@@ -248,6 +248,10 @@ pub struct SettingsState {
     /// Input devices reported when Settings opened. Empty on web or when the
     /// OS exposes none; the picker then shows the system default only.
     pub input_devices: Vec<String>,
+    /// Workspaces shown as per-project auto-accept override rows
+    /// (`(id, name)` pairs), seeded from the chats snapshot when Settings
+    /// opens. Empty until a host with a snapshot opens the sheet.
+    pub workspaces: Vec<(String, String)>,
     /// The Settings vocabulary field, edited as `term | spelling, spelling`
     /// lines and saved to `live.vocabulary` on change.
     pub vocabulary_edit: TextEdit,
@@ -284,6 +288,7 @@ impl Default for SettingsState {
             update: UpdateState::default(),
             live: crate::prefs::LivePrefs::default(),
             input_devices: Vec::new(),
+            workspaces: Vec::new(),
             vocabulary_edit: TextEdit::new(""),
             replacements_edit: TextEdit::new(""),
             loading: false,
@@ -314,6 +319,7 @@ impl Clone for SettingsState {
             update: self.update.clone(),
             live: self.live.clone(),
             input_devices: self.input_devices.clone(),
+            workspaces: self.workspaces.clone(),
             vocabulary_edit: self.vocabulary_edit.clone(),
             replacements_edit: self.replacements_edit.clone(),
             loading: self.loading,
@@ -377,6 +383,45 @@ impl SettingsState {
     /// Toggle screen-capture exclusion for the island.
     pub fn set_island_capture_exclusion(&mut self, on: bool) {
         self.live.exclude_from_capture = on;
+        crate::prefs::save(&self.live);
+    }
+
+    /// Set the canonical timeline width pref and persist immediately.
+    pub fn set_timeline_width(&mut self, width: &str) {
+        self.live.timeline_width = width.to_string();
+        crate::prefs::save(&self.live);
+    }
+
+    /// Toggle canonical "Changed files" turn footers and persist.
+    pub fn set_show_turn_diffs(&mut self, on: bool) {
+        self.live.show_turn_diffs = on;
+        crate::prefs::save(&self.live);
+    }
+
+    /// Toggle auto-accept permissions and persist (canonical reply is
+    /// "once" for every covered ask; `required` asks always surface).
+    pub fn set_auto_accept_permissions(&mut self, on: bool) {
+        self.live.auto_accept_permissions = on;
+        crate::prefs::save(&self.live);
+    }
+
+    /// Seed the per-workspace auto-accept rows from the caller's chats
+    /// snapshot. Duplicate ids keep their first name.
+    pub fn set_workspaces(&mut self, workspaces: Vec<(String, String)>) {
+        let mut seeded: Vec<(String, String)> = Vec::new();
+        for (id, name) in workspaces {
+            if id.is_empty() || seeded.iter().any(|(seen, _)| seen == &id) {
+                continue;
+            }
+            seeded.push((id, name));
+        }
+        self.workspaces = seeded;
+    }
+
+    /// Cycle one workspace's auto-accept override
+    /// (inherit → on → off → inherit) and persist.
+    pub fn cycle_auto_accept_workspace(&mut self, workspace_id: &str) {
+        self.live.cycle_auto_accept_workspace(workspace_id);
         crate::prefs::save(&self.live);
     }
 
@@ -1156,6 +1201,98 @@ fn toggle_row<S: SettingsHost + 'static>(
         )
 }
 
+/// One timeline-width choice row (canonical `timelineWidth`): radio dot +
+/// label, the whole card is the hit target.
+fn timeline_width_choice<S: SettingsHost + 'static>(
+    name: &'static str,
+    label: String,
+    selected: bool,
+) -> El {
+    let dot = rune::el()
+        .size(14.0, 14.0)
+        .radius(7.0)
+        .border(
+            1.5,
+            if selected {
+                ink("#3ddc97")
+            } else {
+                rgba(1.0, 1.0, 1.0, 0.22)
+            },
+        )
+        .border_layout()
+        .items_center()
+        .justify_center()
+        .children(selected.then(|| {
+            rune::el()
+                .size(7.0, 7.0)
+                .radius(3.5)
+                .fill(ink("#3ddc97"))
+                .inert()
+        }));
+    let card = row_card(&format!("settings-timeline-width-{name}"))
+        .items_center()
+        .on_press(move |s: &mut S, _tx: &mut rune::Tx| {
+            s.settings_mut().set_timeline_width(name);
+        });
+    let card = if selected {
+        card.fill(rgba(61.0 / 255.0, 220.0 / 255.0, 151.0 / 255.0, 0.08))
+            .border(1.0, rgba(61.0 / 255.0, 220.0 / 255.0, 151.0 / 255.0, 0.35))
+    } else {
+        card
+    };
+    card.child(dot).child(
+        text(label)
+            .grow(1.0)
+            .min_w(0.0)
+            .truncate()
+            .font(text_style(11.0, 400.0))
+            .color(ink("#d4d4d8")),
+    )
+}
+
+/// One per-workspace auto-accept override row (upstream
+/// `project.settings.autoAccept`): the whole card cycles
+/// inherit → on → off → inherit, and the trailing label names the state.
+fn auto_accept_workspace_row<S: SettingsHost + 'static>(
+    workspace_id: &str,
+    name: &str,
+    live: &crate::prefs::LivePrefs,
+) -> El {
+    let state = match live.auto_accept_by_workspace.get(workspace_id) {
+        Some(true) => opencode_i18n::t!("project.settings.autoAccept.on"),
+        Some(false) => opencode_i18n::t!("project.settings.autoAccept.off"),
+        None if live.auto_accept_permissions => {
+            opencode_i18n::t!("project.settings.autoAccept.default.on")
+        }
+        None => opencode_i18n::t!("project.settings.autoAccept.default.off"),
+    };
+    let effective_on = live.auto_accept_for(workspace_id);
+    let ws = workspace_id.to_string();
+    row_card(&format!("settings-auto-accept-ws-{workspace_id}"))
+        .items_center()
+        .on_press(move |s: &mut S, _tx: &mut rune::Tx| {
+            s.settings_mut().cycle_auto_accept_workspace(&ws);
+        })
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .child(heading(name))
+                .child(muted(opencode_i18n::t!(
+                    "project.settings.autoAccept.description"
+                ))),
+        )
+        .child(
+            text(state)
+                .font(text_style(11.0, 500.0))
+                .color(if effective_on {
+                    ink("#3ddc97")
+                } else {
+                    ink("#8a8a93")
+                }),
+        )
+}
+
 /// One microphone row: system default or a named input device. The radio dot
 /// and the whole card are the hit target, like the toggle rows.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1568,7 +1705,51 @@ pub fn settings_sheet<S: SettingsHost + 'static>(s: &SettingsState, width: f32, 
                 let next = !s.settings().live.exclude_from_capture;
                 s.settings_mut().set_island_capture_exclusion(next);
             },
+        ))
+        .child(heading(opencode_i18n::t!(
+            "settings.timeline.row.width.title"
+        )))
+        .child(muted(opencode_i18n::t!(
+            "settings.timeline.row.width.description"
+        )))
+        .child(timeline_width_choice::<S>(
+            "focused",
+            opencode_i18n::t!("settings.timeline.row.width.focused").to_string(),
+            s.live.timeline_width == "focused",
+        ))
+        .child(timeline_width_choice::<S>(
+            "comfortable",
+            opencode_i18n::t!("settings.timeline.row.width.comfortable").to_string(),
+            s.live.timeline_width != "focused" && s.live.timeline_width != "wide",
+        ))
+        .child(timeline_width_choice::<S>(
+            "wide",
+            opencode_i18n::t!("settings.timeline.row.width.wide").to_string(),
+            s.live.timeline_width == "wide",
+        ))
+        .child(toggle_row::<S>(
+            "settings-turn-diffs",
+            opencode_i18n::t!("settings.timeline.row.turnDiffs.title"),
+            opencode_i18n::t!("settings.timeline.row.turnDiffs.description"),
+            s.live.show_turn_diffs,
+            |s: &mut S, _tx: &mut rune::Tx| {
+                let next = !s.settings().live.show_turn_diffs;
+                s.settings_mut().set_show_turn_diffs(next);
+            },
+        ))
+        .child(toggle_row::<S>(
+            "settings-auto-accept-permissions",
+            opencode_i18n::t!("command.permissions.autoaccept.enable"),
+            opencode_i18n::t!("settings.permissions.autoAccept.default.description"),
+            s.live.auto_accept_permissions,
+            |s: &mut S, _tx: &mut rune::Tx| {
+                let next = !s.settings().live.auto_accept_permissions;
+                s.settings_mut().set_auto_accept_permissions(next);
+            },
         ));
+    for (workspace_id, name) in &s.workspaces {
+        live = live.child(auto_accept_workspace_row::<S>(workspace_id, name, &s.live));
+    }
     #[cfg(not(target_arch = "wasm32"))]
     {
         live = live.child(microphone_card::<S>(s));

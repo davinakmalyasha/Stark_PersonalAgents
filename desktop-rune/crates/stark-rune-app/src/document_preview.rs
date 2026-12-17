@@ -1023,4 +1023,81 @@ mod tests {
             "offscreen rows stay unmounted"
         );
     }
+
+    #[test]
+    fn start_fetches_preview_over_the_socket() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let timeout = Some(std::time::Duration::from_secs(10));
+            let _ = sock.set_read_timeout(timeout);
+            let _ = sock.set_write_timeout(timeout);
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match sock.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        raw.extend_from_slice(&buf[..n]);
+                        if let Some(head_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&raw[..head_end]).to_string();
+                            let len = head
+                                .lines()
+                                .find_map(|line| line.strip_prefix("Content-Length: "))
+                                .and_then(|v| v.parse::<usize>().ok())
+                                .unwrap_or(0);
+                            if raw.len() >= head_end + 4 + len {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let request = String::from_utf8_lossy(&raw).to_string();
+            assert!(
+                request.contains("/attachments/att-1/preview"),
+                "preview endpoint hit: {request}"
+            );
+            let body = r#"{"kind":"text","name":"main.rs","mime":"text/rust","content":"fn main() {}\n","language":"rust","truncated":false}"#;
+            let _ = sock.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+        });
+        let mut thread = RuneTranscriptState::new_empty();
+        thread.workspace_id = "ws-1".to_string();
+        thread.chat_id = "chat-1".to_string();
+        thread.api_host = "127.0.0.1".to_string();
+        thread.api_port = port;
+        let file = ChatAttachment {
+            id: "att-1".to_string(),
+            name: "main.rs".to_string(),
+            file_type: "text/rust".to_string(),
+            size: 13,
+            ..ChatAttachment::default()
+        };
+        super::start(&mut thread, file);
+        let mut tx = rune::Tx::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while thread.document.preview.is_none() {
+            super::poll(&mut thread, &mut tx);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "preview fetch never landed (error={:?})",
+                thread.document.error
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(thread.document.is_open(), "sheet open with the preview");
+        match &thread.document.preview.expect("preview").body {
+            DocumentBody::Text { content, .. } => assert_eq!(content, "fn main() {}\n"),
+            other => panic!("expected text body, got {other:?}"),
+        }
+    }
 }

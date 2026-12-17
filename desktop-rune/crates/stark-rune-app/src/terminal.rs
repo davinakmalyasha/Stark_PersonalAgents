@@ -360,6 +360,7 @@ fn send_initial_size(state: &TerminalState) {
     }
     let path = format!("/api/pty/{}", state.id);
     let body = serde_json::json!({"size": {"cols": 110, "rows": 30}});
+    #[cfg(not(target_arch = "wasm32"))]
     let (host, port) = (state.host.clone(), state.port);
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::spawn(move || {

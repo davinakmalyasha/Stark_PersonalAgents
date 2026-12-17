@@ -547,6 +547,12 @@ impl BrowserRuntime {
     ) -> Option<Arc<Attachment>> {
         let attempt = {
             let machine = self.machine.lock().await;
+            // An attachment is only live once its permission sync settled
+            // (same rule as state/command/result); while Attaching the
+            // session's permission rules are still being written.
+            if !is_attached_connection(&machine, session_id, connection_id) {
+                return None;
+            }
             select_attachment(&machine, session_id, connection_id)?
         };
         let attachment = self

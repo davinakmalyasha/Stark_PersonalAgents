@@ -8,7 +8,7 @@ differ.
 
 | Reference | Submodule | Upstream branch | Pinned SHA (update on pull) |
 |---|---|---|---|
-| opencode (agent backend/CLI + Rune desktop UI) | `vendor/opencode` | `dev` | `f3fc5c1e26f1b5bd8b28ffff27297ad57f8dfade` |
+| opencode (agent backend/CLI + Rune desktop UI) | `vendor/opencode` | `dev` | `1b0a3af3b35fec28b7dc45288116f91a344a8a05` |
 
 The Rune desktop app lives inside the official reference at
 `vendor/opencode/packages/desktop/` (`apps/`, `features/`, `crates/`,

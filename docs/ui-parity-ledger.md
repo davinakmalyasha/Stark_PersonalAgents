@@ -10,7 +10,7 @@ file in the same commit as any change it describes.
 | Item | Value |
 |---|---|
 | Reference repo | `anomalyco/opencode` `dev` |
-| Pinned commit (`vendor/opencode` gitlink) | `f3fc5c1e26f1b5bd8b28ffff27297ad57f8dfade` |
+| Pinned commit (`vendor/opencode` gitlink) | `1b0a3af3b35fec28b7dc45288116f91a344a8a05` |
 | Rune desktop root | `vendor/opencode/packages/desktop/` |
 | Rune rev (reference + `desktop-rune`) | `a3d635d18b546e83f992b14a4a34e982c2214d51` |
 | Parity check | `scripts/check-rune-ui.ps1` |

@@ -54,6 +54,8 @@ pub enum GenerateError {
     },
     Provider {
         provider_id: String,
+        /// Upstream `Generate.ProviderFailure` reason.
+        reason: String,
         message: String,
         status: Option<u16>,
         retry_after_ms: Option<i64>,
@@ -77,27 +79,52 @@ impl GenerateError {
     pub fn http_status(&self) -> u16 {
         match self {
             Self::ModelNotFound { .. } => 404,
-            Self::Unsupported { .. } | Self::Invalid { .. } => 400,
+            Self::Unsupported { .. } => 422,
+            Self::Invalid { .. } => 400,
             Self::Provider { .. } => 502,
             Self::Unavailable { .. } => 503,
         }
     }
+    /// Upstream `providerFailure` reason taxonomy, mapped from the
+    /// provider error class / status.
+    fn provider_failure_reason(error: &ProviderError) -> &'static str {
+        match error {
+            ProviderError::MissingApiKey => "authentication",
+            ProviderError::UsageLimit(_) => "rate_limit",
+            ProviderError::ContentFilter(_) => "content_filter",
+            ProviderError::HttpStatus { status, .. } => match *status {
+                401 | 403 => "authentication",
+                429 => "rate_limit",
+                400 | 413 | 422 => "invalid_request",
+                503 | 529 => "overloaded",
+                _ => "provider",
+            },
+            ProviderError::Request(_)
+            | ProviderError::Transport(_)
+            | ProviderError::Stream { .. }
+            | ProviderError::Json(_) => "provider",
+        }
+    }
     fn provider(provider_id: &str, error: ProviderError) -> Self {
+        let reason = Self::provider_failure_reason(&error).to_string();
         match error {
             ProviderError::HttpStatus { status, body, .. } => Self::Provider {
                 provider_id: provider_id.to_string(),
+                reason,
                 message: body,
                 status: Some(status),
                 retry_after_ms: None,
             },
             ProviderError::MissingApiKey => Self::Provider {
                 provider_id: provider_id.to_string(),
+                reason,
                 message: "missing API key for provider".to_string(),
                 status: None,
                 retry_after_ms: None,
             },
             other => Self::Provider {
                 provider_id: provider_id.to_string(),
+                reason,
                 message: other.to_string(),
                 status: None,
                 retry_after_ms: None,
@@ -404,10 +431,9 @@ pub async fn transcription(
 /// Media type for a speech format (upstream core `speechTypes`;
 /// unset defaults to mp3, unknown formats are octet-stream).
 pub fn speech_media_type(format: Option<&str>) -> &'static str {
-    match format
-        .map(|value| value.trim().to_ascii_lowercase())
-        .as_deref()
-    {
+    // Upstream `speechTypes[format ?? "mp3"] ?? "application/octet-stream"`
+    // (exact key lookup: unknown or differently cased formats fall back).
+    match format {
         Some("wav") => "audio/wav",
         Some("pcm") => "audio/pcm",
         Some("opus") => "audio/ogg",
@@ -417,8 +443,6 @@ pub fn speech_media_type(format: Option<&str>) -> &'static str {
         Some(_) => "application/octet-stream",
     }
 }
-
-const SPEECH_FORMATS: &[&str] = &["mp3", "opus", "aac", "flac", "wav", "pcm"];
 
 /// OpenAI-compatible `/audio/speech` request body (upstream
 /// openai-speech protocol mapping): `native` keys merge last.
@@ -474,20 +498,10 @@ pub async fn speech(
     timestamps: bool,
     native: Option<&Value>,
 ) -> Result<(Vec<u8>, String), GenerateError> {
-    if text.trim().is_empty() {
+    if text.is_empty() {
         return Err(GenerateError::Invalid {
             message: "text is required".to_string(),
             field: Some("text".to_string()),
-        });
-    }
-    if let Some(format) = format.filter(|value| !value.is_empty())
-        && !SPEECH_FORMATS.contains(&format.trim().to_ascii_lowercase().as_str())
-    {
-        return Err(GenerateError::Invalid {
-            message: format!(
-                "speech supports the mp3, opus, aac, flac, wav, and pcm formats, not \"{format}\""
-            ),
-            field: Some("format".to_string()),
         });
     }
     if let Some(speed) = speed
@@ -1349,7 +1363,7 @@ mod tests {
             None,
             None,
             None,
-            "  ",
+            "",
             None,
             None,
             None,
@@ -1384,26 +1398,10 @@ mod tests {
             matches!(&stamps, GenerateError::Invalid { field: Some(f), .. } if f == "timestamps"),
             "{stamps:?}"
         );
-        let bad_format = speech(
-            dir.path(),
-            None,
-            None,
-            None,
-            "hello",
-            None,
-            Some("xyz"),
-            None,
-            None,
-            None,
-            false,
-            None,
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            matches!(&bad_format, GenerateError::Invalid { field: Some(f), .. } if f == "format"),
-            "{bad_format:?}"
-        );
+        // Unknown formats are not rejected at the protocol layer
+        // (upstream types `format` as a plain string; the media type
+        // falls back to application/octet-stream).
+        assert_eq!(speech_media_type(Some("xyz")), "application/octet-stream");
 
         // A speech model on a provider without base_url fails typed
         // (unavailable) instead of posting to a relative URL.

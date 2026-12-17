@@ -854,7 +854,10 @@ async fn main() -> anyhow::Result<()> {
     // session's event bus as `rpc.<id>.<event>`.
     let _goal_rpc = stark_core::plugins::register_goal_rpc(state.store.clone());
     let _browser_runtime = browser_runtime::register(state.clone());
-    stark_js_host::set_form_bridge(Some(permissions::server_form_bridge(state.forms.clone())));
+    stark_js_host::set_form_bridge(Some(permissions::server_form_bridge(
+        state.forms.clone(),
+        state.store.clone(),
+    )));
     stark_js_host::set_context_bridge(Some(permissions::server_context_bridge(state.clone())));
     // Upstream boots the home Iroh endpoint at start when machines are
     // enabled and any are already known (lazy otherwise, on first invite).
@@ -9684,13 +9687,21 @@ async fn session_form_reply_handler(
     Path((session_id, form_id)): Path<(String, String)>,
     Json(request): Json<Value>,
 ) -> Response {
+    // Upstream payload decode (`Form.Reply {answer: Record}`) runs
+    // before the handler's session/form ownership checks.
+    let Some(answer) = request
+        .get("answer")
+        .filter(|answer| answer.is_object())
+        .cloned()
+    else {
+        return form_invalid_request("answer must be an object".to_string(), "answer");
+    };
     if let Err(response) = tagged_session_row(&state, &session_id).await {
         return *response;
     }
     if let Err(response) = owned_session_form(&state, &session_id, &form_id).await {
         return *response;
     }
-    let answer = request.get("answer").cloned().unwrap_or(Value::Null);
     match state.forms.reply(&form_id, answer).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => form_error_response(&error),
@@ -14020,12 +14031,35 @@ async fn mcp_add_upstream_handler(
     if !config_value.is_object() {
         return mcp_invalid_request("config must be an object".to_string());
     }
-    if let Some(kind) = config_value.get("type").and_then(Value::as_str)
-        && !matches!(kind, "local" | "remote")
-    {
-        return mcp_invalid_request(format!(
-            "config type must be local or remote, not \"{kind}\""
-        ));
+    let Some(kind) = config_value.get("type").and_then(Value::as_str) else {
+        return mcp_invalid_request("config type must be local or remote".to_string());
+    };
+    match kind {
+        "local" => {
+            if !config_value
+                .get("command")
+                .and_then(Value::as_array)
+                .is_some_and(|command| command.iter().all(Value::is_string))
+            {
+                return mcp_invalid_request(
+                    "local config requires command as a string array".to_string(),
+                );
+            }
+        }
+        "remote" => {
+            if !config_value
+                .get("url")
+                .and_then(Value::as_str)
+                .is_some_and(|url| !url.is_empty())
+            {
+                return mcp_invalid_request("remote config requires url".to_string());
+            }
+        }
+        other => {
+            return mcp_invalid_request(format!(
+                "config type must be local or remote, not \"{other}\""
+            ));
+        }
     }
     let config = serde_json::from_value::<stark_tools::McpServerConfig>(config_value.clone())
         .map_err(|error| error.to_string());
@@ -16993,12 +17027,12 @@ fn generate_error_response(error: &stark_core::generate::GenerateError) -> Respo
         }
         G::Provider {
             provider_id,
+            reason,
             message,
             status,
             retry_after_ms,
         } => {
-            let mut body =
-                json!({"providerID": provider_id, "reason": "provider", "message": message});
+            let mut body = json!({"providerID": provider_id, "reason": reason, "message": message});
             if let Some(status) = status {
                 body["status"] = json!(status);
             }
@@ -17176,48 +17210,107 @@ async fn generate_speech_handler(
     State(state): State<ServerState>,
     Json(request): Json<Value>,
 ) -> Response {
-    let text = request.get("text").and_then(Value::as_str).unwrap_or("");
-    if text.trim().is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "_tag": "InvalidRequestError",
-                "message": "text is required",
-                "field": "text",
-            })),
-        )
-            .into_response();
+    // Upstream `Generate.SpeechRequest` payload: the HTTP layer
+    // decodes before the handler, so schema violations are
+    // InvalidRequestError with the offending field.
+    let Some(object) = request.as_object() else {
+        return generate_error_response(&stark_core::generate::GenerateError::Invalid {
+            message: "request body must be an object".to_string(),
+            field: None,
+        });
+    };
+    let invalid = |message: &str, field: &str| {
+        generate_error_response(&stark_core::generate::GenerateError::Invalid {
+            message: message.to_string(),
+            field: Some(field.to_string()),
+        })
+    };
+    let model_ref = match object.get("model").and_then(Value::as_object) {
+        Some(model) => {
+            let provider = model
+                .get("providerID")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let id = model.get("id").and_then(Value::as_str).unwrap_or("");
+            let variant = match model.get("variant") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(variant)) => Some(variant.as_str()),
+                Some(_) => return invalid("model.variant must be a string", "model"),
+            };
+            if provider.is_empty() || id.is_empty() {
+                return invalid("model must be a Model.Ref with providerID and id", "model");
+            }
+            match variant {
+                Some(variant) => format!("{provider}/{id}#{variant}"),
+                None => format!("{provider}/{id}"),
+            }
+        }
+        None => return invalid("model is required", "model"),
+    };
+    let Some(text) = object.get("text").and_then(Value::as_str) else {
+        return invalid("text is required", "text");
+    };
+    if text.is_empty() {
+        return invalid("text is required", "text");
     }
-    let model_ref = generate_model_ref(&request);
-    // AI-layer voice may be `{id}`; the protocol shape is a string.
-    let voice = request.get("voice").and_then(|voice| {
-        voice
-            .as_str()
-            .map(str::to_string)
-            .or_else(|| voice.get("id").and_then(Value::as_str).map(str::to_string))
-    });
-    let timestamps = request
-        .get("timestamps")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let native = request.get("native").cloned();
+    let voice = match object.get("voice") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(value.as_str()),
+        Some(_) => return invalid("voice must be a string", "voice"),
+    };
+    let format = match object.get("format") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(value.as_str()),
+        Some(_) => return invalid("format must be a string", "format"),
+    };
+    let language = match object.get("language") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(value.as_str()),
+        Some(_) => return invalid("language must be a string", "language"),
+    };
+    let instructions = match object.get("instructions") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(value.as_str()),
+        Some(_) => return invalid("instructions must be a string", "instructions"),
+    };
+    let speed = match object.get("speed") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(number)) => match number.as_f64() {
+            Some(value) if value.is_finite() && value > 0.0 => Some(value),
+            _ => return invalid("speed must be greater than 0", "speed"),
+        },
+        Some(_) => return invalid("speed must be a number", "speed"),
+    };
+    let timestamps = match object.get("timestamps") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return invalid("timestamps must be a boolean", "timestamps"),
+    };
+    let native = object.get("native").cloned();
     match stark_core::generate::speech(
         &state.harness_root,
         None,
-        model_ref.as_deref(),
+        Some(&model_ref),
         None,
         text,
-        voice.as_deref(),
-        request.get("format").and_then(Value::as_str),
-        request.get("speed").and_then(Value::as_f64),
-        request.get("language").and_then(Value::as_str),
-        request.get("instructions").and_then(Value::as_str),
+        voice,
+        format,
+        speed,
+        language,
+        instructions,
         timestamps,
         native.as_ref(),
     )
     .await
     {
-        Ok((bytes, mime)) => ([(header::CONTENT_TYPE, mime)], bytes).into_response(),
+        Ok((bytes, mime)) => (
+            [
+                (header::CONTENT_TYPE, mime),
+                (header::CACHE_CONTROL, "no-store".to_string()),
+            ],
+            bytes,
+        )
+            .into_response(),
         Err(error) => generate_error_response(&error),
     }
 }

@@ -923,7 +923,17 @@ envelope (`{location, data}`) with upstream `Mcp.Server` items
 (`{name, status:{status,…}, title?}`), and
 `PUT|DELETE /api/experimental/mcp/{server}` plus
 `POST …/connect|disconnect` answer `204` (unknown servers get the
-tagged `McpServerNotFoundError` 404). `oauth:false` surfaces a 401 as a plain
+tagged `McpServerNotFoundError` 404). PUT validates the upstream
+`ServerConfig` discriminator (`type` required: `local` needs a
+string-array `command`, `remote` a non-empty `url`). Divergences:
+internal failures surface extra `400 InvalidRequestError` /
+`503 ServiceUnavailableError` responses on PUT/DELETE/connect/
+disconnect (upstream declares only not-found on those), PUT
+persists to the MCP server store where upstream `add` is a
+runtime override, and `GET /api/mcp` resolves location via the
+flat `directory=` query (matching the rest of Stark's location
+envelope handlers). The legacy `{servers}` routes also remain.
+`oauth:false` surfaces a 401 as a plain
 failure. Protocol negotiation (`2026-07-28` probing) and pooled
 connections are stored config only — rmcp negotiates its default
 revision set (documented divergence).
@@ -1281,15 +1291,21 @@ batches, clears on answer/new prompt/view (>5s)/delete. Push
 video}` (plus legacy `/generate` = text) mirrors upstream:
 resolution is explicit model → `experimental.<kind>_generate`
 config preference → session provider's first of kind → active →
-any; typed errors (model-not-found 404, unsupported-kind 400,
-provider 502, unavailable 503). Image runs over the
+any; typed errors (model-not-found 404, unsupported-model 422,
+invalid-request 400, provider 502 with the upstream reason
+taxonomy authentication/rate_limit/content_filter/
+invalid_request/overloaded/provider, unavailable 503). Image runs over the
 OpenAI-compatible images API (generations/edits, URL results
 downloaded inline); transcription over `/audio/transcriptions`;
 speech over `/audio/speech` returns raw audio bytes with the
 format's media type (mp3 `audio/mpeg`, opus `audio/ogg`, …;
-providers without a `base_url` fail typed unavailable and
-`timestamps:true` is rejected); decisions over chat completions
-with probability validation.
+case-sensitive lookup, unknown formats fall back to
+`application/octet-stream`, plus `cache-control: no-store`;
+strict `Generate.SpeechRequest` payload — required `Model.Ref
+{providerID, id, variant?}` model, non-empty text, string
+optionals, numeric speed > 0; providers without a `base_url` fail
+typed unavailable and `timestamps:true` is rejected); decisions
+over chat completions with probability validation.
 Tools: `generate_image` (foreground — divergence from upstream's
 background job + synthetic notice), `classify` (decision model
 with chat fallback), `generate_video` (registered only when a
@@ -1915,6 +1931,9 @@ session-scoped routes `GET|POST /api/session/{id}/form`,
 `FormNotFoundError`/`FormAlreadySettledError`/
 `FormInvalidAnswerError` (create conflicts map to
 `ConflictError`, field validation to `InvalidRequestError`).
+Reply payloads are decoded first: a missing or non-object
+`answer` is `400 InvalidRequestError` (field `answer`) before the
+session/form ownership checks, like upstream's payload decode.
 `ask` is exposed to JS plugins: `stark-server` installs a
 `ServerFormBridge` over the process-global `FormService` at
 startup, and `stark-js-host` exposes upstream's

@@ -72,16 +72,50 @@ pub(crate) fn build_form_service() -> (
 /// `Form.InterruptedError`.
 pub(crate) struct ServerFormBridge {
     forms: Arc<stark_core::FormService>,
+    /// Present in production: validates the session exists like
+    /// upstream `sessionForms` (`sessions.get(sessionID)`); unit
+    /// tests for the pure form mapping omit it.
+    store: Option<stark_store::ChatStore>,
 }
 
 impl ServerFormBridge {
+    #[cfg(test)]
     pub(crate) fn new(forms: Arc<stark_core::FormService>) -> Self {
-        Self { forms }
+        Self { forms, store: None }
+    }
+
+    pub(crate) fn with_store(
+        forms: Arc<stark_core::FormService>,
+        store: stark_store::ChatStore,
+    ) -> Self {
+        Self {
+            forms,
+            store: Some(store),
+        }
+    }
+
+    /// Upstream `sessionForms` resolves the session before any form
+    /// operation; an unknown session is `Session.NotFoundError`.
+    async fn require_session(&self, session_id: &str) -> Result<(), FormBridgeError> {
+        let Some(store) = &self.store else {
+            return Ok(());
+        };
+        if !session_id.is_empty() && matches!(store.get_chat(session_id).await, Ok(Some(_))) {
+            return Ok(());
+        }
+        Err(FormBridgeError::new(
+            "Session.NotFoundError",
+            format!("Session not found: {session_id}"),
+        )
+        .with_id(session_id))
     }
 }
 
-pub(crate) fn server_form_bridge(forms: Arc<stark_core::FormService>) -> Arc<dyn FormBridge> {
-    Arc::new(ServerFormBridge::new(forms))
+pub(crate) fn server_form_bridge(
+    forms: Arc<stark_core::FormService>,
+    store: stark_store::ChatStore,
+) -> Arc<dyn FormBridge> {
+    Arc::new(ServerFormBridge::with_store(forms, store))
 }
 
 /// Bridges the server's shared services/state to JS plugins for
@@ -714,6 +748,7 @@ impl FormBridge for ServerFormBridge {
     fn create<'a>(&'a self, input: Value) -> FormBridgeFuture<'a, Value> {
         Box::pin(async move {
             let input = form_create_input_from_json(&input)?;
+            self.require_session(&input.session_id).await?;
             let info = self.forms.create(input).await.map_err(form_bridge_error)?;
             Ok(info.to_json())
         })
@@ -722,6 +757,7 @@ impl FormBridge for ServerFormBridge {
     fn ask<'a>(&'a self, input: Value, cancel: CancellationToken) -> FormBridgeFuture<'a, Value> {
         Box::pin(async move {
             let input = form_create_input_from_json(&input)?;
+            self.require_session(&input.session_id).await?;
             let state = stark_core::FormService::ask(&self.forms, input, cancel)
                 .await
                 .map_err(form_bridge_error)?;
@@ -748,9 +784,20 @@ impl FormBridge for ServerFormBridge {
 
     fn list<'a>(&'a self, session_id: Option<&'a str>) -> FormBridgeFuture<'a, Value> {
         Box::pin(async move {
+            let requested = session_id.filter(|id| !id.is_empty());
+            if requested.is_none() && self.store.is_some() {
+                return Err(FormBridgeError::new(
+                    "InvalidRequestError",
+                    "sessionID must be a string",
+                )
+                .with_field("sessionID"));
+            }
+            if let Some(requested) = requested {
+                self.require_session(requested).await?;
+            }
             let forms: Vec<Value> = self
                 .forms
-                .list(session_id)
+                .list(requested)
                 .await
                 .iter()
                 .map(stark_core::FormInfo::to_json)
@@ -3886,5 +3933,56 @@ mod form_bridge_tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         panic!("form {id} was not created");
+    }
+
+    #[tokio::test]
+    async fn server_form_bridge_validates_session_existence_like_upstream() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = stark_store::ChatStore::open(dir.path()).await.unwrap();
+        let chat = store
+            .create_chat(
+                "ws-form",
+                dir.path().to_str().unwrap(),
+                "Form host",
+                "mock/mock",
+            )
+            .await
+            .unwrap();
+        let session_id = chat["id"].as_str().unwrap().to_string();
+        let (forms, _forms_rx) = build_form_service();
+        let bridge = ServerFormBridge::with_store(forms.clone(), store);
+        let fields = json!([{"key": "name", "type": "string", "required": true}]);
+        // Unknown session: list/create/ask refuse with upstream's tag
+        // before touching the form service.
+        for outcome in [
+            bridge.list(Some("ses_missing")).await,
+            bridge
+                .create(json!({
+                    "sessionID": "ses_missing",
+                    "title": "Unknown",
+                    "fields": fields,
+                }))
+                .await,
+        ] {
+            let error = outcome.expect_err("unknown session");
+            assert_eq!(error.tag, "Session.NotFoundError");
+            assert_eq!(error.id.as_deref(), Some("ses_missing"));
+        }
+        // A real session passes the check.
+        let listed = bridge.list(Some(&session_id)).await.expect("list");
+        assert_eq!(listed, json!([]));
+        let created = bridge
+            .create(json!({
+                "id": "frm_session_ok",
+                "sessionID": session_id,
+                "title": "Known",
+                "fields": fields,
+            }))
+            .await
+            .expect("create on existing session");
+        assert_eq!(created["sessionID"], session_id);
+        // Missing sessionID on list is an invalid request, not empty.
+        let invalid = bridge.list(None).await.expect_err("missing sessionID");
+        assert_eq!(invalid.tag, "InvalidRequestError");
     }
 }

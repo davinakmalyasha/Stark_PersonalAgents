@@ -953,6 +953,7 @@ mod tests {
             });
             let abort = task.abort_handle();
             let connection = Arc::new(MachineConnection {
+                id: crate::machine_link::next_connection_id(),
                 machine: self.machine.clone(),
                 hello: hello.clone(),
                 key_b64: self.key.clone(),
@@ -963,7 +964,7 @@ mod tests {
                 describe: None,
             });
             register_connection(connection.clone());
-            crate::machine_driver::on_hello(&self.machine, &hello);
+            let _ = crate::machine_driver::on_hello(&self.machine, &hello, None);
             *self.connection.lock().unwrap() = Some((connection, abort));
             replay_ended_links(&self.machine, ended);
         }

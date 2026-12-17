@@ -6,9 +6,13 @@
 //!
 //! DIVERGES FROM vendor/opencode
 //! (packages/core/src/machine/driver.ts):
-//! - Link failover/draining (make-before-break, instance restart
-//!   reattach) is not ported: one connection per machine, a restarted
-//!   worker instance fails its tracked processes with `Restarted`.
+//! - Link failover follows upstream `connect`: a restarted instance
+//!   loses the old link and every draining link at once (tracked
+//!   processes fail `Restarted`/`Unknown`); a same-instance
+//!   replacement drains make-before-break (GOAWAY Superseded, 5s
+//!   grace) while pending replies land. The serve loop lingers
+//!   until its next message or carrier end after the grace fires,
+//!   where upstream interrupts the stream at once.
 //! - Peer links are implemented in `machine_peer`; their requests use
 //!   the generic pending-`req` surface below (`peer_request`).
 //! - Process output is retained in bounded in-memory queues keyed by
@@ -129,10 +133,22 @@ fn trim_head(buffer: &mut Vec<u8>) {
     }
 }
 
+struct PendingEntry {
+    tx: tokio::sync::oneshot::Sender<Value>,
+    /// Connection the request was sent on (upstream per-Link
+    /// `pending`): failover drains only the superseded link's
+    /// entries; `None` when no connection was live at send time.
+    conn_id: Option<u64>,
+}
+
+fn current_conn_id(machine: &str) -> Option<u64> {
+    crate::machine_link::live_connection(machine).map(|connection| connection.id)
+}
+
 struct MachineDriver {
     instance: Option<String>,
     processes: HashMap<String, ProcessState>,
-    pending: HashMap<i64, tokio::sync::oneshot::Sender<Value>>,
+    pending: HashMap<i64, PendingEntry>,
     next_req: i64,
     /// When the current link was lost (None while online). Unstarted
     /// processes fail `Unknown` only after START_GRACE from this
@@ -167,7 +183,11 @@ fn driver_for(machine: &str) -> Arc<Mutex<MachineDriver>> {
 /// processes from their delivered offsets (upstream `serve` resume).
 /// Returns the `attach` messages the caller must send on the NEW
 /// connection (upstream sends on `current` in the same step).
-pub fn on_hello(machine: &str, hello: &Value) -> Vec<Value> {
+pub fn on_hello(
+    machine: &str,
+    hello: &Value,
+    previous: Option<&MachineConnection>,
+) -> (Vec<Value>, HelloPreviousDisposition) {
     let instance = hello
         .get("instance")
         .and_then(Value::as_str)
@@ -211,8 +231,30 @@ pub fn on_hello(machine: &str, hello: &Value) -> Vec<Value> {
                 },
             );
         }
-        return Vec::new();
+        return (Vec::new(), HelloPreviousDisposition::Restarted);
     }
+    // Same instance: the previous link drains while it still has
+    // pending replies or open mux channels (upstream `connect`),
+    // and is lost at once otherwise.
+    let disposition = match previous {
+        None => HelloPreviousDisposition::NoPrevious,
+        Some(previous) => {
+            let has_pending = guard
+                .pending
+                .values()
+                .any(|entry| entry.conn_id == Some(previous.id));
+            let open_channels = previous
+                .mux
+                .as_ref()
+                .map(|mux| mux.open_channels())
+                .unwrap_or(0);
+            if has_pending || open_channels > 0 {
+                HelloPreviousDisposition::Draining
+            } else {
+                HelloPreviousDisposition::Lost
+            }
+        }
+    };
     // Same instance: reattach from delivered offsets.
     let listed: HashMap<String, i64> = hello
         .get("processes")
@@ -279,7 +321,65 @@ pub fn on_hello(machine: &str, hello: &Value) -> Vec<Value> {
             attaches.push(json!({"type": "release", "id": id}));
         }
     }
-    attaches
+    (attaches, disposition)
+}
+
+/// What happens to the link a reconnect supersedes (upstream
+/// driver `connect`): a restarted instance loses it and every
+/// draining link at once; a same-instance link with pending
+/// replies or open mux channels drains make-before-break; any
+/// other superseded link is lost immediately.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelloPreviousDisposition {
+    NoPrevious,
+    Lost,
+    Draining,
+    Restarted,
+}
+
+/// How long a replaced same-instance link keeps draining in-flight
+/// replies before they are failed (upstream `DRAIN_GRACE`).
+pub const DRAIN_GRACE: Duration = Duration::from_secs(5);
+
+/// A draining link is drained once it has no pending RPCs tagged
+/// to it and no open mux channels (upstream `checkDrained`).
+pub fn link_drained(machine: &str, connection_id: u64, mux_open_channels: usize) -> bool {
+    if mux_open_channels > 0 {
+        return false;
+    }
+    let driver = driver_for(machine);
+    let guard = driver.lock().unwrap_or_else(|p| p.into_inner());
+    !guard
+        .pending
+        .values()
+        .any(|entry| entry.conn_id == Some(connection_id))
+}
+
+/// A draining (superseded) link ended or its grace expired:
+/// fail only the pending RPCs sent on it (upstream `lose` for a
+/// drained link); the current link and its pending are untouched.
+pub fn on_draining_link_ended(machine: &str, connection_id: u64) {
+    let driver = driver_for(machine);
+    let mut guard = driver.lock().unwrap_or_else(|p| p.into_inner());
+    let doomed: Vec<i64> = guard
+        .pending
+        .iter()
+        .filter(|(_, entry)| entry.conn_id == Some(connection_id))
+        .map(|(req, _)| *req)
+        .collect();
+    for req in &doomed {
+        guard.pending.remove(req);
+    }
+    if !doomed.is_empty() {
+        for process in guard.processes.values_mut() {
+            if process
+                .stdin_pending_req
+                .is_some_and(|req| doomed.contains(&req))
+            {
+                process.stdin_pending_req = None;
+            }
+        }
+    }
 }
 
 fn settle_started(process: &mut ProcessState, result: Result<i64, MachineProcessError>) {
@@ -373,7 +473,13 @@ pub async fn call_worker(
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .pending
-            .insert(req, tx);
+            .insert(
+                req,
+                PendingEntry {
+                    tx,
+                    conn_id: current_conn_id(machine),
+                },
+            );
     }
     let mut pending = PendingRequestGuard {
         machine: machine.to_string(),
@@ -437,7 +543,13 @@ pub async fn peer_request(machine: &str, mut request: Value) -> Result<Value, Pe
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .pending
-            .insert(req, tx);
+            .insert(
+                req,
+                PendingEntry {
+                    tx,
+                    conn_id: current_conn_id(machine),
+                },
+            );
     }
     let mut pending = PendingRequestGuard {
         machine: machine.to_string(),
@@ -726,7 +838,13 @@ pub async fn call_fs(
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .pending
-        .insert(req, tx);
+        .insert(
+            req,
+            PendingEntry {
+                tx,
+                conn_id: Some(connection.id),
+            },
+        );
     let mut pending = PendingRequestGuard {
         machine: connection.machine.clone(),
         req,
@@ -1463,14 +1581,28 @@ pub async fn serve_incoming_channel(hello: &Value, incoming: mux::IncomingChanne
 /// process messages are ignored like upstream's `processes.get`
 /// miss; JSON validity is the link layer's job upstream.
 pub fn handle_worker_message(machine: &str, message: &Value) {
+    handle_worker_message_on(machine, message, None);
+}
+
+/// `handle_worker_message` for a message that arrived on a specific
+/// connection (upstream `receive(current, …)`): pending-type
+/// replies (`fs`/`stdin`/`peer`) settle waiters on current and
+/// draining links alike, but lifecycle messages from a draining
+/// link are dropped — only the active link drives process state.
+pub fn handle_worker_message_on(machine: &str, message: &Value, connection_id: Option<u64>) {
+    let active = match connection_id {
+        None => true,
+        Some(id) => crate::machine_link::live_connection(machine)
+            .is_some_and(|connection| connection.id == id),
+    };
     let driver = driver_for(machine);
     let kind = message.get("type").and_then(Value::as_str).unwrap_or("");
     match kind {
         "fs" | "stdin" | "peer" => {
             let req = message.get("req").and_then(Value::as_i64).unwrap_or(0);
             let mut guard = driver.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(sender) = guard.pending.remove(&req) {
-                let _ = sender.send(message.clone());
+            if let Some(entry) = guard.pending.remove(&req) {
+                let _ = entry.tx.send(message.clone());
             }
             if kind == "stdin"
                 && let Some(id) = message.get("id").and_then(Value::as_str)
@@ -1478,6 +1610,10 @@ pub fn handle_worker_message(machine: &str, message: &Value) {
             {
                 process.stdin_pending_req = None;
             }
+        }
+        _ if !active => {
+            // Draining link: only pending replies above are
+            // delivered; lifecycle traffic is for the active link.
         }
         "peer-closed" => {
             let Some(link) = message.get("link").and_then(Value::as_str) else {
@@ -1836,7 +1972,13 @@ pub async fn write_stdin(
     let (tx, rx) = tokio::sync::oneshot::channel();
     {
         let mut guard = driver.lock().unwrap_or_else(|p| p.into_inner());
-        guard.pending.insert(req, tx);
+        guard.pending.insert(
+            req,
+            PendingEntry {
+                tx,
+                conn_id: current_conn_id(machine),
+            },
+        );
     }
     if let Err(error) = send_to_worker(machine, message) {
         driver
@@ -2416,6 +2558,7 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let abort = tokio::spawn(async {}).abort_handle();
         let connection = Arc::new(MachineConnection {
+            id: crate::machine_link::next_connection_id(),
             machine: machine.to_string(),
             hello,
             key_b64: "dGVzdA".to_string(),
@@ -2429,6 +2572,134 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hello_disposition_drains_previous_with_pending() {
+        let machine = "gpu-drain";
+        let hello = json!({
+            "type": "hello", "protocol": 3, "os": "linux", "arch": "x64",
+            "home": "/home/test", "instance": "inst-1", "processes": [],
+        });
+        let (connection, _rx) = fake_connection(machine, hello.clone());
+        crate::machine_link::register_connection(connection.clone());
+        let (_messages, disposition) = on_hello(machine, &hello, None);
+        assert_eq!(disposition, HelloPreviousDisposition::NoPrevious);
+        // A pending RPC sent on the first link.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        driver_for(machine).lock().unwrap().pending.insert(
+            7,
+            PendingEntry {
+                tx,
+                conn_id: Some(connection.id),
+            },
+        );
+        // Same-instance reconnect: the old link drains, pending survives.
+        let (_messages, disposition) = on_hello(machine, &hello, Some(&connection));
+        assert_eq!(disposition, HelloPreviousDisposition::Draining);
+        // Its reply landing on the draining link settles the waiter.
+        handle_worker_message_on(
+            machine,
+            &json!({"type": "fs", "req": 7, "ok": true}),
+            Some(connection.id),
+        );
+        assert!(rx.await.is_ok());
+        assert!(link_drained(machine, connection.id, 0));
+        // Nothing left in flight: the next replacement loses it at once.
+        let (_messages, disposition) = on_hello(machine, &hello, Some(&connection));
+        assert_eq!(disposition, HelloPreviousDisposition::Lost);
+    }
+
+    #[tokio::test]
+    async fn hello_restarted_loses_previous_and_pending() {
+        let machine = "gpu-restart";
+        let hello = json!({
+            "type": "hello", "protocol": 3, "os": "linux", "arch": "x64",
+            "home": "/home/test", "instance": "inst-1", "processes": [],
+        });
+        let (connection, _rx) = fake_connection(machine, hello.clone());
+        crate::machine_link::register_connection(connection.clone());
+        let _ = on_hello(machine, &hello, None);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        driver_for(machine).lock().unwrap().pending.insert(
+            9,
+            PendingEntry {
+                tx,
+                conn_id: Some(connection.id),
+            },
+        );
+        let restarted = json!({
+            "type": "hello", "protocol": 3, "os": "linux", "arch": "x64",
+            "home": "/home/test", "instance": "inst-2", "processes": [],
+        });
+        let (_messages, disposition) = on_hello(machine, &restarted, Some(&connection));
+        assert_eq!(disposition, HelloPreviousDisposition::Restarted);
+        // Pending on the lost link fails (sender dropped).
+        assert!(rx.await.is_err());
+    }
+
+    #[tokio::test]
+    async fn draining_link_end_fails_only_its_pending() {
+        let machine = "gpu-drain-end";
+        let hello = json!({
+            "type": "hello", "protocol": 3, "os": "linux", "arch": "x64",
+            "home": "/home/test", "instance": "inst-1", "processes": [],
+        });
+        let (connection, _rx) = fake_connection(machine, hello.clone());
+        crate::machine_link::register_connection(connection.clone());
+        let _ = on_hello(machine, &hello, None);
+        let (tx_old, rx_old) = tokio::sync::oneshot::channel();
+        let (tx_new, rx_new) = tokio::sync::oneshot::channel();
+        {
+            let driver = driver_for(machine);
+            let mut guard = driver.lock().unwrap();
+            guard.pending.insert(
+                11,
+                PendingEntry {
+                    tx: tx_old,
+                    conn_id: Some(connection.id),
+                },
+            );
+            guard.pending.insert(
+                12,
+                PendingEntry {
+                    tx: tx_new,
+                    conn_id: Some(connection.id + 1_000_000),
+                },
+            );
+        }
+        on_draining_link_ended(machine, connection.id);
+        assert!(rx_old.await.is_err());
+        // The other link's pending is untouched and still settles.
+        handle_worker_message(machine, &json!({"type": "fs", "req": 12, "ok": true}));
+        assert!(rx_new.await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn draining_link_lifecycle_messages_are_ignored() {
+        let machine = "gpu-gate";
+        let hello = json!({
+            "type": "hello", "protocol": 3, "os": "linux", "arch": "x64",
+            "home": "/home/test", "instance": "inst-1", "processes": [],
+        });
+        let (connection, _rx) = fake_connection(machine, hello.clone());
+        connection.add_link("L1");
+        crate::machine_link::register_connection(connection.clone());
+        let _ = on_hello(machine, &hello, None);
+        // peer-closed from a non-current (draining) link is dropped.
+        handle_worker_message_on(
+            machine,
+            &json!({"type": "peer-closed", "link": "L1"}),
+            Some(connection.id + 1_000_000),
+        );
+        assert!(connection.has_link("L1"));
+        // From the active link it applies.
+        handle_worker_message_on(
+            machine,
+            &json!({"type": "peer-closed", "link": "L1"}),
+            Some(connection.id),
+        );
+        assert!(!connection.has_link("L1"));
+    }
+
+    #[tokio::test]
     async fn start_output_stdin_exit_lifecycle() {
         let machine = "gpu-lifecycle";
         let hello = json!({
@@ -2437,7 +2708,7 @@ mod tests {
         });
         let (connection, mut worker_rx) = fake_connection(machine, hello.clone());
         crate::machine_link::register_connection(connection);
-        on_hello(machine, &hello);
+        let _ = on_hello(machine, &hello, None);
 
         let start_task = tokio::spawn(async move {
             start_process(
@@ -2653,6 +2924,7 @@ mod tests {
         let (outbox_tx, mut outbox_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
         let abort = tokio::spawn(async {}).abort_handle();
         let connection = Arc::new(MachineConnection {
+            id: crate::machine_link::next_connection_id(),
             machine: machine.to_string(),
             hello: hello.clone(),
             key_b64: "bXV4".to_string(),

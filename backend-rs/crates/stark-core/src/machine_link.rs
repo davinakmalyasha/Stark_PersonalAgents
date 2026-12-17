@@ -21,6 +21,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -672,7 +673,8 @@ fn valid_hello_shape(message: &Value) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Connection registry (one live link per machine)
+// Connection registry (one current live link per machine, plus
+// superseded links draining make-before-break)
 
 /// Dynamic transport description (upstream `Machine.Connection.describe`):
 /// read on demand so route changes (direct/relayed, RTT) reflect in the
@@ -680,6 +682,9 @@ fn valid_hello_shape(message: &Value) -> bool {
 pub type ConnectionDescribe = Arc<dyn Fn() -> Value + Send + Sync>;
 
 pub struct MachineConnection {
+    /// Unique per-connection identity (upstream Link identity):
+    /// registry, draining, and pending-RPC tagging key on it.
+    pub id: u64,
     pub machine: String,
     pub hello: Value,
     pub key_b64: String,
@@ -735,14 +740,28 @@ fn connections() -> &'static Mutex<HashMap<String, Arc<MachineConnection>>> {
     CONNECTIONS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Fresh unique connection id (see `MachineConnection::id`).
+pub fn next_connection_id() -> u64 {
+    NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Swaps in a live connection without touching the previous one,
+/// returning it. The caller decides the previous link's fate
+/// (upstream driver `connect`: lose immediately, or drain it
+/// make-before-break while its pending replies land).
+pub fn swap_connection(connection: Arc<MachineConnection>) -> Option<Arc<MachineConnection>> {
+    connections()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(connection.machine.clone(), connection)
+}
+
 /// Registers a live connection, aborting any previous one for the
 /// machine (upstream: a reconnect supersedes the old link).
 pub fn register_connection(connection: Arc<MachineConnection>) {
-    let previous = connections()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .insert(connection.machine.clone(), connection.clone());
-    if let Some(previous) = previous {
+    if let Some(previous) = swap_connection(connection) {
         previous.abort.abort();
     }
 }
@@ -755,6 +774,80 @@ pub fn unregister_connection(machine: &str, key_b64: &str) {
     {
         map.remove(machine);
     }
+}
+
+/// Removes the registration only if it still points at this exact
+/// connection (a superseded link ending must never unregister the
+/// connection that replaced it, even under the same worker key).
+pub fn unregister_connection_for(connection: &MachineConnection) {
+    let mut map = connections().lock().unwrap_or_else(|p| p.into_inner());
+    if map
+        .get(&connection.machine)
+        .is_some_and(|current| Arc::as_ptr(current) == connection as *const _)
+    {
+        map.remove(&connection.machine);
+    }
+}
+
+/// Whether this connection is the machine's current live link.
+pub fn is_current_connection(connection: &MachineConnection) -> bool {
+    connections()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&connection.machine)
+        .is_some_and(|current| Arc::as_ptr(current) == connection as *const _)
+}
+
+static DRAINING: OnceLock<Mutex<HashMap<String, Vec<Arc<MachineConnection>>>>> = OnceLock::new();
+
+fn draining_connections() -> &'static Mutex<HashMap<String, Vec<Arc<MachineConnection>>>> {
+    DRAINING.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Marks a superseded same-instance link as draining (upstream
+/// driver `draining` set): it keeps receiving until its pending
+/// settles or the drain grace expires, then it is lost.
+pub fn mark_draining(connection: Arc<MachineConnection>) {
+    let mut map = draining_connections()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let entry = map.entry(connection.machine.clone()).or_default();
+    if !entry.iter().any(|current| current.id == connection.id) {
+        entry.push(connection);
+    }
+}
+
+/// Whether this connection is currently draining for its machine.
+pub fn is_draining_connection(connection: &MachineConnection) -> bool {
+    let map = draining_connections()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    map.get(&connection.machine)
+        .is_some_and(|entry| entry.iter().any(|current| current.id == connection.id))
+}
+
+/// Removes and returns every draining connection for a machine
+/// (upstream restarted-instance `lose` of all draining links).
+pub fn take_draining_connections(machine: &str) -> Vec<Arc<MachineConnection>> {
+    draining_connections()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(machine)
+        .unwrap_or_default()
+}
+
+/// Ends a draining link: drops it from the draining set and aborts
+/// its writer (upstream `lose` for a drained link). Idempotent.
+pub fn finish_draining_connection(connection: &MachineConnection) {
+    if let Ok(mut map) = draining_connections().lock() {
+        if let Some(entry) = map.get_mut(&connection.machine) {
+            entry.retain(|current| current.id != connection.id);
+            if entry.is_empty() {
+                map.remove(&connection.machine);
+            }
+        }
+    }
+    connection.abort.abort();
 }
 
 pub fn live_connection(machine: &str) -> Option<Arc<MachineConnection>> {

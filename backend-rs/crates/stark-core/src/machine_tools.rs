@@ -1392,7 +1392,10 @@ pub fn machine_workdir(ctx: &ToolContext, args: &Value) -> Option<(String, Strin
 /// Tool env for machine commands (session env overlay included;
 /// secrets are injected by the worker-side executor, never sent).
 fn machine_tool_env(ctx: &ToolContext) -> std::collections::BTreeMap<String, String> {
-    let mut env = std::collections::BTreeMap::new();
+    // Session env overlay first (mirrors the local shell: overlay
+    // sits under per-spawn env); secrets stay out — the worker-side
+    // executor injects its own.
+    let mut env = (*ctx.session_env).clone();
     env.insert(
         "STARK_WORKSPACE".to_string(),
         ctx.workspace.to_string_lossy().to_string(),
@@ -1752,6 +1755,7 @@ mod tests {
         });
         let abort = task.abort_handle();
         let connection = Arc::new(MachineConnection {
+            id: crate::machine_link::next_connection_id(),
             machine: machine.to_string(),
             hello: json!({
                 "type": "hello", "protocol": 3, "os": "linux", "arch": "x64",
@@ -2001,6 +2005,7 @@ mod tests {
         });
         let abort = task.abort_handle();
         let connection = Arc::new(MachineConnection {
+            id: crate::machine_link::next_connection_id(),
             machine: machine.to_string(),
             hello,
             key_b64: "cmVsYXk".to_string(),
@@ -2403,6 +2408,7 @@ mod tests {
         let (outbox_tx, mut outbox_rx) = mpsc::unbounded_channel::<Value>();
         let abort = tokio::spawn(async {}).abort_handle();
         let connection = Arc::new(MachineConnection {
+            id: crate::machine_link::next_connection_id(),
             machine: machine.to_string(),
             hello: hello.clone(),
             key_b64: "bXV4".to_string(),

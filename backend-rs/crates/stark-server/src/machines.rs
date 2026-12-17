@@ -257,8 +257,12 @@ pub(crate) async fn machine_remove_handler(
             // no longer identifies anything).
             if let Some(connection) = stark_core::machine_link::live_connection(&name) {
                 connection.abort.abort();
-                stark_core::machine_link::unregister_connection(&name, &connection.key_b64);
+                stark_core::machine_link::unregister_connection_for(&connection);
                 stark_core::machine_driver::on_disconnect(&name);
+                for stale in stark_core::machine_link::take_draining_connections(&name) {
+                    stark_core::machine_driver::on_draining_link_ended(&name, stale.id);
+                    stale.abort.abort();
+                }
             }
             stark_core::machine_peer::machine_removed(&name).await;
             StatusCode::NO_CONTENT.into_response()
@@ -1228,8 +1232,56 @@ pub(crate) async fn serve_machine_link_with(
     let hello_links = stark_core::machine_peer::connection_links_from_hello(&hello, &close_links);
     // Resume bookkeeping now; attach/kill/release messages are sent
     // through the outbox AFTER registration below (the connection
-    // must be live for `send_to_worker` to reach it).
-    let resume_messages = stark_core::machine_driver::on_hello(&machine, &hello);
+    // must be live for `send_to_worker` to reach it). The superseded
+    // link's fate follows upstream driver `connect`: a restarted
+    // instance loses it (and every draining link) at once; a
+    // same-instance link with replies in flight drains
+    // make-before-break under GOAWAY Superseded for DRAIN_GRACE.
+    let previous = link::live_connection(&machine);
+    let (resume_messages, disposition) =
+        stark_core::machine_driver::on_hello(&machine, &hello, previous.as_deref());
+    match disposition {
+        stark_core::machine_driver::HelloPreviousDisposition::Restarted => {
+            if let Some(previous) = &previous {
+                previous.abort.abort();
+            }
+            for stale in link::take_draining_connections(&machine) {
+                stale.abort.abort();
+            }
+        }
+        stark_core::machine_driver::HelloPreviousDisposition::Lost => {
+            if let Some(previous) = &previous {
+                // Upstream `lose`: pending on the old link fails now,
+                // not when its carrier eventually ends.
+                stark_core::machine_driver::on_draining_link_ended(&machine, previous.id);
+                previous.abort.abort();
+            }
+        }
+        stark_core::machine_driver::HelloPreviousDisposition::Draining => {
+            if let Some(previous) = &previous {
+                link::mark_draining(previous.clone());
+                if let Some(mux) = &previous.mux {
+                    mux.go_away(
+                        stark_core::machine_mux::reset_code::SUPERSEDED,
+                        Some("link superseded"),
+                    );
+                }
+                let watcher = previous.clone();
+                let watcher_machine = machine.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(stark_core::machine_driver::DRAIN_GRACE).await;
+                    if link::is_draining_connection(&watcher) {
+                        stark_core::machine_driver::on_draining_link_ended(
+                            &watcher_machine,
+                            watcher.id,
+                        );
+                        link::finish_draining_connection(&watcher);
+                    }
+                });
+            }
+        }
+        stark_core::machine_driver::HelloPreviousDisposition::NoPrevious => {}
+    }
     drop(handshake_permit);
     let relayed = describe.as_ref().is_some_and(|describe| {
         let desc = describe();
@@ -1261,6 +1313,7 @@ pub(crate) async fn serve_machine_link_with(
         })
         .abort_handle();
         let connection = Arc::new(link::MachineConnection {
+            id: link::next_connection_id(),
             machine: machine.clone(),
             hello: hello.clone(),
             key_b64: key_b64.clone(),
@@ -1270,29 +1323,62 @@ pub(crate) async fn serve_machine_link_with(
             links: std::sync::Mutex::new(hello_links.clone()),
             describe: describe.clone(),
         });
-        link::register_connection(connection.clone());
+        let _ = link::swap_connection(connection.clone());
         for message in resume_messages {
             let _ = connection.outbox.send(message);
         }
         stark_core::machine_peer::replay_ended_links(&machine, close_links.clone());
         loop {
+            if !link::is_current_connection(&connection)
+                && !link::is_draining_connection(&connection)
+            {
+                break;
+            }
             let Some(value) = session.next_message().await else {
                 break;
             };
             if value.get("type").and_then(Value::as_str) == Some("fs")
                 && value.get("call").is_none()
             {
-                stark_core::machine_driver::handle_worker_message(&machine, &value);
+                stark_core::machine_driver::handle_worker_message_on(
+                    &machine,
+                    &value,
+                    Some(connection.id),
+                );
                 continue;
             }
             if value.get("type").and_then(Value::as_str) == Some("hello") {
                 // A second hello ends the link (upstream workerCodec).
                 break;
             }
-            stark_core::machine_driver::handle_worker_message(&machine, &value);
+            stark_core::machine_driver::handle_worker_message_on(
+                &machine,
+                &value,
+                Some(connection.id),
+            );
+            if link::is_draining_connection(&connection)
+                && stark_core::machine_driver::link_drained(
+                    &machine,
+                    connection.id,
+                    connection
+                        .mux
+                        .as_ref()
+                        .map(|mux| mux.open_channels())
+                        .unwrap_or(0),
+                )
+            {
+                break;
+            }
         }
-        stark_core::machine_driver::on_disconnect(&machine);
-        link::unregister_connection(&machine, &key_b64);
+        if link::is_current_connection(&connection) {
+            stark_core::machine_driver::on_disconnect(&machine);
+            link::unregister_connection_for(&connection);
+        } else {
+            // A superseded link ending changes nothing on the
+            // active link (upstream `lose` is idempotent).
+            stark_core::machine_driver::on_draining_link_ended(&machine, connection.id);
+            link::finish_draining_connection(&connection);
+        }
         return false;
     }
     // Outbound pump: one writer encrypts order-preserved driver
@@ -1328,6 +1414,7 @@ pub(crate) async fn serve_machine_link_with(
     })
     .abort_handle();
     let connection = Arc::new(link::MachineConnection {
+        id: link::next_connection_id(),
         machine: machine.clone(),
         hello: hello.clone(),
         key_b64: key_b64.clone(),
@@ -1337,7 +1424,7 @@ pub(crate) async fn serve_machine_link_with(
         links: std::sync::Mutex::new(hello_links.clone()),
         describe: describe.clone(),
     });
-    link::register_connection(connection.clone());
+    let _ = link::swap_connection(connection.clone());
     for message in resume_messages {
         let _ = connection.outbox.send(message);
     }
@@ -1363,17 +1450,31 @@ pub(crate) async fn serve_machine_link_with(
         };
         if value.get("type").and_then(Value::as_str) == Some("fs") && value.get("call").is_none() {
             // Reply to a home-initiated fs call (driver pending map).
-            stark_core::machine_driver::handle_worker_message(&machine, &value);
+            stark_core::machine_driver::handle_worker_message_on(
+                &machine,
+                &value,
+                Some(connection.id),
+            );
             continue;
         }
         if value.get("type").and_then(Value::as_str) == Some("hello") {
             // A second hello ends the link (upstream workerCodec).
             break;
         }
-        stark_core::machine_driver::handle_worker_message(&machine, &value);
+        stark_core::machine_driver::handle_worker_message_on(&machine, &value, Some(connection.id));
+        if link::is_draining_connection(&connection)
+            && stark_core::machine_driver::link_drained(&machine, connection.id, 0)
+        {
+            break;
+        }
     }
-    stark_core::machine_driver::on_disconnect(&machine);
-    link::unregister_connection(&machine, &key_b64);
+    if link::is_current_connection(&connection) {
+        stark_core::machine_driver::on_disconnect(&machine);
+        link::unregister_connection_for(&connection);
+    } else {
+        stark_core::machine_driver::on_draining_link_ended(&machine, connection.id);
+        link::finish_draining_connection(&connection);
+    }
     false
 }
 

@@ -227,6 +227,7 @@ mod tests {
             }
         });
         let connection = Arc::new(crate::machine_link::MachineConnection {
+            id: crate::machine_link::next_connection_id(),
             machine: "policy-gpu".to_string(),
             hello: json!({
                 "type": "hello", "protocol": 3, "os": "linux", "arch": "x64",

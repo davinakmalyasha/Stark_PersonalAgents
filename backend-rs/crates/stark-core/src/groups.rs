@@ -613,6 +613,8 @@ mod tests {
             config: None,
             on_job_done: None,
             permission_asker: None,
+            message_id: None,
+            tool_call_id: None,
         }
     }
 

@@ -3091,6 +3091,8 @@ Attached files:
         config: Some(effective.clone()),
         on_job_done: Some(job_hook(state.clone(), target)),
         permission_asker: Some(state.permissions.clone()),
+        message_id: None,
+        tool_call_id: None,
     };
 
     let manager = state.runs.clone();
@@ -3573,6 +3575,8 @@ fn spawn_follow_up_run_input(
         config: Some(target.effective.clone()),
         on_job_done: Some(job_hook(state.clone(), target.clone())),
         permission_asker: Some(state.permissions.clone()),
+        message_id: None,
+        tool_call_id: None,
     };
     let manager = state.runs.clone();
     let done_tx = tx.clone();
@@ -12874,6 +12878,8 @@ async fn watch_run_context(state: &ServerState, chat_id: &str) -> stark_core::Ru
         config: None,
         on_job_done: None,
         permission_asker: Some(state.permissions.clone()),
+        message_id: None,
+        tool_call_id: None,
     }
 }
 

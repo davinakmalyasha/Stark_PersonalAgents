@@ -749,9 +749,10 @@ The tool gate delegates to the service when attached (canonical
 runs): deny blocks with the upstream message, reject declines,
 correction returns the feedback as the tool error; `always`
 replies save only the resources the caller supplied (the gate
-supplies path-action resources and `*` for glob/grep; tool-call
-source attribution is not yet stamped by dispatch, so requests
-carry no source). Managed-policy statements and plugin evaluate
+supplies path-action resources and `*` for glob/grep; dispatch
+stamps upstream tool-call `source` attribution
+`{type:"tool", messageID, id}` on permission requests for both
+parallel and sequential tool calls, including `machine_forward`). Managed-policy statements and plugin evaluate
 hooks are not ported; unattended rulesets are accepted per ask
 (no production caller supplies them yet). Canonical runs
 evaluate permissions.json rules with upstream wildcard semantics

@@ -324,6 +324,12 @@ pub struct ToolContext {
     /// `Permission.Service`); `None` keeps the legacy
     /// permissions.json + question-broker gate path.
     pub permission_asker: Option<Arc<dyn permissions::PermissionAsker>>,
+    /// Assistant message id of the current tool call (upstream
+    /// `Tool.Context.messageID`), stamped by dispatch for permission
+    /// request `source` attribution.
+    pub message_id: Option<String>,
+    /// Tool call id of the current call (upstream `Tool.Context.id`).
+    pub tool_call_id: Option<String>,
     /// Optional attached desktop-browser request bridge (upstream
     /// `experimental.browser` RPC command/result path). `None` uses the
     /// process-global bridge installed by the server, else native CLI.
@@ -394,6 +400,8 @@ impl ToolContext {
             background_hook: None,
             codemode_agents_hook: None,
             permission_asker: None,
+            message_id: None,
+            tool_call_id: None,
             browser_desktop: None,
             cancel: CancellationToken::new(),
             synthetic_sink: Arc::new(Mutex::new(Vec::new())),
@@ -417,6 +425,18 @@ impl ToolContext {
         bridge: Option<Arc<dyn browser::BrowserDesktopBridge>>,
     ) -> Self {
         self.browser_desktop = bridge;
+        self
+    }
+
+    /// Stamps the current tool call's assistant message and call id
+    /// (upstream `Permission.invocation` source attribution).
+    pub fn with_call_source(
+        mut self,
+        message_id: impl Into<String>,
+        tool_call_id: impl Into<String>,
+    ) -> Self {
+        self.message_id = Some(message_id.into());
+        self.tool_call_id = Some(tool_call_id.into());
         self
     }
 

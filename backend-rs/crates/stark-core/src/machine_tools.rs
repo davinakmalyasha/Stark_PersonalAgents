@@ -1022,7 +1022,14 @@ async fn assert_machine_forward_permission(
             resources: vec![resource.to_string()],
             save: Some(vec![resource.to_string()]),
             metadata: None,
-            source: None,
+            source: match (&ctx.message_id, &ctx.tool_call_id) {
+                (Some(message_id), Some(tool_call_id)) => Some(json!({
+                    "type": "tool",
+                    "messageID": message_id,
+                    "id": tool_call_id,
+                })),
+                _ => None,
+            },
             unattended: None,
         };
         if stark_policy::auto_approve(ctx.store.harness_root()) {
@@ -1694,6 +1701,8 @@ mod tests {
             config: None,
             on_job_done: None,
             permission_asker: None,
+            message_id: None,
+            tool_call_id: None,
         }
     }
 

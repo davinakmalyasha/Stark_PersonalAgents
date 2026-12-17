@@ -372,6 +372,11 @@ pub struct RunContext {
     /// Canonical permission service asker; `None` in tests keeps the
     /// legacy permissions.json + question-broker gate path.
     pub permission_asker: Option<Arc<dyn stark_tools::PermissionAsker>>,
+    /// Assistant message id of the current tool call (upstream
+    /// `Tool.Context.messageID`), stamped for permission `source`.
+    pub message_id: Option<String>,
+    /// Tool call id of the current call (upstream `Tool.Context.id`).
+    pub tool_call_id: Option<String>,
 }
 
 /// Maps a provider finish_reason onto upstream's FinishReason
@@ -1298,6 +1303,8 @@ impl CodemodeAgentsContext {
             config: self.config.clone(),
             on_job_done: self.on_job_done.clone(),
             permission_asker: self.permission_asker.clone(),
+            message_id: None,
+            tool_call_id: None,
         }
     }
 
@@ -1958,7 +1965,7 @@ async fn collect_compaction_lists(ctx: &RunContext) -> (Vec<Value>, Vec<Value>) 
 }
 
 async fn run_agent_inner(
-    ctx: RunContext,
+    mut ctx: RunContext,
     prompt: String,
     timing: &mut turn_timing::TurnTiming,
 ) -> Result<(), RunError> {
@@ -4025,13 +4032,18 @@ async fn run_agent_inner(
                         .as_ref()
                         .expect("parallel batch requires valid arguments")
                         .clone();
-                    work.push((index, name, args));
+                    let call_tools = tools
+                        .clone()
+                        .with_call_source(step_message_id.clone(), call.id.clone());
+                    work.push((index, name, args, call_tools));
                 }
-                let tools_ctx = tools.clone();
                 group_futures.push(async move {
                     let mut out = Vec::new();
-                    for (index, name, args) in work {
-                        out.push((index, stark_tools::dispatch(&name, &args, &tools_ctx).await));
+                    for (index, name, args, call_tools) in work {
+                        out.push((
+                            index,
+                            stark_tools::dispatch(&name, &args, &call_tools).await,
+                        ));
                     }
                     out
                 });
@@ -4044,6 +4056,13 @@ async fn run_agent_inner(
         }
 
         for (call_index, call) in tool_calls.into_iter().enumerate() {
+            // Stamp upstream Tool.Context messageID/id for permission
+            // `source` attribution on every gated call in this step.
+            ctx.message_id = Some(step_message_id.clone());
+            ctx.tool_call_id = Some(call.id.clone());
+            tools = tools
+                .clone()
+                .with_call_source(step_message_id.clone(), call.id.clone());
             if ctx.cancel.is_cancelled() {
                 timing.end_phase(turn_timing::Phase::ToolBlocking);
                 ctx.canonical_step_failed(
@@ -6568,6 +6587,8 @@ pub(crate) fn child_context_with_access(
         config,
         on_job_done: None,
         permission_asker: ctx.permission_asker.clone(),
+        message_id: None,
+        tool_call_id: None,
     };
     (child, latest)
 }
@@ -7151,6 +7172,175 @@ return await tools.read({ file_path: "a.txt" })"#;
             .unwrap()
     }
 
+    struct SourceRecordingAsker {
+        sources: Arc<Mutex<Vec<Option<Value>>>>,
+    }
+
+    impl stark_tools::PermissionAsker for SourceRecordingAsker {
+        fn assert_permission<'a>(
+            &'a self,
+            input: stark_tools::PermissionAskInput,
+            _cancel: tokio_util::sync::CancellationToken,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<(), stark_tools::PermissionAskError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            self.sources.lock().unwrap().push(input.source);
+            Box::pin(async { Ok(()) })
+        }
+
+        fn assert_not_denied<'a>(
+            &'a self,
+            input: stark_tools::PermissionAskInput,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<(), stark_tools::PermissionAskError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            self.sources.lock().unwrap().push(input.source);
+            Box::pin(async { Ok(()) })
+        }
+
+        fn is_action_denied<'a>(
+            &'a self,
+            _session_id: &'a str,
+            _agent: Option<String>,
+            _action: &'a str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<bool, stark_tools::PermissionAskError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async { Ok(false) })
+        }
+    }
+
+    async fn mock_parallel_tool_calls_provider(
+        axum::extract::State(counter): axum::extract::State<Arc<AtomicUsize>>,
+        Json(_body): Json<Value>,
+    ) -> Response {
+        let turn = counter.fetch_add(1, Ordering::SeqCst);
+        let payload = if turn == 0 {
+            vec![
+                json!({"choices":[{"delta":{"tool_calls":[
+                    {"index":0,"id":"call_a","function":{"name":"read","arguments":"{\"file_path\":\"a.txt\"}"}},
+                    {"index":1,"id":"call_b","function":{"name":"read","arguments":"{\"file_path\":\"b.txt\"}"}}
+                ]},"finish_reason":null}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+            ]
+        } else {
+            vec![
+                json!({"choices":[{"delta":{"content":"Done"}}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+            ]
+        };
+        let mut body = String::new();
+        for item in payload {
+            body.push_str(&format!(
+                "data: {item}
+
+"
+            ));
+        }
+        body.push_str(
+            "data: [DONE]
+
+",
+        );
+        Response::builder()
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .body(Body::from(body))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn dispatch_stamps_tool_call_source_on_parallel_and_sequential_calls() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let counter = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route("/chat/completions", post(mock_parallel_tool_calls_provider))
+            .with_state(counter.clone());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChatStore::open(dir.path()).await.unwrap();
+        let provider = Provider::new(ProviderConfig {
+            mode: "deepseek".to_string(),
+            base_url: format!("http://{address}"),
+            api_key: "test".to_string(),
+            model: "mock".to_string(),
+        })
+        .unwrap();
+        let sources = Arc::new(Mutex::new(Vec::new()));
+        let asker = Arc::new(SourceRecordingAsker {
+            sources: sources.clone(),
+        });
+        let (tx, _rx) = broadcast::channel(256);
+        let ctx = RunContext {
+            group: None,
+            chat_id: "source-chat".to_string(),
+            workspace_id: "ws-harness".to_string(),
+            workspace: dir.path().to_path_buf(),
+            role: Some("General".to_string()),
+            scope: "general".to_string(),
+            depth: 0,
+            file_access: crate::FileAccess::Write,
+            model: "mock".to_string(),
+            temperature: 0.0,
+            images: Vec::new(),
+            provider,
+            store: store.clone(),
+            questions: Arc::new(QuestionBroker::new()),
+            tx,
+            latest: Arc::new(Mutex::new(None)),
+            steering: Arc::new(Mutex::new(VecDeque::new())),
+            follow_up: Arc::new(Mutex::new(VecDeque::new())),
+            checkpoint: None,
+            cancel: CancellationToken::new(),
+            config: None,
+            on_job_done: None,
+            permission_asker: Some(asker),
+            message_id: None,
+            tool_call_id: None,
+        };
+        run_agent(ctx, "read two files".to_string()).await.unwrap();
+        let seen = sources.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        let message_ids: std::collections::HashSet<String> = seen
+            .iter()
+            .map(|source| {
+                let source = source.as_ref().expect("source present");
+                assert_eq!(source["type"], "tool");
+                assert!(
+                    source["messageID"]
+                        .as_str()
+                        .is_some_and(|id| id.starts_with("msg_")),
+                    "{source}"
+                );
+                source["messageID"].as_str().unwrap().to_string()
+            })
+            .collect();
+        assert_eq!(message_ids.len(), 1);
+        let call_ids: std::collections::HashSet<String> = seen
+            .iter()
+            .map(|source| source.as_ref().unwrap()["id"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            call_ids,
+            std::collections::HashSet::from(["call_a".to_string(), "call_b".to_string()])
+        );
+    }
+
     #[tokio::test]
     async fn repeated_failing_call_gets_repair_escalation() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -7197,6 +7387,8 @@ return await tools.read({ file_path: "a.txt" })"#;
             config: None,
             on_job_done: None,
             permission_asker: None,
+            message_id: None,
+            tool_call_id: None,
         };
         run_agent(ctx, "read the missing file".to_string())
             .await
@@ -7271,6 +7463,8 @@ return await tools.read({ file_path: "a.txt" })"#;
             config: None,
             on_job_done: None,
             permission_asker: None,
+            message_id: None,
+            tool_call_id: None,
         };
         run_agent(ctx, "write a big file".to_string())
             .await
@@ -7328,6 +7522,8 @@ return await tools.read({ file_path: "a.txt" })"#;
             config: None,
             on_job_done: None,
             permission_asker: None,
+            message_id: None,
+            tool_call_id: None,
         };
         run_agent(ctx, "build the page".to_string()).await.unwrap();
 
@@ -7388,6 +7584,8 @@ return await tools.read({ file_path: "a.txt" })"#;
             config: None,
             on_job_done: None,
             permission_asker: None,
+            message_id: None,
+            tool_call_id: None,
         };
         run_agent(ctx, "say hello".to_string()).await.unwrap();
 
@@ -7551,6 +7749,8 @@ return await tools.read({ file_path: "a.txt" })"#;
             config: None,
             on_job_done: None,
             permission_asker: None,
+            message_id: None,
+            tool_call_id: None,
         };
         run_agent(ctx, "plan it".to_string()).await.unwrap();
 
@@ -7691,6 +7891,8 @@ return await tools.read({ file_path: "a.txt" })"#;
             config: None,
             on_job_done: None,
             permission_asker: None,
+            message_id: None,
+            tool_call_id: None,
         };
         run_agent(ctx, "look at this".to_string()).await.unwrap();
 
@@ -7799,6 +8001,8 @@ return await tools.read({ file_path: "a.txt" })"#;
             config: None,
             on_job_done: None,
             permission_asker: None,
+            message_id: None,
+            tool_call_id: None,
         };
         // No compaction override yet: session model at the legacy provider.
         let base = compaction_model_for(&ctx);
@@ -7897,6 +8101,8 @@ return await tools.read({ file_path: "a.txt" })"#;
             config: None,
             on_job_done: None,
             permission_asker: None,
+            message_id: None,
+            tool_call_id: None,
         };
         run_agent(ctx, "say done".to_string()).await.unwrap();
 
@@ -7985,6 +8191,8 @@ return await tools.read({ file_path: "a.txt" })"#;
             config: None,
             on_job_done: None,
             permission_asker: None,
+            message_id: None,
+            tool_call_id: None,
         };
         let result = run_agent(ctx, "say done".to_string()).await;
         assert!(result.is_err(), "{result:?}");
@@ -8116,6 +8324,8 @@ return await tools.read({ file_path: "a.txt" })"#;
             config: None,
             on_job_done: None,
             permission_asker: None,
+            message_id: None,
+            tool_call_id: None,
         };
         run_agent(ctx, "say done".to_string()).await.unwrap();
 
@@ -8250,6 +8460,8 @@ return await tools.read({ file_path: "a.txt" })"#;
             config: None,
             on_job_done: None,
             permission_asker: None,
+            message_id: None,
+            tool_call_id: None,
         };
         run_agent(ctx, "say done".to_string()).await.unwrap();
 
@@ -8353,6 +8565,8 @@ return await tools.read({ file_path: "a.txt" })"#;
             config: None,
             on_job_done: None,
             permission_asker: None,
+            message_id: None,
+            tool_call_id: None,
         };
         run_agent(ctx, "say done".to_string()).await.unwrap();
 
@@ -8438,6 +8652,8 @@ return await tools.read({ file_path: "a.txt" })"#;
             config: None,
             on_job_done: None,
             permission_asker: None,
+            message_id: None,
+            tool_call_id: None,
         };
         let writer = stark_store::rollout::RolloutWriter::open(
             store.harness_root(),
@@ -8581,6 +8797,8 @@ return await tools.read({ file_path: "a.txt" })"#;
             config: None,
             on_job_done: None,
             permission_asker: None,
+            message_id: None,
+            tool_call_id: None,
         };
         run_agent(ctx, "say done".to_string()).await.unwrap();
 
@@ -8684,6 +8902,8 @@ return await tools.read({ file_path: "a.txt" })"#;
             config: None,
             on_job_done: None,
             permission_asker: None,
+            message_id: None,
+            tool_call_id: None,
         };
         run_agent(ctx, "read both".to_string()).await.unwrap();
 
@@ -8804,6 +9024,8 @@ return await tools.read({ file_path: "a.txt" })"#;
             config: None,
             on_job_done: None,
             permission_asker: None,
+            message_id: None,
+            tool_call_id: None,
         };
         run_agent(ctx, "write files".to_string()).await.unwrap();
 
@@ -8874,6 +9096,8 @@ return await tools.read({ file_path: "a.txt" })"#;
             config: Some(full_codemode_agent()),
             on_job_done: None,
             permission_asker: None,
+            message_id: None,
+            tool_call_id: None,
         };
         run_agent(ctx, "run it".to_string()).await.unwrap();
 
@@ -8976,6 +9200,8 @@ return await tools.read({ file_path: "a.txt" })"#;
                 config: Some(Arc::new(effective)),
                 on_job_done: None,
                 permission_asker: None,
+                message_id: None,
+                tool_call_id: None,
             }
         };
         run_agent(context(&["execute", "read"]), "first".to_string())
@@ -9093,6 +9319,8 @@ return await tools.read({ file_path: "a.txt" })"#;
             config: Some(full_codemode_agent()),
             on_job_done: None,
             permission_asker: None,
+            message_id: None,
+            tool_call_id: None,
         };
         run_agent(ctx, "rename hello to bye".to_string())
             .await
@@ -9151,6 +9379,8 @@ return await tools.read({ file_path: "a.txt" })"#;
             config: None,
             on_job_done: None,
             permission_asker: None,
+            message_id: None,
+            tool_call_id: None,
         };
 
         run_agent(ctx, "make a plan".to_string()).await.unwrap();
@@ -9215,6 +9445,8 @@ return await tools.read({ file_path: "a.txt" })"#;
             config: None,
             on_job_done: None,
             permission_asker: None,
+            message_id: None,
+            tool_call_id: None,
         };
         run_agent(ctx, "delegate".to_string()).await.unwrap();
         let chats = store.list_chats("ws-harness").await;
@@ -9326,6 +9558,8 @@ return await tools.read({ file_path: "a.txt" })"#;
                 config: None,
                 on_job_done: None,
                 permission_asker: None,
+                message_id: None,
+                tool_call_id: None,
             }
         };
 
@@ -9429,6 +9663,8 @@ return await tools.read({ file_path: "a.txt" })"#;
             config: None,
             on_job_done: None,
             permission_asker: None,
+            message_id: None,
+            tool_call_id: None,
         };
 
         run_agent(ctx, "read a.txt".to_string()).await.unwrap();
@@ -9517,6 +9753,8 @@ return await tools.read({ file_path: "a.txt" })"#;
             config: None,
             on_job_done: None,
             permission_asker: None,
+            message_id: None,
+            tool_call_id: None,
         };
 
         run_agent(ctx, "hi".to_string()).await.unwrap();
@@ -9574,6 +9812,8 @@ return await tools.read({ file_path: "a.txt" })"#;
             config: None,
             on_job_done: None,
             permission_asker: None,
+            message_id: None,
+            tool_call_id: None,
         };
 
         run_agent(ctx, "hi".to_string()).await.unwrap();
@@ -9664,6 +9904,8 @@ return await tools.read({ file_path: "a.txt" })"#;
             config: None,
             on_job_done: None,
             permission_asker: None,
+            message_id: None,
+            tool_call_id: None,
         };
         run_agent(ctx, "say hi".to_string()).await.unwrap();
 
@@ -9852,6 +10094,8 @@ return await tools.read({ file_path: "a.txt" })"#;
             config: None,
             on_job_done: None,
             permission_asker: None,
+            message_id: None,
+            tool_call_id: None,
         };
 
         run_agent(ctx, "hi".to_string()).await.unwrap();
@@ -9938,6 +10182,8 @@ return await tools.read({ file_path: "a.txt" })"#;
             config: None,
             on_job_done: None,
             permission_asker: None,
+            message_id: None,
+            tool_call_id: None,
         };
 
         run_agent(ctx, "hi".to_string()).await.unwrap();
@@ -9994,6 +10240,8 @@ return await tools.read({ file_path: "a.txt" })"#;
             config: None,
             on_job_done: None,
             permission_asker: None,
+            message_id: None,
+            tool_call_id: None,
         };
 
         run_agent(ctx, "hi".to_string()).await.unwrap();
@@ -10147,6 +10395,8 @@ return await tools.read({ file_path: "a.txt" })"#;
             config: None,
             on_job_done: None,
             permission_asker: None,
+            message_id: None,
+            tool_call_id: None,
         };
 
         run_agent(ctx, "hi".to_string()).await.unwrap();
@@ -10218,6 +10468,8 @@ return await tools.read({ file_path: "a.txt" })"#;
             config: Some(Arc::new(effective)),
             on_job_done: None,
             permission_asker: None,
+            message_id: None,
+            tool_call_id: None,
         };
 
         run_agent(ctx, "hi".to_string()).await.unwrap();
@@ -10295,6 +10547,8 @@ return await tools.read({ file_path: "a.txt" })"#;
             config: None,
             on_job_done: None,
             permission_asker: None,
+            message_id: None,
+            tool_call_id: None,
         };
 
         run_agent(ctx, "hi".to_string()).await.unwrap();
@@ -10358,6 +10612,8 @@ return await tools.read({ file_path: "a.txt" })"#;
             config: None,
             on_job_done: None,
             permission_asker: None,
+            message_id: None,
+            tool_call_id: None,
         };
         let approved = ToolOutcome::ok(
             "[USER ANSWERS]\n- plan-review: Approve plan\n[PLAN APPROVED] Stop here.",

@@ -147,7 +147,14 @@ pub async fn gate(
                 _ => None,
             },
             metadata: None,
-            source: None,
+            source: match (&ctx.message_id, &ctx.tool_call_id) {
+                (Some(message_id), Some(tool_call_id)) => Some(json!({
+                    "type": "tool",
+                    "messageID": message_id,
+                    "id": tool_call_id,
+                })),
+                _ => None,
+            },
             unattended: None,
         };
         if stark_policy::auto_approve(&ctx.harness_root) {
@@ -240,5 +247,83 @@ async fn ask_user(ctx: &ToolContext, action: &str, label: &str) -> AskOutcome {
         Some("Allow once") => AskOutcome::Once,
         Some("Allow for session") => AskOutcome::Session,
         _ => AskOutcome::Deny,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    struct RecordingAsker {
+        sources: Arc<std::sync::Mutex<Vec<Option<Value>>>>,
+    }
+
+    impl PermissionAsker for RecordingAsker {
+        fn assert_permission<'a>(
+            &'a self,
+            input: PermissionAskInput,
+            _cancel: tokio_util::sync::CancellationToken,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), PermissionAskError>> + Send + 'a>,
+        > {
+            self.sources.lock().unwrap().push(input.source);
+            Box::pin(async { Ok(()) })
+        }
+
+        fn assert_not_denied<'a>(
+            &'a self,
+            input: PermissionAskInput,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), PermissionAskError>> + Send + 'a>,
+        > {
+            self.sources.lock().unwrap().push(input.source);
+            Box::pin(async { Ok(()) })
+        }
+
+        fn is_action_denied<'a>(
+            &'a self,
+            _session_id: &'a str,
+            _agent: Option<String>,
+            _action: &'a str,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<bool, PermissionAskError>> + Send + 'a>,
+        > {
+            Box::pin(async { Ok(false) })
+        }
+    }
+
+    #[tokio::test]
+    async fn permission_gate_stamps_tool_call_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let sources = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let asker = Arc::new(RecordingAsker {
+            sources: sources.clone(),
+        });
+        let ctx = crate::ToolContext::new(
+            dir.path(),
+            "chat-source",
+            Arc::new(crate::QuestionBroker::new()),
+        )
+        .with_harness_root(dir.path())
+        .with_permission_asker(Some(asker))
+        .with_call_source("msg_assistant_1", "call_tool_1");
+        let blocked = gate(
+            &ctx,
+            "read",
+            &["/tmp/outside.txt".to_string()],
+            "read /tmp/outside.txt",
+        )
+        .await;
+        assert!(blocked.is_none());
+        let seen = sources.lock().unwrap();
+        assert_eq!(
+            seen.as_slice(),
+            &[Some(json!({
+                "type": "tool",
+                "messageID": "msg_assistant_1",
+                "id": "call_tool_1",
+            }))]
+        );
     }
 }

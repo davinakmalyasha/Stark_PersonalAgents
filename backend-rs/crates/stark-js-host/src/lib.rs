@@ -33,8 +33,10 @@
 //!   properties, and decorators fail the load with a clear
 //!   unsupported-syntax error (upstream Bun transpiles fully).
 //! - Tool `input` schemas are accepted as plain JSON Schema objects
-//!   (`input` or `parameters`); Effect Schema values degrade to an
-//!   open object schema.
+//!   (`input` or `parameters`); Effect Schema values (inputs and
+//!   outputs) are converted to JSON Schema for tool metadata, and
+//!   raw/unconvertible Schema values fall back to an open object
+//!   schema.
 //! - JS has no Node/Bun APIs: `node:*` and unknown bare imports fail
 //!   module resolution. `@opencode/plugin*` imports resolve to a
 //!   `Plugin.define` identity shim; `effect` imports resolve to the
@@ -627,12 +629,18 @@ globalThis.__starkMakeContext = (options, location) => {
       ? normalizeName(tool.name)
       : String(ns).replaceAll(".", "_") + "_" + normalizeName(tool.name);
   };
+  const jsonSchemaOf = (value) => {
+    if (value && value._tag === "Schema" && typeof globalThis.__starkSchemaToJsonSchema === "function") {
+      return globalThis.__starkSchemaToJsonSchema(value);
+    }
+    return value;
+  };
   const metaOf = (tool, id) => JSON.stringify({
     id,
     name: tool.name,
     description: typeof tool.description === "string" ? tool.description : "",
-    parameters: tool.parameters !== undefined ? tool.parameters : (tool.input !== undefined ? tool.input : { type: "object" }),
-    output: tool.output !== undefined ? tool.output : null,
+    parameters: jsonSchemaOf(tool.parameters !== undefined ? tool.parameters : (tool.input !== undefined ? tool.input : { type: "object" })),
+    output: tool.output !== undefined ? jsonSchemaOf(tool.output) : null,
     options: tool.options !== undefined ? tool.options : null,
   });
   const builtins = () => { try { return JSON.parse(host.builtinTools()); } catch { return []; } };
@@ -973,6 +981,13 @@ impl PluginInstance {
 // ---------------------------------------------------------------------------
 
 fn parameters_or_open(value: &Value) -> Value {
+    // Effect Schema values are converted to JSON Schema in JS before
+    // stringify; if a raw Schema object still reaches us (`_tag:
+    // "Schema"`), fail safe to the open object shape rather than
+    // exposing its internal fields.
+    if value.get("_tag").and_then(Value::as_str) == Some("Schema") {
+        return json!({"type": "object"});
+    }
     let looks_like_schema = value.get("type").is_some()
         || value.get("properties").is_some()
         || value.get("required").is_some()
@@ -984,8 +999,8 @@ fn parameters_or_open(value: &Value) -> Value {
         || value.get("oneOf").is_some()
         || value.get("allOf").is_some();
     if looks_like_schema {
-        // Effect Schema objects stringified by JSON.stringify here are
-        // usually `{}`; a real JSON Schema keeps its shape.
+        // Empty schemas (e.g. converted `Schema.Unknown`) accept
+        // anything; expose the conventional open object shape.
         if value.as_object().is_some_and(|object| object.is_empty()) {
             json!({"type": "object"})
         } else {
@@ -1575,7 +1590,7 @@ fn install_host<'js>(
                             .to_string(),
                         parameters: parsed
                             .get("parameters")
-                            .cloned()
+                            .map(parameters_or_open)
                             .unwrap_or_else(|| json!({"type": "object"})),
                         codemode: options.and_then(|value| value.get("codemode"))
                             != Some(&Value::Bool(false)),
@@ -2543,5 +2558,257 @@ export default {
             .err()
             .expect("err");
         assert!(error.contains("boom"), "{error}");
+    }
+
+    fn dynamic_tool_parameters(name: &str) -> Option<Value> {
+        stark_tools::dynamic_tool_specs(None)
+            .into_iter()
+            .find(|spec| spec["function"]["name"].as_str() == Some(name))
+            .and_then(|spec| spec.pointer("/function/parameters").cloned())
+    }
+
+    #[test]
+    fn parameters_or_open_falls_back_on_raw_effect_schema() {
+        assert_eq!(
+            parameters_or_open(&json!({"_tag": "Schema", "_kind": "struct", "_config": {}})),
+            json!({"type": "object"})
+        );
+        assert_eq!(
+            parameters_or_open(&json!({"_tag": "Schema", "type": "string"})),
+            json!({"type": "object"})
+        );
+        assert_eq!(parameters_or_open(&json!({})), json!({"type": "object"}));
+        assert_eq!(
+            parameters_or_open(&json!({"type": "object", "properties": {}})),
+            json!({"type": "object", "properties": {}})
+        );
+    }
+
+    #[tokio::test]
+    async fn effect_schema_tool_input_converts_to_json_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("p.js");
+        std::fs::write(
+            &entry,
+            r#"import { Effect, Schema } from "effect";
+export default {
+  id: "acme.schema-json",
+  effect: (ctx) => Effect.gen(function* () {
+    yield* ctx.tool.transform((editor) => editor.add({
+      name: "schema_json_struct",
+      description: "Schema struct tool",
+      input: Schema.Struct({
+        v: Schema.Number,
+        label: Schema.optional(Schema.String).annotate({ description: "L" }),
+        tags: Schema.Array(Schema.String),
+      }),
+      output: Schema.Struct({
+        ok: Schema.Boolean,
+        note: Schema.optional(Schema.String).annotate({ description: "N" }),
+      }),
+      execute: () => Effect.succeed({ content: "ok" }),
+    }));
+  }),
+};
+"#,
+        )
+        .unwrap();
+        let loaded = load_local(&target_for(dir.path(), entry)).expect("load schema plugin");
+        let output = loaded
+            .defs
+            .iter()
+            .find(|def| def.name == "schema_json_struct")
+            .and_then(|def| def.output_schema.clone())
+            .expect("schema_json_struct output schema missing");
+        assert_eq!(output["type"], json!("object"), "{output}");
+        assert_eq!(
+            output["properties"]["ok"]["type"],
+            json!("boolean"),
+            "{output}"
+        );
+        assert_eq!(
+            output["properties"]["note"]["description"],
+            json!("N"),
+            "{output}"
+        );
+        assert_eq!(output["required"], json!(["ok"]), "{output}");
+        activate(&loaded);
+        let parameters = dynamic_tool_parameters("schema_json_struct");
+        stark_tools::unregister_plugin_tools("acme.schema-json");
+        let parameters = parameters.expect("schema_json_struct dynamic spec missing");
+        assert_eq!(parameters["type"], json!("object"), "{parameters}");
+        assert_eq!(
+            parameters["properties"]["v"]["type"],
+            json!("number"),
+            "{parameters}"
+        );
+        assert_eq!(
+            parameters["properties"]["label"]["type"],
+            json!("string"),
+            "{parameters}"
+        );
+        assert_eq!(
+            parameters["properties"]["label"]["description"],
+            json!("L"),
+            "{parameters}"
+        );
+        assert_eq!(
+            parameters["properties"]["tags"]["type"],
+            json!("array"),
+            "{parameters}"
+        );
+        assert_eq!(
+            parameters["properties"]["tags"]["items"]["type"],
+            json!("string"),
+            "{parameters}"
+        );
+        assert_eq!(parameters["required"], json!(["v", "tags"]), "{parameters}");
+        assert_eq!(
+            parameters["additionalProperties"],
+            json!(false),
+            "{parameters}"
+        );
+    }
+
+    #[tokio::test]
+    async fn effect_schema_filters_and_records_convert_to_json_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("p.js");
+        std::fs::write(
+            &entry,
+            r#"import { Effect, Schema } from "effect";
+export default {
+  id: "acme.schema-json-filters",
+  effect: (ctx) => Effect.gen(function* () {
+    yield* ctx.tool.transform((editor) => editor.add({
+      name: "schema_json_filters",
+      description: "Schema filters tool",
+      input: Schema.Struct({
+        kind: Schema.Literals(["alpha", "beta"]),
+        slug: Schema.String.check(Schema.isMinLength(2), Schema.isPattern(/^[a-z]+$/)),
+        count: Schema.Number.check(Schema.isBetween({ minimum: 1, maximum: 10 })),
+        labels: Schema.Array(Schema.String).check(Schema.isNonEmpty()),
+        attrs: Schema.Record(Schema.String, Schema.Int),
+      }).annotate({ description: "Filtered input", identifier: "FilteredTool" }),
+      execute: () => Effect.succeed({ content: "ok" }),
+    }));
+  }),
+};
+"#,
+        )
+        .unwrap();
+        let loaded = load_local(&target_for(dir.path(), entry)).expect("load filter schema plugin");
+        activate(&loaded);
+        let parameters = dynamic_tool_parameters("schema_json_filters");
+        stark_tools::unregister_plugin_tools("acme.schema-json-filters");
+        let parameters = parameters.expect("schema_json_filters dynamic spec missing");
+        assert_eq!(parameters["type"], json!("object"), "{parameters}");
+        assert_eq!(
+            parameters["description"],
+            json!("Filtered input"),
+            "{parameters}"
+        );
+        assert_eq!(parameters["title"], json!("FilteredTool"), "{parameters}");
+        assert_eq!(
+            parameters["properties"]["kind"]["enum"],
+            json!(["alpha", "beta"]),
+            "{parameters}"
+        );
+        assert_eq!(
+            parameters["properties"]["slug"]["type"],
+            json!("string"),
+            "{parameters}"
+        );
+        assert_eq!(
+            parameters["properties"]["slug"]["minLength"],
+            json!(2),
+            "{parameters}"
+        );
+        assert_eq!(
+            parameters["properties"]["slug"]["pattern"],
+            json!("^[a-z]+$"),
+            "{parameters}"
+        );
+        assert_eq!(
+            parameters["properties"]["count"]["minimum"],
+            json!(1),
+            "{parameters}"
+        );
+        assert_eq!(
+            parameters["properties"]["count"]["maximum"],
+            json!(10),
+            "{parameters}"
+        );
+        assert_eq!(
+            parameters["properties"]["labels"]["items"]["type"],
+            json!("string"),
+            "{parameters}"
+        );
+        assert_eq!(
+            parameters["properties"]["labels"]["minItems"],
+            json!(1),
+            "{parameters}"
+        );
+        assert_eq!(
+            parameters["properties"]["attrs"]["type"],
+            json!("object"),
+            "{parameters}"
+        );
+        assert_eq!(
+            parameters["properties"]["attrs"]["additionalProperties"]["type"],
+            json!("integer"),
+            "{parameters}"
+        );
+        assert_eq!(
+            parameters["required"],
+            json!(["kind", "slug", "count", "labels", "attrs"]),
+            "{parameters}"
+        );
+    }
+
+    #[tokio::test]
+    async fn override_effect_schema_parameters_convert_to_json_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("p.js");
+        std::fs::write(
+            &entry,
+            r#"import { Effect, Schema } from "effect";
+export default {
+  id: "acme.schema-json-override",
+  effect: (ctx) => Effect.gen(function* () {
+    yield* ctx.tool.transform((editor) => editor.update("opencode.session.rename", (draft) => {
+      draft.input = Schema.Struct({
+        title: Schema.String,
+        force: Schema.optional(Schema.Boolean),
+      });
+    }));
+  }),
+};
+"#,
+        )
+        .unwrap();
+        let loaded =
+            load_local(&target_for(dir.path(), entry)).expect("load override schema plugin");
+        activate(&loaded);
+        let specs = stark_tools::override_specs(None, false);
+        let parameters = specs
+            .iter()
+            .find(|spec| spec["function"]["name"].as_str() == Some("opencode.session.rename"))
+            .and_then(|spec| spec.pointer("/function/parameters"))
+            .cloned();
+        stark_tools::unregister_plugin_tools("acme.schema-json-override");
+        let parameters = parameters.unwrap_or_else(|| panic!("override spec missing: {specs:?}"));
+        assert_eq!(parameters["type"], json!("object"), "{parameters}");
+        assert_eq!(
+            parameters["properties"]["title"]["type"],
+            json!("string"),
+            "{parameters}"
+        );
+        assert_eq!(
+            parameters["properties"]["force"]["type"],
+            json!("boolean"),
+            "{parameters}"
+        );
+        assert_eq!(parameters["required"], json!(["title"]), "{parameters}");
     }
 }

@@ -3202,8 +3202,20 @@ const RefArray = {};
 // ---------------------------------------------------------------------------
 // Schema (pragmatic builder used by plugin definitions)
 
-function makeFilter(fn) {
-  return { _tag: "Filter", _filter: typeof fn === "function" ? fn : () => true };
+function cleanFilterMeta(meta) {
+  if (!meta || typeof meta !== "object") return null;
+  const out = {};
+  for (const [key, value] of Object.entries(meta)) {
+    if (value !== undefined && typeof value !== "function") out[key] = value;
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+function makeFilter(fn, meta) {
+  const filter = { _tag: "Filter", _filter: typeof fn === "function" ? fn : () => true };
+  const cleaned = cleanFilterMeta(meta);
+  if (cleaned) filter._meta = cleaned;
+  return filter;
 }
 
 function normalizeFilter(filter) {
@@ -3553,10 +3565,179 @@ function encodeSchema(schema, value) {
   }
 }
 
+function schemaFieldIsOptional(field) {
+  if (!field || typeof field !== "object" || field._tag !== "Schema" || field._kind !== "field") {
+    return false;
+  }
+  const config = field._config || {};
+  return !!config.optional || config.required === false || config.defaultValue !== undefined;
+}
+
+function applySchemaFilterMetaToJson(out, filter, kind) {
+  if (!filter || typeof filter !== "object") return out;
+  const meta = filter._meta;
+  if (!meta || typeof meta !== "object") return out;
+  const outType = typeof out.type === "string" ? out.type : undefined;
+  const arrayLike = outType === "array" || kind === "array" || kind === "tuple";
+  const stringLike = outType === "string" || (outType === undefined && !arrayLike);
+  const numericContext = outType === "number" || outType === "integer" || outType === undefined;
+  if (meta.nonEmpty === true) {
+    if (arrayLike) {
+      if (!(typeof out.minItems === "number" && out.minItems >= 1)) out.minItems = 1;
+    } else if (stringLike) {
+      if (!(typeof out.minLength === "number" && out.minLength >= 1)) out.minLength = 1;
+    }
+  }
+  if (typeof meta.minLength === "number" && Number.isFinite(meta.minLength)) {
+    if (arrayLike) out.minItems = meta.minLength;
+    else out.minLength = meta.minLength;
+  }
+  if (typeof meta.maxLength === "number" && Number.isFinite(meta.maxLength)) {
+    if (arrayLike) out.maxItems = meta.maxLength;
+    else out.maxLength = meta.maxLength;
+  }
+  if (typeof meta.minItems === "number" && Number.isFinite(meta.minItems)) out.minItems = meta.minItems;
+  if (typeof meta.maxItems === "number" && Number.isFinite(meta.maxItems)) out.maxItems = meta.maxItems;
+  if (typeof meta.pattern === "string" && (outType === "string" || outType === undefined)) {
+    out.pattern = meta.pattern;
+  }
+  if (numericContext) {
+    for (const key of ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"]) {
+      if (typeof meta[key] === "number" && Number.isFinite(meta[key])) out[key] = meta[key];
+    }
+  }
+  return out;
+}
+
+function applySchemaAnnotationsToJson(schema, out) {
+  const config = (schema && schema._config) || {};
+  if (typeof config.description === "string") out.description = config.description;
+  if (config.identifier !== undefined && config.identifier !== null && typeof config.identifier !== "function") {
+    out.title = String(config.identifier);
+  }
+  if (config.defaultValue !== undefined && typeof config.defaultValue !== "function") out.default = config.defaultValue;
+  if (config.default !== undefined && typeof config.default !== "function") out.default = config.default;
+  return out;
+}
+
+function convertSchemaBaseToJson(schema, kind, seen) {
+  const config = schema._config || {};
+  switch (kind) {
+    case "string":
+    case "trim":
+    case "fromJsonString":
+      return { type: "string" };
+    case "base64":
+      return { type: "string", contentEncoding: "base64" };
+    case "number":
+      return { type: "number" };
+    case "int":
+      return { type: "integer" };
+    case "boolean":
+      return { type: "boolean" };
+    case "unknown":
+    case "any":
+    case "json":
+      return {};
+    case "jsonObject":
+      return { type: "object" };
+    case "void":
+      return { type: "null" };
+    case "literal": {
+      const value = config.value;
+      if (value === null) return { type: "null" };
+      if (value === undefined) return {};
+      return { const: value };
+    }
+    case "literals": {
+      const values = Array.isArray(config.values) ? config.values : [];
+      return { enum: values.map((value) => (value === undefined ? null : value)) };
+    }
+    case "array":
+      return { type: "array", items: convertSchemaToJson(config.item, seen) };
+    case "tuple": {
+      const items = Array.isArray(config.items) ? config.items : [];
+      return {
+        type: "array",
+        prefixItems: items.map((item) => convertSchemaToJson(item, seen)),
+        minItems: items.length,
+      };
+    }
+    case "struct":
+    case "structWithRest": {
+      const fields = config.fields || {};
+      const properties = {};
+      const required = [];
+      for (const [key, field] of Object.entries(fields)) {
+        properties[key] = field === undefined ? {} : convertSchemaToJson(field, seen);
+        if (!schemaFieldIsOptional(field)) required.push(key);
+      }
+      const out = {
+        type: "object",
+        properties,
+        required,
+        additionalProperties: false,
+      };
+      if (kind === "structWithRest") {
+        const rest = Array.isArray(config.rest) ? config.rest : [];
+        const record = rest.find(
+          (candidate) => candidate && typeof candidate === "object" && candidate._kind === "record",
+        );
+        out.additionalProperties =
+          record && record._config && record._config.value !== undefined
+            ? convertSchemaToJson(record._config.value, seen)
+            : true;
+      }
+      return out;
+    }
+    case "record":
+      return {
+        type: "object",
+        additionalProperties:
+          config.value !== undefined ? convertSchemaToJson(config.value, seen) : {},
+      };
+    case "nullable":
+      return { anyOf: [convertSchemaToJson(config.item, seen), { type: "null" }] };
+    case "union": {
+      const options = Array.isArray(config.options) ? config.options : [];
+      return { anyOf: options.map((option) => convertSchemaToJson(option, seen)) };
+    }
+    case "field":
+      return config.item !== undefined ? convertSchemaToJson(config.item, seen) : {};
+    default:
+      return {};
+  }
+}
+
+function convertSchemaToJson(schema, seen) {
+  if (!schema || typeof schema !== "object" || Array.isArray(schema)) return {};
+  const kind = typeof schema._kind === "string" ? schema._kind : null;
+  if (!kind) return Object.assign({}, schema);
+  if (seen.has(schema)) return {};
+  seen.add(schema);
+  try {
+    const out = convertSchemaBaseToJson(schema, kind, seen);
+    for (const filter of schema._filters || []) {
+      applySchemaFilterMetaToJson(out, filter, kind);
+    }
+    applySchemaAnnotationsToJson(schema, out);
+    return out;
+  } finally {
+    seen.delete(schema);
+  }
+}
+
+function schemaToJsonSchema(schema) {
+  return convertSchemaToJson(schema, new WeakSet());
+}
+
 const Schema = {
   String: makeSchema("string"),
   NonEmptyString: makeSchema("string").check(
-    makeFilter((value) => (typeof value === "string" && value.length > 0) || "Expected non-empty string"),
+    makeFilter(
+      (value) => (typeof value === "string" && value.length > 0) || "Expected non-empty string",
+      { minLength: 1 },
+    ),
   ),
   Trim: makeSchema("trim"),
   Number: makeSchema("number"),
@@ -3702,37 +3883,62 @@ const Schema = {
       fields: { _tag: makeSchema("literal", { value: tag }), ...(fields || {}) },
     }),
   makeFilter,
-  isPattern: (regex) =>
-    makeFilter((value) => {
-      if (typeof value !== "string") return true;
-      regex.lastIndex = 0;
-      return regex.test(value) || "Expected string matching " + String(regex);
-    }),
-  isMaxLength: (n) => makeFilter((value) => isValueWithinLength(value, n) || "Expected length at most " + n),
-  isMinLength: (n) => makeFilter((value) => isValueAtLeastLength(value, n) || "Expected length at least " + n),
+  isPattern: (regex) => {
+    const source = regex && typeof regex.source === "string" ? regex.source : String(regex);
+    return makeFilter(
+      (value) => {
+        if (typeof value !== "string") return true;
+        regex.lastIndex = 0;
+        return regex.test(value) || "Expected string matching " + String(regex);
+      },
+      { pattern: source },
+    );
+  },
+  isMaxLength: (n) =>
+    makeFilter((value) => isValueWithinLength(value, n) || "Expected length at most " + n, { maxLength: n }),
+  isMinLength: (n) =>
+    makeFilter((value) => isValueAtLeastLength(value, n) || "Expected length at least " + n, { minLength: n }),
   isBetween: function (options, explicitMaximum) {
     const minimum = typeof options === "number" ? options : options && options.minimum;
     const maximum = typeof options === "number" ? explicitMaximum : options && options.maximum;
+    const meta = {};
+    if (minimum !== undefined) meta.minimum = minimum;
+    if (maximum !== undefined) meta.maximum = maximum;
     return makeFilter((value) => {
       if (typeof value !== "number") return true;
       if (minimum !== undefined && value < minimum) return "Expected value >= " + minimum;
       if (maximum !== undefined && value > maximum) return "Expected value <= " + maximum;
       return true;
-    });
+    }, meta);
   },
   isGreaterThan: (minimum) =>
-    makeFilter((value) => typeof value !== "number" || value > minimum || "Expected value > " + minimum),
+    makeFilter(
+      (value) => typeof value !== "number" || value > minimum || "Expected value > " + minimum,
+      { exclusiveMinimum: minimum },
+    ),
   isGreaterThanOrEqualTo: (minimum) =>
-    makeFilter((value) => typeof value !== "number" || value >= minimum || "Expected value >= " + minimum),
+    makeFilter(
+      (value) => typeof value !== "number" || value >= minimum || "Expected value >= " + minimum,
+      { minimum },
+    ),
   isLessThan: (maximum) =>
-    makeFilter((value) => typeof value !== "number" || value < maximum || "Expected value < " + maximum),
+    makeFilter(
+      (value) => typeof value !== "number" || value < maximum || "Expected value < " + maximum,
+      { exclusiveMaximum: maximum },
+    ),
   isLessThanOrEqualTo: (maximum) =>
-    makeFilter((value) => typeof value !== "number" || value <= maximum || "Expected value <= " + maximum),
+    makeFilter(
+      (value) => typeof value !== "number" || value <= maximum || "Expected value <= " + maximum,
+      { maximum },
+    ),
   isNonEmpty: () =>
-    makeFilter((value) => {
-      if (typeof value === "string" || Array.isArray(value)) return value.length > 0 || "Expected non-empty value";
-      return true;
-    }),
+    makeFilter(
+      (value) => {
+        if (typeof value === "string" || Array.isArray(value)) return value.length > 0 || "Expected non-empty value";
+        return true;
+      },
+      { nonEmpty: true },
+    ),
 };
 
 Schema.Schema = { Type: null, Encoded: null };
@@ -3741,6 +3947,7 @@ Schema.Decoder = { Type: null };
 Schema.Encoder = { Type: null };
 Schema.SchemaError = class SchemaError extends Error {};
 Schema.SchemaIssue = { InvalidValue: class InvalidValue extends Error {} };
+Schema.toJsonSchema = schemaToJsonSchema;
 
 const SchemaAST = {};
 SchemaAST.isAST = () => false;
@@ -4020,6 +4227,7 @@ export {
   StreamHelpers,
 };
 
+globalThis.__starkSchemaToJsonSchema = schemaToJsonSchema;
 globalThis.__starkRunEffect = (effect, ctx) => runEffect(effect, ctx || emptyContext);
 globalThis.__starkRunMaybeEffect = (value, ctx) => {
   if (value && typeof value === "object" && typeof value[Symbol.iterator] === "function" && !value.then && !value[brand]) {

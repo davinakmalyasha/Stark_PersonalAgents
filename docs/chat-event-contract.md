@@ -1491,8 +1491,15 @@ acceptance), fork-notice (queued synthetic on session fork).
 
 Documented divergences: external JS plugins load via the QuickJS
 host (`stark-js-host`, activated from `stark-server`'s
-`permissions.rs`), but service-provided host domains (`ctx.*`)
-beyond tool/storage/options/location are throwing stubs; the goal
+`permissions.rs`); host domains exposed are `tool`, `storage`,
+`options`, `location`, `app`, `ctx.session.form` (over the
+FormService bridge), `permission` (list/get/reply/assert),
+`credential.activate` and read/list `agent`, `model`, `provider`,
+`mcp`, `reference`, `skill` — remaining domains (`event`,
+`command`, `session` beyond `form`, `shell`, `rpc`, `worktree`,
+`vcs`, `websearch`, `integration`, `aisdk`, `experimental`,
+`generate`) and transform/reload members of the read domains
+still throw "not available"; the goal
 judge's background list is this session's running
 shells (offering `wait` only while one runs) and idle returns
 early while the session's own subagent is running (image/video/
@@ -1790,9 +1797,26 @@ in place). Per-workspace plugin roots are not scanned (global
 inventory model). Local plugins activate through the Stark JS
 host (`stark-js-host`, QuickJS): promise-style
 `export default {id, setup}` and Effect-style `{id, effect}`
-definitions run with a host context (`tool.transform`/`list`/`hook`
-with `execute.before`/`execute.after`, `storage`, `options`,
-`location`; other upstream domains throw "not available").
+definitions run with a host context (`tool.transform`/`list`/`hook`/
+`reload` with `execute.before`/`execute.after`, `storage`, `options`,
+`location`, `app`, `ctx.session.form`, `permission` list/get/reply/
+assert, `credential.activate`, and read/list `agent`, `model`,
+`provider`, `mcp`, `reference`, `skill`; `event`, `command`,
+`session` beyond `form`, `shell`, `rpc`, `worktree`, `vcs`,
+`websearch`, `integration`, `aisdk`, `experimental`, `generate`
+and transform/reload members of the read domains throw "not
+available"). Plugin tool execution contexts expose real
+`signal` (reflects `ToolContext.cancel`: `aborted`, one-shot
+`{type:"abort"}` listener dispatch at the next promise-pump
+yield point — cooperative only, synchronous JS cannot be
+interrupted) and `progress(update)` (emits a `tool_progress`
+delta carrying the effective tool name and the update object
+verbatim, replacing prior progress metadata), plus `messageID`/
+`id` stamped from the run's tool call (`Tool.Context`).
+`ctx.tool.reload()` replays `tool.transform` callbacks and
+re-registers tools/overrides/removals/namespaces, restoring the
+previous registrations on failure; `ctx.tool.hook` registrations
+are not replayed.
 Effect-style plugins use a bundled `effect` shim (generators and
 `Effect.fn`/`fnUntraced`, combinator coverage for catch/match/timeout/
 provide/service/fork/schedule, Context services/references and
@@ -1821,7 +1845,10 @@ composites with AND/OR termination, `upTo`/`while`/`modifyDelay`/
 with fibers interruptible at yield/sleep checkpoints
 (`onInterrupt` finalizers run; a synchronous JS loop cannot be
 preempted). Remaining gaps: full Effect semantics beyond this
-surface and service-provided host domains are not complete. Tools join the model tool surface and
+surface, and host domains `event`/`command`/`session` (beyond
+`form`)/`shell`/`rpc`/`worktree`/`vcs`/`websearch`/`integration`/
+`aisdk`/`experimental`/`generate` plus transform/reload members of
+the bridged read domains stay explicit throwing stubs. Tools join the model tool surface and
 dispatch like built-ins; failures (invalid shape, setup/effect
 throws, unsupported TypeScript syntax) list as `failed` with the
 host error. TypeScript sources (`.ts`/`.tsx`/`.mts`/`.cts`) are

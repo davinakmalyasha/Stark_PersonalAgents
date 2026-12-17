@@ -15,6 +15,7 @@ oxc_parser = "0.110"
 oxc_span = "0.110"
 rquickjs-core = { version = "0.14", features = ["loader"] }
 serde_json.workspace = true
+stark-config = { path = "../stark-config" }
 stark-tools = { path = "../stark-tools" }
 tokio.workspace = true
 tokio-util.workspace = true

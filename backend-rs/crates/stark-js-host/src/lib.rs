@@ -5,11 +5,31 @@
 //! `@opencode/plugin/promise` shape) discovered by
 //! `stark-server`'s plugin inventory. A plugin's `setup(ctx)` runs
 //! against a host context with a real `tool` domain
-//! (`transform`/`list`/`hook`), `session.form` (core `FormService`
-//! via a host bridge), `storage`, `options`, and `location`;
-//! other upstream domains/members are explicit throwing stubs. Registered
-//! tools join the `stark-tools` dynamic-tool registry so they are
-//! advertised to models and dispatch like built-ins.
+//! (`transform`/`list`/`hook`/`reload`), `session.form` (core
+//! `FormService` via a host bridge), `storage`, `options`, and
+//! `location`, plus registered `app` and server/read ctx domains
+//! (`permission` list/get/reply/assert, `credential.activate`,
+//! `agent` list/get, `model` list/default, `provider` list/get,
+//! `mcp.list`, `reference.list`, and `skill.list`); other upstream
+//! domains/members are explicit throwing stubs. Registered tools join
+//! the `stark-tools` dynamic-tool registry so they are advertised to
+//! models and dispatch like built-ins.
+//!
+//! Tool execution context: `Tool.Context` receives stamped
+//! `messageID`/`id` (`ToolContext.message_id`/`tool_call_id`),
+//! `signal` (a real `AbortSignal` view over the call's
+//! `ToolContext.cancel` token — `aborted`, `addEventListener`,
+//! `removeEventListener`, with abort dispatched once at a JS
+//! await/yield pump checkpoint and pending form asks cancelled), and
+//! `progress(update)` (emits a `tool_progress` delta tagged with the
+//! effective tool name, carrying the update object as metadata; each
+//! call replaces the prior progress metadata, matching upstream).
+//! Cooperative cancellation only runs at promise-pump yield points;
+//! synchronous JS that never awaits cannot be interrupted.
+//! `ctx.tool.reload()` replays the plugin's stored `transform`
+//! callbacks against a fresh editor and re-registers the resulting
+//! tools/overrides/removals/namespaces with `stark-tools`; a failed
+//! replay restores the previous registrations.
 //!
 //! Scope boundaries (documented divergences from upstream's
 //! Effect/Bun host):
@@ -48,6 +68,26 @@
 //!   foreign `remove` hides the tool from specs and dispatch;
 //!   `namespace()` registrations feed Code Mode catalog
 //!   descriptions.
+//! - `ctx.app` reports `{name: "stark", version, channel}` from
+//!   the crate version and `stark-config` flags channel.
+//! - `ctx.permission.hook` throws explicitly: Stark's
+//!   `PermissionService` does not consult plugin `permission.evaluate`
+//!   hooks. `permission` error tags follow upstream
+//!   (`Permission.BlockedError`, `Permission.DeclinedError`,
+//!   `Permission.CorrectedError`, `Permission.AlreadyExistsError`,
+//!   `Permission.NotFoundError`).
+//! - `ctx.skill.list` reads Stark's discovered skills (`skill_summaries`
+//!   roots; `autoinvoke: false` skills are omitted; non-file
+//!   builtin/MCP skills have an empty `path`/`content`).
+//! - Server-backed ctx domains use the global `ContextBridge`
+//!   installed by `stark-server` (`ServerContextBridge`); without a
+//!   bridge they reject with `ServiceUnavailableError`. `transform`/
+//!   `reload` on `skill`/`agent`/`model`/`provider`/`mcp`/`reference`
+//!   and their other unimplemented members throw explicit
+//!   "not available in the Stark JS host yet" errors; `event`,
+//!   `command`, `session` (other than `form`), `shell`, `rpc`,
+//!   `worktree`, `vcs`, `websearch`, `integration`, `aisdk`,
+//!   `experimental`, and `generate` remain throwing stubs.
 
 mod ts_strip;
 
@@ -55,7 +95,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use rquickjs::{
@@ -97,16 +137,10 @@ pub struct LoadedPlugin {
     pub options: Value,
     pub gui: Option<GuiBundle>,
     pub instance: Arc<PluginInstance>,
-    /// Tool definitions collected during setup; registered into the
-    /// dynamic registry by `activate` (after the inventory's
-    /// duplicate-id check, so a duplicate never clobbers the
-    /// listed-active plugin's tools).
-    pub(crate) defs: Vec<stark_tools::DynamicToolDef>,
-    pub(crate) before_hooks: usize,
-    pub(crate) after_hooks: usize,
-    pub(crate) overrides: Vec<(String, stark_tools::OverrideMeta)>,
-    pub(crate) removed: Vec<String>,
-    pub(crate) namespaces: Vec<(String, String)>,
+    /// Tool definitions collected during setup (initial snapshot; runtime
+    /// `tool.reload` updates the instance's live registrations, which
+    /// `activate` and `apply_registrations` use).
+    pub defs: Vec<stark_tools::DynamicToolDef>,
 }
 
 // ---------------------------------------------------------------------------
@@ -202,6 +236,46 @@ fn form_bridge() -> Option<Arc<dyn FormBridge>> {
         .clone()
 }
 
+/// Bridge from the JS host to server-backed `ctx` domains
+/// (`permission`, `credential`, `agent`, `model`, `provider`, `mcp`,
+/// `reference`). Implemented by `stark-server`; tests may install a
+/// fake on the global slot. Errors reuse the tagged
+/// `FormBridgeError` envelope shape (`{_tag, message, id?, field?}`).
+pub type ContextBridgeFuture<'a, T> = FormBridgeFuture<'a, T>;
+
+pub trait ContextBridge: Send + Sync {
+    /// Dispatches one domain method. `input` is the method's JSON
+    /// payload; the returned JSON is the raw method result (without
+    /// the location envelope the host adds for location-scoped lists).
+    fn call<'a>(
+        &'a self,
+        domain: &'a str,
+        method: &'a str,
+        input: Value,
+        cancel: CancellationToken,
+    ) -> ContextBridgeFuture<'a, Value>;
+}
+
+fn context_bridge_slot() -> &'static Mutex<Option<Arc<dyn ContextBridge>>> {
+    static SLOT: OnceLock<Mutex<Option<Arc<dyn ContextBridge>>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+/// Installs (or clears) the process-global ctx-domain bridge used by
+/// the JS host `contextCall` callback.
+pub fn set_context_bridge(bridge: Option<Arc<dyn ContextBridge>>) {
+    *context_bridge_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = bridge;
+}
+
+fn context_bridge() -> Option<Arc<dyn ContextBridge>> {
+    context_bridge_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
 struct InstanceState {
     // The Context owns a clone of the Runtime handle internally, so
     // no separate runtime field is needed to keep it alive.
@@ -235,6 +309,19 @@ pub struct PluginInstance {
     /// currently executing on this instance (JS `ctx.tool.call`
     /// resolves against the top; nested chains push/pop).
     override_call_stack: Mutex<Vec<stark_tools::OverrideCall>>,
+    /// Stack of execution environments for dynamic tool/override calls
+    /// currently running on this instance (`host.aborted` and
+    /// `host.progress` read the top; hooks/setup have none).
+    call_env_stack: Mutex<Vec<stark_tools::DynamicCallEnv>>,
+    /// How this plugin's tools/hooks/overrides/namespaces were
+    /// registered (host callbacks mutate it; reload replays rules).
+    collected: Arc<Mutex<Collected>>,
+    /// Whether `activate` has registered this plugin at least once;
+    /// `ctx.tool.reload()` re-applies to `stark-tools` only after that.
+    activated: AtomicBool,
+    /// Snapshot of the previous Collected taken by `reloadBegin` so a
+    /// failed transform replay restores the prior registration set.
+    reload_backup: Mutex<Option<Collected>>,
     /// This instance's plugin id (set after setup; used to reject
     /// re-entrant calls to own dynamic tools).
     plugin_id: Mutex<Option<String>>,
@@ -266,7 +353,7 @@ struct CollectedTool {
     namespace: Option<String>,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Collected {
     tools: Vec<CollectedTool>,
     before_hooks: usize,
@@ -761,25 +848,57 @@ globalThis.__starkHostResolveFormAsk = (id, ok, json) => {
     entry.reject(globalThis.__starkFormError(JSON.parse(json)));
   }
 };
-globalThis.__starkMakeToolContext = (call) => ({
-  sessionID: call.sessionID || "",
-  agent: call.agent || "",
-  messageID: call.messageID || "",
-  id: call.id || "",
-  codemode: !!call.codemode,
-  cwd: call.cwd || "",
-  signal: { aborted: false, addEventListener() {}, removeEventListener() {} },
-  progress: async () => {},
-  tool: {
-    call: async (name, input) => {
-      const parsed = JSON.parse(
-        await globalThis.__starkHost.invokeTool(name, JSON.stringify(input === undefined ? {} : input)),
-      );
-      if (parsed && parsed.__error !== undefined) throw new Error(String(parsed.__error));
-      return parsed;
+globalThis.__starkAbortListeners = new Set();
+globalThis.__starkAbortDispatched = false;
+globalThis.__starkDispatchAbort = () => {
+  if (globalThis.__starkAbortDispatched) return;
+  globalThis.__starkAbortDispatched = true;
+  const listeners = globalThis.__starkAbortListeners;
+  globalThis.__starkAbortListeners = new Set();
+  for (const listener of Array.from(listeners)) {
+    try {
+      if (typeof listener === "function") listener({ type: "abort" });
+      else if (listener && typeof listener.handleEvent === "function") listener.handleEvent({ type: "abort" });
+    } catch {}
+  }
+};
+globalThis.__starkMakeToolContext = (call) => {
+  const host = globalThis.__starkHost;
+  const abortListeners = new Set();
+  globalThis.__starkAbortListeners = abortListeners;
+  globalThis.__starkAbortDispatched = false;
+  return {
+    sessionID: call.sessionID || "",
+    agent: call.agent || "",
+    messageID: call.messageID || "",
+    id: call.id || "",
+    codemode: !!call.codemode,
+    cwd: call.cwd || "",
+    signal: {
+      get aborted() { return !!host.aborted(); },
+      addEventListener(type, listener) {
+        if (type !== "abort" || (typeof listener !== "function" && !(listener && typeof listener.handleEvent === "function"))) return;
+        abortListeners.add(listener);
+      },
+      removeEventListener(type, listener) {
+        if (type === "abort") abortListeners.delete(listener);
+      },
     },
-  },
-});
+    progress: async (meta) => {
+      const update = meta === undefined || meta === null ? {} : meta;
+      await host.progress(JSON.stringify(update));
+    },
+    tool: {
+      call: async (name, input) => {
+        const parsed = JSON.parse(
+          await host.invokeTool(name, JSON.stringify(input === undefined ? {} : input)),
+        );
+        if (parsed && parsed.__error !== undefined) throw new Error(String(parsed.__error));
+        return parsed;
+      },
+    },
+  };
+};
 globalThis.__starkCallTool = async (name, input, call) => {
   const fn = globalThis.__starkToolFns[name];
   if (!fn) throw new Error("unknown plugin tool: " + name);
@@ -812,6 +931,19 @@ globalThis.__starkMakeContext = (options, location) => {
     if (!envelope.ok) throw globalThis.__starkFormError(envelope.error);
     return envelope.value;
   };
+  const contextCall = (domain, method, payload) => {
+    const envelope = JSON.parse(host.contextCall(domain, method, JSON.stringify(payload === undefined ? {} : payload)));
+    if (!envelope.ok) throw globalThis.__starkFormError(envelope.error);
+    return envelope.value;
+  };
+  const domain = (name, methods) => new Proxy(methods, {
+    get(target, prop) {
+      if (prop in target) return target[prop];
+      if (prop === "then" || typeof prop === "symbol") return undefined;
+      return stub(name)[prop];
+    },
+  });
+  const locationEnvelope = (data) => ({ location, data });
   const ownedForm = (sessionID, formID) => {
     const detail = formCall("get", { id: formID });
     if (!detail || detail.sessionID !== sessionID) {
@@ -904,6 +1036,7 @@ globalThis.__starkMakeContext = (options, location) => {
   });
   const builtins = () => { try { return JSON.parse(host.builtinTools()); } catch { return []; } };
   const tools = [];
+  const transforms = [];
   const editor = {
     list: () => {
       const ownIds = new Set(tools.map((tool) => tool.id));
@@ -1006,13 +1139,114 @@ globalThis.__starkMakeContext = (options, location) => {
       }
     },
   };
+  const permission = domain("permission", {
+    list: async (input) => {
+      const value = input || {};
+      return contextCall("permission", "list", { sessionID: value.sessionID });
+    },
+    get: async (input) => {
+      const value = input || {};
+      return contextCall("permission", "get", { sessionID: value.sessionID, requestID: value.requestID });
+    },
+    reply: async (input) => {
+      const value = input || {};
+      contextCall("permission", "reply", {
+        sessionID: value.sessionID,
+        requestID: value.requestID,
+        decision: value.decision,
+        message: value.message,
+      });
+    },
+    assert: async (input) => {
+      contextCall("permission", "assert", input || {});
+    },
+    hook: () => {
+      throw new Error("ctx.permission.hook is not available in the Stark JS host yet (permission.evaluate hooks are not consulted)");
+    },
+  });
+  const credential = domain("credential", {
+    activate: async (input) => {
+      const value = input || {};
+      contextCall("credential", "activate", { credentialID: value.credentialID });
+    },
+  });
+  const agent = domain("agent", {
+    list: async () => locationEnvelope(contextCall("agent", "list", {})),
+    get: async (input) => {
+      const value = input || {};
+      return locationEnvelope(contextCall("agent", "get", { agentID: value.agentID }));
+    },
+  });
+  const model = domain("model", {
+    list: async (input) => {
+      const value = input || {};
+      return locationEnvelope(contextCall("model", "list", { types: value.types }));
+    },
+    default: async () => {
+      const data = contextCall("model", "default", {});
+      return locationEnvelope(data === null ? undefined : data);
+    },
+  });
+  const provider = domain("provider", {
+    list: async () => locationEnvelope(contextCall("provider", "list", {})),
+    get: async (input) => {
+      const value = input || {};
+      return locationEnvelope(contextCall("provider", "get", { providerID: value.providerID }));
+    },
+  });
+  const mcp = domain("mcp", {
+    list: async () => locationEnvelope(contextCall("mcp", "list", {})),
+  });
+  const reference = domain("reference", {
+    list: async () => locationEnvelope(contextCall("reference", "list", {})),
+  });
+  const skill = domain("skill", {
+    list: async (input) => {
+      const value = input || {};
+      const directory =
+        value.location && typeof value.location.directory === "string" && value.location.directory.length > 0
+          ? value.location.directory
+          : location.directory;
+      return { location, data: JSON.parse(host.skillList(String(directory))) };
+    },
+  });
   const ctx = {
-    app: stub("app"),
+    app: JSON.parse(host.appInfo()),
     location,
     options: options || {},
     tool: {
-      transform: (callback) => Promise.resolve().then(() => callback(editor)),
-      reload: async () => {},
+      transform: (callback) => {
+        transforms.push(callback);
+        return Promise.resolve().then(() => callback(editor));
+      },
+      reload: async () => {
+        const previousToolFns = { ...globalThis.__starkToolFns };
+        const previousOverrides = { ...globalThis.__starkOverrides };
+        const previousRemoved = Array.from(globalThis.__starkRemovedForeign);
+        const previousTools = tools.slice();
+        host.reloadBegin();
+        try {
+          tools.length = 0;
+          for (const key of Object.keys(globalThis.__starkToolFns)) delete globalThis.__starkToolFns[key];
+          for (const key of Object.keys(globalThis.__starkOverrides)) delete globalThis.__starkOverrides[key];
+          globalThis.__starkRemovedForeign.clear();
+          for (const callback of transforms.slice()) {
+            await Promise.resolve().then(() => callback(editor));
+          }
+          host.reloadApply();
+        } catch (error) {
+          tools.length = 0;
+          tools.push(...previousTools);
+          for (const key of Object.keys(globalThis.__starkToolFns)) delete globalThis.__starkToolFns[key];
+          Object.assign(globalThis.__starkToolFns, previousToolFns);
+          for (const key of Object.keys(globalThis.__starkOverrides)) delete globalThis.__starkOverrides[key];
+          Object.assign(globalThis.__starkOverrides, previousOverrides);
+          globalThis.__starkRemovedForeign.clear();
+          for (const id of previousRemoved) globalThis.__starkRemovedForeign.add(id);
+          try { host.reloadAbort(); } catch {}
+          throw error;
+        }
+      },
       list: async () => editor.list(),
       hook: (name, callback) => {
         (globalThis.__starkHooks[name] ||= []).push(callback);
@@ -1028,23 +1262,23 @@ globalThis.__starkMakeContext = (options, location) => {
     },
     plugin: { list: async () => ({ location, data: JSON.parse(host.pluginList()) }) },
     event: stub("event"),
-    agent: stub("agent"),
+    agent,
     command: stub("command"),
     session,
-    model: stub("model"),
-    provider: stub("provider"),
-    mcp: stub("mcp"),
-    permission: stub("permission"),
+    model,
+    provider,
+    mcp,
+    permission,
     shell: stub("shell"),
-    skill: stub("skill"),
-    reference: stub("reference"),
+    skill,
+    reference,
     rpc: stub("rpc"),
     worktree: stub("worktree"),
     vcs: stub("vcs"),
     websearch: stub("websearch"),
     integration: stub("integration"),
     aisdk: stub("aisdk"),
-    credential: stub("credential"),
+    credential,
     experimental: stub("experimental"),
     generate: stub("generate"),
   };
@@ -1224,6 +1458,28 @@ impl PluginInstance {
             .wait_timeout(completions, timeout);
     }
 
+    fn current_env(&self) -> Option<stark_tools::DynamicCallEnv> {
+        self.call_env_stack
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .last()
+            .cloned()
+    }
+
+    fn push_call_env(&self, env: stark_tools::DynamicCallEnv) {
+        self.call_env_stack
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(env);
+    }
+
+    fn pop_call_env(&self) {
+        self.call_env_stack
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pop();
+    }
+
     fn call_promise(
         &self,
         build: impl for<'js> FnOnce(&Ctx<'js>) -> JsResult<Promise<'js>>,
@@ -1259,8 +1515,24 @@ impl PluginInstance {
         }
         let mut build = Some(build);
         let mut first = true;
+        let mut abort_event_sent = false;
         let key = serde_json::to_string(&call_id.to_string()).unwrap_or_else(|_| "\"0\"".into());
         loop {
+            // Cooperative cancellation checkpoint: each pump iteration
+            // observes the call's token. The first observation dispatches
+            // the JS `abort` event once and cancels any pending C5 form
+            // asks owned by this call; tools still have to settle their
+            // pending promise at a JS await/yield point.
+            let cancelled = self
+                .current_env()
+                .is_some_and(|env| env.cancel.is_cancelled());
+            let dispatch_abort = if cancelled && !abort_event_sent {
+                abort_event_sent = true;
+                self.cancel_pending_form_asks_for_call(call_id);
+                true
+            } else {
+                false
+            };
             let state = self.lock_state()?;
             {
                 let mut active = self
@@ -1281,6 +1553,9 @@ impl PluginInstance {
                         let _: JsValue = ctx.eval(format!(
                             "globalThis.__starkActivePromises[{key}] = globalThis.__starkPumpPromise; delete globalThis.__starkPumpPromise;"
                         ))?;
+                    }
+                    if dispatch_abort {
+                        let _: JsValue = ctx.eval("globalThis.__starkDispatchAbort()")?;
                     }
                     drain_form_completions(&ctx, self)?;
                     for _ in 0..100_000 {
@@ -1347,15 +1622,28 @@ impl PluginInstance {
     }
 
     pub fn call_tool(&self, name: &str, input: Value, call: Value) -> Result<Value, String> {
+        self.call_tool_with_env(name, input, call, stark_tools::DynamicCallEnv::default())
+    }
+
+    pub fn call_tool_with_env(
+        &self,
+        name: &str,
+        input: Value,
+        call: Value,
+        env: stark_tools::DynamicCallEnv,
+    ) -> Result<Value, String> {
+        self.push_call_env(env);
         let name = name.to_string();
-        self.call_promise(move |ctx| {
+        let result = self.call_promise(move |ctx| {
             ctx.globals().set("__starkArgs", json_to_js(ctx, &input)?)?;
             ctx.globals().set("__starkCall", json_to_js(ctx, &call)?)?;
             ctx.eval(format!(
                 "__starkCallTool({}, globalThis.__starkArgs, globalThis.__starkCall)",
                 serde_json::to_string(&name).unwrap_or_else(|_| "\"\"".into())
             ))
-        })
+        });
+        self.pop_call_env();
+        result
     }
 
     pub fn call_override(
@@ -1365,10 +1653,28 @@ impl PluginInstance {
         call: Value,
         original: stark_tools::OverrideCall,
     ) -> Result<Value, String> {
+        self.call_override_with_env(
+            id,
+            input,
+            call,
+            original,
+            stark_tools::DynamicCallEnv::default(),
+        )
+    }
+
+    pub fn call_override_with_env(
+        &self,
+        id: &str,
+        input: Value,
+        call: Value,
+        original: stark_tools::OverrideCall,
+        env: stark_tools::DynamicCallEnv,
+    ) -> Result<Value, String> {
         self.override_call_stack
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push(original.clone());
+        self.push_call_env(env);
         let id = id.to_string();
         let result = self.call_promise(move |ctx| {
             ctx.globals().set("__starkArgs", json_to_js(ctx, &input)?)?;
@@ -1378,6 +1684,7 @@ impl PluginInstance {
                 serde_json::to_string(&id).unwrap_or_else(|_| "\"\"".into())
             ))
         });
+        self.pop_call_env();
         self.override_call_stack
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1461,6 +1768,10 @@ pub fn load_local(target: &LocalTarget) -> Result<LoadedPlugin, String> {
             context: context.clone(),
         }),
         override_call_stack: Mutex::new(Vec::new()),
+        call_env_stack: Mutex::new(Vec::new()),
+        collected: collected.clone(),
+        activated: AtomicBool::new(false),
+        reload_backup: Mutex::new(None),
         plugin_id: Mutex::new(None),
         active_thread: Mutex::new(None),
         next_call_id: AtomicU64::new(0),
@@ -1479,7 +1790,14 @@ pub fn load_local(target: &LocalTarget) -> Result<LoadedPlugin, String> {
             .context
             .with(|ctx| -> Result<(String, Option<GuiBundle>), String> {
                 let attempt = || -> JsResult<(String, Option<GuiBundle>)> {
-                    install_host(ctx.clone(), &collected, &storage, &storage_file, &instance)?;
+                    install_host(
+                        ctx.clone(),
+                        &collected,
+                        &storage,
+                        &storage_file,
+                        &instance,
+                        Path::new(&target.location_directory),
+                    )?;
                     let _: JsValue = ctx.eval(PRELUDE)?;
                     let module_name = target.entrypoint.to_string_lossy().replace('\\', "/");
                     let module_source = std::fs::read_to_string(&target.entrypoint)
@@ -1553,31 +1871,50 @@ pub fn load_local(target: &LocalTarget) -> Result<LoadedPlugin, String> {
         .plugin_id
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(plugin_id.clone());
-    let collected = collected
+    let snapshot = collected
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let defs = build_dynamic_defs(&plugin_id, &instance, &snapshot.tools);
 
+    Ok(LoadedPlugin {
+        id: plugin_id.clone(),
+        source_key: target.source_key.clone(),
+        options: target.options.clone(),
+        gui: gui.clone(),
+        instance: instance.clone(),
+        defs,
+    })
+}
+
+/// Builds the dynamic-tool definitions for a plugin's collected
+/// registrations, wiring each handler to the instance with its call env.
+fn build_dynamic_defs(
+    plugin_id: &str,
+    instance: &Arc<PluginInstance>,
+    tools: &[CollectedTool],
+) -> Vec<stark_tools::DynamicToolDef> {
     let mut defs = Vec::new();
-    for tool in &collected.tools {
+    for tool in tools {
         let tool_instance = instance.clone();
         let tool_name = tool.id.clone();
         defs.push(stark_tools::DynamicToolDef {
             name: tool.id.clone(),
             description: tool.description.clone(),
             parameters: tool.parameters.clone(),
-            plugin_id: plugin_id.clone(),
+            plugin_id: plugin_id.to_string(),
             codemode: tool.codemode,
             permission: tool.permission.clone(),
             output_schema: tool.output_schema.clone(),
             namespace: tool.namespace.clone(),
-            handler: Arc::new(move |input, call| {
+            handler: Arc::new(move |input, call, env| {
                 let tool_instance = tool_instance.clone();
                 let tool_name = tool_name.clone();
                 Box::pin(async move {
                     // JS execution is synchronous CPU work; keep it
                     // off the async executor's worker threads.
                     match tokio::task::spawn_blocking(move || {
-                        tool_instance.call_tool(&tool_name, input, call)
+                        tool_instance.call_tool_with_env(&tool_name, input, call, env)
                     })
                     .await
                     {
@@ -1588,20 +1925,7 @@ pub fn load_local(target: &LocalTarget) -> Result<LoadedPlugin, String> {
             }),
         });
     }
-
-    Ok(LoadedPlugin {
-        id: plugin_id.clone(),
-        source_key: target.source_key.clone(),
-        options: target.options.clone(),
-        gui: gui.clone(),
-        instance: instance.clone(),
-        defs,
-        before_hooks: collected.before_hooks,
-        after_hooks: collected.after_hooks,
-        overrides: collected.overrides.clone(),
-        removed: collected.removed.clone(),
-        namespaces: collected.namespaces.clone(),
-    })
+    defs
 }
 
 fn hook_handlers(
@@ -1636,37 +1960,63 @@ fn hook_handlers(
 /// Registers a loaded plugin's tools/hooks into the dynamic
 /// registry. Callers must run their duplicate-id check first.
 pub fn activate(plugin: &LoadedPlugin) {
+    plugin.instance.activated.store(true, Ordering::SeqCst);
+    if let Err(message) = apply_registrations(&plugin.instance) {
+        tracing::warn!(
+            target: "stark_js_plugin",
+            "failed to register plugin {}: {message}",
+            plugin.id
+        );
+    }
+}
+
+/// Applies the instance's current collected registrations to
+/// `stark-tools` (used by `activate` and by runtime `tool.reload`).
+fn apply_registrations(instance: &Arc<PluginInstance>) -> Result<(), String> {
+    let plugin_id = instance
+        .plugin_id
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+        .ok_or_else(|| "plugin id is not set yet".to_string())?;
+    let snapshot = instance
+        .collected
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let defs = build_dynamic_defs(&plugin_id, instance, &snapshot.tools);
     stark_tools::register_plugin_tools(
-        &plugin.id,
-        plugin.defs.clone(),
+        &plugin_id,
+        defs,
         hook_handlers(
             "execute.before",
-            plugin.before_hooks,
-            &plugin.instance,
-            &plugin.id,
+            snapshot.before_hooks,
+            instance,
+            &plugin_id,
         ),
-        hook_handlers(
-            "execute.after",
-            plugin.after_hooks,
-            &plugin.instance,
-            &plugin.id,
-        ),
+        hook_handlers("execute.after", snapshot.after_hooks, instance, &plugin_id),
     );
     // Registered after register_plugin_tools, which clears the
     // plugin's previous overrides/removals on (re)activation.
-    for (tool_name, meta) in &plugin.overrides {
-        let override_instance = plugin.instance.clone();
+    for (tool_name, meta) in &snapshot.overrides {
+        let override_instance = instance.clone();
         let override_name = tool_name.clone();
         stark_tools::register_tool_override(
             tool_name,
-            &plugin.id,
+            &plugin_id,
             meta.clone(),
-            Arc::new(move |input, call, original| {
+            Arc::new(move |input, call, original, env| {
                 let override_instance = override_instance.clone();
                 let override_name = override_name.clone();
                 Box::pin(async move {
                     match tokio::task::spawn_blocking(move || {
-                        override_instance.call_override(&override_name, input, call, original)
+                        override_instance.call_override_with_env(
+                            &override_name,
+                            input,
+                            call,
+                            original,
+                            env,
+                        )
                     })
                     .await
                     {
@@ -1677,12 +2027,13 @@ pub fn activate(plugin: &LoadedPlugin) {
             }),
         );
     }
-    for tool_name in &plugin.removed {
-        stark_tools::register_removed_tool(tool_name, &plugin.id);
+    for tool_name in &snapshot.removed {
+        stark_tools::register_removed_tool(tool_name, &plugin_id);
     }
-    for (namespace, description) in &plugin.namespaces {
-        stark_tools::register_tool_namespace(namespace, description, &plugin.id);
+    for (namespace, description) in &snapshot.namespaces {
+        stark_tools::register_tool_namespace(namespace, description, &plugin_id);
     }
+    Ok(())
 }
 
 impl PluginInstance {
@@ -1801,6 +2152,112 @@ fn form_call_envelope(result: Result<Value, FormBridgeError>) -> String {
     })
 }
 
+fn run_context_call(
+    bridge: Arc<dyn ContextBridge>,
+    domain: String,
+    method: String,
+    payload: Value,
+    cancel: CancellationToken,
+) -> Result<Value, FormBridgeError> {
+    let future = async move { bridge.call(&domain, &method, payload, cancel).await };
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => handle.block_on(future),
+        Err(_) => {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("throwaway runtime for context.call");
+            runtime.block_on(future)
+        }
+    }
+}
+
+fn skill_roots(workspace: &Path, harness_root: &Path) -> Vec<PathBuf> {
+    let mut roots = vec![
+        workspace.join(".agents").join("skills"),
+        harness_root.join(".agents").join("skills"),
+        harness_root.join(".deep_agents").join("skills"),
+    ];
+    roots.sort();
+    roots.dedup();
+    roots
+}
+
+fn strip_frontmatter(text: &str) -> String {
+    let mut lines = text.lines();
+    match lines.next() {
+        Some(first) if first.trim() == "---" => {}
+        _ => return text.to_string(),
+    }
+    for line in lines.by_ref() {
+        if line.trim() == "---" {
+            return lines.collect::<Vec<_>>().join("\n");
+        }
+    }
+    text.to_string()
+}
+
+fn find_skill_file(
+    workspace: &Path,
+    harness_root: &Path,
+    skill_id: &str,
+) -> Option<(PathBuf, String)> {
+    for root in skill_roots(workspace, harness_root) {
+        let direct = root.join(skill_id).join("SKILL.md");
+        if direct.is_file()
+            && let Ok(text) = std::fs::read_to_string(&direct)
+        {
+            return Some((direct, text));
+        }
+        let Ok(dir) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in dir.flatten() {
+            let path = entry.path().join("SKILL.md");
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let name = text
+                .lines()
+                .find_map(|line| line.trim().strip_prefix("name:"))
+                .map(|value| value.trim().to_string());
+            if name
+                .as_deref()
+                .is_some_and(|name| name.eq_ignore_ascii_case(skill_id))
+            {
+                return Some((path, text));
+            }
+        }
+    }
+    None
+}
+
+fn skill_list_data(workspace: &Path, harness_root: &Path) -> Vec<Value> {
+    let summaries = stark_tools::skill_summaries(workspace, harness_root, None);
+    summaries
+        .into_iter()
+        .map(|summary| {
+            let (path, content) = match find_skill_file(workspace, harness_root, &summary.id) {
+                Some((path, text)) => (
+                    path.to_string_lossy().replace('\\', "/"),
+                    strip_frontmatter(&text).trim().to_string(),
+                ),
+                None => (String::new(), String::new()),
+            };
+            let mut info = json!({
+                "id": summary.id,
+                "name": summary.name,
+                "path": path,
+                "content": content,
+            });
+            if !summary.description.is_empty() {
+                info["description"] = json!(summary.description);
+            }
+            info
+        })
+        .collect()
+}
+
 async fn run_form_ask(
     instance: Arc<PluginInstance>,
     id: u64,
@@ -1818,6 +2275,7 @@ fn install_host<'js>(
     storage: &Arc<Mutex<BTreeMap<String, Value>>>,
     storage_file: &Path,
     instance: &Arc<PluginInstance>,
+    location_directory: &Path,
 ) -> JsResult<()> {
     let host_obj = Object::new(ctx.clone())?;
     {
@@ -2221,6 +2679,164 @@ fn install_host<'js>(
                         Err(message) => serde_json::to_string(&json!({"__error": message}))
                             .unwrap_or_else(|_| "{}".into()),
                     })
+                },
+            )?,
+        )?;
+    }
+    {
+        let instance = instance.clone();
+        host_obj.set(
+            "aborted",
+            Function::new(ctx.clone(), move || -> JsResult<bool> {
+                Ok(instance
+                    .current_env()
+                    .is_some_and(|env| env.cancel.is_cancelled()))
+            })?,
+        )?;
+    }
+    {
+        let instance = instance.clone();
+        host_obj.set(
+            "progress",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, meta_json: String| -> JsResult<()> {
+                    let metadata: Value = serde_json::from_str(&meta_json)
+                        .map_err(|_| msg_error(&ctx, "progress metadata must be valid JSON"))?;
+                    if let Some(progress) = instance.current_env().and_then(|env| env.progress) {
+                        progress(metadata);
+                    }
+                    Ok(())
+                },
+            )?,
+        )?;
+    }
+    {
+        let collected = collected.clone();
+        let instance = instance.clone();
+        host_obj.set(
+            "reloadBegin",
+            Function::new(ctx.clone(), move || -> JsResult<()> {
+                let backup = {
+                    let mut guard = collected
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let backup = guard.clone();
+                    guard.tools.clear();
+                    guard.overrides.clear();
+                    guard.removed.clear();
+                    guard.namespaces.clear();
+                    backup
+                };
+                *instance
+                    .reload_backup
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(backup);
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let collected = collected.clone();
+        let instance = instance.clone();
+        host_obj.set(
+            "reloadAbort",
+            Function::new(ctx.clone(), move || -> JsResult<()> {
+                if let Some(backup) = instance
+                    .reload_backup
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take()
+                {
+                    *collected
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = backup;
+                }
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let collected = collected.clone();
+        let instance = instance.clone();
+        host_obj.set(
+            "reloadApply",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> JsResult<()> {
+                if instance.activated.load(Ordering::SeqCst)
+                    && let Err(message) = apply_registrations(&instance)
+                {
+                    if let Some(backup) = instance
+                        .reload_backup
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .take()
+                    {
+                        *collected
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) = backup;
+                    }
+                    return Err(msg_error(&ctx, &message));
+                }
+                instance
+                    .reload_backup
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        host_obj.set(
+            "appInfo",
+            Function::new(ctx.clone(), || -> JsResult<String> {
+                Ok(json!({
+                    "name": "stark",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "channel": stark_config::flags::channel(),
+                })
+                .to_string())
+            })?,
+        )?;
+    }
+    {
+        let location_directory = location_directory.to_path_buf();
+        host_obj.set(
+            "skillList",
+            Function::new(ctx.clone(), move |directory: String| -> JsResult<String> {
+                let harness_root = location_directory.clone();
+                let workspace = if directory.is_empty() {
+                    harness_root.clone()
+                } else {
+                    PathBuf::from(directory)
+                };
+                let data = skill_list_data(&workspace, &harness_root);
+                Ok(serde_json::to_string(&data).unwrap_or_else(|_| "[]".to_string()))
+            })?,
+        )?;
+    }
+    {
+        let instance = instance.clone();
+        host_obj.set(
+            "contextCall",
+            Function::new(
+                ctx.clone(),
+                move |domain: String, method: String, payload_json: String| -> JsResult<String> {
+                    let Some(bridge) = context_bridge() else {
+                        return Ok(form_call_envelope(Err(FormBridgeError::new(
+                            "ServiceUnavailableError",
+                            format!("{domain} service is not available in the Stark JS host"),
+                        ))));
+                    };
+                    let payload: Value =
+                        serde_json::from_str(&payload_json).unwrap_or_else(|_| json!({}));
+                    let cancel = instance
+                        .current_env()
+                        .map(|env| env.cancel)
+                        .unwrap_or_default();
+                    Ok(form_call_envelope(run_context_call(
+                        bridge, domain, method, payload, cancel,
+                    )))
                 },
             )?,
         )?;
@@ -3992,5 +4608,645 @@ export default {
         assert_eq!(parsed["ok"], false, "{parsed}");
         assert_eq!(parsed["tag"], "Form.InterruptedError");
         assert_eq!(parsed["message"], "Form ask interrupted");
+    }
+
+    #[tokio::test]
+    async fn tool_context_reports_ids_and_progress_deltas() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("p.js");
+        std::fs::write(
+            &entry,
+            r#"export default {
+  id: "acme.ctx-progress",
+  setup: async (ctx) => {
+    await ctx.tool.transform((editor) => editor.add({
+      name: "echo_ctx",
+      description: "Echo context",
+      input: { type: "object" },
+      execute: async (input, context) => {
+        await context.progress({ stage: "one", count: 1 });
+        await context.progress({ stage: "two" });
+        let invalid = null;
+        try { globalThis.__starkHost.progress("{"); } catch (error) { invalid = String((error && error.message) || error); }
+        return {
+          content: JSON.stringify({
+            sessionID: context.sessionID,
+            agent: context.agent,
+            messageID: context.messageID,
+            id: context.id,
+            cwd: context.cwd,
+            codemode: context.codemode,
+            invalid,
+          }),
+        };
+      },
+    }));
+  },
+};
+"#,
+        )
+        .unwrap();
+        let loaded = load_local(&target_for(dir.path(), entry)).expect("load progress plugin");
+        activate(&loaded);
+        let deltas: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured = deltas.clone();
+        let ctx = stark_tools::ToolContext::new(
+            dir.path().to_path_buf(),
+            "chat-progress",
+            Arc::new(stark_tools::QuestionBroker::default()),
+        )
+        .with_call_source("msg_abc", "call_xyz")
+        .with_code_delta(Arc::new(move |delta| {
+            captured
+                .lock()
+                .unwrap()
+                .push(serde_json::to_value(&delta).unwrap());
+        }));
+        let outcome = stark_tools::dispatch("echo_ctx", &json!({"x": 1}), &ctx).await;
+        stark_tools::unregister_plugin_tools("acme.ctx-progress");
+        assert!(!outcome.is_error, "{outcome:?}");
+        let parsed: Value = serde_json::from_str(&outcome.content).unwrap();
+        assert_eq!(parsed["sessionID"], "chat-progress");
+        assert_eq!(parsed["agent"], "build");
+        assert_eq!(parsed["messageID"], "msg_abc");
+        assert_eq!(parsed["id"], "call_xyz");
+        assert_eq!(parsed["codemode"], false);
+        assert!(
+            parsed["invalid"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("progress metadata must be valid JSON"),
+            "{parsed}"
+        );
+        let deltas = deltas.lock().unwrap().clone();
+        let progress: Vec<&Value> = deltas
+            .iter()
+            .filter(|delta| delta["kind"] == "tool_progress")
+            .collect();
+        assert_eq!(progress.len(), 2, "{deltas:?}");
+        assert_eq!(progress[0]["tool"], "echo_ctx");
+        assert_eq!(progress[0]["metadata"]["stage"], "one");
+        assert_eq!(progress[0]["metadata"]["count"], 1);
+        assert_eq!(progress[1]["tool"], "echo_ctx");
+        assert_eq!(progress[1]["metadata"]["stage"], "two");
+    }
+
+    #[tokio::test]
+    async fn tool_context_signal_aborts_and_dispatches_listeners() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("p.js");
+        std::fs::write(
+            &entry,
+            r#"export default {
+  id: "acme.ctx-abort",
+  setup: async (ctx) => {
+    await ctx.tool.transform((editor) => editor.add({
+      name: "wait_abort",
+      description: "Wait for abort",
+      input: { type: "object" },
+      execute: async (input, context) => {
+        const events = [];
+        const removed = () => events.push("removed");
+        context.signal.addEventListener("abort", removed);
+        context.signal.removeEventListener("abort", removed);
+        const abortedAtStart = context.signal.aborted;
+        await new Promise((resolve) => {
+          context.signal.addEventListener("abort", (event) => {
+            events.push(event.type);
+            resolve();
+          });
+        });
+        return {
+          content: JSON.stringify({
+            abortedAtStart,
+            abortedAfter: context.signal.aborted,
+            events,
+          }),
+        };
+      },
+    }));
+  },
+};
+"#,
+        )
+        .unwrap();
+        let loaded = load_local(&target_for(dir.path(), entry)).expect("load abort plugin");
+        activate(&loaded);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let ctx = stark_tools::ToolContext::new(
+            dir.path().to_path_buf(),
+            "chat-abort",
+            Arc::new(stark_tools::QuestionBroker::default()),
+        )
+        .with_cancel(cancel);
+        let outcome = stark_tools::dispatch("wait_abort", &json!({}), &ctx).await;
+        stark_tools::unregister_plugin_tools("acme.ctx-abort");
+        assert!(!outcome.is_error, "{outcome:?}");
+        let parsed: Value = serde_json::from_str(&outcome.content).unwrap();
+        assert_eq!(parsed["abortedAtStart"], true, "{parsed}");
+        assert_eq!(parsed["abortedAfter"], true, "{parsed}");
+        assert_eq!(parsed["events"], json!(["abort"]), "{parsed}");
+    }
+
+    #[tokio::test]
+    async fn tool_cancel_cancels_pending_form_ask_and_dispatches_abort() {
+        let _guard = FORM_BRIDGE_TEST_LOCK.lock().await;
+        let _reset = FormBridgeReset;
+        let bridge = FakeFormBridge::new();
+        set_form_bridge(Some(bridge.clone()));
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("p.js");
+        std::fs::write(
+            &entry,
+            r#"export default {
+  id: "acme.ctx-cancel-ask",
+  setup: async (ctx) => {
+    await ctx.tool.transform((editor) => editor.add({
+      name: "ask_until_cancel",
+      description: "Ask and cancel",
+      input: { type: "object" },
+      execute: async (input, context) => {
+        const events = [];
+        context.signal.addEventListener("abort", (event) => events.push(event.type));
+        try {
+          await ctx.session.form.ask({
+            sessionID: "ses-1",
+            title: "Cancelled",
+            fields: [{ key: "name", type: "string", required: true }],
+          });
+          return { content: JSON.stringify({ ok: true, events }) };
+        } catch (error) {
+          return {
+            content: JSON.stringify({
+              ok: false,
+              tag: error._tag,
+              message: error.message,
+              aborted: context.signal.aborted,
+              events,
+            }),
+          };
+        }
+      },
+    }));
+  },
+};
+"#,
+        )
+        .unwrap();
+        let loaded = load_local(&target_for(dir.path(), entry)).expect("load cancel ask plugin");
+        activate(&loaded);
+        let cancel = CancellationToken::new();
+        let ctx = stark_tools::ToolContext::new(
+            dir.path().to_path_buf(),
+            "chat-cancel-ask",
+            Arc::new(stark_tools::QuestionBroker::default()),
+        )
+        .with_cancel(cancel.clone());
+        let bridge_wait = bridge.clone();
+        let canceller = tokio::spawn(async move {
+            wait_for_bridge_call(&bridge_wait, "ask").await;
+            cancel.cancel();
+        });
+        let outcome = stark_tools::dispatch("ask_until_cancel", &json!({}), &ctx).await;
+        canceller.await.unwrap();
+        stark_tools::unregister_plugin_tools("acme.ctx-cancel-ask");
+        assert!(!outcome.is_error, "{outcome:?}");
+        let parsed: Value = serde_json::from_str(&outcome.content).unwrap();
+        assert_eq!(parsed["ok"], false, "{parsed}");
+        assert_eq!(parsed["tag"], "Form.InterruptedError", "{parsed}");
+        assert_eq!(parsed["aborted"], true, "{parsed}");
+        assert_eq!(parsed["events"], json!(["abort"]), "{parsed}");
+    }
+
+    #[tokio::test]
+    async fn tool_reload_replays_transforms_and_restores_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("p.js");
+        std::fs::write(
+            &entry,
+            r#"export default {
+  id: "acme.ctx-reload",
+  setup: async (ctx) => {
+    let version = 1;
+    await ctx.tool.transform((editor) => {
+      if (globalThis.__starkReloadFail) throw new Error("reload-boom");
+      editor.add({
+        name: "reload_probe",
+        description: "Reload probe",
+        input: { type: "object" },
+        execute: async (input) => {
+          if (input.bump) {
+            version += 1;
+            await ctx.tool.reload();
+          }
+          if (input.failReload) {
+            globalThis.__starkReloadFail = true;
+            try {
+              await ctx.tool.reload();
+              return { content: "unexpected" };
+            } catch (error) {
+              return { content: "fail:" + String((error && error.message) || error) + ":v" + version };
+            }
+          }
+          return { content: "v" + version };
+        },
+      });
+      if (version >= 2) {
+        editor.add({
+          name: "reload_extra",
+          description: "Reload extra",
+          input: { type: "object" },
+          execute: async () => ({ content: "extra:v" + version }),
+        });
+      }
+    });
+  },
+};
+"#,
+        )
+        .unwrap();
+        let loaded = load_local(&target_for(dir.path(), entry)).expect("load reload plugin");
+        activate(&loaded);
+        let ctx = stark_tools::ToolContext::new(
+            dir.path().to_path_buf(),
+            "chat-reload",
+            Arc::new(stark_tools::QuestionBroker::default()),
+        );
+        let first = stark_tools::dispatch("reload_probe", &json!({}), &ctx).await;
+        assert_eq!(first.content, "v1", "{first:?}");
+        let bumped = stark_tools::dispatch("reload_probe", &json!({"bump": true}), &ctx).await;
+        assert_eq!(bumped.content, "v2", "{bumped:?}");
+        let second = stark_tools::dispatch("reload_probe", &json!({}), &ctx).await;
+        assert_eq!(second.content, "v2", "{second:?}");
+        let extra = stark_tools::dispatch("reload_extra", &json!({}), &ctx).await;
+        assert!(!extra.is_error, "{extra:?}");
+        assert_eq!(extra.content, "extra:v2", "{extra:?}");
+        let failed =
+            stark_tools::dispatch("reload_probe", &json!({"failReload": true}), &ctx).await;
+        assert!(!failed.is_error, "{failed:?}");
+        assert!(
+            failed.content.starts_with("fail:") && failed.content.contains("reload-boom"),
+            "{failed:?}"
+        );
+        let still = stark_tools::dispatch("reload_probe", &json!({}), &ctx).await;
+        assert_eq!(still.content, "v2", "{still:?}");
+        stark_tools::unregister_plugin_tools("acme.ctx-reload");
+    }
+
+    static CTX_BRIDGE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    struct ContextBridgeReset;
+    impl Drop for ContextBridgeReset {
+        fn drop(&mut self) {
+            set_context_bridge(None);
+        }
+    }
+
+    struct FakeContextBridge {
+        calls: Mutex<Vec<(String, String, Value)>>,
+    }
+
+    impl FakeContextBridge {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                calls: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn calls(&self) -> Vec<(String, String, Value)> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl ContextBridge for FakeContextBridge {
+        fn call<'a>(
+            &'a self,
+            domain: &'a str,
+            method: &'a str,
+            input: Value,
+            _cancel: CancellationToken,
+        ) -> ContextBridgeFuture<'a, Value> {
+            self.calls.lock().unwrap().push((
+                domain.to_string(),
+                method.to_string(),
+                input.clone(),
+            ));
+            let domain = domain.to_string();
+            let method = method.to_string();
+            Box::pin(async move {
+                match (domain.as_str(), method.as_str()) {
+                    ("permission", "list") => Ok(json!([{
+                        "id": "per_1",
+                        "sessionID": "ses-1",
+                        "action": "edit",
+                        "resources": ["a.txt"],
+                    }])),
+                    ("permission", "get") => Ok(json!({
+                        "id": "per_1",
+                        "sessionID": "ses-1",
+                        "action": "edit",
+                        "resources": ["a.txt"],
+                    })),
+                    ("permission", "reply") => Ok(Value::Null),
+                    ("permission", "assert") => {
+                        if input["action"] == "edit" {
+                            Err(FormBridgeError::new(
+                                "Permission.BlockedError",
+                                "Permission denied: edit",
+                            ))
+                        } else {
+                            Ok(Value::Null)
+                        }
+                    }
+                    ("credential", "activate") => {
+                        if input["credentialID"] == "cred_1" {
+                            Ok(Value::Null)
+                        } else {
+                            Err(FormBridgeError::new(
+                                "CredentialNotFoundError",
+                                format!("credential not found: {}", input["credentialID"]),
+                            ))
+                        }
+                    }
+                    ("agent", "list") => Ok(json!([{
+                        "id": "build",
+                        "name": "Build",
+                        "request": {},
+                        "mode": "primary",
+                        "hidden": false,
+                        "permissions": [],
+                    }])),
+                    ("agent", "get") => Ok(json!({
+                        "id": input["agentID"],
+                        "name": "Build",
+                        "request": {},
+                        "mode": "primary",
+                        "hidden": false,
+                        "permissions": [],
+                    })),
+                    ("model", "list") => Ok(json!([{
+                        "id": "m1",
+                        "modelID": "m1",
+                        "providerID": "p1",
+                        "type": "chat",
+                        "name": "M1",
+                    }])),
+                    ("model", "default") => Ok(json!({
+                        "id": "m1",
+                        "modelID": "m1",
+                        "providerID": "p1",
+                        "type": "chat",
+                        "name": "M1",
+                    })),
+                    ("provider", "list") => Ok(json!([{
+                        "id": "p1",
+                        "name": "P1",
+                        "activation": "auto",
+                        "package": "",
+                    }])),
+                    ("provider", "get") => Ok(json!({
+                        "id": input["providerID"],
+                        "name": "P1",
+                        "activation": "auto",
+                        "package": "",
+                    })),
+                    ("mcp", "list") => Ok(json!([{
+                        "name": "srv",
+                        "status": {"status": "connected"},
+                    }])),
+                    ("reference", "list") => Ok(json!([{
+                        "name": "docs",
+                        "path": "/tmp/docs",
+                        "source": {"type": "local", "path": "/tmp/docs"},
+                    }])),
+                    _ => Err(FormBridgeError::new(
+                        "InvalidRequestError",
+                        format!("unknown {domain}.{method}"),
+                    )),
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn ctx_domains_bridge_and_explicit_stubs() {
+        let _guard = CTX_BRIDGE_TEST_LOCK.lock().await;
+        let _reset = ContextBridgeReset;
+        let bridge = FakeContextBridge::new();
+        set_context_bridge(Some(bridge.clone()));
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("p.js");
+        std::fs::write(
+            &entry,
+            r#"export default {
+  id: "acme.ctx-domains",
+  setup: async (ctx) => {
+    await ctx.tool.transform((editor) => editor.add({
+      name: "domain_ops",
+      description: "Domain ops",
+      input: { type: "object" },
+      execute: async () => {
+        const capture = async (fn) => {
+          try { return { ok: true, value: await fn() }; }
+          catch (error) { return { ok: false, tag: error && error._tag, message: String((error && error.message) || error) }; }
+        };
+        const replyResult = await ctx.permission.reply({
+          sessionID: "ses-1",
+          requestID: "per_1",
+          decision: "once",
+        });
+        const credentialResult = await ctx.credential.activate({ credentialID: "cred_1" });
+        const result = {
+          app: ctx.app,
+          permissionList: await ctx.permission.list({ sessionID: "ses-1" }),
+          permissionGet: await ctx.permission.get({ sessionID: "ses-1", requestID: "per_1" }),
+          replyUndefined: replyResult === undefined,
+          assertOk: await capture(() => ctx.permission.assert({
+            sessionID: "ses-1",
+            action: "shell",
+            resources: ["ls"],
+          })),
+          assertBlocked: await capture(() => ctx.permission.assert({
+            sessionID: "ses-1",
+            action: "edit",
+            resources: ["a.txt"],
+          })),
+          credentialUndefined: credentialResult === undefined,
+          credentialMissing: await capture(() => ctx.credential.activate({ credentialID: "missing" })),
+          agentList: await ctx.agent.list(),
+          agentGet: await ctx.agent.get({ agentID: "build" }),
+          modelList: await ctx.model.list(),
+          modelDefault: await ctx.model.default(),
+          providerList: await ctx.provider.list(),
+          providerGet: await ctx.provider.get({ providerID: "p1" }),
+          mcpList: await ctx.mcp.list(),
+          referenceList: await ctx.reference.list(),
+          permissionHook: await capture(async () => ctx.permission.hook("evaluate", () => {})),
+          agentTransform: await capture(async () => ctx.agent.transform(() => {})),
+          credentialList: await capture(async () => ctx.credential.list()),
+          mcpResource: await capture(async () => ctx.mcp.resource.catalog()),
+        };
+        return { content: JSON.stringify(result) };
+      },
+    }));
+  },
+};
+"#,
+        )
+        .unwrap();
+        let loaded = load_local(&target_for(dir.path(), entry)).expect("load domain plugin");
+        activate(&loaded);
+        let ctx = stark_tools::ToolContext::new(
+            dir.path().to_path_buf(),
+            "chat-domains",
+            Arc::new(stark_tools::QuestionBroker::default()),
+        );
+        let outcome = stark_tools::dispatch("domain_ops", &json!({}), &ctx).await;
+        stark_tools::unregister_plugin_tools("acme.ctx-domains");
+        assert!(!outcome.is_error, "{outcome:?}");
+        let parsed: Value = serde_json::from_str(&outcome.content).unwrap();
+        assert_eq!(parsed["app"]["name"], "stark");
+        assert_eq!(parsed["app"]["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(parsed["app"]["channel"], stark_config::flags::channel());
+        assert_eq!(parsed["permissionList"][0]["id"], "per_1");
+        assert_eq!(parsed["permissionGet"]["id"], "per_1");
+        assert_eq!(parsed["replyUndefined"], true);
+        assert_eq!(parsed["assertOk"]["ok"], true);
+        assert_eq!(parsed["assertBlocked"]["ok"], false);
+        assert_eq!(parsed["assertBlocked"]["tag"], "Permission.BlockedError");
+        assert!(
+            parsed["assertBlocked"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Permission denied: edit"),
+            "{parsed}"
+        );
+        assert_eq!(parsed["credentialUndefined"], true);
+        assert_eq!(parsed["credentialMissing"]["ok"], false);
+        assert_eq!(
+            parsed["credentialMissing"]["tag"],
+            "CredentialNotFoundError"
+        );
+        assert_eq!(parsed["agentList"]["data"][0]["id"], "build");
+        assert!(parsed["agentList"]["location"]["directory"].is_string());
+        assert_eq!(parsed["agentGet"]["data"]["id"], "build");
+        assert_eq!(parsed["modelList"]["data"][0]["modelID"], "m1");
+        assert_eq!(parsed["modelDefault"]["data"]["id"], "m1");
+        assert_eq!(parsed["providerList"]["data"][0]["id"], "p1");
+        assert_eq!(parsed["providerGet"]["data"]["id"], "p1");
+        assert_eq!(parsed["mcpList"]["data"][0]["name"], "srv");
+        assert_eq!(parsed["referenceList"]["data"][0]["name"], "docs");
+        for key in [
+            "permissionHook",
+            "agentTransform",
+            "credentialList",
+            "mcpResource",
+        ] {
+            assert_eq!(parsed[key]["ok"], false, "{key}: {parsed}");
+            assert!(
+                parsed[key]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("not available in the Stark JS host yet"),
+                "{key}: {parsed}"
+            );
+        }
+        let calls = bridge.calls();
+        assert!(
+            calls.iter().any(|(domain, method, input)| {
+                domain == "permission"
+                    && method == "reply"
+                    && input["requestID"] == "per_1"
+                    && input["decision"] == "once"
+            }),
+            "{calls:?}"
+        );
+        assert!(
+            calls.iter().any(|(domain, method, input)| {
+                domain == "credential" && method == "activate" && input["credentialID"] == "cred_1"
+            }),
+            "{calls:?}"
+        );
+        assert!(
+            calls.iter().any(|(domain, method, input)| {
+                domain == "permission"
+                    && method == "assert"
+                    && input["action"] == "shell"
+                    && input["resources"][0] == "ls"
+            }),
+            "{calls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn skill_domain_lists_discovered_skills_and_stubs_unsupported() {
+        let dir = tempfile::tempdir().unwrap();
+        let skill_dir = dir.path().join(".agents").join("skills").join("demo");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: demo\ndescription: Demo skill\n---\n\n# Demo\nBody\n",
+        )
+        .unwrap();
+        let entry = dir.path().join("p.js");
+        std::fs::write(
+            &entry,
+            r#"export default {
+  id: "acme.ctx-skill",
+  setup: async (ctx) => {
+    await ctx.tool.transform((editor) => editor.add({
+      name: "skill_ops",
+      description: "Skill ops",
+      input: { type: "object" },
+      execute: async () => {
+        const listed = await ctx.skill.list();
+        let transformMessage = null;
+        try { await ctx.skill.transform(() => {}); }
+        catch (error) { transformMessage = String((error && error.message) || error); }
+        return { content: JSON.stringify({ listed, transformMessage }) };
+      },
+    }));
+  },
+};
+"#,
+        )
+        .unwrap();
+        let loaded = load_local(&target_for(dir.path(), entry)).expect("load skill plugin");
+        activate(&loaded);
+        let ctx = stark_tools::ToolContext::new(
+            dir.path().to_path_buf(),
+            "chat-skill",
+            Arc::new(stark_tools::QuestionBroker::default()),
+        );
+        let outcome = stark_tools::dispatch("skill_ops", &json!({}), &ctx).await;
+        stark_tools::unregister_plugin_tools("acme.ctx-skill");
+        assert!(!outcome.is_error, "{outcome:?}");
+        let parsed: Value = serde_json::from_str(&outcome.content).unwrap();
+        assert!(
+            parsed["listed"]["location"]["directory"].is_string(),
+            "{parsed}"
+        );
+        let data = parsed["listed"]["data"].as_array().expect("skill data");
+        let demo = data
+            .iter()
+            .find(|entry| entry["id"] == "demo")
+            .unwrap_or_else(|| panic!("demo skill missing: {data:?}"));
+        assert_eq!(demo["name"], "demo");
+        assert_eq!(demo["description"], "Demo skill");
+        assert!(
+            demo["path"]
+                .as_str()
+                .unwrap_or_default()
+                .ends_with("SKILL.md"),
+            "{demo}"
+        );
+        assert_eq!(demo["content"], "# Demo\nBody", "{demo}");
+        assert!(
+            parsed["transformMessage"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("not available in the Stark JS host yet"),
+            "{parsed}"
+        );
     }
 }

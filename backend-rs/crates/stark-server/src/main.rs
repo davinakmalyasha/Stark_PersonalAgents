@@ -855,6 +855,7 @@ async fn main() -> anyhow::Result<()> {
     let _goal_rpc = stark_core::plugins::register_goal_rpc(state.store.clone());
     let _browser_runtime = browser_runtime::register(state.clone());
     stark_js_host::set_form_bridge(Some(permissions::server_form_bridge(state.forms.clone())));
+    stark_js_host::set_context_bridge(Some(permissions::server_context_bridge(state.clone())));
     // Upstream boots the home Iroh endpoint at start when machines are
     // enabled and any are already known (lazy otherwise, on first invite).
     if stark_config::flags::enabled("machines") {
@@ -24124,6 +24125,204 @@ mod tests {
         let parsed: Value = serde_json::from_str(&data).unwrap();
         assert_eq!(parsed["delta"], json!({}));
         assert_eq!(parsed["text"], "Legacy notice text");
+    }
+
+    #[tokio::test]
+    async fn context_bridge_serves_ctx_domains_from_server_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
+        let created = session_create_handler(
+            State(state.clone()),
+            Json(SessionCreateRequest {
+                id: Some("ses-ctx".to_string()),
+                parent_id: None,
+                title: Some("Bridge session".to_string()),
+                agent: Some("developer".to_string()),
+                model: None,
+                location: Some(json!({"directory": work.to_string_lossy()})),
+                metadata: None,
+                permissions: None,
+            }),
+        )
+        .await;
+        assert_eq!(created.status(), StatusCode::OK);
+        let bridge = permissions::server_context_bridge(state.clone());
+        let cancel = CancellationToken::new();
+
+        let listed = bridge
+            .call(
+                "permission",
+                "list",
+                json!({"sessionID": "ses-ctx"}),
+                cancel.clone(),
+            )
+            .await
+            .expect("permission list");
+        assert_eq!(listed, json!([]));
+        let asked = state
+            .permissions
+            .ask(stark_tools::PermissionAskInput {
+                id: None,
+                session_id: "ses-ctx".to_string(),
+                agent: None,
+                action: "external_directory".to_string(),
+                resources: vec!["/outside".to_string()],
+                save: Some(vec!["/outside".to_string()]),
+                metadata: None,
+                source: None,
+                unattended: None,
+            })
+            .await
+            .expect("ask");
+        assert_eq!(asked.effect, "ask");
+        let listed = bridge
+            .call(
+                "permission",
+                "list",
+                json!({"sessionID": "ses-ctx"}),
+                cancel.clone(),
+            )
+            .await
+            .expect("permission list pending");
+        assert_eq!(listed[0]["id"], asked.id, "{listed}");
+        let fetched = bridge
+            .call(
+                "permission",
+                "get",
+                json!({"sessionID": "ses-ctx", "requestID": asked.id}),
+                cancel.clone(),
+            )
+            .await
+            .expect("permission get");
+        assert_eq!(fetched["id"], asked.id);
+        bridge
+            .call(
+                "permission",
+                "reply",
+                json!({
+                    "sessionID": "ses-ctx",
+                    "requestID": asked.id,
+                    "decision": "always",
+                }),
+                cancel.clone(),
+            )
+            .await
+            .expect("permission reply");
+        let after = bridge
+            .call(
+                "permission",
+                "assert",
+                json!({
+                    "sessionID": "ses-ctx",
+                    "action": "external_directory",
+                    "resources": ["/outside"],
+                }),
+                cancel.clone(),
+            )
+            .await;
+        assert!(after.is_ok(), "{after:?}");
+        let missing = bridge
+            .call(
+                "permission",
+                "reply",
+                json!({
+                    "sessionID": "ses-ctx",
+                    "requestID": "per_missing",
+                    "decision": "once",
+                }),
+                cancel.clone(),
+            )
+            .await
+            .expect_err("missing request");
+        assert_eq!(missing.tag, "Permission.NotFoundError");
+
+        state
+            .store
+            .credential_create(
+                "cred_ctx",
+                "https://example.invalid",
+                "Ctx",
+                &json!({"type": "key", "key": "sk-ctx"}),
+                false,
+            )
+            .await
+            .expect("create credential");
+        bridge
+            .call(
+                "credential",
+                "activate",
+                json!({"credentialID": "cred_ctx"}),
+                cancel.clone(),
+            )
+            .await
+            .expect("credential activate");
+        let active = state
+            .store
+            .credential_get("cred_ctx")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(active.active);
+        let missing_cred = bridge
+            .call(
+                "credential",
+                "activate",
+                json!({"credentialID": "cred_missing"}),
+                cancel.clone(),
+            )
+            .await
+            .expect_err("missing credential");
+        assert_eq!(missing_cred.tag, "CredentialNotFoundError");
+
+        let agents = bridge
+            .call("agent", "list", json!({}), cancel.clone())
+            .await
+            .expect("agent list");
+        let agent_list = agents.as_array().expect("agent array");
+        assert!(!agent_list.is_empty(), "{agents}");
+        let agent_id = agent_list[0]["id"].as_str().unwrap().to_string();
+        let agent = bridge
+            .call("agent", "get", json!({"agentID": agent_id}), cancel.clone())
+            .await
+            .expect("agent get");
+        assert_eq!(agent["id"], agent_id);
+        let models = bridge
+            .call("model", "list", json!({}), cancel.clone())
+            .await
+            .expect("model list");
+        assert!(!models.as_array().unwrap().is_empty(), "{models}");
+        let default_model = bridge
+            .call("model", "default", json!({}), cancel.clone())
+            .await
+            .expect("model default");
+        assert!(default_model.is_object() || default_model.is_null());
+        let providers = bridge
+            .call("provider", "list", json!({}), cancel.clone())
+            .await
+            .expect("provider list");
+        assert!(!providers.as_array().unwrap().is_empty(), "{providers}");
+        let provider = bridge
+            .call(
+                "provider",
+                "get",
+                json!({"providerID": "opencode"}),
+                cancel.clone(),
+            )
+            .await
+            .expect("provider get");
+        assert_eq!(provider["id"], "opencode");
+        let mcp = bridge
+            .call("mcp", "list", json!({}), cancel.clone())
+            .await
+            .expect("mcp list");
+        assert!(mcp.is_array(), "{mcp}");
+        let references = bridge
+            .call("reference", "list", json!({}), cancel)
+            .await
+            .expect("reference list");
+        assert!(references.is_array(), "{references}");
     }
 
     #[tokio::test]

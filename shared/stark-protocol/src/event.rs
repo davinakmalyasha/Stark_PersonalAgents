@@ -56,13 +56,20 @@ impl Delta {
     /// A running Code Mode `execute` progress publication: call rows and
     /// file diffs. Mirrors OpenCode's `context.progress` metadata.
     pub fn tool_progress(metadata: Value) -> Self {
+        Self::tool_progress_for("execute", metadata)
+    }
+
+    /// A progress publication from any tool call (upstream
+    /// `Tool.Context.progress`). Each update replaces the call's progress
+    /// metadata; the delta carries the tool's effective name.
+    pub fn tool_progress_for(tool: impl Into<String>, metadata: Value) -> Self {
         Self {
             kind: "tool_progress".to_string(),
             text: String::new(),
             agent: None,
             model: None,
             ts: None,
-            tool: Some("execute".to_string()),
+            tool: Some(tool.into()),
             args: None,
             ok: None,
             ms: None,

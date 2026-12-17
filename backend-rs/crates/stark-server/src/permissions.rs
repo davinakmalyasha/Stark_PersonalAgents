@@ -10,7 +10,9 @@
 use super::*;
 
 use stark_core::PermissionService;
-use stark_js_host::{FormBridge, FormBridgeError, FormBridgeFuture};
+use stark_js_host::{
+    ContextBridge, ContextBridgeFuture, FormBridge, FormBridgeError, FormBridgeFuture,
+};
 use stark_tools::PermissionAskInput;
 
 /// Builds the permission service with its event relay channel.
@@ -80,6 +82,552 @@ impl ServerFormBridge {
 
 pub(crate) fn server_form_bridge(forms: Arc<stark_core::FormService>) -> Arc<dyn FormBridge> {
     Arc::new(ServerFormBridge::new(forms))
+}
+
+/// Bridges the server's shared services/state to JS plugins for
+/// server-backed `ctx` domains (`permission`, `credential`, `agent`,
+/// `model`, `provider`, `mcp`, `reference`).
+pub(crate) struct ServerContextBridge {
+    state: ServerState,
+}
+
+pub(crate) fn server_context_bridge(state: ServerState) -> Arc<dyn ContextBridge> {
+    Arc::new(ServerContextBridge { state })
+}
+
+/// Builds a tagged bridge error in the tagged envelope shape the JS
+/// host rethrows (`_tag`, `message`, optional field).
+fn context_bridge_invalid(message: impl Into<String>, field: &str) -> FormBridgeError {
+    FormBridgeError::new("InvalidRequestError", message).with_field(field)
+}
+
+fn context_bridge_required_str(input: &Value, field: &str) -> Result<String, FormBridgeError> {
+    match input.get(field) {
+        Some(Value::String(text)) if !text.is_empty() => Ok(text.clone()),
+        Some(Value::String(_)) => Err(context_bridge_invalid(
+            format!("{field} must be a non-empty string"),
+            field,
+        )),
+        _ => Err(context_bridge_invalid(
+            format!("{field} is required"),
+            field,
+        )),
+    }
+}
+
+fn context_bridge_string_array(
+    input: &Value,
+    field: &str,
+    required: bool,
+) -> Result<Option<Vec<String>>, FormBridgeError> {
+    match input.get(field) {
+        None | Some(Value::Null) if !required => Ok(None),
+        Some(Value::Array(items)) => {
+            let mut values = Vec::with_capacity(items.len());
+            for item in items {
+                match item.as_str() {
+                    Some(text) => values.push(text.to_string()),
+                    None => {
+                        return Err(context_bridge_invalid(
+                            format!("{field} must contain only strings"),
+                            field,
+                        ));
+                    }
+                }
+            }
+            Ok(Some(values))
+        }
+        None | Some(Value::Null) => Err(context_bridge_invalid(
+            format!("{field} is required"),
+            field,
+        )),
+        Some(_) => Err(context_bridge_invalid(
+            format!("{field} must be an array of strings"),
+            field,
+        )),
+    }
+}
+
+fn permission_bridge_error(
+    error: stark_tools::PermissionAskError,
+    session_id: &str,
+    request_id: Option<&str>,
+) -> FormBridgeError {
+    use stark_tools::PermissionAskError as E;
+    match error {
+        E::Blocked {
+            message,
+            permission,
+            ..
+        } => {
+            let message = if message.is_empty() {
+                format!("Permission denied: {permission}")
+            } else {
+                message
+            };
+            FormBridgeError::new("Permission.BlockedError", message)
+        }
+        E::Declined => FormBridgeError::new("Permission.DeclinedError", "Permission declined"),
+        E::Corrected(feedback) => FormBridgeError::new("Permission.CorrectedError", feedback),
+        E::NotFound => FormBridgeError::new(
+            "Permission.NotFoundError",
+            format!(
+                "Permission request not found: {}",
+                request_id.unwrap_or_default()
+            ),
+        ),
+        E::SessionNotFound => FormBridgeError::new(
+            "SessionNotFoundError",
+            format!("Session not found: {session_id}"),
+        ),
+        E::AlreadyExists(id) => FormBridgeError::new(
+            "Permission.AlreadyExistsError",
+            format!("Permission request already pending: {id}"),
+        )
+        .with_id(id),
+        E::Internal(message) => FormBridgeError::new("InternalError", message),
+    }
+}
+
+fn context_bridge_permission(
+    state: &ServerState,
+    method: &str,
+    input: Value,
+    cancel: CancellationToken,
+) -> ContextBridgeFuture<'static, Value> {
+    let state = state.clone();
+    let method = method.to_string();
+    Box::pin(async move {
+        match method.as_str() {
+            "list" => {
+                let session_id = context_bridge_required_str(&input, "sessionID")?;
+                if state
+                    .store
+                    .get_chat(&session_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_none()
+                {
+                    return Err(FormBridgeError::new(
+                        "SessionNotFoundError",
+                        format!("Session not found: {session_id}"),
+                    ));
+                }
+                let requests: Vec<Value> = state
+                    .permissions
+                    .for_session(&session_id)
+                    .await
+                    .iter()
+                    .map(stark_core::PermissionRequest::to_json)
+                    .collect();
+                Ok(Value::Array(requests))
+            }
+            "get" => {
+                let session_id = context_bridge_required_str(&input, "sessionID")?;
+                let request_id = context_bridge_required_str(&input, "requestID")?;
+                if state
+                    .store
+                    .get_chat(&session_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_none()
+                {
+                    return Err(FormBridgeError::new(
+                        "SessionNotFoundError",
+                        format!("Session not found: {session_id}"),
+                    ));
+                }
+                match state.permissions.get(&request_id).await {
+                    Some(request) if request.session_id == session_id => Ok(request.to_json()),
+                    _ => Err(FormBridgeError::new(
+                        "Permission.NotFoundError",
+                        format!("Permission request not found: {request_id}"),
+                    )),
+                }
+            }
+            "reply" => {
+                let decision = context_bridge_required_str(&input, "decision")?;
+                if !matches!(decision.as_str(), "once" | "always" | "reject") {
+                    return Err(context_bridge_invalid(
+                        "decision must be once, always, or reject",
+                        "decision",
+                    ));
+                }
+                let message = match input.get("message") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(text)) => Some(text.clone()),
+                    Some(_) => {
+                        return Err(context_bridge_invalid(
+                            "message must be a string",
+                            "message",
+                        ));
+                    }
+                };
+                let session_id = context_bridge_required_str(&input, "sessionID")?;
+                let request_id = context_bridge_required_str(&input, "requestID")?;
+                if state
+                    .store
+                    .get_chat(&session_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_none()
+                {
+                    return Err(FormBridgeError::new(
+                        "SessionNotFoundError",
+                        format!("Session not found: {session_id}"),
+                    ));
+                }
+                match state.permissions.get(&request_id).await {
+                    Some(request) if request.session_id == session_id => {}
+                    _ => {
+                        return Err(FormBridgeError::new(
+                            "Permission.NotFoundError",
+                            format!("Permission request not found: {request_id}"),
+                        ));
+                    }
+                }
+                match state
+                    .permissions
+                    .reply(&request_id, &decision, message.as_deref())
+                    .await
+                {
+                    Ok(()) => Ok(Value::Null),
+                    Err(error) => Err(permission_bridge_error(
+                        error,
+                        &session_id,
+                        Some(&request_id),
+                    )),
+                }
+            }
+            "assert" => {
+                let session_id = context_bridge_required_str(&input, "sessionID")?;
+                let action = context_bridge_required_str(&input, "action")?;
+                let resources =
+                    context_bridge_string_array(&input, "resources", true)?.unwrap_or_default();
+                let save = context_bridge_string_array(&input, "save", false)?;
+                let agent = match input.get("agent") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(text)) => Some(text.clone()),
+                    Some(_) => {
+                        return Err(context_bridge_invalid("agent must be a string", "agent"));
+                    }
+                };
+                let metadata = match input.get("metadata") {
+                    None | Some(Value::Null) => None,
+                    Some(value @ Value::Object(_)) => Some(value.clone()),
+                    Some(_) => {
+                        return Err(context_bridge_invalid(
+                            "metadata must be an object",
+                            "metadata",
+                        ));
+                    }
+                };
+                let source = match input.get("source") {
+                    None | Some(Value::Null) => None,
+                    Some(value @ Value::Object(_)) => Some(value.clone()),
+                    Some(_) => {
+                        return Err(context_bridge_invalid("source must be an object", "source"));
+                    }
+                };
+                let ask = stark_tools::PermissionAskInput {
+                    id: None,
+                    session_id: session_id.clone(),
+                    agent,
+                    action,
+                    resources,
+                    save,
+                    metadata,
+                    source,
+                    unattended: None,
+                };
+                match state.permissions.assert(ask, cancel).await {
+                    Ok(()) => Ok(Value::Null),
+                    Err(error) => Err(permission_bridge_error(error, &session_id, None)),
+                }
+            }
+            other => Err(FormBridgeError::new(
+                "InvalidRequestError",
+                format!("unknown permission method: {other}"),
+            )),
+        }
+    })
+}
+
+fn context_bridge_credential(
+    state: &ServerState,
+    method: &str,
+    input: Value,
+) -> ContextBridgeFuture<'static, Value> {
+    let store = state.store.clone();
+    let method = method.to_string();
+    Box::pin(async move {
+        match method.as_str() {
+            "activate" => {
+                let credential_id = context_bridge_required_str(&input, "credentialID")?;
+                match store.credential_activate(&credential_id).await {
+                    Ok(true) => Ok(Value::Null),
+                    Ok(false) => Err(FormBridgeError::new(
+                        "CredentialNotFoundError",
+                        format!("credential not found: {credential_id}"),
+                    )),
+                    Err(error) => Err(FormBridgeError::new(
+                        "InvalidRequestError",
+                        error.to_string(),
+                    )),
+                }
+            }
+            other => Err(FormBridgeError::new(
+                "InvalidRequestError",
+                format!("unknown credential method: {other}"),
+            )),
+        }
+    })
+}
+
+fn context_bridge_agent(
+    state: &ServerState,
+    method: &str,
+    input: Value,
+) -> ContextBridgeFuture<'static, Value> {
+    let state = state.clone();
+    let method = method.to_string();
+    Box::pin(async move {
+        let registry = crate::agent_registry(&state);
+        match method.as_str() {
+            "list" => Ok(Value::Array(
+                registry
+                    .list()
+                    .iter()
+                    .map(crate::aliases::agent_info)
+                    .collect(),
+            )),
+            "get" => {
+                let agent_id = context_bridge_required_str(&input, "agentID")?;
+                match registry.get(&agent_id) {
+                    Some(agent) => Ok(crate::aliases::agent_info(agent)),
+                    None => Err(FormBridgeError::new(
+                        "AgentNotFoundError",
+                        format!("agent not found: {agent_id}"),
+                    )),
+                }
+            }
+            other => Err(FormBridgeError::new(
+                "InvalidRequestError",
+                format!("unknown agent method: {other}"),
+            )),
+        }
+    })
+}
+
+fn context_bridge_model(
+    state: &ServerState,
+    method: &str,
+    input: Value,
+) -> ContextBridgeFuture<'static, Value> {
+    let config = state.config.clone();
+    let method = method.to_string();
+    Box::pin(async move {
+        match method.as_str() {
+            "list" => {
+                if let Some(types) = input.get("types").and_then(Value::as_array) {
+                    let wants_chat = types.iter().any(|kind| kind.as_str() == Some("chat"));
+                    if !wants_chat {
+                        return Ok(Value::Array(Vec::new()));
+                    }
+                }
+                let mut models = Vec::new();
+                for provider in config.provider_summaries() {
+                    for model in &provider.models {
+                        models.push(crate::aliases::model_info(&provider.id, model));
+                    }
+                }
+                Ok(Value::Array(models))
+            }
+            "default" => {
+                let summaries = config.provider_summaries();
+                let active = config.active_provider();
+                let found = summaries
+                    .iter()
+                    .find(|provider| provider.id == active)
+                    .and_then(|provider| {
+                        provider
+                            .models
+                            .iter()
+                            .find(|model| {
+                                model.id == provider.default_model
+                                    || model.key == provider.default_model
+                            })
+                            .map(|model| crate::aliases::model_info(&provider.id, model))
+                    })
+                    .unwrap_or(Value::Null);
+                Ok(found)
+            }
+            other => Err(FormBridgeError::new(
+                "InvalidRequestError",
+                format!("unknown model method: {other}"),
+            )),
+        }
+    })
+}
+
+fn provider_info(provider: &stark_config::ProviderSummary) -> Value {
+    json!({
+        "id": provider.id,
+        "name": provider.label,
+        "activation": "auto",
+        "package": "",
+    })
+}
+
+fn context_bridge_provider(
+    state: &ServerState,
+    method: &str,
+    input: Value,
+) -> ContextBridgeFuture<'static, Value> {
+    let config = state.config.clone();
+    let method = method.to_string();
+    Box::pin(async move {
+        match method.as_str() {
+            "list" => Ok(Value::Array(
+                config
+                    .provider_summaries()
+                    .iter()
+                    .map(provider_info)
+                    .collect(),
+            )),
+            "get" => {
+                let provider_id = context_bridge_required_str(&input, "providerID")?;
+                match config
+                    .provider_summaries()
+                    .into_iter()
+                    .find(|provider| provider.id.eq_ignore_ascii_case(&provider_id))
+                {
+                    Some(provider) => Ok(provider_info(&provider)),
+                    None => Err(FormBridgeError::new(
+                        "ProviderNotFoundError",
+                        format!("provider not found: {provider_id}"),
+                    )),
+                }
+            }
+            other => Err(FormBridgeError::new(
+                "InvalidRequestError",
+                format!("unknown provider method: {other}"),
+            )),
+        }
+    })
+}
+
+fn context_bridge_reference(
+    state: &ServerState,
+    method: &str,
+) -> ContextBridgeFuture<'static, Value> {
+    let state = state.clone();
+    let method = method.to_string();
+    Box::pin(async move {
+        match method.as_str() {
+            "list" => {
+                let workspace = state.harness_root.clone();
+                let documents: Vec<(String, Value)> =
+                    stark_config::document::load_documents(&state.harness_root, Some(&workspace))
+                        .into_iter()
+                        .map(|entry| (entry.source, entry.value))
+                        .collect();
+                let references = stark_core::references::list_references(
+                    &documents,
+                    &workspace,
+                    &state.harness_root,
+                );
+                let out: Vec<Value> = references
+                    .iter()
+                    .map(|reference| {
+                        use stark_core::references::ReferenceSource;
+                        let source = match &reference.source {
+                            ReferenceSource::Local { path, .. } => {
+                                json!({"type": "local", "path": path})
+                            }
+                            ReferenceSource::Git {
+                                repository, branch, ..
+                            } => {
+                                let mut source = json!({"type": "git", "repository": repository});
+                                if let Some(branch) = branch {
+                                    source["branch"] = json!(branch);
+                                }
+                                source
+                            }
+                        };
+                        let mut info = json!({
+                            "name": reference.name,
+                            "path": reference.path,
+                            "source": source,
+                        });
+                        if let Some(description) = &reference.description {
+                            info["description"] = json!(description);
+                        }
+                        if let Some(hidden) = reference.hidden {
+                            info["hidden"] = json!(hidden);
+                        }
+                        info
+                    })
+                    .collect();
+                Ok(Value::Array(out))
+            }
+            other => Err(FormBridgeError::new(
+                "InvalidRequestError",
+                format!("unknown reference method: {other}"),
+            )),
+        }
+    })
+}
+
+impl ContextBridge for ServerContextBridge {
+    fn call<'a>(
+        &'a self,
+        domain: &'a str,
+        method: &'a str,
+        input: Value,
+        cancel: CancellationToken,
+    ) -> ContextBridgeFuture<'a, Value> {
+        match domain {
+            "permission" => context_bridge_permission(&self.state, method, input, cancel),
+            "credential" => context_bridge_credential(&self.state, method, input),
+            "agent" => context_bridge_agent(&self.state, method, input),
+            "model" => context_bridge_model(&self.state, method, input),
+            "provider" => context_bridge_provider(&self.state, method, input),
+            "mcp" => {
+                let method = method.to_string();
+                Box::pin(async move {
+                    match method.as_str() {
+                        "list" => {
+                            let servers: Vec<Value> = stark_tools::McpManager::global()
+                                .map(|manager| {
+                                    manager
+                                        .status_snapshot()
+                                        .iter()
+                                        .map(mcp_server_info)
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            Ok(Value::Array(servers))
+                        }
+                        other => Err(FormBridgeError::new(
+                            "InvalidRequestError",
+                            format!("unknown mcp method: {other}"),
+                        )),
+                    }
+                })
+            }
+            "reference" => context_bridge_reference(&self.state, method),
+            other => Box::pin(async move {
+                Err(FormBridgeError::new(
+                    "InvalidRequestError",
+                    format!("unknown context bridge domain: {other}"),
+                ))
+            }),
+        }
+    }
 }
 
 fn form_bridge_invalid(message: impl Into<String>, field: Option<&str>) -> FormBridgeError {

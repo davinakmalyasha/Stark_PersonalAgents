@@ -77,7 +77,7 @@ fn agent_mode(agent: &stark_config::EffectiveAgent) -> &'static str {
     }
 }
 
-fn agent_info(agent: &stark_config::EffectiveAgent) -> Value {
+pub(crate) fn agent_info(agent: &stark_config::EffectiveAgent) -> Value {
     let mut info = json!({
         "id": agent.key,
         "name": agent.display,
@@ -128,7 +128,7 @@ pub(crate) async fn agent_get_handler(
 // ---------------------------------------------------------------------------
 // Models / providers
 
-fn model_info(provider_id: &str, model: &stark_config::ModelSummary) -> Value {
+pub(crate) fn model_info(provider_id: &str, model: &stark_config::ModelSummary) -> Value {
     json!({
         "id": model.id,
         "modelID": model.id,

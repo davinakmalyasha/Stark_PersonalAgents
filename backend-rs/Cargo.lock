@@ -6658,6 +6658,7 @@ dependencies = [
  "oxc_span",
  "rquickjs-core",
  "serde_json",
+ "stark-config",
  "stark-tools",
  "tempfile",
  "tokio",

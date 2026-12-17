@@ -1212,10 +1212,30 @@ fn spec_name(spec: &Value) -> &str {
 // contract — `backend-rs/specs/tool-specs.json` is unchanged).
 // ---------------------------------------------------------------------------
 
-/// Handler future for a dynamic plugin tool: `(input, call_context)`
+/// Execution environment for one dynamic plugin tool call: the
+/// cooperative cancellation token from `ToolContext.cancel` and the
+/// progress sink wired to `ToolContext.code_delta` (emits a
+/// `tool_progress` delta tagged with the tool name).
+#[derive(Clone)]
+pub struct DynamicCallEnv {
+    pub cancel: tokio_util::sync::CancellationToken,
+    pub progress: Option<Arc<dyn Fn(Value) + Send + Sync>>,
+}
+
+impl Default for DynamicCallEnv {
+    fn default() -> Self {
+        Self {
+            cancel: tokio_util::sync::CancellationToken::new(),
+            progress: None,
+        }
+    }
+}
+
+/// Handler future for a dynamic plugin tool: `(input, call_context, env)`
 /// JSON in, upstream `Tool.Result` JSON out (or an error message).
 pub type DynamicToolFuture = std::pin::Pin<Box<dyn Future<Output = Result<Value, String>> + Send>>;
-pub type DynamicToolHandler = Arc<dyn Fn(Value, Value) -> DynamicToolFuture + Send + Sync>;
+pub type DynamicToolHandler =
+    Arc<dyn Fn(Value, Value, DynamicCallEnv) -> DynamicToolFuture + Send + Sync>;
 /// Hooks receive the full event object and return it (possibly
 /// mutated in place by the JS hook); the host bridge always returns
 /// the event object, mirroring upstream copying mutated
@@ -1228,9 +1248,9 @@ pub type DynamicHookHandler = Arc<dyn Fn(Value) -> DynamicToolFuture + Send + Sy
 pub type OverrideCall = Arc<dyn Fn(String, Value) -> DynamicToolFuture + Send + Sync>;
 /// A plugin's replacement execute for an existing tool (upstream
 /// `ToolEditor.update` on a foreign tool): receives the input, the
-/// call-context JSON, and the original-call capability.
+/// call-context JSON, the original-call capability, and the call env.
 pub type OverrideHandler =
-    Arc<dyn Fn(Value, Value, OverrideCall) -> DynamicToolFuture + Send + Sync>;
+    Arc<dyn Fn(Value, Value, OverrideCall, DynamicCallEnv) -> DynamicToolFuture + Send + Sync>;
 
 #[derive(Clone)]
 pub struct DynamicToolDef {
@@ -1624,11 +1644,47 @@ fn hook_event(tool: &str, input: Value, ctx: &ToolContext) -> Value {
         "tool": tool,
         "sessionID": ctx.chat_id,
         "agent": ctx.mode,
-        "messageID": "",
-        "id": "",
+        "messageID": ctx.message_id.clone().unwrap_or_default(),
+        "id": ctx.tool_call_id.clone().unwrap_or_default(),
         "codemode": ctx.in_program,
         "info": Value::Null,
         "input": input,
+    })
+}
+
+/// Builds the dynamic-call execution environment from `ToolContext`:
+/// cancellation follows `ctx.cancel`; progress maps onto a named
+/// `tool_progress` delta when a delta sink is attached.
+fn dynamic_call_env(ctx: &ToolContext, tool_name: &str) -> DynamicCallEnv {
+    let progress = ctx.code_delta.as_ref().map(|emit| {
+        let emit = emit.clone();
+        let tool_name = tool_name.to_string();
+        Arc::new(move |metadata: Value| {
+            emit(stark_contract::Delta::tool_progress_for(
+                tool_name.clone(),
+                metadata,
+            ));
+        }) as Arc<dyn Fn(Value) + Send + Sync>
+    });
+    DynamicCallEnv {
+        cancel: ctx.cancel.clone(),
+        progress,
+    }
+}
+
+/// Upstream `Tool.Context` base fields (without the JS-provided
+/// `signal`/`progress`/`tool` members): `messageID` is the assistant
+/// message id and `id` is the tool call id stamped on the dispatch
+/// context.
+fn dynamic_call_context(ctx: &ToolContext) -> Value {
+    json!({
+        "sessionID": ctx.chat_id,
+        "agent": ctx.mode,
+        "messageID": ctx.message_id.clone().unwrap_or_default(),
+        "id": ctx.tool_call_id.clone().unwrap_or_default(),
+        "codemode": ctx.in_program,
+        "cwd": ctx.current_dir().to_string_lossy(),
+        "workspaceID": ctx.workspace_id,
     })
 }
 
@@ -1797,16 +1853,9 @@ async fn dispatch_dynamic_tool(
     if let Some(message) = validate_tool_input(&input, &current.parameters) {
         return ToolOutcome::err(message);
     }
-    let call_context = json!({
-        "sessionID": ctx.chat_id,
-        "agent": ctx.mode,
-        "messageID": "",
-        "id": "",
-        "codemode": ctx.in_program,
-        "cwd": ctx.current_dir().to_string_lossy(),
-        "workspaceID": ctx.workspace_id,
-    });
-    let result_or_error = (current.handler)(input.clone(), call_context).await;
+    let call_context = dynamic_call_context(ctx);
+    let env = dynamic_call_env(ctx, &current_name);
+    let result_or_error = (current.handler)(input.clone(), call_context, env).await;
     let mut outcome = match &result_or_error {
         Ok(result) => outcome_from_result(result, current.output_schema.as_ref()),
         Err(message) => ToolOutcome::err(message.clone()),
@@ -1966,15 +2015,8 @@ async fn dispatch_override_chain(
             return blocked;
         }
     }
-    let call_context = json!({
-        "sessionID": ctx.chat_id,
-        "agent": ctx.mode,
-        "messageID": "",
-        "id": "",
-        "codemode": ctx.in_program,
-        "cwd": ctx.current_dir().to_string_lossy(),
-        "workspaceID": ctx.workspace_id,
-    });
+    let call_context = dynamic_call_context(ctx);
+    let env = dynamic_call_env(ctx, name);
     // Bottom: the original tool via the full pipeline.
     let bottom_ctx = ctx
         .clone()
@@ -1989,12 +2031,14 @@ async fn dispatch_override_chain(
         let below = current.clone();
         let handler = handler.clone();
         let call_context = call_context.clone();
+        let env = env.clone();
         let own_name = own_name.clone();
         let ctx_clone = ctx.clone();
         current = Arc::new(move |tool_name, tool_input| {
             let below = below.clone();
             let handler = handler.clone();
             let call_context = call_context.clone();
+            let env = env.clone();
             let own_name = own_name.clone();
             let ctx_clone = ctx_clone.clone();
             Box::pin(async move {
@@ -2002,7 +2046,7 @@ async fn dispatch_override_chain(
                     let inner_ctx = ctx_clone.clone().with_nested_call(true);
                     return dispatch_via_blocking(tool_name, tool_input, inner_ctx).await;
                 }
-                handler(tool_input, call_context, below).await
+                handler(tool_input, call_context, below, env).await
             })
         });
     }

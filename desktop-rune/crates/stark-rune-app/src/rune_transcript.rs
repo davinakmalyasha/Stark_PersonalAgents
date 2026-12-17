@@ -7777,29 +7777,33 @@ mod tests {
             !rt.find_all_by_role("button", "Copy response").is_empty(),
             "agent footer copy mounted"
         );
-        // The user bubble's corner chevron ("More actions") opens the
-        // canonical popup menu: Copy / Fork / Undo-or-Revert, wired to
-        // Stark's fork/rewind flows.
-        let mut buttons = rt.find_all_by_role("button", "More actions");
-        assert!(
-            !buttons.is_empty(),
-            "user menu chevron mounted ({} buttons)",
-            rt.elements()
-                .iter()
-                .filter(|e| e.role == "button")
-                .map(|e| e.label.clone().unwrap_or_default())
-                .collect::<Vec<_>>()
-                .join(",")
-        );
-        let path = buttons.remove(0).path.clone();
-        rt.click(&path);
+        // Prompt hover footer: upstream puts Fork and Undo-or-Revert
+        // beside Copy on hover (no corner chevron at this rev).
+        let (ux, uy) = rt
+            .find("u-short-user/bubble")
+            .or_else(|| rt.find("u-short-user"))
+            .expect("user bubble");
+        rt.pointer_move(ux, uy);
+        rt.settle_all();
         rt.frame(0.0);
+        assert!(
+            !rt.find_all_by_role("button", "Fork from here").is_empty(),
+            "hover footer fork action mounted"
+        );
+        assert!(
+            !rt.find_all_by_role("button", "Undo").is_empty(),
+            "latest prompt offers Undo (not Revert)"
+        );
+        // Right-click opens the combined context menu: Copy / Fork /
+        // Undo-or-Revert, wired to Stark's fork/rewind flows.
+        rt.secondary_down(ux, uy);
+        rt.secondary_up(ux, uy);
         rt.settle_all();
         rt.frame(0.0);
         let item = |rt: &Runtime<RuneTranscriptState>, label: &str| {
             rt.elements()
                 .into_iter()
-                .find(|e| e.label.as_deref() == Some(label))
+                .find(|e| e.label.as_deref() == Some(label) && e.role == "menuitem")
                 .map(|e| e.path.clone())
         };
         assert!(item(&rt, "Copy message").is_some(), "menu copy mounted");
@@ -7859,12 +7863,15 @@ mod tests {
                 .find(|e| e.label.as_deref() == Some(label))
                 .map(|e| e.path.clone())
         };
-        let buttons = rt.find_all_by_role("button", "More actions");
-        assert!(!buttons.is_empty(), "pending row chevron mounted");
-        // The pending steer renders after the settled prompt: last chevron.
-        let path = buttons.last().expect("chevron").path.clone();
-        rt.click(&path);
+        let (px, py) = rt
+            .find("u-msg-queue-1/bubble")
+            .or_else(|| rt.find("u-msg-queue-1"))
+            .expect("pending steer bubble");
+        rt.pointer_move(px, py);
+        rt.settle_all();
         rt.frame(0.0);
+        rt.secondary_down(px, py);
+        rt.secondary_up(px, py);
         rt.settle_all();
         rt.frame(0.0);
         assert!(has_text(&rt, "Pending"), "pending header group mounted");
@@ -7884,12 +7891,16 @@ mod tests {
             "move-to-queue flips local delivery"
         );
         assert_eq!(rt.state.queue.items[0].kind, "follow_up");
-        // Reopen and delete the pending prompt.
-        let buttons = rt.find_all_by_role("button", "More actions");
-        assert!(!buttons.is_empty(), "chevron still mounted");
-        let path = buttons.last().expect("chevron").path.clone();
-        rt.click(&path);
+        // Reopen the context menu and delete the pending prompt.
+        let (px, py) = rt
+            .find("u-msg-queue-1/bubble")
+            .or_else(|| rt.find("u-msg-queue-1"))
+            .expect("pending steer bubble");
+        rt.pointer_move(px, py);
+        rt.settle_all();
         rt.frame(0.0);
+        rt.secondary_down(px, py);
+        rt.secondary_up(px, py);
         rt.settle_all();
         rt.frame(0.0);
         let delete_path = item(&rt, "Delete").expect("delete item");
@@ -9353,17 +9364,24 @@ mod tests {
             rt.find("permission-card").is_some(),
             "canonical permission dock owns the dock"
         );
-        assert!(rt.find("perm-once").is_some(), "allow once mounted");
+        // Compact permission dock (upstream `211e903e9`): a saveable request
+        // splits Allow always from the approval-options menu; Allow once
+        // lives in that menu, not as a second filled button.
         assert!(
             rt.find("perm-always").is_some(),
             "always mounted when saveable"
         );
+        assert!(
+            rt.find("perm-options").is_some(),
+            "approval options split button mounted"
+        );
+        assert!(rt.find("perm-once").is_none(), "allow once rides the menu");
         assert!(rt.find("perm-deny").is_some(), "deny mounted");
         assert!(
             rt.find("prompt").is_none(),
             "composer editor not built while the ask is pending"
         );
-        let (x, y) = rt.find("perm-once").expect("allow placed");
+        let (x, y) = rt.find("perm-always").expect("allow placed");
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.0);

@@ -63,13 +63,21 @@ if (-not $refRev) {
         (Join-Path $root "desktop-rune/crates/stark-rune-web/Cargo.toml")
     )
     foreach ($f in $starkFiles) {
-        $revs = (Select-String -Path $f -Pattern 'rev = "([0-9a-f]{40})"' -AllMatches).Matches | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
+        $hits = @(Select-String -Path $f -Pattern 'rev = "([0-9a-f]{40})"' -AllMatches)
+        $revs = @($hits | ForEach-Object { $_.Matches } | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
         foreach ($r in $revs) {
             if ($r -ne $refRev) {
                 Fail "$(Split-Path $f -Leaf) pins rune $r, reference pins $refRev"
             }
         }
-        if ($revs) { Ok "$(Split-Path $f -Leaf) rune rev == $refRev" }
+        if ($revs.Count -gt 0) {
+            Ok "$(Split-Path $f -Leaf) rune rev == $refRev"
+        } else {
+            # Upstream dropped its crates.io [patch.crates-io] Rune forks at
+            # 867889bac9, so the workspace manifest carries no Rune rev; the
+            # member manifests hold every pin.
+            Ok "$(Split-Path $f -Leaf) has no direct Rune rev pins"
+        }
     }
     $mainRs = Join-Path $root "desktop-rune/crates/stark-rune-app/src/main.rs"
     if ((Select-String -Path $mainRs -Pattern 'pub const RUNE_REV: &str = "([0-9a-f]{40})"').Matches.Groups[1].Value -ne $refRev) {

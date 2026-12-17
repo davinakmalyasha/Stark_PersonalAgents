@@ -25,11 +25,13 @@ Rune framework revs:
 
 | Consumer | Rune rev |
 |---|---|
-| reference (`vendor/opencode/packages/desktop/Cargo.toml`) pins | `a3d635d18b546e83f992b14a4a34e982c2214d51` |
-| `desktop-rune` pins (`desktop-rune/Cargo.toml` + `Cargo.lock`) | `a3d635d18b546e83f992b14a4a34e982c2214d51` |
+| reference (`vendor/opencode/packages/desktop/Cargo.toml`) pins | `867889bac9ed5d1a665f2fe2480d0469c8a65cc6` |
+| `desktop-rune` pins (`desktop-rune/crates/*/Cargo.toml` + `Cargo.lock`) | `867889bac9ed5d1a665f2fe2480d0469c8a65cc6` |
 
 `desktop-rune` is aligned to the reference Rune rev by the UI workstream
-(branch `feat/rune-ui-polishment`); `desktop-rune/crates/stark-rune-app`
+(branch `feat/rune-ui-v2.6`; at this rev upstream dropped its crates.io
+`[patch.crates-io]` Rune forks, so the workspace manifest carries no patch
+table); `desktop-rune/crates/stark-rune-app`
 path-depends on the canonical transcript crates in this submodule
 (`packages/desktop/crates/session-view`, `opencode-kit`, `opencode-ui`) so
 the chat renderer is byte-identical by construction. See

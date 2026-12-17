@@ -405,6 +405,18 @@ impl SettingsState {
         crate::prefs::save(&self.live);
     }
 
+    /// Toggle Sources chips under replies (upstream Experimental › Sources).
+    pub fn set_sources(&mut self, on: bool) {
+        self.live.sources = on;
+        crate::prefs::save(&self.live);
+    }
+
+    /// Toggle hover previews over Find match counts.
+    pub fn set_find_previews(&mut self, on: bool) {
+        self.live.find_previews = on;
+        crate::prefs::save(&self.live);
+    }
+
     /// Seed the per-workspace auto-accept rows from the caller's chats
     /// snapshot. Duplicate ids keep their first name.
     pub fn set_workspaces(&mut self, workspaces: Vec<(String, String)>) {
@@ -1745,6 +1757,28 @@ pub fn settings_sheet<S: SettingsHost + 'static>(s: &SettingsState, width: f32, 
             |s: &mut S, _tx: &mut rune::Tx| {
                 let next = !s.settings().live.auto_accept_permissions;
                 s.settings_mut().set_auto_accept_permissions(next);
+            },
+        ))
+        .child(toggle_row::<S>(
+            "settings-sources",
+            opencode_i18n::t!("rune.settings.experimental.row.sources.title"),
+            opencode_i18n::t!("rune.settings.experimental.row.sources.description"),
+            s.live.sources,
+            |s: &mut S, _tx: &mut rune::Tx| {
+                let next = !s.settings().live.sources;
+                s.settings_mut().set_sources(next);
+            },
+        ))
+        .child(toggle_row::<S>(
+            "settings-find-previews",
+            opencode_i18n::t!("rune.settings.experimental.row.findPreviews.title"),
+            opencode_i18n::t!(
+                "rune.settings.experimental.row.findPreviews.description"
+            ),
+            s.live.find_previews,
+            |s: &mut S, _tx: &mut rune::Tx| {
+                let next = !s.settings().live.find_previews;
+                s.settings_mut().set_find_previews(next);
             },
         ));
     for (workspace_id, name) in &s.workspaces {

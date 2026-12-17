@@ -2297,6 +2297,9 @@ pub fn shell_view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
                     .child(bar),
             );
         }
+        if let Some(preview) = opencode_feature_find::preview_overlay(s, &pal) {
+            root = root.child(preview);
+        }
     }
     if s.canvas.agents.selected.is_some() {
         root = root.child(crate::agents::agent_sheet::<ShellState>(&s.canvas.agents));
@@ -4021,9 +4024,13 @@ fn apply_find(s: &mut ShellState) {
     };
     // Open the canonical Find machine on this session (no Tx in scenes:
     // focus lands via the input flag; workers sync on poll frames).
+    let source_id = <ShellState as session_view::TimelineHost>::transcript_source_id(s);
     s.canonical_find
         .state
-        .step(opencode_feature_find::Event::Open { session: &session });
+        .step(opencode_feature_find::Event::Open {
+            source_id,
+            session: &session,
+        });
     s.canonical_find.input = rune::TextEdit::new("the");
     s.canonical_find.input.focused = true;
 }
@@ -5784,18 +5791,15 @@ mod tests {
             has_text(&rt, "How are you?"),
             "owner prompt renders canonically"
         );
-        // The canonical chevron rests hidden until the row is hovered;
-        // settle lands the hover track so the button mounts for a11y.
-        let (x, y) = rt.find("u-p1:message-1").expect("owner prompt row");
+        // Group rooms keep a Reply action in the prompt hover footer (and
+        // the right-click context menu).
+        let (x, y) = rt.find("u-p1:message-1/bubble").expect("owner prompt row");
         rt.pointer_move(x, y);
         rt.settle_all();
         rt.frame(0.0);
-        let buttons = rt.find_all_by_role("button", "More actions");
-        assert!(!buttons.is_empty(), "user row chevron mounted");
-        // Dispatching the menu's group Reply item seeds the composer reply
-        // thread (coordinate presses on the hover-faded chevron are not
-        // reliable through the modal in this harness, so drive the same
-        // dispatch the menu item runs).
+        let reply = rt.find_all_by_role("button", "Reply");
+        assert!(!reply.is_empty(), "group reply hover action mounted");
+        // Dispatching the group Reply action seeds the composer reply thread.
         use crate::canonical_host::GroupReplyHost as _;
         rt.state.group_reply("gp:p1", "p1:message-1");
         rt.invalidate();

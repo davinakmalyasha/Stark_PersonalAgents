@@ -115,6 +115,14 @@ pub struct LivePrefs {
     /// default for that workspace; an absent entry inherits it.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub auto_accept_by_workspace: std::collections::BTreeMap<String, bool>,
+    /// Show Sources chips under replies that searched or read pages
+    /// (upstream Experimental › Sources, default off).
+    #[serde(default)]
+    pub sources: bool,
+    /// Preview Find matches on hover over the match count
+    /// (upstream Experimental › Find previews, default off).
+    #[serde(default)]
+    pub find_previews: bool,
 }
 
 fn default_vocabulary() -> Vec<VocabularyEntry> {
@@ -140,6 +148,8 @@ impl Default for LivePrefs {
             show_turn_diffs: false,
             auto_accept_permissions: false,
             auto_accept_by_workspace: std::collections::BTreeMap::new(),
+            sources: false,
+            find_previews: false,
         }
     }
 }

@@ -69,19 +69,6 @@ fn session_waiting_in(thread: &RuneTranscriptState) -> Option<session_view::work
     (!thread.ask.batches.is_empty()).then_some(session_view::working::Waiting::Answer)
 }
 
-/// Subagents alone keeping the session live, once its own run is over
-/// (Desktop's `subagents_awaited`).
-fn subagents_awaited_in(thread: &RuneTranscriptState) -> usize {
-    if thread.live {
-        return 0;
-    }
-    thread
-        .child_runs
-        .values()
-        .filter(|(running, _)| *running)
-        .count()
-}
-
 /// Child-truth run state for a subagent call card: Stark polls child runs
 /// (`child_runs`: running flag + backend status), so a background child
 /// still running after its call completed reads Running, not Done.
@@ -115,6 +102,38 @@ fn subagent_run_in(
         result: None,
         error: None,
     }
+}
+
+/// "Forked from …" timeline data for a forked session's `SessionInfo`.
+fn session_fork_for(
+    info: &opencode_kit::model::SessionInfo,
+    session: &str,
+) -> Option<(i64, Option<usize>)> {
+    if info.parent.is_some() {
+        return None;
+    }
+    let source = info.fork_source()?;
+    (source != session).then_some((info.created, None))
+}
+
+fn fork_source_for(
+    info: &opencode_kit::model::SessionInfo,
+    title_of: impl Fn(&str) -> Option<String>,
+) -> Option<session_view::timeline::ForkSource> {
+    if info.parent.is_some() {
+        return None;
+    }
+    let id = info.fork_source()?;
+    if id == info.id.as_str() {
+        return None;
+    }
+    Some(match title_of(id) {
+        Some(title) => session_view::timeline::ForkSource::Known {
+            id: id.to_owned(),
+            title,
+        },
+        None => session_view::timeline::ForkSource::Unloaded { id: id.to_owned() },
+    })
 }
 
 /// Canonical transcript lookup for one thread (shared by all hosts).
@@ -317,6 +336,36 @@ impl SvTimelineHost for RuneTranscriptState {
     fn turn_diffs(&self) -> bool {
         self.settings.live.show_turn_diffs
     }
+    fn sources_enabled(&self) -> bool {
+        self.settings.live.sources
+    }
+    fn session_revert(&self, session: &str) -> Option<&str> {
+        (session == self.chat_id.as_str())
+            .then_some(self.rewind_staged.as_deref())
+            .flatten()
+    }
+    fn session_fork(&self, session: &str) -> Option<(i64, Option<usize>)> {
+        let info = self
+            .fork_sessions
+            .iter()
+            .find(|info| info.id.as_str() == session)?;
+        session_fork_for(info, session)
+    }
+    fn fork_source(&self, session: &str) -> Option<session_view::timeline::ForkSource> {
+        let info = self
+            .fork_sessions
+            .iter()
+            .find(|info| info.id.as_str() == session)?;
+        fork_source_for(info, |id| {
+            if id == self.chat_id.as_str() && !self.title.trim().is_empty() {
+                return Some(self.title.clone());
+            }
+            self.fork_sessions
+                .iter()
+                .find(|info| info.id.as_str() == id)
+                .map(|info| info.title.to_string())
+        })
+    }
     fn reveal_file(&mut self, path: &std::path::Path) -> bool {
         self.try_open_document_preview(path) || session_view::images::menu::reveal_with_system(path)
     }
@@ -378,21 +427,33 @@ impl SvTimelineHost for RuneTranscriptState {
     fn subagent_waiting(&self, child: &str) -> bool {
         child == self.chat_id.as_str() && subagent_waiting_in(self)
     }
-    fn user_menu(
+    fn user_actions(
         &self,
         p: &session_view::palette::Pal,
         session: &str,
         id: &str,
-        body: &str,
-        _pending: bool,
     ) -> Option<rune::El> {
         if session != self.chat_id.as_str() {
-            return session_view::timeline::default_user_menu(self, p, id, body);
+            return None;
         }
-        user_menu_impl(self, p, UserMenuRequest { session, id })
+        user_actions_for(self, p, session, id)
+    }
+    fn user_actions_version(&self, session: &str, id: &str) -> u64 {
+        if session != self.chat_id.as_str() {
+            return 0;
+        }
+        user_actions_version_for(self, session, id)
     }
     fn user_menu_open_on(&self, id: &str) -> bool {
         self.popup.open_at(&format!("user-menu-{id}"))
+    }
+    fn context_menu(
+        &mut self,
+        at: session_view::images::menu::MenuAt,
+        press: rune::PointerPress,
+        tx: &mut Tx,
+    ) {
+        prompt_context_menu(self, at, press, tx);
     }
     fn session_waiting(&self, session: &str) -> Option<session_view::working::Waiting> {
         if session == self.chat_id.as_str() {
@@ -426,6 +487,15 @@ impl SvTimelineHost for RuneTranscriptState {
     ) -> Option<rune::El> {
         tool_row_action_for::<RuneTranscriptState>(p, call, None)
     }
+    fn changed_file_actions(
+        &self,
+        p: &session_view::palette::Pal,
+        _session: &str,
+        file: session_view::ChangedFile,
+        row: &str,
+    ) -> Option<rune::El> {
+        changed_file_actions_for::<RuneTranscriptState>(p, None, file, row)
+    }
     fn code_links(
         &self,
         _session: &str,
@@ -451,13 +521,6 @@ impl SvTimelineHost for RuneTranscriptState {
     }
     fn shell_job_running(&self, job: &str) -> bool {
         self.shell_running(job)
-    }
-    fn subagents_awaited(&self, session: &str) -> usize {
-        if session == self.chat_id.as_str() {
-            subagents_awaited_in(self)
-        } else {
-            0
-        }
     }
     fn subagent_run(
         &self,
@@ -634,10 +697,8 @@ impl RuneTranscriptState {
         if fp != 0 && self.turn_diff_fp == fp {
             return;
         }
-        let mut cache: std::collections::HashMap<
-            String,
-            Vec<session_view::turn_diff::TurnDiffFile>,
-        > = std::collections::HashMap::new();
+        let mut raw: std::collections::HashMap<String, Vec<serde_json::Value>> =
+            std::collections::HashMap::new();
         let mut last_user: Option<String> = None;
         for row in &self.rows {
             if row.role == "user" {
@@ -651,21 +712,31 @@ impl RuneTranscriptState {
                 continue;
             }
             let from = last_user.clone().unwrap_or_else(|| row.key.clone());
-            let entry = cache.entry(from).or_default();
+            let entry = raw.entry(from).or_default();
             for file in &artifacts.files {
-                entry.push(session_view::turn_diff::TurnDiffFile::from_value(
-                    serde_json::json!({
-                        "file": file.path,
-                        "patch": file.diff,
-                        "additions": file.additions,
-                        "deletions": file.deletions,
-                        "status": match file.status {
-                            crate::chats::ArtifactStatus::Added => "added",
-                            crate::chats::ArtifactStatus::Modified => "modified",
-                            crate::chats::ArtifactStatus::Deleted => "deleted",
-                        },
-                    }),
-                ));
+                entry.push(serde_json::json!({
+                    "file": file.path,
+                    "patch": file.diff,
+                    "additions": file.additions,
+                    "deletions": file.deletions,
+                    "status": match file.status {
+                        crate::chats::ArtifactStatus::Added => "added",
+                        crate::chats::ArtifactStatus::Modified => "modified",
+                        crate::chats::ArtifactStatus::Deleted => "deleted",
+                    },
+                }));
+            }
+        }
+        let mut cache: std::collections::HashMap<
+            String,
+            Vec<session_view::turn_diff::TurnDiffFile>,
+        > = std::collections::HashMap::new();
+        for (from, files) in raw {
+            let Ok(bytes) = serde_json::to_vec(&files) else {
+                continue;
+            };
+            if let Ok(parsed) = session_view::turn_diff::TurnDiffFile::parse_json_bytes(&bytes) {
+                cache.insert(from, parsed.into_vec());
             }
         }
         self.turn_diff_cache = cache;
@@ -776,16 +847,18 @@ impl session_view::dock::DockHost for RuneTranscriptState {
         // session, so no lineage filtering applies.
         None
     }
-    fn dock_question_composer(&self) -> bool {
-        // Reference default (Desktop `questionComposer`, on in every build).
-        true
-    }
     fn dock_pane_h(&self) -> Option<f32> {
         let (_, h) = crate::rune_transcript::transcript_window();
         (h > 0.0).then_some(h)
     }
     fn dock_auto_accept(&self, _session: &str) -> bool {
         self.settings.live.auto_accept_for(&self.workspace_id)
+    }
+    fn dock_permission_menu(&self, id: &str, trigger: rune::El) -> rune::El {
+        dock_permission_menu_for(self, id, trigger)
+    }
+    fn dock_automation_schedule(&self, trigger: &opencode_kit::model::AutomationTrigger) -> String {
+        automation_schedule_label(trigger)
     }
     fn dock_reply_permission(&mut self, id: &str, decision: &str) {
         crate::permission_prompt::reply_permission(self, id, decision);
@@ -928,9 +1001,6 @@ impl session_view::dock::DockHost for ShellState {
     fn dock_parent(&self, _id: &str) -> Option<String> {
         None
     }
-    fn dock_question_composer(&self) -> bool {
-        true
-    }
     fn dock_pane_h(&self) -> Option<f32> {
         let (_, h) = crate::rune_transcript::transcript_window();
         (h > 0.0).then_some(h)
@@ -939,6 +1009,12 @@ impl session_view::dock::DockHost for ShellState {
         self.settings
             .live
             .auto_accept_for(&shell_dock_thread(self).workspace_id)
+    }
+    fn dock_permission_menu(&self, id: &str, trigger: rune::El) -> rune::El {
+        dock_permission_menu_for(self, id, trigger)
+    }
+    fn dock_automation_schedule(&self, trigger: &opencode_kit::model::AutomationTrigger) -> String {
+        automation_schedule_label(trigger)
     }
     fn dock_reply_permission(&mut self, id: &str, decision: &str) {
         crate::permission_prompt::reply_permission(shell_dock_thread_mut(self), id, decision);
@@ -991,6 +1067,63 @@ impl opencode_feature_find::FindHost for RuneTranscriptState {
     }
     fn find_mut(&mut self) -> &mut opencode_feature_find::Find {
         &mut self.canonical_find
+    }
+    fn transcript_source_id(&self) -> u64 {
+        source_id_for(self)
+    }
+    fn session_revert(&self, session: &str) -> Option<&str> {
+        (session == self.chat_id.as_str())
+            .then_some(self.rewind_staged.as_deref())
+            .flatten()
+    }
+    fn find_previews_enabled(&self) -> bool {
+        self.settings.live.find_previews
+    }
+    fn surrounding_timeline_rows(
+        &self,
+        session: &str,
+        accept: &dyn Fn(&str) -> bool,
+    ) -> (Option<String>, Option<String>) {
+        surrounding_rows_for(self, session, accept)
+    }
+    fn timeline_header_inset(&self, session: &str) -> f32 {
+        SvTimelineHost::ends(self)
+            .recall
+            .marks(session)
+            .header_inset()
+    }
+    fn timeline_view_drawn_rect(&self, session: &str) -> Option<[f32; 4]> {
+        SvTimelineHost::ends(self)
+            .recall
+            .marks(session)
+            .view_drawn_rect()
+    }
+    fn timeline_row_drawn_rect(&self, session: &str, row_key: &str) -> Option<[f32; 4]> {
+        SvTimelineHost::ends(self)
+            .recall
+            .marks(session)
+            .row_drawn_rect(row_key)
+    }
+    fn read_timeline_highlights(
+        &mut self,
+        session: &str,
+        keys: Vec<String>,
+        tx: &mut Tx,
+        done: opencode_feature_find::HighlightBatchCallback,
+    ) -> bool {
+        tx.read_highlights_after_layout::<Self, String>(
+            format!("scroll-{session}"),
+            keys,
+            move |s, batch, tx| done(s, batch, tx),
+        );
+        true
+    }
+    fn timeline_view_rect(&self) -> Option<[f32; 4]> {
+        let r = self.scroll_place.viewport.get();
+        (r[2] > 0.0 && r[3] > 0.0).then_some(r)
+    }
+    fn timeline_page_rect(&self) -> Option<[f32; 4]> {
+        self.timeline_view_rect()
     }
     fn transcript(&self, session: &str) -> Option<&opencode_kit::model::Transcript> {
         self.find_thread_transcript(session)
@@ -1046,6 +1179,67 @@ impl opencode_feature_find::FindHost for ShellState {
     fn find_mut(&mut self) -> &mut opencode_feature_find::Find {
         &mut self.canonical_find
     }
+    fn transcript_source_id(&self) -> u64 {
+        SvTimelineHost::transcript_source_id(self)
+    }
+    fn session_revert(&self, session: &str) -> Option<&str> {
+        SvTimelineHost::session_revert(self, session)
+    }
+    fn find_previews_enabled(&self) -> bool {
+        self.settings.live.find_previews
+    }
+    fn surrounding_timeline_rows(
+        &self,
+        session: &str,
+        accept: &dyn Fn(&str) -> bool,
+    ) -> (Option<String>, Option<String>) {
+        surrounding_rows_for(self, session, accept)
+    }
+    fn timeline_header_inset(&self, session: &str) -> f32 {
+        SvTimelineHost::ends(self)
+            .recall
+            .marks(session)
+            .header_inset()
+    }
+    fn timeline_view_drawn_rect(&self, session: &str) -> Option<[f32; 4]> {
+        SvTimelineHost::ends(self)
+            .recall
+            .marks(session)
+            .view_drawn_rect()
+    }
+    fn timeline_row_drawn_rect(&self, session: &str, row_key: &str) -> Option<[f32; 4]> {
+        SvTimelineHost::ends(self)
+            .recall
+            .marks(session)
+            .row_drawn_rect(row_key)
+    }
+    fn read_timeline_highlights(
+        &mut self,
+        session: &str,
+        keys: Vec<String>,
+        tx: &mut Tx,
+        done: opencode_feature_find::HighlightBatchCallback,
+    ) -> bool {
+        tx.read_highlights_after_layout::<Self, String>(
+            format!("scroll-{session}"),
+            keys,
+            move |s, batch, tx| done(s, batch, tx),
+        );
+        true
+    }
+    fn timeline_view_rect(&self) -> Option<[f32; 4]> {
+        let r = self
+            .canvas
+            .sheet_thread()
+            .unwrap_or(&self.transcript)
+            .scroll_place
+            .viewport
+            .get();
+        (r[2] > 0.0 && r[3] > 0.0).then_some(r)
+    }
+    fn timeline_page_rect(&self) -> Option<[f32; 4]> {
+        self.timeline_view_rect()
+    }
     fn transcript(&self, session: &str) -> Option<&opencode_kit::model::Transcript> {
         self.shell_thread(session)
             .and_then(|thread| thread.find_thread_transcript(session))
@@ -1095,6 +1289,9 @@ impl opencode_feature_find::FindHost for ShellState {
 // ---------------------------------------------------------------------------
 
 impl opencode_feature_timeline_extras::TodosHost for RuneTranscriptState {
+    fn server_scope(&self) -> &str {
+        &self.api_host
+    }
     fn is_session_running(&self, id: &str) -> bool {
         id == self.chat_id.as_str() && self.live
     }
@@ -1129,6 +1326,9 @@ impl opencode_feature_timeline_extras::TodosHost for RuneTranscriptState {
 }
 
 impl opencode_feature_timeline_extras::TodosHost for ShellState {
+    fn server_scope(&self) -> &str {
+        &self.transcript.api_host
+    }
     fn is_session_running(&self, id: &str) -> bool {
         self.shell_thread(id).is_some_and(|thread| thread.live)
     }
@@ -1735,6 +1935,7 @@ impl RuneTranscriptState {
                 revert.map(|s| s.into_boxed_str()),
                 None,
                 Default::default(),
+                Default::default(),
             ),
             ..Default::default()
         };
@@ -2023,6 +2224,12 @@ impl RuneTranscriptState {
             title: opencode_feature_history::fork::fork_title(&self.title).into_boxed_str(),
             created: now,
             updated: now,
+            cold: opencode_kit::model::SessionCold::pack(
+                None,
+                None,
+                Default::default(),
+                opencode_kit::model::intern_parent(&ok.source_id),
+            ),
             ..Default::default()
         }
     }
@@ -2063,6 +2270,12 @@ fn settle_fork_into<S: opencode_feature_history::ForkHost>(
                 title: opencode_feature_history::fork::fork_title(parent_title).into_boxed_str(),
                 created: now,
                 updated: now,
+                cold: opencode_kit::model::SessionCold::pack(
+                    None,
+                    None,
+                    Default::default(),
+                    opencode_kit::model::intern_parent(&ok.source_id),
+                ),
                 ..Default::default()
             };
             opencode_feature_history::fork::settled(host, attempt, Ok(Some(info)), tx);
@@ -2114,6 +2327,33 @@ impl ShellState {
 }
 
 impl CanvasState {
+    fn canvas_fork_info(&self, session: &str) -> Option<&opencode_kit::model::SessionInfo> {
+        thread_by_chat_id(&self.sessions.threads, session)
+            .and_then(|thread| {
+                thread
+                    .fork_sessions
+                    .iter()
+                    .find(|info| info.id.as_str() == session)
+            })
+            .or_else(|| {
+                self.fork_sessions
+                    .iter()
+                    .find(|info| info.id.as_str() == session)
+            })
+    }
+
+    fn canvas_fork_title(&self, id: &str) -> Option<String> {
+        if let Some(thread) = thread_by_chat_id(&self.sessions.threads, id) {
+            if !thread.title.trim().is_empty() {
+                return Some(thread.title.clone());
+            }
+        }
+        self.fork_sessions
+            .iter()
+            .find(|info| info.id.as_str() == id)
+            .map(|info| info.title.to_string())
+    }
+
     /// Deliver queued upstream rewind settlements into the machine.
     pub fn drain_rewind_settled(&mut self, tx: &mut Tx) -> bool {
         drain_rewind_http(&self.rewind_http_rx, &mut self.rewind_settle_pending);
@@ -3089,9 +3329,20 @@ impl SvTimelineHost for ShellState {
     fn turn_diffs(&self) -> bool {
         self.settings.live.show_turn_diffs
     }
+    fn sources_enabled(&self) -> bool {
+        self.settings.live.sources
+    }
     fn session_revert(&self, session: &str) -> Option<&str> {
         self.shell_thread(session)
             .and_then(|thread| thread.rewind_staged.as_deref())
+    }
+    fn session_fork(&self, session: &str) -> Option<(i64, Option<usize>)> {
+        let info = self.shell_fork_info(session)?;
+        session_fork_for(info, session)
+    }
+    fn fork_source(&self, session: &str) -> Option<session_view::timeline::ForkSource> {
+        let info = self.shell_fork_info(session)?;
+        fork_source_for(info, |id| self.shell_fork_title(id))
     }
     fn reveal_file(&mut self, path: &std::path::Path) -> bool {
         shell_dock_thread_mut(self).try_open_document_preview(path)
@@ -3140,31 +3391,36 @@ impl SvTimelineHost for ShellState {
     fn subagent_waiting(&self, child: &str) -> bool {
         self.shell_thread(child).is_some_and(subagent_waiting_in)
     }
-    fn user_menu(
+    fn user_actions(
         &self,
         p: &session_view::palette::Pal,
         session: &str,
         id: &str,
-        body: &str,
-        _pending: bool,
     ) -> Option<rune::El> {
-        // Group rooms (`gp:` sessions) ride Stark's menu impl too: it adds
-        // the group Reply item and intercepts fork/revert for the room.
         if !session.starts_with("gp:") && self.shell_thread(session).is_none() {
-            return session_view::timeline::default_user_menu(self, p, id, body);
+            return None;
         }
-        user_menu_impl(self, p, UserMenuRequest { session, id })
+        user_actions_for(self, p, session, id)
+    }
+    fn user_actions_version(&self, session: &str, id: &str) -> u64 {
+        if !session.starts_with("gp:") && self.shell_thread(session).is_none() {
+            return 0;
+        }
+        user_actions_version_for(self, session, id)
     }
     fn user_menu_open_on(&self, id: &str) -> bool {
         self.popup.open_at(&format!("user-menu-{id}"))
     }
+    fn context_menu(
+        &mut self,
+        at: session_view::images::menu::MenuAt,
+        press: rune::PointerPress,
+        tx: &mut Tx,
+    ) {
+        prompt_context_menu(self, at, press, tx);
+    }
     fn session_waiting(&self, session: &str) -> Option<session_view::working::Waiting> {
         self.shell_thread(session).and_then(session_waiting_in)
-    }
-    fn subagents_awaited(&self, session: &str) -> usize {
-        self.shell_thread(session)
-            .map(subagents_awaited_in)
-            .unwrap_or(0)
     }
     fn subagent_run(
         &self,
@@ -3231,6 +3487,15 @@ impl SvTimelineHost for ShellState {
         call: &session_view::tools::Call<'_>,
     ) -> Option<rune::El> {
         tool_row_action_for::<ShellState>(p, call, self.session_directory(session))
+    }
+    fn changed_file_actions(
+        &self,
+        p: &session_view::palette::Pal,
+        session: &str,
+        file: session_view::ChangedFile,
+        row: &str,
+    ) -> Option<rune::El> {
+        changed_file_actions_for::<ShellState>(p, self.session_directory(session), file, row)
     }
     fn code_links(
         &self,
@@ -3376,6 +3641,38 @@ impl SvTimelineHost for ShellState {
 }
 
 impl ShellState {
+    fn shell_fork_info(&self, session: &str) -> Option<&opencode_kit::model::SessionInfo> {
+        self.shell_thread(session)
+            .and_then(|thread| {
+                thread
+                    .fork_sessions
+                    .iter()
+                    .find(|info| info.id.as_str() == session)
+            })
+            .or_else(|| {
+                self.fork_sessions
+                    .iter()
+                    .find(|info| info.id.as_str() == session)
+            })
+    }
+
+    fn shell_fork_title(&self, id: &str) -> Option<String> {
+        if let Some(thread) = self.shell_thread(id) {
+            if !thread.title.trim().is_empty() {
+                return Some(thread.title.clone());
+            }
+        }
+        if let Some(chat) = self.chats.snapshot.chats.iter().find(|c| c.id == id) {
+            if !chat.title.trim().is_empty() {
+                return Some(chat.title.clone());
+            }
+        }
+        self.fork_sessions
+            .iter()
+            .find(|info| info.id.as_str() == id)
+            .map(|info| info.title.to_string())
+    }
+
     fn shell_thread(&self, session: &str) -> Option<&RuneTranscriptState> {
         if session == self.transcript.chat_id.as_str() {
             return Some(&self.transcript);
@@ -3497,9 +3794,21 @@ impl SvTimelineHost for CanvasState {
         self.sheet_thread()
             .is_some_and(|thread| thread.settings.live.show_turn_diffs)
     }
+    fn sources_enabled(&self) -> bool {
+        self.sheet_thread()
+            .is_some_and(|thread| thread.settings.live.sources)
+    }
     fn session_revert(&self, session: &str) -> Option<&str> {
         thread_by_chat_id(&self.sessions.threads, session)
             .and_then(|thread| thread.rewind_staged.as_deref())
+    }
+    fn session_fork(&self, session: &str) -> Option<(i64, Option<usize>)> {
+        let info = self.canvas_fork_info(session)?;
+        session_fork_for(info, session)
+    }
+    fn fork_source(&self, session: &str) -> Option<session_view::timeline::ForkSource> {
+        let info = self.canvas_fork_info(session)?;
+        fork_source_for(info, |id| self.canvas_fork_title(id))
     }
     fn reveal_file(&mut self, path: &std::path::Path) -> bool {
         let handled = self
@@ -3578,33 +3887,40 @@ impl SvTimelineHost for CanvasState {
     fn subagent_waiting(&self, child: &str) -> bool {
         thread_by_chat_id(&self.sessions.threads, child).is_some_and(subagent_waiting_in)
     }
-    fn user_menu(
+    fn user_actions(
         &self,
         p: &session_view::palette::Pal,
         session: &str,
         id: &str,
-        body: &str,
-        _pending: bool,
     ) -> Option<rune::El> {
-        // Group rooms (`gp:` sessions) ride Stark's menu impl too: it adds
-        // the group Reply item and intercepts fork/revert for the room.
         if !session.starts_with("gp:")
             && thread_by_chat_id(&self.sessions.threads, session).is_none()
         {
-            return session_view::timeline::default_user_menu(self, p, id, body);
+            return None;
         }
-        user_menu_impl(self, p, UserMenuRequest { session, id })
+        user_actions_for(self, p, session, id)
+    }
+    fn user_actions_version(&self, session: &str, id: &str) -> u64 {
+        if !session.starts_with("gp:")
+            && thread_by_chat_id(&self.sessions.threads, session).is_none()
+        {
+            return 0;
+        }
+        user_actions_version_for(self, session, id)
     }
     fn user_menu_open_on(&self, id: &str) -> bool {
         self.popup.open_at(&format!("user-menu-{id}"))
     }
+    fn context_menu(
+        &mut self,
+        at: session_view::images::menu::MenuAt,
+        press: rune::PointerPress,
+        tx: &mut Tx,
+    ) {
+        prompt_context_menu(self, at, press, tx);
+    }
     fn session_waiting(&self, session: &str) -> Option<session_view::working::Waiting> {
         thread_by_chat_id(&self.sessions.threads, session).and_then(session_waiting_in)
-    }
-    fn subagents_awaited(&self, session: &str) -> usize {
-        thread_by_chat_id(&self.sessions.threads, session)
-            .map(subagents_awaited_in)
-            .unwrap_or(0)
     }
     fn subagent_run(
         &self,
@@ -3659,6 +3975,15 @@ impl SvTimelineHost for CanvasState {
         call: &session_view::tools::Call<'_>,
     ) -> Option<rune::El> {
         tool_row_action_for::<CanvasState>(p, call, self.session_directory(session))
+    }
+    fn changed_file_actions(
+        &self,
+        p: &session_view::palette::Pal,
+        session: &str,
+        file: session_view::ChangedFile,
+        row: &str,
+    ) -> Option<rune::El> {
+        changed_file_actions_for::<CanvasState>(p, self.session_directory(session), file, row)
     }
     fn code_links(
         &self,
@@ -3839,6 +4164,85 @@ where
     }
 }
 
+fn surrounding_rows_for<S: SvTimelineHost>(
+    host: &S,
+    session: &str,
+    accept: &dyn Fn(&str) -> bool,
+) -> (Option<String>, Option<String>) {
+    let marks = SvTimelineHost::ends(host).recall.marks(session);
+    let Some((rows, shown)) = marks.drawn_rows() else {
+        return (None, None);
+    };
+    let key = |i: usize| {
+        rows.get(i)
+            .filter(|r| accept(&r.key))
+            .map(|r| r.key.clone())
+    };
+    (
+        (0..shown.start).rev().find_map(key),
+        (shown.end..rows.len()).find_map(key),
+    )
+}
+
+/// The hover button beside an edit card's file row (canonical
+/// `TimelineHost::changed_file_actions`): opens the touched file with
+/// Stark's viewer path.
+fn changed_file_actions_for<S>(
+    p: &session_view::palette::Pal,
+    directory: Option<&str>,
+    file: session_view::ChangedFile,
+    row: &str,
+) -> Option<rune::El>
+where
+    S: SvTimelineHost + 'static,
+{
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (p, directory, file, row);
+        None
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use session_view::ChangedFile;
+        let raw_path = match file {
+            ChangedFile::Edit { path, .. } | ChangedFile::Turn(path) => path,
+        };
+        if raw_path.trim().is_empty() {
+            return None;
+        }
+        let path = std::path::Path::new(&raw_path);
+        let resolved = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::path::Path::new(directory?).join(path)
+        };
+        if !resolved.is_file() {
+            return None;
+        }
+        Some(
+            rune::el()
+                .key(format!("changed-open-{row}"))
+                .role("button")
+                .label("Open file")
+                .size(24.0, 24.0)
+                .radius(6.0)
+                .center()
+                .hover(p.hover)
+                .press(p.pressed)
+                .on_press(move |s: &mut S, _tx: &mut Tx| {
+                    s.open_file(resolved.clone());
+                })
+                .child(rune::el().size(14.0, 14.0).inert().shape(
+                    crate::rune_transcript::activity::tool_icon(
+                        crate::tool_labels::IconKind::File,
+                        14.0,
+                        p.icon_muted,
+                    ),
+                )),
+        )
+    }
+}
+
 /// Inline-code spans in `body` that resolve to existing files under the
 /// session directory, mapped to a differing tooltip (canonical
 /// `code_links`: `markInlineCode` hrefs).
@@ -3971,11 +4375,6 @@ fn reply_media_version_for(directory: Option<&str>) -> u64 {
     hasher.finish()
 }
 
-struct UserMenuRequest<'a> {
-    session: &'a str,
-    id: &'a str,
-}
-
 /// Group-room extension of the canonical user menu: seed a composer reply
 /// thread (the retired per-message Reply button's job). `gp:` sessions only
 /// occur on the window hosts; the standalone thread has no group room.
@@ -4003,97 +4402,232 @@ impl GroupReplyHost for CanvasState {
     }
 }
 
-fn user_menu_impl<S>(
+/// Prompt hover-footer actions (upstream `TimelineHost::user_actions`):
+/// Fork / Undo-or-Revert buttons, or Reply for group rooms (`gp:`).
+fn user_actions_for<S>(
     host: &S,
     p: &session_view::palette::Pal,
-    req: UserMenuRequest<'_>,
+    session: &str,
+    id: &str,
 ) -> Option<rune::El>
 where
+    S: opencode_feature_history::RewindHost + GroupReplyHost + 'static,
+{
+    if session.starts_with("gp:") {
+        let (sid, mid) = (session.to_owned(), id.to_owned());
+        let button =
+            session_view::timeline::user_action_button(p, format!("group-reply-{id}"), "Reply")
+                .child(
+                    rune::text("Reply")
+                        .font(rune::tok::TextStyle::new(12.0, 500.0))
+                        .color(p.icon_muted),
+                )
+                .on_press(move |s: &mut S, _tx: &mut rune::Tx| {
+                    s.group_reply(&sid, &mid);
+                });
+        return Some(
+            rune::row()
+                .key(format!("user-actions-{id}"))
+                .gap(4.0)
+                .center_y()
+                .child(button),
+        );
+    }
+    opencode_feature_history::rewind::user_actions(host, p, session, id)
+}
+
+fn user_actions_version_for<S>(host: &S, session: &str, id: &str) -> u64
+where
+    S: opencode_feature_history::RewindHost + 'static,
+{
+    if session.starts_with("gp:") {
+        return 1;
+    }
+    opencode_feature_history::rewind::user_actions_version(host, session, id)
+}
+
+/// Right-click menu (upstream `TimelineHost::context_menu`): image items
+/// when the pointer is on an image, then the prompt/reply items its
+/// actions menu carries (`rewind::message_items`), with group rooms keeping
+/// Reply and guarding fork/revert/queue/delete.
+fn prompt_context_menu<S>(
+    host: &mut S,
+    at: session_view::images::menu::MenuAt,
+    press: rune::PointerPress,
+    tx: &mut Tx,
+) where
     S: opencode_ui::popup::PopupHost
+        + session_view::TimelineHost
         + opencode_feature_history::RewindHost
         + GroupReplyHost
         + opencode_kernel::AppFeedback
         + 'static,
 {
-    let UserMenuRequest { session, id } = req;
-    use opencode_ui::popup::MenuButton as _;
-    let key = format!("user-menu-{id}");
-    let open = host.popup().open_at(&key);
-    let glyph_color = if open { p.icon } else { p.icon_muted };
-    let button = session_view::timeline::user_menu_button(
-        p,
-        key.clone(),
-        opencode_i18n::t!("ui.message.moreActions"),
-        open,
-    )
-    .expanded(open)
-    .child(rune::el().size(16.0, 16.0).inert().shape(
-        crate::rune_transcript::activity::chevron(16.0, true, glyph_color),
-    ));
-    let (sid, mid) = (session.to_string(), id.to_string());
-    Some(
-        button.menu_button(key.clone(), move |s: &mut S, tx: &mut Tx| {
-            if s.popup().open_at(&key) {
-                opencode_ui::popup::dismiss(s, tx);
+    use opencode_ui::popup::{Item, Menu};
+    let session = at
+        .session
+        .clone()
+        .or_else(|| session_view::TimelineHost::active_session_id(host).map(str::to_owned));
+    let mut menu = Menu::new(opencode_i18n::t!("ui.message.moreActions"))
+        .align(opencode_ui::popup::Align::End)
+        .min_width(160.0);
+    let mut any = false;
+    if at.image.is_some() {
+        menu = menu.items(
+            session_view::images::menu::items()
+                .into_iter()
+                .map(|(id, title)| Item::new(id, title)),
+        );
+        any = true;
+    }
+    if let (Some(sid), Some(mid)) = (session.as_deref(), at.message.as_deref()) {
+        let mut base = menu;
+        if any {
+            base = base.separator();
+        }
+        let host_dyn: &dyn opencode_feature_history::RewindHost = host;
+        if let Some(built) =
+            opencode_feature_history::rewind::message_items(host_dyn, sid, mid, base.clone())
+        {
+            menu = built;
+            any = true;
+        } else {
+            menu = base;
+        }
+        if sid.starts_with("gp:") {
+            menu = menu.item(Item::new("group-reply", "Reply"));
+            any = true;
+        }
+    }
+    if !any {
+        return;
+    }
+    tx.instant();
+    let anchor: opencode_ui::popup::PopupAnchor = press.into();
+    let session_owned = session;
+    let image = at.image.clone();
+    opencode_ui::popup::open(
+        host,
+        menu,
+        anchor,
+        tx,
+        move |s: &mut S, picked: Option<&str>, tx: &mut Tx| {
+            let Some(id) = picked else {
                 return;
+            };
+            if let Some(d) = image.as_ref() {
+                let ran = session_view::images::menu::run(s, d, id, tx);
+                if ran {
+                    return;
+                }
             }
-            // Upstream menu items (sent-at header, Move to queue, Copy,
-            // Fork, Delete pending / Undo / Revert) built over Stark's
-            // transcript + inbox; dispatch runs upstream except Revert,
-            // which stays Stark's immediate truncate (backend gap 11).
-            let base = opencode_ui::popup::Menu::new(opencode_i18n::t!("ui.message.moreActions"))
-                .above()
-                .align(opencode_ui::popup::Align::End)
-                .min_width(160.0);
-            let host_dyn: &dyn opencode_feature_history::RewindHost = &*s;
-            let Some(menu) =
-                opencode_feature_history::rewind::message_items(host_dyn, &sid, &mid, base)
-            else {
+            let (Some(sid), Some(mid)) = (session_owned.as_deref(), at.message.as_deref()) else {
                 return;
             };
-            // Group rooms keep their reply affordance as a menu item (the
-            // retired per-message Reply button's successor); fork/revert/
-            // queue/delete are intercepted below with a group toast.
-            let menu = if sid.starts_with("gp:") {
-                menu.item(opencode_ui::popup::Item::new("group-reply", "Reply"))
-            } else {
-                menu
-            };
-            let (sid, mid) = (sid.clone(), mid.clone());
+            if sid.starts_with("gp:") {
+                match id {
+                    "group-reply" => {
+                        s.group_reply(sid, mid);
+                        return;
+                    }
+                    "fork" | "revert" | "queue" | "delete" => {
+                        opencode_kernel::AppFeedback::toast_say(
+                            s,
+                            "That action isn't available in group chats.".to_string(),
+                            String::new(),
+                        );
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            let host_dyn: &mut dyn opencode_feature_history::RewindHost = s;
+            opencode_feature_history::rewind::run_message_item(host_dyn, sid, mid, id, tx);
+        },
+    );
+}
+
+const PERMISSION_MENU_KEY: &str = "perm-options";
+
+/// Split-button approval menu anchor (upstream `DockHost::dock_permission_menu`).
+fn dock_permission_menu_for<S>(host: &S, id: &str, trigger: rune::El) -> rune::El
+where
+    S: opencode_ui::popup::PopupHost + session_view::dock::DockHost + 'static,
+{
+    use opencode_ui::popup::{Align, Item, Menu, MenuButton as _};
+    let id = id.to_owned();
+    let open = host.popup().open_at(PERMISSION_MENU_KEY);
+    trigger.key(PERMISSION_MENU_KEY).expanded(open).menu_button(
+        PERMISSION_MENU_KEY,
+        move |s: &mut S, tx: &mut Tx| {
+            let menu = Menu::new(opencode_i18n::t!("rune.permission.options"))
+                .item(Item::new(
+                    "once",
+                    opencode_i18n::t!("ui.permission.allowOnce"),
+                ))
+                .above()
+                .align(Align::End)
+                .gap(6.0);
+            let id = id.clone();
             opencode_ui::popup::open(
                 s,
                 menu,
-                key.clone(),
+                PERMISSION_MENU_KEY,
                 tx,
                 move |s: &mut S, picked: Option<&str>, tx: &mut Tx| {
-                    if let Some(item) = picked {
-                        if sid.starts_with("gp:") {
-                            match item {
-                                "group-reply" => s.group_reply(&sid, &mid),
-                                "fork" | "revert" | "queue" | "delete" => {
-                                    s.toast_say(
-                                        "That action isn't available in group chats.".to_string(),
-                                        String::new(),
-                                    );
-                                }
-                                _ => {
-                                    let host_dyn: &mut dyn opencode_feature_history::RewindHost = s;
-                                    opencode_feature_history::rewind::run_message_item(
-                                        host_dyn, &sid, &mid, item, tx,
-                                    );
-                                }
-                            }
-                        } else {
-                            let host_dyn: &mut dyn opencode_feature_history::RewindHost = s;
-                            opencode_feature_history::rewind::run_message_item(
-                                host_dyn, &sid, &mid, item, tx,
-                            );
-                        }
+                    if let Some(decision) = picked {
+                        session_view::dock::permission::decide(s, &id, decision, tx);
                     }
                 },
             );
-        }),
+        },
     )
+}
+
+/// Automation schedule label shown on the permission dock during approval
+/// (upstream `DockHost::dock_automation_schedule`).
+fn automation_schedule_label(trigger: &opencode_kit::model::AutomationTrigger) -> String {
+    use opencode_kit::model::AutomationTrigger;
+    match trigger {
+        AutomationTrigger::At { at, tz } => {
+            let date = match tz.as_deref().map(str::trim).filter(|tz| !tz.is_empty()) {
+                Some(tz) => format!("{at} {tz}"),
+                None => at.clone(),
+            };
+            opencode_i18n::t!("automations.trigger.at", date = date)
+        }
+        AutomationTrigger::Every { every, .. } => {
+            let interval = every.strip_prefix("1 ").unwrap_or(every.as_str());
+            opencode_i18n::t!("automations.trigger.every", interval = interval)
+        }
+        AutomationTrigger::Cron { cron, tz } => {
+            let mut base = cron.clone();
+            if let Some(tz) = tz.as_deref().map(str::trim).filter(|tz| !tz.is_empty()) {
+                base.push(' ');
+                base.push_str(tz);
+            }
+            base
+        }
+        AutomationTrigger::Event {
+            server,
+            event,
+            args,
+        } => {
+            let label =
+                opencode_i18n::t!("automations.trigger.event", event = event, server = server);
+            match args.as_ref().filter(|args| !args.is_empty()) {
+                Some(args) => {
+                    let detail = args
+                        .iter()
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("{label} ({detail})")
+                }
+                None => label,
+            }
+        }
+    }
 }
 
 impl opencode_ui::popup::PopupHost for RuneTranscriptState {

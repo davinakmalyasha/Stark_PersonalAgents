@@ -18,7 +18,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use sha2::Digest as _;
 use stark_tools::ToolOutcome;
@@ -684,8 +684,10 @@ async fn ack_ids(state: &ServerState, ids: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Delivers settled batches then acks (upstream settle+send lane).
-async fn settle_and_deliver(state: &ServerState, events: Vec<Value>) {
+/// Delivers settled batches and returns the acked ids for the
+/// caller to acknowledge on its lane: over the socket for the WS
+/// stream, via HTTP for the long poll (upstream settle+send lane).
+async fn settle_and_deliver(state: &ServerState, events: Vec<Value>) -> Vec<String> {
     let mut waiting: std::collections::HashMap<String, Held> = std::collections::HashMap::new();
     let mut ready: Vec<Value> = Vec::new();
     let now = now_ms();
@@ -741,14 +743,9 @@ async fn settle_and_deliver(state: &ServerState, events: Vec<Value>) {
     };
     ready.extend(waited);
     if ready.is_empty() {
-        return;
+        return Vec::new();
     }
-    let acked = deliver_events(state, &ready).await;
-    if !acked.is_empty()
-        && let Err(error) = ack_ids(state, &acked).await
-    {
-        tracing::warn!("failed to acknowledge watch events: {error}");
-    }
+    deliver_events(state, &ready).await
 }
 
 // ---------------------------------------------------------------------------
@@ -823,15 +820,15 @@ async fn stream_events(state: &ServerState) -> StreamOutcome {
         if events.is_empty() {
             continue;
         }
-        settle_and_deliver(state, events).await;
-        // Ack ids go back over the socket when delivered via WS:
-        // settle_and_deliver already acked over HTTP for simplicity
-        // (upstream acks on the socket; Console accepts both lanes
-        // via /ack — documented simplification is NOT needed:
-        // also send the ack frame for parity).
-        let ids: Vec<String> = Vec::new();
-        let _ = ids;
-        let _ = &mut socket;
+        let acked = settle_and_deliver(state, events).await;
+        // Upstream acks WS-delivered events back over the socket,
+        // chunked at ACK_LIMIT: {"type":"ack","ids":[...]}.
+        for chunk in chunks_of(&acked) {
+            let frame = json!({"type": "ack", "ids": chunk}).to_string();
+            if socket.send(WsMessage::Text(frame.into())).await.is_err() {
+                return StreamOutcome::Closed;
+            }
+        }
     }
 }
 
@@ -881,7 +878,12 @@ async fn poll_events(state: &ServerState) -> StreamOutcome {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        settle_and_deliver(state, events).await;
+        let acked = settle_and_deliver(state, events).await;
+        if !acked.is_empty()
+            && let Err(error) = ack_ids(state, &acked).await
+        {
+            tracing::warn!("failed to acknowledge watch events: {error}");
+        }
     }
 }
 

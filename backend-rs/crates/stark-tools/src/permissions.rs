@@ -45,6 +45,9 @@ pub enum PermissionAskError {
         resources: Vec<String>,
     },
     Declined,
+    /// The location shut down while the request was pending (upstream
+    /// `Permission.CancelledError`).
+    Cancelled,
     Corrected(String),
     NotFound,
     SessionNotFound,
@@ -245,6 +248,10 @@ pub async fn gate_with_metadata(
             Err(PermissionAskError::Declined | PermissionAskError::NotFound) => Some(
                 ToolOutcome::err(format!("[BLOCKED] {action} on {label} was not approved.")),
             ),
+            Err(PermissionAskError::Cancelled) => Some(ToolOutcome::err_class(
+                crate::ToolErrorClass::Cancelled,
+                "Permission request cancelled because the location shut down.",
+            )),
             Err(PermissionAskError::Corrected(feedback)) => Some(ToolOutcome::err(feedback)),
             Err(PermissionAskError::SessionNotFound | PermissionAskError::Internal(_)) => Some(
                 ToolOutcome::err(format!("[BLOCKED] {action} on {label} was not approved.")),
@@ -309,6 +316,10 @@ pub async fn assert_not_denied(
             Err(PermissionAskError::Blocked { message, .. }) => {
                 Some(ToolOutcome::err(format!("[BLOCKED] {message}")))
             }
+            Err(PermissionAskError::Cancelled) => Some(ToolOutcome::err_class(
+                crate::ToolErrorClass::Cancelled,
+                "Permission request cancelled because the location shut down.",
+            )),
             Err(PermissionAskError::Corrected(feedback)) => Some(ToolOutcome::err(feedback)),
             Err(_) => Some(ToolOutcome::err(format!(
                 "[BLOCKED] {action} on {label} was not approved."

@@ -7992,6 +7992,12 @@ fn session_resolve_workspace(
     {
         return (record.id, PathBuf::from(record.path));
     }
+    if let Ok(Some(record)) = state
+        .registry
+        .ensure_scratch_project(&directory.to_string_lossy())
+    {
+        return (record.id, PathBuf::from(record.path));
+    }
     if let Some(record) = state.registry.find_by_path(&directory.to_string_lossy()) {
         return (record.id, PathBuf::from(record.path));
     }
@@ -13207,7 +13213,10 @@ async fn integration_connect_key_handler(
         )
         .await
     {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(()) => {
+            stark_store::websearch::refresh_perplexity_listing(&state.store).await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(error) => bad_request(error.to_string()).into_response(),
     }
 }
@@ -13256,7 +13265,10 @@ async fn integration_connect_external_handler(
         )
         .await
     {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(()) => {
+            stark_store::websearch::refresh_perplexity_listing(&state.store).await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(error) => bad_request(error.to_string()).into_response(),
     }
 }
@@ -13556,6 +13568,22 @@ async fn credential_remove_handler(
     State(state): State<ServerState>,
     Path(credential_id): Path<String>,
 ) -> Response {
+    let record = state
+        .store
+        .credential_get(&credential_id)
+        .await
+        .ok()
+        .flatten();
+    if let Some(record) = &record
+        && record.integration_id == stark_core::console::INTEGRATION_ID
+        && let Err(error) = stark_core::console::revoke_console_credential(&record.value).await
+    {
+        tracing::warn!(
+            credential_id = %credential_id,
+            %error,
+            "remote sign-out was not confirmed; removing the local credential"
+        );
+    }
     match state.store.credential_remove(&credential_id).await {
         Ok(true) => {
             stark_store::websearch::refresh_perplexity_listing(&state.store).await;
@@ -15920,6 +15948,9 @@ async fn workspaces_handler(State(state): State<ServerState>) -> Json<Value> {
     let mut harness: Vec<Value> = Vec::new();
     let mut projects = Vec::new();
     for record in state.registry.list() {
+        if stark_store::is_scratch_workspace_id(&record.id) {
+            continue;
+        }
         let (chat_count, updated_at) = state.store.chat_stats(&record.id).await;
         let exists = std::path::Path::new(&record.path).is_dir();
         let updated_at = if updated_at.is_empty() {
@@ -25417,6 +25448,188 @@ mod tests {
         let path = std::path::Path::new(directory);
         assert!(path.is_dir(), "{directory}");
         assert!(path.starts_with(state.harness_root.join("scratch")));
+
+        // Location resolution uses the hidden scratch project key.
+        let expected_id = format!("scratch-{}", path.file_name().unwrap().to_string_lossy());
+        let lookup = aliases::location_get_handler(
+            State(state.clone()),
+            Query(std::collections::HashMap::from([(
+                "directory".to_string(),
+                directory.to_string(),
+            )])),
+        )
+        .await;
+        let body = axum::body::to_bytes(lookup.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["data"]["project"]["id"], json!(expected_id));
+        assert!(state.registry.get(&expected_id).is_some());
+
+        // Creating a session in the scratch folder reuses that project.
+        let created = session_create_handler(
+            State(state.clone()),
+            Json(SessionCreateRequest {
+                title: Some("Scratch".to_string()),
+                location: Some(json!({"directory": directory})),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(created.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(created.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let chat_id = value["data"]["id"].as_str().unwrap();
+        assert_eq!(
+            state
+                .store
+                .chat_workspace_id(chat_id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(expected_id.as_str())
+        );
+
+        // Hidden from project lists, workspace lists, and updates.
+        let listed = projects::project_list_handler(
+            State(state.clone()),
+            Query(std::collections::HashMap::new()),
+        )
+        .await;
+        let body = axum::body::to_bytes(listed.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            !value
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["id"] == json!(expected_id))
+        );
+        let listed = workspaces_handler(State(state.clone())).await;
+        let value = listed.0;
+        assert!(
+            !value["workspaces"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["id"] == json!(expected_id))
+        );
+        let patch = projects::project_update_handler(
+            State(state.clone()),
+            Path(expected_id.clone()),
+            Json(json!({"name": "Visible"})),
+        )
+        .await;
+        assert_eq!(patch.status(), StatusCode::NOT_FOUND);
+        let body = axum::body::to_bytes(patch.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["_tag"], "ProjectNotFoundError");
+    }
+
+    #[tokio::test]
+    async fn location_reload_cancels_pending_interactions_and_announces_shutdown() {
+        use stark_core::FormState;
+        use stark_tools::{PermissionAskError, PermissionAskInput};
+        let dir = tempfile::tempdir().unwrap();
+        let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
+        let (_stream_id, mut events) =
+            state
+                .event_feed
+                .subscribe(Some(std::collections::HashSet::from([
+                    "location.shutdown".to_string()
+                ])));
+        let row = state
+            .store
+            .create_chat(
+                "ws-harness",
+                dir.path().to_string_lossy().as_ref(),
+                "Reload",
+                "mock",
+            )
+            .await
+            .unwrap();
+        let chat_id = row["id"].as_str().unwrap().to_string();
+
+        let permission = {
+            let state = state.clone();
+            let chat_id = chat_id.clone();
+            tokio::spawn(async move {
+                state
+                    .permissions
+                    .assert(
+                        PermissionAskInput {
+                            id: Some("per_reload".to_string()),
+                            session_id: chat_id,
+                            agent: None,
+                            action: "external_directory".to_string(),
+                            resources: vec!["/reload".to_string()],
+                            save: None,
+                            metadata: None,
+                            source: None,
+                            unattended: None,
+                        },
+                        tokio_util::sync::CancellationToken::new(),
+                    )
+                    .await
+            })
+        };
+        let form = {
+            let state = state.clone();
+            tokio::spawn(async move {
+                state
+                    .forms
+                    .ask(
+                        stark_core::FormCreateInput {
+                            id: Some("frm_reload".to_string()),
+                            session_id: "ses-reload".to_string(),
+                            title: "Reload".to_string(),
+                            metadata: None,
+                            fields: vec![json!({"key": "name", "type": "string"})],
+                        },
+                        tokio_util::sync::CancellationToken::new(),
+                    )
+                    .await
+            })
+        };
+        for _ in 0..100 {
+            if !state.permissions.list().await.is_empty()
+                && !state.forms.list(None).await.is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(!state.permissions.list().await.is_empty());
+        assert!(!state.forms.list(None).await.is_empty());
+
+        let response = aliases::location_reload_handler(
+            State(state.clone()),
+            Query(std::collections::HashMap::new()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert!(state.permissions.list().await.is_empty());
+        assert!(state.forms.list(None).await.is_empty());
+        assert!(matches!(
+            permission.await.unwrap(),
+            Err(PermissionAskError::Cancelled)
+        ));
+        assert!(matches!(
+            form.await.unwrap(),
+            Ok(FormState::Cancelled(None))
+        ));
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+            .expect("location.shutdown frame");
+        assert!(frame.contains("\"type\":\"location.shutdown\""), "{frame}");
+        assert!(frame.contains("\"data\":{}"), "{frame}");
     }
 
     #[tokio::test]

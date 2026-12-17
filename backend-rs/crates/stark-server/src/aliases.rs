@@ -80,17 +80,52 @@ pub(crate) async fn location_get_handler(
     let canonical = std::fs::canonicalize(&directory)
         .map(|path| path.to_string_lossy().to_string())
         .unwrap_or_else(|_| directory.clone());
+    let project = if let Some(id) = state.registry.scratch_project_id(&directory) {
+        let resolved = match state.registry.ensure_scratch_project(&directory) {
+            Ok(Some(record)) => record.path,
+            Ok(None) => directory.clone(),
+            Err(error) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({
+                        "_tag": "UnknownError",
+                        "message": format!("failed to resolve scratch project: {error}"),
+                    })),
+                )
+                    .into_response();
+            }
+        };
+        json!({
+            "id": id,
+            "directory": resolved,
+            "canonical": resolved,
+        })
+    } else {
+        json!({
+            "id": stark_store::canonical_workspace_id(&directory),
+            "directory": directory,
+            "canonical": canonical,
+        })
+    };
     Json(json!({
         "data": {
             "directory": directory,
-            "project": {
-                "id": stark_store::canonical_workspace_id(&directory),
-                "directory": directory,
-                "canonical": canonical,
-            },
+            "project": project,
         }
     }))
     .into_response()
+}
+
+/// Cancels pending permissions/forms and notifies clients that this
+/// location's cached services were shut down (upstream
+/// `LocationLifecycle.shutdown`). Stark has one process-global
+/// location, so every pending interaction is settled.
+async fn shutdown_location_interactions(state: &ServerState) {
+    state.permissions.cancel_pending().await;
+    state.forms.cancel_pending().await;
+    state
+        .event_feed
+        .publish(&ServerEvent::new("location.shutdown", json!({})));
 }
 
 pub(crate) async fn location_reload_handler(
@@ -99,6 +134,7 @@ pub(crate) async fn location_reload_handler(
 ) -> Response {
     let _directory = query_directory(&state, &query);
     state.config.reload();
+    shutdown_location_interactions(&state).await;
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -1039,8 +1075,9 @@ pub(crate) async fn debug_location_list_handler(State(state): State<ServerState>
 }
 
 /// `DELETE /api/debug/location?directory=` — evicting a location
-/// reloads config and drops the agent-registry cache so its next
-/// use boots fresh (Stark services are process-global).
+/// reloads config, cancels its pending interactions with
+/// `location.shutdown`, and drops the agent-registry cache so its
+/// next use boots fresh (Stark services are process-global).
 pub(crate) async fn debug_location_evict_handler(
     State(state): State<ServerState>,
     Query(_query): Query<std::collections::HashMap<String, String>>,
@@ -1049,6 +1086,7 @@ pub(crate) async fn debug_location_evict_handler(
     if let Ok(mut cache) = state.registry_cache.lock() {
         *cache = None;
     }
+    shutdown_location_interactions(&state).await;
     StatusCode::NO_CONTENT.into_response()
 }
 

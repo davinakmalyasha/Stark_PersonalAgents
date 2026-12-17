@@ -153,6 +153,9 @@ async fn assert_request_secret_permission(ctx: &RunContext, name: &str) -> Optio
                 stark_tools::PermissionAskError::AlreadyExists(id) => {
                     format!("Permission request already pending: {id}")
                 }
+                stark_tools::PermissionAskError::Cancelled => {
+                    "Permission request cancelled because the location shut down.".to_string()
+                }
                 _ => format!("Permission denied: {name}"),
             })
     };

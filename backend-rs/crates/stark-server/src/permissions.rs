@@ -205,6 +205,10 @@ fn permission_bridge_error(
             FormBridgeError::new("Permission.BlockedError", message)
         }
         E::Declined => FormBridgeError::new("Permission.DeclinedError", "Permission declined"),
+        E::Cancelled => FormBridgeError::new(
+            "Permission.CancelledError",
+            "Permission request cancelled because the location shut down.",
+        ),
         E::Corrected(feedback) => FormBridgeError::new("Permission.CorrectedError", feedback),
         E::NotFound => FormBridgeError::new(
             "Permission.NotFoundError",

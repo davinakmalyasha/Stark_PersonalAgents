@@ -56,8 +56,9 @@ pub use shells::{
 pub use workspaces::{
     DFD_FOLDER, DFD_WORKSPACE_ID, DFD_WORKSPACE_NAME, HARNESS_WORKSPACE_ID, HARNESS_WORKSPACE_NAME,
     PROJECTS_ROOT_TOKEN, WorkspaceRecord, WorkspaceRegistry, canonical_workspace_id,
-    is_legacy_virtual_workspace_id, projects_root, rebase_record, resolve_record,
-    safe_relative_path, validate_branch_name, validate_repo_url, validate_workspace_id,
+    is_legacy_virtual_workspace_id, is_scratch_workspace_id, projects_root, rebase_record,
+    resolve_record, safe_relative_path, validate_branch_name, validate_repo_url,
+    validate_workspace_id,
 };
 
 /// Rebases `path` from `old_root` (lowercased, backslash-normalized) onto
@@ -1071,7 +1072,12 @@ impl ChatStore {
         if path.is_empty() || is_legacy_virtual_workspace_id(path) {
             return canonical_workspace_id(path);
         }
-        WorkspaceRegistry::new(&self.harness_root)
+        let registry = WorkspaceRegistry::new(&self.harness_root);
+        if let Some(id) = registry.scratch_project_id(path) {
+            let _ = registry.ensure_scratch_project(path);
+            return id;
+        }
+        registry
             .find_by_path(path)
             .map(|workspace| workspace.id)
             .unwrap_or_else(|| path.to_string())

@@ -314,6 +314,9 @@ pub(crate) async fn project_list_handler(
     };
     let mut rows: Vec<(i64, Value)> = Vec::new();
     for record in state.registry.list() {
+        if stark_store::is_scratch_workspace_id(&record.id) {
+            continue;
+        }
         if !include_archived
             && record
                 .archived_at
@@ -352,6 +355,9 @@ pub(crate) async fn project_update_handler(
     Path(project_id): Path<String>,
     Json(request): Json<Value>,
 ) -> Response {
+    if stark_store::is_scratch_workspace_id(&project_id) {
+        return project_not_found(&project_id);
+    }
     let canonical = match request.get("canonical") {
         None => None,
         Some(Value::String(text)) => {

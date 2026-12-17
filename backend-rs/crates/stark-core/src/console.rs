@@ -124,6 +124,41 @@ async fn get_bearer(client: &reqwest::Client, url: &str, token: &str) -> Result<
         .map_err(|error| error.to_string())
 }
 
+/// Upstream `opencode` OAuth `revoke`: removing a Console credential
+/// also ends the remote sessions issued from its refresh token. A
+/// failed revoke is logged by the caller and the local credential is
+/// still removed; an unrevoked token expires unused.
+pub async fn revoke_console_credential(value: &Value) -> Result<(), String> {
+    if value.get("type").and_then(Value::as_str) != Some("oauth") {
+        return Ok(());
+    }
+    let refresh = value
+        .get("refresh")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if refresh.is_empty() {
+        return Ok(());
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .map_err(|error| error.to_string())?;
+    let response = client
+        .post(format!("{}/auth/oauth/revoke", console_server(value)))
+        .form(&[
+            ("token", refresh),
+            ("token_type_hint", "refresh_token"),
+            ("client_id", CLIENT_ID),
+        ])
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("revoke failed with HTTP {}", response.status()));
+    }
+    Ok(())
+}
+
 /// Upstream `credential()` identity resolution: user + orgs fetched
 /// with the fresh access token; org = token's org_id match, else the
 /// first org sorted by (name, id).
@@ -1889,6 +1924,73 @@ mod tests {
             "model": {"providerID": "personal", "model": "m"}
         }));
         assert!(foreign.get("model").is_none());
+    }
+
+    #[tokio::test]
+    async fn revoke_console_credential_posts_urlencoded_refresh_token() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut data = Vec::new();
+            let mut buf = [0u8; 2048];
+            loop {
+                let read = socket.read(&mut buf).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                data.extend_from_slice(&buf[..read]);
+                if let Some(header_end) = data.windows(4).position(|window| window == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&data[..header_end]).to_ascii_lowercase();
+                    let length = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if data.len() >= header_end + 4 + length {
+                        break;
+                    }
+                }
+            }
+            let _ = tx.send(String::from_utf8_lossy(&data).to_string());
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+        });
+        let value = json!({
+            "type": "oauth",
+            "access": "access-token",
+            "refresh": "refresh-token",
+            "metadata": {"server": format!("http://{address}")},
+        });
+        revoke_console_credential(&value).await.unwrap();
+        let request = rx.await.unwrap();
+        assert!(
+            request.starts_with("POST /auth/oauth/revoke HTTP/1.1"),
+            "{request}"
+        );
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("application/x-www-form-urlencoded"),
+            "{request}"
+        );
+        assert!(request.contains("token=refresh-token"), "{request}");
+        assert!(
+            request.contains("token_type_hint=refresh_token"),
+            "{request}"
+        );
+        assert!(request.contains("client_id=opencode-cli"), "{request}");
+
+        // Key credentials and empty refresh tokens make no network call.
+        revoke_console_credential(&json!({"type": "key", "key": "k"}))
+            .await
+            .unwrap();
+        revoke_console_credential(&json!({"type": "oauth", "refresh": ""}))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

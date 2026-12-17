@@ -42,6 +42,12 @@ pub fn is_legacy_virtual_workspace_id(id: &str) -> bool {
     )
 }
 
+/// Scratch folders back sessions without a project but are hidden from
+/// project lists and updates (upstream `visibleProject`).
+pub fn is_scratch_workspace_id(id: &str) -> bool {
+    id.starts_with("scratch-")
+}
+
 /// Rejects repository URLs that can be interpreted as command-line options or
 /// Git remote helpers. `git clone` runs on the host, so `ext::`/`--upload-pack`
 /// inputs must never reach it.
@@ -263,6 +269,76 @@ impl WorkspaceRegistry {
 
     pub fn get(&self, id: &str) -> Option<WorkspaceRecord> {
         self.list().into_iter().find(|workspace| workspace.id == id)
+    }
+
+    /// Resolves a directory directly under `<harness_root>/scratch/<uuid>`
+    /// to its `scratch-<uuid>` project id (upstream `Project.resolve`).
+    fn scratch_resolution(&self, directory: &str) -> Option<(String, PathBuf)> {
+        let raw = directory.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let absolute = std::path::absolute(Path::new(raw)).ok()?;
+        let canonical = std::fs::canonicalize(&absolute).unwrap_or_else(|_| absolute.clone());
+        let root = std::path::absolute(&self.harness_root).ok()?;
+        let root = std::fs::canonicalize(&root).unwrap_or(root);
+        if canonical.parent()? != root.join("scratch").as_path() {
+            return None;
+        }
+        let name = canonical.file_name()?.to_str()?;
+        let parsed = Uuid::parse_str(name).ok()?;
+        if parsed.get_version_num() != 4 {
+            return None;
+        }
+        Some((format!("scratch-{name}"), absolute))
+    }
+
+    pub fn scratch_project_id(&self, directory: &str) -> Option<String> {
+        self.scratch_resolution(directory).map(|(id, _)| id)
+    }
+
+    /// Persists (when the folder exists) and returns the hidden scratch
+    /// project row. An existing row is kept unchanged, matching upstream
+    /// `upsertProject`'s conflict behavior.
+    pub fn ensure_scratch_project(
+        &self,
+        directory: &str,
+    ) -> Result<Option<WorkspaceRecord>, String> {
+        let Some((id, absolute)) = self.scratch_resolution(directory) else {
+            return Ok(None);
+        };
+        if let Some(existing) = self.get(&id) {
+            return Ok(Some(existing));
+        }
+        if !absolute.is_dir() {
+            return Ok(None);
+        }
+        let record = WorkspaceRecord {
+            id,
+            name: String::new(),
+            path: absolute.to_string_lossy().to_string(),
+            root: None,
+            rel: None,
+            repo: None,
+            branch: None,
+            agent_key: None,
+            added_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            icon_url_override: None,
+            icon_color: None,
+            commands_start: None,
+            archived_at: None,
+            updated_at: None,
+        };
+        let mut registry = self.load();
+        if !registry
+            .workspaces
+            .iter()
+            .any(|workspace| workspace.id == record.id)
+        {
+            registry.workspaces.push(record.clone());
+            self.save(&registry)?;
+        }
+        Ok(Some(resolve_record(record, &projects_root())))
     }
 
     /// Applies upstream `project.update` field semantics and returns

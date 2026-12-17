@@ -872,7 +872,18 @@ browser redirect+cookie otherwise upstream-shaped; managed-policy
 only `rss` is real), `GET/DELETE /api/debug/location` (registry
 workspaces; evict reloads config + drops the agent cache), and
 `GET /api/experimental/migration/v1` (always `completed` — Stark's
-store is native). Stark's `{data}` envelope replaces upstream
+store is native). `POST /api/location/reload` and `DELETE
+/api/debug/location` cancel pending permissions (`Permission.CancelledError`,
+"Permission request cancelled because the location shut down.") and
+forms (`form.cancelled`), then publish `location.shutdown` `{}` on
+the global event feed; Stark has one process-global location, so every
+pending interaction is settled. Divergence: cancelled interactions
+surface as cancelled/aborted tool outcomes rather than upstream's
+step-boundary interruption. `POST /api/experimental/location/scratch`
+creates `<harness>/scratch/<uuid>`; resolving such a directory yields
+the hidden persistent `scratch-<uuid>` project id (sessions there
+reuse it; `/api/project`, `/api/workspaces`, and project updates omit
+or reject scratch ids). Stark's `{data}` envelope replaces upstream
 `Location.response` throughout.
 
 Canonical filesystem (`/api/fs/*`, `/api/experimental/fs/*`):
@@ -1120,7 +1131,9 @@ cancel ride the existing oauth attempt routes; `complete` is a
 no-op for device attempts. Credentials refresh on use
 (`/auth/device/token` grant `refresh_token`; rotated values persist
 in place; `invalid_grant` surfaces "Reconnect OpenCode Console to
-continue."). `GET /api/experimental/usage/limits` returns
+continue."; removing the Console OAuth credential best-effort revokes
+its refresh token (`POST /auth/oauth/revoke`, URL-encoded body,
+5s timeout) before deleting the local row). `GET /api/experimental/usage/limits` returns
 `{data: Info|null}` (503 on fetch failure, upstream
 `ServiceUnavailableError`): workspace id/name/usage URL, Go meters
 (403 = no Go), and Console budgets (403 = none). The
@@ -2188,12 +2201,19 @@ removed and their features now unconditional, `codemode_wait`,
 `no_project` added; `/api/experimental/flag` now reports only
 `ConfigFlag.ui`); `session.generate` files/skills; transcription
 segment/word timings; `generate_image` 16 refs + aspect/resolution;
-`location.scratch` + `no_project`; session asset endpoint; revert
+`location.scratch` + `no_project` (scratch folders resolve to hidden
+persistent `scratch-<uuid>` project ids filtered from project lists
+and updates); location reload/evict cancel pending permissions and
+forms and publish `location.shutdown`; session asset endpoint; revert
 metadata-only stage omits the snapshot and VCS full context clamps to
 1,000,000; session stats empty project filter; warming auto-skip when
 the full cache TTL covers the window; automation synthetic steer
 notices/event prompt fencing/creator-session view/unchanged-trigger
 reauth skip; Perplexity websearch provider + hosted 402 text;
+`grep` defaults to 100 hits and honors `literal`, `caseSensitive` and
+`limit` (schema/description/documentation match upstream); built-in
+`report` skill adds headless/SSH guidance and Trinity's tool-guidance
+placeholder matches upstream order;
 structured MCP error prefers `structuredContent` in Code Mode and
 MCP catalog listings plus resource reads retry transient failures
 (two more attempts, 250ms/1s); Code Mode durable
@@ -2201,7 +2221,8 @@ state uses `RUN_STATE_FORMAT = "run-state/1"` and the new execute
 contract text; MCP skills/events unconditional; question guidance;
 Console remote config allow-list extended (model/default_agent/
 compaction/tool_output/media/warming/agents with per-rule permission
-filtering and allow-rule removal). Tool contract grew to 67 tools
+filtering and allow-rule removal); Console OAuth credential removal
+revokes its refresh token (5s best-effort). Tool contract grew to 67 tools
 (write, cancel, wait, opencode.session.interrupt,
 opencode.list_mcp_events; read-only spec filtering now uses the
 inventory guard). Idle compaction end-of-turn timers/cold resume with
@@ -2277,11 +2298,16 @@ by a Stark-owned mechanism):
   in-process gitignore walker + regex fallback. `glob` uses
   Codex/Nucleo ranking; no fff fuzzy-finder index (`find` uses a
   subsequence scorer).
+- OpenAI Chat mid-turn native system updates (`capabilities.systemUpdates`),
+  `reasoning_details` replay on model switch, and the SDK's queue/refine
+  media status preview fields are not modeled: Stark lowers system
+  updates as wrapped user messages and does not replay reasoning
+  between turns (see the thinking-signatures entry above).
 - models.dev catalog: used only for the builtin voice offers
   (5-minute file cache, etag, stale-on-error); no bundled snapshot
   (offline ⇒ no builtin voices), provider/model catalogs come from
   `providers.json`, and models.dev pricing/capabilities/speeds/
-  promotions are not modeled.
+  promotions/declared default variants are not modeled.
 - Generic OIDC identities plus upstream's legacy `account*` tables:
   not implemented. The remote-MCP `identity` field is accepted and
   stored but ignored (no OAuth integration is registered for such

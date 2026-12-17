@@ -1048,6 +1048,10 @@ async fn assert_machine_forward_permission(
             Err(stark_tools::PermissionAskError::Blocked { message, .. }) => {
                 Some(ToolOutcome::err(format!("[BLOCKED] {message}")))
             }
+            Err(stark_tools::PermissionAskError::Cancelled) => Some(ToolOutcome::err_class(
+                stark_tools::ToolErrorClass::Cancelled,
+                "Permission request cancelled because the location shut down.",
+            )),
             Err(
                 stark_tools::PermissionAskError::Declined
                 | stark_tools::PermissionAskError::NotFound,

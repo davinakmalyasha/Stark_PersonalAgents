@@ -610,7 +610,7 @@ impl PermissionService {
                 return Err(PermissionAskError::AlreadyExists(request.id.clone()));
             }
             if self.closed.load(Ordering::SeqCst) {
-                let _ = tx.send(Err(PermissionAskError::Declined));
+                let _ = tx.send(Err(PermissionAskError::Cancelled));
                 return Ok(rx);
             }
             pending.push((
@@ -663,7 +663,7 @@ impl PermissionService {
         cancel: CancellationToken,
     ) -> Result<(), PermissionAskError> {
         if self.closed.load(Ordering::SeqCst) {
-            return Err(PermissionAskError::Declined);
+            return Err(PermissionAskError::Cancelled);
         }
         let evaluation = self.evaluate_input(&input).await?;
         match evaluation.effect.as_str() {
@@ -892,13 +892,18 @@ impl PermissionService {
             .collect()
     }
 
-    pub async fn close(&self) {
-        self.closed.store(true, Ordering::SeqCst);
-        let drained: Vec<(String, Pending)> = {
+    async fn drain_pending(&self) -> Vec<(String, Pending)> {
+        let drained = {
             let mut pending = self.pending.lock().await;
             std::mem::take(&mut *pending)
         };
-        for (id, item) in drained {
+        self.parents.lock().await.clear();
+        drained
+    }
+
+    pub async fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        for (id, item) in self.drain_pending().await {
             (self.emit)(ServerEvent::new(
                 "permission.replied",
                 json!({
@@ -907,7 +912,24 @@ impl PermissionService {
                     "reply": "reject",
                 }),
             ));
-            let _ = item.tx.send(Err(PermissionAskError::Declined));
+            let _ = item.tx.send(Err(PermissionAskError::Cancelled));
+        }
+    }
+
+    /// Cancels every pending request for a location reload without
+    /// closing the service, matching upstream `LocationLifecycle.shutdown`
+    /// (`permission.close` on a rebuilt Location).
+    pub async fn cancel_pending(&self) {
+        for (id, item) in self.drain_pending().await {
+            (self.emit)(ServerEvent::new(
+                "permission.replied",
+                json!({
+                    "sessionID": item.request.session_id,
+                    "requestID": id,
+                    "reply": "reject",
+                }),
+            ));
+            let _ = item.tx.send(Err(PermissionAskError::Cancelled));
         }
     }
 
@@ -1089,6 +1111,58 @@ mod tests {
             );
         }
         assert!(service.list().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancel_pending_settles_with_cancelled_and_keeps_service_open() {
+        let (_dir, service, _store) = service_with_session().await;
+        let handle = {
+            let service = service.clone();
+            tokio::spawn(async move {
+                service
+                    .assert(
+                        input("external_directory", &["/x"]),
+                        CancellationToken::new(),
+                    )
+                    .await
+            })
+        };
+        for _ in 0..50 {
+            if service.list().await.len() == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(service.list().await.len(), 1);
+        service.cancel_pending().await;
+        let outcome = handle.await.unwrap();
+        assert!(
+            matches!(outcome, Err(PermissionAskError::Cancelled)),
+            "{outcome:?}"
+        );
+        assert!(service.list().await.is_empty());
+        // A reload rebuilds services without permanently closing them.
+        let again = {
+            let service = service.clone();
+            tokio::spawn(async move {
+                service
+                    .assert(
+                        input("external_directory", &["/y"]),
+                        CancellationToken::new(),
+                    )
+                    .await
+            })
+        };
+        for _ in 0..50 {
+            if service.list().await.len() == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let request = service.list().await;
+        assert_eq!(request.len(), 1);
+        service.reply(&request[0].id, "once", None).await.unwrap();
+        assert!(again.await.unwrap().is_ok());
     }
 
     #[tokio::test]

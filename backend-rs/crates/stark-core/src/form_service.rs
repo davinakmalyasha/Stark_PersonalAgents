@@ -342,14 +342,15 @@ impl FormService {
         Ok(())
     }
 
-    pub async fn close(&self) {
-        self.closed.store(true, Ordering::SeqCst);
+    async fn cancel_pending_where(&self, matches_session: impl Fn(&str) -> bool) {
         let pending: Vec<String> = {
             let mut entries = self.entries.lock().await;
             Self::evict_expired(&mut entries);
             entries
                 .iter()
-                .filter(|(_, entry)| entry.state.is_pending())
+                .filter(|(_, entry)| {
+                    entry.state.is_pending() && matches_session(&entry.form.session_id)
+                })
                 .map(|(id, _)| id.clone())
                 .collect()
         };
@@ -358,23 +359,22 @@ impl FormService {
         }
     }
 
+    pub async fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.cancel_pending_where(|_| true).await;
+    }
+
+    /// Cancels pending forms for a location reload without closing the
+    /// service, matching upstream `LocationLifecycle.shutdown`.
+    pub async fn cancel_pending(&self) {
+        self.cancel_pending_where(|_| true).await;
+    }
+
     /// Settles every pending form of a deleted session as cancelled
     /// (upstream interaction settlement on `session.deleted`).
     pub async fn cancel_session(&self, session_id: &str) {
-        let pending: Vec<String> = {
-            let mut entries = self.entries.lock().await;
-            Self::evict_expired(&mut entries);
-            entries
-                .iter()
-                .filter(|(_, entry)| {
-                    entry.state.is_pending() && entry.form.session_id == session_id
-                })
-                .map(|(id, _)| id.clone())
-                .collect()
-        };
-        for id in pending {
-            let _ = self.cancel(&id, None).await;
-        }
+        self.cancel_pending_where(|session| session == session_id)
+            .await;
     }
 }
 
@@ -980,6 +980,69 @@ mod tests {
         assert_eq!(events[1].data["id"], "frm_emit");
         assert_eq!(events[1].data["sessionID"], "ses-emit");
         assert_eq!(events[1].data["answer"]["name"], "Ada");
+    }
+
+    #[tokio::test]
+    async fn cancel_pending_cancels_forms_without_closing_service() {
+        let forms = FormService::new(Arc::new(|_| {}));
+        let handle = {
+            let forms = forms.clone();
+            tokio::spawn(async move {
+                forms
+                    .ask(
+                        FormCreateInput {
+                            id: Some("frm_reload".to_string()),
+                            session_id: "ses-reload".to_string(),
+                            title: "Reload".to_string(),
+                            metadata: None,
+                            fields: vec![text_field("name", true)],
+                        },
+                        CancellationToken::new(),
+                    )
+                    .await
+            })
+        };
+        for _ in 0..50 {
+            if !forms.list(None).await.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(forms.list(None).await.len(), 1);
+        forms.cancel_pending().await;
+        assert!(matches!(
+            handle.await.unwrap(),
+            Ok(FormState::Cancelled(None))
+        ));
+        assert!(forms.list(None).await.is_empty());
+        let next = {
+            let forms = forms.clone();
+            tokio::spawn(async move {
+                forms
+                    .ask(
+                        FormCreateInput {
+                            id: Some("frm_after_reload".to_string()),
+                            session_id: "ses-reload".to_string(),
+                            title: "After".to_string(),
+                            metadata: None,
+                            fields: vec![text_field("name", true)],
+                        },
+                        CancellationToken::new(),
+                    )
+                    .await
+            })
+        };
+        for _ in 0..50 {
+            if !forms.list(None).await.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        forms
+            .reply("frm_after_reload", json!({"name": "Ada"}))
+            .await
+            .unwrap();
+        assert!(matches!(next.await.unwrap(), Ok(FormState::Answered(_))));
     }
 
     #[test]

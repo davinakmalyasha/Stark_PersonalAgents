@@ -93,9 +93,10 @@ by itself and is delivered by the next run a queued row triggers.
 `session.inbox.delivery.changed`) and conflicts 409 with upstream's
 text otherwise. Divergences: no image resizing on materialization,
 skill texts inline in the body instead of skill parts, agent
-attachments have no delivery-time effect, and a parked row older
-than a queued trigger is delivered by the following run rather than
-the same one.
+attachments have no delivery-time effect. A parked row never
+starts a run by itself; it is delivered by the next run a queued
+row (or a direct admission) triggers, even when the parked row is
+the older row.
 
 Live events: `inbox.enqueued` (`{chat_id, inbox_id, delivery}`) when a live run
 takes a row, `inbox.delivered` (`{chat_id, inbox_id, delivery}`) when it becomes
@@ -561,7 +562,8 @@ while the session is untitled, 100-char truncation,
 conditional-update race guard, usage recorded with source
 `title` even on failed attempts, builtin title system prompt,
 primary-model fallback attempt; title agent model override from
-agent config, same provider client),
+agent config, same provider client; a session model's `persistent`
+variant is stripped for title requests — upstream `selectTitle`),
 metadata replaces wholesale (`session.metadata.updated`), permissions
 validate as `{action,resource,effect}` rules and replace
 (`session.permissions`; enforcement rides the permission-service
@@ -1854,8 +1856,7 @@ redirects to `/#pair=<code>` without consuming the code (JSON
 clients redeem for a token). No-equivalent-surface items (no
 code change): hosted-tool JSON-result replay markers and the
 OpenAI `persistent` effort mapping (Stark applies model/variant
-at run start), title-generation variant stripping (Stark derives
-titles from the first user message), Responses-API audio
+at run start), Responses-API audio
 modality (no Stark Responses audio path), store subpath root
 fallback (Stark sessions have no subpath), and the plugin
 `experimental.step` hook (the Stark plugin hosts expose no step

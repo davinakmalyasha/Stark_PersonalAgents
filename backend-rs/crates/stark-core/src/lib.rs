@@ -864,11 +864,23 @@ async fn generate_title_value(
     // client; a cross-provider title model keeps the session provider).
     let config = stark_config::ConfigStore::open(store.harness_root());
     let title_agent = config.agent("title");
-    let session_model = row
-        .get("model")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
+    // Upstream `SessionContext.selectTitle`: never use persistent
+    // reasoning just to generate a session title — a session model
+    // whose variant is `persistent` is stripped to the base ref.
+    let session_model = {
+        let raw = row
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        if crate::plugins::parse_model_ref(&raw).variant.as_deref() == Some("persistent") {
+            raw.split_once('#')
+                .map(|(base, _)| base.to_string())
+                .unwrap_or(raw)
+        } else {
+            raw
+        }
+    };
     let effective_model = title_agent
         .as_ref()
         .and_then(|file| file.model.clone())

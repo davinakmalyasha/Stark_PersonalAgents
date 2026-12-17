@@ -783,7 +783,7 @@ pub fn unregister_connection_for(connection: &MachineConnection) {
     let mut map = connections().lock().unwrap_or_else(|p| p.into_inner());
     if map
         .get(&connection.machine)
-        .is_some_and(|current| Arc::as_ptr(current) == connection as *const _)
+        .is_some_and(|current| std::ptr::eq(Arc::as_ptr(current), connection))
     {
         map.remove(&connection.machine);
     }
@@ -795,7 +795,7 @@ pub fn is_current_connection(connection: &MachineConnection) -> bool {
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .get(&connection.machine)
-        .is_some_and(|current| Arc::as_ptr(current) == connection as *const _)
+        .is_some_and(|current| std::ptr::eq(Arc::as_ptr(current), connection))
 }
 
 static DRAINING: OnceLock<Mutex<HashMap<String, Vec<Arc<MachineConnection>>>>> = OnceLock::new();
@@ -839,12 +839,12 @@ pub fn take_draining_connections(machine: &str) -> Vec<Arc<MachineConnection>> {
 /// Ends a draining link: drops it from the draining set and aborts
 /// its writer (upstream `lose` for a drained link). Idempotent.
 pub fn finish_draining_connection(connection: &MachineConnection) {
-    if let Ok(mut map) = draining_connections().lock() {
-        if let Some(entry) = map.get_mut(&connection.machine) {
-            entry.retain(|current| current.id != connection.id);
-            if entry.is_empty() {
-                map.remove(&connection.machine);
-            }
+    if let Ok(mut map) = draining_connections().lock()
+        && let Some(entry) = map.get_mut(&connection.machine)
+    {
+        entry.retain(|current| current.id != connection.id);
+        if entry.is_empty() {
+            map.remove(&connection.machine);
         }
     }
     connection.abort.abort();

@@ -8058,6 +8058,7 @@ async fn session_remove_handler(
         state.permissions.reject_session(id).await;
         state.forms.cancel_session(id).await;
         browser_runtime::session_deleted(id).await;
+        stark_core::plugins::goal_deleted(&state.store, id).await;
         let _ = state.store.delete_chat(id).await;
         let _ = state.store.release_blob_refs_session(id).await;
         let _ = state.store.remove_session_search(id).await;
@@ -12796,12 +12797,22 @@ async fn env_secret_set_handler(
         .get("projectID")
         .and_then(Value::as_str)
         .filter(|project| !project.is_empty());
+    let project_exists = |project: &str| state.registry.get(project).is_some();
     match state
         .store
-        .env_secret_set(name, value, scope, project_id)
+        .env_secret_set_with_project_check(name, value, scope, project_id, Some(&project_exists))
         .await
     {
-        Ok(record) => Json(json!({"data": record.summary_json()})).into_response(),
+        Ok(record) => {
+            let mut payload = json!({"name": record.name, "scope": record.scope});
+            if let Some(project_id) = &record.project_id {
+                payload["projectID"] = json!(project_id);
+            }
+            state
+                .event_feed
+                .publish(&ServerEvent::new("env_secret.updated", payload));
+            Json(json!({"data": record.summary_json()})).into_response()
+        }
         Err(error) => env_secret_error(error),
     }
 }
@@ -12820,7 +12831,18 @@ async fn env_secret_remove_handler(
         .map(String::as_str)
         .filter(|project| !project.is_empty());
     match state.store.env_secret_remove(name, scope, project_id).await {
-        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Ok(deleted) => {
+            if let Some(record) = deleted {
+                let mut payload = json!({"name": record.name, "scope": record.scope});
+                if let Some(project_id) = &record.project_id {
+                    payload["projectID"] = json!(project_id);
+                }
+                state
+                    .event_feed
+                    .publish(&ServerEvent::new("env_secret.updated", payload));
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(error) => env_secret_error(error),
     }
 }
@@ -19325,6 +19347,7 @@ async fn pairing_rotate_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
+    static FLAG_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     use crate::durable_agents::spawn_agent_run;
     use crate::group_runner::{
         group_item_runtime, run_group_chat, run_group_item, run_group_planner, run_group_supervisor,
@@ -21613,6 +21636,131 @@ mod tests {
         server_endpoint.close().await;
         let _ = send;
         let _ = recv;
+    }
+
+    #[tokio::test]
+    async fn env_secret_routes_validate_projects_and_publish_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join(".deep_agents").join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(
+            config_dir.join("opencode.json"),
+            r#"{"experimental":{"env_secrets":true}}"#,
+        )
+        .unwrap();
+        let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
+        let project_dir = dir.path().join("secret-project");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let workspace = state
+            .registry
+            .add(project_dir.to_string_lossy().as_ref(), "Secret Project")
+            .unwrap();
+        let (stream_id, mut rx) =
+            state
+                .event_feed
+                .subscribe(Some(std::collections::HashSet::from([
+                    "env_secret.updated".to_string(),
+                ])));
+
+        // Validation order: malformed names win before project lookup;
+        // unknown projects are rejected with the upstream message/field.
+        let invalid_name = env_secret_set_handler(
+            State(state.clone()),
+            Json(json!({
+                "name": "lower",
+                "value": "secret123",
+                "scope": "project",
+                "projectID": "ws_missing",
+            })),
+        )
+        .await;
+        assert_eq!(invalid_name.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(invalid_name.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["kind"], "env_secret_invalid");
+        assert_eq!(value["field"], "name");
+        assert!(
+            value["error"]
+                .as_str()
+                .unwrap()
+                .contains("POSIX-style uppercase"),
+            "{value}"
+        );
+
+        let unknown = env_secret_set_handler(
+            State(state.clone()),
+            Json(json!({
+                "name": "API_KEY",
+                "value": "secret123",
+                "scope": "project",
+                "projectID": "ws_missing",
+            })),
+        )
+        .await;
+        assert_eq!(unknown.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(unknown.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["kind"], "env_secret_invalid");
+        assert_eq!(value["field"], "projectID");
+        assert_eq!(value["error"], "Unknown project: ws_missing");
+
+        let set = env_secret_set_handler(
+            State(state.clone()),
+            Json(json!({
+                "name": "API_KEY",
+                "value": "secret123",
+                "scope": "project",
+                "projectID": workspace.id,
+            })),
+        )
+        .await;
+        assert_eq!(set.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(set.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["data"]["name"], "API_KEY");
+        assert_eq!(value["data"]["scope"], "project");
+        assert_eq!(value["data"]["projectID"], workspace.id);
+        assert!(value["data"].get("value").is_none());
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("env_secret.updated within deadline")
+            .expect("event frame");
+        let event: Value = serde_json::from_str(&frame).unwrap();
+        assert_eq!(event["type"], "env_secret.updated");
+        assert_eq!(event["data"]["name"], "API_KEY");
+        assert_eq!(event["data"]["scope"], "project");
+        assert_eq!(event["data"]["projectID"], workspace.id);
+
+        let mut query = std::collections::HashMap::new();
+        query.insert("name".to_string(), "API_KEY".to_string());
+        query.insert("scope".to_string(), "project".to_string());
+        query.insert("projectID".to_string(), workspace.id.clone());
+        let removed = env_secret_remove_handler(State(state.clone()), Query(query.clone())).await;
+        assert_eq!(removed.status(), StatusCode::NO_CONTENT);
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("remove event within deadline")
+            .expect("event frame");
+        let event: Value = serde_json::from_str(&frame).unwrap();
+        assert_eq!(event["type"], "env_secret.updated");
+        assert_eq!(event["data"]["name"], "API_KEY");
+        assert_eq!(event["data"]["projectID"], workspace.id);
+
+        // Removing an absent secret publishes nothing.
+        let removed = env_secret_remove_handler(State(state.clone()), Query(query)).await;
+        assert_eq!(removed.status(), StatusCode::NO_CONTENT);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(80), rx.recv())
+                .await
+                .is_err()
+        );
+        state.event_feed.unsubscribe(&stream_id);
     }
 
     #[tokio::test]
@@ -23945,6 +24093,7 @@ mod tests {
             }
         }
 
+        let _flag_guard = FLAG_TEST_LOCK.lock().await;
         let previous_experimental = stark_config::flags::global_experimental();
         let mut experimental = previous_experimental.clone();
         experimental.insert("browser_stream_tunnel".to_string(), true);

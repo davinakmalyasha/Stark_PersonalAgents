@@ -2724,6 +2724,9 @@ async fn run_agent_inner(
         // the started event share one assistant id (upstream
         // publishes Step.Started lazily with the dispatch time).
         let step_message_id = format!("msg_{}", uuid::Uuid::new_v4().simple());
+        // Upstream `touch` on step start: descendant activity restarts
+        // an ancestor's goal wait timer.
+        crate::plugins::goal_touch(&ctx.store, &ctx.chat_id).await;
         let mut recordable_id: Option<String> = Some(step_message_id.clone());
         {
             let parts = crate::plugins::parse_model_ref(&ctx.model);
@@ -4672,6 +4675,9 @@ async fn run_agent_timed(ctx: RunContext, prompt: String) -> Result<(), RunError
     let workspace = ctx.workspace.clone();
     let model = ctx.model.clone();
     ctx.emit("session.execution.started", json!({"sessionID": chat_id}));
+    // Upstream removes the goal wait timer on execution start; it is
+    // re-armed on success (and by descendant step activity via touch).
+    crate::plugins::goal_unwatch(&chat_id);
     let result = run_agent_inner(ctx, prompt, &mut timing).await;
     // DIVERGES FROM vendor/opencode (packages/core/src/session/execution.ts):
     // upstream settles every fiber exit uninterruptibly (started hook
@@ -4714,16 +4720,31 @@ async fn run_agent_timed(ctx: RunContext, prompt: String) -> Result<(), RunError
                 "session.execution.succeeded",
                 json!({"sessionID": chat_id}),
             ));
+            // Upstream `watch` on execution.succeeded (no-op unless a
+            // goal is active for this session).
+            crate::plugins::goal_watch(store.clone(), chat_id.clone()).await;
         }
         stark_store::rollout::IdleOutcome::Failed => {
             let error = error.expect("failed outcome carries an error");
+            let error_value = stark_store::rollout::session_error_value(&error);
             let _ = tx.send(ServerEvent::new(
                 "session.execution.failed",
                 json!({
                     "sessionID": chat_id,
-                    "error": stark_store::rollout::session_error_value(&error),
+                    "error": error_value,
                 }),
             ));
+            // Upstream pauses an active goal on execution failure.
+            let message = error_value
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            crate::plugins::pause_goal_on_stop(
+                &store,
+                &chat_id,
+                &format!("The session failed: {message}"),
+            )
+            .await;
         }
         stark_store::rollout::IdleOutcome::Interrupted => {
             let _ = tx.send(ServerEvent::new(

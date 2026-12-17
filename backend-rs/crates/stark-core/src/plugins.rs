@@ -867,10 +867,17 @@ fn goal_timers()
 }
 
 /// Arms (upstream `watch`) the wait-limit timer for a session whose
-/// goal is active and waiting on background work: pauses the goal
-/// after WAIT_LIMIT of nothing running. Re-arming resets the timer
-/// (upstream touch semantics for steps below the session).
-pub fn goal_watch(store: stark_store::ChatStore, session_id: String) {
+/// goal is active: pauses the goal after WAIT_LIMIT of nothing
+/// running. Re-arming replaces the timer and re-captures the goal, so
+/// the eventual settle only applies to the goal that was armed on
+/// (upstream `FiberMap.run` + `replace` guard).
+pub async fn goal_watch(store: ChatStore, session_id: String) {
+    let Some(goal) = goal_read(&store, &session_id).await else {
+        return;
+    };
+    if goal.status != "active" {
+        return;
+    }
     let mut timers = goal_timers().lock().unwrap_or_else(|p| p.into_inner());
     if let Some(previous) = timers.remove(&session_id) {
         previous.abort();
@@ -882,25 +889,61 @@ pub fn goal_watch(store: stark_store::ChatStore, session_id: String) {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(&timer_session);
-        if let Some(goal) = goal_read(&store, &timer_session).await
-            && goal.status == "active"
-        {
-            goal_settle(
-                &store,
-                &timer_session,
-                &goal,
-                "paused",
-                "Nothing ran for 30 minutes while the goal waited on background work",
-            )
-            .await;
-        }
+        goal_settle(
+            &store,
+            &timer_session,
+            &goal,
+            "paused",
+            "Nothing ran for 30 minutes while the goal waited on background work",
+        )
+        .await;
     })
     .abort_handle();
     timers.insert(session_id, abort);
 }
 
-/// Disarms the wait-limit timer (upstream `FiberMap.remove` on
-/// execution.started / session.deleted).
+/// Upstream `touch`: activity below a waiting goal restarts its
+/// timer. Walks the session's parent chain for a watched ancestor.
+pub async fn goal_touch(store: &ChatStore, session_id: &str) {
+    if goal_timers()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .is_empty()
+    {
+        return;
+    }
+    let mut current = session_id.to_string();
+    for _ in 0..64 {
+        let Some(row) = store.get_chat(&current).await.ok().flatten() else {
+            return;
+        };
+        let Some(parent) = row
+            .get("parentChatId")
+            .or_else(|| row.get("parent_chat_id"))
+            .and_then(Value::as_str)
+            .filter(|parent| !parent.is_empty())
+            .map(str::to_string)
+        else {
+            return;
+        };
+        if goal_timers()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(&parent)
+        {
+            goal_watch(store.clone(), parent).await;
+            return;
+        }
+        current = parent;
+    }
+}
+
+/// Upstream `session.deleted` handling: drop the timer and the goal.
+pub async fn goal_deleted(store: &ChatStore, session_id: &str) {
+    goal_unwatch(session_id);
+    goal_write(store, session_id, None).await;
+}
+
 pub fn goal_unwatch(session_id: &str) {
     if let Some(handle) = goal_timers()
         .lock()
@@ -934,6 +977,21 @@ async fn goal_idle_inner(
         )
         .await;
         return Ok(IdleOutcome::None);
+    }
+    // Upstream returns quietly while the session's own subagent work
+    // is still running: its notice wakes the session and the hook
+    // runs again then. (Image/video/codemode background kinds have no
+    // Stark idle-event equivalent; see chat-event-contract.md.)
+    if ctx.depth == 0 {
+        let children = store.child_chats(&ctx.chat_id).await;
+        if children.iter().any(|child| {
+            child
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(crate::child_run_active)
+        }) {
+            return Ok(IdleOutcome::None);
+        }
     }
     if goal.rounds >= goal.max_rounds {
         goal_settle(
@@ -978,7 +1036,7 @@ async fn goal_idle_inner(
         "wait" => {
             // Upstream returns quietly; the wait-limit timer (armed
             // here) pauses the goal if nothing wakes the session.
-            goal_watch(store.clone(), ctx.chat_id.clone());
+            goal_watch(store.clone(), ctx.chat_id.clone()).await;
             Ok(IdleOutcome::None)
         }
         "done" => {

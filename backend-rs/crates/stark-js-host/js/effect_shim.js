@@ -14,6 +14,87 @@ if (!Promise.prototype[Symbol.iterator]) {
 }
 const brand = Symbol("stark.effect");
 const contBrand = Symbol("stark.continuation");
+const causeBrand = Symbol("stark.cause");
+const FiberTokenTagPlaceholder = null;
+
+function wrapCause(kind, error) {
+  return { [causeBrand]: true, kind, error };
+}
+function isWrappedCause(value) {
+  return !!(value && typeof value === "object" && value[causeBrand]);
+}
+function isCauseObject(value) {
+  return !!(
+    value &&
+    typeof value === "object" &&
+    (value._tag === "Fail" ||
+      value._tag === "Die" ||
+      value._tag === "Interrupt" ||
+      value._tag === "Empty" ||
+      value._tag === "Sequential" ||
+      value._tag === "Parallel")
+  );
+}
+function causeObjectFromWrapped(wrapped) {
+  if (wrapped.kind === "fail") return { _tag: "Fail", error: wrapped.error };
+  if (wrapped.kind === "die") return { _tag: "Die", defect: wrapped.error };
+  if (wrapped.kind === "interrupt") {
+    const input = wrapped.error;
+    return {
+      _tag: "Interrupt",
+      ...(input && typeof input === "object" && "fiberId" in input ? { fiberId: input.fiberId } : {}),
+    };
+  }
+  if (wrapped.kind === "sequential" || wrapped.kind === "parallel") {
+    return {
+      _tag: wrapped.kind === "sequential" ? "Sequential" : "Parallel",
+      reasons: wrapped.error,
+    };
+  }
+  return { _tag: "Die", defect: wrapped.error };
+}
+function wrappedFromCauseObject(cause) {
+  switch (cause._tag) {
+    case "Fail":
+      return wrapCause("fail", cause.error);
+    case "Die":
+      return wrapCause("die", cause.defect);
+    case "Interrupt":
+      return wrapCause("interrupt", cause);
+    case "Empty":
+      return wrapCause("die", cause);
+    case "Sequential":
+      return wrapCause("sequential", (cause.reasons || []).map(normalizeCause));
+    case "Parallel":
+      return wrapCause("parallel", (cause.reasons || []).map(normalizeCause));
+    default:
+      return wrapCause("die", cause);
+  }
+}
+function normalizeCause(cause) {
+  if (isWrappedCause(cause)) return causeObjectFromWrapped(cause);
+  if (isCauseObject(cause)) return cause;
+  return { _tag: "Fail", error: cause };
+}
+function asWrappedCause(thrown) {
+  if (isWrappedCause(thrown)) return thrown;
+  if (isCauseObject(thrown)) return wrappedFromCauseObject(thrown);
+  return wrapCause("die", thrown);
+}
+function asWrappedFailure(thrown) {
+  if (isWrappedCause(thrown)) return thrown;
+  if (isCauseObject(thrown)) return wrappedFromCauseObject(thrown);
+  return wrapCause("fail", thrown);
+}
+function throwWrapped(wrapped) {
+  throw wrapped;
+}
+function failureExit(wrapped) {
+  return { _tag: "Failure", cause: causeObjectFromWrapped(asWrappedCause(wrapped)) };
+}
+function successExit(value) {
+  return { _tag: "Success", value };
+}
 
 function makeEffect(run) {
   const effect = Object.create(effectProto);
@@ -28,31 +109,62 @@ async function resolveValue(value, ctx) {
     if (typeof value.then === "function") return await value;
   }
   if (typeof value === "function" && value._tag === "Tag") {
-    return getService(ctx, value);
+    try {
+      return getService(ctx, value);
+    } catch (error) {
+      throw wrapCause("die", error);
+    }
   }
   return value;
+}
+
+function interruptTokenOf(ctx) {
+  if (!ctx || typeof FiberTokenTag === "undefined") return null;
+  try {
+    const found = lookupService(ctx, FiberTokenTag);
+    return found.found ? found.value : null;
+  } catch {
+    return null;
+  }
+}
+function throwIfInterrupted(ctx) {
+  const token = interruptTokenOf(ctx);
+  if (token && token.interrupted) throw wrapCause("interrupt", { _tag: "Interrupt" });
 }
 
 async function drive(gen, ctx) {
   let input;
   let failure;
-  let failed = false;
+  let failedKind = null;
+  let failInto;
+  let started = false;
   for (;;) {
+    if (started) throwIfInterrupted(ctx);
     let step;
     try {
-      step = failed ? gen.throw(failure) : gen.next(input);
+      step = failedKind ? gen.throw(failure) : gen.next(input);
     } catch (error) {
-      throw error;
+      started = true;
+      if (isWrappedCause(error)) throw error;
+      if (failedKind === "fail" && error === failInto) {
+        throw wrapCause("fail", error);
+      }
+      throw wrapCause("die", error);
     }
+    started = true;
     if (step.done) return step.value;
     try {
       input = await resolveValue(step.value, ctx);
-      failed = false;
+      failedKind = null;
       failure = undefined;
+      failInto = undefined;
     } catch (error) {
+      const wrapped = asWrappedFailure(error);
+      if (wrapped.kind !== "fail") throw wrapped;
       input = undefined;
-      failure = error;
-      failed = true;
+      failure = wrapped.error;
+      failInto = wrapped.error;
+      failedKind = "fail";
     }
   }
 }
@@ -288,6 +400,7 @@ const Layer = {
 // Scope / finalizers
 
 const ScopeTag = makeTag("effect/Scope");
+const FiberTokenTag = makeTag("stark/FiberInterruptToken");
 
 function makeScope(parent) {
   const scope = {
@@ -408,25 +521,63 @@ function succeed(value) {
 }
 function fail(error) {
   return makeEffect(async () => {
-    throw error;
+    throw wrapCause("fail", error);
+  });
+}
+function die(error) {
+  return makeEffect(async () => {
+    throw wrapCause("die", error);
   });
 }
 function sync(fn) {
-  return makeEffect(async () => fn());
+  return makeEffect(async () => {
+    try {
+      return fn();
+    } catch (error) {
+      if (isWrappedCause(error)) throw error;
+      throw wrapCause("die", error);
+    }
+  });
 }
 function suspend(fn) {
-  return makeEffect(async (ctx) => runEffect(fn(), ctx));
+  return makeEffect(async (ctx) => {
+    let next;
+    try {
+      next = fn();
+    } catch (error) {
+      if (isWrappedCause(error)) throw error;
+      throw wrapCause("die", error);
+    }
+    return runEffect(next, ctx);
+  });
 }
 function promise(fn, _onInterrupt) {
-  return makeEffect(async () => fn());
+  return makeEffect(async () => {
+    try {
+      return await fn();
+    } catch (error) {
+      if (isWrappedCause(error)) throw error;
+      throw wrapCause("die", error);
+    }
+  });
 }
 function tryEffect(options) {
   return makeEffect(async () => {
     try {
       return await options.try();
     } catch (error) {
-      if (options.catch && typeof options.catch === "function") throw options.catch(error);
-      throw error;
+      if (isWrappedCause(error)) throw error;
+      if (options.catch && typeof options.catch === "function") {
+        let mapped;
+        try {
+          mapped = options.catch(error);
+        } catch (mappedError) {
+          if (isWrappedCause(mappedError)) throw mappedError;
+          throw wrapCause("die", mappedError);
+        }
+        throw wrapCause("fail", mapped);
+      }
+      throw wrapCause("fail", error);
     }
   });
 }
@@ -436,8 +587,18 @@ function tryPromiseEffect(options) {
     try {
       return await options.try(controller ? controller.signal : undefined);
     } catch (error) {
-      if (options.catch && typeof options.catch === "function") throw options.catch(error);
-      throw error;
+      if (isWrappedCause(error)) throw error;
+      if (options.catch && typeof options.catch === "function") {
+        let mapped;
+        try {
+          mapped = options.catch(error);
+        } catch (mappedError) {
+          if (isWrappedCause(mappedError)) throw mappedError;
+          throw wrapCause("die", mappedError);
+        }
+        throw wrapCause("fail", mapped);
+      }
+      throw wrapCause("fail", error);
     }
   });
 }
@@ -459,7 +620,7 @@ function asyncEffect(register) {
           register(resume);
         } catch (error) {
           settled = true;
-          reject(error);
+          reject(isWrappedCause(error) ? error : wrapCause("die", error));
         }
       }),
   );
@@ -492,24 +653,70 @@ function callback(register) {
         } catch (error) {
           if (!settled) {
             settled = true;
-            reject(error);
+            reject(isWrappedCause(error) ? error : wrapCause("die", error));
           }
         }
       }),
   );
 }
 function flatMap(effect, fn) {
-  return makeEffect(async (ctx) => runEffect(fn(await runEffect(effect, ctx)), ctx));
+  return makeEffect(async (ctx) => {
+    const value = await runEffect(effect, ctx);
+    throwIfInterrupted(ctx);
+    let next;
+    try {
+      next = fn(value);
+    } catch (error) {
+      if (isWrappedCause(error)) throw error;
+      throw wrapCause("die", error);
+    }
+    return runEffect(next, ctx);
+  });
 }
 function map(effect, fn) {
-  return makeEffect(async (ctx) => fn(await runEffect(effect, ctx)));
+  return makeEffect(async (ctx) => {
+    const value = await runEffect(effect, ctx);
+    throwIfInterrupted(ctx);
+    try {
+      return fn(value);
+    } catch (error) {
+      if (isWrappedCause(error)) throw error;
+      throw wrapCause("die", error);
+    }
+  });
 }
 function catchAll(effect, fn) {
   return makeEffect(async (ctx) => {
     try {
       return await runEffect(effect, ctx);
     } catch (error) {
-      return runEffect(fn(error), ctx);
+      const wrapped = asWrappedCause(error);
+      if (wrapped.kind !== "fail") throw wrapped;
+      let next;
+      try {
+        next = fn(wrapped.error);
+      } catch (handlerError) {
+        if (isWrappedCause(handlerError)) throw handlerError;
+        throw wrapCause("die", handlerError);
+      }
+      return runEffect(next, ctx);
+    }
+  });
+}
+function catchCause(effect, fn) {
+  return makeEffect(async (ctx) => {
+    try {
+      return await runEffect(effect, ctx);
+    } catch (error) {
+      const cause = causeObjectFromWrapped(asWrappedCause(error));
+      let next;
+      try {
+        next = fn(cause);
+      } catch (handlerError) {
+        if (isWrappedCause(handlerError)) throw handlerError;
+        throw wrapCause("die", handlerError);
+      }
+      return runEffect(next, ctx);
     }
   });
 }
@@ -536,22 +743,35 @@ function catchIf(predicate, fn) {
     });
 }
 function catchCauseIf(effect, predicate, fn) {
-  return catchAll(effect, (cause) => {
-    if (predicate(cause)) return fn(cause);
-    throw cause;
+  return catchCause(effect, (cause) => {
+    let matches;
+    try {
+      matches = predicate(cause);
+    } catch (error) {
+      if (isWrappedCause(error)) throw error;
+      throw wrapCause("die", error);
+    }
+    if (matches) return fn(cause);
+    throw wrappedFromCauseObject(cause);
   });
 }
 function all(items, options) {
   if (Array.isArray(items)) {
     if (options && typeof options === "object" && options.discard) {
       return makeEffect(async (ctx) => {
-        for (const item of items) await runEffect(item, ctx);
+        for (const item of items) {
+          await runEffect(item, ctx);
+          throwIfInterrupted(ctx);
+        }
         return undefined;
       });
     }
     return makeEffect(async (ctx) => {
       const out = [];
-      for (const item of items) out.push(await runEffect(item, ctx));
+      for (const item of items) {
+        out.push(await runEffect(item, ctx));
+        throwIfInterrupted(ctx);
+      }
       return out;
     });
   }
@@ -560,6 +780,7 @@ function all(items, options) {
     const out = {};
     for (const [key, item] of Object.entries(items || {})) {
       out[key] = await runEffect(item, ctx);
+      throwIfInterrupted(ctx);
     }
     return out;
   });
@@ -569,7 +790,15 @@ function forEachEffect(items, fn, options) {
     const discard = !!(options && typeof options === "object" && options.discard);
     const out = [];
     for (const item of items || []) {
-      const value = await runEffect(fn(item), ctx);
+      throwIfInterrupted(ctx);
+      let next;
+      try {
+        next = fn(item);
+      } catch (error) {
+        if (isWrappedCause(error)) throw error;
+        throw wrapCause("die", error);
+      }
+      const value = await runEffect(next, ctx);
       if (!discard) out.push(value);
     }
     return discard ? undefined : out;
@@ -589,14 +818,28 @@ function lookupServiceOption(ctx, tag) {
 function withFiber(effect, ctx, scope) {
   let resolve;
   let reject;
+  let settled = false;
   const promise = new Promise((res, rej) => {
-    resolve = res;
-    reject = rej;
+    resolve = (value) => {
+      if (!settled) {
+        settled = true;
+        res(value);
+      }
+    };
+    reject = (error) => {
+      if (!settled) {
+        settled = true;
+        rej(error);
+      }
+    };
   });
   promise.catch(() => {});
+  const token = { interrupted: false };
+  const fiberCtx = mergeContexts(ctx || emptyContext, makeContext([[FiberTokenTag, token]]));
   const fiber = {
     _tag: "Fiber",
     _interrupted: false,
+    _token: token,
     _promise: promise,
     join() {
       return makeEffect(() => promise);
@@ -606,24 +849,29 @@ function withFiber(effect, ctx, scope) {
         try {
           return { _tag: "Success", value: await promise };
         } catch (error) {
-          return { _tag: "Failure", cause: error };
+          return failureExit(asWrappedCause(error));
         }
       });
     },
     interrupt() {
-      return makeEffect(() => {
+      return makeEffect(async () => {
         if (!fiber._interrupted) {
           fiber._interrupted = true;
-          resolve(undefined);
+          token.interrupted = true;
+          reject(wrapCause("interrupt", { _tag: "Interrupt" }));
         }
-        return { _tag: "Interrupted" };
+        try {
+          return await fiber.await()._run(emptyContext);
+        } catch {
+          return failureExit(wrapCause("interrupt", { _tag: "Interrupt" }));
+        }
       });
     },
     interruptAs() {
       return fiber.interrupt();
     },
   };
-  runEffect(effect, ctx).then(resolve, reject);
+  runEffect(effect, fiberCtx).then(resolve, reject);
   if (scope) {
     const finalizer = () => fiber.interrupt();
     if (typeof scope.addFinalizer === "function") scope.addFinalizer(finalizer);
@@ -643,10 +891,26 @@ function matchEffectImpl(cause, effect, handlers) {
   return makeEffect(async (ctx) => {
     try {
       const value = await runEffect(effect, ctx);
-      return await runEffect(handlers.onSuccess ? handlers.onSuccess(value) : value, ctx);
+      let next;
+      try {
+        next = handlers.onSuccess ? handlers.onSuccess(value) : value;
+      } catch (error) {
+        if (isWrappedCause(error)) throw error;
+        throw wrapCause("die", error);
+      }
+      return await runEffect(next, ctx);
     } catch (error) {
-      if (!handlers.onFailure) throw error;
-      return await runEffect(handlers.onFailure(cause ? error : error), ctx);
+      const wrapped = asWrappedCause(error);
+      if (!cause && wrapped.kind !== "fail") throw wrapped;
+      if (!handlers.onFailure) throw wrapped;
+      let next;
+      try {
+        next = handlers.onFailure(cause ? causeObjectFromWrapped(wrapped) : wrapped.error);
+      } catch (handlerError) {
+        if (isWrappedCause(handlerError)) throw handlerError;
+        throw wrapCause("die", handlerError);
+      }
+      return await runEffect(next, ctx);
     }
   });
 }
@@ -655,24 +919,46 @@ function matchImpl(cause, effect, handlers) {
   return makeEffect(async (ctx) => {
     try {
       const value = await runEffect(effect, ctx);
-      return handlers.onSuccess ? handlers.onSuccess(value) : value;
+      try {
+        return handlers.onSuccess ? handlers.onSuccess(value) : value;
+      } catch (error) {
+        if (isWrappedCause(error)) throw error;
+        throw wrapCause("die", error);
+      }
     } catch (error) {
-      if (!handlers.onFailure) throw error;
-      return handlers.onFailure(cause ? error : error);
+      const wrapped = asWrappedCause(error);
+      if (!cause && wrapped.kind !== "fail") throw wrapped;
+      if (!handlers.onFailure) throw wrapped;
+      try {
+        return handlers.onFailure(cause ? causeObjectFromWrapped(wrapped) : wrapped.error);
+      } catch (handlerError) {
+        if (isWrappedCause(handlerError)) throw handlerError;
+        throw wrapCause("die", handlerError);
+      }
     }
   });
 }
 
 const TimeoutException = { _tag: "TimeoutException", message: "Effect timed out" };
 
+function dieInterruptEffect() {
+  return makeEffect(async () => {
+    throw wrapCause("interrupt", { _tag: "Interrupt" });
+  });
+}
+
 function timeoutEffect(effect, duration) {
   return makeEffect(async (ctx) => {
     const ms = Math.max(0, toMillis(duration));
     const timeout = new Promise((_, reject) => {
-      later(() => reject(TimeoutException), ms);
+      later(() => reject(wrapCause("fail", TimeoutException)), ms);
     });
     return Promise.race([runEffect(effect, ctx), timeout]);
   });
+}
+function isTimeoutThrown(error) {
+  const wrapped = asWrappedCause(error);
+  return wrapped.kind === "fail" && wrapped.error === TimeoutException;
 }
 
 const Effect = {
@@ -702,7 +988,11 @@ const Effect = {
   },
   succeed,
   fail,
-  die: (error) => fail(error),
+  failCause: (cause) =>
+    makeEffect(async () => {
+      throw wrappedFromCauseObject(normalizeCause(cause));
+    }),
+  die,
   sync,
   suspend,
   try: tryEffect,
@@ -739,9 +1029,9 @@ const Effect = {
   catchCause: function (...args) {
     if (args.length === 1 && typeof args[0] === "function") {
       const fn = args[0];
-      return (effect) => catchAll(effect, fn);
+      return (effect) => catchCause(effect, fn);
     }
-    return catchAll(args[0], args[1]);
+    return catchCause(args[0], args[1]);
   },
   catchTag: function (...args) {
     if (args.length === 2 && typeof args[0] === "string") {
@@ -774,14 +1064,48 @@ const Effect = {
     }
     return catchCauseIf(args[0], args[1], args[2]);
   },
-  catchDefect: (fn) => (effect) => effect,
-  catchAllDefect: (fn) => (effect) => effect,
+  catchDefect: function (...args) {
+    const run = (effect, fn) =>
+      makeEffect(async (ctx) => {
+        try {
+          return await runEffect(effect, ctx);
+        } catch (error) {
+          const wrapped = asWrappedCause(error);
+          if (wrapped.kind !== "die") throw wrapped;
+          let next;
+          try {
+            next = fn(wrapped.error);
+          } catch (handlerError) {
+            if (isWrappedCause(handlerError)) throw handlerError;
+            throw wrapCause("die", handlerError);
+          }
+          return runEffect(next, ctx);
+        }
+      });
+    if (args.length === 1) {
+      const fn = args[0];
+      return (effect) => run(effect, fn);
+    }
+    return run(args[0], args[1]);
+  },
+  catchAllDefect: function (...args) {
+    return Effect.catchDefect(...args);
+  },
   mapError: dual(2, (effect, fn) =>
     makeEffect(async (ctx) => {
       try {
         return await runEffect(effect, ctx);
       } catch (error) {
-        throw fn(error);
+        const wrapped = asWrappedCause(error);
+        if (wrapped.kind !== "fail") throw wrapped;
+        let mapped;
+        try {
+          mapped = fn(wrapped.error);
+        } catch (handlerError) {
+          if (isWrappedCause(handlerError)) throw handlerError;
+          throw wrapCause("die", handlerError);
+        }
+        throw wrapCause("fail", mapped);
       }
     }),
   ),
@@ -790,7 +1114,17 @@ const Effect = {
       try {
         return await runEffect(effect, ctx);
       } catch (error) {
-        throw fn(error);
+        const cause = causeObjectFromWrapped(asWrappedCause(error));
+        let mapped;
+        try {
+          mapped = fn(cause);
+        } catch (handlerError) {
+          if (isWrappedCause(handlerError)) throw handlerError;
+          throw wrapCause("die", handlerError);
+        }
+        throw isCauseObject(mapped) || isWrappedCause(mapped)
+          ? asWrappedCause(mapped)
+          : wrapCause("fail", mapped);
       }
     }),
   ),
@@ -824,9 +1158,46 @@ const Effect = {
   },
   orElseFail: (fn) => (effect) =>
     catchAll(effect, (error) => fail(typeof fn === "function" ? fn(error) : fn)),
-  orDie: (effect) => effect,
-  orDieWith: (fn) => (effect) => effect,
-  ignore: (effect) => catchAll(map(effect, () => undefined), () => succeed(undefined)),
+  orDie: dual(1, (effect) =>
+    makeEffect(async (ctx) => {
+      try {
+        return await runEffect(effect, ctx);
+      } catch (error) {
+        const wrapped = asWrappedCause(error);
+        if (wrapped.kind === "fail") throw wrapCause("die", wrapped.error);
+        throw wrapped;
+      }
+    }),
+  ),
+  orDieWith: dual(2, (effect, fn) =>
+    makeEffect(async (ctx) => {
+      try {
+        return await runEffect(effect, ctx);
+      } catch (error) {
+        const wrapped = asWrappedCause(error);
+        if (wrapped.kind !== "fail") throw wrapped;
+        let defect;
+        try {
+          defect = fn(wrapped.error);
+        } catch (handlerError) {
+          if (isWrappedCause(handlerError)) throw handlerError;
+          throw wrapCause("die", handlerError);
+        }
+        throw wrapCause("die", defect);
+      }
+    }),
+  ),
+  ignore: (effect) =>
+    makeEffect(async (ctx) => {
+      try {
+        await runEffect(effect, ctx);
+        return undefined;
+      } catch (error) {
+        const wrapped = asWrappedCause(error);
+        if (wrapped.kind === "interrupt") throw wrapped;
+        return undefined;
+      }
+    }),
   as: dual(2, (effect, value) => map(effect, () => value)),
   asVoid: (effect) => map(effect, () => undefined),
   void: succeed(undefined),
@@ -849,7 +1220,7 @@ const Effect = {
         try {
           return Option.some(await runEffect(timeoutEffect(effect, duration), ctx));
         } catch (error) {
-          if (error === TimeoutException || (error && error._tag === "TimeoutException")) {
+          if (isTimeoutThrown(error)) {
             return Option.none();
           }
           throw error;
@@ -872,7 +1243,7 @@ const Effect = {
         try {
           return await runEffect(timeoutEffect(effect, options.duration), ctx);
         } catch (error) {
-          if (error === TimeoutException || (error && error._tag === "TimeoutException")) {
+          if (isTimeoutThrown(error)) {
             const fallback = options.orElse;
             return runEffect(typeof fallback === "function" ? fallback() : fallback, ctx);
           }
@@ -902,7 +1273,7 @@ const Effect = {
         exit = { _tag: "Success", value };
         return value;
       } catch (error) {
-        exit = { _tag: "Failure", cause: error };
+        exit = failureExit(asWrappedCause(error));
         throw error;
       } finally {
         await runFinalizers(scope, exit);
@@ -933,7 +1304,7 @@ const Effect = {
         exit = { _tag: "Success", value: result };
         return result;
       } catch (error) {
-        exit = { _tag: "Failure", cause: error };
+        exit = failureExit(asWrappedCause(error));
         throw error;
       } finally {
         try {
@@ -991,7 +1362,9 @@ const Effect = {
       try {
         return { _tag: "Success", value: await runEffect(effect, ctx) };
       } catch (error) {
-        return { _tag: "Failure", error };
+        const wrapped = asWrappedCause(error);
+        if (wrapped.kind !== "fail") throw wrapped;
+        return { _tag: "Failure", error: wrapped.error };
       }
     }),
   exit: (effect) =>
@@ -999,14 +1372,16 @@ const Effect = {
       try {
         return { _tag: "Success", value: await runEffect(effect, ctx) };
       } catch (error) {
-        return { _tag: "Failure", cause: error };
+        return failureExit(asWrappedCause(error));
       }
     }),
   option: (effect) =>
     makeEffect(async (ctx) => {
       try {
         return Option.some(await runEffect(effect, ctx));
-      } catch {
+      } catch (error) {
+        const wrapped = asWrappedCause(error);
+        if (wrapped.kind !== "fail") throw wrapped;
         return Option.none();
       }
     }),
@@ -1015,7 +1390,9 @@ const Effect = {
       try {
         return Either.right(await runEffect(effect, ctx));
       } catch (error) {
-        return Either.left(error);
+        const wrapped = asWrappedCause(error);
+        if (wrapped.kind !== "fail") throw wrapped;
+        return Either.left(wrapped.error);
       }
     }),
   match: function (...args) {
@@ -1087,7 +1464,7 @@ const Effect = {
   runPromiseExit: (effect, options) =>
     runEffect(effect, options && options.context).then(
       (value) => ({ _tag: "Success", value }),
-      (cause) => ({ _tag: "Failure", cause }),
+      (cause) => failureExit(asWrappedCause(cause)),
     ),
   runPromiseExitWith: (effect, options) => Effect.runPromiseExit(effect, options),
   runPromiseWith: (options, effect) =>
@@ -1114,7 +1491,7 @@ const Effect = {
     let result;
     runEffect(effect).then(
       (value) => (result = { _tag: "Success", value }),
-      (cause) => (result = { _tag: "Failure", cause }),
+      (cause) => (result = failureExit(asWrappedCause(cause))),
     );
     return result || { _tag: "Failure", cause: new Error("pending") };
   },
@@ -1136,7 +1513,7 @@ const Effect = {
         exit = { _tag: "Success", value };
         return value;
       } catch (error) {
-        exit = { _tag: "Failure", cause: error };
+        exit = failureExit(asWrappedCause(error));
         throw error;
       } finally {
         await runEffect(typeof finalizer === "function" ? finalizer(exit) : finalizer, ctx);
@@ -1152,7 +1529,7 @@ const Effect = {
         exit = { _tag: "Success", value };
         return value;
       } catch (error) {
-        exit = { _tag: "Failure", cause: error };
+        exit = failureExit(asWrappedCause(error));
         throw error;
       } finally {
         await runEffect(fn(exit), ctx);
@@ -1160,24 +1537,137 @@ const Effect = {
     }),
   ),
   onError: dual(2, (effect, fn) =>
-    catchAll(effect, (error) => flatMap(fn(error), () => fail(error))),
+    catchCause(effect, (cause) =>
+      flatMap(
+        (() => {
+          try {
+            return fn(cause);
+          } catch (error) {
+            if (isWrappedCause(error)) throw error;
+            throw wrapCause("die", error);
+          }
+        })(),
+        () => {
+          throw wrappedFromCauseObject(cause);
+        },
+      ),
+    ),
   ),
   tapError: dual(2, (effect, fn) =>
-    catchAll(effect, (error) => flatMap(fn(error), () => fail(error))),
+    catchAll(effect, (error) =>
+      flatMap(
+        (() => {
+          try {
+            return fn(error);
+          } catch (handlerError) {
+            if (isWrappedCause(handlerError)) throw handlerError;
+            throw wrapCause("die", handlerError);
+          }
+        })(),
+        () => fail(error),
+      ),
+    ),
   ),
   tapCause: dual(2, (effect, fn) =>
-    catchAll(effect, (error) => flatMap(fn(error), () => fail(error))),
+    catchCause(effect, (cause) =>
+      flatMap(
+        (() => {
+          try {
+            return fn(cause);
+          } catch (handlerError) {
+            if (isWrappedCause(handlerError)) throw handlerError;
+            throw wrapCause("die", handlerError);
+          }
+        })(),
+        () => {
+          throw wrappedFromCauseObject(cause);
+        },
+      ),
+    ),
   ),
-  tapErrorCause: dual(2, (effect, fn) =>
-    catchAll(effect, (error) => flatMap(fn(error), () => fail(error))),
+  tapErrorCause: dual(2, (effect, fn) => Effect.tapCause(effect, fn)),
+  tapDefect: dual(2, (effect, fn) =>
+    makeEffect(async (ctx) => {
+      try {
+        return await runEffect(effect, ctx);
+      } catch (error) {
+        const wrapped = asWrappedCause(error);
+        if (wrapped.kind !== "die") throw wrapped;
+        let next;
+        try {
+          next = fn(wrapped.error);
+        } catch (handlerError) {
+          if (isWrappedCause(handlerError)) throw handlerError;
+          throw wrapCause("die", handlerError);
+        }
+        await runEffect(next, ctx);
+        throw wrapped;
+      }
+    }),
   ),
-  onInterrupt: dual(2, (effect, fn) => effect),
-  uninterruptible: (effect) => effect,
+  onInterrupt: dual(2, (effect, fn) =>
+    makeEffect(async (ctx) => {
+      try {
+        return await runEffect(effect, ctx);
+      } catch (error) {
+        const wrapped = asWrappedCause(error);
+        if (wrapped.kind !== "interrupt") throw wrapped;
+        let next;
+        try {
+          next = fn();
+        } catch (handlerError) {
+          if (isWrappedCause(handlerError)) throw handlerError;
+          throw wrapCause("die", handlerError);
+        }
+        await runEffect(next, ctx);
+        throw wrapped;
+      }
+    }),
+  ),
+  uninterruptible: (effect) =>
+    makeEffect((ctx) =>
+      runEffect(
+        effect,
+        mergeContexts(ctx || emptyContext, makeContext([[FiberTokenTag, { interrupted: false }]])),
+      ),
+    ),
   uninterruptibleMask: (fn) =>
-    makeEffect((ctx) => runEffect(fn((effect) => effect), ctx)),
-  retry: dual(2, (effect, _schedule) => effect),
-  schedule: dual(2, (effect, _schedule) => effect),
-  repeat: dual(2, (effect, _schedule) => effect),
+    makeEffect((ctx) => {
+      const maskedCtx = mergeContexts(
+        ctx || emptyContext,
+        makeContext([[FiberTokenTag, { interrupted: false }]]),
+      );
+      const restore = (effect) => makeEffect((restoreCtx) => runEffect(effect, restoreCtx));
+      let next;
+      try {
+        next = fn(restore);
+      } catch (error) {
+        if (isWrappedCause(error)) throw error;
+        throw wrapCause("die", error);
+      }
+      return runEffect(next, maskedCtx);
+    }),
+  retry: function (...args) {
+    if (args.length === 1) {
+      const options = args[0];
+      return (effect) => retryEffect(effect, options);
+    }
+    return retryEffect(args[0], args[1]);
+  },
+  schedule: function (...args) {
+    if (args.length === 1) {
+      const options = args[0];
+      return (effect) => scheduleEffectRun(effect, options);
+    }
+    return scheduleEffectRun(args[0], args[1]);
+  },
+  repeat: function (...args) {
+    if (args.length === 1) {
+      const options = args[0];
+      return (effect) => repeatEffect(effect, options);
+    }
+    return repeatEffect(args[0], args[1]);
+  },
   forever: (effect) =>
     makeEffect(async (ctx) => {
       for (;;) {
@@ -1198,7 +1688,7 @@ const Effect = {
       await Promise.resolve();
       return undefined;
     }),
-  interrupt: fail({ _tag: "Interrupt" }),
+  interrupt: dieInterruptEffect(),
 };
 
 // ---------------------------------------------------------------------------
@@ -1522,13 +2012,15 @@ const Result = {
 const Exit = {
   void: attachPipe({ _tag: "Success", value: undefined }),
   succeed: (value) => attachPipe({ _tag: "Success", value }),
-  fail: (cause) => attachPipe({ _tag: "Failure", cause }),
-  failCause: (cause) => attachPipe({ _tag: "Failure", cause }),
+  fail: (error) => attachPipe({ _tag: "Failure", cause: { _tag: "Fail", error } }),
+  die: (defect) => attachPipe({ _tag: "Failure", cause: { _tag: "Die", defect } }),
+  failCause: (cause) => attachPipe({ _tag: "Failure", cause: normalizeCause(cause) }),
   isSuccess: (exit) => !!(exit && exit._tag === "Success"),
   isFailure: (exit) => !!(exit && exit._tag === "Failure"),
   hasInterrupts: (exit) => !!(exit && exit._tag === "Failure" && causeHasInterrupt(exit.cause)),
-  hasInterruptsOnly: (exit) => !!(exit && exit._tag === "Failure" && causeHasInterrupt(exit.cause)),
-  isInterrupted: (exit) => !!(exit && exit._tag === "Failure" && causeHasInterrupt(exit.cause)),
+  hasInterruptsOnly: (exit) =>
+    !!(exit && exit._tag === "Failure" && causeHasInterruptsOnly(exit.cause)),
+  isInterrupted: (exit) => !!(exit && exit._tag === "Failure" && causeHasInterruptsOnly(exit.cause)),
   match: (exit, handlers) =>
     exit && exit._tag === "Success" ? handlers.onSuccess(exit.value) : handlers.onFailure(exit.cause),
   matchEffect: (exit, handlers) =>
@@ -1536,42 +2028,81 @@ const Exit = {
 };
 
 function causeHasInterrupt(cause) {
-  if (!cause) return false;
-  if (cause._tag === "Interrupt" || cause._tag === "Interrupted") return true;
-  if (Array.isArray(cause)) return cause.some(causeHasInterrupt);
-  if (cause.reasons) return cause.reasons.some(causeHasInterrupt);
-  if (cause.cause && cause.cause !== cause) return causeHasInterrupt(cause.cause);
+  const normalized = normalizeCause(cause);
+  if (!normalized || typeof normalized !== "object") return false;
+  if (normalized._tag === "Interrupt") return true;
+  if (normalized._tag === "Sequential" || normalized._tag === "Parallel") {
+    return (normalized.reasons || []).some(causeHasInterrupt);
+  }
+  return false;
+}
+
+function causeHasInterruptsOnly(cause) {
+  const normalized = normalizeCause(cause);
+  if (!normalized || typeof normalized !== "object") return false;
+  if (normalized._tag === "Interrupt") return true;
+  if (normalized._tag === "Sequential" || normalized._tag === "Parallel") {
+    const reasons = normalized.reasons || [];
+    return reasons.length > 0 && reasons.every(causeHasInterruptsOnly);
+  }
   return false;
 }
 
 function causeIsTimeout(cause) {
   if (!cause) return false;
-  if (cause === TimeoutException || cause._tag === "TimeoutException") return true;
-  if (cause.cause && cause.cause !== cause) return causeIsTimeout(cause.cause);
+  if (cause === TimeoutException) return true;
+  if (isWrappedCause(cause)) {
+    return cause.kind === "fail" && cause.error === TimeoutException;
+  }
+  const normalized = normalizeCause(cause);
+  if (!normalized || typeof normalized !== "object") return false;
+  if (normalized._tag === "Fail") {
+    return normalized.error === TimeoutException || (normalized.error && normalized.error._tag === "TimeoutException");
+  }
+  if (normalized._tag === "Sequential" || normalized._tag === "Parallel") {
+    return (normalized.reasons || []).some(causeIsTimeout);
+  }
   return false;
 }
 
 function squashCause(cause) {
+  if (isWrappedCause(cause)) return squashCause(causeObjectFromWrapped(cause));
   if (cause && typeof cause === "object") {
-    if (cause.error !== undefined) return cause.error;
+    if (cause._tag === "Fail") return cause.error;
+    if (cause._tag === "Die") return cause.defect;
+    if (cause._tag === "Interrupt" || cause._tag === "Empty") return cause;
+    if (cause._tag === "Sequential" || cause._tag === "Parallel") {
+      const reasons = cause.reasons || [];
+      return reasons.length ? squashCause(reasons[0]) : cause;
+    }
+    if (cause.error !== undefined && cause._tag === undefined) return cause.error;
     if (cause.cause !== undefined && cause.cause !== cause) return squashCause(cause.cause);
   }
   return cause;
 }
 
 const Cause = {
-  fail: (error) => error,
-  die: (error) => error,
+  fail: (error) => ({ _tag: "Fail", error }),
+  die: (defect) => ({ _tag: "Die", defect }),
   interrupt: { _tag: "Interrupt" },
   empty: { _tag: "Empty" },
-  sequential: (left, right) => ({ _tag: "Sequential", reasons: [left, right] }),
-  parallel: (left, right) => ({ _tag: "Parallel", reasons: [left, right] }),
+  sequential: (left, right) => ({
+    _tag: "Sequential",
+    reasons: [normalizeCause(left), normalizeCause(right)],
+  }),
+  parallel: (left, right) => ({
+    _tag: "Parallel",
+    reasons: [normalizeCause(left), normalizeCause(right)],
+  }),
   squash: squashCause,
   hasInterrupts: causeHasInterrupt,
-  hasInterruptsOnly: causeHasInterrupt,
+  hasInterruptsOnly: causeHasInterruptsOnly,
   isTimeoutError: causeIsTimeout,
-  pretty: (cause) =>
-    cause && cause.message ? String(cause.message) : typeof cause === "string" ? cause : String(cause),
+  pretty: (cause) => {
+    const squashed = squashCause(cause);
+    if (squashed && typeof squashed === "object" && squashed.message) return String(squashed.message);
+    return typeof squashed === "string" ? squashed : String(squashed);
+  },
 };
 
 function makeDeferredState() {
@@ -1597,11 +2128,13 @@ function makeDeferredState() {
     await: () => promise,
     done(exit) {
       if (exit && exit._tag === "Success") return settle(true, exit.value);
-      if (exit && exit._tag === "Failure") return settle(false, squashCause(exit.cause));
+      if (exit && exit._tag === "Failure") {
+        return settle(false, wrappedFromCauseObject(normalizeCause(exit.cause)));
+      }
       if (isEffect(exit)) {
         runEffect(exit).then(
           (value) => settle(true, value),
-          (error) => settle(false, error),
+          (error) => settle(false, asWrappedCause(error)),
         );
         return true;
       }
@@ -1623,11 +2156,11 @@ function makeDeferredState() {
       return state.done;
     },
     poll() {
-      return state.done
-        ? state.ok
-          ? Exit.succeed(state.value)
-          : Exit.fail(state.value)
-        : undefined;
+      if (!state.done) return undefined;
+      if (state.ok) return Exit.succeed(state.value);
+      return isWrappedCause(state.value)
+        ? Exit.failCause(causeObjectFromWrapped(state.value))
+        : Exit.fail(state.value);
     },
   };
   return deferred;
@@ -1986,6 +2519,41 @@ const Stream = {
     return apply(args[0], args[1]);
   },
   orDie: (stream) => stream,
+  schedule: function (...args) {
+    const apply = (stream, options) =>
+      makeStream(async function* () {
+        const parsed = parseScheduleOptions(options);
+        const startedAt = Date.now();
+        let passes = 0;
+        for (;;) {
+          const runStartedAt = Date.now();
+          let last;
+          for await (const item of stream) {
+            last = item;
+            yield item;
+          }
+          passes += 1;
+          if (parsed.times !== undefined && passes > parsed.times) break;
+          const now = Date.now();
+          const delay = parsed.driver.step({
+            input: last,
+            output: last,
+            attempt: passes - 1,
+            now,
+            startedAt: runStartedAt,
+            elapsed: now - startedAt,
+          });
+          if (delay === null) break;
+          await sleepMillis(Math.max(0, delay));
+        }
+      });
+    if (args.length === 1) {
+      const options = args[0];
+      return (stream) => apply(stream, options);
+    }
+    return apply(args[0], args[1]);
+  },
+  repeat: (stream) => Stream.schedule(stream, Schedule.forever),
   toAsyncIterableWith: (stream, _context) => ({
     [Symbol.asyncIterator]() {
       return stream[Symbol.asyncIterator]();
@@ -2232,22 +2800,402 @@ const SubscriptionRef = {
   changes: (ref) => ref.changes,
 };
 
+function scheduleSpecOf(schedule) {
+  if (!schedule || typeof schedule !== "object") return { type: "forever" };
+  if (schedule._spec) return schedule._spec;
+  if (typeof schedule.recurs === "number") return { type: "recurs", n: schedule.recurs };
+  if (schedule.forever) return { type: "forever" };
+  if (typeof schedule.during === "number") return { type: "during", durationMs: schedule.during };
+  if (schedule.max && typeof schedule.max === "object") {
+    const options = schedule.max;
+    return { type: "upTo", inner: { type: "forever" }, durationMs: toMillis(options.duration ?? options) };
+  }
+  if (typeof schedule.delay === "number") {
+    return schedule.factor !== undefined
+      ? { type: "exponential", baseMs: schedule.delay, factor: schedule.factor }
+      : { type: "const", ms: schedule.delay, mode: schedule.spaced ? "spaced" : "fixed" };
+  }
+  return { type: "forever" };
+}
+
+function makeSchedule(spec, extras) {
+  const schedule = { _tag: "Schedule", ...(extras || {}), _spec: spec };
+  Object.defineProperty(schedule, "pipe", {
+    configurable: true,
+    enumerable: false,
+    value: function (...fns) {
+      return fns.reduce((current, fn) => (typeof fn === "function" ? fn(current) : current), schedule);
+    },
+  });
+  return schedule;
+}
+
+function wrapSchedule(type, inner, rest) {
+  return makeSchedule({ type, inner: scheduleSpecOf(inner), ...(rest || {}) });
+}
+
+function scheduleDriver(schedule) {
+  const spec = scheduleSpecOf(schedule);
+  switch (spec.type) {
+    case "const":
+      return {
+        step(meta) {
+          if (spec.mode === "spaced") {
+            const elapsed = Math.max(0, meta.now - (meta.startedAt ?? meta.now));
+            return Math.max(0, spec.ms - elapsed);
+          }
+          return spec.ms;
+        },
+      };
+    case "exponential": {
+      let attempt = 0;
+      return {
+        step() {
+          const delay = spec.baseMs * Math.pow(spec.factor ?? 2, attempt);
+          attempt += 1;
+          return delay;
+        },
+      };
+    }
+    case "recurs": {
+      let remaining = spec.n;
+      return {
+        step() {
+          if (remaining <= 0) return null;
+          remaining -= 1;
+          return 0;
+        },
+      };
+    }
+    case "forever":
+      return { step: () => 0 };
+    case "during":
+      return { step: (meta) => ((meta.elapsed ?? 0) < spec.durationMs ? 0 : null) };
+    case "upTo": {
+      const inner = scheduleDriverFromSpec(spec.inner);
+      return {
+        step(meta) {
+          if ((meta.elapsed ?? 0) > spec.durationMs) return null;
+          return inner.step(meta);
+        },
+      };
+    }
+    case "while": {
+      const inner = scheduleDriverFromSpec(spec.inner);
+      return {
+        step(meta) {
+          let matches;
+          try {
+            matches = spec.predicate({
+              input: meta.input,
+              output: meta.output,
+              attempt: meta.attempt,
+              now: new Date(meta.now),
+              duration: makeDuration(meta.elapsed ?? 0),
+            });
+          } catch (error) {
+            if (isWrappedCause(error)) throw error;
+            throw wrapCause("die", error);
+          }
+          return matches ? inner.step(meta) : null;
+        },
+      };
+    }
+    case "modifyDelay": {
+      const inner = scheduleDriverFromSpec(spec.inner);
+      return {
+        step(meta) {
+          const delay = inner.step(meta);
+          if (delay === null) return null;
+          let modified;
+          try {
+            modified = spec.fn({
+              duration: makeDuration(delay),
+              input: meta.input,
+              output: meta.output,
+              error: meta.error,
+              attempt: meta.attempt,
+              now: new Date(meta.now),
+              elapsed: makeDuration(meta.elapsed ?? 0),
+            });
+          } catch (error) {
+            if (isWrappedCause(error)) throw error;
+            throw wrapCause("die", error);
+          }
+          return Math.max(0, toMillis(modified));
+        },
+      };
+    }
+    case "jittered": {
+      const inner = scheduleDriverFromSpec(spec.inner);
+      return {
+        step(meta) {
+          const delay = inner.step(meta);
+          if (delay === null) return null;
+          return delay * (0.5 + Math.random());
+        },
+      };
+    }
+    case "max": {
+      const inners = spec.schedules.map(scheduleDriverFromSpec);
+      return {
+        step(meta) {
+          const delays = inners.map((driver) => driver.step(meta));
+          if (delays.some((delay) => delay === null)) return null;
+          return Math.max(...delays);
+        },
+      };
+    }
+    case "min": {
+      const inners = spec.schedules.map(scheduleDriverFromSpec);
+      return {
+        step(meta) {
+          const delays = inners.map((driver) => driver.step(meta));
+          const live = delays.filter((delay) => delay !== null);
+          return live.length ? Math.min(...live) : null;
+        },
+      };
+    }
+    default:
+      return { step: () => 0 };
+  }
+}
+
+function scheduleDriverFromSpec(spec) {
+  return scheduleDriver({ _tag: "Schedule", _spec: spec });
+}
+
+function isScheduleValue(value) {
+  return !!(value && typeof value === "object" && value._tag === "Schedule");
+}
+
+function parseScheduleOptions(options) {
+  if (!options) return { driver: scheduleDriverFromSpec({ type: "forever" }) };
+  if (isScheduleValue(options)) return { driver: scheduleDriver(options) };
+  if (typeof options === "object" && options.schedule !== undefined) {
+    return {
+      driver: scheduleDriver(options.schedule),
+      times: options.times,
+      while: options.while,
+      until: options.until,
+    };
+  }
+  if (typeof options === "object" && ("times" in options || "while" in options || "until" in options)) {
+    return {
+      driver: scheduleDriverFromSpec({ type: "forever" }),
+      times: options.times,
+      while: options.while,
+      until: options.until,
+    };
+  }
+  return { driver: scheduleDriver(options) };
+}
+
+function predicateOrDie(fn, isCauseShape) {
+  try {
+    return fn();
+  } catch (error) {
+    if (isWrappedCause(error)) throw error;
+    throw wrapCause("die", error);
+  }
+}
+
+function retryEffect(effect, options) {
+  return makeEffect(async (ctx) => {
+    const parsed = parseScheduleOptions(options);
+    const startedAt = Date.now();
+    let retries = 0;
+    for (;;) {
+      const runStartedAt = Date.now();
+      try {
+        return await runEffect(effect, ctx);
+      } catch (error) {
+        const wrapped = asWrappedCause(error);
+        if (wrapped.kind !== "fail") throw wrapped;
+        if (parsed.times !== undefined && retries >= parsed.times) throw wrapped;
+        if (parsed.while) {
+          const matches = predicateOrDie(() => parsed.while(wrapped.error));
+          if (!matches || typeof matches.then === "function") {
+            // `while` predicates are synchronous; a thenable is truthy
+            // but awaiting it keeps async predicates honest.
+            const resolved = typeof matches === "object" && matches.then ? await matches : matches;
+            if (!resolved) throw wrapped;
+          }
+        }
+        const now = Date.now();
+        const delay = parsed.driver.step({
+          input: wrapped.error,
+          output: undefined,
+          error: wrapped.error,
+          attempt: retries,
+          now,
+          startedAt: runStartedAt,
+          elapsed: now - startedAt,
+        });
+        if (delay === null) throw wrapped;
+        retries += 1;
+        await sleepMillis(Math.max(0, delay));
+        throwIfInterrupted(ctx);
+      }
+    }
+  });
+}
+
+function repeatEffect(effect, options) {
+  return makeEffect(async (ctx) => {
+    const parsed = parseScheduleOptions(options);
+    const startedAt = Date.now();
+    let runs = 0;
+    for (;;) {
+      const runStartedAt = Date.now();
+      const value = await runEffect(effect, ctx);
+      runs += 1;
+      if (parsed.until) {
+        let done = predicateOrDie(() => parsed.until(value));
+        if (done && typeof done.then === "function") done = await done;
+        if (done) return value;
+      }
+      if (parsed.times !== undefined && runs > parsed.times) return value;
+      const now = Date.now();
+      const delay = parsed.driver.step({
+        input: value,
+        output: value,
+        attempt: runs - 1,
+        now,
+        startedAt: runStartedAt,
+        elapsed: now - startedAt,
+      });
+      if (delay === null) return value;
+      await sleepMillis(Math.max(0, delay));
+      throwIfInterrupted(ctx);
+    }
+  });
+}
+
+function scheduleEffectRun(effect, options) {
+  return makeEffect(async (ctx) => {
+    const parsed = parseScheduleOptions(options);
+    const startedAt = Date.now();
+    const outputs = [];
+    let runs = 0;
+    for (;;) {
+      const runStartedAt = Date.now();
+      const value = await runEffect(effect, ctx);
+      outputs.push(value);
+      runs += 1;
+      if (parsed.until) {
+        let done = predicateOrDie(() => parsed.until(value));
+        if (done && typeof done.then === "function") done = await done;
+        if (done) break;
+      }
+      if (parsed.times !== undefined && runs > parsed.times) break;
+      const now = Date.now();
+      const delay = parsed.driver.step({
+        input: value,
+        output: value,
+        attempt: runs - 1,
+        now,
+        startedAt: runStartedAt,
+        elapsed: now - startedAt,
+      });
+      if (delay === null) break;
+      await sleepMillis(Math.max(0, delay));
+      throwIfInterrupted(ctx);
+    }
+    return outputs;
+  });
+}
+
 const Schedule = {
-  spaced: (duration) => ({ _tag: "Schedule", delay: toMillis(duration), spaced: true }),
-  fixed: (duration) => ({ _tag: "Schedule", delay: toMillis(duration), spaced: false }),
-  exponential: (base, factor = 2) => ({
-    _tag: "Schedule",
-    delay: toMillis(base),
-    factor,
-  }),
-  identity: { _tag: "Schedule", delay: 0 },
-  forever: { _tag: "Schedule", delay: 0, forever: true },
-  recurs: (n) => ({ _tag: "Schedule", recurs: n }),
-  during: (duration) => ({ _tag: "Schedule", during: toMillis(duration) }),
-  upTo: (options) => options && options.schedule ? options.schedule : { _tag: "Schedule", max: options },
-  max: (a, b) => (toMillis(a) > toMillis(b) ? a : b),
-  fromDelay: (duration) => ({ _tag: "Schedule", delay: toMillis(duration) }),
+  spaced: (duration) =>
+    makeSchedule(
+      { type: "const", ms: toMillis(duration), mode: "spaced" },
+      { delay: toMillis(duration), spaced: true },
+    ),
+  fixed: (duration) =>
+    makeSchedule(
+      { type: "const", ms: toMillis(duration), mode: "fixed" },
+      { delay: toMillis(duration), spaced: false },
+    ),
+  exponential: (base, factor = 2) =>
+    makeSchedule(
+      { type: "exponential", baseMs: toMillis(base), factor },
+      { delay: toMillis(base), factor },
+    ),
+  identity: makeSchedule({ type: "forever" }, { delay: 0 }),
+  forever: makeSchedule({ type: "forever" }, { delay: 0, forever: true }),
+  recurs: (n) => makeSchedule({ type: "recurs", n }, { recurs: n }),
+  during: (duration) =>
+    makeSchedule({ type: "during", durationMs: toMillis(duration) }, { during: toMillis(duration) }),
+  upTo: function (...args) {
+    if (args.length === 1) {
+      const options = args[0];
+      return (schedule) =>
+        wrapSchedule("upTo", schedule, { durationMs: toMillis(options.duration ?? options) });
+    }
+    return wrapSchedule("upTo", args[0], { durationMs: toMillis(args[1].duration ?? args[1]) });
+  },
+  while: function (...args) {
+    if (args.length === 1) {
+      const predicate = args[0];
+      return (schedule) => wrapSchedule("while", schedule, { predicate });
+    }
+    return wrapSchedule("while", args[0], { predicate: args[1] });
+  },
+  modifyDelay: function (...args) {
+    if (args.length === 1) {
+      const fn = args[0];
+      return (schedule) => wrapSchedule("modifyDelay", schedule, { fn });
+    }
+    return wrapSchedule("modifyDelay", args[0], { fn: args[1] });
+  },
+  jittered: function (...args) {
+    if (args.length === 0) return (schedule) => wrapSchedule("jittered", schedule, {});
+    return wrapSchedule("jittered", args[0], {});
+  },
+  setInputType: function (...args) {
+    if (args.length >= 1 && isScheduleValue(args[0])) return args[0];
+    return (schedule) => schedule;
+  },
+  max: function (...args) {
+    const list = args.length === 1 && Array.isArray(args[0]) ? args[0] : args;
+    return makeSchedule({ type: "max", schedules: list.map(scheduleSpecOf) });
+  },
+  min: function (...args) {
+    const list = args.length === 1 && Array.isArray(args[0]) ? args[0] : args;
+    return makeSchedule({ type: "min", schedules: list.map(scheduleSpecOf) });
+  },
+  fromDelay: (duration) =>
+    makeSchedule(
+      { type: "const", ms: toMillis(duration), mode: "fixed" },
+      { delay: toMillis(duration) },
+    ),
+  toStep: (schedule) =>
+    makeEffect(() => {
+      const driver = scheduleDriver(schedule);
+      let attempt = 0;
+      let startNow = null;
+      let lastNow = null;
+      return (nowInput, input) =>
+        makeEffect(async () => {
+          const now = typeof nowInput === "number" ? nowInput : Date.now();
+          if (startNow === null) startNow = now;
+          const meta = {
+            input,
+            output: undefined,
+            attempt: attempt++,
+            now,
+            startedAt: lastNow ?? startNow,
+            elapsed: now - startNow,
+          };
+          const delay = driver.step(meta);
+          lastNow = now;
+          if (delay === null) throw wrapCause("die", new Error("Schedule exhausted"));
+          return [meta, makeDuration(delay)];
+        });
+    }),
 };
+
 
 const RefArray = {};
 

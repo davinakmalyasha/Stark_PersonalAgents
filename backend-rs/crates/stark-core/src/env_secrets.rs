@@ -5,15 +5,13 @@
 //!
 //! DIVERGES FROM vendor/opencode
 //! (packages/core/src/tool/plugin/env-secret.ts):
-//! - The upstream `permission.assert({action: "request_secret", save:
-//!   ["*"]})` gate is replaced by the broker form itself (the user's
-//!   answer is the consent point; no persisted permission rule).
 //! - There is no desktop Secrets settings UI yet, so the upstream
 //!   fallback text ("Settings › Secrets, or /secret <name>") is adapted
 //!   to the write-only REST API (`PUT /api/experimental/secret`); the
 //!   tool still re-reads the store after "Done", like upstream.
-//! - Project-existence validation on set is skipped: Stark workspace
-//!   ids are harness-local strings, resolved by exact match.
+//! - Without an attached canonical permission asker, the broker form
+//!   itself is the consent point (upstream deployments always attach
+//!   the permission service).
 
 use serde_json::{Value, json};
 
@@ -113,6 +111,57 @@ async fn effective_scope(
         })
 }
 
+/// Upstream `permission.assert({action: "request_secret", resources:
+/// [name], save: ["*"], ...invocation})`, mapped to the tool's
+/// `Permission denied: <name>` failure. Only runs when the canonical
+/// asker is attached; legacy asker-less contexts keep the form as the
+/// consent point.
+async fn assert_request_secret_permission(ctx: &RunContext, name: &str) -> Option<ToolOutcome> {
+    let asker = ctx.permission_asker.as_ref()?;
+    let input = stark_tools::PermissionAskInput {
+        id: None,
+        session_id: ctx.chat_id.clone(),
+        agent: Some(ctx.scope.clone()),
+        action: "request_secret".to_string(),
+        resources: vec![name.to_string()],
+        save: Some(vec!["*".to_string()]),
+        metadata: None,
+        source: match (&ctx.message_id, &ctx.tool_call_id) {
+            (Some(message_id), Some(tool_call_id)) => Some(json!({
+                "type": "tool",
+                "messageID": message_id,
+                "id": tool_call_id,
+            })),
+            _ => None,
+        },
+        unattended: None,
+    };
+    let result = if stark_policy::auto_approve(ctx.store.harness_root()) {
+        asker
+            .assert_not_denied(input)
+            .await
+            .map_err(|error| match error {
+                stark_tools::PermissionAskError::Corrected(feedback) => feedback,
+                _ => format!("Permission denied: {name}"),
+            })
+    } else {
+        asker
+            .assert_permission(input, ctx.cancel.clone())
+            .await
+            .map_err(|error| match error {
+                stark_tools::PermissionAskError::Corrected(feedback) => feedback,
+                stark_tools::PermissionAskError::AlreadyExists(id) => {
+                    format!("Permission request already pending: {id}")
+                }
+                _ => format!("Permission denied: {name}"),
+            })
+    };
+    match result {
+        Ok(()) => None,
+        Err(message) => Some(ToolOutcome::err(message)),
+    }
+}
+
 /// The `request_secret` tool (upstream `EnvSecretTool` execute).
 pub async fn request_secret(ctx: &RunContext, args: &Value) -> ToolOutcome {
     // Upstream registers the tool only under the flag; a direct call
@@ -146,6 +195,9 @@ pub async fn request_secret(ctx: &RunContext, args: &Value) -> ToolOutcome {
             ));
         }
     };
+    if let Some(outcome) = assert_request_secret_permission(ctx, name).await {
+        return outcome;
+    }
     let Ok(store) = stark_store::env_secrets::cached_store(ctx.store.harness_root()).await else {
         return ToolOutcome::err("secret store unavailable");
     };
@@ -251,6 +303,121 @@ mod tests {
         let reserved = request_secret(&ctx, &json!({"name": "PATH"})).await;
         assert!(reserved.is_error);
         assert!(reserved.content.contains("reserved"));
+    }
+
+    struct RecordingAsker {
+        inputs: Arc<std::sync::Mutex<Vec<stark_tools::PermissionAskInput>>>,
+        allow: bool,
+    }
+
+    impl stark_tools::PermissionAsker for RecordingAsker {
+        fn assert_permission<'a>(
+            &'a self,
+            input: stark_tools::PermissionAskInput,
+            _cancel: tokio_util::sync::CancellationToken,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<(), stark_tools::PermissionAskError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            self.inputs.lock().unwrap().push(input);
+            let allow = self.allow;
+            Box::pin(async move {
+                if allow {
+                    Ok(())
+                } else {
+                    Err(stark_tools::PermissionAskError::Declined)
+                }
+            })
+        }
+
+        fn assert_not_denied<'a>(
+            &'a self,
+            input: stark_tools::PermissionAskInput,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<(), stark_tools::PermissionAskError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            self.inputs.lock().unwrap().push(input);
+            let allow = self.allow;
+            Box::pin(async move {
+                if allow {
+                    Ok(())
+                } else {
+                    Err(stark_tools::PermissionAskError::Declined)
+                }
+            })
+        }
+
+        fn is_action_denied<'a>(
+            &'a self,
+            _session_id: &'a str,
+            _agent: Option<String>,
+            _action: &'a str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<bool, stark_tools::PermissionAskError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async { Ok(false) })
+        }
+    }
+
+    #[tokio::test]
+    async fn request_secret_asserts_permission_with_tool_source() {
+        // SAFETY: same-process test flag flip; resolution re-reads env.
+        unsafe { std::env::set_var("OPENCODE_FLAGS", "env_secrets") };
+        let dir = tempfile::tempdir().unwrap();
+        let store = stark_store::ChatStore::open(dir.path()).await.unwrap();
+        store
+            .env_secret_set("API_KEY", "s3cr3t-value", "project", Some("ws-1"))
+            .await
+            .unwrap();
+
+        // Denied: permission runs before the already-set fast path.
+        let inputs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut ctx = test_context(store.clone(), dir.path());
+        ctx.permission_asker = Some(Arc::new(RecordingAsker {
+            inputs: inputs.clone(),
+            allow: false,
+        }));
+        ctx.message_id = Some("msg_1".to_string());
+        ctx.tool_call_id = Some("call_1".to_string());
+        let denied = request_secret(&ctx, &json!({"name": "API_KEY"})).await;
+        assert!(denied.is_error);
+        assert_eq!(denied.content, "Permission denied: API_KEY");
+        {
+            let seen = inputs.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0].action, "request_secret");
+            assert_eq!(seen[0].resources, vec!["API_KEY".to_string()]);
+            assert_eq!(seen[0].save, Some(vec!["*".to_string()]));
+            assert_eq!(
+                seen[0].source,
+                Some(json!({
+                    "type": "tool",
+                    "messageID": "msg_1",
+                    "id": "call_1",
+                }))
+            );
+        }
+
+        // Allowed: the already-set result still follows the assert.
+        ctx.permission_asker = Some(Arc::new(RecordingAsker {
+            inputs: inputs.clone(),
+            allow: true,
+        }));
+        let already = request_secret(&ctx, &json!({"name": "API_KEY"})).await;
+        assert!(!already.is_error, "{}", already.content);
+        assert!(already.content.contains("already set (project scope)"));
+        assert_eq!(inputs.lock().unwrap().len(), 2);
     }
 
     fn test_context(store: stark_store::ChatStore, root: &std::path::Path) -> RunContext {

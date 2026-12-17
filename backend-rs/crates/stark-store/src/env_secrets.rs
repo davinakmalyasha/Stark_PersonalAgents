@@ -328,6 +328,20 @@ impl ChatStore {
         scope: &str,
         project_id: Option<&str>,
     ) -> Result<EnvSecretRecord, EnvSecretError> {
+        self.env_secret_set_with_project_check(name, value, scope, project_id, None)
+            .await
+    }
+
+    /// `env_secret_set` with an optional project-existence check run in
+    /// upstream validation order (after name/value, before writes).
+    pub async fn env_secret_set_with_project_check(
+        &self,
+        name: &str,
+        value: &str,
+        scope: &str,
+        project_id: Option<&str>,
+        project_exists: Option<&(dyn Fn(&str) -> bool + Send + Sync)>,
+    ) -> Result<EnvSecretRecord, EnvSecretError> {
         validate_scope(scope, project_id)?;
         validate_name(name)?;
         if RESERVED_NAMES.contains(&name) {
@@ -337,6 +351,15 @@ impl ChatStore {
             ));
         }
         validate_value(value)?;
+        if scope == "project"
+            && let (Some(project_id), Some(project_exists)) = (project_id, project_exists)
+            && !project_exists(project_id)
+        {
+            return Err(invalid(
+                "projectID",
+                format!("Unknown project: {project_id}"),
+            ));
+        }
         self.env_secrets_ensure().await?;
         let key = scope_key(scope, project_id);
         if let Some(previous) = self.env_secret_row(&key, name).await?

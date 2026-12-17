@@ -939,10 +939,16 @@ retired values, plain/base64/base64url/JSON-escaped/URI-encoded
 variants, `[REDACTED:<NAME>]`), the `core/secrets` instruction
 source lists effective names without values, and the
 `request_secret` tool asks via the broker form and re-reads the
-store (it never receives the value). Divergences: no persisted
-permission rule behind `request_secret` (the form answer is the
-consent point), no `env_secret.updated` event publish, and no
-unknown-project validation on project-scoped set.
+store (it never receives the value). Project-scoped sets validate
+that the project exists (`Unknown project: <id>`, field
+`projectID`, after name/value validation), and both set and
+successful remove publish the global `env_secret.updated`
+`{name, scope, projectID?}` event (removing an absent secret
+publishes nothing, matching upstream). `request_secret` asserts
+the canonical `request_secret` permission (`save: ["*"]`, tool-call
+source stamped) when an asker is attached, failing with
+`Permission denied: <name>`; asker-less contexts keep the form as
+the consent point (documented divergence).
 
 Built-in skills (`opencode`, `report`) register after disk roots
 (so a same-named disk skill shadows them) with upstream ids and
@@ -1408,8 +1414,14 @@ maintenance-session prompt, watermark advancing only on
 acceptance), fork-notice (queued synthetic on session fork).
 
 Documented divergences: no external JS plugin loading yet (Phase
-11); goal judge sees no background-shell list so `wait` is never
-offered; goal wait-limit timers unarmed; warming pings are
+11); the goal judge's background list is this session's running
+shells (offering `wait` only while one runs) and idle returns
+early while the session's own subagent is running (image/video/
+codemode background kinds have no Stark idle-event equivalent);
+the 30-minute wait-limit timer arms on execution success and on a
+`wait` verdict, is removed on execution start/delete, is re-armed
+by descendant step activity (`touch`), and settles only the goal
+captured at arm time; warming pings are
 single-message (no session context) and the cache-miss stop is
 skipped (Stark usage has cache reads but no cache-write count);
 compaction requests run the verbosity rule but not the
@@ -1666,8 +1678,19 @@ async-iterable Stream helpers, and a pragmatic Schema builder with
 filters (`isPattern`/`isBetween`/length bounds), optional/default
 fields, records, `StructWithRest`, `TaggedError`, base64 bytes and
 JSON codecs plus sync/effect/result/option decoders and encoders).
-Full Effect semantics, defect/cause fidelity, interrupting running JS,
-and service-provided host domains are not complete. Tools join the model tool surface and
+Cause fidelity follows upstream: `fail` vs `die` (sync/callback
+throws) vs interrupt are distinct causes — `catchAll`/`match`/
+`option`/`either` recover failures only, effects run through
+`Effect.exit`/`matchCause`/`catchCause` receive `Fail`/`Die`/
+`Interrupt` cause objects, `catchDefect` and `orDie` convert
+between them — and `Schedule` drivers back real `retry`/`repeat`/
+`schedule` (spaced/fixed/exponential/recurs/during, `max`/`min`
+composites with AND/OR termination, `upTo`/`while`/`modifyDelay`/
+`jittered` modifiers, `times`/`while`/`until` options, `toStep`),
+with fibers interruptible at yield/sleep checkpoints
+(`onInterrupt` finalizers run; a synchronous JS loop cannot be
+preempted). Remaining gaps: full Effect semantics beyond this
+surface and service-provided host domains are not complete. Tools join the model tool surface and
 dispatch like built-ins; failures (invalid shape, setup/effect
 throws, unsupported TypeScript syntax) list as `failed` with the
 host error. TypeScript sources (`.ts`/`.tsx`/`.mts`/`.cts`) are

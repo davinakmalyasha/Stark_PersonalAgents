@@ -15,14 +15,16 @@
 //! - Effect-style plugins (`{ id, effect }`) run through a bundled
 //!   subset of the `effect` module (`js/effect_shim.js`): generators
 //!   and `Effect.fn`/`fnUntraced`, combinators (catch/match/timeout/
-//!   provide/services/scheduling shims), Context services/references,
-//!   Layer graph resolution, scopes/finalizers (including host cleanup
-//!   draining), fibers, Deferred/Exit/Duration/Option/Either/Result,
-//!   async-iterable Stream helpers, and a pragmatic Schema builder
-//!   (filters, optional/default, records, StructWithRest, TaggedError,
-//!   base64 bytes, JSON codecs). Full Effect semantics, defect/cause
-//!   fidelity, interruption of running JS, and the upstream host's
-//!   service-provided domains are not complete.
+//!   provide/services), real Schedule-driven retry/repeat/schedule,
+//!   Context services/references, Layer graph resolution,
+//!   scopes/finalizers (including host cleanup draining), fibers
+//!   (interruptible at yield/sleep checkpoints), Deferred/Exit/
+//!   Duration/Option/Either/Result with Fail/Die/Interrupt cause
+//!   fidelity, async-iterable Stream helpers, and a pragmatic Schema
+//!   builder (filters, optional/default, records, StructWithRest,
+//!   TaggedError, base64 bytes, JSON codecs). Full Effect semantics
+//!   beyond this surface and the upstream host's service-provided
+//!   domains are not complete.
 //! - TypeScript sources are type-stripped by span splicing over
 //!   the oxc AST (`ts_strip`): annotations, interfaces, generics,
 //!   `as`/`satisfies`/non-null unwraps, type-only imports/exports,
@@ -2136,6 +2138,117 @@ export default {
             "ok|yo:stark|body>release:res>final|5|true|10|true|Acme.Error|caught:x",
             "{outcome:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn effect_shim_schedule_cause_and_fiber_interrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("p.js");
+        std::fs::write(
+            &entry,
+            r#"import { Effect, Schedule, Cause, Exit, Fiber } from "effect";
+const add = (editor, name, execute) => editor.add({
+  name,
+  description: name,
+  input: { type: "object" },
+  execute,
+});
+export default {
+  id: "acme.effect-schedule",
+  effect: (ctx) => Effect.gen(function* () {
+    yield* ctx.tool.transform((editor) => {
+      add(editor, "sched_retry", () => Effect.gen(function* () {
+        let attempts = 0;
+        const retried = yield* Effect.retry(Effect.suspend(() => {
+          attempts++;
+          return attempts < 3 ? Effect.fail("nope") : Effect.succeed("ok");
+        }), Schedule.spaced(1));
+        let always = 0;
+        const capped = yield* Effect.catchAll(Effect.retry(Effect.suspend(() => {
+          always++;
+          return Effect.fail("always");
+        }), { times: 2, schedule: Schedule.identity }), (e) => Effect.succeed("caught:" + e));
+        return { content: [retried, attempts, capped, always].join("|") };
+      }));
+      add(editor, "sched_repeat", () => Effect.gen(function* () {
+        let n = 0;
+        const repeated = yield* Effect.repeat(Effect.sync(() => ++n), {
+          until: (v) => v >= 3,
+          schedule: Schedule.spaced(1),
+        });
+        let m = 0;
+        const collected = yield* Effect.schedule(Effect.sync(() => ++m), Schedule.recurs(2));
+        return { content: [repeated, n, collected.join(",")].join("|") };
+      }));
+      add(editor, "sched_causes", () => Effect.gen(function* () {
+        const dieExit = yield* Effect.exit(Effect.die("boom"));
+        const failExit = yield* Effect.exit(Effect.fail("typed"));
+        const defectCaught = yield* Effect.catchDefect(
+          Effect.sync(() => { throw new Error("d2"); }),
+          (d) => Effect.succeed("defect:" + d.message),
+        );
+        const orDieExit = yield* Effect.exit(Effect.orDie(Effect.fail("x")));
+        return {
+          content: [
+            dieExit.cause._tag, dieExit.cause.defect,
+            failExit.cause._tag, Cause.squash(failExit.cause),
+            defectCaught, orDieExit.cause._tag, orDieExit.cause.defect,
+          ].join("|"),
+        };
+      }));
+      add(editor, "sched_fiber", () => Effect.gen(function* () {
+        let count = 0;
+        let flagged = false;
+        const fiber = yield* Effect.fork(Effect.onInterrupt(
+          Effect.gen(function* () {
+            for (;;) {
+              count++;
+              yield* Effect.sleep(1);
+            }
+          }),
+          () => Effect.sync(() => { flagged = true; }),
+        ));
+        yield* Effect.sleep(2);
+        const interruptExit = yield* Fiber.interrupt(fiber);
+        yield* Effect.sleep(2);
+        return {
+          content: [
+            Exit.isFailure(interruptExit), interruptExit.cause._tag,
+            flagged, count > 0,
+          ].join("|"),
+        };
+      }));
+    });
+  }),
+};
+"#,
+        )
+        .unwrap();
+        let loaded = load_local(&target_for(dir.path(), entry)).expect("load schedule plugin");
+        activate(&loaded);
+        let retry = loaded
+            .instance
+            .call_tool("sched_retry", json!({}), json!({}))
+            .expect("retry tool");
+        assert_eq!(retry["content"], "ok|3|caught:always|3", "{retry}");
+        let repeat = loaded
+            .instance
+            .call_tool("sched_repeat", json!({}), json!({}))
+            .expect("repeat tool");
+        assert_eq!(repeat["content"], "3|3|1,2,3", "{repeat}");
+        let causes = loaded
+            .instance
+            .call_tool("sched_causes", json!({}), json!({}))
+            .expect("causes tool");
+        assert_eq!(
+            causes["content"], "Die|boom|Fail|typed|defect:d2|Die|x",
+            "{causes}"
+        );
+        let fiber = loaded
+            .instance
+            .call_tool("sched_fiber", json!({}), json!({}))
+            .expect("fiber tool");
+        assert_eq!(fiber["content"], "true|Interrupt|true|true", "{fiber}");
     }
 
     #[tokio::test]

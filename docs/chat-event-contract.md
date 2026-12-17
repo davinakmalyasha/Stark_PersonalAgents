@@ -1120,9 +1120,30 @@ auto-decline), results formatted upstream-style with Published
 lines; errors map 429/401 verbatim, other statuses generic.
 The Console stack is now complete (sign-in, refresh, remote
 config application, lists sync, watches, artifacts, search);
-remaining divergences are the single-process hub (no
-multi-Location refcount) and the watches WS ack lane (also sent
-via HTTP `/ack`).
+remaining divergence is the single-process hub (no
+multi-Location refcount).
+
+Web fetch: the `webfetch` tool (57th built-in contract tool;
+probe-only `websearch`-style permission action `webfetch` over
+resource `[url]`, saving site patterns `origin` / `origin/*` on
+always-allow) accepts `url`, `format` (`text|markdown|html`,
+default `markdown`) and optional `timeout` seconds (`0 <
+timeout <= 120`, default 30). HTTP/HTTPS URLs only, no
+credentials; redirects (301/302/303/307/308) follow manually up
+to 10 hops with every target checked through `assert_not_denied`
+(no prompt). Bodies are bounded to 5 MiB; image/non-text content
+is rejected with upstream messages; a 403 `cf-mitigated:
+challenge` retries once with `User-Agent: opencode`.
+`format=markdown` converts HTML via a built-in converter
+(headings, lists, links, emphasis, code fences, blockquotes,
+tables, details/summary, escaping, size cap), `text` extracts
+visible text, `html` returns markup; the result carries metadata
+`{"contentType": ...}`. Exposed to all built-in scopes as a
+read-only, plan-safe direct tool in base Code Mode and hidden
+under `full_codemode` alongside `glob`/`grep`. Divergence: the
+HTML tokenizer is a dependency-free streaming subset rather than
+a full `htmlparser2` port (malformed-markup and exotic
+inline-code edge cases differ).
 
 Connection attempts: `POST /api/integration/{id}/connect/oauth`
 begins an MCP OAuth attempt (10-minute lifetime; browser callback
@@ -1228,7 +1249,7 @@ sole file → explicit), inline content caps (64 KiB/file, 256 KiB
 total, omitted sizes listed), and the same-ID/same-URL update
 semantics (omitted files carry over unless replaced; directory
 tool updates are complete). Tools `artifact_create/read/update/
-delete` (56 contract tools) register only while the `artifacts`
+delete` (57 contract tools) register only while the `artifacts`
 flag is on; create's description renders the live provider
 prompt. The Console artifacts provider is also implemented
 (entry must be `index.html`/`index.md`; prepare/blobs/publish/
@@ -1726,7 +1747,13 @@ async-iterable Stream helpers, and a pragmatic Schema builder with
 filters (`isPattern`/`isBetween`/length bounds), optional/default
 fields, records, `StructWithRest`, `TaggedError`, base64 bytes and
 JSON codecs plus sync/effect/result/option decoders and encoders).
-Cause fidelity follows upstream: `fail` vs `die` (sync/callback
+Tool `input`/`parameters` and `output` schemas accept plain JSON
+Schema objects, and Effect Schema values are converted to JSON
+Schema for advertised tool metadata (filters map to
+pattern/length/numeric bounds, optional/default fields to
+`required`/`default`, annotations to
+`description`/`title`; raw or unconvertible Schema values fall
+back to an open object schema). Cause fidelity follows upstream: `fail` vs `die` (sync/callback
 throws) vs interrupt are distinct causes — `catchAll`/`match`/
 `option`/`either` recover failures only, effects run through
 `Effect.exit`/`matchCause`/`catchCause` receive `Fail`/`Die`/
@@ -1861,6 +1888,74 @@ modality (no Stark Responses audio path), store subpath root
 fallback (Stark sessions have no subpath), and the plugin
 `experimental.step` hook (the Stark plugin hosts expose no step
 hook).
+
+## Remaining service dispositions
+
+Audited against upstream `packages/core/src` top-level services:
+features with no Stark counterpart are listed here as deliberate
+dispositions (same behavior is either absent by design or covered
+by a Stark-owned mechanism):
+
+- Locations/environments: Stark has one local Location. Sessions
+  run on the host, inside OS process-containment sandboxes, or on
+  paired machines — there are no workspace-provider sandboxes, no
+  workspace-scoped placements, and no per-Location service
+  instances (flags, forms, permissions and the event hub are
+  process-global); no 60-minute idle Location eviction (only the
+  explicit `debug/location` evict).
+- Leader election (`kv/lease.ts`, `LeaderLease`): single-process
+  server, nothing to elect; automation leadership is trivial.
+- Video generation service (`video-generation.ts`): absent until a
+  Stark video provider kind exists (routes resolve-then-fail typed,
+  `generate_video` is filtered out, no KV job records/polling).
+- Image normalization (`image/`, Photon): no resizer and no
+  `media.image` limit config; inline chat images are hard-capped
+  (4 images / 2.5 MB each) and materialized files at 20 MiB.
+- Provider plugins and the AI SDK runtime (`plugin/provider/*`,
+  `aisdk*`, `provider-packages*`): not ported (Bedrock, Vertex,
+  Azure, GitHub Copilot, Claude Agent, OpenRouter,
+  OpenAI-subscription, etc.). Stark has one OpenAI-compatible
+  provider client configured from `.deep_agents/config/providers.json`
+  with no provider sign-in/OAuth, native protocol adapters or
+  per-provider catalog discovery (`GET /api/provider` stays Stark's
+  UI payload; Copilot/Modal model catalogs are not ported).
+- Ripgrep binary management: no bundled or downloaded ripgrep;
+  content search uses the host `rg` when on PATH and otherwise an
+  in-process gitignore walker + regex fallback. `glob` uses
+  Codex/Nucleo ranking; no fff fuzzy-finder index (`find` uses a
+  subsequence scorer).
+- models.dev catalog: used only for the builtin voice offers
+  (5-minute file cache, etag, stale-on-error); no bundled snapshot
+  (offline ⇒ no builtin voices), provider/model catalogs come from
+  `providers.json`, and models.dev pricing/capabilities/speeds/
+  promotions are not modeled.
+- Generic OIDC identities plus upstream's legacy `account*` tables:
+  not implemented. The remote-MCP `identity` field is accepted and
+  stored but ignored (no OAuth integration is registered for such
+  servers); Console identity stays bespoke.
+- Shared fused TTL cache (`shared-cache.ts`): no generic stale-on-
+  error single-flight layer; caches are feature-local.
+- Managed-policy statements: only the document-policy
+  `experimental.server.pair` deny is honored (earliest-loaded
+  wins); all other managed-policy actions (`tool.use`,
+  `experimental.tool.auto`, `experimental.permission.save`,
+  `integration.use`, `provider.use`, `mcp.use`, `skill.use`,
+  `websearch.use`) and plugin `permission.evaluate` hooks are not
+  enforced.
+- Thinking signatures / reasoning replay: no per-part native
+  metadata or signed-thinking replay, and no route-level
+  `requireSignature` learning (`ThinkingSignature`); reasoning is
+  replayed as text only.
+- Provider cache affinity: parent-chat fallback only (no
+  fork-source chain); gateway affinity headers are sent only in
+  `opencode` mode and there is no `prompt_cache_key` request body.
+- Media-limit learning (`session/media-limit.ts`): provider
+  media-count/byte caps are not learned; rejections classify to
+  `provider.media-limit` and the request is not adaptively trimmed
+  (fixed inline caps only).
+- Media/persistence edge items: no password-protected PDF
+  detection during media admission; no full legacy `v1/config`
+  migration pipeline (stark-config covers common legacy aliases).
 
 ## Invariants
 

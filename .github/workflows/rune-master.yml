@@ -134,12 +134,22 @@ jobs:
       - name: Install packaging tools
         shell: pwsh
         run: |
-          choco install nsis zstd -y --no-progress
+          choco install nsis -y --no-progress
           # Chocolatey installs NSIS outside Git Bash's PATH; publish it for
           # package.sh's `command -v makensis` check.
           $nsis = "C:\Program Files (x86)\NSIS"
           if (-not (Test-Path "$nsis\makensis.exe")) { throw "makensis.exe not found" }
           $nsis | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          # zstd has no Chocolatey package; fetch the official win64 build
+          # for package.sh's `tar -I zstd` payload step.
+          $zzip = Join-Path $env:RUNNER_TEMP "zstd.zip"
+          $zdir = Join-Path $env:RUNNER_TEMP "zstd"
+          Invoke-WebRequest -Uri "https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-v1.5.7-win64.zip" -OutFile $zzip
+          Expand-Archive -Path $zzip -DestinationPath $zdir -Force
+          $zexe = Get-ChildItem $zdir -Recurse -Filter zstd.exe | Select-Object -First 1
+          if (-not $zexe) { throw "zstd.exe not found in release zip" }
+          Split-Path $zexe.FullName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & $zexe.FullName --version
 
       - name: Install the Vulkan SDK
         uses: humbletim/install-vulkan-sdk@30ba978f977e81b72d091fc8888feb1fb26f9aff # v1.2

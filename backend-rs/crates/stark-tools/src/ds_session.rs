@@ -49,6 +49,12 @@ pub async fn ask_user_question(ctx: &ToolContext, args: &Value) -> ToolOutcome {
         Err(error) if error.contains("cancelled by the user") => {
             return crate::cancelled_outcome("ask_user_question");
         }
+        Err(error) if error == "question batch was cancelled" => {
+            return ToolOutcome::err_class(
+                ToolErrorClass::Cancelled,
+                "Interaction cancelled because the location shut down.",
+            );
+        }
         Err(error) => {
             return ToolOutcome::err_class(
                 ToolErrorClass::Tool,

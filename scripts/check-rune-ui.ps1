@@ -1,7 +1,7 @@
 # UI parity gate: the canonical OpenCode transcript must stay byte-identical.
 #
 # desktop-rune path-depends on the transcript crates inside the pinned
-# vendor/opencode submodule (docs/ui-parity-ledger.md), so parity is:
+# vendor/opencode submodule (see vendor/VENDOR.md), so parity is:
 #   1. the submodule gitlink is exactly the SHA recorded in vendor/VENDOR.md
 #   2. every Rune rev in desktop-rune equals the reference workspace's rev
 #   3. stark-rune-app's session-view/opencode-kit/opencode-ui path deps point
@@ -94,7 +94,7 @@ foreach ($crate in @("session-view", "opencode-kit", "opencode-ui", "opencode-ke
     if ((Get-Content $appCargo -Raw) -match "path = `"$([regex]::Escape($want))`"") {
         Ok "$crate path dep -> vendor submodule"
     } else {
-        Fail "stark-rune-app must path-dep $crate at $want (see docs/ui-parity-ledger.md)"
+        Fail "stark-rune-app must path-dep $crate at $want (see vendor/VENDOR.md)"
     }
 }
 foreach ($crate in @("opencode-feature-find", "opencode-feature-timeline-extras", "opencode-feature-history")) {
@@ -103,7 +103,7 @@ foreach ($crate in @("opencode-feature-find", "opencode-feature-timeline-extras"
     if ((Get-Content $appCargo -Raw) -match "path = `"$([regex]::Escape($want))`"") {
         Ok "$crate path dep -> vendor submodule"
     } else {
-        Fail "stark-rune-app must path-dep $crate at $want (see docs/ui-parity-ledger.md)"
+        Fail "stark-rune-app must path-dep $crate at $want (see vendor/VENDOR.md)"
     }
 }
 

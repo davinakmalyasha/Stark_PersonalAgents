@@ -1126,7 +1126,7 @@ pub struct RuneTranscriptState {
     /// are memoized on this, so a check icon or an expanded diff rebuilds the
     /// block without rebuilding every other message body.
     pub body_rev: u64,
-    /// Canonical OpenCode transcript cache (`docs/ui-parity-ledger.md`): the
+    /// Canonical OpenCode transcript cache: the
     /// bridged `opencode_kit::model::Transcript` for `rows`, rebuilt only
     /// when the rows fingerprint changes. `RefCell` because the canonical
     /// host reads it through `&self` (`session_view::TimelineHost`).

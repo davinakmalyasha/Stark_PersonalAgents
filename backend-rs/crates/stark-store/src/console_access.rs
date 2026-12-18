@@ -181,6 +181,24 @@ pub async fn refresh_console_credential(
         .credential_update_value(&record.id, &next)
         .await
         .map_err(|error| error.to_string())?;
+    // Upstream publishes `credential.updated` when a renewal leaves no
+    // token: the connection now needs a new sign-in.
+    let token = |value: &serde_json::Value, field: &str| {
+        value
+            .get(field)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|text| !text.is_empty())
+    };
+    if !token(&next, "access")
+        && !token(&next, "refresh")
+        && (token(&record.value, "access") || token(&record.value, "refresh"))
+    {
+        crate::emit_credential_event(
+            "credential.updated",
+            &record.integration_id,
+            Some(&record.id),
+        );
+    }
     Ok(next)
 }
 

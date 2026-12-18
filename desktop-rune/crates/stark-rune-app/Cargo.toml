@@ -154,8 +154,8 @@ optional = true
 
 # Canonical OpenCode transcript UI, depended on in place from the pinned
 # reference (`vendor/opencode` gitlink) so the chat renderer is byte-identical
-# by construction — no copied fork to drift. `docs/ui-parity-ledger.md`
-# records the pin and the Stark host/bridge that feeds it. Path deps into the
+# by construction — no copied fork to drift. `vendor/VENDOR.md` records
+# the pin. Path deps into the
 # submodule: run `git submodule update --init vendor/opencode` first.
 [dependencies.rune-knobs]
 git = "https://github.com/anomalyco/rune"

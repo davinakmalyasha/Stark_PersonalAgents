@@ -7,7 +7,7 @@
 //! canonical `session-view` timeline renders. This file is the *only*
 //! Stark-written code in the chat data path besides the timeline host
 //! (`canonical_host.rs`); everything downstream is upstream code, in place
-//! from the pinned submodule (`docs/ui-parity-ledger.md`).
+//! from the pinned submodule.
 //!
 //! Naming/metadata normalization Stark→canonical happens here and only
 //! here: tool aliases (`bash`→`shell`, `call_subagent`→`subagent`, …),

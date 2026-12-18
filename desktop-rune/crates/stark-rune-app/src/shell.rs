@@ -353,7 +353,7 @@ pub struct ShellState {
     /// run every poll while the active-run endpoint catches up.
     attached_runs: std::collections::HashMap<String, String>,
     /// Canonical OpenCode timeline window state + knobs
-    /// (`session_view::TimelineHost` for the shell; `docs/ui-parity-ledger.md`).
+    /// (`session_view::TimelineHost` for the shell).
     pub canonical_view: session_view::ViewState,
     pub canonical_knobs: rune_knobs::Knobs,
     /// Drawn popup state (user menu etc., `PopupHost`).

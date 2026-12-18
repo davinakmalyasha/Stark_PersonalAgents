@@ -520,7 +520,7 @@ pub struct CanvasState {
     /// state stays the source of truth until the tab is closed.
     pub manual_cards: std::collections::HashSet<String>,
     /// Canonical OpenCode timeline window state + knobs for the standalone
-    /// canvas app host (`docs/ui-parity-ledger.md`).
+    /// canvas app host.
     pub canonical_view: session_view::ViewState,
     pub canonical_knobs: rune_knobs::Knobs,
     /// Canonical fork machine state + forked-session infos (standalone

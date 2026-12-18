@@ -20,8 +20,7 @@ independently by its own static host or dev proxy.
 ## Rune client
 
 Core UI behavior is byte-identical from the vendored
-`vendor/opencode/packages/desktop` tree (see `vendor/VENDOR.md` and
-`docs/ui-parity-ledger.md`): the chat transcript path-depends on the canonical
+`vendor/opencode/packages/desktop` tree (see `vendor/VENDOR.md`): the chat transcript path-depends on the canonical
 `session-view`/`opencode-kit`/`opencode-ui` crates in the pinned submodule
 and is fed by a Stark bridge + timeline host, never a reimplementation.
 Backend behavior and protocol
@@ -148,8 +147,7 @@ capacity-aware (per-slot and `max_parallel`), retries failed items, blocks the
 project when retries are exhausted, and creates a fresh plan copy for each
 repeat cycle while keeping prior cycles visible. Owner/team messages are leased
 to the worker and acknowledged with the item result, so a failed attempt does
-not lose them. See [`group-projects.md`](group-projects.md) for the lifecycle
-and API.
+not lose them.
 
 ### Run transport
 
@@ -305,8 +303,9 @@ groups.
 - Dispatch checks the effective ACL for every non-MCP tool. An unknown scope
   without an explicit ACL exposes nothing, not the full inventory.
 
-The builder contract is documented in `docs/agent-builder-api.md` and
-`backend-rs/specs/agent-def.schema.json`.
+The builder contract is enforced by
+`backend-rs/specs/agent-def.schema.json` and the agent-builder handlers
+in stark-server.
 
 ### Durable agents
 

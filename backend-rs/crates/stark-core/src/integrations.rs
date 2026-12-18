@@ -833,5 +833,111 @@ mod tests {
         );
         assert!(store.credential_remove(&id2).await.unwrap());
         assert_eq!(store.credential_list().await.unwrap().len(), 1);
+        // Removing the active credential promoted the remaining one.
+        assert_eq!(
+            store
+                .credential_active("mcp_test")
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            id
+        );
+    }
+
+    #[tokio::test]
+    async fn credential_events_and_remove_promotion_match_upstream() {
+        use std::sync::{Arc, Mutex};
+        type CredentialEvents = Vec<(String, String, Option<String>)>;
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChatStore::open(dir.path()).await.unwrap();
+        let events: Arc<Mutex<CredentialEvents>> = Arc::new(Mutex::new(Vec::new()));
+        let captured = events.clone();
+        stark_store::set_credential_event_hook(Some(Arc::new(
+            move |event_type, integration_id, credential_id| {
+                if integration_id == "mcp_events_test" {
+                    captured.lock().unwrap().push((
+                        event_type.to_string(),
+                        integration_id.to_string(),
+                        credential_id.map(str::to_string),
+                    ));
+                }
+            },
+        )));
+        let first = new_credential_id();
+        store
+            .credential_create(
+                &first,
+                "mcp_events_test",
+                "First",
+                &json!({"type": "key", "key": "sk-1"}),
+                true,
+            )
+            .await
+            .unwrap();
+        let second = new_credential_id();
+        store
+            .credential_create(
+                &second,
+                "mcp_events_test",
+                "Second",
+                &json!({"type": "key", "key": "sk-2"}),
+                false,
+            )
+            .await
+            .unwrap();
+        // Activating the already-active credential publishes nothing.
+        assert!(store.credential_activate(&first).await.unwrap());
+        assert!(store.credential_activate(&second).await.unwrap());
+        // Re-activating the now-active credential publishes nothing either.
+        assert!(store.credential_activate(&second).await.unwrap());
+        // Label update publishes only on change.
+        assert!(
+            store
+                .credential_update_label(&second, "Second")
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .credential_update_label(&second, "Renamed")
+                .await
+                .unwrap()
+        );
+        // Removing the active credential promotes `first`.
+        assert!(store.credential_remove(&second).await.unwrap());
+        assert_eq!(
+            store
+                .credential_active("mcp_events_test")
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            first
+        );
+        // Removing the last credential switches to none.
+        assert!(store.credential_remove(&first).await.unwrap());
+        stark_store::set_credential_event_hook(None);
+
+        let seen: Vec<(String, Option<String>)> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(event_type, _, credential_id)| (event_type.clone(), credential_id.clone()))
+            .collect();
+        assert_eq!(
+            seen,
+            vec![
+                ("credential.updated".to_string(), Some(first.clone())),
+                ("credential.switched".to_string(), Some(first.clone())),
+                ("credential.updated".to_string(), Some(second.clone())),
+                ("credential.switched".to_string(), Some(second.clone())),
+                ("credential.updated".to_string(), Some(second.clone())),
+                ("credential.updated".to_string(), Some(second.clone())),
+                ("credential.switched".to_string(), Some(first.clone())),
+                ("credential.updated".to_string(), Some(first.clone())),
+                ("credential.switched".to_string(), None),
+            ]
+        );
     }
 }

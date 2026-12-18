@@ -1,6 +1,6 @@
 //! Chat run event contract — command, live feed, and durable log.
 //!
-//! Mirrors `docs/chat-event-contract.md`:
+//! Chat run wire contract (upstream-shaped):
 //! - `POST /api/chats/{chat_id}/run` returns `{accepted, chat_id, run_id,
 //!   after_seq}` (202) or `already_running` (409).
 //! - `GET /api/chats/{chat_id}/events` is the live-only feed; its first frame

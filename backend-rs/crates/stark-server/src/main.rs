@@ -880,6 +880,22 @@ async fn main() -> anyhow::Result<()> {
     stark_store::websearch::register_console_provider(state.store.clone());
     stark_store::websearch::register_perplexity_provider(state.store.clone());
     stark_store::websearch::refresh_perplexity_listing(&state.store).await;
+    // Upstream `credential.updated`/`credential.switched` ride the
+    // global event feed (the store emits; the server publishes).
+    {
+        let feed = state.event_feed.clone();
+        stark_store::set_credential_event_hook(Some(std::sync::Arc::new(
+            move |event_type, integration_id, credential_id| {
+                feed.publish(&ServerEvent::new(
+                    event_type,
+                    json!({
+                        "integrationID": integration_id,
+                        "credentialID": credential_id,
+                    }),
+                ));
+            },
+        )));
+    }
     // Server-hosted console_watch tools (specs registered only
     // while the flag is on; dispatch refuses otherwise).
     if stark_config::flags::enabled("console_watches") {
@@ -3591,7 +3607,7 @@ async fn resume_suspended_sessions(state: &ServerState) {
 /// Foreground calls the daemon still runs keep their running part
 /// (history lowering synthesizes the interrupted result) while the
 /// watcher delivers the completion notice — upstream settles the
-/// part as backgrounded instead; see chat-event-contract.md.
+/// part as backgrounded instead.
 async fn recover_running_shells(state: &ServerState) {
     let shells = state.shells.clone();
     if shells.is_daemon() {
@@ -13134,8 +13150,7 @@ async fn mcp_resource_catalog_handler() -> Json<Value> {
 
 // ---------------------------------------------------------------------------
 // Integrations + credentials (upstream integration/credential groups;
-// Stark envelope is `{data}` instead of Location.response — documented
-// divergence in docs/chat-event-contract.md).
+// Stark envelope is `{data}` instead of Location.response — divergence).
 
 async fn integration_list_handler(State(state): State<ServerState>) -> Json<Value> {
     let data = stark_core::integrations::list_integrations(&state.store, &state.harness_root).await;
@@ -13167,7 +13182,12 @@ async fn integration_wellknown_add_handler(
         return bad_request("url is required".to_string()).into_response();
     }
     match stark_core::integrations::wellknown_add(&state.harness_root, url).await {
-        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Ok(_) => {
+            state
+                .event_feed
+                .publish(&ServerEvent::new("integration.updated", json!({})));
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(error) => bad_request(error).into_response(),
     }
 }
@@ -17182,9 +17202,8 @@ async fn push_settings_handler(
 }
 
 // ---------------------------------------------------------------------------
-// Generate (upstream experimental generate group). Video has no Stark
-// provider kind yet: routes resolve models and fail typed (documented
-// divergence in docs/chat-event-contract.md).
+// Generate (upstream experimental generate group). Video has no
+// Stark provider kind yet: routes resolve models and fail typed.
 
 fn generate_error_response(error: &stark_core::generate::GenerateError) -> Response {
     use stark_core::generate::GenerateError as G;
@@ -25597,9 +25616,24 @@ mod tests {
                     .await
             })
         };
+        let question = {
+            let state = state.clone();
+            let chat_id = chat_id.clone();
+            tokio::spawn(async move {
+                state
+                    .questions
+                    .ask(
+                        &chat_id,
+                        vec![json!({"id": "q1", "question": "Continue?"})],
+                        30,
+                    )
+                    .await
+            })
+        };
         for _ in 0..100 {
             if !state.permissions.list().await.is_empty()
                 && !state.forms.list(None).await.is_empty()
+                && !state.questions.pending_batches().is_empty()
             {
                 break;
             }
@@ -25607,6 +25641,7 @@ mod tests {
         }
         assert!(!state.permissions.list().await.is_empty());
         assert!(!state.forms.list(None).await.is_empty());
+        assert!(!state.questions.pending_batches().is_empty());
 
         let response = aliases::location_reload_handler(
             State(state.clone()),
@@ -25616,6 +25651,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
         assert!(state.permissions.list().await.is_empty());
         assert!(state.forms.list(None).await.is_empty());
+        assert!(state.questions.pending_batches().is_empty());
         assert!(matches!(
             permission.await.unwrap(),
             Err(PermissionAskError::Cancelled)
@@ -25624,6 +25660,10 @@ mod tests {
             form.await.unwrap(),
             Ok(FormState::Cancelled(None))
         ));
+        assert_eq!(
+            question.await.unwrap(),
+            Err("question batch was cancelled".to_string())
+        );
         let frame = tokio::time::timeout(std::time::Duration::from_secs(2), events.recv())
             .await
             .unwrap()

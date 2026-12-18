@@ -95,6 +95,20 @@ impl QuestionBroker {
         };
         pending.sender.send(answers).is_ok()
     }
+
+    /// Settles every pending batch as cancelled by dropping its sender
+    /// (the waiting ask resolves with "question batch was cancelled").
+    /// Called on location shutdown so reloads never strand a question UI.
+    pub fn cancel_pending(&self) {
+        let batch_ids: Vec<String> = self
+            .pending
+            .iter()
+            .map(|entry| entry.key().clone())
+            .collect();
+        for batch_id in batch_ids {
+            self.pending.remove(&batch_id);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -121,6 +135,23 @@ mod tests {
         assert!(broker.answer(&batch_id, vec![json!({"id": "q1", "custom": "yes"})]));
         let answers = handle.await.unwrap().expect("ask resolves");
         assert_eq!(answers[0]["custom"], json!("yes"));
+        assert!(broker.pending_batches().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancel_pending_settles_asks_as_cancelled() {
+        let broker = QuestionBroker::new();
+        let broker2 = broker.clone();
+        let handle = tokio::spawn(async move {
+            broker2
+                .ask("chat-1", vec![json!({"id": "q1", "question": "Go?"})], 30)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(broker.pending_batches().len(), 1);
+        broker.cancel_pending();
+        let result = handle.await.unwrap();
+        assert_eq!(result, Err("question batch was cancelled".to_string()));
         assert!(broker.pending_batches().is_empty());
     }
 

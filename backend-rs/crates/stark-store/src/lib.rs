@@ -111,6 +111,32 @@ pub struct CredentialRecord {
     pub value: Value,
 }
 
+/// Bridge for upstream `credential.updated` / `credential.switched`
+/// events (global feed): `(event type, integrationID, credentialID)`.
+/// `credentialID` is `None` only for a switch to no active credential.
+/// Registered by the server at startup; absent in tests/library use.
+pub type CredentialEventHook = std::sync::Arc<dyn Fn(&str, &str, Option<&str>) + Send + Sync>;
+
+static CREDENTIAL_EVENT_HOOK: std::sync::OnceLock<std::sync::Mutex<Option<CredentialEventHook>>> =
+    std::sync::OnceLock::new();
+
+pub fn set_credential_event_hook(hook: Option<CredentialEventHook>) {
+    let slot = CREDENTIAL_EVENT_HOOK.get_or_init(|| std::sync::Mutex::new(None));
+    *slot.lock().unwrap_or_else(|p| p.into_inner()) = hook;
+}
+
+pub(crate) fn emit_credential_event(
+    event_type: &str,
+    integration_id: &str,
+    credential_id: Option<&str>,
+) {
+    let slot = CREDENTIAL_EVENT_HOOK.get_or_init(|| std::sync::Mutex::new(None));
+    let hook = slot.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    if let Some(hook) = hook {
+        hook(event_type, integration_id, credential_id);
+    }
+}
+
 fn credential_record(row: &sqlx::sqlite::SqliteRow) -> Option<CredentialRecord> {
     use sqlx::Row as _;
     let text: String = row.try_get::<String, _>("value_json").ok()?;
@@ -3063,6 +3089,15 @@ impl ChatStore {
         }
         let now = now_iso();
         let mut tx = self.pool.begin().await?;
+        // Upstream `create`: activates unless told not to, and always
+        // activates when the integration has no active credential yet.
+        let has_active: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM credentials WHERE integration_id = ? AND active = 1",
+        )
+        .bind(integration_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let activate = activate || has_active == 0;
         sqlx::query(
             "INSERT INTO credentials (id, integration_id, label, active, value_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
         )
@@ -3086,6 +3121,10 @@ impl ChatStore {
             .await?;
         }
         tx.commit().await?;
+        emit_credential_event("credential.updated", integration_id, Some(id));
+        if activate {
+            emit_credential_event("credential.switched", integration_id, Some(id));
+        }
         Ok(())
     }
 
@@ -3147,21 +3186,33 @@ impl ChatStore {
 
     pub async fn credential_update_label(&self, id: &str, label: &str) -> Result<bool, StoreError> {
         self.credentials_ensure().await?;
-        let result = sqlx::query("UPDATE credentials SET label = ?, updated_at = ? WHERE id = ?")
+        let Some(record) = self.credential_get(id).await? else {
+            return Ok(false);
+        };
+        let changed = record.label != label;
+        sqlx::query("UPDATE credentials SET label = ?, updated_at = ? WHERE id = ?")
             .bind(label)
             .bind(now_iso())
             .bind(id)
             .execute(&self.pool)
             .await?;
-        Ok(result.rows_affected() > 0)
+        if changed {
+            emit_credential_event("credential.updated", &record.integration_id, Some(id));
+        }
+        Ok(true)
     }
 
-    /// Marks one credential active for its integration.
+    /// Marks one credential active for its integration. Emits
+    /// `credential.switched` only when the active credential changes
+    /// (upstream `activate` early-return).
     pub async fn credential_activate(&self, id: &str) -> Result<bool, StoreError> {
         self.credentials_ensure().await?;
         let Some(record) = self.credential_get(id).await? else {
             return Ok(false);
         };
+        if record.active {
+            return Ok(true);
+        }
         let now = now_iso();
         let mut tx = self.pool.begin().await?;
         sqlx::query("UPDATE credentials SET active = 0, updated_at = ? WHERE integration_id = ?")
@@ -3175,16 +3226,56 @@ impl ChatStore {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
+        emit_credential_event("credential.switched", &record.integration_id, Some(id));
         Ok(true)
     }
 
+    /// Removes a credential. Removing the active credential promotes
+    /// the newest remaining one (upstream `remove`), so the
+    /// integration keeps an active credential when others remain.
     pub async fn credential_remove(&self, id: &str) -> Result<bool, StoreError> {
         self.credentials_ensure().await?;
-        let result = sqlx::query("DELETE FROM credentials WHERE id = ?")
+        let now = now_iso();
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query("SELECT integration_id, active FROM credentials WHERE id = ?")
             .bind(id)
-            .execute(&self.pool)
+            .fetch_optional(&mut *tx)
             .await?;
-        Ok(result.rows_affected() > 0)
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        let integration_id: String = row.try_get("integration_id")?;
+        let was_active: bool = row.try_get::<i64, _>("active").unwrap_or(0) != 0;
+        sqlx::query("DELETE FROM credentials WHERE id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        let mut replacement: Option<String> = None;
+        if was_active {
+            replacement = sqlx::query_scalar(
+                "SELECT id FROM credentials WHERE integration_id = ? ORDER BY created_at DESC, id DESC LIMIT 1",
+            )
+            .bind(&integration_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(replacement_id) = &replacement {
+                sqlx::query("UPDATE credentials SET active = 1, updated_at = ? WHERE id = ?")
+                    .bind(&now)
+                    .bind(replacement_id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+        tx.commit().await?;
+        emit_credential_event("credential.updated", &integration_id, Some(id));
+        if was_active {
+            emit_credential_event(
+                "credential.switched",
+                &integration_id,
+                replacement.as_deref(),
+            );
+        }
+        Ok(true)
     }
 
     pub async fn set_chat_workspace_path(

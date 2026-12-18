@@ -6,7 +6,7 @@
 //! transcript per chat (`transcript_bridge`), and Stark actions (open a
 //! subagent drill, switch chats, open links) through the canonical hooks.
 //! Everything the timeline draws — row projection, labels, cards, motion —
-//! is upstream code. See `docs/ui-parity-ledger.md`.
+//! is upstream code in the pinned submodule.
 
 use std::hash::{Hash, Hasher};
 

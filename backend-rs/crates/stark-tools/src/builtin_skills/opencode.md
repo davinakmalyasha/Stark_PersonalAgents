@@ -9,9 +9,9 @@ This is an index of core Stark concepts. Stark ports upstream OpenCode
 behavior byte-identically where it has an equivalent surface, and keeps
 Stark-owned multi-level agents, visual design, island/live mode, cloud,
 and group projects on top. Before answering a question or editing
-config, read the repo sources of truth: `docs/architecture.md`,
-`docs/chat-event-contract.md`, `docs/agent-builder-api.md`, and
-`vendor/VENDOR.md` (upstream pins and the byte-identical map). The
+config, read the repo sources of truth: `docs/architecture.md` and `vendor/VENDOR.md`
+(upstream pins and the byte-identical map). The code itself is the
+authority for behavior. The
 vendored upstream tree at `vendor/opencode` (backend/CLI under
 `packages/`; the Rune desktop app under `packages/desktop/`) is a
 read-only reference: read it to answer how upstream behaves,

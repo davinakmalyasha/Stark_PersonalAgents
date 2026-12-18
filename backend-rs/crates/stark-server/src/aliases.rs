@@ -116,13 +116,16 @@ pub(crate) async fn location_get_handler(
     .into_response()
 }
 
-/// Cancels pending permissions/forms and notifies clients that this
-/// location's cached services were shut down (upstream
+/// Cancels pending permissions/forms/questions and notifies clients
+/// that this location's cached services were shut down (upstream
 /// `LocationLifecycle.shutdown`). Stark has one process-global
-/// location, so every pending interaction is settled.
+/// location, so every pending interaction is settled. Divergence:
+/// cancelled interactions surface as cancelled/aborted tool outcomes
+/// rather than upstream's step-boundary interruption.
 async fn shutdown_location_interactions(state: &ServerState) {
     state.permissions.cancel_pending().await;
     state.forms.cancel_pending().await;
+    state.questions.cancel_pending();
     state
         .event_feed
         .publish(&ServerEvent::new("location.shutdown", json!({})));

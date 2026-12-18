@@ -30,8 +30,7 @@ reference is the vendored tree, not this document:
   `crates/opencode-ui`, `features/*`, `apps/desktop/src`). The transcript is
   not a port: `stark-rune-app` path-depends on the canonical `session-view` /
   `opencode-kit` / `opencode-ui` crates in the pinned submodule and feeds
-  them through `transcript_bridge` + `canonical_host` (see
-  [`../docs/ui-parity-ledger.md`](../docs/ui-parity-ledger.md)). Backend
+  them through `transcript_bridge` + `canonical_host`. Backend
   behavior (run lifecycle, stream, tool calling, shell, memory/context,
   codemode) follows `vendor/opencode` byte-identical. Only Stark-owned
   concepts (modular multi-level agents, island/live mode, cloud, group

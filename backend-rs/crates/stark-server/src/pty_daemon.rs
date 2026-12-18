@@ -2002,12 +2002,12 @@ fn read_registration_if_ours(directory: &Path, instance_id: &str) -> bool {
         .is_some_and(|current| current.instance_id == instance_id)
 }
 
-fn socket_path_for(directory: &Path, instance_id: &str) -> Result<PathBuf, String> {
+fn socket_path_for(directory: &Path, _instance_id: &str) -> Result<PathBuf, String> {
     #[cfg(windows)]
     {
         let _ = directory;
         Ok(PathBuf::from(format!(
-            "{REGISTRATION_SOCKET_PREFIX}{instance_id}"
+            "{REGISTRATION_SOCKET_PREFIX}{_instance_id}"
         )))
     }
     #[cfg(unix)]

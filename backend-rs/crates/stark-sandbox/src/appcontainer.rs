@@ -951,6 +951,7 @@ pub use imp::Spawned;
 
 #[cfg(test)]
 mod tests {
+    #[cfg_attr(not(windows), allow(unused_imports))]
     use super::{Capability, ContainerCommand, Derivation, derive, parse_enabled_value};
     use crate::{SandboxMode, SandboxProfile};
     use std::ffi::OsString;

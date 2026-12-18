@@ -2115,9 +2115,7 @@ impl Listener {
         }
         #[cfg(unix)]
         {
-            let Self::Unix(listener) = self else {
-                return Ok(None);
-            };
+            let Self::Unix(listener) = self;
             loop {
                 if control.tick() {
                     return Ok(None);

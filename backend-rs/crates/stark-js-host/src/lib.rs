@@ -3185,6 +3185,16 @@ pub fn lookup_gui_bundle(plugin_id: &str) -> Option<GuiBundle> {
 mod tests {
     use super::*;
 
+    /// Plugin hooks/transforms live in process-global registries, so
+    /// tests that activate hooks over builtin tools (`read`,
+    /// `opencode.models`) must not run concurrently: a wrapping
+    /// transform from one test makes another test's after-hook fire
+    /// twice. Serialize those tests on one async lock.
+    fn hook_test_lock() -> &'static tokio::sync::Mutex<()> {
+        static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
+
     fn target_for(dir: &Path, entrypoint: PathBuf) -> LocalTarget {
         LocalTarget {
             source_key: entrypoint.to_string_lossy().to_string(),
@@ -3634,6 +3644,7 @@ export default {
 
     #[tokio::test]
     async fn hooks_wrap_builtin_calls_in_programs() {
+        let _guard = hook_test_lock().lock().await;
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
         let entry = dir.path().join("p.js");
@@ -3683,6 +3694,7 @@ export default {
 
     #[tokio::test]
     async fn foreign_tool_override_wraps_original() {
+        let _guard = hook_test_lock().lock().await;
         let dir = tempfile::tempdir().unwrap();
         let entry = dir.path().join("p.js");
         std::fs::write(

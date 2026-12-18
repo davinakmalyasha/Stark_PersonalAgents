@@ -1966,9 +1966,10 @@ async fn main() -> anyhow::Result<()> {
                 for (name, value) in &request.headers {
                     builder = builder.header(name.as_str(), value.as_str());
                 }
-                let mut http_request = builder
-                    .body(axum::body::Body::from(request.body))
-                    .map_err(|error| error.to_string())?;
+                let mut http_request = match builder.body(axum::body::Body::from(request.body)) {
+                    Ok(request) => request,
+                    Err(error) => return Err(error.to_string()),
+                };
                 http_request
                     .extensions_mut()
                     .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((

@@ -98,6 +98,7 @@ enum ProcessIo {
     Container(Box<ContainerIo>),
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 type SpawnIoResult = Result<
     (
         ProcessIo,

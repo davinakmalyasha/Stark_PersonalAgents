@@ -145,18 +145,21 @@ pub fn find_executable(file: &str) -> Option<PathBuf> {
         return is_file(path).then(|| path.to_path_buf());
     }
     let path_env = std::env::var_os("PATH")?;
-    let mut candidates: Vec<String> = vec![file.to_string()];
-    #[cfg(windows)]
-    {
-        let has_ext = Path::new(file).extension().is_some();
-        if !has_ext {
-            let pathext =
-                std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
-            for ext in pathext.split(';').filter(|ext| !ext.is_empty()) {
-                candidates.push(format!("{file}{ext}"));
+    let candidates: Vec<String> = {
+        let mut candidates = vec![file.to_string()];
+        #[cfg(windows)]
+        {
+            let has_ext = Path::new(file).extension().is_some();
+            if !has_ext {
+                let pathext =
+                    std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
+                for ext in pathext.split(';').filter(|ext| !ext.is_empty()) {
+                    candidates.push(format!("{file}{ext}"));
+                }
             }
         }
-    }
+        candidates
+    };
     for dir in std::env::split_paths(&path_env) {
         for candidate in &candidates {
             let full = dir.join(candidate);

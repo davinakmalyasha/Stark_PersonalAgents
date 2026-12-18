@@ -388,12 +388,22 @@ impl JobRegistry {
         if delivered.len() <= DELIVERED_LIMIT {
             return;
         }
-        delivered.sort_by_key(|stored| {
-            stored
-                .info
-                .time
-                .completed
-                .unwrap_or(stored.info.time.started)
+        // Deterministic prune order: completion time, then start time,
+        // then id. Same-millisecond completions (fast machines) must not
+        // fall back to directory read order.
+        delivered.sort_by(|left, right| {
+            let key = |stored: &StoredJob| {
+                (
+                    stored
+                        .info
+                        .time
+                        .completed
+                        .unwrap_or(stored.info.time.started),
+                    stored.info.time.started,
+                    stored.info.id.clone(),
+                )
+            };
+            key(left).cmp(&key(right))
         });
         let excess = delivered.len() - DELIVERED_LIMIT;
         for stored in delivered.iter().take(excess) {

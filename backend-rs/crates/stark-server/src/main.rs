@@ -1976,10 +1976,10 @@ async fn main() -> anyhow::Result<()> {
                         [127, 0, 0, 1],
                         0,
                     ))));
-                let response = api_app
-                    .oneshot(http_request)
-                    .await
-                    .map_err(|error| error.to_string())?;
+                let response = match api_app.oneshot(http_request).await {
+                    Ok(response) => response,
+                    Err(error) => match error {},
+                };
                 let status = response.status().as_u16();
                 let headers: Vec<(String, String)> = response
                     .headers()

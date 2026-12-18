@@ -146,6 +146,7 @@ pub fn find_executable(file: &str) -> Option<PathBuf> {
     }
     let path_env = std::env::var_os("PATH")?;
     let candidates: Vec<String> = {
+        #[cfg_attr(not(windows), allow(unused_mut))]
         let mut candidates = vec![file.to_string()];
         #[cfg(windows)]
         {

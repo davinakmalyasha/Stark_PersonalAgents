@@ -78,7 +78,7 @@ jobs:
           grep -q '^\.github/workflows/rust-validate\.yml$' <<<"$files" && need_rust=true || true
           echo "required validation: rune=$need_rune rust=$need_rust"
 
-          for attempt in $(seq 1 90); do
+          for attempt in $(seq 1 160); do
             runs="$(gh run list --repo "$REPO" --commit "$SHA" --limit 50 \
               --json name,status,conclusion)"
             # A merge commit's diff can hide a path from the commit API; if a

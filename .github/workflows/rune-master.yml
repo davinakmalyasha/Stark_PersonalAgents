@@ -205,12 +205,19 @@ jobs:
           $src = Get-Content -Raw desktop-rune/crates/stark-updater/src/windows.rs
           $expected = [regex]::Match($src, 'pub const EXPECTED_PUBLISHER: &str = "([^"]+)";').Groups[1].Value
           if (-not $expected) { throw "EXPECTED_PUBLISHER not found in windows.rs" }
-          $sig = Get-AuthenticodeSignature desktop-rune/target/release/stark-rune.exe
-          if ($sig.Status -ne 'Valid') { throw "stark-rune.exe signature is not valid: $($sig.Status)" }
-          if ($sig.SignerCertificate.Subject -notlike "*CN=$expected*") {
-            throw "signer '$($sig.SignerCertificate.Subject)' does not match EXPECTED_PUBLISHER '$expected'"
+          $files = @(
+            "desktop-rune/target/release/stark-rune.exe",
+            "desktop-rune/target/release/stark-launcher.exe",
+            "backend-rs/target/release/stark-server.exe"
+          )
+          foreach ($file in $files) {
+            $sig = Get-AuthenticodeSignature $file
+            if ($sig.Status -ne 'Valid') { throw "$file signature is not valid: $($sig.Status)" }
+            if ($sig.SignerCertificate.Subject -notlike "*CN=$expected*") {
+              throw "$file signer '$($sig.SignerCertificate.Subject)' does not match EXPECTED_PUBLISHER '$expected'"
+            }
+            Write-Host "publisher OK ($file): $expected"
           }
-          Write-Host "publisher OK: $expected"
 
       - name: Stage signed package
         shell: bash
@@ -231,6 +238,13 @@ jobs:
           $installer = "desktop-rune/dist/StarkRune-Setup-$version.exe"
           if (Test-Path $installer) {
             & signtool sign /fd SHA256 /f $cert /p "${{ secrets.WINDOWS_CERT_PASSWORD }}" /tr http://timestamp.digicert.com /td SHA256 $installer
+            $src = Get-Content -Raw desktop-rune/crates/stark-updater/src/windows.rs
+            $expected = [regex]::Match($src, 'pub const EXPECTED_PUBLISHER: &str = "([^"]+)";').Groups[1].Value
+            $sig = Get-AuthenticodeSignature $installer
+            if ($sig.Status -ne 'Valid') { throw "installer signature is not valid: $($sig.Status)" }
+            if ($sig.SignerCertificate.Subject -notlike "*CN=$expected*") {
+              throw "installer signer '$($sig.SignerCertificate.Subject)' does not match EXPECTED_PUBLISHER '$expected'"
+            }
             $hash = (Get-FileHash $installer -Algorithm SHA256).Hash.ToLower()
             "$hash  StarkRune-Setup-$version.exe" | Set-Content "$installer.sha256" -Encoding ascii
           }

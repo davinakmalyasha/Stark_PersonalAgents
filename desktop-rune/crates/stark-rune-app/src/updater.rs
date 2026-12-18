@@ -85,13 +85,7 @@ pub fn version_banner() -> String {
 
 #[cfg(windows)]
 fn product() -> stark_updater::windows::Product {
-    stark_updater::windows::Product::from_build(
-        None,
-        None,
-        Some(build_channel()),
-        None,
-        build_version(),
-    )
+    stark_updater::windows::Product::current(build_version())
 }
 
 // ---------------------------------------------------------------------------

@@ -65,6 +65,28 @@ pub struct Product {
 }
 
 impl Product {
+    /// Stark's single production identity for a build `channel`: every
+    /// non-local channel installs under the stable app id (the NSIS
+    /// `com.stark.rune` uninstall entry and shortcut AppUserModelID), while
+    /// the feed/build channel still distinguishes dev/beta/stable releases.
+    /// Local builds keep the local identity.
+    pub fn for_channel(channel: &str, version: &str) -> Product {
+        let bundle = if channel == "local" {
+            None
+        } else {
+            Some(STABLE_ID)
+        };
+        Self::from_build(Some("Stark Rune"), bundle, Some(channel), None, version)
+    }
+
+    /// This build's production identity from the compile-time channel env.
+    pub fn current(version: &str) -> Product {
+        let channel = option_env!("STARK_RUNE_BUILD_CHANNEL")
+            .filter(|s| !s.is_empty())
+            .unwrap_or("local");
+        Self::for_channel(channel, version)
+    }
+
     /// The build's identity from its compile-time environment.
     pub fn from_build(
         title: Option<&str>,
@@ -227,5 +249,26 @@ pub(crate) fn supervisor_config(
         store: None,
         exit_wait_ms: None,
         ready_timeout: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn production_channels_install_under_the_stable_identity() {
+        for channel in ["dev", "beta", "stable"] {
+            let product = Product::for_channel(channel, "2.7.1-master.1.1");
+            assert_eq!(product.id(), STABLE_ID, "{channel}");
+            assert_eq!(product.name(), "Stark Rune", "{channel}");
+            assert_eq!(product.folder(), "StarkRune", "{channel}");
+            let spec = product.to_spec();
+            assert_eq!(spec.app_id, STABLE_ID);
+            assert_eq!(spec.folder, "StarkRune");
+            assert_eq!(spec.exe, EXE);
+        }
+        let local = Product::for_channel("local", "2.7.0");
+        assert_eq!(local.id(), LOCAL_ID);
     }
 }

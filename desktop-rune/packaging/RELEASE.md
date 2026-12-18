@@ -204,3 +204,37 @@ Loopback debug feeds run with publisher policy disabled and `force_owned`,
 so no receipt or certificate is needed to exercise check/stage/apply locally.
 To test rollback, stage a fake newer build whose `--version` banner or first
 frame fails; the supervisor must restore the previous root.
+
+## Production activation (one time)
+
+The updater engine is upstream's, and its trust rule is upstream's too:
+packaged Windows builds verify the running and staged executables against
+the Authenticode publisher CN in
+`crates/stark-updater/src/windows.rs` (`EXPECTED_PUBLISHER`). Until a real
+certificate is provisioned, the workflow's signing steps skip and installed
+builds correctly show **Updates unavailable**. To activate:
+
+1. Obtain a publicly trusted code-signing certificate (OV/EV `.pfx` export,
+   or Azure Trusted Signing with an equivalent CI signing step) whose
+   subject CN identifies Stark. A self-signed certificate only works on
+   machines that trust its root — fine for a private smoke test, not for
+   production users.
+2. Set `EXPECTED_PUBLISHER` to that certificate's exact CN.
+3. Add the repository secrets `WINDOWS_CERT_BASE64` (the `.pfx` bytes,
+   base64) and `WINDOWS_CERT_PASSWORD`. The workflow signs
+   `stark-rune.exe`, `stark-launcher.exe`, `stark-server.exe`, and the Setup
+   installer, then fails the release unless every signature is `Valid` and
+   its CN matches `EXPECTED_PUBLISHER`.
+4. Cut a release and verify on a clean Windows machine: install via Setup,
+   confirm Settings does not say unavailable and `install.json` appears,
+   publish one newer build, then **Check now → Restart** and confirm the
+   version advanced, data survived, and Apps & features shows the new
+   version. Also smoke the failure path once (a build that dies before its
+   first frame must roll back without a modal dialog).
+5. Existing installs on the pre-`rune-update` updater cannot parse the
+   canonical manifest; migrate them with one manual Setup install from the
+   rolling release. After that, normal ten-minute updates apply.
+
+macOS stays compile-wired only until a Developer ID identity is provisioned
+(`STARK_RUNE_MAC_TEAM` at build time) and notarization is configured; Linux
+has no update feed yet.

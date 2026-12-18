@@ -101,19 +101,18 @@ fn main() {
     };
     if let Err(error) = supervise(&root, background) {
         log(&root, &format!("fatal: {error}"));
-        fatal_dialog(&format!("Stark Rune could not start.\n\n{error}"));
+        // A supervisor-launched replacement that failed its readiness check
+        // must exit promptly so the supervisor can roll back; a modal dialog
+        // here would stall that handoff.
+        if ready_dir().is_none() {
+            fatal_dialog(&format!("Stark Rune could not start.\n\n{error}"));
+        }
         std::process::exit(1);
     }
 }
 
 fn product() -> stark_updater::windows::Product {
-    stark_updater::windows::Product::from_build(
-        None,
-        None,
-        Some(build_channel()),
-        None,
-        build_version(),
-    )
+    stark_updater::windows::Product::current(build_version())
 }
 
 fn data_dir_for_apply() -> Option<PathBuf> {
@@ -169,7 +168,10 @@ fn supervise(root: &Path, background: bool) -> Result<(), String> {
     log(root, &format!("starting {version}"));
     let mut server = start_server(root, root, version)?;
     let mut ui = start_ui(root, root, background)?;
-    write_ready_receipt();
+    if let Err(error) = wait_for_ui_ready(&mut ui) {
+        stop_server(&mut server);
+        return Err(error);
+    }
     let started = Instant::now();
     let status = ui.wait().map_err(|error| format!("wait for UI: {error}"))?;
     stop_server(&mut server);
@@ -185,21 +187,66 @@ fn supervise(root: &Path, background: bool) -> Result<(), String> {
     }
 }
 
-/// Write the supervisor readiness receipt (`$RUNE_READY_DIR/<bundle>.<pid>`).
-///
-/// DIVERGES FROM vendor/opencode: upstream's app process writes this itself
-/// from the Rune runtime because the app exe is the supervised process. Stark's
-/// supervised exe is this launcher and the UI is its child, so the launcher
-/// writes the receipt (named for its own pid, which is what the supervisor
-/// polls) once the UI process is up.
-fn write_ready_receipt() {
-    let Ok(dir) = std::env::var("RUNE_READY_DIR") else {
-        return;
+/// The supervisor's per-launch readiness directory, when this launch was
+/// spawned by the `--apply-update` supervisor.
+fn ready_dir() -> Option<PathBuf> {
+    let dir = std::env::var("RUNE_READY_DIR").ok()?;
+    let dir = dir.trim();
+    (!dir.is_empty()).then(|| PathBuf::from(dir))
+}
+
+fn has_receipt_for_pid(dir: &Path, pid: u32) -> bool {
+    let suffix = format!(".{pid}");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
     };
-    if dir.trim().is_empty() {
-        return;
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        !name.starts_with('.') && name.ends_with(&suffix) && entry.path().is_file()
+    })
+}
+
+/// Relay readiness to the supervisor: wait until the UI child writes its own
+/// Rune readiness receipt (first presented frame), then write ours for this
+/// launcher pid (the pid the supervisor polls).
+///
+/// DIVERGES FROM vendor/opencode: upstream's app process is the supervised
+/// process and writes the receipt the supervisor polls itself. Stark's
+/// supervised exe is this launcher and the UI is its child, so readiness is
+/// relayed only after the UI actually presents — a build that crashes before
+/// its first frame still fails the supervisor's readiness wait and rolls
+/// back, instead of passing on a receipt written at spawn.
+fn wait_for_ui_ready(ui: &mut Child) -> Result<(), String> {
+    let Some(dir) = ready_dir() else {
+        return Ok(());
+    };
+    let deadline = Instant::now() + Duration::from_secs(25);
+    loop {
+        if has_receipt_for_pid(&dir, ui.id()) {
+            write_ready_receipt_at(&dir, std::process::id());
+            return Ok(());
+        }
+        match ui.try_wait() {
+            Ok(Some(status)) if status.success() => {
+                // Closed again before the receipt scan: the launch itself
+                // succeeded, so signal ready and let supervise report exit.
+                write_ready_receipt_at(&dir, std::process::id());
+                return Ok(());
+            }
+            Ok(Some(status)) => {
+                return Err(format!("UI exited with {status} before signaling ready"));
+            }
+            Ok(None) => {}
+            Err(error) => return Err(format!("waiting for UI: {error}")),
+        }
+        if Instant::now() >= deadline {
+            let _ = ui.kill();
+            let _ = ui.wait();
+            return Err("UI did not signal ready within 25s".to_string());
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
-    write_ready_receipt_at(Path::new(dir.trim()), std::process::id());
 }
 
 fn write_ready_receipt_at(dir: &Path, pid: u32) {
@@ -545,6 +592,23 @@ mod tests {
         ));
         std::fs::create_dir_all(&root).unwrap();
         root
+    }
+
+    #[test]
+    fn receipt_detection_matches_only_the_ui_pid_suffix() {
+        let root = root("receipt-detect");
+        let dir = root.join("ready");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!has_receipt_for_pid(&dir, 4242));
+        std::fs::write(dir.join(".hidden.4242"), b"x").unwrap();
+        assert!(
+            !has_receipt_for_pid(&dir, 4242),
+            "dotfiles are not receipts"
+        );
+        std::fs::write(dir.join("stark-rune.exe.4242"), b"x").unwrap();
+        assert!(has_receipt_for_pid(&dir, 4242));
+        assert!(!has_receipt_for_pid(&dir, 4243));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

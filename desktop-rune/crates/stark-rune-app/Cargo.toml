@@ -16,6 +16,14 @@ stark-theme = { path = "../stark-theme" }
 stark-kit = { path = "../stark-kit" }
 stark-protocol = { path = "../../../shared/stark-protocol" }
 serde = { version = "1", features = ["derive"] }
+# Byte-identical upstream updater adapter over the pinned `rune-update` crate
+# (see `crates/stark-updater`); replaces the old hand-rolled minisign/zip updater.
+# Its own heavy deps are target-gated off wasm32 inside that crate.
+stark-updater = { path = "../stark-updater" }
+# Process-wide storage port the updater store persists through (the same port
+# upstream's feature crates share); the host registers a file-backed KV in
+# `updater.rs::configure_storage`.
+opencode-platform = { path = "../../../vendor/opencode/packages/desktop/crates/opencode-platform" }
 chrono = { version = "0.4", features = ["clock", "wasmbind"] }
 serde_json = "1"
 regex = "1"
@@ -24,9 +32,6 @@ regex = "1"
 rubato = "5.0.1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-sha2 = "0.10"
-zip = { version = "9", default-features = false, features = ["deflate"] }
-minisign-verify = "0.3"
 ureq = { version = "2.12", default-features = false, features = ["tls"] }
 base64 = "0.22"
 # Backend-assisted dictation: stream captured PCM to `stark-server`'s

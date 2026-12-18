@@ -12,16 +12,20 @@ same commit as the desktop. `/api/health` reports the deployed commit in
 ## Layout
 
 ```text
-StarkRune.exe                 stable GUI-subsystem launcher/supervisor
-current.json                  atomic { version, previous }
-app/<version>/                stark-rune.exe + stark-server.exe + runtime
-models/                       shared voice models, not duplicated per version
+StarkRune.exe                 stable GUI-subsystem launcher/supervisor (product exe)
+stark-rune.exe                the Rune UI
+stark-server.exe              bundled backend
+install.json                  rune-update ownership receipt (written/backfilled on first run)
+models/                       shared voice models, shipped inside the update bundle
   stt/parakeet-unified-en-0.6b/parakeet-unified-en-0.6b-Q8_0.gguf
                               Parakeet Unified English, 731 MB
-updates/                      staged payloads
 stark.ico                     shortcut/installer icon
 set-appid.ps1                 installer helper for the taskbar identity
 ```
+
+Updates staging lives outside the install root in the sibling
+`.StarkRune-updates/` directory (the supervisor refuses a staging dir inside
+the root it swaps).
 
 The launcher, UI and bundled server all embed `stark.ico`. The launcher is a
 Windows GUI binary, so a shortcut never opens a console window. The shortcuts
@@ -47,25 +51,18 @@ pre-release identifiers compare numerically, so `master.10` is newer than
    davinakmalyasha/Stark_Rune_Releases
    ```
 
-2. Generate a passwordless minisign keypair outside the repository:
+2. Add this secret to the source repo:
 
-   ```bash
-   minisign -G -W -p minisign.pub -s minisign.key
-   ```
-
-   CI cannot unlock a password-protected key. Keep `minisign.key` in a
-   password manager or another secure backup. If it is lost, existing installs
-   can never verify another update.
-
-3. Add these secrets to the source repo:
-
-   - `MINISIGN_SECRET_KEY` — the `minisign.key` contents.
-   - `STARK_UPDATE_PUBKEY` — the `minisign.pub` contents.
    - `RELEASES_TOKEN` — a fine-grained PAT scoped to `Stark_Rune_Releases`
      with **Contents: Read and write**.
 
-   Optional Authenticode signing: `WINDOWS_CERT_BASE64` and
-   `WINDOWS_CERT_PASSWORD`. Minisign is required regardless.
+   Authenticode signing is configured exactly like upstream (`rune-update`
+   trust policy): program trust comes from the embedded Authenticode publisher
+   CN in `crates/stark-updater/src/windows.rs` (`EXPECTED_PUBLISHER`), verified
+   by the workflow when `WINDOWS_CERT_BASE64` / `WINDOWS_CERT_PASSWORD` are
+   set. Ed25519 manifest signing stays disabled upstream-style until Stark
+   embeds a verifying key. Without a certificate, packaged builds keep the
+   updater off (the same fail-closed state as an unsigned upstream build).
 
 4. Add a `models` junction in the install root and install the shared
    Parakeet model (731 MB, SHA-256 below):
@@ -93,9 +90,10 @@ pre-release identifiers compare numerically, so `master.10` is newer than
    workflows were triggered.
 2. Edits the workspace version to the next-patch master version.
 3. Builds the UI, launcher and bundled server.
-4. Signs the payload with minisign.
-5. Publishes `latest-rune.json`, the payload, signature, checksum, portable
-   zip, installer and `update.pub` to `Stark_Rune_Releases`.
+4. Packages the flat install tree as a `.tar.zst` (`windows-x64-zst`)
+   and, when a certificate is configured, Authenticode-signs the binaries.
+5. Publishes the canonical `schema: 1` `latest-rune.json`, the payload and
+   its checksum, the portable zip and the installer to `Stark_Rune_Releases`.
 6. Updates the rolling `rune-master` release on the main repo so the
    downloadable installer is always the newest master build.
 
@@ -109,30 +107,37 @@ deploy script writes `STARK_BUILD_SHA` into the service environment, and
 
 ## How the desktop updates
 
-`updater.rs` checks `latest-rune.json` ten seconds after launch and every ten
-minutes, following opencode-rune's updater. A newer version is downloaded,
-checked against its size and SHA-256, verified with the embedded minisign
-public key, extracted under `updates/<version>.staged`, and validated before
-`ready.json` is written. The app keeps checking while a build is ready, so a
-newer master release replaces the older staged one.
+The updater is the shared `rune-update` crate at the pinned Rune rev,
+one-to-one with upstream's desktop adapter (`crates/stark-updater` mirrors
+`vendor/opencode/packages/desktop/features/updater`). It checks the canonical
+`schema: 1` manifest in `latest-rune.json` (`StaticJsonFeed`, app `stark`,
+artifact `desktop-rune`, channel `dev`, monotonic `sequence`, rollout 100)
+ten seconds after launch and every ten minutes, with focus deferral and
+stage backoff. A newer version downloads the `windows-x64-zst` payload,
+verifies size/SHA-256 and the Authenticode publisher, stages it outside the
+install root, and warms its binaries. The app keeps checking while a build is
+ready, so a newer master release replaces the older staged one.
 
-The toast offers **Restart now** and **Later**; the titlebar keeps a small
-Update pill after Later. Restart moves the staged build into `app/<version>`
-and writes `pending.json`. The launcher then switches `current.json`, starts
-the new server and UI, and rolls back to the previous version if the new UI
-exits within 20 seconds. `blocked.json` records a version that failed to start
-so it is not retried. Nothing auto-quits, and Later survives a normal quit
-because the staged build sits under `updates/`, outside launcher cleanup.
+**Restart now** hands off to the out-of-process `--apply-update` supervisor
+(quit consent via `QuitReason::Update`): it waits for the UI and bundled
+server to exit, swaps the whole install root, refreshes Apps & features,
+relaunches `StarkRune.exe`, and rolls back if the new build fails its
+readiness check. Two failed applies quarantine that version. Nothing
+auto-quits except the optional install-on-quit preference, and Later survives
+a normal quit because staging lives outside the install root.
 
-The updater payload contains only the staged build and `app/<version>`.
-Changes to the launcher, the installer icon or the shortcut identity need one
-new Setup run; after that the normal ten-minute master updates continue.
-`runtime/updater.log` records every check, download, verification, stage and
-failure.
+The updater payload is the whole flat install tree (launcher included), so
+launcher, icon and shortcut changes ride along with normal updates; the NSIS
+Setup is only needed for first install or repair, and its `com.stark.rune`
+uninstall entry (with `InstallLocation`) is what makes a root an owned
+install the updater may replace.
 
-The update row in Settings shows the current version, status, **Check now**
-and **Restart** when a build is ready. The browser build reports that web
-updates arrive with the server deploy.
+Settings > App updates shows the current version, the one action the
+state offers (**Check now**, **Install and restart**, **Download Stark**,
+**Updates unavailable**, …), status/progress lines, and the
+auto-check / install-on-quit / release-notes switches backed by the shared
+`plugin.updater` store. The browser build reports that web updates arrive
+with the server deploy.
 
 ## Installing
 
@@ -146,9 +151,9 @@ uninstalls. The old Tauri app and `D:\StarkData` are not touched.
 
 ## Linux and macOS packages
 
-Linux and macOS use the same `current.json` + `app/<version>` layout, so the
-launcher and rollback rules are unchanged. The platform package scripts are
-build gates today; neither platform has a master update feed yet.
+Linux and macOS use the same flat layout and the same `rune-update`
+supervisor, so install/rollback rules are unchanged. The platform package
+scripts are build gates today; neither platform has a master update feed yet.
 
 - **Linux:** `desktop-rune/packaging/package-linux.sh` builds the Rune UI with
   the `dbus` tray/theme feature and the CPU STT server. The tarball includes
@@ -184,23 +189,18 @@ build-revision checks after every deploy.
 
 ## Local updater test
 
-For a scratch test without production keys:
+For a scratch test with a loopback feed (debug builds only, upstream-style):
 
 ```bash
-STARK_UPDATE_URL=http://127.0.0.1:8765/latest-rune.json \
-STARK_UPDATE_PUBKEY="$(sed -n '2p' test-minisign.pub)" \
+STARK_RUNE_UPDATE_FEED=http://127.0.0.1:8765/latest-rune.json \
 STARK_INSTALL_ROOT=/tmp/stark-rune-test \
+STARK_RUNE_BUILD_CHANNEL=dev STARK_RUNE_VERSION=2.7.0-local \
   ./StarkRune.exe
 ```
 
 Build a staged tree with `bash desktop-rune/packaging/package.sh --stage-only`
-and serve its `latest-rune.json` plus payload. To test rollback, stage a fake
-newer `stark-rune.exe` that exits immediately; the launcher must return to the
-previous version and write `blocked.json`.
-
-## Key custody
-
-- Never commit `minisign.key`.
-- Keep one offline backup outside the repo.
-- Rotating the key requires a full installer for every existing install; the
-  embedded key cannot verify releases signed by a different key.
+and serve its canonical `latest-rune.json` plus the `.tar.zst` payload.
+Loopback debug feeds run with publisher policy disabled and `force_owned`,
+so no receipt or certificate is needed to exercise check/stage/apply locally.
+To test rollback, stage a fake newer build whose `--version` banner or first
+frame fails; the supervisor must restore the previous root.

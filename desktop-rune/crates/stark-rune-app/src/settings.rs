@@ -13,15 +13,10 @@
 //! updater is the signed, staged Rune feed in `updater.rs`; the web build is
 //! updated with the server deploy.
 
-use crate::updater::UpdateEvent;
 use std::path::PathBuf;
 use std::sync::mpsc;
 
 use rune::{col, row, text, text_input, El, TextEdit};
-
-/// Product version shown by Settings, distinct
-/// from the Rune crate version stamped into the binary.
-pub const STARK_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn ink(hex: &'static str) -> rune::Color {
     rune::color::hex(hex).unwrap_or(rune::Color::BLACK)
@@ -175,38 +170,148 @@ impl MigrationStatus {
     }
 }
 
-/// The updater phases `updateStore.ts` exposes: the shared toast and Settings
-/// both read this one state so they never disagree about an update.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum UpdatePhase {
-    #[default]
-    Idle,
-    Checking,
-    UpToDate,
-    Downloading,
-    Ready,
-    Error,
-    Unsupported,
+/// Snapshot of the updater's state for Settings, mirroring upstream's
+/// `UpdaterState` record (`stark_updater::StateView`): the shared toast, the
+/// titlebar pill and Settings all read this one state so they never disagree.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UpdateState {
+    /// One of `error|disabled|idle|checking|downloading|up-to-date|installed|
+    /// ready|download-required|installing` (upstream phase strings verbatim).
+    pub phase: &'static str,
+    pub version: Option<String>,
+    pub progress: Option<f64>,
+    pub error: Option<String>,
+    /// Staging step while downloading/staging: `downloading|patching|
+    /// unpacking|verifying`.
+    pub stage: Option<String>,
+    pub downloaded: u64,
+    pub total: u64,
+    pub staging_version: Option<String>,
+    pub supports_install_on_quit: bool,
+    /// Whether the check was user-invoked (the progress toast follows it).
+    pub manual: bool,
+    /// When the snapshot last changed, on the shell clock in milliseconds.
+    pub shown_at: Option<u64>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct UpdateState {
-    pub phase: UpdatePhase,
-    pub version: String,
-    /// A verified build sitting in `ready.json`. It stays across checks and
-    /// across launches until the person restarts into it.
-    pub ready_version: String,
-    pub message: String,
-    pub restart_required: bool,
-    /// Whether the check was user-invoked. Automatic checks stay quiet: no
-    /// spinner and no "up to date" toast.
-    pub manual: bool,
-    /// When the last event landed, so transient toasts hide after the reference UI's 6s.
-    pub shown_at: Option<u64>,
-    /// Latest download progress, for the toast's progress bar.
-    pub downloaded: u64,
-    pub total: Option<u64>,
-    pub progress: Option<f64>,
+impl Default for UpdateState {
+    fn default() -> Self {
+        Self {
+            phase: "idle",
+            version: None,
+            progress: None,
+            error: None,
+            stage: None,
+            downloaded: 0,
+            total: 0,
+            staging_version: None,
+            supports_install_on_quit: cfg!(any(target_os = "macos", windows)),
+            manual: false,
+            shown_at: None,
+        }
+    }
+}
+
+impl UpdateState {
+    pub fn from_view(view: &crate::updater::StateSnapshot) -> Self {
+        Self {
+            phase: view.phase,
+            version: view.version.clone(),
+            progress: view.progress,
+            error: view.error.clone(),
+            stage: view.stage.clone(),
+            downloaded: view.downloaded,
+            total: view.total,
+            staging_version: view.staging_version.clone(),
+            supports_install_on_quit: view.supports_install_on_quit,
+            manual: false,
+            shown_at: None,
+        }
+    }
+
+    /// A verified build is staged and waiting for Restart.
+    pub fn restart_ready(&self) -> bool {
+        self.phase == "ready"
+    }
+
+    /// The version a Restart would apply.
+    pub fn restart_version(&self) -> Option<&str> {
+        self.restart_ready()
+            .then_some(self.version.as_deref())
+            .flatten()
+    }
+
+    pub fn busy(&self) -> bool {
+        matches!(self.phase, "checking" | "downloading" | "installing")
+    }
+
+    /// The status line under the version heading (upstream plugin strings).
+    pub fn message(&self) -> String {
+        match self.phase {
+            "checking" => "Checking for updates\u{2026}".to_string(),
+            "downloading" => match self.progress {
+                Some(fraction) => format!(
+                    "Downloading Stark {}\u{2026} {}%",
+                    self.version.as_deref().unwrap_or_default(),
+                    (fraction * 100.0).floor().clamp(0.0, 100.0) as u32
+                ),
+                None => format!(
+                    "Downloading Stark {}\u{2026}",
+                    self.version.as_deref().unwrap_or_default()
+                ),
+            },
+            "installing" => "Installing\u{2026}".to_string(),
+            "ready" => format!(
+                "Stark {} is ready to install.",
+                self.version.as_deref().unwrap_or_default()
+            ),
+            "download-required" => format!(
+                "Stark {} is available to download.",
+                self.version.as_deref().unwrap_or_default()
+            ),
+            "up-to-date" => "Stark is up to date.".to_string(),
+            "installed" => format!(
+                "Version {} is installed. It will run the next time you open Stark.",
+                self.version.as_deref().unwrap_or_default()
+            ),
+            "disabled" => {
+                if self.error.as_deref() == Some("isolated") {
+                    "Updates are off in this isolated run (RUNE_DIRS_ROOT).".to_string()
+                } else {
+                    "Updates unavailable".to_string()
+                }
+            }
+            "error" => self
+                .error
+                .clone()
+                .unwrap_or_else(|| "Update check failed.".to_string()),
+            _ => String::new(),
+        }
+    }
+
+    /// `12.4` for 12,400,000 bytes (upstream `megabytes`).
+    fn megabytes(bytes: u64) -> String {
+        format!("{:.1}", bytes as f64 / 1_000_000.0)
+    }
+
+    /// The download summary line while a download/staging step runs.
+    pub fn summary_line(&self) -> Option<String> {
+        let version = self.staging_version.as_ref().filter(|v| !v.is_empty())?;
+        let version_label = format!("Stark {version}");
+        match self.stage.as_deref() {
+            Some("downloading") if self.total > 0 => Some(format!(
+                "{version_label} \u{00b7} {} / {} MB",
+                Self::megabytes(self.downloaded),
+                Self::megabytes(self.total)
+            )),
+            Some("patching") | Some("unpacking") => {
+                Some(format!("Applying update\u{2026} \u{00b7} {version_label}"))
+            }
+            Some("verifying") => Some(format!("Verifying update\u{2026} \u{00b7} {version_label}")),
+            _ if self.phase == "downloading" => Some(version_label),
+            _ => None,
+        }
+    }
 }
 
 enum OpKind {
@@ -261,14 +366,11 @@ pub struct SettingsState {
     generation: u64,
     load_inbox: Option<mpsc::Receiver<LoadResult>>,
     op_inbox: Option<mpsc::Receiver<OpResult>>,
-    /// Update worker events; `None` when no check/download is in flight.
-    update_inbox: Option<mpsc::Receiver<UpdateEvent>>,
-    /// Last automatic check, on the shell clock. The ten-minute cadence
-    /// survives errors and does not retry every frame.
-    update_last_check: Option<f64>,
-    /// First shell clock seen after launch. The first check waits ten seconds
-    /// so it never competes with the first frame.
-    update_boot_at: Option<f64>,
+    /// A manual check was asked from Settings; the shell poll consumes it
+    /// (the updater service owns the check itself, on its own schedule).
+    pub update_check_requested: bool,
+    /// Install-and-restart was asked from Settings; the shell poll consumes it.
+    pub update_install_requested: bool,
 }
 
 impl Default for SettingsState {
@@ -295,9 +397,8 @@ impl Default for SettingsState {
             generation: 0,
             load_inbox: None,
             op_inbox: None,
-            update_inbox: None,
-            update_last_check: None,
-            update_boot_at: None,
+            update_check_requested: false,
+            update_install_requested: false,
         }
     }
 }
@@ -326,9 +427,8 @@ impl Clone for SettingsState {
             generation: self.generation,
             load_inbox: None,
             op_inbox: None,
-            update_inbox: None,
-            update_last_check: self.update_last_check,
-            update_boot_at: self.update_boot_at,
+            update_check_requested: self.update_check_requested,
+            update_install_requested: self.update_install_requested,
         }
     }
 }
@@ -348,7 +448,7 @@ impl std::fmt::Debug for SettingsState {
             .field("backup_file", &self.backup_file)
             .field("update", &self.update.phase)
             .field("loading", &self.loading)
-            .field("update_inbox", &self.update_inbox.is_some())
+            .field("update_check_requested", &self.update_check_requested)
             .finish()
     }
 }
@@ -664,120 +764,27 @@ impl SettingsState {
         });
     }
 
-    /// One worker at a time. A ready build stays visible while a silent check
-    /// for a newer one runs, matching opencode-rune's `Ready { refresh }`.
-    pub fn start_update_check(&mut self, manual: bool) {
-        if self.update_inbox.is_some()
-            || matches!(
-                self.update.phase,
-                UpdatePhase::Checking | UpdatePhase::Downloading
-            )
-        {
-            return;
-        }
-        let ready = self.update.ready_version.clone();
-        if ready.is_empty() || manual {
-            self.update.phase = UpdatePhase::Checking;
-            self.update.message = if manual {
-                "Checking for updates…".to_string()
-            } else {
-                String::new()
-            };
-            self.update.progress = None;
-            self.update.downloaded = 0;
-            self.update.total = None;
-        }
-        self.update.manual = manual;
-        self.update.shown_at = None;
-        let (tx, rx) = mpsc::channel();
-        self.update_inbox = Some(rx);
-        crate::updater::spawn_check(manual, tx);
+    /// Ask for a manual check. The shell poll consumes the request and drives
+    /// the shared updater service (see `updater::poll_shell`).
+    pub fn request_update_check(&mut self) {
+        self.update.manual = true;
+        self.update_check_requested = true;
     }
 
-    /// Launch/ten-minute master-feed check. `clock` is the shell's wall clock
-    /// in seconds; installed builds only, so headless scenes and dev runs stay
-    /// offline. A build staged by an earlier run is restored first, so
-    /// "Restart later" survives quitting the app.
-    pub fn auto_update(&mut self, clock: f64) {
-        if !self.desktop() {
-            return;
-        }
-        let first_tick = self.update_boot_at.is_none();
-        if first_tick {
-            self.update_boot_at = Some(clock);
-        }
-        if crate::updater::install_root().is_none() {
-            return;
-        }
-        if first_tick
-            && self.update.phase == UpdatePhase::Idle
-            && self.update.ready_version.is_empty()
-        {
-            if let Some(version) = crate::updater::ready_update() {
-                self.update.phase = UpdatePhase::Ready;
-                self.update.version = version.clone();
-                self.update.ready_version = version.clone();
-                self.update.restart_required = true;
-                self.update.message = format!("Stark {version} is ready to install.");
-            }
-        }
-        if self.update_inbox.is_some()
-            || matches!(
-                self.update.phase,
-                UpdatePhase::Checking | UpdatePhase::Downloading
-            )
-        {
-            return;
-        }
-        let due = match self.update_last_check {
-            None => {
-                clock
-                    >= self.update_boot_at.unwrap_or(clock)
-                        + crate::updater::AUTO_CHECK_INITIAL_SECONDS
-            }
-            Some(last) => clock - last >= crate::updater::AUTO_CHECK_SECONDS,
-        };
-        if due {
-            self.update_last_check = Some(clock);
-            self.start_update_check(false);
-        }
-    }
-
-    /// Seconds until the updater needs the shell again. While a worker is in
-    /// flight this is short so progress events are drained on an idle screen;
-    /// otherwise it is the first check's delay or the next master-feed check.
-    /// A ready build still wakes for a newer release, unlike the old design.
-    pub fn next_auto_check_in(&self, clock: f64) -> Option<f64> {
-        if !self.desktop() {
-            return None;
-        }
-        if self.update_inbox.is_some()
-            || matches!(
-                self.update.phase,
-                UpdatePhase::Checking | UpdatePhase::Downloading
-            )
-        {
-            return Some(0.1);
-        }
-        crate::updater::install_root()?;
-        let due = match self.update_last_check {
-            None => {
-                self.update_boot_at.unwrap_or(clock) + crate::updater::AUTO_CHECK_INITIAL_SECONDS
-            }
-            Some(last) => last + crate::updater::AUTO_CHECK_SECONDS,
-        };
-        Some((due - clock).max(0.0))
+    /// Ask to install the staged update (restart consent runs in the service).
+    pub fn request_update_install(&mut self) {
+        self.update_install_requested = true;
     }
 
     /// A verified build is staged and can be restarted into, even while a
     /// silent check for a newer one runs.
     pub fn update_restart_ready(&self) -> bool {
-        !self.update.ready_version.is_empty()
+        self.update.restart_ready()
     }
 
     /// The version a Restart would apply.
     pub fn update_restart_version(&self) -> Option<&str> {
-        (!self.update.ready_version.is_empty()).then_some(self.update.ready_version.as_str())
+        self.update.restart_version()
     }
 
     pub fn desktop(&self) -> bool {
@@ -872,15 +879,6 @@ fn export_op(result: Result<String, String>) -> OpResult {
 /// Drain background settings work. Returns whether the view must commit.
 pub fn poll_settings(s: &mut SettingsState) -> bool {
     let mut changed = false;
-    while let Some(event) = s.update_inbox.as_ref().and_then(|rx| rx.try_recv().ok()) {
-        changed |= crate::updater::apply_event(&mut s.update, event);
-    }
-    if s.update_inbox
-        .as_ref()
-        .is_some_and(|rx| matches!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)))
-    {
-        s.update_inbox = None;
-    }
     #[cfg(target_arch = "wasm32")]
     if let Some(name) = crate::transport::backup_file_name() {
         let current = s
@@ -1637,7 +1635,7 @@ pub fn settings_sheet<S: SettingsHost + 'static>(s: &SettingsState, width: f32, 
                                 .color(ink("#f4f4f5")),
                         )
                         .child(
-                            text(format!("Stark v{STARK_VERSION}"))
+                            text(format!("Stark v{}", crate::updater::build_version()))
                                 .key("settings-version")
                                 .mt(2.0)
                                 .font(text_style(11.0, 400.0))
@@ -1828,11 +1826,7 @@ pub fn settings_sheet<S: SettingsHost + 'static>(s: &SettingsState, width: f32, 
         ));
     }
 
-    // App updates.
-    let checking = s.update.phase == UpdatePhase::Checking;
-    let downloading = s.update.phase == UpdatePhase::Downloading;
-    let restart_ready = desktop && s.update_restart_ready();
-    let restart_version = s.update.ready_version.clone();
+    // App updates (upstream `action.ts` + the `plugin.updater` stores).
     let updates = section("settings-section-updates")
         .child(section_head(
             "App updates",
@@ -1844,73 +1838,121 @@ pub fn settings_sheet<S: SettingsHost + 'static>(s: &SettingsState, width: f32, 
                     col()
                         .grow(1.0)
                         .min_w(0.0)
-                        .child(heading(&format!("Stark v{STARK_VERSION}")))
+                        .child(heading(&format!(
+                            "Stark v{}",
+                            crate::updater::build_version()
+                        )))
                         .child(muted(if desktop {
-                            "Checked 10 seconds after launch and every 10 minutes. New master builds download in the background; restart when you're ready."
+                            "Check when Stark starts and every 10 minutes while it runs. New builds download in the background; restart when you\u{2019}re ready."
                         } else {
-                            "Web build — updates arrive when the server deploys."
+                            "Web build \u{2014} updates arrive when the server deploys."
+                        }))
+                        .children(s.update.summary_line().map(|line| {
+                            text(line)
+                                .key("settings-update-summary")
+                                .mt(6.0)
+                                .font(text_style(11.0, 400.0))
+                                .color(ink("#a1a1aa"))
+                                .role("status")
                         }))
                         .children(
-                            (s.update.phase != UpdatePhase::Idle
-                                && s.update.phase != UpdatePhase::Unsupported)
-                                .then(|| {
-                                    text(s.update.message.clone())
-                                        .key("settings-update-status")
-                                        .mt(6.0)
-                                        .font(text_style(11.0, 400.0))
-                                        .color(ink(if s.update.phase == UpdatePhase::Error {
-                                            "#f87171"
-                                        } else {
-                                            "#a1a1aa"
-                                        }))
-                                        .role("status")
-                                }),
+                            (s.update.phase != "idle").then(|| {
+                                text(s.update.message())
+                                    .key("settings-update-status")
+                                    .mt(6.0)
+                                    .font(text_style(11.0, 400.0))
+                                    .color(ink(if s.update.phase == "error" {
+                                        "#f87171"
+                                    } else {
+                                        "#a1a1aa"
+                                    }))
+                                    .role("status")
+                            }),
                         ),
                 )
                 .children(desktop.then(|| {
+                    // The one action the state offers (`action.ts`): Check now,
+                    // Checking\u{2026}, Downloading\u{2026}, Install and restart,
+                    // Download Stark, Installing\u{2026} or Updates unavailable.
+                    let (label, primary, disabled, install): (
+                        &'static str,
+                        bool,
+                        bool,
+                        bool,
+                    ) = match s.update.phase {
+                        "checking" => ("Checking\u{2026}", false, true, false),
+                        "downloading" => ("Downloading\u{2026}", false, true, false),
+                        "ready" => ("Install and restart", true, false, true),
+                        "download-required" => ("Download Stark", true, false, true),
+                        "installing" => ("Installing\u{2026}", false, true, false),
+                        "disabled" => ("Updates unavailable", false, true, false),
+                        _ => ("Check now", false, false, false),
+                    };
                     row()
                         .items_center()
                         .gap(8.0)
-                        .children(restart_ready.then(|| {
-                            action_button::<S>(
-                                "settings-restart",
-                                "Restart",
-                                Some(icon_refresh(14.0, ink("#0a0a0d"))),
-                                true,
-                                false,
-                                false,
-                                move |s: &mut S, tx: &mut rune::Tx| {
-                                    match crate::updater::request_restart(&restart_version) {
-                                        Ok(()) => tx.quit(),
-                                        Err(error) => {
-                                            let state = s.settings_mut();
-                                            state.update.phase = UpdatePhase::Error;
-                                            state.update.message = error;
-                                            state.update.progress = None;
-                                        }
-                                    }
-                                },
-                            )
-                        }))
                         .child(action_button::<S>(
-                            "settings-check-updates",
-                            if checking {
-                                "Checking…"
-                            } else if downloading {
-                                "Downloading…"
+                            "settings-update-action",
+                            label,
+                            Some(icon_refresh(14.0, ink(if primary {
+                                "#0a0a0d"
                             } else {
-                                "Check now"
-                            },
-                            Some(icon_refresh(14.0, ink("#d4d4d8"))),
-                            false,
-                            checking || downloading,
-                            checking || downloading,
-                            |s: &mut S, _tx: &mut rune::Tx| {
-                                s.settings_mut().start_update_check(true);
+                                "#d4d4d8"
+                            }))),
+                            primary,
+                            disabled,
+                            s.update.busy(),
+                            move |s: &mut S, _tx: &mut rune::Tx| {
+                                if install {
+                                    s.settings_mut().request_update_install();
+                                } else {
+                                    s.settings_mut().request_update_check();
+                                }
                             },
                         ))
                 })),
-        );
+        )
+        .children(desktop.then(|| {
+            let auto_check = crate::updater::auto_check_enabled();
+            let install_on_quit = crate::updater::install_on_quit_enabled();
+            let release_notes = crate::updater::release_notes_enabled();
+            [
+                toggle_row::<S>(
+                    "settings-update-auto-check",
+                    "Check for updates automatically",
+                    "Check when Stark starts and every 10 minutes while it runs",
+                    auto_check,
+                    |_s: &mut S, _tx: &mut rune::Tx| {
+                        let next = !crate::updater::auto_check_enabled();
+                        crate::updater::set_auto_check_pref(next);
+                    },
+                ),
+                toggle_row::<S>(
+                    "settings-update-install-on-quit",
+                    "Install updates on quit",
+                    "Automatically install downloaded updates when you quit Stark",
+                    install_on_quit,
+                    |_s: &mut S, _tx: &mut rune::Tx| {
+                        let next = !crate::updater::install_on_quit_enabled();
+                        crate::updater::set_install_on_quit_pref(next);
+                    },
+                ),
+                toggle_row::<S>(
+                    "settings-update-release-notes",
+                    "Release notes",
+                    "Show What\u{2019}s New popups after updates",
+                    release_notes,
+                    |_s: &mut S, _tx: &mut rune::Tx| {
+                        let next = !crate::updater::release_notes_enabled();
+                        crate::updater::set_release_notes_pref(next);
+                    },
+                ),
+            ]
+            .into_iter()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .fold(col(), |acc, row| acc.child(row))
+        }));
     // Backup & move.
     let mut backup = section("settings-section-backup")
         .child(section_head(
@@ -2450,17 +2492,28 @@ mod tests {
     }
 
     #[test]
-    fn updater_schedules_short_wakes_while_a_worker_is_in_flight() {
-        let mut s = SettingsState::default();
-        let (_tx, rx) = std::sync::mpsc::channel();
-        s.update_inbox = Some(rx);
-        assert_eq!(s.next_auto_check_in(0.0), Some(0.1));
-        s.update_inbox = None;
+    fn update_snapshot_drives_restart_and_messages() {
+        let mut state = UpdateState::default();
+        assert_eq!(state.phase, "idle");
+        assert!(!state.restart_ready());
+        state.phase = "ready";
+        state.version = Some("2.8.0".to_string());
+        assert!(state.restart_ready());
+        assert_eq!(state.restart_version(), Some("2.8.0"));
+        assert!(state.message().contains("ready to install"));
+        state.phase = "downloading";
+        state.stage = Some("downloading".to_string());
+        state.staging_version = Some("2.8.0".to_string());
+        state.downloaded = 12_400_000;
+        state.total = 24_800_000;
         assert_eq!(
-            s.next_auto_check_in(0.0),
-            None,
-            "no installed tree in a dev run"
+            state.summary_line().as_deref(),
+            Some("Stark 2.8.0 \u{00b7} 12.4 / 24.8 MB")
         );
+        let mut s = SettingsState::default();
+        s.request_update_check();
+        assert!(s.update.manual);
+        assert!(s.update_check_requested);
     }
 
     #[test]

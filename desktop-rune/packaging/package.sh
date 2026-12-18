@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
-# Stark Rune release package.
+# Stark Rune release package (Windows).
 #
 # Produces:
-#   dist/StarkRune-<version>-windows-x86_64/          per-user install tree
+#   dist/StarkRune-<version>-windows-x86_64/          per-user install tree (flat)
 #   dist/StarkRune-<version>-windows-x86_64.zip      manual/offline install
-#   dist/StarkRune-<version>-x64.zip                 updater payload (app only)
-#   dist/StarkRune-<version>-x64.zip.sha256
-#   dist/StarkRune-<version>-x64.zip.minisig         when MINISIGN_SECRET_KEY is set
+#   dist/StarkRune-<version>-x64.tar.zst              updater payload (whole tree)
+#   dist/StarkRune-<version>-x64.tar.zst.sha256
 #   dist/StarkRune-Setup-<version>.exe               NSIS bootstrap when makensis exists
 #
-# The updater extracts the payload into app/<version>/ and leaves the launcher
-# and current.json untouched. The full tree is for first install/repair.
+# The install root is flat and replaced wholesale by the shared `rune-update`
+# supervisor on update (StarkRune.exe launcher + stark-rune.exe UI +
+# stark-server.exe backend + install.json receipt written/backfilled by the
+# installer and first run). Updates are silent and roll back on failure.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -19,12 +20,13 @@ VERSION="$(grep '^version' "$DESKTOP/Cargo.toml" | head -1 | cut -d'"' -f2)"
 ARCH="windows-x86_64"
 DIST="$DESKTOP/dist"
 STAGE="$DIST/StarkRune-$VERSION-$ARCH"
-APP="$STAGE/app/$VERSION"
-PAYLOAD="$DIST/StarkRune-$VERSION-x64.zip"
+PAYLOAD="$DIST/StarkRune-$VERSION-x64.tar.zst"
 ROOT_ZIP="$DIST/StarkRune-$VERSION-$ARCH.zip"
 TARGET_DIR="${CARGO_TARGET_DIR:-$DESKTOP/target}"
+CHANNEL="${STARK_RUNE_BUILD_CHANNEL:-dev}"
 
 if [ "${1:-}" != "--stage-only" ]; then
+  STARK_RUNE_BUILD_CHANNEL="$CHANNEL" STARK_RUNE_VERSION="$VERSION" \
   cargo build --manifest-path "$DESKTOP/Cargo.toml" \
     -p stark-rune-app -p stark-launcher \
     --features stark-rune-app/rune-real --release
@@ -53,24 +55,20 @@ LAUNCHER_BIN="$TARGET_DIR/release/stark-launcher.exe"
 [ -f "$LAUNCHER_BIN" ] || { echo "missing $LAUNCHER_BIN" >&2; exit 1; }
 
 rm -rf "$STAGE" "$PAYLOAD" "$ROOT_ZIP"
-mkdir -p "$APP"
+mkdir -p "$STAGE"
 
 cp "$LAUNCHER_BIN" "$STAGE/StarkRune.exe"
-cp "$APP_BIN" "$APP/stark-rune.exe"
-cp "$SERVER_BIN" "$APP/stark-server.exe"
+cp "$APP_BIN" "$STAGE/stark-rune.exe"
+cp "$SERVER_BIN" "$STAGE/stark-server.exe"
 cp "$DESKTOP/assets/stark.ico" "$STAGE/stark.ico"
 cp "$DESKTOP/packaging/set-appid.ps1" "$STAGE/set-appid.ps1"
-printf '{\n  "version": "%s",\n  "previous": null\n}\n' "$VERSION" > "$STAGE/current.json"
 
-# Shared runtime data stays outside versioned app folders. Parakeet is a
+# Shared runtime data stays outside the install root. Parakeet is a
 # GGUF model linked into the server; no ONNX Runtime DLL ships with it.
 MODELS="${STARK_MODELS_DIR:-$ROOT/backend-rs/models}"
 if [ -d "$MODELS" ]; then
   mkdir -p "$STAGE/models"
   cp -R "$MODELS/." "$STAGE/models/"
-fi
-if [ -n "${STARK_UPDATE_PUBKEY_FILE:-}" ] && [ -f "$STARK_UPDATE_PUBKEY_FILE" ]; then
-  cp "$STARK_UPDATE_PUBKEY_FILE" "$STAGE/update.pub"
 fi
 mkdir -p "$STAGE/licenses"
 for license in POCKET_TTS_LICENSE PARAKEET_LICENSE THIRD_PARTY_VOICE.md; do
@@ -78,22 +76,22 @@ for license in POCKET_TTS_LICENSE PARAKEET_LICENSE THIRD_PARTY_VOICE.md; do
     cp "$ROOT/backend-rs/crates/stark-voice/$license" "$STAGE/licenses/$license"
   fi
 done
-"$APP/stark-rune.exe" --version > "$APP/VERSION.txt"
-"$STAGE/StarkRune.exe" --version-file "$STAGE/LAUNCHER_VERSION.txt"
+"$STAGE/stark-rune.exe" --version > "$STAGE/VERSION.txt"
 cat > "$STAGE/README.txt" <<EOF
 Stark Rune $VERSION ($ARCH)
-Run StarkRune.exe. The launcher starts the bundled backend and keeps the
-current UI/backend pair under app/; updates are silent and roll back on failure.
+Run StarkRune.exe. The launcher starts the bundled backend; updates download
+in the background, install on restart, and roll back on failure.
 Data lives in %LOCALAPPDATA%\\StarkRune\\data (override with STARK_HARNESS_ROOT).
 EOF
 
-# Payload: only the version directory contents. updater.rs extracts this into
-# app/<version>, so the launcher's current.json and shared models never move.
-(cd "$APP" && powershell -NoProfile -Command "Compress-Archive -Path '*' -DestinationPath '$(cygpath -w "$PAYLOAD")' -Force")
-(cd "$DIST" && sha256sum "$(basename "$PAYLOAD")" > "$(basename "$PAYLOAD").sha256")
-if [ -n "${MINISIGN_SECRET_KEY:-}" ]; then
-  minisign -S -s "$MINISIGN_SECRET_KEY" -m "$PAYLOAD" -x "$PAYLOAD.minisig"
+# Updater payload: the whole flat install tree as .tar.zst (upstream's
+# `windows-x64-zst` target), staged beside the install root by the supervisor.
+if command -v zstd >/dev/null 2>&1; then
+  (cd "$STAGE" && tar -I zstd -cf "$PAYLOAD" .)
+else
+  (cd "$STAGE" && tar --zstd -cf "$PAYLOAD" .)
 fi
+(cd "$DIST" && sha256sum "$(basename "$PAYLOAD")" > "$(basename "$PAYLOAD").sha256")
 
 # Full tree for first install or repair.
 (cd "$DIST" && powershell -NoProfile -Command "Compress-Archive -Path '$(cygpath -w "$STAGE")' -DestinationPath '$(cygpath -w "$ROOT_ZIP")' -Force")
@@ -113,8 +111,8 @@ fi
 echo "--- payload ---"
 ls -lh "$PAYLOAD" "$PAYLOAD.sha256"
 echo "--- install tree ---"
-ls -lh "$STAGE/StarkRune.exe" "$STAGE/current.json" "$APP/stark-rune.exe" "$APP/stark-server.exe"
+ls -lh "$STAGE/StarkRune.exe" "$STAGE/stark-rune.exe" "$STAGE/stark-server.exe"
 echo "--- smoke ---"
-"$APP/stark-rune.exe" --version
-cat "$STAGE/LAUNCHER_VERSION.txt"
+"$STAGE/stark-rune.exe" --version
+"$STAGE/StarkRune.exe" --version
 echo "PACKAGE_OK"

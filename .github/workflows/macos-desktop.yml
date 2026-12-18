@@ -39,7 +39,7 @@ jobs:
             desktop-rune -> target
             backend-rs -> target
 
-      - run: cargo fmt -p stark-theme -p stark-kit -p stark-rune-app -p stark-launcher -- --check
+      - run: cargo fmt -p stark-theme -p stark-kit -p stark-rune-app -p stark-launcher -p stark-updater -- --check
       - run: cargo check -p stark-rune-app --features rune-real,macos-desktop
       - run: cargo test -p stark-rune-app --features rune-real
       - run: cargo check -p stark-launcher

@@ -1586,6 +1586,10 @@ pub fn on_quit(s: &mut ShellState, _tx: &mut Tx) {
     s.presence.screen_share.stop();
     disarm_all(s);
     crate::prefs::save(&s.settings.live);
+    // Updater teardown (upstream launch quit path): close the window handle so
+    // a staged install-on-quit latches, then join it before exiting.
+    crate::updater::closing(s);
+    crate::updater::finish_quit();
 }
 
 pub fn shortcut_listen(s: &mut ShellState, tx: &mut Tx) {

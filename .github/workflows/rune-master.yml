@@ -1,18 +1,22 @@
 name: rune-master
 
 # Every push to master builds, signs and publishes a Rune desktop release.
-# Installed builds poll the feed on launch and every five minutes, so a merged
-# change becomes available to the desktop without a manual check.
+# Installed builds poll the feed ten seconds after launch and every ten
+# minutes (the shared rune-update schedule), so a merged change becomes
+# available to the desktop without a manual check. The feed is the canonical
+# rune-update `schema: 1` manifest over a `windows-x64-zst` payload, exactly
+# like upstream's ReleaseV1 feed shape.
 #
 # The same push also triggers build-linux/deploy-vps for the server. This
 # workflow only publishes the desktop feed and the downloadable installer.
 #
 # Required secrets:
-#   MINISIGN_SECRET_KEY       minisign secret key text
-#   STARK_UPDATE_PUBKEY       matching minisign public key text
 #   RELEASES_TOKEN            fine-grained token for the public feed repo
 # Optional:
-#   WINDOWS_CERT_BASE64, WINDOWS_CERT_PASSWORD  Authenticode signing
+#   WINDOWS_CERT_BASE64, WINDOWS_CERT_PASSWORD  Authenticode signing.
+#   Like upstream, the updater trusts the Authenticode publisher CN in
+#   desktop-rune/crates/stark-updater/src/windows.rs (EXPECTED_PUBLISHER);
+#   without a certificate, packaged builds keep the updater off.
 
 on:
   push:
@@ -32,7 +36,6 @@ permissions:
 
 env:
   RELEASES_REPO: davinakmalyasha/Stark_Rune_Releases
-  MIN_VERSION: "2.7.0"
   REPO: ${{ github.repository }}
 
 jobs:
@@ -131,23 +134,12 @@ jobs:
       - name: Install packaging tools
         shell: pwsh
         run: |
-          choco install nsis -y --no-progress
+          choco install nsis zstd -y --no-progress
           # Chocolatey installs NSIS outside Git Bash's PATH; publish it for
           # package.sh's `command -v makensis` check.
           $nsis = "C:\Program Files (x86)\NSIS"
           if (-not (Test-Path "$nsis\makensis.exe")) { throw "makensis.exe not found" }
           $nsis | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          # Use minisign 0.12 to match the key format. The Chocolatey build is
-          # older and rejects a 0.12 secret key with "Unsupported key
-          # derivation function".
-          $zip = Join-Path $env:RUNNER_TEMP "minisign.zip"
-          $dir = Join-Path $env:RUNNER_TEMP "minisign"
-          Invoke-WebRequest -Uri "https://github.com/jedisct1/minisign/releases/download/0.12/minisign-0.12-win64.zip" -OutFile $zip
-          Expand-Archive -Path $zip -DestinationPath $dir -Force
-          $exe = Join-Path $dir "minisign-win64\x86_64\minisign.exe"
-          if (-not (Test-Path $exe)) { throw "x86_64 minisign.exe not found" }
-          Split-Path $exe | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          & $exe -v
 
       - name: Install the Vulkan SDK
         uses: humbletim/install-vulkan-sdk@30ba978f977e81b72d091fc8888feb1fb26f9aff # v1.2
@@ -164,18 +156,12 @@ jobs:
           $combined = if ($env:CMAKE_PREFIX_PATH) { "$prefix;$env:CMAKE_PREFIX_PATH" } else { $prefix }
           Add-Content $env:GITHUB_ENV "CMAKE_PREFIX_PATH=$combined"
 
-      - name: Stage key files
-        shell: bash
-        run: |
-          set -euo pipefail
-          printf '%s\n' "${{ secrets.MINISIGN_SECRET_KEY }}" > "$RUNNER_TEMP/minisign.key"
-          printf '%s\n' "${{ secrets.STARK_UPDATE_PUBKEY }}" > "$RUNNER_TEMP/update.pub"
-          chmod 600 "$RUNNER_TEMP/minisign.key"
-
       - name: Build release binaries
         shell: bash
         env:
-          STARK_UPDATE_PUBKEY: ${{ secrets.STARK_UPDATE_PUBKEY }}
+          STARK_RUNE_BUILD_CHANNEL: dev
+          STARK_RUNE_VERSION: ${{ steps.version.outputs.version }}
+          STARK_RUNE_COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
           cargo build --manifest-path desktop-rune/Cargo.toml --release \
@@ -202,16 +188,27 @@ jobs:
             & signtool sign /fd SHA256 /f $cert /p "${{ secrets.WINDOWS_CERT_PASSWORD }}" /tr http://timestamp.digicert.com /td SHA256 $file
           }
 
+      - name: Verify Authenticode publisher (optional)
+        if: ${{ env.WINDOWS_CERT_BASE64 != '' }}
+        shell: pwsh
+        run: |
+          $src = Get-Content -Raw desktop-rune/crates/stark-updater/src/windows.rs
+          $expected = [regex]::Match($src, 'pub const EXPECTED_PUBLISHER: &str = "([^"]+)";').Groups[1].Value
+          if (-not $expected) { throw "EXPECTED_PUBLISHER not found in windows.rs" }
+          $sig = Get-AuthenticodeSignature desktop-rune/target/release/stark-rune.exe
+          if ($sig.Status -ne 'Valid') { throw "stark-rune.exe signature is not valid: $($sig.Status)" }
+          if ($sig.SignerCertificate.Subject -notlike "*CN=$expected*") {
+            throw "signer '$($sig.SignerCertificate.Subject)' does not match EXPECTED_PUBLISHER '$expected'"
+          }
+          Write-Host "publisher OK: $expected"
+
       - name: Stage signed package
         shell: bash
         env:
-          MINISIGN_SECRET_KEY: ${{ runner.temp }}/minisign.key
-          STARK_UPDATE_PUBKEY: ${{ secrets.STARK_UPDATE_PUBKEY }}
-          STARK_UPDATE_PUBKEY_FILE: ${{ runner.temp }}/update.pub
+          STARK_RUNE_BUILD_CHANNEL: dev
+          STARK_RUNE_VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
-          [ -s "$STARK_UPDATE_PUBKEY_FILE" ] || { echo "missing update public key"; exit 1; }
-          [ -s "$MINISIGN_SECRET_KEY" ] || { echo "missing minisign secret key"; exit 1; }
           bash desktop-rune/packaging/package.sh --stage-only
 
       - name: Authenticode sign installer (optional)
@@ -234,27 +231,32 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
           TAG: ${{ steps.version.outputs.tag }}
           RELEASES_REPO: davinakmalyasha/Stark_Rune_Releases
-          MIN_VERSION: "2.7.0"
+          SEQUENCE: ${{ github.run_number }}
+          SHA: ${{ github.sha }}
         run: |
-          $payload = Get-Item "desktop-rune/dist/StarkRune-$env:VERSION-x64.zip"
-          $signature = Get-Content "$($payload.FullName).minisig" -Raw
+          $payload = Get-Item "desktop-rune/dist/StarkRune-$env:VERSION-x64.tar.zst"
           $sha = (Get-Content "$($payload.FullName).sha256" -Raw).Split(' ')[0]
           $manifest = [ordered]@{
             schema = 1
-            version = $env:VERSION
-            min_version = $env:MIN_VERSION
-            pub_date = (Get-Date).ToUniversalTime().ToString("o")
-            platforms = [ordered]@{
-              "windows-x86_64" = [ordered]@{
-                url = "https://github.com/$env:RELEASES_REPO/releases/download/$env:TAG/$($payload.Name)"
-                sha256 = $sha
-                size = [int64]$payload.Length
-                signature = $signature
+            app = "stark"
+            artifact = "desktop-rune"
+            channel = "dev"
+            sequence = [int64]$env:SEQUENCE
+            release = [ordered]@{
+              version = $env:VERSION
+              rollout_percent = 100
+              required = $false
+              notes = "Stark Rune $env:VERSION built from master at $env:SHA."
+              targets = [ordered]@{
+                "windows-x64-zst" = [ordered]@{
+                  url = "https://github.com/$env:RELEASES_REPO/releases/download/$env:TAG/$($payload.Name)"
+                  sha256 = $sha
+                  size = [int64]$payload.Length
+                }
               }
             }
           }
           $manifest | ConvertTo-Json -Depth 6 | Set-Content "desktop-rune/dist/latest-rune.json" -Encoding utf8NoBOM
-          Copy-Item "$env:RUNNER_TEMP/update.pub" "desktop-rune/dist/update.pub" -Force
           Get-Content "desktop-rune/dist/latest-rune.json"
 
       - name: Publish feed release
@@ -266,13 +268,11 @@ jobs:
         run: |
           set -euo pipefail
           dist=desktop-rune/dist
-          payload="$dist/StarkRune-$VERSION-x64.zip"
+          payload="$dist/StarkRune-$VERSION-x64.tar.zst"
           files=(
             "$payload"
-            "$payload.minisig"
             "$payload.sha256"
             "$dist/latest-rune.json"
-            "$dist/update.pub"
             "$dist/StarkRune-$VERSION-windows-x86_64.zip"
             "$dist/StarkRune-$VERSION-windows-x86_64.zip.sha256"
           )
@@ -282,7 +282,7 @@ jobs:
               [ -f "$installer.sha256" ] && files+=("$installer.sha256")
             fi
           done
-          notes="Signed Rune $VERSION built from master at ${{ github.sha }}. Installed builds apply this automatically."
+          notes="Stark Rune $VERSION built from master at ${{ github.sha }}. Installed builds apply this automatically."
           if gh release view "$TAG" -R "$RELEASES_REPO" >/dev/null 2>&1; then
             gh release upload "$TAG" "${files[@]}" -R "$RELEASES_REPO" --clobber
             gh release edit "$TAG" -R "$RELEASES_REPO" --draft=false --latest --title "Stark Rune $VERSION" --notes "$notes"
@@ -325,7 +325,6 @@ jobs:
             "$dist/StarkRune-latest-windows-x86_64.zip"
             "$dist/StarkRune-latest-windows-x86_64.zip.sha256"
             "$dist/latest-rune.json"
-            "$dist/update.pub"
           )
           installer="$dist/StarkRune-Setup-$VERSION.exe"
           if [ -f "$installer" ]; then
@@ -346,5 +345,12 @@ jobs:
       - name: Check feed JSON
         shell: pwsh
         run: |
-          Get-Content desktop-rune/dist/latest-rune.json -Raw | ConvertFrom-Json | Out-Null
-          Write-Host "latest-rune.json is valid"
+          $manifest = Get-Content desktop-rune/dist/latest-rune.json -Raw | ConvertFrom-Json
+          if ($manifest.schema -ne 1) { throw "manifest schema is not 1" }
+          if ($manifest.app -ne "stark" -or $manifest.artifact -ne "desktop-rune" -or $manifest.channel -ne "dev") {
+            throw "manifest identity mismatch"
+          }
+          $target = $manifest.release.targets."windows-x64-zst"
+          if (-not $target) { throw "manifest has no windows-x64-zst target" }
+          if ($target.sha256 -notmatch '^[0-9a-f]{64}$') { throw "target sha256 malformed" }
+          Write-Host "latest-rune.json is a valid canonical schema: 1 manifest"

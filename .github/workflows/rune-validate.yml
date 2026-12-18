@@ -31,11 +31,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktop-rune -> target
-      - run: cargo fmt -p stark-theme -p stark-kit -p stark-rune-app -p stark-rune-web -p stark-launcher -- --check
+      - run: cargo fmt -p stark-theme -p stark-kit -p stark-rune-app -p stark-rune-web -p stark-launcher -p stark-updater -- --check
       - run: cargo clippy -p stark-rune-app --features rune-real --all-targets -- -D warnings
       - run: cargo clippy -p stark-launcher --all-targets -- -D warnings
+      - run: cargo clippy -p stark-updater --all-targets -- -D warnings
       - run: cargo test -p stark-rune-app --features rune-real
       - run: cargo test -p stark-launcher
+      - run: cargo test -p stark-updater
       - run: cargo test
       # Native tests never compile the wasm path (SystemTime panics and
       # native-only transport fns slipped through twice). This is the gate.

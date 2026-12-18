@@ -24,3 +24,8 @@ windows-sys = { version = "0.59", features = [
 
 [build-dependencies]
 embed-resource = "3.0"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# `--apply-update` dispatch + product identity for the supervisor (byte-identical
+# upstream adapter; the launcher is the supervised product exe).
+stark-updater = { path = "../stark-updater" }

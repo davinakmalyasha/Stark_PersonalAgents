@@ -1,6 +1,9 @@
 ; Stark Rune per-user bootstrap installer.
-; First install/repair only: updates replace app/<version> and current.json
-; through StarkRune.exe, so this never prompts during an update.
+; First install/repair only: self-updates replace the whole install root
+; through the shared rune-update supervisor, so this never prompts during
+; an update. The uninstall entry at com.stark.rune (with InstallLocation)
+; is what makes the root an owned install for in-app updates; the
+; install.json receipt is written/backfilled by the app on first run.
 Unicode true
 !include "MUI2.nsh"
 
@@ -57,35 +60,37 @@ Section "Stark Rune" SecMain
   Pop $0
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   WriteRegStr HKCU "Software\StarkRune" "InstallDir" "$INSTDIR"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\StarkRune" "DisplayName" "Stark Rune"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\StarkRune" "DisplayVersion" "${VERSION}"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\StarkRune" "DisplayIcon" "$INSTDIR\stark.ico"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\StarkRune" "Publisher" "Stark"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\StarkRune" "UninstallString" "$INSTDIR\Uninstall.exe"
-  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\StarkRune" "NoModify" 1
-  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\StarkRune" "NoRepair" 1
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.stark.rune" "DisplayName" "Stark Rune"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.stark.rune" "DisplayVersion" "${VERSION}"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.stark.rune" "DisplayIcon" "$INSTDIR\stark.ico"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.stark.rune" "Publisher" "Stark"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.stark.rune" "InstallLocation" "$INSTDIR"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.stark.rune" "UninstallString" "$INSTDIR\Uninstall.exe"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.stark.rune" "QuietUninstallString" "$INSTDIR\Uninstall.exe /S"
+  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.stark.rune" "NoModify" 1
+  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.stark.rune" "NoRepair" 1
 SectionEnd
 
 Section "Uninstall"
-  RMDir /r "$INSTDIR\app"
   Delete "$INSTDIR\StarkRune.exe"
-  Delete "$INSTDIR\current.json"
-  Delete "$INSTDIR\pending.json"
-  Delete "$INSTDIR\blocked.json"
-  Delete "$INSTDIR\update.pub"
+  Delete "$INSTDIR\stark-rune.exe"
+  Delete "$INSTDIR\stark-server.exe"
+  Delete "$INSTDIR\install.json"
+  Delete "$INSTDIR\VERSION.txt"
+  Delete "$INSTDIR\README.txt"
   Delete "$INSTDIR\stark.ico"
   Delete "$INSTDIR\set-appid.ps1"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir /r "$INSTDIR\models"
   RMDir /r "$INSTDIR\licenses"
   RMDir /r "$INSTDIR\runtime"
-  RMDir /r "$INSTDIR\updates"
+  RMDir /r "$INSTDIR\..\.StarkRune-updates"
   RMDir "$INSTDIR"
   Delete "$SMPROGRAMS\Stark Rune\Stark Rune.lnk"
   RMDir "$SMPROGRAMS\Stark Rune"
   Delete "$DESKTOP\Stark Rune.lnk"
   DeleteRegKey HKCU "Software\StarkRune"
-  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\StarkRune"
+  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.stark.rune"
   ; Data under %LOCALAPPDATA%\StarkRune\data is intentionally preserved.
 SectionEnd
 

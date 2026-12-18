@@ -363,6 +363,22 @@ fn prefs_path() -> Option<std::path::PathBuf> {
     Some(root.join(".deep_agents").join("desktop.json"))
 }
 
+/// The harness data root prefs live under (`.deep_agents/` sits inside it), or
+/// `None` on the web build / without `STARK_HARNESS_ROOT` or `LOCALAPPDATA`.
+pub fn data_root() -> Option<std::path::PathBuf> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        None
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        prefs_path()?
+            .parent()?
+            .parent()
+            .map(std::path::PathBuf::from)
+    }
+}
+
 /// Load preferences, falling back to defaults on a missing or malformed file.
 pub fn load() -> LivePrefs {
     #[cfg(target_arch = "wasm32")]

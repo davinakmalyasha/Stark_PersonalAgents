@@ -709,7 +709,7 @@ fn print_usage() {
     eprintln!("stark-rune --replay-sse <file> [--prompt <text>]  (replay recorded SSE into transcript rows)");
     eprintln!("stark-rune --api-get <path> [--api-port <n>]  (live GET against stark-server)");
     eprintln!("stark-rune --background  (start in the system tray with only the Stark Island)");
-    eprintln!("stark-rune --version  (app version + pinned Rune revision)");
+    eprintln!("stark-rune --version  (app version + release channel)");
 }
 
 fn main() {
@@ -727,6 +727,14 @@ fn main() {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn run_cli() {
+    // Before anything else: a `--apply-update` helper exits here before any
+    // runtime init (upstream `updater::apply::run_if_asked`), and the updater
+    // configuration is registered once for the process.
+    #[cfg(feature = "rune-real")]
+    {
+        crate::updater::init();
+        crate::updater::apply_run_if_asked();
+    }
     // Stable taskbar identity shared with the installed shortcuts. Without
     // this Windows groups the Rune window separately from its pinned icon.
     #[cfg(windows)]
@@ -735,8 +743,11 @@ fn run_cli() {
         windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(app_id.as_ptr());
     }
     let args: Vec<String> = std::env::args().collect();
-    if args.iter().any(|a| a == "--version") {
-        println!("stark-rune {APP_VERSION} (rune {RUNE_REV})");
+    if args.get(1).is_some_and(|a| a == "--version") {
+        #[cfg(feature = "rune-real")]
+        println!("{}", crate::updater::version_banner());
+        #[cfg(not(feature = "rune-real"))]
+        println!("stark-rune {APP_VERSION} (local)");
         return;
     }
     if let Some(pos) = args.iter().position(|a| a == "--api-get") {

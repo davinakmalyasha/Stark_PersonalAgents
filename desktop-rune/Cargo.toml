@@ -6,6 +6,7 @@ members = [
     "crates/stark-rune-app",
     "crates/stark-rune-web",
     "crates/stark-launcher",
+    "crates/stark-updater",
 ]
 # stark-rune-web links only for wasm32 (MinGW ld cannot link its cdylib on
 # Windows-GNU): host builds/tests skip it unless named with `-p`.

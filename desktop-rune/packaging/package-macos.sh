@@ -5,8 +5,7 @@
 #
 # Layout:
 #   Stark.app/Contents/MacOS/Stark                  launcher/supervisor
-#   Stark.app/Contents/Resources/current.json
-#   Stark.app/Contents/Resources/app/<version>/     UI + server
+#   Stark.app/Contents/Resources/stark-rune         UI + server (flat, like Windows)
 #   Stark.app/Contents/Resources/models/            optional voice models
 #
 # Signing: MACOS_SIGN_IDENTITY (Developer ID Application identity). Without
@@ -51,14 +50,13 @@ SERVER_BIN="${STARK_SERVER_BIN:-$ROOT/backend-rs/target/release/stark-server}"
 }
 
 rm -rf "$APP"
-mkdir -p "$MACOS" "$RESOURCES/app/$VERSION"
+mkdir -p "$MACOS" "$RESOURCES"
 
 cp "$LAUNCHER_BIN" "$MACOS/Stark"
-cp "$APP_BIN" "$RESOURCES/app/$VERSION/stark-rune"
-cp "$SERVER_BIN" "$RESOURCES/app/$VERSION/stark-server"
-chmod +x "$MACOS/Stark" "$RESOURCES/app/$VERSION/stark-rune" "$RESOURCES/app/$VERSION/stark-server"
-"$RESOURCES/app/$VERSION/stark-rune" --version > "$RESOURCES/app/$VERSION/VERSION.txt"
-printf '{\n  "version": "%s",\n  "previous": null\n}\n' "$VERSION" > "$RESOURCES/current.json"
+cp "$APP_BIN" "$RESOURCES/stark-rune"
+cp "$SERVER_BIN" "$RESOURCES/stark-server"
+chmod +x "$MACOS/Stark" "$RESOURCES/stark-rune" "$RESOURCES/stark-server"
+"$RESOURCES/stark-rune" --version > "$RESOURCES/VERSION.txt"
 
 if [ -n "${STARK_MODELS_DIR:-}" ] && [ -d "$STARK_MODELS_DIR" ]; then
   mkdir -p "$RESOURCES/models"
@@ -93,8 +91,8 @@ sign() {
     --entitlements "$DESKTOP/packaging/stark.entitlements" \
     --sign "$IDENTITY" "$1"
 }
-sign "$RESOURCES/app/$VERSION/stark-server"
-sign "$RESOURCES/app/$VERSION/stark-rune"
+sign "$RESOURCES/stark-server"
+sign "$RESOURCES/stark-rune"
 sign "$MACOS/Stark"
 sign "$APP"
 codesign --verify --deep --strict "$APP"

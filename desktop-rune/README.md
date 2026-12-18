@@ -133,14 +133,15 @@ over approximating a CSS property.
   the active key's 5-hour, weekly and monthly allowance from the official
   usage endpoint. Saved keys live in the harness secrets directory and take
   effect on the next run; the `.env` key remains a fallback.
-- **Updates** — `updater.rs` follows the master feed, like opencode-rune: the
-  first check waits 10 seconds after launch, then runs every 10 minutes, and
-  keeps checking while a build is ready. A verified payload waits under
-  `updates/<version>.staged` with `ready.json`; the titlebar's **Update** pill
-  is the only restart offer. Restart moves it into `app/<version>` and writes
-  `pending.json`; `stark-launcher` applies it after the UI exits and rolls back
-  on a failed launch. Nothing auto-quits. Every push to master publishes a new
-  signed version, so no tag or manual check is involved.
+- **Updates** — the shared `rune-update` updater, one-to-one with upstream
+  (`crates/stark-updater`): the first check waits 10 seconds after launch,
+  then runs every 10 minutes, and keeps checking while a build is ready. A
+  verified payload stages outside the install root; the titlebar's **Update**
+  pill is the only restart offer, and **Restart now** hands off to the
+  `--apply-update` supervisor, which swaps the whole root and rolls back on a
+  failed launch. Nothing auto-quits. Every push to master publishes a new
+  version to the canonical `schema: 1` feed, so no tag or manual check is
+  involved.
 - **Browser shell** — the wasm transport resolves the API origin from
   `__STARK_API_ORIGIN__` or the page origin, carries the pairing token on
   every request, and gates the app on a 401. The phone layout hides the rail,
@@ -152,8 +153,9 @@ over approximating a CSS property.
 - The public Rune installer is Windows x86_64 today. The versioned layout and
   feed carry a platform key so other targets can be added without changing the
   app protocol.
-- First-run SmartScreen trust needs Authenticode signing; minisign protects
-  update integrity even when no Authenticode certificate is configured.
+- First-run SmartScreen trust and in-app updates need Authenticode signing
+  (the upstream publisher policy); without a certificate the updater stays
+  off, exactly like an unsigned upstream build.
 - Web updates are server deployments; the browser build reports that instead
   of checking the desktop feed.
 - Updates are full payloads, not deltas. Models live in a shared `models/`
@@ -219,20 +221,19 @@ unparseable fence fall back to the ordinary code card, and several diagrams
 in one transcript are keyed under their own parent.
 
 Installed builds run through `StarkRune.exe` (the launcher). It owns the
-bundled `stark-server`, starts the UI from `app/<version>`, and applies a
-staged update only after the UI exits. `current.json` is the atomic switch;
-`ready.json` is a downloaded build waiting for the titlebar Restart; `pending.json` is
-the explicit restart handoff; `blocked.json` records a version that failed to
-start. A failed new build rolls back to the previous version automatically.
-`runtime/updater.log` records every check, download, verification, stage and
-failure, because the UI's stderr is discarded.
+bundled `stark-server` and starts the UI beside it in one flat install root.
+Self-update is upstream's `rune-update` supervisor: stage outside the root,
+quit-consent handoff, wholesale root swap, `install.json` receipt refresh,
+relaunch, and rollback when the new build fails to become ready. The launcher
+writes the supervisor's ready receipt once the UI is up (it is the supervised
+process; the UI is its child).
 
 The launcher is a Windows GUI-subsystem binary, so the shortcut does not open a
 terminal. The launcher, UI and bundled server embed `stark.ico`; the shortcuts
 use it and carry the `com.stark.rune` AppUserModelID, and the Rune UI sets the
-same ID plus its live window icon. Launcher or shortcut changes are delivered
-by the Setup; the automatic update payload replaces only the staged build and
-`app/<version>`.
+same ID plus its live window icon. The automatic update payload is the whole
+flat tree, so launcher and shortcut changes ride along with normal updates;
+the Setup is only for first install or repair.
 Every push to master publishes a signed build to the dedicated public feed
 repo (`davinakmalyasha/Stark_Rune_Releases`), and the installed app checks that
 feed 10 seconds after launch and every 10 minutes. The rolling `rune-master` release on the

@@ -537,20 +537,23 @@ tasks, not part of the Stark application stack.
 
 ## Packaging and deployment
 
-- `desktop-rune/packaging/` builds the portable, versioned Rune install and
-  the updater payload.
+- `desktop-rune/packaging/` builds the portable flat Rune install tree and
+  the `windows-x64-zst` updater payload.
 - The Code Mode worker is built with `bun run build` into a standalone
   `codemode-worker` binary (`backend-rs/codemode-worker/dist/`). The server
   discovers it next to itself, under `resources/`, or via
   `STARK_CODEMODE_WORKER_BIN`; dev checkouts fall back to Bun + source.
-- `stark-launcher` owns `current.json`, `pending.json`, `blocked.json`, server
-  lifecycle, and rollback. It is a Windows GUI-subsystem binary; the launcher,
-  UI and bundled server embed the Stark icon, and the UI plus shortcuts share
-  the `com.stark.rune` AppUserModelID for taskbar grouping.
+- `stark-launcher` owns server lifecycle only; install/rollback belong to
+  the shared `rune-update` supervisor behind `crates/stark-updater` (a
+  one-to-one mirror of upstream's `features/updater` adapter). It is a Windows
+  GUI-subsystem binary; the launcher, UI and bundled server embed the Stark
+  icon, and the UI plus shortcuts share the `com.stark.rune` AppUserModelID
+  for taskbar grouping.
 - `.github/workflows/rune-master.yml` runs on every push to master: it builds,
-  signs and publishes the desktop payload to `Stark_Rune_Releases`, updates the
+  optionally Authenticode-signs, and publishes the canonical `schema: 1`
+  feed manifest plus `.tar.zst` payload to `Stark_Rune_Releases`, updates the
   rolling `rune-master` installer release, and the installed app checks the
-  feed on launch and every five minutes. Versions use
+  feed ten seconds after launch and every ten minutes. Versions use
   `<next-patch>-master.<run>.<attempt>` so they increase with each build.
 - `.github/workflows/build-linux.yml` and `deploy-vps.yml` ship the API-only
   Linux server from the same commit on every master push; no web client build

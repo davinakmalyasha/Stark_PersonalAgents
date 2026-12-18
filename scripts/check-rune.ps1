@@ -44,7 +44,7 @@ function Invoke-Checked([string]$label, [string]$exe, [string[]]$arguments, [str
 
 Invoke-Step "rune fmt" @(
     "fmt", "-p", "stark-theme", "-p", "stark-kit", "-p", "stark-rune-app",
-    "-p", "stark-rune-web", "-p", "stark-launcher", "--", "--check"
+    "-p", "stark-rune-web", "-p", "stark-launcher", "-p", "stark-updater", "--", "--check"
 ) $desktop
 
 Invoke-Step "rune clippy (app)" @(
@@ -56,11 +56,17 @@ Invoke-Step "rune clippy (launcher)" @(
     "clippy", "-p", "stark-launcher", "--all-targets", "--", "-D", "warnings"
 ) $desktop
 
+Invoke-Step "rune clippy (updater)" @(
+    "clippy", "-p", "stark-updater", "--all-targets", "--", "-D", "warnings"
+) $desktop
+
 Invoke-Step "rune tests (app)" @(
     "test", "-p", "stark-rune-app", "--features", "rune-real"
 ) $desktop
 
 Invoke-Step "rune tests (launcher)" @("test", "-p", "stark-launcher") $desktop
+
+Invoke-Step "rune tests (updater)" @("test", "-p", "stark-updater") $desktop
 
 Invoke-Step "rune tests (kit/theme)" @("test", "-p", "stark-theme", "-p", "stark-kit") $desktop
 

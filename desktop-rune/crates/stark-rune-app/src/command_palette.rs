@@ -35,6 +35,7 @@ pub enum PaletteAction {
     RestoreCheckpoint,
     OpenTerminal,
     OpenBrowser,
+    CheckForUpdates,
     SwitchServer,
     SendChatToCloud,
     NextSession,

@@ -6,11 +6,11 @@
 #   dist/StarkRune-<version>-linux-x86_64.tar.gz     portable archive
 #   dist/StarkRune-<version>-linux-x86_64.tar.gz.sha256
 #
-# The tree keeps the Windows layout so the launcher, current.json and the
-# versioned app/ directory stay one implementation:
-#   stark-rune                 launcher/supervisor
-#   app/<version>/stark-rune   Rune UI
-#   app/<version>/stark-server backend (CPU Parakeet)
+# The tree keeps the Windows flat layout so the launcher and the shared
+# rune-update supervisor stay one implementation:
+#   StarkRune                  launcher/supervisor (product exe)
+#   stark-rune                 Rune UI
+#   stark-server               backend (CPU Parakeet)
 #   models/                    optional shared voice models
 #
 #   bash packaging/package-linux.sh [--stage-only]
@@ -25,7 +25,6 @@ VERSION="$(grep '^version' "$DESKTOP/Cargo.toml" | head -1 | cut -d'"' -f2)"
 ARCH="linux-x86_64"
 DIST="$DESKTOP/dist"
 STAGE="$DIST/StarkRune-$VERSION-$ARCH"
-APP="$STAGE/app/$VERSION"
 TARGET_DIR="${CARGO_TARGET_DIR:-$DESKTOP/target}"
 
 if [ "$(uname -s)" != "Linux" ]; then
@@ -59,16 +58,15 @@ SERVER_BIN="${STARK_SERVER_BIN:-$ROOT/backend-rs/target/release/stark-server}"
 }
 
 rm -rf "$STAGE"
-mkdir -p "$APP"
-cp "$LAUNCHER_BIN" "$STAGE/stark-rune"
-cp "$APP_BIN" "$APP/stark-rune"
-cp "$SERVER_BIN" "$APP/stark-server"
-chmod +x "$STAGE/stark-rune" "$APP/stark-rune" "$APP/stark-server"
+mkdir -p "$STAGE"
+cp "$LAUNCHER_BIN" "$STAGE/StarkRune"
+cp "$APP_BIN" "$STAGE/stark-rune"
+cp "$SERVER_BIN" "$STAGE/stark-server"
+chmod +x "$STAGE/StarkRune" "$STAGE/stark-rune" "$STAGE/stark-server"
 cp "$DESKTOP/assets/stark-icon.png" "$STAGE/stark.png"
 cp "$DESKTOP/packaging/stark.desktop" "$STAGE/stark.desktop"
 cp "$ROOT/scripts/install-voice-linux.sh" "$STAGE/install-voice.sh"
 chmod +x "$STAGE/install-voice.sh"
-printf '{\n  "version": "%s",\n  "previous": null\n}\n' "$VERSION" > "$STAGE/current.json"
 
 if [ -n "${STARK_MODELS_DIR:-}" ] && [ -d "$STARK_MODELS_DIR" ]; then
   mkdir -p "$STAGE/models"
@@ -82,13 +80,13 @@ for license in POCKET_TTS_LICENSE PARAKEET_LICENSE THIRD_PARTY_VOICE.md; do
   fi
 done
 
-"$APP/stark-rune" --version > "$APP/VERSION.txt"
+"$STAGE/StarkRune" --version > "$STAGE/VERSION.txt"
 cat > "$STAGE/README.txt" <<EOF
 Stark Rune $VERSION ($ARCH)
 
 Install or run from this directory:
   ./install.sh              per-user install under ~/.local
-  ./stark-rune              run in place
+  ./StarkRune               run in place
 
 Speech models are not bundled. Install Parakeet + Silero once:
   ./install-voice.sh
@@ -113,9 +111,9 @@ mkdir -p "$DEST" "$BIN" "$ICONS" "$APPS"
 rm -rf "$DEST"
 mkdir -p "$DEST"
 cp -R "$HERE"/. "$DEST"/
-ln -sfn "$DEST/stark-rune" "$BIN/stark-rune"
+ln -sfn "$DEST/StarkRune" "$BIN/stark-rune"
 install -m 644 "$DEST/stark.png" "$ICONS/stark.png"
-sed "s|@EXEC@|$DEST/stark-rune|g" "$DEST/stark.desktop" \
+sed "s|@EXEC@|$DEST/StarkRune|g" "$DEST/stark.desktop" \
   > "$APPS/stark.desktop"
 
 if command -v update-desktop-database >/dev/null 2>&1; then

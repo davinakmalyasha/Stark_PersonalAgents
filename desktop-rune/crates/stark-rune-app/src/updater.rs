@@ -1,280 +1,105 @@
-//! Signed, versioned self-update for the Rune desktop app.
+//! Host glue for the byte-identical upstream updater (`crates/stark-updater`, a
+//! mirror of `vendor/opencode/packages/desktop/features/updater` over the pinned
+//! `rune-update` crate).
 //!
-//! The app never replaces a running executable. It checks a small manifest,
-//! downloads the release zip, verifies its SHA-256 and minisign signature,
-//! extracts it into a versioned install tree, validates the staged binaries,
-//! then writes `ready.json`. The titlebar's Update pill offers Restart; it
-//! writes `pending.json` and `stark-launcher` applies it after the UI exits,
-//! rolling back if the new build fails to start. The staged build stays in
-//! `ready.json` until that restart, exactly like opencode-rune.
+//! This module replaces the old hand-rolled minisign/zip updater. It supplies the
+//! host wiring upstream gets from `apps/desktop` + the `updater` plugin: build
+//! identity/provenance, updates directory, quit consent through the shell's
+//! `AppHandle`, the file-backed `plugin.updater` KV port, auto-check /
+//! install-on-quit / release-notes preferences, the manual-check progress-toast
+//! state machine (`Watch`, mirroring upstream `updater_progress.rs`), the
+//! installed-notice dedupe machine, and the app-menu item states.
 //!
-//! The default feed is the master channel: every push to `master` publishes a
-//! signed build there, and installed builds check it ten seconds after launch
-//! and every ten minutes. Tests can point `STARK_UPDATE_URL` at a local fixture and
-//! `STARK_INSTALL_ROOT` at a temporary tree.
+//! DIVERGES FROM vendor/opencode (apps/desktop surfaces/updater.rs + plugins/updater):
+//! Stark has no Psychoscript plugin host, so the plugin's window/app halves are
+//! reimplemented natively here with the same store keys, defaults, phases, and
+//! strings (English, with "Stark" for "OpenCode"). The wasm build has no native
+//! updater, exactly like upstream's compiled-out native crate.
 
-use std::fs;
-#[cfg(not(target_arch = "wasm32"))]
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
-use std::sync::mpsc::Sender;
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 
-#[cfg(not(target_arch = "wasm32"))]
-use serde::Deserialize;
-#[cfg(not(target_arch = "wasm32"))]
-use sha2::{Digest, Sha256};
+use crate::shell::ShellState;
 
-use crate::settings::{UpdatePhase, UpdateState};
-
-/// Default feed. Every push to `master` publishes a signed build here, so
-/// `releases/latest` always names the newest master version. The dedicated
-/// repo keeps the lookup away from the retired Tauri installer feed.
-pub const DEFAULT_MANIFEST_URL: &str =
-    "https://github.com/davinakmalyasha/Stark_Rune_Releases/releases/latest/download/latest-rune.json";
-
-/// The first check waits ten seconds after launch, so it never competes with
-/// the first frame (`feed::INITIAL_DELAY` in opencode-rune).
-pub const AUTO_CHECK_INITIAL_SECONDS: f64 = 10.0;
-
-/// Then every ten minutes, matching opencode-rune's updater schedule. The
-/// feed changes only when a master build finishes; ten minutes is frequent
-/// enough to follow `master` and well inside GitHub's request limits.
-pub const AUTO_CHECK_SECONDS: f64 = 10.0 * 60.0;
-
-#[cfg(not(target_arch = "wasm32"))]
-const MAX_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
-
-#[derive(Debug, Clone)]
-pub enum UpdateEvent {
-    Downloading {
-        version: String,
-        downloaded: u64,
-        total: Option<u64>,
-    },
-    UpToDate,
-    Available {
-        version: String,
-    },
-    Ready {
-        version: String,
-    },
-    Error(String),
-    /// An automatic check's network/feed failure: no toast, just return to idle.
-    Quiet,
+/// Host-agnostic snapshot of the updater's state (mirrors
+/// `stark_updater::StateView`; kept local so the wasm build, where the native
+/// adapter is compiled out, shares the same settings surface).
+#[derive(Clone, Debug, PartialEq)]
+pub struct StateSnapshot {
+    pub phase: &'static str,
+    pub version: Option<String>,
+    pub progress: Option<f64>,
+    pub error: Option<String>,
+    pub stage: Option<String>,
+    pub downloaded: u64,
+    pub total: u64,
+    pub staging_version: Option<String>,
+    pub supports_install_on_quit: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-#[derive(Debug, Clone, Deserialize)]
-pub struct Manifest {
-    #[serde(default)]
-    pub schema: u32,
-    pub version: String,
-    #[serde(default)]
-    pub min_version: Option<String>,
-    pub platforms: std::collections::HashMap<String, Platform>,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Debug, Clone, Deserialize)]
-pub struct Platform {
-    pub url: String,
-    pub sha256: String,
-    #[serde(default)]
-    pub size: Option<u64>,
-    #[serde(default)]
-    pub signature: String,
-}
-
-/// Manifest platform key for this build.
-pub fn platform_key() -> &'static str {
-    "windows-x86_64"
-}
-
-pub fn current_version() -> &'static str {
-    env!("CARGO_PKG_VERSION")
-}
-
-/// The version a previous run downloaded, verified, and staged. `Restart`
-/// turns this into `pending.json`; the titlebar pill offers it across launches,
-/// exactly like opencode-rune's staged release.
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct Ready {
-    pub version: String,
-    #[serde(default)]
-    pub staged_at: u64,
-}
-
-/// Where a verified build waits until Restart. Keeping it under `updates/`
-/// means the installed launcher's version cleanup can never remove it before
-/// the restart; it moves to `app/<version>` only when the restart handoff is
-/// written.
-#[cfg(not(target_arch = "wasm32"))]
-fn staged_dir(root: &Path, version: &str) -> PathBuf {
-    root.join("updates").join(format!("{version}.staged"))
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn app_dir(root: &Path, version: &str) -> PathBuf {
-    root.join("app").join(version)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn ready_dir(root: &Path, version: &str) -> Option<PathBuf> {
-    let staged = staged_dir(root, version);
-    if validate_ready_dir(&staged, version).is_ok() {
-        return Some(staged);
-    }
-    let app = app_dir(root, version);
-    if validate_ready_dir(&app, version).is_ok() {
-        return Some(app);
-    }
-    None
-}
-
-/// The staged build recorded by `ready.json`, if it is still newer than the
-/// running app and its binaries are present.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn ready_update() -> Option<String> {
-    ready_update_at(&install_root()?)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn ready_update_at(root: &Path) -> Option<String> {
-    let text = fs::read_to_string(root.join("ready.json")).ok()?;
-    let ready: Ready = match serde_json::from_str(&text) {
-        Ok(ready) => ready,
-        Err(_) => {
-            let _ = fs::remove_file(root.join("ready.json"));
-            return None;
-        }
-    };
-    let version = ready.version.trim().to_string();
-    if version.is_empty()
-        || !version_is_newer(&version, current_version())
-        || blocked_version(root).as_deref() == Some(version.as_str())
-    {
-        let _ = fs::remove_file(root.join("ready.json"));
-        let _ = fs::remove_dir_all(staged_dir(root, &version));
-        return None;
-    }
-    if ready_dir(root, &version).is_none() {
-        let _ = fs::remove_file(root.join("ready.json"));
-        return None;
-    }
-    Some(version)
-}
-
-#[cfg(target_arch = "wasm32")]
-pub fn ready_update() -> Option<String> {
-    None
-}
-
-/// Record `version` as staged. It is not applied until [`request_restart`].
-#[cfg(not(target_arch = "wasm32"))]
-fn write_ready(root: &Path, version: &str) -> Result<(), String> {
-    let path = root.join("ready.json");
-    let temp = root.join("ready.json.tmp");
-    let value = Ready {
-        version: version.to_string(),
-        staged_at: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0),
-    };
-    fs::write(&temp, serde_json::to_vec_pretty(&value).unwrap_or_default())
-        .map_err(|error| format!("cannot write ready update: {error}"))?;
-    fs::rename(&temp, &path).map_err(|error| format!("cannot save ready update: {error}"))
-}
-
-/// Turn a staged build into the launcher's pending handoff. The UI calls this
-/// only when the person presses Restart (or the titlebar pill), never on a
-/// background timer.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn request_restart(version: &str) -> Result<(), String> {
-    let root = install_root().ok_or_else(|| {
-        "This copy is not a versioned install; download the installer to update.".to_string()
-    })?;
-    request_restart_at(&root, version)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn request_restart_at(root: &Path, version: &str) -> Result<(), String> {
-    let version = sanitize_version(version)?;
-    let source = ready_dir(root, &version)
-        .ok_or_else(|| format!("Staged Stark {version} is not available."))?;
-    let target = app_dir(root, &version);
-    if source != target {
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
-        }
-        let _ = fs::remove_dir_all(&target);
-        move_staging(&source, &target)?;
-        log_line(
-            root,
-            &format!("{version} moved from updates into app for the restart"),
-        );
-    }
-    write_pending(root, &version, "restart")?;
-    log_line(
-        root,
-        &format!("restart requested for {version}; pending.json written"),
-    );
-    Ok(())
-}
-
-#[cfg(target_arch = "wasm32")]
-pub fn request_restart(_version: &str) -> Result<(), String> {
-    Err("Web build — updates arrive when the server deploys.".to_string())
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn validate_ready_dir(dir: &Path, version: &str) -> Result<(), String> {
-    let app = dir.join("stark-rune.exe");
-    let server = dir.join("stark-server.exe");
-    if !app.is_file() {
-        return Err(format!("Staged Stark {version} is missing stark-rune.exe."));
-    }
-    if !server.is_file() {
-        return Err(format!(
-            "Staged Stark {version} is missing stark-server.exe."
-        ));
-    }
-    if let Ok(stamp) = fs::read_to_string(dir.join("VERSION.txt")) {
-        if !stamp.contains(version) {
-            return Err(format!(
-                "Staged Stark {version} has a mismatched VERSION.txt."
-            ));
+impl From<&stark_updater::StateView> for StateSnapshot {
+    fn from(view: &stark_updater::StateView) -> Self {
+        Self {
+            phase: view.phase,
+            version: view.version.clone(),
+            progress: view.progress,
+            error: view.error.clone(),
+            stage: view.stage.map(|step| step.as_str().to_owned()),
+            downloaded: view.bytes_downloaded.unwrap_or(0),
+            total: view.total_bytes.unwrap_or(0),
+            staging_version: view.staging_version.clone(),
+            supports_install_on_quit: view.supports_install_on_quit,
         }
     }
-    Ok(())
 }
 
-/// Append one diagnostic line to `runtime/updater.log`. The launcher starts
-/// the UI with stderr discarded, so this is the only durable record of an
-/// automatic check, download, verification, or failure.
-#[cfg(not(target_arch = "wasm32"))]
-fn log_line(root: &Path, line: &str) {
-    use std::io::Write as _;
-    let dir = root.join("runtime");
-    let _ = fs::create_dir_all(&dir);
-    let stamp = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%.3f%:z");
-    if let Ok(mut file) = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("updater.log"))
-    {
-        let _ = writeln!(file, "[{stamp}] {line}");
+// ---------------------------------------------------------------------------
+// Build identity (upstream `surfaces/updater.rs` build_channel/build_version)
+// ---------------------------------------------------------------------------
+
+pub fn build_channel() -> &'static str {
+    match option_env!("STARK_RUNE_BUILD_CHANNEL") {
+        Some(ch) if !ch.is_empty() => ch,
+        _ => "local",
     }
 }
 
-#[cfg(target_arch = "wasm32")]
-#[allow(dead_code)]
-fn log_line(_root: &Path, _line: &str) {}
+pub fn build_version() -> &'static str {
+    match option_env!("STARK_RUNE_VERSION") {
+        Some(v) if !v.is_empty() => v,
+        _ => env!("CARGO_PKG_VERSION"),
+    }
+}
 
-/// The installed tree root. `stark-launcher` sets this; a manual run from a
-/// versioned install also recognises the `current.json` beside the exe.
+pub fn build_commit() -> Option<&'static str> {
+    option_env!("STARK_RUNE_COMMIT").filter(|c| !c.is_empty())
+}
+
+/// The `--version` banner staged-bundle verification expects:
+/// `stark-rune <version> (<channel>)` (upstream prints `opencode-rune ...`).
+pub fn version_banner() -> String {
+    format!("stark-rune {} ({})", build_version(), build_channel())
+}
+
+#[cfg(windows)]
+fn product() -> stark_updater::windows::Product {
+    stark_updater::windows::Product::from_build(
+        None,
+        None,
+        Some(build_channel()),
+        None,
+        build_version(),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Paths
+// ---------------------------------------------------------------------------
+
+/// The installed tree root: `STARK_INSTALL_ROOT` (set by the launcher) or the
+/// executable's directory when it carries the rune-update `install.json` receipt.
 pub fn install_root() -> Option<PathBuf> {
     if let Ok(raw) = std::env::var("STARK_INSTALL_ROOT") {
         let path = PathBuf::from(raw.trim());
@@ -283,721 +108,973 @@ pub fn install_root() -> Option<PathBuf> {
         }
     }
     let exe = std::env::current_exe().ok()?;
-    let dir = exe.parent()?;
-    dir.join("current.json")
-        .is_file()
-        .then(|| dir.to_path_buf())
+    let dir = exe.parent()?.to_path_buf();
+    dir.join("install.json").is_file().then_some(dir)
 }
 
-pub fn manifest_url() -> String {
-    std::env::var("STARK_UPDATE_URL")
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| DEFAULT_MANIFEST_URL.to_string())
+fn data_dir() -> Option<PathBuf> {
+    crate::prefs::data_root()
 }
 
-/// Embedded at release time. Development builds may set `STARK_UPDATE_PUBKEY`
-/// or drop `update.pub` beside the installed launcher.
-pub fn public_key(install_root: Option<&Path>) -> Option<String> {
-    let clean = |text: &str| {
-        text.lines()
-            .map(str::trim)
-            .find(|line| {
-                !line.is_empty()
-                    && !line.starts_with("untrusted comment:")
-                    && !line.starts_with("trusted comment:")
-            })
-            .map(ToString::to_string)
-    };
-    if let Ok(value) = std::env::var("STARK_UPDATE_PUBKEY") {
-        if let Some(key) = clean(&value) {
-            return Some(key);
+/// Updates live outside the install root (the supervisor refuses a staging dir
+/// inside it): the `.StarkRune-updates` sibling upstream's default uses.
+fn updates_dir() -> Option<PathBuf> {
+    if let Some(root) = install_root() {
+        if let Some(parent) = root.parent() {
+            return Some(parent.join(".StarkRune-updates"));
         }
     }
-    if let Some(key) = option_env!("STARK_UPDATE_PUBKEY") {
-        if let Some(key) = clean(key) {
-            return Some(key);
-        }
-    }
-    let root = install_root?;
-    let path = root.join("update.pub");
-    fs::read_to_string(path).ok().and_then(|text| clean(&text))
+    data_dir().map(|dir| dir.join("updates"))
 }
 
-/// Start a check on a worker thread. Automatic checks stay silent on network
-/// and feed errors; `manual` surfaces them.
-#[cfg(target_arch = "wasm32")]
-pub fn spawn_check(_manual: bool, tx: Sender<UpdateEvent>) {
-    let _ = tx.send(UpdateEvent::Error(
-        "Web build — updates are applied when the server deploys.".to_string(),
-    ));
+fn rooted() -> bool {
+    std::env::var("RUNE_DIRS_ROOT").is_ok_and(|value| !value.trim().is_empty())
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub fn spawn_check(manual: bool, tx: Sender<UpdateEvent>) {
-    std::thread::spawn(move || run_check(manual, &tx));
+fn harness_writes() -> bool {
+    std::env::args().any(|arg| arg == "--harness-writes")
+        || std::env::var("STARK_HARNESS_WRITES").is_ok_and(|v| v == "1")
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn run_check(manual: bool, tx: &Sender<UpdateEvent>) {
-    let root = install_root();
-    if let Some(root) = &root {
-        log_line(
-            root,
-            &format!(
-                "check started (manual={manual}) version={} url={}",
-                current_version(),
-                manifest_url()
-            ),
-        );
-    }
-    if let Err(error) = check_inner(manual, tx) {
-        if let Some(root) = &root {
-            log_line(root, &format!("check failed: {error}"));
-        }
-        let _ = tx.send(UpdateEvent::Error(error));
-    }
+// ---------------------------------------------------------------------------
+// Quit consent (upstream `request_update_quit`)
+// ---------------------------------------------------------------------------
+
+static APP_HANDLE: OnceLock<Mutex<Option<rune::AppHandle<ShellState>>>> = OnceLock::new();
+
+pub fn set_app_handle(handle: rune::AppHandle<ShellState>) {
+    let _ = APP_HANDLE.set(Mutex::new(Some(handle)));
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn check_inner(manual: bool, tx: &Sender<UpdateEvent>) -> Result<(), String> {
-    let url = manifest_url();
-    let body = match fetch_manifest(&url) {
-        Ok(body) => body,
-        Err(error) => {
-            if let Some(root) = install_root() {
-                log_line(&root, &format!("manifest fetch failed: {error}"));
-            }
-            if !manual {
-                let _ = tx.send(UpdateEvent::Quiet);
-                return Ok(());
-            }
-            return Err(error);
-        }
-    };
-    let manifest: Manifest = match serde_json::from_slice(&body) {
-        Ok(manifest) => manifest,
-        Err(error) => {
-            if let Some(root) = install_root() {
-                log_line(&root, &format!("manifest is not valid JSON: {error}"));
-            }
-            if !manual {
-                let _ = tx.send(UpdateEvent::Quiet);
-                return Ok(());
-            }
-            return Err(format!("Update feed is not valid JSON: {error}"));
-        }
-    };
-    if manifest.schema != 0 && manifest.schema != 1 {
-        let error = format!(
-            "Update feed schema {} is newer than this app understands.",
-            manifest.schema
-        );
-        if let Some(root) = install_root() {
-            log_line(&root, &error);
-        }
-        if manual {
-            return Err(error);
-        }
-        let _ = tx.send(UpdateEvent::Quiet);
-        return Ok(());
-    }
-    if !version_is_newer(&manifest.version, current_version()) {
-        if let Some(root) = install_root() {
-            log_line(
-                &root,
-                &format!(
-                    "feed version {} is not newer than {}",
-                    manifest.version,
-                    current_version()
-                ),
-            );
-        }
-        // A ten-minute poll must stay invisible; only an explicit check
-        // reports "up to date".
-        let _ = tx.send(if manual {
-            UpdateEvent::UpToDate
-        } else {
-            UpdateEvent::Quiet
-        });
-        return Ok(());
-    }
-    if let Some(min) = &manifest.min_version {
-        if !min.trim().is_empty() && version_is_newer(min, current_version()) {
-            return Err(format!(
-                "This update needs Stark {min} or newer first. Install the bridge release, then retry."
-            ));
-        }
-    }
-    let Some(root) = install_root() else {
-        // A development run can inspect the feed but must not mutate the tree.
-        return Err(
-            "This copy is not a versioned install; download the installer to update.".to_string(),
-        );
-    };
-    log_line(
-        &root,
-        &format!(
-            "feed version {} is available (running {})",
-            manifest.version,
-            current_version()
-        ),
-    );
-    if let Some(blocked) = blocked_version(&root) {
-        if blocked == manifest.version {
-            let error = format!(
-                "Stark {} failed to start and was rolled back. Install the full installer or wait for a newer build.",
-                manifest.version
-            );
-            log_line(&root, &format!("blocked: {error}"));
-            if manual {
-                return Err(error);
-            }
-            let _ = tx.send(UpdateEvent::Quiet);
-            return Ok(());
-        }
-    }
-    let Some(platform) = manifest.platforms.get(platform_key()) else {
-        let error = format!("No {} build in the update feed.", platform_key());
-        log_line(&root, &error);
-        if manual {
-            return Err(error);
-        }
-        let _ = tx.send(UpdateEvent::Quiet);
-        return Ok(());
-    };
-    let version = sanitize_version(&manifest.version)?;
-    let updates = root.join("updates");
-    let target = app_dir(&root, &version);
-    let staged = staged_dir(&root, &version);
-    fs::create_dir_all(&updates)
-        .map_err(|error| format!("cannot create {}: {error}", updates.display()))?;
-    let part = updates.join(format!("{version}.zip.part"));
-    let complete = updates.join(format!("{version}.zip"));
-    let staging = updates.join(format!("{version}.staging"));
-
-    if staged.join("stark-rune.exe").is_file()
-        && staged.join("stark-server.exe").is_file()
-        && validate_staged(&staged, &version).is_ok()
+fn request_quit(on_decision: Box<dyn FnOnce(bool) + Send>) -> bool {
+    #[cfg(target_arch = "wasm32")]
     {
-        write_ready(&root, &version)?;
-        log_line(&root, &format!("{version} is already staged for restart"));
-        let _ = tx.send(UpdateEvent::Ready { version });
-        return Ok(());
-    }
-    if target.join("stark-rune.exe").is_file() && target.join("stark-server.exe").is_file() {
-        if validate_staged(&target, &version).is_ok() {
-            write_ready(&root, &version)?;
-            log_line(
-                &root,
-                &format!("{version} was already in app; ready.json refreshed"),
-            );
-            let _ = tx.send(UpdateEvent::Ready { version });
-            return Ok(());
-        }
-        let _ = fs::remove_dir_all(&target);
-    }
-    // A previous attempt may have extracted and validated the payload but
-    // lost the final directory rename to a transient Windows file lock
-    // (Defender or a just-executed image section). Reuse it rather than
-    // downloading the payload again.
-    if staging.join("stark-rune.exe").is_file() && staging.join("stark-server.exe").is_file() {
-        if validate_staged(&staging, &version).is_ok() {
-            install_staged(&root, &staging, &version)?;
-            let _ = fs::remove_file(&complete);
-            let _ = tx.send(UpdateEvent::Ready { version });
-            return Ok(());
-        }
-        let _ = fs::remove_dir_all(&staging);
-    }
-    if target.exists() {
-        let _ = fs::remove_dir_all(&target);
-    }
-
-    let _ = tx.send(UpdateEvent::Available {
-        version: version.clone(),
-    });
-    log_line(
-        &root,
-        &format!(
-            "downloading {version} ({} bytes, sha256 {})",
-            platform.size.unwrap_or(0),
-            platform.sha256
-        ),
-    );
-    let downloaded = download(platform, &part, &version, tx)?;
-    log_line(&root, &format!("downloaded {version} ({downloaded} bytes)"));
-    if let Some(expected) = platform.size {
-        if downloaded != expected {
-            let _ = fs::remove_file(&part);
-            return Err(format!(
-                "Download size mismatch: expected {expected} bytes, got {downloaded}."
-            ));
-        }
-    }
-    verify_sha256(&part, &platform.sha256)?;
-    log_line(&root, &format!("{version} sha256 verified"));
-    verify_signature(&part, &platform.signature, root.as_path())?;
-    log_line(&root, &format!("{version} signature verified"));
-    fs::rename(&part, &complete).map_err(|error| format!("cannot finalise download: {error}"))?;
-
-    let _ = fs::remove_dir_all(&staging);
-    extract_zip(&complete, &staging)?;
-    validate_staged(&staging, &version)?;
-    install_staged(&root, &staging, &version)?;
-    let _ = fs::remove_file(&complete);
-    let _ = tx.send(UpdateEvent::Ready { version });
-    Ok(())
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn install_staged(root: &Path, staging: &Path, version: &str) -> Result<(), String> {
-    let target = staged_dir(root, version);
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
-    }
-    let _ = fs::remove_dir_all(&target);
-    move_staging(staging, &target)?;
-    // One staged build is enough; a newer one replaces it and older ones are
-    // dead weight under updates/.
-    if let Ok(entries) = fs::read_dir(root.join("updates")) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.ends_with(".staged") && name != format!("{version}.staged") {
-                let _ = fs::remove_dir_all(entry.path());
-            }
-        }
-    }
-    write_ready(root, version)?;
-    log_line(root, &format!("{version} staged at {}", target.display()));
-    Ok(())
-}
-
-/// Windows can keep a handle on a just-executed image for a moment. Retry the
-/// directory rename with backoff so a Defender scan does not fail an update
-/// that is otherwise complete and verified.
-#[cfg(not(target_arch = "wasm32"))]
-fn move_staging(staging: &Path, target: &Path) -> Result<(), String> {
-    let mut last = String::new();
-    for attempt in 0..12 {
-        match fs::rename(staging, target) {
-            Ok(()) => return Ok(()),
-            Err(error) => {
-                last = error.to_string();
-                std::thread::sleep(std::time::Duration::from_millis(150 * (attempt + 1)));
-            }
-        }
-    }
-    Err(format!(
-        "cannot move staged update into {}: {last}",
-        target.display()
-    ))
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn fetch_manifest(url: &str) -> Result<Vec<u8>, String> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(std::time::Duration::from_secs(15))
-        .timeout_read(std::time::Duration::from_secs(30))
-        .timeout_write(std::time::Duration::from_secs(30))
-        .build();
-    let response = agent
-        .get(url)
-        .set("Accept", "application/json")
-        .call()
-        .map_err(|error| format!("Could not check for updates: {error}"))?;
-    let mut body = Vec::new();
-    response
-        .into_reader()
-        .take(1024 * 1024)
-        .read_to_end(&mut body)
-        .map_err(|error| format!("Could not read update feed: {error}"))?;
-    Ok(body)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn download(
-    platform: &Platform,
-    part: &Path,
-    version: &str,
-    tx: &Sender<UpdateEvent>,
-) -> Result<u64, String> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(std::time::Duration::from_secs(20))
-        .timeout_read(std::time::Duration::from_secs(60))
-        .build();
-    let response = agent
-        .get(&platform.url)
-        .set("Accept", "application/octet-stream")
-        .call()
-        .map_err(|error| format!("Update download failed: {error}"))?;
-    let total = platform.size.or_else(|| {
-        response
-            .header("Content-Length")
-            .and_then(|v| v.parse().ok())
-    });
-    let mut reader = response.into_reader().take(MAX_ARTIFACT_BYTES + 1);
-    let mut file = fs::File::create(part)
-        .map_err(|error| format!("cannot create {}: {error}", part.display()))?;
-    let mut downloaded = 0u64;
-    let mut last_report = 0u64;
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        let read = reader
-            .read(&mut buffer)
-            .map_err(|error| format!("Update download interrupted: {error}"))?;
-        if read == 0 {
-            break;
-        }
-        file.write_all(&buffer[..read])
-            .map_err(|error| format!("cannot write update: {error}"))?;
-        downloaded += read as u64;
-        if downloaded > MAX_ARTIFACT_BYTES {
-            drop(file);
-            let _ = fs::remove_file(part);
-            return Err("Update artifact is larger than the 512 MB safety cap.".to_string());
-        }
-        if downloaded - last_report >= 512 * 1024 {
-            last_report = downloaded;
-            let _ = tx.send(UpdateEvent::Downloading {
-                version: version.to_string(),
-                downloaded,
-                total,
-            });
-        }
-    }
-    file.flush()
-        .map_err(|error| format!("cannot flush update: {error}"))?;
-    let _ = tx.send(UpdateEvent::Downloading {
-        version: version.to_string(),
-        downloaded,
-        total,
-    });
-    Ok(downloaded)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn verify_sha256(path: &Path, expected: &str) -> Result<(), String> {
-    let expected = expected.trim().to_ascii_lowercase();
-    if expected.len() != 64 || !expected.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err("Update feed has an invalid SHA-256.".to_string());
-    }
-    let mut file =
-        fs::File::open(path).map_err(|error| format!("cannot read downloaded update: {error}"))?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        let read = file
-            .read(&mut buffer)
-            .map_err(|error| format!("cannot hash downloaded update: {error}"))?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    let actual = format!("{:x}", hasher.finalize());
-    if actual != expected {
-        return Err(format!(
-            "Update checksum mismatch (expected {expected}, got {actual})."
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn verify_signature(path: &Path, signature: &str, root: &Path) -> Result<(), String> {
-    let Some(public_key) = public_key(Some(root)) else {
-        return Err(
-            "This build has no update signing key. Install a signed release to receive updates."
-                .to_string(),
-        );
-    };
-    let public_key = minisign_verify::PublicKey::from_base64(public_key.trim())
-        .map_err(|_| "Update signing key is invalid.".to_string())?;
-    let signature = minisign_verify::Signature::decode(signature.trim())
-        .map_err(|_| "Update signature is invalid.".to_string())?;
-    let bytes = fs::read(path).map_err(|error| format!("cannot read update: {error}"))?;
-    public_key
-        .verify(&bytes, &signature, false)
-        .or_else(|_| public_key.verify(&bytes, &signature, true))
-        .map_err(|_| "Update signature did not verify.".to_string())
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn extract_zip(zip_path: &Path, target: &Path) -> Result<(), String> {
-    fs::create_dir_all(target).map_err(|error| format!("cannot create staging folder: {error}"))?;
-    let file =
-        fs::File::open(zip_path).map_err(|error| format!("cannot open update zip: {error}"))?;
-    let mut archive =
-        zip::ZipArchive::new(file).map_err(|error| format!("update zip is invalid: {error}"))?;
-    if archive.len() > 20_000 {
-        return Err("Update zip has too many entries.".to_string());
-    }
-    let mut unpacked = 0u64;
-    for index in 0..archive.len() {
-        let mut entry = archive
-            .by_index(index)
-            .map_err(|error| format!("update zip entry {index}: {error}"))?;
-        let name = entry
-            .name()
-            .map(|name| name.into_owned())
-            .unwrap_or_else(|_| format!("entry {index}"));
-        let Some(relative) = entry.enclosed_name() else {
-            return Err(format!("update zip has an unsafe path: {name}"));
-        };
-        let unix_mode = entry.unix_mode().unwrap_or(0);
-        if unix_mode & 0o170000 == 0o120000 {
-            return Err(format!("update zip contains a symlink: {name}"));
-        }
-        unpacked = unpacked.saturating_add(entry.size());
-        if unpacked > 1024 * 1024 * 1024 {
-            return Err("Update zip expands past the 1 GB safety cap.".to_string());
-        }
-        let destination = target.join(relative);
-        if entry.is_dir() {
-            fs::create_dir_all(&destination)
-                .map_err(|error| format!("cannot create {}: {error}", destination.display()))?;
-            continue;
-        }
-        if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
-        }
-        let mut out = fs::File::create(&destination)
-            .map_err(|error| format!("cannot write {}: {error}", destination.display()))?;
-        std::io::copy(&mut entry, &mut out)
-            .map_err(|error| format!("cannot extract {}: {error}", destination.display()))?;
-    }
-    Ok(())
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn validate_staged(staging: &Path, version: &str) -> Result<(), String> {
-    let app = staging.join("stark-rune.exe");
-    let server = staging.join("stark-server.exe");
-    if !app.is_file() {
-        return Err("Update zip is missing stark-rune.exe.".to_string());
-    }
-    if !server.is_file() {
-        return Err("Update zip is missing stark-server.exe.".to_string());
-    }
-    let output = std::process::Command::new(&app)
-        .arg("--version")
-        .output()
-        .map_err(|error| format!("staged app cannot run: {error}"))?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    if !output.status.success() || !text.contains(version) {
-        return Err(format!(
-            "Staged app reports '{}', expected version {version}.",
-            text.trim()
-        ));
-    }
-    // `stark-server` has no --version flag; running it would start a second
-    // server and block the updater. Check the staged file instead.
-    let server_size = fs::metadata(&server).map(|meta| meta.len()).unwrap_or(0);
-    if server_size < 1_000_000 {
-        return Err("Update zip has a truncated stark-server.exe.".to_string());
-    }
-    Ok(())
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn blocked_version(root: &Path) -> Option<String> {
-    let text = fs::read_to_string(root.join("blocked.json")).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    value
-        .get("version")
-        .and_then(|version| version.as_str())
-        .map(ToString::to_string)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn write_pending(root: &Path, version: &str, reason: &str) -> Result<(), String> {
-    let path = root.join("pending.json");
-    let temp = root.join("pending.json.tmp");
-    let value = serde_json::json!({
-        "version": version,
-        "reason": reason,
-        "created": std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0),
-    });
-    fs::write(&temp, serde_json::to_vec_pretty(&value).unwrap_or_default())
-        .map_err(|error| format!("cannot write pending update: {error}"))?;
-    fs::rename(&temp, &path).map_err(|error| format!("cannot save pending update: {error}"))
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn sanitize_version(version: &str) -> Result<String, String> {
-    let version = version.trim();
-    if version.is_empty()
-        || version.len() > 64
-        || !version
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '+' || c == '_')
-        || version.starts_with('.')
-        || version.contains("..")
-    {
-        return Err("Update feed has an invalid version string.".to_string());
-    }
-    Ok(version.to_string())
-}
-
-/// Semver-ish ordering: numeric release segments, then a pre-release suffix.
-/// Pre-release identifiers compare numerically when both are numbers, so
-/// `master.10` is newer than `master.9` (the master feed publishes many builds).
-pub fn version_is_newer(candidate: &str, current: &str) -> bool {
-    fn parse(value: &str) -> (Vec<u64>, Option<String>) {
-        let value = value.trim().trim_start_matches('v');
-        let (release, pre) = value
-            .split_once('-')
-            .map_or((value, None), |(r, p)| (r, Some(p.to_string())));
-        let nums = release
-            .split('.')
-            .map(|part| {
-                part.chars()
-                    .take_while(|c| c.is_ascii_digit())
-                    .collect::<String>()
-                    .parse()
-                    .unwrap_or(0)
-            })
-            .collect();
-        (nums, pre)
-    }
-    // Semver pre-release precedence: numeric identifiers compare numerically
-    // and rank below alphanumeric ones; alphanumeric identifiers compare
-    // lexically. A longer identifier list wins when the common prefix matches.
-    fn prerelease_is_newer(candidate: &str, current: &str) -> bool {
-        let left: Vec<&str> = candidate.split('.').collect();
-        let right: Vec<&str> = current.split('.').collect();
-        for index in 0..left.len().max(right.len()) {
-            match (left.get(index), right.get(index)) {
-                (None, None) => return false,
-                (None, Some(_)) => return false,
-                (Some(_), None) => return true,
-                (Some(a), Some(b)) => match (a.parse::<u64>(), b.parse::<u64>()) {
-                    (Ok(a), Ok(b)) => {
-                        if a != b {
-                            return a > b;
-                        }
-                    }
-                    (Ok(_), Err(_)) => return false,
-                    (Err(_), Ok(_)) => return true,
-                    (Err(_), Err(_)) => {
-                        if a != b {
-                            return a > b;
-                        }
-                    }
-                },
-            }
-        }
+        let _ = on_decision;
         false
     }
-    let (a, pa) = parse(candidate);
-    let (b, pb) = parse(current);
-    let len = a.len().max(b.len());
-    for index in 0..len {
-        let left = a.get(index).copied().unwrap_or(0);
-        let right = b.get(index).copied().unwrap_or(0);
-        if left != right {
-            return left > right;
-        }
-    }
-    match (pa, pb) {
-        (None, None) => false,
-        (None, Some(_)) => true,
-        (Some(_), None) => false,
-        (Some(a), Some(b)) => prerelease_is_newer(&a, &b),
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let handle = APP_HANDLE
+            .get()
+            .and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).clone());
+        let Some(handle) = handle else {
+            return false;
+        };
+        handle.request_quit_then(rune::QuitReason::Update, on_decision);
+        true
     }
 }
 
-/// Map the worker's latest event into the shared settings state.
-pub fn apply_event(state: &mut UpdateState, event: UpdateEvent) -> bool {
-    state.shown_at = Some(crate::clock::now_millis());
-    match event {
-        UpdateEvent::Downloading {
-            version,
-            downloaded,
-            total,
-        } => {
-            let progress = total
-                .filter(|total| *total > 0)
-                .map(|total| (downloaded.min(total) as f64 / total as f64).clamp(0.0, 1.0));
-            let percent = progress.map(|progress| (progress * 100.0).round() as u32);
-            state.phase = UpdatePhase::Downloading;
-            state.version = version.clone();
-            state.downloaded = downloaded;
-            state.total = total;
-            state.progress = progress;
-            state.restart_required = !state.ready_version.is_empty();
-            state.message = match percent {
-                Some(percent) => format!("Downloading Stark {version}… {percent}%"),
-                None => format!(
-                    "Downloading Stark {version}… {:.1} MB",
-                    downloaded as f64 / (1024.0 * 1024.0)
-                ),
+// ---------------------------------------------------------------------------
+// File-backed `plugin.updater` KV port (upstream registers these callbacks from
+// its storage layer; Stark persists one JSON document beside the prefs)
+// ---------------------------------------------------------------------------
+
+static KV: OnceLock<Mutex<serde_json::Map<String, serde_json::Value>>> = OnceLock::new();
+
+fn kv_map() -> &'static Mutex<serde_json::Map<String, serde_json::Value>> {
+    KV.get_or_init(|| {
+        let loaded = kv_path()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .and_then(|value| value.as_object().cloned())
+            .unwrap_or_default();
+        Mutex::new(loaded)
+    })
+}
+
+fn kv_path() -> Option<PathBuf> {
+    data_dir().map(|dir| dir.join(".deep_agents").join("updater-kv.json"))
+}
+
+fn kv_save(map: &serde_json::Map<String, serde_json::Value>) {
+    let Some(path) = kv_path() else { return };
+    let Some(parent) = path.parent() else { return };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let Ok(text) = serde_json::to_vec_pretty(&serde_json::Value::Object(map.clone())) else {
+        return;
+    };
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, text).is_ok() {
+        let _ = std::fs::rename(tmp, path);
+    }
+}
+
+fn kv_ready() -> bool {
+    true
+}
+
+fn kv_read(namespace: &str, key: &str) -> Option<serde_json::Value> {
+    kv_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(namespace)
+        .and_then(|ns| ns.as_object())
+        .and_then(|ns| ns.get(key))
+        .cloned()
+}
+
+fn kv_write(namespace: &str, key: &str, value: &serde_json::Value) {
+    let mut map = kv_map().lock().unwrap_or_else(|e| e.into_inner());
+    let ns = map
+        .entry(namespace.to_owned())
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    if let Some(ns) = ns.as_object_mut() {
+        ns.insert(key.to_owned(), value.clone());
+    }
+    kv_save(&map);
+}
+
+fn kv_delete(namespace: &str, key: &str) {
+    let mut map = kv_map().lock().unwrap_or_else(|e| e.into_inner());
+    let mut changed = false;
+    if let Some(ns) = map.get_mut(namespace).and_then(|v| v.as_object_mut()) {
+        changed = ns.remove(key).is_some();
+    }
+    if changed {
+        kv_save(&map);
+    }
+}
+
+fn configure_storage() {
+    use opencode_platform::storage::StoragePort;
+    opencode_platform::storage::configure(StoragePort {
+        is_ready: kv_ready,
+        attended: kv_ready,
+        read_json: kv_read,
+        write_json: kv_write,
+        delete: kv_delete,
+        ..StoragePort::noop()
+    });
+}
+
+pub fn store_read(key: &str) -> Option<serde_json::Value> {
+    opencode_platform::storage::read_json("plugin.updater", key).filter(|v| !v.is_null())
+}
+
+pub fn store_write(key: &str, value: serde_json::Value) {
+    opencode_platform::storage::write_json("plugin.updater", key, &value);
+}
+
+// ---------------------------------------------------------------------------
+// Preferences (upstream `plugin.updater` stores; see surfaces/updater.rs sync_*)
+// ---------------------------------------------------------------------------
+
+fn bool_pref(value: Option<&serde_json::Value>, fallback: bool) -> bool {
+    match value {
+        Some(serde_json::Value::Bool(on)) => *on,
+        Some(serde_json::Value::Object(obj)) => obj
+            .get("enabled")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(fallback),
+        _ => fallback,
+    }
+}
+
+pub fn auto_check_enabled() -> bool {
+    bool_pref(store_read("autoCheck").as_ref(), true)
+}
+
+pub fn install_on_quit_enabled() -> bool {
+    bool_pref(store_read("installOnQuit").as_ref(), false)
+}
+
+pub fn release_notes_enabled() -> bool {
+    bool_pref(store_read("releaseNotes").as_ref(), true)
+}
+
+pub fn set_auto_check_pref(on: bool) {
+    store_write("autoCheck", serde_json::json!({ "enabled": on }));
+    #[cfg(not(target_arch = "wasm32"))]
+    stark_updater::set_auto_check(on);
+}
+
+pub fn set_install_on_quit_pref(on: bool) {
+    store_write("installOnQuit", serde_json::json!({ "enabled": on }));
+    #[cfg(not(target_arch = "wasm32"))]
+    stark_updater::set_install_on_quit(on);
+}
+
+pub fn set_release_notes_pref(on: bool) {
+    store_write("releaseNotes", serde_json::json!({ "enabled": on }));
+}
+
+/// The version whose What's New was last shown or skipped (`seen` store).
+pub fn seen_version() -> Option<String> {
+    store_read("seen").and_then(|v| {
+        v.get("version")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    })
+}
+
+pub fn mark_seen(version: &str) {
+    store_write("seen", serde_json::json!({ "version": version }));
+}
+
+/// Whether this build's What's New is still owed (upstream `needs_whats_new`).
+pub fn needs_whats_new() -> bool {
+    let version = build_version().trim();
+    !version.is_empty() && seen_version().as_deref().map(str::trim) != Some(version)
+}
+
+fn sync_prefs() {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        stark_updater::set_auto_check(auto_check_enabled());
+        stark_updater::set_install_on_quit(install_on_quit_enabled());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Init / apply (upstream `surfaces/updater.rs` init + apply::run_if_asked)
+// ---------------------------------------------------------------------------
+
+/// Registers the KV port and the updater configuration. Call once at startup,
+/// before the runtime starts workers (upstream `updater::init`).
+pub fn init() {
+    configure_storage();
+    stark_updater::configure(stark_updater::UpdaterConfig {
+        build: stark_updater::BuildInfo {
+            channel: build_channel(),
+            version: build_version(),
+            commit: build_commit(),
+            product_name: "Stark Rune",
+        },
+        updates_dir,
+        plain_error: stark_updater::default_plain_error,
+        rooted,
+        harness_writes,
+        request_quit,
+        #[cfg(windows)]
+        product,
+    });
+}
+
+/// Out-of-process `--apply-update` dispatch. Call first thing in `main`, before
+/// any runtime/storage init; exits the process when asked.
+pub fn apply_run_if_asked() {
+    #[cfg(windows)]
+    stark_updater::apply::run_if_asked_with(data_dir, product);
+    #[cfg(target_os = "macos")]
+    stark_updater::apply::run_if_asked_with(data_dir);
+    #[cfg(target_os = "linux")]
+    stark_updater::apply::run_if_asked_with(data_dir);
+}
+
+// ---------------------------------------------------------------------------
+// Per-window host (upstream `UpdaterHost for App`)
+// ---------------------------------------------------------------------------
+
+#[cfg(not(target_arch = "wasm32"))]
+impl stark_updater::UpdaterHost for ShellState {
+    fn updater(&self) -> &stark_updater::Updater {
+        &self.updater
+    }
+
+    fn updater_mut(&mut self) -> &mut stark_updater::Updater {
+        &mut self.updater
+    }
+
+    fn app_focused(&self) -> bool {
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Manual-check progress toast (`Watch`, mirroring upstream updater_progress.rs)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
+pub enum Watch {
+    #[default]
+    Idle,
+    Showing {
+        ticket: u64,
+        toast: u64,
+    },
+    Background {
+        ticket: u64,
+    },
+}
+
+#[derive(Debug)]
+enum WatchEvent {
+    Requested,
+    Started { ticket: Option<u64>, toast: u64 },
+    Shown(u64),
+    Changed,
+    Closed(u64),
+    PillPressed,
+    Settled(Option<StateSnapshot>),
+    Closing,
+}
+
+#[derive(Debug)]
+enum WatchEffect {
+    None,
+    Check,
+    Show,
+    Update(u64),
+    Raise(u64),
+    Report {
+        toast: Option<u64>,
+        view: Option<StateSnapshot>,
+    },
+    Forget(u64),
+}
+
+fn step_watch(state: &mut Watch, event: WatchEvent) -> WatchEffect {
+    match (*state, event) {
+        (Watch::Idle, WatchEvent::Requested) => WatchEffect::Check,
+        (
+            Watch::Idle,
+            WatchEvent::Started {
+                ticket: Some(ticket),
+                toast,
+            },
+        )
+        | (Watch::Background { ticket }, WatchEvent::Shown(toast)) => {
+            *state = Watch::Showing { ticket, toast };
+            WatchEffect::None
+        }
+        (Watch::Showing { toast, .. }, WatchEvent::Requested) => WatchEffect::Raise(toast),
+        (Watch::Showing { toast, .. }, WatchEvent::Changed) => WatchEffect::Update(toast),
+        (Watch::Showing { ticket, toast }, WatchEvent::Closed(id)) if id == toast => {
+            *state = Watch::Background { ticket };
+            WatchEffect::None
+        }
+        (Watch::Background { .. }, WatchEvent::Requested | WatchEvent::PillPressed) => {
+            WatchEffect::Show
+        }
+        (Watch::Showing { toast, .. }, WatchEvent::Settled(view)) => {
+            *state = Watch::Idle;
+            WatchEffect::Report {
+                toast: Some(toast),
+                view,
+            }
+        }
+        (Watch::Idle | Watch::Background { .. }, WatchEvent::Settled(view)) => {
+            *state = Watch::Idle;
+            WatchEffect::Report { toast: None, view }
+        }
+        (Watch::Showing { ticket, .. } | Watch::Background { ticket }, WatchEvent::Closing) => {
+            *state = Watch::Idle;
+            WatchEffect::Forget(ticket)
+        }
+        _ => WatchEffect::None,
+    }
+}
+
+thread_local! {
+    /// Check answers land here from `check_with` callbacks (same UI thread).
+    static SETTLED: RefCell<Option<Option<StateSnapshot>>> =
+        const { RefCell::new(None) };
+    /// Install answers land here from `install_with` callbacks.
+    static INSTALL_RESULT: RefCell<Option<Option<String>>> = const { RefCell::new(None) };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn dispatch(s: &mut ShellState, event: WatchEvent, tx: Option<&mut rune::Tx>) {
+    let mut state = s.update_watch;
+    let effect = step_watch(&mut state, event);
+    s.update_watch = state;
+    match effect {
+        WatchEffect::None => {}
+        WatchEffect::Check => {
+            let ticket = stark_updater::check_with(s, |view| {
+                let snapshot = view.as_ref().map(StateSnapshot::from);
+                SETTLED.with(|slot| *slot.borrow_mut() = Some(snapshot));
+            });
+            if ticket.is_some() {
+                let toast = show_progress_toast(s);
+                dispatch(s, WatchEvent::Started { ticket, toast }, tx);
+            }
+        }
+        WatchEffect::Show => {
+            let toast = show_progress_toast(s);
+            dispatch(s, WatchEvent::Shown(toast), tx);
+        }
+        WatchEffect::Update(toast) => {
+            if !update_toast_entry(s, toast, progress_entry(s)) {
+                dispatch(s, WatchEvent::Closed(toast), tx);
+            }
+        }
+        WatchEffect::Raise(toast) => {
+            if !opencode_ui::toast::raise_id(s, toast) {
+                dispatch(s, WatchEvent::Closed(toast), None);
+                dispatch(s, WatchEvent::Requested, tx);
+            }
+        }
+        WatchEffect::Report { toast, view } => {
+            report_result(s, toast, view);
+            if let Some(tx) = tx {
+                tx.animated();
+            }
+        }
+        WatchEffect::Forget(ticket) => stark_updater::forget_check(s, ticket),
+    }
+}
+
+/// Ask for an update check because someone asked (Settings, the palette, the
+/// pill). The progress toast shows how it goes; asking again raises it.
+#[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+pub fn check_with_dialog(s: &mut ShellState, _tx: &mut rune::Tx) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if stark_updater::is_suppressed() {
+            return;
+        }
+        s.settings.update.manual = true;
+        dispatch(s, WatchEvent::Requested, None);
+    }
+}
+
+/// The titlebar progress pill was pressed: the check's toast shows again.
+#[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+pub fn pill_pressed(s: &mut ShellState, tx: &mut rune::Tx) {
+    tx.animated();
+    #[cfg(not(target_arch = "wasm32"))]
+    dispatch(s, WatchEvent::PillPressed, Some(tx));
+}
+
+/// Toast `id` left the stack (its ×, Escape, or its time).
+#[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+pub fn toast_closed(s: &mut ShellState, id: u64) {
+    #[cfg(not(target_arch = "wasm32"))]
+    dispatch(s, WatchEvent::Closed(id), None);
+}
+
+/// The window closes: a check it waits on carries on without it.
+#[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+pub fn closing(s: &mut ShellState) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        dispatch(s, WatchEvent::Closing, None);
+        s.updater.closing();
+    }
+}
+
+/// The app is quitting: join a passive install-on-quit and relaunch if armed
+/// (upstream `finish_quit`, called from the launch quit path).
+pub fn finish_quit() {
+    #[cfg(not(target_arch = "wasm32"))]
+    stark_updater::finish_quit();
+}
+
+/// Restart into the ready update, or open its manual download; a failure says why.
+#[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+pub fn install(s: &mut ShellState) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if stark_updater::is_suppressed() {
+            return;
+        }
+        stark_updater::install_with(s, |err| {
+            INSTALL_RESULT.with(|slot| *slot.borrow_mut() = Some(err));
+        });
+    }
+}
+
+fn percent(fraction: f64) -> String {
+    format!("{}", (fraction * 100.0).floor().clamp(0.0, 100.0) as u32)
+}
+
+/// `12.4` for 12,400,000 bytes (upstream `megabytes`).
+fn megabytes(bytes: u64) -> String {
+    format!("{:.1}", bytes as f64 / 1_000_000.0)
+}
+
+fn busy(s: &ShellState) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use stark_updater::machine::View;
+        s.updater.service().is_some_and(|service| {
+            let service = service.borrow();
+            service.staging_version_now().is_some()
+                || service.is_manual_check_active()
+                || matches!(service.snapshot().state, View::Checking | View::Starting)
+        })
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = s;
+        false
+    }
+}
+
+type ToastEntry = opencode_ui::toast::Entry<crate::canonical_host::StarkToastAction>;
+
+fn update_toast_entry(s: &mut ShellState, id: u64, mut entry: ToastEntry) -> bool {
+    use opencode_ui::toast::{Shown, ToastHost};
+    entry.id = id;
+    for shown in s.toast_mut().stack.entries_mut() {
+        if shown.id == id {
+            if let Shown::Status(current) = &mut shown.options {
+                **current = entry;
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn show_progress_toast(s: &mut ShellState) -> u64 {
+    opencode_ui::toast::show(s, progress_entry(s), None)
+}
+
+/// The toast of the check under way, from the service's snapshot.
+#[cfg(not(target_arch = "wasm32"))]
+fn progress_entry(_s: &ShellState) -> ToastEntry {
+    use stark_updater::platform::StageStep;
+    let checking = || ToastEntry {
+        loading: true,
+        ..ToastEntry::new("Checking for updates…", None, true)
+    };
+    let Some(snapshot) = stark_updater::with_shared_snapshot(|snap| snap.clone()) else {
+        return checking();
+    };
+    let Some(version) = snapshot.staging.clone().filter(|v| !v.is_empty()) else {
+        return checking();
+    };
+    let (title, description, progress) = match snapshot.progress {
+        Some(p) if p.step.downloads() => {
+            let line = if p.step == (StageStep::Downloading { delta: true }) {
+                format!(
+                    "{} / {} MB · Delta · {}%",
+                    megabytes(p.downloaded),
+                    megabytes(p.total),
+                    percent(p.fraction().unwrap_or(0.0))
+                )
+            } else {
+                format!(
+                    "{} / {} MB · {}%",
+                    megabytes(p.downloaded),
+                    megabytes(p.total),
+                    percent(p.fraction().unwrap_or(0.0))
+                )
             };
-            true
+            (
+                format!("Downloading Stark {version}…"),
+                Some(line),
+                p.fraction().map(|f| f as f32),
+            )
         }
-        UpdateEvent::UpToDate => {
-            if !state.ready_version.is_empty() {
-                state.phase = UpdatePhase::Ready;
-                state.version = state.ready_version.clone();
-                state.restart_required = true;
-                state.message = format!("Stark {} is ready to install.", state.ready_version);
+        Some(p) if matches!(p.step, StageStep::Patching | StageStep::Unpacking) => {
+            let line = match p.fraction() {
+                Some(f) => format!("Stark {version} · {}%", percent(f)),
+                None => format!("Stark {version}"),
+            };
+            (
+                "Applying update…".to_owned(),
+                Some(line),
+                p.fraction().map(|f| f as f32),
+            )
+        }
+        Some(p) if p.step == StageStep::Verifying => (
+            "Verifying update…".to_owned(),
+            Some(format!("Stark {version}")),
+            None,
+        ),
+        _ => (format!("Downloading Stark {version}…"), None, None),
+    };
+    ToastEntry {
+        loading: true,
+        progress,
+        ..ToastEntry::new(title, description, true)
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn progress_entry(_s: &ShellState) -> ToastEntry {
+    ToastEntry {
+        loading: true,
+        ..ToastEntry::new("Checking for updates…", None, true)
+    }
+}
+
+fn update_button(
+    label: String,
+    key: &'static str,
+    primary: bool,
+    action: crate::canonical_host::StarkToastAction,
+) -> opencode_ui::toast::ToastButton<crate::canonical_host::StarkToastAction> {
+    use opencode_ui::toast::ToastButton;
+    if primary {
+        ToastButton::primary(label, action)
+    } else {
+        ToastButton::secondary(label, action)
+    }
+    .with_key(key)
+}
+
+/// What the check found, in toast `toast` when it still shows, or a new one.
+#[cfg(not(target_arch = "wasm32"))]
+fn report_result(s: &mut ShellState, toast: Option<u64>, view: Option<StateSnapshot>) {
+    use crate::canonical_host::StarkToastAction;
+    let Some(view) = view else {
+        if let Some(toast) = toast {
+            opencode_ui::toast::dismiss_id(s, toast);
+        }
+        return;
+    };
+    let version = view.version.clone().unwrap_or_default();
+    let later = || {
+        update_button(
+            "Later".to_owned(),
+            "toast-update-later",
+            false,
+            StarkToastAction::UpdateLater,
+        )
+    };
+    let (entry, secs) = match view.phase {
+        "up-to-date" => {
+            let description = "You're running the latest version of Stark.".to_string();
+            let entry = ToastEntry::new("You're up to date", Some(description), false);
+            (entry, Some(opencode_ui::toast::DURATION))
+        }
+        "ready" => {
+            let description = format!("Stark {version} is ready to install");
+            let mut entry = ToastEntry::new("Update Ready", Some(description), true);
+            entry.buttons = vec![
+                update_button(
+                    "Restart Now".to_owned(),
+                    "toast-update-restart",
+                    true,
+                    StarkToastAction::UpdateRestart,
+                ),
+                later(),
+            ];
+            (entry, None)
+        }
+        "download-required" => {
+            let description = format!("Stark {version} is available to download.");
+            let mut entry = ToastEntry::new("Update Available", Some(description), true);
+            entry.buttons = vec![
+                update_button(
+                    "Download Stark".to_owned(),
+                    "toast-update-download",
+                    true,
+                    StarkToastAction::UpdateDownload,
+                ),
+                later(),
+            ];
+            (entry, None)
+        }
+        "installed" => {
+            let description = format!(
+                "Version {version} is installed. It will run the next time you open Stark."
+            );
+            (
+                ToastEntry::new("Updates", Some(description), false),
+                Some(opencode_ui::toast::DURATION),
+            )
+        }
+        "disabled" => {
+            let description = if view.error.as_deref() == Some("isolated") {
+                "Updates are off in this isolated run (RUNE_DIRS_ROOT)."
             } else {
-                state.phase = UpdatePhase::UpToDate;
-                state.message = "Stark is up to date.".to_string();
-                state.restart_required = false;
+                "This build is updated outside Stark, for example by your package manager."
+            };
+            (
+                ToastEntry::new("Updates unavailable", Some(description.to_owned()), false),
+                Some(opencode_ui::toast::DURATION),
+            )
+        }
+        "error" => {
+            let description = view
+                .error
+                .clone()
+                .unwrap_or_else(|| "Update check failed.".to_owned());
+            let mut entry = ToastEntry::new("Update Error", Some(description), true);
+            entry.buttons = vec![update_button(
+                "Retry".to_owned(),
+                "toast-update-retry",
+                true,
+                StarkToastAction::UpdateRetry,
+            )];
+            (entry, None)
+        }
+        _ => {
+            if let Some(toast) = toast {
+                opencode_ui::toast::dismiss_id(s, toast);
             }
-            state.progress = None;
-            true
+            return;
         }
-        UpdateEvent::Available { version } => {
-            state.phase = UpdatePhase::Downloading;
-            state.version = version.clone();
-            state.message = format!("Stark {version} is available — preparing download…");
-            state.progress = None;
-            state.downloaded = 0;
-            state.total = None;
-            state.restart_required = !state.ready_version.is_empty();
-            true
+    };
+    let shown = toast.is_some_and(|id| update_toast_entry(s, id, entry.clone()));
+    if !shown {
+        opencode_ui::toast::show(s, entry, secs);
+    }
+}
+
+/// The pill's words while the check runs on behind it: `Updating 67%`,
+/// `Preparing…` or `Checking…` (upstream `pill_label`).
+#[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+pub fn pill_label(s: &ShellState) -> Option<String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if !matches!(s.update_watch, Watch::Background { .. }) || !busy(s) {
+            return None;
         }
-        UpdateEvent::Ready { version } => {
-            state.phase = UpdatePhase::Ready;
-            state.version = version.clone();
-            state.ready_version = version.clone();
-            state.restart_required = true;
-            state.progress = None;
-            state.downloaded = 0;
-            state.total = None;
-            state.message = format!("Stark {version} is ready to install.");
-            true
+        let snapshot = stark_updater::with_shared_snapshot(|snap| snap.clone())?;
+        let updating = |fraction: f64| format!("Updating {}%", percent(fraction));
+        let label = match (snapshot.staging.as_ref(), snapshot.progress) {
+            (Some(_), Some(p)) if p.step.downloads() => updating(p.fraction().unwrap_or(0.0)),
+            (Some(_), Some(_)) => "Preparing…".to_owned(),
+            (Some(_), None) => updating(0.0),
+            (None, _) => "Checking…".to_owned(),
+        };
+        Some(label)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// App-menu item (upstream `MenuItem` / `run_menu`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, Hash, PartialEq, Eq)]
+pub enum MenuItem {
+    #[default]
+    Check,
+    Checking,
+    Downloading,
+    Preparing,
+    Restart(String),
+    Download(String),
+}
+
+fn sanitize_label(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect()
+}
+
+pub fn menu_item(s: &ShellState) -> MenuItem {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use stark_updater::machine::View;
+        let _ = s;
+        stark_updater::with_shared_snapshot(|snap| match (&snap.state, snap.progress) {
+            (View::Checking, _) => MenuItem::Checking,
+            (View::Downloading(_), Some(p)) if !p.step.downloads() => MenuItem::Preparing,
+            (View::Downloading(_), _) => MenuItem::Downloading,
+            (View::Installing(_), _) => MenuItem::Preparing,
+            (View::Ready(v), _) => MenuItem::Restart(v.clone()),
+            (View::DownloadRequired(v), _) => MenuItem::Download(v.clone()),
+            _ => MenuItem::Check,
+        })
+        .unwrap_or_default()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = s;
+        MenuItem::Check
+    }
+}
+
+/// The words of the app menu's item; `None` keeps the default (Check for Updates…).
+pub fn menu_label(item: &MenuItem) -> Option<String> {
+    Some(match item {
+        MenuItem::Check => return None,
+        MenuItem::Checking => "Checking for Updates…".to_owned(),
+        MenuItem::Downloading => "Downloading Update…".to_owned(),
+        MenuItem::Preparing => "Preparing Update…".to_owned(),
+        MenuItem::Restart(v) => {
+            format!("Restart to Update ({})…", sanitize_label(v))
         }
-        UpdateEvent::Error(error) => {
-            state.phase = UpdatePhase::Error;
-            state.message = error;
-            state.restart_required = !state.ready_version.is_empty();
-            state.progress = None;
-            true
+        MenuItem::Download(v) => {
+            format!("Download Update ({})…", sanitize_label(v))
         }
-        UpdateEvent::Quiet => {
-            if !state.ready_version.is_empty() {
-                state.phase = UpdatePhase::Ready;
-                state.version = state.ready_version.clone();
-                state.restart_required = true;
-                state.message = format!("Stark {} is ready to install.", state.ready_version);
-            } else {
-                state.phase = UpdatePhase::Idle;
-                state.message.clear();
-                state.restart_required = false;
+    })
+}
+
+/// The menu item was chosen: Restart/Download installs, the rest checks.
+pub fn run_menu(s: &mut ShellState, tx: &mut rune::Tx) {
+    match menu_item(s) {
+        MenuItem::Restart(_) | MenuItem::Download(_) => install(s),
+        _ => check_with_dialog(s, tx),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Installed-notice dedupe (upstream `InstalledNoticeState`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum InstalledNoticeState {
+    #[default]
+    None,
+    Announced {
+        version: String,
+    },
+}
+
+fn step_installed_notice(state: &mut InstalledNoticeState, view: Option<&StateSnapshot>) -> bool {
+    let Some(view) = view else { return false };
+    match view.phase {
+        "ready" | "download-required" | "installing" => {
+            if matches!(state, InstalledNoticeState::Announced { version } if view.version.as_deref() != Some(version.as_str()))
+            {
+                *state = InstalledNoticeState::None;
             }
-            state.progress = None;
             true
         }
+        "installed" => {
+            let Some(version) = view.version.as_deref().filter(|v| !v.is_empty()) else {
+                return false;
+            };
+            match state {
+                InstalledNoticeState::Announced { version: announced } if announced == version => {
+                    false
+                }
+                _ => {
+                    *state = InstalledNoticeState::Announced {
+                        version: version.to_owned(),
+                    };
+                    true
+                }
+            }
+        }
+        "checking" | "idle" | "error" => false,
+        _ => {
+            *state = InstalledNoticeState::None;
+            false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shell poll integration (upstream `UpdaterFeature` schedules)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Polled {
+    Unchanged,
+    Progress,
+    Changed,
+}
+
+/// One shell tick of updater work: drain Settings' check/install requests,
+/// start the service once after the first frame, poll it, advance the
+/// progress toast, and mirror the snapshot into Settings. Returns whether the
+/// shell must commit.
+pub fn poll_shell(s: &mut ShellState, tx: &mut rune::Tx) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (s, tx);
+        false
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut changed = false;
+
+        if std::mem::take(&mut s.settings.update_check_requested) {
+            check_with_dialog(s, tx);
+        }
+        if std::mem::take(&mut s.settings.update_install_requested) {
+            install(s);
+        }
+
+        if !s.updater_started {
+            s.updater_started = true;
+            sync_prefs();
+            stark_updater::start_if_packaged(s);
+            if release_notes_enabled() && needs_whats_new() {
+                <ShellState as opencode_kernel::AppFeedback>::toast_succeed(
+                    s,
+                    format!("Stark {} is ready", build_version()),
+                    "You're running the latest version of Stark.".to_owned(),
+                );
+                mark_seen(build_version());
+            }
+        }
+        stark_updater::poll_owed(s);
+
+        let settled = SETTLED.with(|slot| slot.borrow_mut().take());
+        let polled = stark_updater::poll(s, tx);
+        let polled = match polled {
+            stark_updater::Polled::Unchanged => Polled::Unchanged,
+            stark_updater::Polled::Progress => Polled::Progress,
+            stark_updater::Polled::Changed => Polled::Changed,
+        };
+        if polled != Polled::Unchanged {
+            changed = true;
+        }
+        if matches!(s.update_watch, Watch::Showing { .. }) && busy(s) {
+            dispatch(s, WatchEvent::Changed, Some(tx));
+        }
+        if let Some(view) = SETTLED.with(|slot| slot.borrow_mut().take()).or(settled) {
+            dispatch(s, WatchEvent::Settled(view), Some(tx));
+            changed = true;
+        }
+        if let Some(err) = INSTALL_RESULT.with(|slot| slot.borrow_mut().take()) {
+            if let Some(err) = err {
+                <ShellState as opencode_kernel::AppFeedback>::toast_fail(
+                    s,
+                    "Request failed".to_owned(),
+                    err,
+                );
+            }
+            changed = true;
+        }
+
+        // Mirror the snapshot into Settings and wake the installed notice.
+        let view = stark_updater::state_view(s)
+            .as_ref()
+            .map(StateSnapshot::from);
+        // With no service attached the view is the suppressed placeholder;
+        // mirror it only from the initial idle state so a preset snapshot
+        // (tests, standalone scenes) is never clobbered.
+        let service_attached = s.updater.service().is_some();
+        if let Some(view) = &view {
+            if service_attached || s.settings.update.phase == "idle" {
+                let next = crate::settings::UpdateState::from_view(view);
+                if s.settings.update != next {
+                    let mut next = next;
+                    next.manual = s.settings.update.manual;
+                    next.shown_at = Some(crate::clock::now_millis());
+                    s.settings.update = next;
+                    changed = true;
+                }
+            }
+        }
+        let mut notice = s.installed_notice.clone();
+        if step_installed_notice(&mut notice, view.as_ref())
+            && view.as_ref().is_some_and(|v| v.phase == "installed")
+        {
+            if let Some(version) = view.as_ref().and_then(|v| v.version.as_deref()) {
+                let version = sanitize_label(version);
+                <ShellState as opencode_kernel::AppFeedback>::toast_say(
+                    s,
+                    "Updates".to_owned(),
+                    format!(
+                        "Version {version} is installed. It will run the next time you open Stark."
+                    ),
+                );
+            }
+        }
+        if notice != s.installed_notice {
+            s.installed_notice = notice;
+        }
+
+        if polled == Polled::Progress
+            || matches!(
+                s.settings.update.phase,
+                "checking" | "downloading" | "installing"
+            )
+        {
+            tx.wake_after(std::time::Duration::from_millis(100));
+        }
+        changed
     }
 }
 
@@ -1006,218 +1083,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn version_order_is_numeric_and_prerelease_aware() {
-        assert!(version_is_newer("2.7.0", "2.6.4"));
-        assert!(version_is_newer("2.10.0", "2.9.9"));
-        assert!(!version_is_newer("2.6.4", "2.6.4"));
-        assert!(!version_is_newer("2.6.3", "2.6.4"));
-        assert!(version_is_newer("3.0.0", "2.99.99"));
-        assert!(version_is_newer("2.7.0", "2.7.0-beta.1"));
-        assert!(!version_is_newer("2.7.0-beta.1", "2.7.0"));
-        assert!(version_is_newer("v2.7.0", "2.6.4"));
-        // Master builds are many per day; suffix numbers must compare
-        // numerically, not as strings ("master.10" > "master.9").
-        assert!(version_is_newer("2.7.1-master.10", "2.7.1-master.9"));
-        assert!(!version_is_newer("2.7.1-master.9", "2.7.1-master.10"));
-        assert!(version_is_newer("2.7.1-master.123.2", "2.7.1-master.123.1"));
-        assert!(version_is_newer("2.7.1-rc.10", "2.7.1-rc.9"));
-        assert!(!version_is_newer("2.7.1-rc.9", "2.7.1-rc.10"));
-        assert!(version_is_newer("2.7.1", "2.7.1-master.10"));
-        assert!(!version_is_newer("2.7.1-master.10", "2.7.1"));
-        assert!(version_is_newer("2.7.1-master.1", "2.7.0"));
+    fn banner_shape_matches_supervisor_expectation() {
+        let banner = version_banner();
+        assert!(banner.starts_with("stark-rune "));
+        assert!(banner.contains(&format!(" ({})", build_channel())));
+        assert!(banner.contains(build_version()));
     }
 
     #[test]
-    fn unsafe_versions_are_rejected() {
-        for bad in ["", "..", "../x", "a/b", "a\\b", "x".repeat(65).as_str()] {
-            assert!(sanitize_version(bad).is_err(), "{bad:?}");
-        }
-        assert_eq!(sanitize_version("2.7.0-rc.1").unwrap(), "2.7.0-rc.1");
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn manifest_shape_parses_and_rejects_unknown_schema() {
-        let json = serde_json::json!({
-            "schema": 1,
-            "version": "2.7.0",
-            "platforms": {
-                "windows-x86_64": {
-                    "url": "https://example.test/app.zip",
-                    "sha256": "a".repeat(64),
-                    "size": 12,
-                    "signature": "sig"
-                }
-            }
-        });
-        let manifest: Manifest = serde_json::from_value(json).unwrap();
-        assert_eq!(manifest.version, "2.7.0");
-        assert_eq!(manifest.platforms[platform_key()].size, Some(12));
-    }
-
-    #[test]
-    fn events_map_to_toast_messages() {
-        let mut state = UpdateState::default();
-        assert!(apply_event(
-            &mut state,
-            UpdateEvent::Downloading {
-                version: "2.7.0".to_string(),
-                downloaded: 50,
-                total: Some(100),
+    fn watch_check_then_settle_reports() {
+        let mut watch = Watch::Idle;
+        assert!(matches!(
+            step_watch(&mut watch, WatchEvent::Requested),
+            WatchEffect::Check
+        ));
+        let effect = step_watch(
+            &mut watch,
+            WatchEvent::Started {
+                ticket: Some(7),
+                toast: 3,
+            },
+        );
+        assert!(matches!(effect, WatchEffect::None));
+        assert!(matches!(
+            watch,
+            Watch::Showing {
+                ticket: 7,
+                toast: 3
             }
         ));
-        assert_eq!(state.phase, UpdatePhase::Downloading);
-        assert!(state.message.contains("50%"));
-        assert!(apply_event(
-            &mut state,
-            UpdateEvent::Ready {
-                version: "2.7.0".to_string()
-            }
-        ));
-        assert_eq!(state.phase, UpdatePhase::Ready);
-        assert!(state.restart_required);
-        assert!(apply_event(&mut state, UpdateEvent::Quiet));
-        assert_eq!(state.phase, UpdatePhase::Ready);
-        assert!(state.message.contains("ready"));
-        assert!(state.restart_required);
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn blocked_version_is_read_from_the_launcher_record() {
-        let root = std::env::temp_dir().join(format!("stark-blocked-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        fs::write(
-            root.join("blocked.json"),
-            br#"{"version":"2.7.0","error":"failed"}"#,
-        )
-        .unwrap();
-        assert_eq!(blocked_version(&root).as_deref(), Some("2.7.0"));
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn minisign_signature_verifies_and_rejects_tampering() {
-        let root = std::env::temp_dir().join(format!("stark-sig-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        fs::write(
-            root.join("update.pub"),
-            "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3
-",
-        )
-        .unwrap();
-        let file = root.join("payload");
-        fs::write(&file, b"test").unwrap();
-        let signature = "untrusted comment: signature from minisign secret key
-RWQf6LRCGA9i59SLOFxz6NxvASXDJeRtuZykwQepbDEGt87ig1BNpWaVWuNrm73YiIiJbq71Wi+dP9eKL8OC351vwIasSSbXxwA=
-trusted comment: timestamp:1555779966	file:test
-QtKMXWyYcwdpZAlPF7tE2ENJkRd1ujvKjlj1m9RtHTBnZPa5WKU5uWRs5GoP5M/VqE81QFuMKI5k/SfNQUaOAA==";
-        verify_signature(&file, signature, &root).expect("valid signature");
-        fs::write(&file, b"Test").unwrap();
-        assert!(verify_signature(&file, signature, &root).is_err());
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn move_staging_moves_a_directory() {
-        let dir = std::env::temp_dir().join(format!("stark-updater-move-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let staging = dir.join("staging");
-        fs::create_dir_all(&staging).unwrap();
-        fs::write(staging.join("marker"), b"ok").unwrap();
-        let target = dir.join("app").join("2.7.1-master.7.1");
-        fs::create_dir_all(target.parent().unwrap()).unwrap();
-        move_staging(&staging, &target).unwrap();
-        assert!(target.join("marker").is_file());
-        assert!(!staging.exists());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn ready_survives_a_launch_from_updates() {
-        let root =
-            std::env::temp_dir().join(format!("stark-updater-resume-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let version = "2.7.1-master.99.1";
-        let dir = root.join("updates").join(format!("{version}.staged"));
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("stark-rune.exe"), b"app").unwrap();
-        fs::write(dir.join("stark-server.exe"), b"server").unwrap();
-        fs::write(dir.join("VERSION.txt"), version).unwrap();
-        write_ready(&root, version).unwrap();
-        assert_eq!(ready_update_at(&root).as_deref(), Some(version));
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn staging_writes_ready_and_restart_is_the_only_pending_handoff() {
-        let root = std::env::temp_dir().join(format!("stark-updater-ready-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let version = "2.7.1-master.99.1";
-        let staging = root.join("updates").join(format!("{version}.staging"));
-        fs::create_dir_all(&staging).unwrap();
-        fs::write(staging.join("stark-rune.exe"), b"app").unwrap();
-        fs::write(staging.join("stark-server.exe"), b"server").unwrap();
-        fs::write(staging.join("VERSION.txt"), version).unwrap();
-
-        install_staged(&root, &staging, version).unwrap();
-        assert!(root
-            .join("updates")
-            .join(format!("{version}.staged"))
-            .is_dir());
-        assert!(root.join("ready.json").is_file());
-        assert!(
-            !root.join("pending.json").exists(),
-            "staging alone never asks the launcher to swap"
-        );
-        assert!(
-            !root.join("app").join(version).exists(),
-            "the staged build stays under updates/, where launcher cleanup cannot delete it"
-        );
-        let ready: Ready =
-            serde_json::from_slice(&fs::read(root.join("ready.json")).unwrap()).unwrap();
-        assert_eq!(ready.version, version);
-
-        request_restart_at(&root, version).unwrap();
-        assert!(
-            root.join("app")
-                .join(version)
-                .join("stark-rune.exe")
-                .is_file(),
-            "Restart moves the staged build into app before the launcher handoff"
-        );
-        let pending: serde_json::Value =
-            serde_json::from_slice(&fs::read(root.join("pending.json")).unwrap()).unwrap();
-        assert_eq!(pending["version"], version);
-        assert_eq!(pending["reason"], "restart");
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn zip_traversal_is_rejected() {
-        use std::io::Write as _;
-        let dir = std::env::temp_dir().join(format!("stark-updater-zip-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let zip_path = dir.join("bad.zip");
-        let file = fs::File::create(&zip_path).unwrap();
-        let mut zip = zip::ZipWriter::new(file);
-        zip.start_file("../escape.txt", zip::write::SimpleFileOptions::default())
-            .unwrap();
-        zip.write_all(b"nope").unwrap();
-        zip.finish().unwrap();
-        let error = extract_zip(&zip_path, &dir.join("out")).unwrap_err();
-        assert!(
-            error.contains("unsafe path") || error.contains("invalid"),
-            "{error}"
-        );
-        let _ = fs::remove_dir_all(&dir);
+        let effect = step_watch(&mut watch, WatchEvent::Closed(3));
+        assert!(matches!(effect, WatchEffect::None));
+        assert!(matches!(watch, Watch::Background { ticket: 7 }));
     }
 }

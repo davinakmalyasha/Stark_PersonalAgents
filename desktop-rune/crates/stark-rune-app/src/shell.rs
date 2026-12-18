@@ -22,7 +22,6 @@ use crate::rune_canvas::{canvas_body, chats_panel, CanvasHost, CanvasState, Rail
 use crate::rune_transcript::{
     drain_run_inbox, home_transcript_body, RuneTranscriptState, Thread, TranscriptHost,
 };
-use crate::settings::UpdatePhase;
 
 /// Live window size (from the root's laid-out rect at the top of every frame).
 /// The first frame before layout uses the spec size.
@@ -358,6 +357,18 @@ pub struct ShellState {
     pub canonical_knobs: rune_knobs::Knobs,
     /// Drawn popup state (user menu etc., `PopupHost`).
     pub popup: opencode_ui::popup::Popup<ShellState>,
+    /// Updater service handle for this window (a unit placeholder on wasm,
+    /// where no native updater runs).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub updater: stark_updater::Updater,
+    #[cfg(target_arch = "wasm32")]
+    pub updater: (),
+    /// Whether the updater service was started after the first frame.
+    pub updater_started: bool,
+    /// Manual-check progress-toast state (`updater::Watch`).
+    pub update_watch: crate::updater::Watch,
+    /// Installed-version notice dedupe (`updater::InstalledNoticeState`).
+    pub installed_notice: crate::updater::InstalledNoticeState,
 }
 
 // Manual Debug/Clone: the canonical timeline `ViewState` is neither, so a
@@ -430,6 +441,10 @@ impl Clone for ShellState {
             canonical_view: session_view::ViewState::default(),
             canonical_knobs: self.canonical_knobs.clone(),
             popup: Default::default(),
+            updater: Default::default(),
+            updater_started: false,
+            update_watch: Default::default(),
+            installed_notice: Default::default(),
         }
     }
 }
@@ -482,6 +497,10 @@ impl Default for ShellState {
             canonical_view: session_view::ViewState::default(),
             canonical_knobs: rune_knobs::Knobs::default(),
             popup: Default::default(),
+            updater: Default::default(),
+            updater_started: false,
+            update_watch: Default::default(),
+            installed_notice: Default::default(),
         }
     }
 }
@@ -608,6 +627,16 @@ impl PaletteHost for ShellState {
             )
             .subtitle("Start a fresh session in the current mode")
             .keywords("create session new"),
+            PaletteEntry::new(
+                "command:check-updates",
+                crate::updater::menu_label(&crate::updater::menu_item(self))
+                    .unwrap_or_else(|| "Check for Updates\u{2026}".to_string()),
+                "Actions",
+                PaletteIcon::Settings,
+                PaletteAction::CheckForUpdates,
+            )
+            .subtitle("Check for updates and install if available")
+            .keywords("update upgrade version restart"),
             PaletteEntry::new(
                 "command:settings",
                 "Open settings",
@@ -868,6 +897,9 @@ impl PaletteHost for ShellState {
             }
             PaletteAction::OpenStats => {
                 palette_thread_mut(self).stats_open = true;
+            }
+            PaletteAction::CheckForUpdates => {
+                crate::updater::run_menu(self, _tx);
             }
             PaletteAction::OpenRail(tab) => {
                 self.canvas.rail = tab;
@@ -1883,9 +1915,16 @@ fn shell_topbar(s: &ShellState, cx: &mut Cx<ShellState>, w: f32) -> El {
     let visible: Vec<String> = s.canvas.visible_tabs();
     let tabs_n = visible.len();
     // The ready pill sits between the strip and the caption buttons, like
-    // opencode-rune's titlebar Update item.
+    // opencode-rune's titlebar Update item; while a manual check runs on
+    // behind its closed toast, the progress pill (`Updating 67%`) takes the
+    // same seat and reopens the toast when pressed.
     let update_ready = s.settings.update_restart_ready();
-    let update_w = if update_ready { 96.0 } else { 0.0 };
+    let progress_label = crate::updater::pill_label(s);
+    let update_w = if update_ready || progress_label.is_some() {
+        96.0
+    } else {
+        0.0
+    };
     // `+`, both outer gutters and the gap; the rest is the tab strip. The
     // caption reservation is part of the trailing gutter.
     let fixed = 8.0 + 6.0 + chrome.trailing + update_w;
@@ -1970,16 +2009,14 @@ fn shell_topbar(s: &ShellState, cx: &mut Cx<ShellState>, w: f32) -> El {
         .child(tabs)
         .child(rune::el().key("shell-update-spacer").grow(1.0))
         .children(update_ready.then(|| {
-            let version = s
-                .settings
-                .update_restart_version()
-                .unwrap_or_default()
-                .to_string();
             row()
                 .key("shell-update-pill")
                 .role("button")
                 .focusable(true)
-                .label("Update ready — restart to install")
+                .label(format!(
+                    "Update ready \u{2014} Stark {} is ready to install",
+                    s.settings.update_restart_version().unwrap_or_default()
+                ))
                 .help("Restart to update")
                 .h(26.0)
                 .px(8.0)
@@ -1992,18 +2029,12 @@ fn shell_topbar(s: &ShellState, cx: &mut Cx<ShellState>, w: f32) -> El {
                 .fill(ink("#ffffff0d"))
                 .hover(ink("#ffffff1a"))
                 .hover_group()
-                .on_press(move |s: &mut ShellState, tx: &mut rune::Tx| {
-                    // The Settings restart has always bypassed the draft/run
-                    // guard; the titlebar offer now does the same. A staged
-                    // build is an explicit user action, not a background quit.
-                    match crate::updater::request_restart(&version) {
-                        Ok(()) => tx.quit(),
-                        Err(error) => {
-                            s.settings.update.phase = UpdatePhase::Error;
-                            s.settings.update.message = error;
-                            s.settings.update.progress = None;
-                        }
-                    }
+                .on_press(move |s: &mut ShellState, _tx: &mut rune::Tx| {
+                    // Install-and-restart is explicit user action, not a
+                    // background quit: the service asks quit consent, hands
+                    // off to the supervisor, and relaunches (upstream
+                    // `Updater:InstallAsync`).
+                    s.settings.request_update_install();
                 })
                 .child(
                     rune::el()
@@ -2013,6 +2044,39 @@ fn shell_topbar(s: &ShellState, cx: &mut Cx<ShellState>, w: f32) -> El {
                 )
                 .child(
                     text("Update".to_string())
+                        .font(rune::tok::TextStyle::new(10.5, 600.0))
+                        .color(ink("#e4e4e7")),
+                )
+        }))
+        .children(progress_label.filter(|_| !update_ready).map(|label| {
+            row()
+                .key("shell-update-progress-pill")
+                .role("button")
+                .focusable(true)
+                .label(label.clone())
+                .help("Show update progress")
+                .h(26.0)
+                .px(8.0)
+                .ml(6.0)
+                .radius(7.0)
+                .items_center()
+                .gap(5.0)
+                .border(1.0, ink("#ffffff1a"))
+                .border_layout()
+                .fill(ink("#ffffff0d"))
+                .hover(ink("#ffffff1a"))
+                .hover_group()
+                .on_press(move |s: &mut ShellState, tx: &mut rune::Tx| {
+                    crate::updater::pill_pressed(s, tx);
+                })
+                .child(
+                    rune::el()
+                        .size(12.0, 12.0)
+                        .inert()
+                        .shape(icon_refresh(12.0, ink("#e4e4e7"))),
+                )
+                .child(
+                    text(label)
                         .font(rune::tok::TextStyle::new(10.5, 600.0))
                         .color(ink("#e4e4e7")),
                 )
@@ -2858,10 +2922,10 @@ pub fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
     changed |= poll_projects(s, clock);
     changed |= crate::agents::poll_agents_state(&mut s.canvas.agents, clock);
     changed |= crate::settings::poll_settings(&mut s.settings);
-    s.settings.auto_update(clock);
-    if let Some(left) = s.settings.next_auto_check_in(clock) {
-        tx.wake_after(std::time::Duration::from_secs_f64(left.max(0.05)));
-    }
+    // Updater service poll (upstream `updater.poll` schedule): starts after
+    // the first frame, then every frame while it has work; background ticks
+    // arrive through the registered waker.
+    changed |= crate::updater::poll_shell(s, tx);
     changed |= sync_audio_owner(s);
     if poll_audio(s) {
         tx.wake_after(std::time::Duration::from_millis(250));
@@ -4481,6 +4545,10 @@ pub fn shell_spec() -> AppSpec<ShellState> {
 }
 
 pub fn run_shell_headless(extra_args: Vec<String>) {
+    // Updater configuration is registered once at startup (upstream
+    // `updater::init` before the runtime); the KV port must be configured
+    // before any feature store reads.
+    crate::updater::init();
     // Rune sizes the window/taskbar/Alt-Tab icons from this PNG. The executable
     // resource covers Explorer and Task Manager; this covers the live window.
     #[cfg(target_os = "windows")]
@@ -4489,6 +4557,10 @@ pub fn run_shell_headless(extra_args: Vec<String>) {
     // Windows default (the browser's path), `off`/`on` are the portable
     // pipelines. It never changes the shipped default.
     let mut app = rune::App::new(shell_spec());
+    // Quit consent for update installs routes through this handle
+    // (`AppHandle::request_quit_then(QuitReason::Update, ...)`).
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::updater::set_app_handle(app.handle());
     // One app-drawn titlebar replaces Windows' native caption. Rune keeps the
     // resize edges, Aero Snap, snap layouts, the window menu and animations,
     // and draws its caption buttons over the trailing edge of our band.
@@ -4635,11 +4707,8 @@ mod tests {
     fn update_pill_is_the_only_restart_offer() {
         let env = Env::new(true, 1.0);
         let mut state = ShellState::default();
-        state.settings.update.phase = UpdatePhase::Ready;
-        state.settings.update.version = "2.7.0".to_string();
-        state.settings.update.ready_version = "2.7.0".to_string();
-        state.settings.update.restart_required = true;
-        state.settings.update.message = "Stark 2.7.0 is ready.".to_string();
+        state.settings.update.phase = "ready";
+        state.settings.update.version = Some("2.7.0".to_string());
         let mut rt = Runtime::new(state, shell_view, (1280.0, 900.0), env);
         rt.frame(0.0);
         assert!(
@@ -4651,30 +4720,32 @@ mod tests {
             "the bottom-right update toast is gone"
         );
 
-        // The titlebar pill is a real button: a dev tree has no versioned
-        // install, so the restart handler reports that instead of silently
-        // doing nothing (the old draft/run guard blocked it).
+        // The titlebar pill is a real button: pressing it asks the updater
+        // service to install and restart (quit consent + supervisor handoff
+        // run inside the service; a dev tree has no service, so the request
+        // settles as a failure toast instead of silently doing nothing).
         let (x, y) = rt.find("shell-update-pill").expect("titlebar update pill");
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.0);
-        assert_eq!(rt.state.settings.update.phase, UpdatePhase::Error);
         assert!(
-            rt.state
-                .settings
-                .update
-                .message
-                .contains("not a versioned install"),
-            "{}",
-            rt.state.settings.update.message
+            rt.state.settings.update_install_requested,
+            "the pill queues an install request for the shell poll"
+        );
+        rt.update(|s, tx| {
+            crate::updater::poll_shell(s, tx);
+        });
+        assert!(
+            !rt.state.settings.update_install_requested,
+            "the install request was consumed by the shell poll"
         );
 
         // Downloading is visible in Settings only; it never adds a floating
         // bottom-right surface that can cover the composer.
         let env = Env::new(true, 1.0);
         let mut state = ShellState::default();
-        state.settings.update.phase = UpdatePhase::Downloading;
-        state.settings.update.message = "Downloading Stark 2.7.0… 40%".to_string();
+        state.settings.update.phase = "downloading";
+        state.settings.update.version = Some("2.7.0".to_string());
         state.settings.update.progress = Some(0.4);
         let mut rt = Runtime::new(state, shell_view, (390.0, 844.0), env);
         rt.frame(0.0);

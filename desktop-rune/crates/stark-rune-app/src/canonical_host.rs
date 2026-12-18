@@ -1193,6 +1193,19 @@ impl opencode_kernel::AppEnv for ShellState {
     fn now_ms(&self) -> i64 {
         SvTimelineHost::now_ms(self)
     }
+    fn waker(&self) -> Option<rune::Waker> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.presence.app.as_ref().map(|app| {
+                let app = app.clone();
+                std::sync::Arc::new(move || app.wake()) as rune::Waker
+            })
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            None
+        }
+    }
 }
 
 impl opencode_feature_find::FindHost for ShellState {
@@ -1537,6 +1550,44 @@ fn stark_below_toolbar<S: crate::rune_transcript::TranscriptHost + 'static>(
 #[derive(Clone, Debug)]
 pub enum StarkToastAction {
     UndoRewind(opencode_feature_history::UndoRewind),
+    /// Update Ready's Restart Now (upstream `UpdateButton::Restart`).
+    UpdateRestart,
+    /// Update Available's Download Stark (`UpdateButton::Download`).
+    UpdateDownload,
+    /// A failed check's Retry (`UpdateButton::Retry`).
+    UpdateRetry,
+    /// Dismiss a result toast (`UpdateButton::Later`).
+    UpdateLater,
+}
+
+fn toast_action_meta(action: &StarkToastAction) -> opencode_ui::toast::ActionMeta {
+    match action {
+        StarkToastAction::UndoRewind(_) => opencode_ui::toast::ActionMeta {
+            key: "toast-undo",
+            label: opencode_i18n::t!("session.rewind.toast.undo").to_owned(),
+            dedup: "undo".to_owned(),
+        },
+        StarkToastAction::UpdateRestart => opencode_ui::toast::ActionMeta {
+            key: "toast-update-restart",
+            label: "Restart Now".to_owned(),
+            dedup: "update-restart".to_owned(),
+        },
+        StarkToastAction::UpdateDownload => opencode_ui::toast::ActionMeta {
+            key: "toast-update-download",
+            label: "Download Stark".to_owned(),
+            dedup: "update-download".to_owned(),
+        },
+        StarkToastAction::UpdateRetry => opencode_ui::toast::ActionMeta {
+            key: "toast-update-retry",
+            label: "Retry".to_owned(),
+            dedup: "update-retry".to_owned(),
+        },
+        StarkToastAction::UpdateLater => opencode_ui::toast::ActionMeta {
+            key: "toast-update-later",
+            label: "Later".to_owned(),
+            dedup: "update-later".to_owned(),
+        },
+    }
 }
 
 impl opencode_ui::toast::ToastHost for RuneTranscriptState {
@@ -1550,18 +1601,20 @@ impl opencode_ui::toast::ToastHost for RuneTranscriptState {
     fn clock(&self) -> f64 {
         SvTimelineHost::clock(self)
     }
-    fn custom_action_meta(&self, _action: &StarkToastAction) -> opencode_ui::toast::ActionMeta {
-        opencode_ui::toast::ActionMeta {
-            key: "toast-undo",
-            label: opencode_i18n::t!("session.rewind.toast.undo").to_owned(),
-            dedup: "undo".to_owned(),
-        }
+    fn custom_action_meta(&self, action: &StarkToastAction) -> opencode_ui::toast::ActionMeta {
+        toast_action_meta(action)
     }
     fn on_custom_action(&mut self, id: u64, action: StarkToastAction, tx: &mut Tx) {
         match action {
             StarkToastAction::UndoRewind(undo) => {
                 opencode_ui::toast::dismiss_id(self, id);
                 opencode_feature_history::rewind::undo_rewind(self, undo, tx);
+            }
+            StarkToastAction::UpdateRestart
+            | StarkToastAction::UpdateDownload
+            | StarkToastAction::UpdateRetry
+            | StarkToastAction::UpdateLater => {
+                opencode_ui::toast::dismiss_id(self, id);
             }
         }
     }
@@ -1578,12 +1631,8 @@ impl opencode_ui::toast::ToastHost for ShellState {
     fn clock(&self) -> f64 {
         SvTimelineHost::clock(self)
     }
-    fn custom_action_meta(&self, _action: &StarkToastAction) -> opencode_ui::toast::ActionMeta {
-        opencode_ui::toast::ActionMeta {
-            key: "toast-undo",
-            label: opencode_i18n::t!("session.rewind.toast.undo").to_owned(),
-            dedup: "undo".to_owned(),
-        }
+    fn custom_action_meta(&self, action: &StarkToastAction) -> opencode_ui::toast::ActionMeta {
+        toast_action_meta(action)
     }
     fn on_custom_action(&mut self, id: u64, action: StarkToastAction, tx: &mut Tx) {
         match action {
@@ -1591,7 +1640,21 @@ impl opencode_ui::toast::ToastHost for ShellState {
                 opencode_ui::toast::dismiss_id(self, id);
                 opencode_feature_history::rewind::undo_rewind(self, undo, tx);
             }
+            StarkToastAction::UpdateRestart | StarkToastAction::UpdateDownload => {
+                opencode_ui::toast::dismiss_id(self, id);
+                crate::updater::install(self);
+            }
+            StarkToastAction::UpdateRetry => {
+                opencode_ui::toast::dismiss_id(self, id);
+                crate::updater::check_with_dialog(self, tx);
+            }
+            StarkToastAction::UpdateLater => {
+                opencode_ui::toast::dismiss_id(self, id);
+            }
         }
+    }
+    fn on_closed(&mut self, id: u64) {
+        crate::updater::toast_closed(self, id);
     }
 }
 
@@ -2578,18 +2641,20 @@ impl opencode_ui::toast::ToastHost for CanvasState {
     fn clock(&self) -> f64 {
         SvTimelineHost::clock(self)
     }
-    fn custom_action_meta(&self, _action: &StarkToastAction) -> opencode_ui::toast::ActionMeta {
-        opencode_ui::toast::ActionMeta {
-            key: "toast-undo",
-            label: opencode_i18n::t!("session.rewind.toast.undo").to_owned(),
-            dedup: "undo".to_owned(),
-        }
+    fn custom_action_meta(&self, action: &StarkToastAction) -> opencode_ui::toast::ActionMeta {
+        toast_action_meta(action)
     }
     fn on_custom_action(&mut self, id: u64, action: StarkToastAction, tx: &mut Tx) {
         match action {
             StarkToastAction::UndoRewind(undo) => {
                 opencode_ui::toast::dismiss_id(self, id);
                 opencode_feature_history::rewind::undo_rewind(self, undo, tx);
+            }
+            StarkToastAction::UpdateRestart
+            | StarkToastAction::UpdateDownload
+            | StarkToastAction::UpdateRetry
+            | StarkToastAction::UpdateLater => {
+                opencode_ui::toast::dismiss_id(self, id);
             }
         }
     }

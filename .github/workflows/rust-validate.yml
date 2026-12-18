@@ -25,6 +25,9 @@ jobs:
         working-directory: backend-rs
     steps:
       - uses: actions/checkout@v4
+        with:
+          # tests include_str! a fixture from the vendor submodule
+          submodules: true
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.99.1

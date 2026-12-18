@@ -74,7 +74,9 @@ use super::{SandboxMode, SandboxProfile};
 /// this name, so it must never change without orphaning existing state.
 pub const PROFILE_NAME: &str = "StarkSandbox";
 
+#[cfg_attr(not(windows), allow(dead_code))]
 const PROFILE_DISPLAY_NAME: &str = "Stark Sandbox";
+#[cfg_attr(not(windows), allow(dead_code))]
 const PROFILE_DESCRIPTION: &str = "Sandboxed agent processes spawned by Stark";
 
 /// Whether the AppContainer backend is switched on for this process. On
@@ -286,6 +288,7 @@ impl ContainerCommand {
 /// Quote one argument for a Windows command line (the standard
 /// backslash-before-quote / trailing-backslash rules). Unquoted when the
 /// argument needs no quoting.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn quote_arg(arg: &str) -> String {
     if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
         return arg.to_string();
@@ -322,6 +325,7 @@ pub(crate) fn quote_arg(arg: &str) -> String {
 /// Build a `CreateProcess` Unicode environment block: `KEY=VALUE\0` entries
 /// (deduplicated case-insensitively, last value wins, sorted by uppercased
 /// key for determinism) terminated by an extra NUL.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn build_env_block(env: &[(OsString, OsString)]) -> Vec<u16> {
     let mut by_upper: BTreeMap<String, (String, String)> = BTreeMap::new();
     for (key, value) in env {

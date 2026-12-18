@@ -6792,7 +6792,6 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "chrono-tz",
- "regex",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -6855,7 +6854,6 @@ name = "stark-voice"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
  "half",
  "hound",
  "log",
@@ -6867,12 +6865,10 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
- "sha2 0.10.9",
  "symphonia",
  "thiserror 2.0.21",
  "tokenizers",
  "tokio",
- "tokio-util",
  "transcribe-cpp",
  "uuid",
  "xn",

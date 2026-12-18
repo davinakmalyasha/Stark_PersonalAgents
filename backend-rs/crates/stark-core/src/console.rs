@@ -915,7 +915,7 @@ fn valid_duration_text(text: &str) -> bool {
         .find(|character: char| !(character.is_ascii_digit() || character == '.'))
         .unwrap_or(trimmed.len());
     let (number, unit) = trimmed.split_at(split);
-    if number.is_empty()
+    !(number.is_empty()
         || !number
             .chars()
             .all(|character| character.is_ascii_digit() || character == '.')
@@ -923,11 +923,7 @@ fn valid_duration_text(text: &str) -> bool {
         || number.starts_with('.')
         || number.ends_with('.')
         || number.parse::<f64>().is_err()
-        || !matches!(unit, "ms" | "s" | "m" | "h" | "d")
-    {
-        return false;
-    }
-    true
+        || !matches!(unit, "ms" | "s" | "m" | "h" | "d"))
 }
 
 fn valid_percent_text(text: &str) -> bool {

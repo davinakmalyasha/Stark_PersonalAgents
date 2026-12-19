@@ -1,0 +1,53 @@
+{
+  "upstream_pin": "f8f083ca7cc415e5080010bb64e58616b943a3c3",
+  "sources": [
+    "packages/core/src/tool/runtime.ts#effectiveName",
+    "packages/core/src/tool/plugin/{question,read,edit,patch,skill,artifact,opencode,cross-session,session-search,session-interrupt,mcp-resource,mcp-events}.ts",
+    "packages/core/src/tool/model-policy.ts",
+    "packages/core/test/artifact.test.ts",
+    "packages/core/test/tool-registry.test.ts"
+  ],
+  "effective_names": {
+    "ask_user_question": "question",
+    "apply_patch": "patch",
+    "artifact_create": "opencode_artifact_create",
+    "artifact_read": "opencode_artifact_read",
+    "artifact_update": "opencode_artifact_update",
+    "artifact_delete": "opencode_artifact_delete",
+    "opencode.models": "opencode_models",
+    "opencode.worktree_create": "opencode_worktree_create",
+    "opencode.worktree_list": "opencode_worktree_list",
+    "opencode.worktree_remove": "opencode_worktree_remove",
+    "opencode.list_mcp_resources": "opencode_list_mcp_resources",
+    "opencode.read_mcp_resource": "opencode_read_mcp_resource",
+    "opencode.list_mcp_events": "opencode_list_mcp_events",
+    "opencode.session.rename": "opencode_session_rename",
+    "opencode.session.move": "opencode_session_move",
+    "opencode.session.search": "opencode_session_search",
+    "opencode.session.read": "opencode_session_read",
+    "opencode.session.create": "opencode_session_create",
+    "opencode.session.prompt": "opencode_session_prompt",
+    "opencode.session.interrupt": "opencode_session_interrupt"
+  },
+  "schema_required": {
+    "question": ["questions"],
+    "patch": ["patchText"],
+    "read": ["path"],
+    "edit": ["path", "oldString", "newString"],
+    "skill": ["id"]
+  },
+  "schema_properties": {
+    "question": ["questions"],
+    "patch": ["patchText"],
+    "read": ["path", "offset", "limit"],
+    "edit": ["path", "oldString", "newString", "replaceAll"],
+    "skill": ["id"]
+  },
+  "visibility": {
+    "gpt-5-codex": {"hidden": ["edit", "write"], "visible_patch": true},
+    "gpt-4.1": {"hidden": ["patch"], "visible_patch": false},
+    "gpt-oss-120b": {"hidden": ["patch"], "visible_patch": false},
+    "deepseek-v4.1-flash": {"hidden": ["patch"], "visible_patch": false},
+    "claude-sonnet-4": {"hidden": ["patch"], "visible_patch": false}
+  }
+}

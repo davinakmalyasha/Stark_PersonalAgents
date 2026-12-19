@@ -7,6 +7,7 @@
 //! The re-exports below preserve the old `stark_contract::{Delta, AppState, …}`
 //! paths for one migration phase; new code should import `stark_protocol`.
 
+pub mod model_tool;
 pub mod tool;
 
 pub use stark_protocol::event::{Delta, ServerEvent};

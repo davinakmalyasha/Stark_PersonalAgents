@@ -1140,7 +1140,13 @@ fn freeform_tools(
                 return custom;
             }
             if let Some((custom, definition)) = freeform_patch(tool, formats) {
-                customs.insert("apply_patch".to_string(), definition);
+                let actual = tool
+                    .get("function")
+                    .and_then(|function| function.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("patch")
+                    .to_string();
+                customs.insert(actual, definition);
                 return custom;
             }
             tool.clone()
@@ -1156,7 +1162,8 @@ fn freeform_patch(tool: &Value, formats: &[String]) -> Option<(Value, FreeformCu
         return None;
     }
     let function = tool.get("function")?;
-    if function.get("name")?.as_str()? != "apply_patch" {
+    let tool_name = function.get("name")?.as_str()?;
+    if tool_name != "apply_patch" && tool_name != "patch" {
         return None;
     }
     let input = function.get("parameters")?;
@@ -1179,7 +1186,7 @@ fn freeform_patch(tool: &Value, formats: &[String]) -> Option<(Value, FreeformCu
     let custom = json!({
         "type": "custom",
         "custom": {
-            "name": "apply_patch",
+            "name": tool_name,
             "description": description,
             "format": {
                 "type": "grammar",
@@ -2322,7 +2329,11 @@ impl Provider {
         } else {
             &[]
         };
-        let (outgoing_tools, customs) = freeform_tools(tools, formats);
+        // Model-facing surface: upstream effective tool names, schemas and
+        // GPT-5+ patch/visibility policy. Internal dispatch keys are restored
+        // when the call comes back.
+        let projected = stark_contract::model_tool::project_specs(tools, &config.model);
+        let (outgoing_tools, customs) = freeform_tools(&projected, formats);
         let freeform = !customs.is_empty();
         let mut outgoing_messages = if freeform {
             freeform_messages(messages, &customs)
@@ -3389,6 +3400,120 @@ mod tests {
             field: "input".to_string(),
             options: false,
         }
+    }
+
+    #[tokio::test]
+    async fn request_body_uses_upstream_effective_tool_names_and_visibility() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(Value::Null));
+        let seen = captured.clone();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let separator = [13u8, 10u8, 13, 10];
+            loop {
+                let read = socket.read(&mut chunk).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                buffer.extend_from_slice(&chunk[..read]);
+                let Some(position) = buffer
+                    .windows(separator.len())
+                    .position(|window| window == separator)
+                else {
+                    continue;
+                };
+                let text = String::from_utf8_lossy(&buffer[..position]);
+                let length = text
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                if buffer.len() >= position + separator.len() + length {
+                    let body =
+                        &buffer[position + separator.len()..position + separator.len() + length];
+                    *seen.lock().unwrap() = serde_json::from_slice(body).unwrap();
+                    break;
+                }
+            }
+            let events = "data: [DONE]\n\n";
+            let mut response = Vec::new();
+            response.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n");
+            response
+                .extend_from_slice(format!("Content-Length: {}\r\n\r\n", events.len()).as_bytes());
+            response.extend_from_slice(events.as_bytes());
+            let _ = socket.write_all(&response).await;
+        });
+
+        let provider = Provider::new(ProviderConfig {
+            mode: "opencode".to_string(),
+            base_url: format!("http://{address}"),
+            api_key: "test".to_string(),
+            model: "gpt-5-codex".to_string(),
+        })
+        .unwrap();
+        let tools = vec![
+            apply_patch_tool(),
+            json!({"type":"function","function":{"name":"edit","description":"edit","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}),
+            json!({"type":"function","function":{"name":"write","description":"write","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}}),
+            json!({"type":"function","function":{"name":"read","description":"read","parameters":{"type":"object","properties":{"file_path":{"type":"string"}},"required":["file_path"]}}}),
+            json!({"type":"function","function":{"name":"opencode.session.rename","description":"rename","parameters":{"type":"object"}}}),
+            json!({"type":"function","function":{"name":"ask_user_question","description":"ask","parameters":{"type":"object"}}}),
+        ];
+        let mut stream = provider
+            .stream_chat(&[ChatMessage::user("hi")], &tools, 0.0)
+            .await
+            .unwrap();
+        let _ = stream.next().await;
+        let body = captured.lock().unwrap().clone();
+        let names: Vec<&str> = body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool["function"]["name"].as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["patch", "read", "opencode_session_rename", "question"]
+        );
+        assert_eq!(
+            body["tools"][0]["function"]["parameters"]["required"],
+            json!(["patchText"])
+        );
+        assert_eq!(
+            body["tools"][1]["function"]["parameters"]["required"],
+            json!(["path"])
+        );
+    }
+
+    #[test]
+    fn projected_patch_freeform_uses_upstream_name_and_patchtext_field() {
+        let internal = vec![apply_patch_tool()];
+        let projected = stark_contract::model_tool::project_specs(&internal, "gpt-5-codex");
+        assert_eq!(projected[0]["function"]["name"], json!("patch"));
+        assert_eq!(
+            projected[0]["function"]["parameters"]["required"],
+            json!(["patchText"])
+        );
+        let (converted, customs) = freeform_tools(&projected, &["text".into(), "lark".into()]);
+        assert!(customs.contains_key("patch"), "{:?}", customs.keys());
+        assert_eq!(customs["patch"].field, "patchText");
+        assert!(!customs.contains_key("apply_patch"));
+        assert_eq!(converted[0]["type"], json!("custom"));
+        assert_eq!(converted[0]["custom"]["name"], json!("patch"));
+        assert_eq!(
+            converted[0]["custom"]["format"]["grammar"]["definition"],
+            json!(patch_grammar())
+        );
     }
 
     #[test]

@@ -4502,7 +4502,8 @@ async fn run_agent_inner(
                 crate::websearch_tool::websearch_tool(&ctx, &args).await
             } else if call.function.name == "request_secret" {
                 crate::env_secrets::request_secret(&ctx, &args).await
-            } else if call.function.name == "ask_user_question" {
+            } else if call.function.name == "ask_user_question" || call.function.name == "question"
+            {
                 // Plan-review approval (replaces exit_plan_mode): when the
                 // tool result carries [PLAN APPROVED], flip plan -> build.
                 let outcome = stark_tools::dispatch(&call.function.name, &args, &tools).await;

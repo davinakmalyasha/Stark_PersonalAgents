@@ -34,15 +34,16 @@ pub fn tool_guidance(tools: &[String]) -> String {
                 .to_string(),
         );
     }
-    // Upstream's model-facing tool is `question`; keep guiding Stark's
-    // legacy `ask_user_question` alias with the same upstream sentence.
-    if let Some(tool) = tools
+    // The model-facing tool is upstream's `question`; internal specs may
+    // still carry the legacy `ask_user_question` key until projection.
+    if tools
         .iter()
-        .find(|tool| tool.as_str() == "question" || tool.as_str() == "ask_user_question")
+        .any(|tool| tool.as_str() == "question" || tool.as_str() == "ask_user_question")
     {
-        instructions.push(format!(
-            "- When a decision or clarification genuinely needs the user's input, including at the end of a turn (such as choosing a direction, picking between plan options, or confirming an action that needs approval), use the `{tool}` tool instead of asking in plain text. Do not ask unnecessary questions that you can resolve from the codebase or context."
-        ));
+        instructions.push(
+            "- When a decision or clarification genuinely needs the user's input, including at the end of a turn (such as choosing a direction, picking between plan options, or confirming an action that needs approval), use the `question` tool instead of asking in plain text. Do not ask unnecessary questions that you can resolve from the codebase or context."
+                .to_string(),
+        );
     }
     instructions.join("\n")
 }
@@ -83,11 +84,11 @@ Explore first. Use non-mutating reads, searches, static analysis, and checks to 
 
 The tool catalog stays the same across modes for request-cache stability. These plan-mode rules override any later tool description or guidance that suggests using mutation tools; those tools remain listed only to keep the request shape stable. Writes are blocked at dispatch with [BLOCKED]. Do not use todowrite to track this planning phase: it tracks implementation after an approved plan, while the plan itself belongs in the approval request.
 
-Resolve discoverable facts by inspection. Use ask_user_question only for user-owned choices or material ambiguity that inspection cannot answer. Do not ask the user where code lives or how current behavior works when you can find out.
+Resolve discoverable facts by inspection. Use question only for user-owned choices or material ambiguity that inspection cannot answer. Do not ask the user where code lives or how current behavior works when you can find out.
 
 Make the plan decision-complete: state the goal and success criteria; group implementation changes by subsystem; identify public API, schema, and data-flow changes; cover edge cases, failure modes, tests, acceptance criteria, and explicit assumptions. Keep it concise enough to review but detailed enough that another engineer can implement it without making design decisions.
 
-When ready, call ask_user_question with the complete plan markdown (starting with a # title) in the question detail and options ["Approve plan", "Keep planning"] with intent {"kind": "plan-review", "approve": "Approve plan"}. Make it the only and final tool call in that assistant response: approval flips the chat to build mode and implementation begins on a later turn; rejection keeps plan mode and returns feedback to incorporate. If the review channel is unavailable or aborted, stay in plan mode and ask the user to switch modes manually; do not proceed with implementation."#;
+When ready, call question with the complete plan markdown (starting with a # title) in the question detail and options ["Approve plan", "Keep planning"] with intent {"kind": "plan-review", "approve": "Approve plan"}. Make it the only and final tool call in that assistant response: approval flips the chat to build mode and implementation begins on a later turn; rejection keeps plan mode and returns feedback to incorporate. If the review channel is unavailable or aborted, stay in plan mode and ask the user to switch modes manually; do not proceed with implementation."#;
 
 const READ_ONLY_NOTE: &str = "You are READ-ONLY in this task. Do not edit files, run mutating commands, or call write tools. Inspect with the read-only tools available to your scope (read/grep/glob, read-only shell, files_changed). If the task needs writes, delegate it to a workspace agent instead of doing it yourself.";
 
@@ -172,9 +173,10 @@ mod tests {
             .replace("OpenCode", "Stark")
             .replace("${OPENCODE_TOOL_GUIDANCE}", &tool_guidance(&tools));
         assert_eq!(default_system_prompt(&tools), expected);
-        // The legacy alias renders the same guidance sentence with its own name.
+        // The internal legacy key still renders the upstream `question`
+        // sentence now that the model-facing tool is projected to `question`.
         let legacy = default_system_prompt(&["ask_user_question".to_string()]);
-        assert!(legacy.contains("use the `ask_user_question` tool"));
+        assert!(legacy.contains("use the `question` tool"));
         assert!(!legacy.contains("${OPENCODE_TOOL_GUIDANCE}"));
     }
 

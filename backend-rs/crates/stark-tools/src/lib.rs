@@ -2681,6 +2681,12 @@ async fn scrub_env_secrets(mut outcome: ToolOutcome, ctx: &ToolContext) -> ToolO
 }
 
 pub async fn dispatch(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcome {
+    // Provider-facing calls carry upstream effective names and argument
+    // keys (`question`, `patch` + `patchText`, `edit` + camelCase, …).
+    // Normalize them to Stark's internal dispatch keys before any gate.
+    let (internal, internal_args) = stark_contract::model_tool::internalize_call(name, args);
+    let name = internal.as_str();
+    let args = &internal_args;
     // Tool-input repair (upstream `opencode.tool.input.repair`):
     // alias foreign tool names when the target exists and the called
     // name does not, repair the input against the tool schema, and
@@ -5137,6 +5143,42 @@ There is no \"read\" tool"
             Mode::PLAIN,
         );
         assert!(names_of(&none).is_empty());
+    }
+
+    #[tokio::test]
+    async fn model_facing_calls_normalize_to_internal_dispatch_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ToolContext::new(dir.path(), "test-chat", Arc::new(QuestionBroker::new()))
+            .with_scope("developer");
+        std::fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
+        // Upstream read uses `path`, not `file_path`.
+        let read = dispatch("read", &json!({"path": "a.txt"}), &ctx).await;
+        assert!(!read.is_error, "{}", read.content);
+        assert!(read.content.contains("hello"), "{}", read.content);
+        // Upstream edit uses `path`, `oldString`, `newString`, `replaceAll`.
+        let edit = dispatch(
+            "edit",
+            &json!({"path": "a.txt", "oldString": "hello", "newString": "world"}),
+            &ctx,
+        )
+        .await;
+        assert!(!edit.is_error, "{}", edit.content);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "world\n"
+        );
+        // Upstream patch uses `patchText`; Stark's patch grammar is unchanged.
+        let patch = dispatch(
+            "patch",
+            &json!({"patchText": "*** Begin Patch\n*** Add File: b.txt\n+created\n*** End Patch"}),
+            &ctx,
+        )
+        .await;
+        assert!(!patch.is_error, "{}", patch.content);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("b.txt")).unwrap(),
+            "created\n"
+        );
     }
 
     fn names_of(specs: &[serde_json::Value]) -> Vec<String> {

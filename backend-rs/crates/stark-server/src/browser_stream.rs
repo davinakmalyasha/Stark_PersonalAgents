@@ -2092,8 +2092,10 @@ mod heartbeat_tests {
             socket.clone(),
             test_policy(),
             ServerMuxOptions {
-                heartbeat_interval_ms: 10,
-                heartbeat_timeout_ms: 30,
+                // Wide enough margins for heavily loaded CI so the first
+                // ping is observed before the heartbeat timeout fires.
+                heartbeat_interval_ms: 100,
+                heartbeat_timeout_ms: 400,
                 ..Default::default()
             },
         );

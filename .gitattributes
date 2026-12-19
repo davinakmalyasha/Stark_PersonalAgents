@@ -9,3 +9,4 @@ backend-rs/crates/stark-tools/src/builtin_skills/*.md text eol=lf
 backend-rs/crates/stark-tools/src/builtin_skills/**/*.md text eol=lf
 backend-rs/crates/stark-server/src/command_templates/*.txt text eol=lf
 backend-rs/crates/stark-tools/src/codemode/testdata/opencode_catalog.txt text eol=lf
+backend-rs/crates/stark-contract/src/*.txt text eol=lf

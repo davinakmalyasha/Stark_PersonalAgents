@@ -151,6 +151,9 @@ pub struct ModelSpec {
     pub id: String,
     #[serde(default)]
     pub label: String,
+    /// Upstream model catalog `family` (models.dev); drives Kimi prompt matching.
+    #[serde(default)]
+    pub family: Option<String>,
     #[serde(default)]
     pub context: Option<usize>,
     #[serde(default)]
@@ -290,6 +293,7 @@ impl ProvidersFile {
                         ModelSpec {
                             id: "deepseek-v4.1-flash".to_string(),
                             label: "DeepSeek V4.1 Flash".to_string(),
+                            family: None,
                             context: Some(131_072),
                             reasoning: true,
                             freeform: Vec::new(),
@@ -313,6 +317,7 @@ impl ProvidersFile {
                         ModelSpec {
                             id: "mimo-v2.6-flash".to_string(),
                             label: "MiMo V2.6 Flash".to_string(),
+                            family: None,
                             context: None,
                             reasoning: true,
                             freeform: Vec::new(),
@@ -333,6 +338,7 @@ impl ProvidersFile {
                         ModelSpec {
                             id: "mimo-v2.6-pro".to_string(),
                             label: "MiMo V2.6 Pro".to_string(),
+                            family: None,
                             context: None,
                             reasoning: true,
                             freeform: Vec::new(),
@@ -353,6 +359,7 @@ impl ProvidersFile {
                         ModelSpec {
                             id: "muse-spark-1.3-contributor".to_string(),
                             label: "Muse Spark 1.3 Contributor".to_string(),
+                            family: None,
                             context: None,
                             reasoning: true,
                             freeform: Vec::new(),
@@ -384,6 +391,7 @@ impl ProvidersFile {
                     ModelSpec {
                         id: "deepseek/deepseek-v4.1-flash-1017".to_string(),
                         label: "DeepSeek V4.1 Flash (OpenRouter)".to_string(),
+                        family: None,
                         context: Some(131_072),
                         reasoning: false,
                         freeform: Vec::new(),
@@ -414,6 +422,7 @@ impl ProvidersFile {
                     ModelSpec {
                         id: "deepseek-chat".to_string(),
                         label: "DeepSeek Chat".to_string(),
+                        family: None,
                         context: Some(65_536),
                         reasoning: false,
                         freeform: Vec::new(),
@@ -441,6 +450,7 @@ impl ProvidersFile {
                     ModelSpec {
                         id: "deepseek/deepseek-v4.1-flash".to_string(),
                         label: "DeepSeek V4.1 Flash (Command)".to_string(),
+                        family: None,
                         context: None,
                         reasoning: true,
                         freeform: Vec::new(),

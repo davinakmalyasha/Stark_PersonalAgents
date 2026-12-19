@@ -77,6 +77,7 @@ pub fn parse_model_ref(model: &str) -> ModelRefParts {
 pub struct ModelInfoLite {
     pub name: String,
     pub model_id: String,
+    pub family: Option<String>,
     pub package: Option<String>,
     pub settings_text_verbosity: Option<String>,
     pub variant_text_verbosity: Option<String>,
@@ -112,6 +113,7 @@ pub fn resolve_model_info(harness_root: &Path, parts: &ModelRefParts) -> ModelIn
                         model.label.clone()
                     },
                     model_id: model.id.clone(),
+                    family: model.family.clone(),
                     package: model.package.clone(),
                     settings_text_verbosity: settings_text_verbosity(settings),
                     variant_text_verbosity: variant_tv,
@@ -139,8 +141,11 @@ pub fn resolve_model_info(harness_root: &Path, parts: &ModelRefParts) -> ModelIn
 const PROMPT_GPT: &str = include_str!("plugins/gpt.txt");
 const PROMPT_GPT_6_2: &str = include_str!("plugins/gpt-6.2.txt");
 const PROMPT_GPT_ASTRA: &str = include_str!("plugins/gpt-astra.txt");
+const PROMPT_GPT_ASTRA_6_3: &str = include_str!("plugins/gpt-astra-6.3.txt");
 const PROMPT_ANTHROPIC: &str = include_str!("plugins/anthropic.txt");
 const PROMPT_META: &str = include_str!("plugins/meta.txt");
+const PROMPT_META_EMBER: &str = include_str!("plugins/meta-ember.txt");
+const PROMPT_KIMI: &str = include_str!("plugins/kimi.txt");
 const PROMPT_TRINITY: &str = include_str!("plugins/trinity.txt");
 
 const GPT_6_2_PREFIXES: &[&str] = &[
@@ -149,54 +154,125 @@ const GPT_6_2_PREFIXES: &[&str] = &[
     "gpt-62",
     "gpt-latest",
     "gpt-sol-latest",
-    "gpt-astra-latest",
     "gpt-terra-latest",
 ];
 
-fn optimize_rules(model_id: &str) -> Vec<(&'static str, bool /*append*/)> {
-    let id = model_id.to_lowercase();
+/// Upstream `ModelMatch` consumed by the optimize rules (id, display name
+/// and catalog family). The family takes precedence for Kimi ids that do not
+/// spell "kimi" (e.g. `k3.1-pro` with family `kimi-pro`).
+#[derive(Clone, Copy, Debug)]
+pub struct OptimizeModel<'a> {
+    pub id: &'a str,
+    pub name: Option<&'a str>,
+    pub family: Option<&'a str>,
+}
+
+#[derive(Clone, Copy)]
+enum OptimizeMode {
+    Override,
+    Append,
+    AfterFirstLine,
+}
+
+fn openai_optimize(model: OptimizeModel<'_>) -> Option<(&'static str, OptimizeMode)> {
+    let id = model.id.to_lowercase();
+    if id.contains("gpt-astra-latest") {
+        return Some((PROMPT_GPT_ASTRA_6_3, OptimizeMode::Override));
+    }
+    if GPT_6_2_PREFIXES.iter().any(|prefix| id.contains(prefix)) {
+        return Some((PROMPT_GPT_6_2, OptimizeMode::Override));
+    }
+    if !id.contains("gpt") {
+        return None;
+    }
+    if !id.contains("astra") {
+        return Some((PROMPT_GPT, OptimizeMode::Override));
+    }
+    let pattern = regex::Regex::new(r"gpt-(\d)(?:[.-]?(\d+))?-astra\b").expect("optimize regex");
+    let Some(captures) = pattern.captures(&id) else {
+        return Some((PROMPT_GPT_ASTRA, OptimizeMode::Override));
+    };
+    let major: u32 = captures
+        .get(1)
+        .and_then(|m| m.as_str().parse().ok())
+        .unwrap_or(0);
+    let minor: u32 = captures
+        .get(2)
+        .and_then(|m| m.as_str().parse().ok())
+        .unwrap_or(0);
+    if major > 6 || (major == 6 && minor >= 3) {
+        Some((PROMPT_GPT_ASTRA_6_3, OptimizeMode::Override))
+    } else {
+        Some((PROMPT_GPT_ASTRA, OptimizeMode::Override))
+    }
+}
+
+fn optimize_rules(model: OptimizeModel<'_>) -> Vec<(&'static str, OptimizeMode)> {
+    let id = model.id.to_lowercase();
     let mut rules = Vec::new();
     // opencode.prompt.openai (override)
-    if GPT_6_2_PREFIXES.iter().any(|prefix| id.contains(prefix)) {
-        rules.push((PROMPT_GPT_6_2, false));
-    } else if id.contains("gpt") {
-        rules.push((
-            if id.contains("astra") {
-                PROMPT_GPT_ASTRA
-            } else {
-                PROMPT_GPT
-            },
-            false,
-        ));
+    if let Some(rule) = openai_optimize(model) {
+        rules.push(rule);
     }
     // opencode.prompt.anthropic (append)
     if id.contains("claude") {
-        rules.push((PROMPT_ANTHROPIC, true));
+        rules.push((PROMPT_ANTHROPIC, OptimizeMode::Append));
     }
     // opencode.prompt.arcee (override)
     if id.contains("trinity") {
-        rules.push((PROMPT_TRINITY, false));
+        rules.push((PROMPT_TRINITY, OptimizeMode::Override));
     }
-    // opencode.prompt.meta (append)
+    // opencode.prompt.meta: Muse Ember inserts after the opening line,
+    // then the generic Muse prompt appends.
+    if id.contains("muse-ember") {
+        rules.push((PROMPT_META_EMBER, OptimizeMode::AfterFirstLine));
+    }
     if id.contains("muse") {
-        rules.push((PROMPT_META, true));
+        rules.push((PROMPT_META, OptimizeMode::Append));
+    }
+    // opencode.prompt.kimi (append): catalogued models decide by family
+    // alone; the id/name fallback only covers uncatalogued models.
+    if let Some(family) = model.family.filter(|family| !family.is_empty()) {
+        if family.to_lowercase().starts_with("kimi") {
+            rules.push((PROMPT_KIMI, OptimizeMode::Append));
+        }
+    } else {
+        let haystack = format!("{} {}", model.id, model.name.unwrap_or("")).to_lowercase();
+        if haystack.contains("kimi") {
+            rules.push((PROMPT_KIMI, OptimizeMode::Append));
+        }
     }
     rules
 }
 
-/// Pure mirror of the four optimize hooks (`OptimizePlugin.apply`):
+fn combine_optimize(text: String, rendered: &str, mode: OptimizeMode) -> String {
+    match mode {
+        OptimizeMode::Override => rendered.to_string(),
+        OptimizeMode::Append => format!("{text}\n\n{rendered}"),
+        OptimizeMode::AfterFirstLine => {
+            let Some(newline) = text.find('\n') else {
+                return format!("{text}\n\n{rendered}");
+            };
+            let head = &text[..newline];
+            let tail = text[newline + 1..].trim_start_matches('\n');
+            if tail.is_empty() {
+                format!("{head}\n\n{rendered}")
+            } else {
+                format!("{head}\n\n{}\n\n{tail}", rendered.trim_end())
+            }
+        }
+    }
+}
+
+/// Pure mirror of the optimize prompt hooks (`OptimizePlugin.apply`):
 /// folds each matching template over `base` in registration order.
 /// Skipped entirely when the agent defines its own system text
 /// (upstream checks `agent.system`).
-pub fn apply_optimize(base: &str, model_id: &str, tool_names: &[String]) -> String {
+pub fn apply_optimize(base: &str, model: OptimizeModel<'_>, tool_names: &[String]) -> String {
     let mut text = base.to_string();
-    for (template, append) in optimize_rules(model_id) {
+    for (template, mode) in optimize_rules(model) {
         let rendered = crate::prompt::render_system_prompt(template, tool_names);
-        text = if append {
-            format!("{text}\n\n{rendered}")
-        } else {
-            rendered
-        };
+        text = combine_optimize(text, &rendered, mode);
     }
     text
 }
@@ -2354,28 +2430,125 @@ mod tests {
         assert!(missing.users.is_none());
     }
 
+    fn optimize_model<'a>(id: &'a str) -> OptimizeModel<'a> {
+        OptimizeModel {
+            id,
+            name: Some(id),
+            family: None,
+        }
+    }
+
     #[test]
     fn optimize_rules_match_upstream_matrix() {
-        let rules = |id: &str| optimize_rules(id).len();
+        let rules = |id: &str| optimize_rules(optimize_model(id)).len();
         assert_eq!(rules("gpt-6.2-sol"), 1);
         assert_eq!(rules("openai/gpt-latest"), 1);
         assert_eq!(rules("gpt-5-codex"), 1);
         assert_eq!(rules("claude-sonnet-4-5"), 1);
         assert_eq!(rules("trinity-large"), 1);
         assert_eq!(rules("muse-spark-1.3"), 1);
+        assert_eq!(rules("muse-ember-1.1"), 2);
+        assert_eq!(rules("kimi-k2"), 1);
         assert_eq!(rules("deepseek-v4-flash"), 0);
+        // Family decides Kimi even when the id does not spell kimi; a
+        // non-Kimi family is not overridden by an incidental id substring.
+        assert_eq!(
+            apply_optimize(
+                "BASE",
+                OptimizeModel {
+                    id: "k3.1-pro",
+                    name: Some("Kimi K3"),
+                    family: Some("kimi-pro"),
+                },
+                &[],
+            ),
+            format!("BASE\n\n{}", PROMPT_KIMI)
+        );
+        assert_eq!(
+            apply_optimize(
+                "BASE",
+                OptimizeModel {
+                    id: "qwen/qwen3.8-27b-kimiko",
+                    name: None,
+                    family: Some("qwen"),
+                },
+                &[],
+            ),
+            "BASE"
+        );
         // Muse is also not gpt/claude: append rules stack on override bases.
-        let appended = apply_optimize("BASE", "claude-sonnet-4-5", &[]);
+        let appended = apply_optimize("BASE", optimize_model("claude-sonnet-4-5"), &[]);
         assert!(
             appended.starts_with("BASE\n\n# Code comments"),
             "{appended}"
         );
-        let overridden = apply_optimize("BASE", "gpt-5-codex", &["shell".to_string()]);
+        let overridden = apply_optimize(
+            "BASE",
+            optimize_model("gpt-5-codex"),
+            &["shell".to_string()],
+        );
         assert!(
             overridden.starts_with("You are an AI agent running in OpenCode"),
             "{overridden}"
         );
         assert!(!overridden.starts_with("BASE"));
+        // GPT-6.2 Astra uses the 6.2 prompt; 6.3+ Astra uses the 6.3 prompt.
+        assert_eq!(
+            apply_optimize("BASE", optimize_model("gpt-6.2-astra"), &[]),
+            crate::prompt::render_system_prompt(PROMPT_GPT_6_2, &[])
+        );
+        assert_eq!(
+            apply_optimize("BASE", optimize_model("gpt-6.3-astra"), &[]),
+            crate::prompt::render_system_prompt(PROMPT_GPT_ASTRA_6_3, &[])
+        );
+        // Muse Ember inserts after the opening line and keeps the rest.
+        let base = "HEAD\nTAIL";
+        let ember = apply_optimize(base, optimize_model("muse-ember-1.1"), &[]);
+        let ember_rendered = crate::prompt::render_system_prompt(PROMPT_META_EMBER, &[]);
+        assert!(
+            ember.starts_with(&format!("HEAD\n\n{}\n\nTAIL", ember_rendered.trim_end())),
+            "{ember}"
+        );
+        assert!(
+            ember.ends_with(&crate::prompt::render_system_prompt(PROMPT_META, &[])),
+            "generic Muse prompt appends after Ember"
+        );
+        assert!(!ember.contains("${OPENCODE_TOOL_GUIDANCE}"));
+    }
+
+    #[test]
+    fn embedded_optimize_templates_are_lf_and_match_upstream() {
+        for (name, text) in [
+            ("anthropic.txt", PROMPT_ANTHROPIC),
+            ("gpt.txt", PROMPT_GPT),
+            ("gpt-6.2.txt", PROMPT_GPT_6_2),
+            ("gpt-astra.txt", PROMPT_GPT_ASTRA),
+            ("gpt-astra-6.3.txt", PROMPT_GPT_ASTRA_6_3),
+            ("kimi.txt", PROMPT_KIMI),
+            ("meta.txt", PROMPT_META),
+            ("meta-ember.txt", PROMPT_META_EMBER),
+            ("trinity.txt", PROMPT_TRINITY),
+        ] {
+            assert!(
+                !text.contains('\r'),
+                "embedded template {name} contains CR bytes"
+            );
+            let upstream = std::path::Path::new(
+                "../../../vendor/opencode/packages/core/src/plugin/system-prompt",
+            )
+            .join(name);
+            let upstream_path = if upstream.exists() {
+                upstream
+            } else {
+                std::path::Path::new(
+                    "../../../../vendor/opencode/packages/core/src/plugin/system-prompt",
+                )
+                .join(name)
+            };
+            if let Ok(expected) = std::fs::read_to_string(&upstream_path) {
+                assert_eq!(text, expected, "{name} diverges from upstream bytes");
+            }
+        }
     }
 
     #[test]

@@ -1745,9 +1745,17 @@ fn apply_prompt_plugins(
     let base = if agent_has_system {
         base
     } else {
-        plugins::apply_optimize(&base, &parts.id, tool_names)
+        plugins::apply_optimize(
+            &base,
+            plugins::OptimizeModel {
+                id: &info.model_id,
+                name: Some(&info.name),
+                family: info.family.as_deref(),
+            },
+            tool_names,
+        )
     };
-    format!("{base}\n\n{}", plugins::identity_part(&info, &parts))
+    format!("{base}\n{}", plugins::identity_part(&info, &parts))
 }
 
 /// Composes the exact system prompt a new session would receive (agent
@@ -5627,8 +5635,11 @@ fn join_system_parts(system_base: &str, initial: &[crate::instructions::Rendered
     parts
         .into_iter()
         .filter(|part| !part.is_empty())
+        // Upstream OpenAI Chat (and the shared system flattening used by
+        // Gemini) joins system parts with a single newline; instruction
+        // sources inside the instructions part already carry "\n\n".
         .collect::<Vec<_>>()
-        .join("\n\n")
+        .join("\n")
 }
 
 /// Rebuilds the provider message list from durable entries after a

@@ -34,11 +34,15 @@ pub fn tool_guidance(tools: &[String]) -> String {
                 .to_string(),
         );
     }
-    if tools.iter().any(|tool| tool == "ask_user_question") {
-        instructions.push(
-            "- When a decision or clarification genuinely needs the user's input, including at the end of a turn (such as choosing a direction, picking between plan options, or confirming an action that needs approval), use the `ask_user_question` tool instead of asking in plain text. Do not ask unnecessary questions that you can resolve from the codebase or context."
-                .to_string(),
-        );
+    // Upstream's model-facing tool is `question`; keep guiding Stark's
+    // legacy `ask_user_question` alias with the same upstream sentence.
+    if let Some(tool) = tools
+        .iter()
+        .find(|tool| tool.as_str() == "question" || tool.as_str() == "ask_user_question")
+    {
+        instructions.push(format!(
+            "- When a decision or clarification genuinely needs the user's input, including at the end of a turn (such as choosing a direction, picking between plan options, or confirming an action that needs approval), use the `{tool}` tool instead of asking in plain text. Do not ask unnecessary questions that you can resolve from the codebase or context."
+        ));
     }
     instructions.join("\n")
 }
@@ -68,7 +72,8 @@ ${OPENCODE_TOOL_GUIDANCE}
 
 # Working in codebases
 - Keep changes consistent with the structure, naming, style, and patterns of the surrounding code.
-- Treat unfamiliar files or changes as potential user work and investigate before deleting or overwriting them."#;
+- Treat unfamiliar files or changes as potential user work and investigate before deleting or overwriting them.
+"#;
 
 const SUBAGENT_NOTE: &str = "You are a subagent. Your final message is your report to the parent: state what changed, the files you touched, verification evidence, and unresolved risks. Do not ask the user questions; report blockers to the parent.";
 
@@ -151,6 +156,26 @@ mod tests {
         let bare = default_system_prompt(&["read".to_string()]);
         assert!(!bare.contains("Prefer dedicated tools"));
         assert!(!bare.contains("Use the write tool"));
+    }
+
+    #[test]
+    fn default_prompt_bytes_match_upstream_template_after_brand_substitution() {
+        let upstream_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../vendor/opencode/packages/core/src/session/runner/prompt/system.txt");
+        let upstream = std::fs::read_to_string(&upstream_path)
+            .unwrap_or_else(|error| panic!("read {}: {error}", upstream_path.display()));
+        let tools: Vec<String> = ["shell", "write", "edit", "question"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let expected = upstream
+            .replace("OpenCode", "Stark")
+            .replace("${OPENCODE_TOOL_GUIDANCE}", &tool_guidance(&tools));
+        assert_eq!(default_system_prompt(&tools), expected);
+        // The legacy alias renders the same guidance sentence with its own name.
+        let legacy = default_system_prompt(&["ask_user_question".to_string()]);
+        assert!(legacy.contains("use the `ask_user_question` tool"));
+        assert!(!legacy.contains("${OPENCODE_TOOL_GUIDANCE}"));
     }
 
     #[test]

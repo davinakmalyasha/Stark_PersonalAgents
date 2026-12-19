@@ -130,8 +130,8 @@ pub fn assemble(
         } else {
             empty_source("core/home-memory")
         },
-        crate::instructions::machines_source(input.machines),
         skill_guidance_source(input.skills),
+        crate::instructions::machines_source(input.machines),
         discovery_source(input.harness_root, input.workspace, true),
         builtins_source(input.harness_root, input.workspace, input.cwd),
         cwd_instructions_source(input.workspace, input.cwd, has_stored_cwd, true),

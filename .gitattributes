@@ -1,3 +1,11 @@
 desktop-rune/vendor/** linguist-vendored
 desktop-rune/web/** linguist-vendored
 desktop-rune/web/pkg/** linguist-generated
+
+# Embedded prompt, skill, and command assets are compiled with include_str!:
+# working-tree bytes must stay LF on Windows/macOS/Linux alike.
+backend-rs/crates/stark-core/src/plugins/*.txt text eol=lf
+backend-rs/crates/stark-tools/src/builtin_skills/*.md text eol=lf
+backend-rs/crates/stark-tools/src/builtin_skills/**/*.md text eol=lf
+backend-rs/crates/stark-server/src/command_templates/*.txt text eol=lf
+backend-rs/crates/stark-tools/src/codemode/testdata/opencode_catalog.txt text eol=lf

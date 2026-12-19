@@ -13142,25 +13142,32 @@ async fn pending_handler(State(state): State<ServerState>) -> Json<Value> {
 /// Upstream `mcp.resource.catalog` (`GET /api/mcp/resource`): the
 /// catalog across connected servers, raw (the model tool filters
 /// `ui://` app views; the HTTP catalog does not).
-async fn mcp_resource_catalog_handler() -> Json<Value> {
+async fn mcp_resource_catalog_handler(
+    State(state): State<ServerState>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
     let catalog = stark_tools::McpManager::global()
         .map(|manager| manager.resource_catalog())
         .unwrap_or_else(|| json!({"resources": [], "templates": []}));
-    Json(json!({"data": catalog}))
+    aliases::location_json(&state, &query, catalog)
 }
 
 // ---------------------------------------------------------------------------
 // Integrations + credentials (upstream integration/credential groups;
 // Stark envelope is `{data}` instead of Location.response — divergence).
 
-async fn integration_list_handler(State(state): State<ServerState>) -> Json<Value> {
+async fn integration_list_handler(
+    State(state): State<ServerState>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
     let data = stark_core::integrations::list_integrations(&state.store, &state.harness_root).await;
-    Json(json!({"data": data}))
+    aliases::location_json(&state, &query, json!(data))
 }
 
 async fn integration_get_handler(
     State(state): State<ServerState>,
     Path(integration_id): Path<String>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     match stark_core::integrations::get_integration(
         &state.store,
@@ -13169,7 +13176,7 @@ async fn integration_get_handler(
     )
     .await
     {
-        Some(info) => Json(json!({"data": info})).into_response(),
+        Some(info) => aliases::location_json(&state, &query, info),
         None => not_found(format!("integration not found: {integration_id}")).into_response(),
     }
 }
@@ -13297,6 +13304,7 @@ async fn integration_connect_external_handler(
 async fn integration_oauth_connect_handler(
     State(state): State<ServerState>,
     Path(integration_id): Path<String>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
     Json(request): Json<Value>,
 ) -> Response {
     let label = request
@@ -13318,7 +13326,7 @@ async fn integration_oauth_connect_handler(
         return match stark_core::console::begin_device_attempt(&state.store, answer.as_ref(), label)
             .await
         {
-            Ok(attempt) => Json(json!({"data": attempt})).into_response(),
+            Ok(attempt) => aliases::location_json(&state, &query, attempt),
             Err(error) => bad_request(error).into_response(),
         };
     }
@@ -13326,7 +13334,7 @@ async fn integration_oauth_connect_handler(
         return bad_request("MCP manager is not initialized".to_string()).into_response();
     };
     match manager.begin_oauth_attempt(&integration_id, label).await {
-        Ok(attempt) => Json(json!({"data": attempt})).into_response(),
+        Ok(attempt) => aliases::location_json(&state, &query, attempt),
         Err(error) => {
             if error.starts_with("integration not found") {
                 not_found(error).into_response()
@@ -13338,11 +13346,13 @@ async fn integration_oauth_connect_handler(
 }
 
 async fn integration_oauth_status_handler(
+    State(state): State<ServerState>,
     Path((integration_id, attempt_id)): Path<(String, String)>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     if integration_id == stark_core::console::INTEGRATION_ID {
         return match stark_core::console::device_attempt_status(&attempt_id) {
-            Some(status) => Json(json!({"data": status})).into_response(),
+            Some(status) => aliases::location_json(&state, &query, status),
             None => not_found(format!("attempt not found: {attempt_id}")).into_response(),
         };
     }
@@ -13350,7 +13360,7 @@ async fn integration_oauth_status_handler(
         return not_found(format!("attempt not found: {attempt_id}")).into_response();
     };
     match manager.oauth_attempt_status(&integration_id, &attempt_id) {
-        Some(status) => Json(json!({"data": status})).into_response(),
+        Some(status) => aliases::location_json(&state, &query, status),
         None => not_found(format!("attempt not found: {attempt_id}")).into_response(),
     }
 }
@@ -13394,17 +13404,20 @@ async fn integration_oauth_cancel_handler(
     StatusCode::NO_CONTENT.into_response()
 }
 
-async fn websearch_providers_handler(State(state): State<ServerState>) -> Response {
-    let _ = &state;
-    Json(json!({"data": stark_store::websearch::providers()})).into_response()
+async fn websearch_providers_handler(
+    State(state): State<ServerState>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    aliases::location_json(&state, &query, json!(stark_store::websearch::providers()))
 }
 
 async fn websearch_query_handler(
     State(state): State<ServerState>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
     Json(request): Json<Value>,
 ) -> Response {
-    let query = request.get("query").and_then(Value::as_str).unwrap_or("");
-    if query.trim().is_empty() {
+    let query_text = request.get("query").and_then(Value::as_str).unwrap_or("");
+    if query_text.trim().is_empty() {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"_tag": "InvalidRequestError", "message": "query is required"})),
@@ -13412,14 +13425,15 @@ async fn websearch_query_handler(
             .into_response();
     }
     let provider = request.get("providerID").and_then(Value::as_str);
-    match stark_store::websearch::query(&state.store, query, provider, None).await {
-        Ok((provider_id, results)) => Json(json!({
-            "data": {
+    match stark_store::websearch::query(&state.store, query_text, provider, None).await {
+        Ok((provider_id, results)) => aliases::location_json(
+            &state,
+            &query,
+            json!({
                 "providerID": provider_id,
                 "results": results.iter().map(|hit| hit.json()).collect::<Vec<_>>(),
-            }
-        }))
-        .into_response(),
+            }),
+        ),
         Err(error) => {
             let unavailable = error.status == Some(503)
                 || error.message.contains("not connected")
@@ -13442,9 +13456,12 @@ async fn websearch_query_handler(
     }
 }
 
-async fn usage_limits_handler(State(state): State<ServerState>) -> Response {
+async fn usage_limits_handler(
+    State(state): State<ServerState>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
     match stark_core::console::usage_limits(&state.store).await {
-        Ok(info) => Json(json!({"data": info})).into_response(),
+        Ok(info) => aliases::location_json(&state, &query, info.unwrap_or(Value::Null)),
         Err(error) => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({"error": error})),
@@ -13456,6 +13473,7 @@ async fn usage_limits_handler(State(state): State<ServerState>) -> Response {
 async fn integration_command_connect_handler(
     State(state): State<ServerState>,
     Path(integration_id): Path<String>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
     Json(request): Json<Value>,
 ) -> Response {
     let method_id = request
@@ -13475,16 +13493,18 @@ async fn integration_command_connect_handler(
     )
     .await
     {
-        Ok(attempt) => Json(json!({"data": attempt})).into_response(),
+        Ok(attempt) => aliases::location_json(&state, &query, attempt),
         Err(error) => bad_request(error).into_response(),
     }
 }
 
 async fn integration_command_status_handler(
+    State(state): State<ServerState>,
     Path((integration_id, attempt_id)): Path<(String, String)>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     match stark_core::integrations::command_attempt_status(&integration_id, &attempt_id) {
-        Some(status) => Json(json!({"data": status})).into_response(),
+        Some(status) => aliases::location_json(&state, &query, status),
         None => not_found(format!("attempt not found: {attempt_id}")).into_response(),
     }
 }
@@ -13908,6 +13928,7 @@ fn mcp_apps_disabled() -> Response {
 async fn mcp_app_resource_handler(
     State(state): State<ServerState>,
     Path(server): Path<String>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
     Json(request): Json<Value>,
 ) -> Response {
     if !stark_config::flags::enabled("mcp_apps") {
@@ -13946,7 +13967,7 @@ async fn mcp_app_resource_handler(
             .into_response();
     }
     match manager.read_resource(&server, uri, &ctx).await {
-        Ok(content) => Json(json!({"data": content})).into_response(),
+        Ok(content) => aliases::location_json(&state, &query, content),
         Err(error) => {
             if error.starts_with("unknown MCP server") {
                 not_found(error).into_response()
@@ -13960,6 +13981,7 @@ async fn mcp_app_resource_handler(
 async fn mcp_app_call_handler(
     State(state): State<ServerState>,
     Path(server): Path<String>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
     Json(request): Json<Value>,
 ) -> Response {
     if !stark_config::flags::enabled("mcp_apps") {
@@ -14033,7 +14055,7 @@ async fn mcp_app_call_handler(
             if let Some(meta) = result.get("_meta") {
                 out["_meta"] = meta.clone();
             }
-            Json(json!({"data": out})).into_response()
+            aliases::location_json(&state, &query, out)
         }
         Err(error) => bad_request(error).into_response(),
     }
@@ -16869,11 +16891,14 @@ fn artifact_error_response(error: &stark_tools::artifacts::ArtifactError) -> Res
     (code, Json(body)).into_response()
 }
 
-async fn artifact_providers_handler() -> Response {
+async fn artifact_providers_handler(
+    State(state): State<ServerState>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
     if !stark_tools::artifacts::enabled() {
         return artifact_error_response(&stark_tools::artifacts::ArtifactError::Disabled);
     }
-    Json(json!({"data": stark_tools::artifacts::providers()})).into_response()
+    aliases::location_json(&state, &query, json!(stark_tools::artifacts::providers()))
 }
 
 async fn artifact_list_route(
@@ -16887,7 +16912,7 @@ async fn artifact_list_route(
     )
     .await
     {
-        Ok(items) => Json(json!({"data": items})).into_response(),
+        Ok(items) => aliases::location_json(&state, &query, json!(items)),
         Err(error) => artifact_error_response(&error),
     }
 }
@@ -16913,6 +16938,7 @@ fn artifact_files_from(
 
 async fn artifact_create_route(
     State(state): State<ServerState>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
     Json(request): Json<Value>,
 ) -> Response {
     if let Some(session_id) = request.get("sessionID").and_then(Value::as_str)
@@ -16959,7 +16985,7 @@ async fn artifact_create_route(
         directory: state.harness_root.to_string_lossy().to_string(),
     };
     match stark_tools::artifacts::create_artifact(&state.store, &state.harness_root, input).await {
-        Ok(info) => Json(json!({"data": info})).into_response(),
+        Ok(info) => aliases::location_json(&state, &query, info),
         Err(error) => artifact_error_response(&error),
     }
 }
@@ -16967,11 +16993,12 @@ async fn artifact_create_route(
 async fn artifact_get_route(
     State(state): State<ServerState>,
     Path(artifact_id): Path<String>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     match stark_tools::artifacts::get_artifact(&state.store, &state.harness_root, &artifact_id)
         .await
     {
-        Ok(content) => Json(json!({"data": content})).into_response(),
+        Ok(content) => aliases::location_json(&state, &query, content),
         Err(error) => artifact_error_response(&error),
     }
 }
@@ -16979,6 +17006,7 @@ async fn artifact_get_route(
 async fn artifact_update_route(
     State(state): State<ServerState>,
     Path(artifact_id): Path<String>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
     Json(request): Json<Value>,
 ) -> Response {
     if let Some(session_id) = request.get("sessionID").and_then(Value::as_str)
@@ -17025,7 +17053,7 @@ async fn artifact_update_route(
     )
     .await
     {
-        Ok(info) => Json(json!({"data": info})).into_response(),
+        Ok(info) => aliases::location_json(&state, &query, info),
         Err(error) => artifact_error_response(&error),
     }
 }
@@ -22655,7 +22683,16 @@ mod tests {
             .await
             .unwrap();
 
-        let listed = integration_list_handler(State(state.clone())).await;
+        let listed = integration_list_handler(
+            State(state.clone()),
+            Query(std::collections::HashMap::new()),
+        )
+        .await;
+        let body = axum::body::to_bytes(listed.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let listed: Value = serde_json::from_slice(&body).unwrap();
+        assert!(listed["location"]["directory"].is_string(), "{listed}");
         let data = &listed["data"];
         let info = data
             .as_array()

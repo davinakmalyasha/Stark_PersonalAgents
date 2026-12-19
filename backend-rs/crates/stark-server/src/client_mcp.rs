@@ -48,6 +48,7 @@ fn valid_name(name: &str) -> bool {
 }
 
 pub async fn client_mcp_token_handler(
+    State(state): State<ServerState>,
     Query(params): Query<std::collections::HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Response {
@@ -68,10 +69,11 @@ pub async fn client_mcp_token_handler(
         return bad_request("name must match ^[a-zA-Z0-9_-]+$".to_string()).into_response();
     }
     let ticket = issue_ticket(name);
-    Json(json!({
-        "data": {"ticket": ticket, "expires_in": TICKET_TTL.as_secs()},
-    }))
-    .into_response()
+    crate::aliases::location_json(
+        &state,
+        &params,
+        json!({"ticket": ticket, "expires_in": TICKET_TTL.as_secs()}),
+    )
 }
 
 pub async fn client_mcp_ws_handler(

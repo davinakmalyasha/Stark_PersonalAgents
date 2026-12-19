@@ -694,7 +694,7 @@ fn xml_escape(s: &str) -> String {
 /// Tracks the single Rune rev in `vendor/VENDOR.md` (lockstep rule:
 /// every `[patch.crates-io]` rev in `desktop-rune/Cargo.toml` and the
 /// reference `vendor/opencode/packages/desktop/Cargo.toml` equals this value).
-pub const RUNE_REV: &str = "867889bac9ed5d1a665f2fe2480d0469c8a65cc6";
+pub const RUNE_REV: &str = "295c17c77be13f6477935de0b390af7b1debc760";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn print_usage() {

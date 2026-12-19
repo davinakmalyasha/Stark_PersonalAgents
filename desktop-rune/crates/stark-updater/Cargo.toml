@@ -16,14 +16,14 @@ opencode-platform = { path = "../../../vendor/opencode/packages/desktop/crates/o
 serde_json = "1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "867889bac9ed5d1a665f2fe2480d0469c8a65cc6", default-features = false, features = ["animated", "cpu-boot", "desktop-shell", "devtools", "hunspell", "json", "layer-effects", "media", "partial-damage", "retained-paint", "text-edit", "text-full", "uber-shaders", "virtual-list"] }
-rune-json = { git = "https://github.com/anomalyco/rune", rev = "867889bac9ed5d1a665f2fe2480d0469c8a65cc6", package = "rune-json" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "295c17c77be13f6477935de0b390af7b1debc760", default-features = false, features = ["animated", "cpu-boot", "desktop-shell", "devtools", "hunspell", "json", "layer-effects", "media", "partial-damage", "retained-paint", "text-edit", "text-full", "uber-shaders", "virtual-list"] }
+rune-json = { git = "https://github.com/anomalyco/rune", rev = "295c17c77be13f6477935de0b390af7b1debc760", package = "rune-json" }
 # DIVERGES FROM vendor/opencode (features/updater/Cargo.toml): the
 # `native-dialog` feature is dropped. Its MinGW import library binds an entry
 # point this OS lacks (STATUS_ENTRYPOINT_NOT_FOUND at load on MinGW dev
 # builds; MSVC is unaffected), and Stark's manual-check UX uses the progress
 # toast path, never `rune_update::dialog`.
-rune-update = { git = "https://github.com/anomalyco/rune", rev = "867889bac9ed5d1a665f2fe2480d0469c8a65cc6", default-features = false, features = ["in-app", "tar-zst", "delta"] }
+rune-update = { git = "https://github.com/anomalyco/rune", rev = "295c17c77be13f6477935de0b390af7b1debc760", default-features = false, features = ["in-app", "tar-zst", "delta"] }
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 url = "2"
 # net-trust's ring fallback provider: feature unification enables `ring` in the
@@ -31,4 +31,4 @@ url = "2"
 rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-rune-update = { git = "https://github.com/anomalyco/rune", rev = "867889bac9ed5d1a665f2fe2480d0469c8a65cc6", default-features = false, features = ["authenticode", "win-install"] }
+rune-update = { git = "https://github.com/anomalyco/rune", rev = "295c17c77be13f6477935de0b390af7b1debc760", default-features = false, features = ["authenticode", "win-install"] }

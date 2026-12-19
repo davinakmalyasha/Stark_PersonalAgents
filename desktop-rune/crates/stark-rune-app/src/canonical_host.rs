@@ -99,6 +99,8 @@ fn subagent_run_in(
         steps: Vec::new(),
         taken: 0,
         ms: None,
+        live_time: None,
+        live_time_id: 0,
         result: None,
         error: None,
     }
@@ -850,7 +852,9 @@ impl session_view::composer::ComposerHost for RuneTranscriptState {
     ) -> Vec<rune::El> {
         stark_toolbar_items(self, p, crate::rune_transcript::Thread::Main)
     }
-    fn composer_below_toolbar(&self, _p: &session_view::palette::Pal) -> Option<rune::El> {
+    fn composer_before_editor(&self, _p: &session_view::palette::Pal) -> Option<rune::El> {
+        // Upstream removed `composer_below_toolbar`; keep Stark's usage
+        // popover and attachment errors in the composer body above the editor.
         stark_below_toolbar(self, crate::rune_transcript::Thread::Main)
     }
 }
@@ -1006,7 +1010,7 @@ impl session_view::composer::ComposerHost for ShellState {
     ) -> Vec<rune::El> {
         stark_toolbar_items(self, p, crate::rune_transcript::Thread::Open)
     }
-    fn composer_below_toolbar(&self, _p: &session_view::palette::Pal) -> Option<rune::El> {
+    fn composer_before_editor(&self, _p: &session_view::palette::Pal) -> Option<rune::El> {
         stark_below_toolbar(self, crate::rune_transcript::Thread::Open)
     }
 }
@@ -2860,11 +2864,14 @@ impl opencode_feature_history::RewindHost for RuneTranscriptState {
     fn transcript(&self, session: &str) -> Option<&opencode_kit::model::Transcript> {
         self.find_thread_transcript(session)
     }
-    fn transcript_mut(&mut self, session: &str) -> Option<&mut opencode_kit::model::Transcript> {
+    fn truncate_transcript(&mut self, session: &str, keep: usize) {
         if session == self.chat_id.as_str() {
-            self.find_transcript.as_mut()
-        } else {
-            None
+            if let Some(transcript) = self.find_transcript.as_mut() {
+                if keep < transcript.messages.len() {
+                    transcript.messages.truncate(keep);
+                    transcript.bump_structural_rev();
+                }
+            }
         }
     }
     fn inbox(&self, session: &str) -> Option<&opencode_kit::model::Inbox> {
@@ -2883,19 +2890,6 @@ impl opencode_feature_history::RewindHost for RuneTranscriptState {
     }
     fn rewind_server(&self) -> &str {
         &self.api_host
-    }
-    fn clear_draft_revision(&self, session: &str) -> Option<u64> {
-        if session == self.chat_id.as_str()
-            && self.edit.text.trim().is_empty()
-            && self.draft_attachments.is_empty()
-        {
-            Some(0)
-        } else {
-            None
-        }
-    }
-    fn remember_prompt(&mut self, _session: &str, draft: opencode_feature_history::SavedDraft) {
-        self.rewind_saved_draft = Some(draft);
     }
     fn capture_draft(&self, _session: &str) -> opencode_feature_history::SavedDraft {
         self.capture_draft_s()
@@ -3074,9 +3068,16 @@ impl opencode_feature_history::RewindHost for ShellState {
         self.shell_thread(session)
             .and_then(|thread| thread.find_thread_transcript(session))
     }
-    fn transcript_mut(&mut self, session: &str) -> Option<&mut opencode_kit::model::Transcript> {
-        self.shell_thread_mut(session)
+    fn truncate_transcript(&mut self, session: &str, keep: usize) {
+        if let Some(transcript) = self
+            .shell_thread_mut(session)
             .and_then(|thread| thread.find_transcript.as_mut())
+        {
+            if keep < transcript.messages.len() {
+                transcript.messages.truncate(keep);
+                transcript.bump_structural_rev();
+            }
+        }
     }
     fn inbox(&self, session: &str) -> Option<&opencode_kit::model::Inbox> {
         self.shell_thread(session)
@@ -3088,19 +3089,6 @@ impl opencode_feature_history::RewindHost for ShellState {
     }
     fn rewind_server(&self) -> &str {
         &shell_dock_thread(self).api_host
-    }
-    fn clear_draft_revision(&self, session: &str) -> Option<u64> {
-        let thread = self.shell_thread(session)?;
-        if thread.edit.text.trim().is_empty() && thread.draft_attachments.is_empty() {
-            Some(0)
-        } else {
-            None
-        }
-    }
-    fn remember_prompt(&mut self, session: &str, draft: opencode_feature_history::SavedDraft) {
-        if let Some(thread) = self.shell_thread_mut(session) {
-            thread.rewind_saved_draft = Some(draft);
-        }
     }
     fn capture_draft(&self, session: &str) -> opencode_feature_history::SavedDraft {
         match self.shell_thread(session) {
@@ -3282,9 +3270,15 @@ impl opencode_feature_history::RewindHost for CanvasState {
         thread_by_chat_id(&self.sessions.threads, session)
             .and_then(|thread| thread.find_thread_transcript(session))
     }
-    fn transcript_mut(&mut self, session: &str) -> Option<&mut opencode_kit::model::Transcript> {
-        thread_mut_by_chat_id(&mut self.sessions.threads, session)
+    fn truncate_transcript(&mut self, session: &str, keep: usize) {
+        if let Some(transcript) = thread_mut_by_chat_id(&mut self.sessions.threads, session)
             .and_then(|thread| thread.find_transcript.as_mut())
+        {
+            if keep < transcript.messages.len() {
+                transcript.messages.truncate(keep);
+                transcript.bump_structural_rev();
+            }
+        }
     }
     fn inbox(&self, session: &str) -> Option<&opencode_kit::model::Inbox> {
         thread_by_chat_id(&self.sessions.threads, session)
@@ -3298,19 +3292,6 @@ impl opencode_feature_history::RewindHost for CanvasState {
         match self.sheet_thread() {
             Some(thread) => &thread.api_host,
             None => "",
-        }
-    }
-    fn clear_draft_revision(&self, session: &str) -> Option<u64> {
-        let thread = thread_by_chat_id(&self.sessions.threads, session)?;
-        if thread.edit.text.trim().is_empty() && thread.draft_attachments.is_empty() {
-            Some(0)
-        } else {
-            None
-        }
-    }
-    fn remember_prompt(&mut self, session: &str, draft: opencode_feature_history::SavedDraft) {
-        if let Some(thread) = thread_mut_by_chat_id(&mut self.sessions.threads, session) {
-            thread.rewind_saved_draft = Some(draft);
         }
     }
     fn capture_draft(&self, session: &str) -> opencode_feature_history::SavedDraft {

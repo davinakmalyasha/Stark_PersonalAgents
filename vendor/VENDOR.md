@@ -8,7 +8,7 @@ differ.
 
 | Reference | Submodule | Upstream branch | Pinned SHA (update on pull) |
 |---|---|---|---|
-| opencode (agent backend/CLI + Rune desktop UI) | `vendor/opencode` | `dev` | `1b0a3af3b35fec28b7dc45288116f91a344a8a05` |
+| opencode (agent backend/CLI + Rune desktop UI) | `vendor/opencode` | `dev` | `f8f083ca7cc415e5080010bb64e58616b943a3c3` |
 
 The Rune desktop app lives inside the official reference at
 `vendor/opencode/packages/desktop/` (`apps/`, `features/`, `crates/`,
@@ -25,8 +25,8 @@ Rune framework revs:
 
 | Consumer | Rune rev |
 |---|---|
-| reference (`vendor/opencode/packages/desktop/Cargo.toml`) pins | `867889bac9ed5d1a665f2fe2480d0469c8a65cc6` |
-| `desktop-rune` pins (`desktop-rune/crates/*/Cargo.toml` + `Cargo.lock`) | `867889bac9ed5d1a665f2fe2480d0469c8a65cc6` |
+| reference (`vendor/opencode/packages/desktop/Cargo.toml`) pins | `295c17c77be13f6477935de0b390af7b1debc760` |
+| `desktop-rune` pins (`desktop-rune/crates/*/Cargo.toml` + `Cargo.lock`) | `295c17c77be13f6477935de0b390af7b1debc760` |
 
 `desktop-rune` is aligned to the reference Rune rev by the UI workstream
 (branch `feat/rune-ui-v2.6`; at this rev upstream dropped its crates.io

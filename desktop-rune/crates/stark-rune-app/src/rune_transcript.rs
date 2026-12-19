@@ -1211,8 +1211,6 @@ pub struct RuneTranscriptState {
     /// Locally staged revert point (message id), when the upstream
     /// machine stages one; hidden by the bridge until commit/cancel.
     pub rewind_staged: Option<String>,
-    /// Draft remembered by the rewind machine for undo restore.
-    pub rewind_saved_draft: Option<opencode_feature_history::SavedDraft>,
     /// Prompt deferred while a committed revert's server truncate is in
     /// flight (sent on rewind completion, restored to draft on failure).
     pub rewind_pending_prompt: Option<(String, Vec<ChatAttachment>)>,
@@ -1393,7 +1391,6 @@ impl Clone for RuneTranscriptState {
             fork_attempt: None,
             rewind_state: opencode_feature_history::RewindState::default(),
             rewind_staged: None,
-            rewind_saved_draft: None,
             rewind_pending_prompt: None,
             rewind_backup_rows: None,
             rewind_settle_pending: Vec::new(),
@@ -1580,7 +1577,6 @@ impl RuneTranscriptState {
             fork_attempt: None,
             rewind_state: opencode_feature_history::RewindState::default(),
             rewind_staged: None,
-            rewind_saved_draft: None,
             rewind_pending_prompt: None,
             rewind_backup_rows: None,
             rewind_settle_pending: Vec::new(),
@@ -1714,7 +1710,6 @@ impl RuneTranscriptState {
             fork_attempt: None,
             rewind_state: opencode_feature_history::RewindState::default(),
             rewind_staged: None,
-            rewind_saved_draft: None,
             rewind_pending_prompt: None,
             rewind_backup_rows: None,
             rewind_settle_pending: Vec::new(),
@@ -1853,7 +1848,6 @@ impl RuneTranscriptState {
             fork_attempt: None,
             rewind_state: opencode_feature_history::RewindState::default(),
             rewind_staged: None,
-            rewind_saved_draft: None,
             rewind_pending_prompt: None,
             rewind_backup_rows: None,
             rewind_settle_pending: Vec::new(),
@@ -7843,10 +7837,24 @@ mod tests {
         rt.frame(0.0);
         assert!(has_text(&rt, "hello"), "user bubble renders");
         assert!(has_text(&rt, "Hi."), "agent answer renders");
-        assert!(
-            !rt.find_all_by_role("button", "Copy response").is_empty(),
-            "agent footer copy mounted"
-        );
+        // Upstream now reveals settled-reply footer actions on row hover.
+        let (ax, ay) = find_text(&rt, "Hi.").expect("agent answer position");
+        rt.pointer_move(ax + 4.0, ay + 4.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        // Upstream labels the copy button with its assistive turn number
+        // (`Copy response (1)`), so match the localized prefix.
+        let copy_label = rt
+            .elements()
+            .into_iter()
+            .find(|e| {
+                e.role == "button"
+                    && e.label
+                        .as_deref()
+                        .is_some_and(|l| l.starts_with("Copy response"))
+            })
+            .and_then(|e| e.label);
+        assert!(copy_label.is_some(), "agent footer copy mounted on hover");
         // Prompt hover footer: upstream puts Fork and Undo-or-Revert
         // beside Copy on hover (no corner chevron at this rev).
         let (ux, uy) = rt

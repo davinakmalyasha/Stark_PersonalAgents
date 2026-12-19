@@ -1619,8 +1619,7 @@ mod tests {
         let idle_at = transcript.messages.iter().position(|m| {
             matches!(
                 m,
-                opencode_kit::model::Message::Notice(n)
-                    if n.kind == opencode_kit::model::NoticeKind::Idle
+                opencode_kit::model::Message::Notice(n) if n.kind.is_idle()
             )
         });
         let assistant_at = transcript.messages.iter().position(

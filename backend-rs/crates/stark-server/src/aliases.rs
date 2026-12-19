@@ -834,7 +834,7 @@ fn pairing_consume(code: &str) -> bool {
 
 /// Upstream `ServerAuth.passwordOf`: env-configured password only in
 /// Stark (no server password config surface); empty means unset.
-fn server_password() -> Option<String> {
+pub(crate) fn server_password() -> Option<String> {
     std::env::var("OPENCODE_SERVER_PASSWORD")
         .or_else(|_| std::env::var("STARK_SERVER_PASSWORD"))
         .ok()
@@ -865,6 +865,87 @@ fn sign_session(password: &str, payload: &str) -> String {
     let key = hmac_sha256(password.as_bytes(), b"opencode-session-v1");
     let mac = hmac_sha256(&key, payload.as_bytes());
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(mac)
+}
+
+fn constant_time_bytes_equal(left: &[u8], right: &[u8]) -> bool {
+    let mut diff = left.len() ^ right.len();
+    for index in 0..left.len().max(right.len()) {
+        let a = left.get(index).copied().unwrap_or(0);
+        let b = right.get(index).copied().unwrap_or(0);
+        diff |= usize::from(a ^ b);
+    }
+    diff == 0
+}
+
+/// Upstream `ServerAuth.verifySession`: `<future-unix-seconds>.<urlsafe-hmac>`.
+fn verify_session_token(password: &str, token: &str) -> bool {
+    let Some((stamp, mac)) = token.split_once('.') else {
+        return false;
+    };
+    if stamp.is_empty() || !stamp.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    let expected = sign_session(password, stamp);
+    constant_time_bytes_equal(expected.as_bytes(), mac.as_bytes())
+}
+
+/// Upstream `credentialFromRequest`: `auth_token` query (base64
+/// `user:password`) wins over `Authorization: Basic ...`.
+pub(crate) fn credential_from_request(
+    headers: &axum::http::HeaderMap,
+    query: Option<&str>,
+) -> (String, String) {
+    use base64::Engine as _;
+    let mut encoded: Option<String> = None;
+    if let Some(query) = query {
+        for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+            if key == "auth_token" && !value.is_empty() {
+                encoded = Some(value.into_owned());
+                break;
+            }
+        }
+    }
+    if encoded.is_none()
+        && let Some(header) = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+    {
+        let header = header.trim();
+        if header.len() > 6 && header[..6].eq_ignore_ascii_case("basic ") {
+            encoded = Some(header[6..].trim().to_string());
+        }
+    }
+    let Some(encoded) = encoded else {
+        return (String::new(), String::new());
+    };
+    let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(encoded.trim()) else {
+        return (String::new(), String::new());
+    };
+    let Ok(text) = String::from_utf8(decoded) else {
+        return (String::new(), String::new());
+    };
+    match text.split_once(':') {
+        Some((user, password)) => (user.to_string(), password.to_string()),
+        None => (String::new(), String::new()),
+    }
+}
+
+/// Upstream `authorizedRequest`: Basic username must be `opencode`, and
+/// the password must equal the configured server password or be a valid
+/// signed session token. False when no server password is configured.
+pub(crate) fn upstream_request_authorized(
+    headers: &axum::http::HeaderMap,
+    query: Option<&str>,
+) -> bool {
+    let Some(password) = server_password() else {
+        return false;
+    };
+    let (user, supplied) = credential_from_request(headers, query);
+    if user != "opencode" {
+        return false;
+    }
+    constant_time_bytes_equal(supplied.as_bytes(), password.as_bytes())
+        || verify_session_token(&password, &supplied)
 }
 
 fn issue_session_token(password: &str) -> String {
@@ -1224,4 +1305,59 @@ pub(crate) async fn server_info_handler(State(_state): State<ServerState>) -> Re
         info["hostname"] = json!(hostname);
     }
     Json(info).into_response()
+}
+
+#[cfg(test)]
+mod auth_tests {
+    use super::*;
+
+    #[test]
+    fn session_tokens_match_upstream_signature_shape() {
+        let password = "secret-pass";
+        let token = issue_session_token(password);
+        assert!(verify_session_token(password, &token));
+        assert!(!verify_session_token("other-pass", &token));
+        assert!(!verify_session_token(password, "not-a-token"));
+        assert!(!verify_session_token(password, "abc.deadbeef"));
+        // Future expiry format is `<seconds>.<urlsafe-mac>`.
+        let (stamp, mac) = token.split_once('.').expect("dot");
+        assert!(stamp.chars().all(|c| c.is_ascii_digit()));
+        assert!(!mac.contains('=') && !mac.contains('+') && !mac.contains('/'));
+    }
+
+    #[test]
+    fn basic_and_auth_token_credentials_decode_like_upstream() {
+        use base64::Engine as _;
+        let encoded = base64::engine::general_purpose::STANDARD.encode("opencode:pw");
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Basic {encoded}").parse().unwrap(),
+        );
+        assert_eq!(
+            credential_from_request(&headers, None),
+            ("opencode".to_string(), "pw".to_string())
+        );
+        let empty = axum::http::HeaderMap::new();
+        let query = format!("auth_token={encoded}");
+        assert_eq!(
+            credential_from_request(&empty, Some(&query)),
+            ("opencode".to_string(), "pw".to_string())
+        );
+        // auth_token wins over a conflicting header, as upstream.
+        let mut conflicting = headers.clone();
+        conflicting.insert(
+            axum::http::header::AUTHORIZATION,
+            format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode("opencode:other")
+            )
+            .parse()
+            .unwrap(),
+        );
+        assert_eq!(
+            credential_from_request(&conflicting, Some(&query)),
+            ("opencode".to_string(), "pw".to_string())
+        );
+    }
 }

@@ -20551,8 +20551,16 @@ async fn auth_middleware(
     if !path.starts_with("/api/") {
         return next.run(request).await;
     }
+    if request.method() == axum::http::Method::OPTIONS {
+        return next.run(request).await;
+    }
+    // Upstream ServerAuth: HTTP Basic (`opencode:<password>`) or a signed
+    // pairing session token, from `auth_token` query or Authorization.
+    if aliases::upstream_request_authorized(request.headers(), request.uri().query()) {
+        return next.run(request).await;
+    }
     let local = address.ip().is_loopback();
-    if local || request.method() == axum::http::Method::OPTIONS {
+    if local {
         return next.run(request).await;
     }
     // Machine file reads authorize by exact-path ticket in the query
@@ -20627,11 +20635,29 @@ async fn auth_middleware(
     // LAN. A small fixed delay caps brute-force attempts without affecting
     // legitimate clients (which send the right token on the first try).
     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-    (
+    let mut response = (
         StatusCode::UNAUTHORIZED,
-        Json(json!({"error": "Pairing required"})),
+        Json(json!({
+            "_tag": "UnauthorizedError",
+            "message": "Authentication required",
+        })),
     )
-        .into_response()
+        .into_response();
+    // Browsers otherwise show a native Basic credential prompt; only
+    // non-browser clients and navigations get the challenge (upstream).
+    let browser_fetch = request
+        .headers()
+        .get("sec-fetch-mode")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|mode| mode != "navigate");
+    if !browser_fetch
+        && let Ok(value) = axum::http::HeaderValue::from_str("Basic realm=\"Secure Area\"")
+    {
+        response
+            .headers_mut()
+            .insert(axum::http::header::WWW_AUTHENTICATE, value);
+    }
+    response
 }
 
 /// The pairing token a browser attaches to the voice WebSocket URL. Only that

@@ -64,7 +64,14 @@ pub fn shell_description(code_mode: bool) -> String {
         "Rely on automatic truncation unless filtering the output is more useful.".to_string(),
     ];
     if code_mode {
-        parts.push("Commands run until they exit.".to_string());
+        parts.push(
+            if stark_config::flags::enabled("codemode_shell_timeout") {
+                "A command still running after its timeout is stopped and the call throws."
+            } else {
+                "Commands run until they exit."
+            }
+            .to_string(),
+        );
     } else {
         parts
             .push("Commands still running after their timeout move to the background.".to_string());

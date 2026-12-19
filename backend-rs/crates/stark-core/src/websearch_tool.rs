@@ -39,7 +39,8 @@ pub fn websearch_spec() -> Value {
                 "properties": {
                     "query": {"type": "string", "description": "Websearch query"}
                 },
-                "required": ["query"]
+                "required": ["query"],
+                "additionalProperties": false
             }
         }
     })

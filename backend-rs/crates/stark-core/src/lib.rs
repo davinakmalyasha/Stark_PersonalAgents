@@ -1500,6 +1500,12 @@ fn spec_names(specs: &[Value]) -> Vec<String> {
         .collect()
 }
 
+/// Tool names as the model sees them: upstream effective names after the
+/// model policy hides `patch` or `edit`/`write`.
+fn visible_tool_names(specs: &[Value], model: &str) -> Vec<String> {
+    spec_names(&stark_contract::model_tool::project_specs(specs, model))
+}
+
 /// Agent display name + instruction text for the `core/agent` source:
 /// persona wins, compiled scope instructions are the fallback.
 fn agent_identity(ctx: &RunContext) -> (String, Option<String>) {
@@ -1559,7 +1565,7 @@ async fn prepare_instructions(
         codemode_available,
     );
     let codemode = if codemode_available {
-        Some(stark_tools::codemode_inventory(
+        Some(stark_tools::codemode_inventory_for_model(
             mode,
             &ctx.scope,
             ctx.file_access.as_str(),
@@ -1568,6 +1574,7 @@ async fn prepare_instructions(
                 .and_then(|config| config.tools.as_deref()),
             ctx.config.as_ref().and_then(|config| config.mcp.as_deref()),
             codemode_mode.full,
+            Some(ctx.model.as_str()),
         ))
     } else {
         None
@@ -1798,7 +1805,7 @@ pub async fn preview_system_prompt(
     crate::machine_tools::push_machine_tool_specs(&mut tool_specs);
     crate::push_server_tool_specs(&mut tool_specs);
     crate::websearch_tool::push_websearch_spec(&mut tool_specs);
-    let tool_names = spec_names(&tool_specs);
+    let tool_names = visible_tool_names(&tool_specs, &agent.model);
     let persona = agent
         .persona
         .as_deref()
@@ -1817,13 +1824,14 @@ pub async fn preview_system_prompt(
         codemode_available,
     );
     let codemode = if codemode_available {
-        Some(stark_tools::codemode_inventory(
+        Some(stark_tools::codemode_inventory_for_model(
             mode,
             &agent.key,
             &agent.access,
             agent.tools.as_deref(),
             agent.mcp.as_deref(),
             full,
+            Some(agent.model.as_str()),
         ))
     } else {
         None
@@ -2244,7 +2252,7 @@ async fn run_agent_inner(
     crate::machine_tools::push_machine_tool_specs(&mut initial_tool_specs);
     crate::push_server_tool_specs(&mut initial_tool_specs);
     crate::websearch_tool::push_websearch_spec(&mut initial_tool_specs);
-    let initial_tool_names = spec_names(&initial_tool_specs);
+    let initial_tool_names = visible_tool_names(&initial_tool_specs, &ctx.model);
     // InstructionState.prepare runs before input promotion: any rendered
     // update lands ahead of the user turn as a chronological system entry.
     let prepared = prepare_instructions(

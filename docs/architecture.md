@@ -251,9 +251,11 @@ is needed.
 ### Tools
 
 `stark-tools/src/inventory.rs` is the source of truth for built-in tool
-metadata. `backend-rs/specs/tool-specs.json` is the frozen model-facing
-contract. Tools are grouped into scopes such as `developer`,
-`general`, `house`, `dfd`, `orchestrator`, `devops`, `explore`, and `ui`.
+metadata. `backend-rs/specs/tool-specs.json` is the frozen internal
+contract; `stark-contract::model_tool` projects it to upstream effective
+names, schemas, and model-dependent visibility for direct calls and the Code
+Mode catalog. Tools are grouped into scopes such as `developer`, `general`,
+`house`, `dfd`, `orchestrator`, `devops`, `explore`, and `ui`.
 
 Dispatch passes through the policy and plan guards, the question broker, the
 process manager, and MCP routing. Tool output is bounded before it reaches the

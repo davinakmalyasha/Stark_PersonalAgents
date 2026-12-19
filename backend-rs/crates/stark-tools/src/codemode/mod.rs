@@ -67,8 +67,8 @@ pub fn to_dispatch_name(dotted: &str) -> String {
 }
 
 /// Tools that are single required strings in OpenCode's Code Mode catalog
-/// (`tools.patch(patchText: string)`). Stark's `apply_patch` is the analogue.
-const FREEFORM_TOOLS: &[&str] = &["apply_patch"];
+/// (`tools.patch(patchText: string)`). `apply_patch` is Stark's internal key.
+const FREEFORM_TOOLS: &[&str] = &["patch", "apply_patch"];
 
 pub fn is_freeform(dispatch_name: &str) -> bool {
     FREEFORM_TOOLS.contains(&dispatch_name)
@@ -131,6 +131,7 @@ fn program_tool_idempotent(name: &str, full: bool) -> bool {
             | "opencode.list_mcp_resources"
             | "opencode.read_mcp_resource"
             | "artifact_read"
+            | "opencode.artifact_read"
             | "opencode.list_mcp_events"
             | "list_mcp_events"
             | "automation_list"
@@ -234,7 +235,7 @@ pub fn render_catalog_for_specs(specs: &[Value], full: bool) -> String {
 /// Program tools pinned only under `full_codemode` (OpenCode core
 /// shell/file/search tools add `pinned: true` in their full variants).
 pub fn pinned_program_tools() -> Vec<&'static str> {
-    vec!["shell", "read", "edit", "write", "apply_patch", "websearch"]
+    vec!["shell", "read", "edit", "write", "patch", "websearch"]
 }
 
 /// Program tools pinned in Code Mode regardless of `full_codemode`
@@ -265,7 +266,7 @@ pub fn execute_description(full: bool, repl: bool, wait: bool) -> String {
             .to_string(),
         "The `sessionID` global is the calling session's ID.".to_string(),
         if repl {
-            "Persistent REPL: top-level variables, functions and classes persist across calls (redeclarable, no `globalThis` needed); keep reused data in variables instead of re-reading files or re-running commands."
+            "Persistent REPL: top-level variables, functions and classes persist across calls (redeclarable, no `globalThis` needed).\nReturned values and logs enter conversation context; variables stay in the REPL. Keep intermediate results in variables, process them programmatically, and return only what you need for the next decision. Inspect stored results in subsequent calls instead of repeating work."
         } else {
             "Each call is a fresh program; nothing carries over from earlier calls."
         }

@@ -2292,6 +2292,30 @@ pub fn program_specs_for_run_full(
     mcp_servers: Option<&[String]>,
     full: bool,
 ) -> Vec<Value> {
+    program_specs_for_run_full_with_model(
+        mode,
+        scope,
+        access,
+        allowed_tools,
+        mcp_servers,
+        full,
+        None,
+    )
+}
+
+/// Code Mode program specs projected to upstream names/schemas, with the
+/// model policy's `patch` vs `edit`/`write` visibility applied when the
+/// model id is known.
+#[allow(clippy::too_many_arguments)]
+pub fn program_specs_for_run_full_with_model(
+    mode: &str,
+    scope: &str,
+    access: &str,
+    allowed_tools: Option<&[String]>,
+    mcp_servers: Option<&[String]>,
+    full: bool,
+    model: Option<&str>,
+) -> Vec<Value> {
     let mut specs: Vec<Value> = visible_specs_for_run(
         mode,
         scope,
@@ -2305,7 +2329,6 @@ pub fn program_specs_for_run_full(
     // tools stay direct unless `full_codemode` pins them.
     .filter(|spec| codemode_tool_is_catalog(spec_name(spec), full))
     .filter(|spec| !full || !matches!(spec_name(spec), "glob" | "grep" | "webfetch"))
-    .map(|spec| if full { code_mode_spec(spec) } else { spec })
     .collect();
     // Deferred MCP tools are hidden from the direct provider list, but Code
     // Mode keeps the whole Code Mode server catalog searchable. Read-only
@@ -2353,41 +2376,23 @@ pub fn program_specs_for_run_full(
             specs.push(spec);
         }
     }
-    specs
-}
-
-/// OpenCode `full_codemode` Code Mode overrides. The shell loses its
-/// background parameter and gets the 10-minute Code Mode foreground default.
-fn code_mode_spec(mut spec: Value) -> Value {
-    if spec_name(&spec) == "shell" {
-        // Upstream CodeModeInput omits timeout/background: commands run
-        // until they exit.
-        if let Some(function) = spec.get_mut("function") {
-            function["description"] = json!(ds_shell::shell_description(true));
-            if let Some(parameters) = function.get_mut("parameters")
-                && let Some(properties) = parameters
-                    .get_mut("properties")
-                    .and_then(Value::as_object_mut)
-            {
-                properties.remove("timeout");
-                properties.remove("background");
-                properties.remove("timeoutMs");
-                properties.remove("run_in_background");
-            }
-            if let Some(parameters) = function.get_mut("parameters")
-                && let Some(parameters) = parameters.as_object_mut()
-                && let Some(required) = parameters.get_mut("required").and_then(Value::as_array_mut)
-            {
-                required.retain(|value| {
-                    !matches!(
-                        value.as_str(),
-                        Some("timeout" | "background" | "timeoutMs" | "run_in_background")
-                    )
-                });
-            }
+    // Upstream Code Mode overrides: projected names/schemas (dotted namespaces,
+    // direct definitions as the Code Mode definition, plus full-mode overrides
+    // for the core file/shell tools).
+    for spec in &mut specs {
+        if spec_name(spec) == "shell"
+            && let Some(function) = spec.get_mut("function")
+        {
+            function["description"] = json!(ds_shell::shell_description(full));
         }
     }
-    spec
+    let options = stark_contract::model_tool::SurfaceOptions {
+        wait_offered: codemode::wait_offered(),
+        subagent_join: crate::subagent_join_enabled(),
+        codemode_shell_timeout: stark_config::flags::enabled("codemode_shell_timeout"),
+    };
+    let specs = stark_contract::model_tool::project_program_specs(&specs, full, &options);
+    stark_contract::model_tool::apply_model_visibility(specs, model)
 }
 
 /// Program catalog for a live tool context, honoring the agent allowlist and
@@ -2401,13 +2406,14 @@ pub fn program_specs_for_context(ctx: &ToolContext) -> Vec<Value> {
         .mcp_servers
         .as_ref()
         .map(|names| names.iter().cloned().collect());
-    program_specs_for_run_full(
+    program_specs_for_run_full_with_model(
         &ctx.mode,
         &ctx.scope,
         &ctx.access,
         allowed.as_deref(),
         servers.as_deref(),
         ctx.codemode_full(),
+        ctx.model.as_deref(),
     )
 }
 
@@ -2423,7 +2429,28 @@ pub fn codemode_inventory(
     mcp_servers: Option<&[String]>,
     full: bool,
 ) -> Vec<CodeModeCatalogItem> {
-    let specs = program_specs_for_run_full(mode, scope, access, allowed_tools, mcp_servers, full);
+    codemode_inventory_for_model(mode, scope, access, allowed_tools, mcp_servers, full, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn codemode_inventory_for_model(
+    mode: &str,
+    scope: &str,
+    access: &str,
+    allowed_tools: Option<&[String]>,
+    mcp_servers: Option<&[String]>,
+    full: bool,
+    model: Option<&str>,
+) -> Vec<CodeModeCatalogItem> {
+    let specs = program_specs_for_run_full_with_model(
+        mode,
+        scope,
+        access,
+        allowed_tools,
+        mcp_servers,
+        full,
+        model,
+    );
     codemode::catalog_for_specs(&specs, full)
 }
 
@@ -2450,7 +2477,35 @@ pub fn render_code_mode_catalog_full(
     mcp_servers: Option<&[String]>,
     full: bool,
 ) -> String {
-    let specs = program_specs_for_run_full(mode, scope, access, allowed_tools, mcp_servers, full);
+    render_code_mode_catalog_full_with_model(
+        mode,
+        scope,
+        access,
+        allowed_tools,
+        mcp_servers,
+        full,
+        None,
+    )
+}
+
+pub fn render_code_mode_catalog_full_with_model(
+    mode: &str,
+    scope: &str,
+    access: &str,
+    allowed_tools: Option<&[String]>,
+    mcp_servers: Option<&[String]>,
+    full: bool,
+    model: Option<&str>,
+) -> String {
+    let specs = program_specs_for_run_full_with_model(
+        mode,
+        scope,
+        access,
+        allowed_tools,
+        mcp_servers,
+        full,
+        model,
+    );
     codemode::render_catalog_for_specs(&specs, full)
 }
 
@@ -3232,11 +3287,20 @@ mod tests {
                 .get("background")
                 .is_none()
         );
-        assert!(
-            shell["function"]["parameters"]["properties"]
-                .get("timeout")
-                .is_none()
-        );
+        if stark_config::flags::enabled("codemode_shell_timeout") {
+            assert_eq!(
+                shell["function"]["parameters"]["properties"]["timeout"]["description"],
+                json!(
+                    "Stops the command and throws after this many milliseconds (default 600000, max 7200000)."
+                )
+            );
+        } else {
+            assert!(
+                shell["function"]["parameters"]["properties"]
+                    .get("timeout")
+                    .is_none()
+            );
+        }
     }
 
     #[test]
@@ -4183,7 +4247,7 @@ mod code_mode_policy_tests {
             vec![
                 "shell",
                 "read",
-                "apply_patch",
+                "patch",
                 "edit",
                 "write",
                 "opencode.models",
@@ -4200,10 +4264,10 @@ mod code_mode_policy_tests {
                 "opencode.list_mcp_resources",
                 "opencode.read_mcp_resource",
                 "opencode.list_mcp_events",
-                "artifact_create",
-                "artifact_read",
-                "artifact_update",
-                "artifact_delete",
+                "opencode.artifact_create",
+                "opencode.artifact_read",
+                "opencode.artifact_update",
+                "opencode.artifact_delete",
                 "generate_image",
                 "generate_video",
                 "classify"
@@ -4225,7 +4289,7 @@ mod code_mode_policy_tests {
             "{text}"
         );
         assert!(text.contains("tools.read({"));
-        assert!(text.contains("file_path: string,"));
+        assert!(text.contains("path: string,"));
         assert!(text.contains(": Promise<string | null>"));
         assert!(!text.contains("tools.spawn_agent("), "{text}");
     }
@@ -5084,10 +5148,11 @@ There is no \"read\" tool"
         assert!(catalog.contains("tools.read({"), "{catalog}");
         assert!(
             catalog.contains(
-                "tools.apply_patch(/** Patch text. Start with *** Begin Patch and end with *** End Patch. */ input: string): Promise<string | null>"
+                "tools.patch(/** The full patch text describing add, update, and delete operations */ patchText: string): Promise<string | null>"
             ),
             "{catalog}"
         );
+        assert!(!catalog.contains("tools.apply_patch"), "{catalog}");
         assert!(!catalog.contains("tools.glob("), "{catalog}");
         assert!(!catalog.contains("tools.grep("), "{catalog}");
     }
@@ -5184,6 +5249,104 @@ There is no \"read\" tool"
         assert_eq!(
             std::fs::read_to_string(dir.path().join("b.txt")).unwrap(),
             "created\n"
+        );
+    }
+
+    #[test]
+    fn program_catalog_applies_upstream_model_visibility() {
+        let gpt = program_specs_for_run_full_with_model(
+            "build",
+            "developer",
+            "write",
+            None,
+            None,
+            true,
+            Some("gpt-5-codex"),
+        );
+        let gpt_names = names(&gpt);
+        assert!(gpt_names.contains(&"patch"), "{gpt_names:?}");
+        assert!(!gpt_names.contains(&"edit"), "{gpt_names:?}");
+        assert!(!gpt_names.contains(&"write"), "{gpt_names:?}");
+        let deepseek = program_specs_for_run_full_with_model(
+            "build",
+            "developer",
+            "write",
+            None,
+            None,
+            true,
+            Some("deepseek-v4.1-flash"),
+        );
+        let deepseek_names = names(&deepseek);
+        assert!(deepseek_names.contains(&"edit"), "{deepseek_names:?}");
+        assert!(deepseek_names.contains(&"write"), "{deepseek_names:?}");
+        assert!(!deepseek_names.contains(&"patch"), "{deepseek_names:?}");
+        assert!(
+            deepseek_names.contains(&"opencode.artifact_create"),
+            "{deepseek_names:?}"
+        );
+        assert!(
+            !deepseek_names.contains(&"artifact_create"),
+            "{deepseek_names:?}"
+        );
+
+        let gpt_catalog = render_code_mode_catalog_full_with_model(
+            "build",
+            "developer",
+            "write",
+            None,
+            None,
+            true,
+            Some("gpt-5-codex"),
+        );
+        assert!(gpt_catalog.contains("tools.patch("), "{gpt_catalog}");
+        assert!(!gpt_catalog.contains("tools.edit({"), "{gpt_catalog}");
+        let deepseek_catalog = render_code_mode_catalog_full_with_model(
+            "build",
+            "developer",
+            "write",
+            None,
+            None,
+            true,
+            Some("deepseek-v4.1-flash"),
+        );
+        assert!(
+            deepseek_catalog.contains("tools.edit({"),
+            "{deepseek_catalog}"
+        );
+        assert!(
+            !deepseek_catalog.contains("tools.patch("),
+            "{deepseek_catalog}"
+        );
+        assert!(
+            !deepseek_catalog.contains("tools.artifact_create("),
+            "{deepseek_catalog}"
+        );
+    }
+
+    #[tokio::test]
+    async fn code_mode_program_calls_use_projected_names_and_args() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "hello from program").unwrap();
+        let manager = crate::WorkerManager::local(dir.path());
+        let ctx = coding(dir.path()).with_worker_manager(manager.clone());
+        let outcome = dispatch(
+            "execute",
+            &json!({
+                "code": "const read = await tools.read({ path: 'a.txt' }); await tools.patch(\"*** Begin Patch\\n*** Add File: b.txt\\n+created in program\\n*** End Patch\"); return read;"
+            }),
+            &ctx,
+        )
+        .await;
+        manager.shutdown().await;
+        assert!(!outcome.is_error, "{}", outcome.content);
+        assert!(
+            outcome.content.contains("hello from program"),
+            "{}",
+            outcome.content
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("b.txt")).unwrap(),
+            "created in program\n"
         );
     }
 

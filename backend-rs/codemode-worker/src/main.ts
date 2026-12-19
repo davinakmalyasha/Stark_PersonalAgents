@@ -180,7 +180,7 @@ function ensureRuntime(defs: StarkToolDef[]): Runtime {
             if (raw.ok) {
               // OpenCode `CodeModeDiffs.changes`: only edit/patch results
               // carry file changes; other metadata file lists are ignored.
-              if (def.name === "edit" || def.name === "apply_patch") {
+              if (def.name === "edit" || def.name === "patch" || def.name === "apply_patch") {
                 run.diffs.recordMetadata(raw.metadata)
               }
               scheduleProgress(run)

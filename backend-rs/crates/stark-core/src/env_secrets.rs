@@ -48,7 +48,8 @@ pub fn request_secret_spec() -> Value {
                         "description": "Suggested scope for storing the secret: project (default) or global"
                     }
                 },
-                "required": ["name"]
+                "required": ["name"],
+                "additionalProperties": false
             }
         }
     })

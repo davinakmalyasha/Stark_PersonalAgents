@@ -15908,23 +15908,27 @@ async fn preview_agent_handler(
     let (codemode_mode, codemode_available) =
         stark_core::codemode_mode(&canonical, effective.tools.as_deref(), 0);
     let full = codemode_mode.full;
-    let direct = stark_tools::tool_specs_for_run_with_code_mode_full(
-        mode,
-        &canonical,
-        &effective.access,
-        &HashSet::new(),
-        effective.tools.as_deref(),
-        effective.mcp.as_deref(),
-        codemode_mode,
+    let direct = stark_contract::model_tool::project_specs(
+        &stark_tools::tool_specs_for_run_with_code_mode_full(
+            mode,
+            &canonical,
+            &effective.access,
+            &HashSet::new(),
+            effective.tools.as_deref(),
+            effective.mcp.as_deref(),
+            codemode_mode,
+        ),
+        &effective.model,
     );
     let program = if codemode_available {
-        stark_tools::program_specs_for_run_full(
+        stark_tools::program_specs_for_run_full_with_model(
             mode,
             &canonical,
             &effective.access,
             effective.tools.as_deref(),
             effective.mcp.as_deref(),
             full,
+            Some(effective.model.as_str()),
         )
     } else {
         Vec::new()

@@ -644,6 +644,11 @@ fn has_glob_meta(pattern: &str) -> bool {
     pattern.contains(['*', '?', '[', '{'])
 }
 
+fn hidden_relative(path: &str) -> bool {
+    path.split(['/', '\\'])
+        .any(|segment| segment.len() > 1 && segment.starts_with('.'))
+}
+
 /// Strip glob metacharacters for fuzzy ranking: `**/*.ts` -> `ts`.
 fn fuzzy_core(pattern: &str) -> String {
     pattern
@@ -695,14 +700,21 @@ pub async fn glob(ctx: &ToolContext, args: &Value) -> ToolOutcome {
             return ToolOutcome::err_class(ToolErrorClass::Args, format!("Error: {error}"));
         }
     };
+    let include_hidden = args.get("hidden").and_then(Value::as_bool).unwrap_or(false);
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .filter(|limit| *limit > 0)
+        .map(|limit| limit.min(usize::MAX as u64) as usize)
+        .unwrap_or(GLOB_LIMIT);
 
     // Pure fuzzy query (no glob metacharacters): delegate byte-for-byte to
     // Codex `search::run` (ignore + nucleo, basename bonus, score desc/path
     // asc). Contract still promises files-only, so directories are filtered.
     if !has_glob_meta(pattern) {
-        let limit = NonZero::new(GLOB_LIMIT).expect("GLOB_LIMIT non-zero");
+        let search_limit = NonZero::new(limit.saturating_add(1)).expect("positive limit");
         let options = crate::search::FileSearchOptions {
-            limit,
+            limit: search_limit,
             exclude: Vec::new(),
             threads: NonZero::new(2).expect("2 non-zero"),
             compute_indices: false,
@@ -735,9 +747,10 @@ pub async fn glob(ctx: &ToolContext, args: &Value) -> ToolOutcome {
             .iter()
             .filter(|m| m.match_type == crate::search::MatchType::File)
             .map(|m| relative_display(&base_clone, &m.full_path()))
+            .filter(|file| include_hidden || !hidden_relative(file))
             .collect();
         // `search::run` already returns score-desc/path-asc; keep that order.
-        files.truncate(GLOB_LIMIT);
+        files.truncate(limit);
         if files.is_empty() {
             return ToolOutcome::ok(format!("No files found matching: {pattern}"));
         }
@@ -778,6 +791,9 @@ pub async fn glob(ctx: &ToolContext, args: &Value) -> ToolOutcome {
         }
         let abs = root.join(rel_path);
         let rel = relative_display(&base, &abs);
+        if !include_hidden && hidden_relative(&rel) {
+            continue;
+        }
         let matched = if anchored {
             matcher.is_match(&rel)
         } else {
@@ -801,14 +817,14 @@ pub async fn glob(ctx: &ToolContext, args: &Value) -> ToolOutcome {
     let total = scored.len();
     let shown: Vec<String> = scored
         .iter()
-        .take(GLOB_LIMIT)
+        .take(limit)
         .map(|(_, rel)| rel.clone())
         .collect();
     if total == 0 {
         return ToolOutcome::ok(format!("No files found matching: {pattern}"));
     }
     let mut output = shown.join("\n");
-    if total > GLOB_LIMIT {
+    if total > limit {
         let all: Vec<String> = scored.iter().map(|(_, rel)| rel.clone()).collect();
         if let Some(path) = write_scratch(ctx, "glob", &all.join("\n")).await {
             output.push_str(&format!(
@@ -1491,6 +1507,40 @@ mod tests {
                 .content
                 .lines()
                 .filter(|line| line.starts_with("a.txt:"))
+                .count(),
+            1,
+            "{}",
+            limited.content
+        );
+    }
+
+    #[tokio::test]
+    async fn glob_honors_hidden_and_limit_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".hidden.txt"), "").unwrap();
+        std::fs::write(dir.path().join("a.txt"), "").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "").unwrap();
+        let ctx = context(dir.path());
+        let default = glob(&ctx, &serde_json::json!({"pattern": "*.txt"})).await;
+        assert!(!default.is_error, "{}", default.content);
+        assert!(
+            !default.content.contains(".hidden.txt"),
+            "{}",
+            default.content
+        );
+        let hidden = glob(
+            &ctx,
+            &serde_json::json!({"pattern": "*.txt", "hidden": true}),
+        )
+        .await;
+        assert!(hidden.content.contains(".hidden.txt"), "{}", hidden.content);
+        let limited = glob(&ctx, &serde_json::json!({"pattern": "*.txt", "limit": 1})).await;
+        assert_eq!(
+            limited
+                .content
+                .lines()
+                .take_while(|line| !line.starts_with("[TRUNCATED]"))
+                .filter(|line| !line.is_empty())
                 .count(),
             1,
             "{}",

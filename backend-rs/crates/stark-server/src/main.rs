@@ -1070,6 +1070,7 @@ async fn main() -> anyhow::Result<()> {
             "/api/provider",
             get(provider_handler).post(set_provider_handler),
         )
+        .route("/api/provider/status", get(provider_status_handler))
         .route(
             "/api/provider/keys",
             get(provider_keys_handler).post(add_provider_key_handler),
@@ -14435,7 +14436,31 @@ async fn models_handler(State(state): State<ServerState>) -> Json<Value> {
     Json(json!({ "models": models, "provider": active }))
 }
 
+/// `GET /api/provider` (upstream `provider.list`): location-scoped list of
+/// configured providers in the canonical `Provider.Info` shape.
 async fn provider_handler(
+    State(state): State<ServerState>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let data: Vec<Value> = state
+        .config
+        .provider_summaries()
+        .into_iter()
+        .map(|provider| {
+            json!({
+                "id": provider.id,
+                "name": provider.label,
+                "activation": "auto",
+                "package": "",
+            })
+        })
+        .collect();
+    aliases::location_json(&state, &query, Value::Array(data))
+}
+
+/// Stark's richer current-provider payload used by the Stark prompt dock
+/// and the provider-key settings panel.
+async fn provider_status_handler(
     State(state): State<ServerState>,
     Query(query): Query<ProviderQuery>,
 ) -> Json<Value> {

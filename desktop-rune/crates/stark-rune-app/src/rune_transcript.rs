@@ -438,7 +438,7 @@ impl ProviderState {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn fetch(host: &str, port: u16) -> Result<Self, String> {
-        let v = crate::transport::get_json(host, port, "/api/provider")?;
+        let v = crate::transport::get_json(host, port, "/api/provider/status")?;
         Ok(Self::from_json(&v))
     }
 }
@@ -558,7 +558,7 @@ pub fn poll_provider_state(s: &mut RuneTranscriptState, clock: f64) -> bool {
         let (host, port) = (s.api_host.clone(), s.api_port);
         #[cfg(target_arch = "wasm32")]
         wasm_bindgen_futures::spawn_local(async move {
-            let result = match crate::transport::fetch_json("/api/provider").await {
+            let result = match crate::transport::fetch_json("/api/provider/status").await {
                 Ok(v) => Ok(ProviderState::from_json(&v)),
                 Err(e) => Err(e),
             };

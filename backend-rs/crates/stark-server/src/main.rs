@@ -19607,33 +19607,45 @@ fn pty_error(error: stark_tools::pty::PtyError) -> (StatusCode, Json<Value>) {
     }
 }
 
-async fn pty_list_handler(State(state): State<ServerState>) -> Json<Value> {
-    Json(json!(
+async fn pty_list_handler(
+    State(state): State<ServerState>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let data = Value::Array(
         state
             .ptys
             .list()
             .iter()
             .map(|info| info.to_json())
-            .collect::<Vec<_>>()
-    ))
+            .collect(),
+    );
+    aliases::location_json(&state, &query, data)
 }
 
 async fn pty_create_handler(
     State(state): State<ServerState>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
     Json(request): Json<PtyCreateRequest>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+) -> Response {
     let cwd = if let Some(cwd) = request.cwd.as_deref().filter(|v| !v.trim().is_empty()) {
         PathBuf::from(cwd.trim())
     } else if !request.workspace_id.trim().is_empty() {
-        let path = workspace_path(&state, request.workspace_id.trim())
-            .ok_or_else(|| not_found("workspace not found"))?;
+        let Some(path) = workspace_path(&state, request.workspace_id.trim()) else {
+            return not_found("workspace not found").into_response();
+        };
         if path.is_empty() || !FsPath::new(&path).is_dir() {
-            return Err(not_found("workspace folder not found"));
+            return not_found("workspace folder not found").into_response();
         }
         PathBuf::from(path)
     } else {
         state.harness_root.clone()
     };
+    let location_directory =
+        if query.contains_key("location[directory]") || query.contains_key("directory") {
+            aliases::query_directory(&state, &query)
+        } else {
+            cwd.to_string_lossy().to_string()
+        };
     let env: Vec<(String, String)> = request
         .env
         .as_ref()
@@ -19645,7 +19657,7 @@ async fn pty_create_handler(
                 .collect()
         })
         .unwrap_or_default();
-    let info = state
+    let info = match state
         .ptys
         .create(stark_tools::pty::CreatePtyInput {
             command: request.command.clone(),
@@ -19657,15 +19669,26 @@ async fn pty_create_handler(
             rows: request.size.as_ref().map(|size| size.rows),
         })
         .await
-        .map_err(pty_error)?;
-    Ok(Json(info.to_json()))
+    {
+        Ok(info) => info,
+        Err(error) => return pty_error(error).into_response(),
+    };
+    Json(json!({
+        "location": {"directory": location_directory},
+        "data": info.to_json(),
+    }))
+    .into_response()
 }
 
 async fn pty_get_handler(
     State(state): State<ServerState>,
     Path(id): Path<String>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    Ok(Json(state.ptys.get(&id).map_err(pty_error)?.to_json()))
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    match state.ptys.get(&id) {
+        Ok(info) => aliases::location_json(&state, &query, info.to_json()),
+        Err(error) => pty_error(error).into_response(),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -19679,25 +19702,24 @@ struct PtyUpdateRequest {
 async fn pty_update_handler(
     State(state): State<ServerState>,
     Path(id): Path<String>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
     Json(request): Json<PtyUpdateRequest>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+) -> Response {
     let size = request
         .size
         .as_ref()
         .map(|size| (size.cols.max(1), size.rows.max(1)));
-    let info = state
-        .ptys
-        .update(&id, request.title.as_deref(), size)
-        .map_err(pty_error)?;
-    Ok(Json(info.to_json()))
+    match state.ptys.update(&id, request.title.as_deref(), size) {
+        Ok(info) => aliases::location_json(&state, &query, info.to_json()),
+        Err(error) => pty_error(error).into_response(),
+    }
 }
 
-async fn pty_remove_handler(
-    State(state): State<ServerState>,
-    Path(id): Path<String>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    state.ptys.remove(&id).map_err(pty_error)?;
-    Ok(Json(json!({"ok": true})))
+async fn pty_remove_handler(State(state): State<ServerState>, Path(id): Path<String>) -> Response {
+    match state.ptys.remove(&id) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => pty_error(error).into_response(),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -19784,12 +19806,11 @@ async fn pty_connect_token_handler(
     if !std::path::Path::new(&directory).is_dir() {
         return permissions::location_not_found(&directory);
     }
-    let project = permissions::location_project(&state, &directory);
     let ticket = state
         .pty_tickets
         .issue_for(PTY_TICKET_KIND_EPHEMERAL, &pty_id);
     Json(json!({
-        "location": {"directory": directory, "project": project},
+        "location": {"directory": directory},
         "data": {"ticket": ticket, "expires_in": PTY_TICKET_TTL.as_secs()},
     }))
     .into_response()
@@ -20096,16 +20117,15 @@ fn shell_error(error: stark_tools::shell::ShellError) -> (StatusCode, Json<Value
     }
 }
 
-async fn shell_list_handler(State(state): State<ServerState>) -> Json<Value> {
-    match state.shells.list().await {
-        Ok(infos) => Json(json!(
-            infos
-                .iter()
-                .map(|info| info.to_info_json())
-                .collect::<Vec<_>>()
-        )),
-        Err(_) => Json(json!([])),
-    }
+async fn shell_list_handler(
+    State(state): State<ServerState>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let data = match state.shells.list().await {
+        Ok(infos) => Value::Array(infos.iter().map(|info| info.to_info_json()).collect()),
+        Err(_) => json!([]),
+    };
+    aliases::location_json(&state, &query, data)
 }
 
 #[derive(Debug, Deserialize)]
@@ -20121,8 +20141,9 @@ struct ShellCreateRequest {
 
 async fn shell_create_handler(
     State(state): State<ServerState>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
     Json(request): Json<ShellCreateRequest>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+) -> Response {
     let cwd = request
         .cwd
         .as_deref()
@@ -20134,7 +20155,7 @@ async fn shell_create_handler(
         .get("sessionID")
         .and_then(Value::as_str)
         .map(str::to_string);
-    let record = state
+    let record = match state
         .shells
         .create(stark_tools::shell::CreateShellInput {
             command: request.command.clone(),
@@ -20150,22 +20171,22 @@ async fn shell_create_handler(
             retain: false,
         })
         .await
-        .map_err(shell_error)?;
-    Ok(Json(record.to_info_json()))
+    {
+        Ok(record) => record,
+        Err(error) => return shell_error(error).into_response(),
+    };
+    aliases::location_json(&state, &query, record.to_info_json())
 }
 
 async fn shell_get_handler(
     State(state): State<ServerState>,
     Path(id): Path<String>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    Ok(Json(
-        state
-            .shells
-            .get(&id)
-            .await
-            .map_err(shell_error)?
-            .to_info_json(),
-    ))
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    match state.shells.get(&id).await {
+        Ok(record) => aliases::location_json(&state, &query, record.to_info_json()),
+        Err(error) => shell_error(error).into_response(),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -20180,21 +20201,26 @@ async fn shell_output_handler(
     State(state): State<ServerState>,
     Path(id): Path<String>,
     Query(query): Query<ShellOutputQuery>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let out = state
+    Query(location): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    match state
         .shells
         .output(&id, query.cursor.unwrap_or(0), query.limit.unwrap_or(65536))
         .await
-        .map_err(shell_error)?;
-    Ok(Json(out.to_json()))
+    {
+        Ok(out) => aliases::location_json(&state, &location, out.to_json()),
+        Err(error) => shell_error(error).into_response(),
+    }
 }
 
 async fn shell_remove_handler(
     State(state): State<ServerState>,
     Path(id): Path<String>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    state.shells.remove(&id).await.map_err(shell_error)?;
-    Ok(Json(json!({"ok": true})))
+) -> Response {
+    match state.shells.remove(&id).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => shell_error(error).into_response(),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -25454,6 +25480,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn alias_responses_use_upstream_location_envelopes() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
+        let query = std::collections::HashMap::from([(
+            "location[directory]".to_string(),
+            workspace.to_string_lossy().to_string(),
+        )]);
+
+        let agents = aliases::agent_list_handler(State(state.clone()), Query(query.clone())).await;
+        assert_eq!(agents.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(agents.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            value["location"]["directory"],
+            workspace.to_string_lossy().as_ref()
+        );
+        assert_eq!(value["location"].as_object().map(|o| o.len()), Some(1));
+        assert!(value["data"].is_array(), "{value}");
+
+        let flags = aliases::flag_get_handler(State(state.clone()), Query(query.clone())).await;
+        let body = axum::body::to_bytes(flags.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            value["location"]["directory"],
+            workspace.to_string_lossy().as_ref()
+        );
+        for key in stark_config::flags::UI_FLAGS {
+            assert!(value["data"][*key].is_boolean(), "missing UI flag {key}");
+        }
+    }
+
+    #[tokio::test]
     async fn location_scratch_creates_persistent_directory() {
         let dir = tempfile::tempdir().unwrap();
         let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
@@ -25483,7 +25547,8 @@ mod tests {
             .await
             .unwrap();
         let value: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(value["data"]["project"]["id"], json!(expected_id));
+        assert_eq!(value["project"]["id"], json!(expected_id));
+        assert!(value.get("data").is_none());
         assert!(state.registry.get(&expected_id).is_some());
 
         // Creating a session in the scratch folder reuses that project.

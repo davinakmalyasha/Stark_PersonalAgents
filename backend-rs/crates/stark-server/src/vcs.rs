@@ -1061,7 +1061,7 @@ pub(crate) async fn vcs_info_handler(
     Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     let ctx = ctx_for(&state, &query);
-    Json(json!({"data": ctx.info()})).into_response()
+    crate::aliases::location_json(&state, &query, ctx.info())
 }
 
 /// `GET /api/vcs/base` (upstream `vcs.base`).
@@ -1071,7 +1071,7 @@ pub(crate) async fn vcs_base_handler(
 ) -> Response {
     let ctx = ctx_for(&state, &query);
     match ctx.base() {
-        Ok(base) => Json(json!({"data": base})).into_response(),
+        Ok(base) => crate::aliases::location_json(&state, &query, base.unwrap_or(Value::Null)),
         Err(error) => diff_error_response(error),
     }
 }
@@ -1088,7 +1088,7 @@ pub(crate) async fn vcs_branches_handler(
         .map(|limit: usize| limit.min(100))
         .unwrap_or(50);
     let branches = ctx.branches(query.get("search").map(String::as_str), limit);
-    Json(json!({"data": branches})).into_response()
+    crate::aliases::location_json(&state, &query, json!(branches))
 }
 
 /// `GET /api/vcs/status` (upstream `vcs.status`).
@@ -1097,7 +1097,7 @@ pub(crate) async fn vcs_status_handler(
     Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     let ctx = ctx_for(&state, &query);
-    Json(json!({"data": ctx.status()})).into_response()
+    crate::aliases::location_json(&state, &query, Value::Array(ctx.status()))
 }
 
 /// `GET /api/vcs/diff` (upstream `vcs.diff`).
@@ -1144,7 +1144,7 @@ pub(crate) async fn vcs_diff_handler(
         context,
         untracked,
     ) {
-        Ok(rows) => Json(json!({"data": rows})).into_response(),
+        Ok(rows) => crate::aliases::location_json(&state, &query, Value::Array(rows)),
         Err(error) => diff_error_response(error),
     }
 }

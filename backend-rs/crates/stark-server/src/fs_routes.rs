@@ -494,7 +494,7 @@ pub(crate) async fn fs_list_handler(
             })
         })
         .collect();
-    Json(json!({"data": entries})).into_response()
+    crate::aliases::location_json(&state, &query, Value::Array(entries))
 }
 
 const FIND_SKIP_DIRS: &[&str] = &[
@@ -575,7 +575,7 @@ pub(crate) async fn fs_find_handler(
             })
         })
         .collect();
-    Json(json!({"data": entries})).into_response()
+    crate::aliases::location_json(&state, &query, Value::Array(entries))
 }
 
 fn collect_find_entries(
@@ -638,10 +638,11 @@ pub(crate) async fn fs_write_handler(
     if let Err(error) = std::fs::write(&target, &body) {
         return service_unavailable(error.to_string());
     }
-    Json(json!({
-        "data": {"path": target.to_string_lossy().replace('\\', "/")}
-    }))
-    .into_response()
+    crate::aliases::location_json(
+        &state,
+        &query,
+        json!({"path": target.to_string_lossy().replace('\\', "/")}),
+    )
 }
 
 // ---------------------------------------------------------------------------

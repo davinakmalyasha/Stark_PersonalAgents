@@ -149,10 +149,17 @@ pub fn open_terminal(state: &mut TerminalState, host: &str, port: u16, workspace
 }
 
 fn parse_start(value: serde_json::Value) -> Result<TerminalStart, String> {
-    if let Some(error) = value.get("error").and_then(serde_json::Value::as_str) {
+    if let Some(error) = value
+        .get("error")
+        .or_else(|| value.get("message"))
+        .and_then(serde_json::Value::as_str)
+    {
         return Err(error.to_string());
     }
-    let id = value
+    // Upstream Location.response wraps the PTY as `{location, data}`; keep
+    // accepting the pre-envelope bare record.
+    let data = value.get("data").unwrap_or(&value);
+    let id = data
         .get("id")
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default()
@@ -162,11 +169,11 @@ fn parse_start(value: serde_json::Value) -> Result<TerminalStart, String> {
     }
     Ok(TerminalStart {
         id,
-        pid: value
+        pid: data
             .get("pid")
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(0) as u32,
-        command: value
+        command: data
             .get("command")
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default()

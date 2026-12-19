@@ -21,14 +21,36 @@ pub(crate) fn query_directory(
     state: &ServerState,
     query: &std::collections::HashMap<String, String>,
 ) -> String {
-    match query
-        .get("directory")
+    // Upstream location query is a deepObject (`location[directory]=…`).
+    // Keep accepting the legacy flat `directory` parameter for Stark clients.
+    query
+        .get("location[directory]")
+        .or_else(|| query.get("directory"))
         .map(|v| v.trim())
         .filter(|v| !v.is_empty())
-    {
-        Some(directory) => directory.to_string(),
-        None => state.harness_root.to_string_lossy().to_string(),
-    }
+        .map(str::to_string)
+        .unwrap_or_else(|| state.harness_root.to_string_lossy().to_string())
+}
+
+/// The `Location.PublicRef` half of upstream's `Location.response` envelope.
+pub(crate) fn location_ref_value(state: &ServerState, directory: &str) -> Value {
+    let _ = state;
+    json!({ "directory": directory })
+}
+
+/// Upstream `Location.response`: every location-scoped success body is
+/// `{ location: { directory }, data }`.
+pub(crate) fn location_json(
+    state: &ServerState,
+    query: &std::collections::HashMap<String, String>,
+    data: Value,
+) -> Response {
+    let directory = query_directory(state, query);
+    Json(json!({
+        "location": location_ref_value(state, &directory),
+        "data": data,
+    }))
+    .into_response()
 }
 
 // ---------------------------------------------------------------------------
@@ -107,11 +129,11 @@ pub(crate) async fn location_get_handler(
             "canonical": canonical,
         })
     };
+    // Upstream `location.get` returns `Location.PublicInfo` directly:
+    // `{ directory, project }`.
     Json(json!({
-        "data": {
-            "directory": directory,
-            "project": project,
-        }
+        "directory": directory,
+        "project": project,
     }))
     .into_response()
 }
@@ -183,21 +205,23 @@ pub(crate) fn agent_info(agent: &stark_config::EffectiveAgent) -> Value {
     info
 }
 
-pub(crate) async fn agent_list_handler(State(state): State<ServerState>) -> Response {
+pub(crate) async fn agent_list_handler(
+    State(state): State<ServerState>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
     let registry = agent_registry(&state);
-    Json(json!({
-        "data": registry.list().iter().map(agent_info).collect::<Vec<_>>()
-    }))
-    .into_response()
+    let data = Value::Array(registry.list().iter().map(agent_info).collect());
+    location_json(&state, &query, data)
 }
 
 pub(crate) async fn agent_get_handler(
     State(state): State<ServerState>,
     Path(agent_id): Path<String>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     let registry = agent_registry(&state);
     match registry.get(&agent_id) {
-        Some(agent) => Json(json!({"data": agent_info(agent)})).into_response(),
+        Some(agent) => location_json(&state, &query, agent_info(agent)),
         None => not_found(format!("agent not found: {agent_id}")).into_response(),
     }
 }
@@ -255,6 +279,7 @@ fn parse_types(raw: &Option<String>, types: &mut Vec<String>) {
 pub(crate) async fn model_list_handler(
     State(state): State<ServerState>,
     RawQuery(raw): RawQuery,
+    Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     let mut types: Vec<String> = Vec::new();
     parse_types(&raw, &mut types);
@@ -273,7 +298,7 @@ pub(crate) async fn model_list_handler(
         types.iter().map(String::as_str).collect()
     };
     if !wanted.contains("chat") {
-        return Json(json!({"data": []})).into_response();
+        return location_json(&state, &query, json!([]));
     }
     let mut models = Vec::new();
     for provider in state.config.provider_summaries() {
@@ -281,10 +306,13 @@ pub(crate) async fn model_list_handler(
             models.push(model_info(&provider.id, model));
         }
     }
-    Json(json!({"data": models})).into_response()
+    location_json(&state, &query, Value::Array(models))
 }
 
-pub(crate) async fn model_default_handler(State(state): State<ServerState>) -> Response {
+pub(crate) async fn model_default_handler(
+    State(state): State<ServerState>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
     let summaries = state.config.provider_summaries();
     let active = state.config.active_provider();
     let found = summaries
@@ -299,12 +327,13 @@ pub(crate) async fn model_default_handler(State(state): State<ServerState>) -> R
                 })
                 .map(|model| model_info(&provider.id, model))
         });
-    Json(json!({"data": found})).into_response()
+    location_json(&state, &query, found.unwrap_or(Value::Null))
 }
 
 pub(crate) async fn provider_get_handler(
     State(state): State<ServerState>,
     Path(provider_id): Path<String>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     match state
         .config
@@ -312,15 +341,16 @@ pub(crate) async fn provider_get_handler(
         .into_iter()
         .find(|provider| provider.id.eq_ignore_ascii_case(&provider_id))
     {
-        Some(provider) => Json(json!({
-            "data": {
+        Some(provider) => location_json(
+            &state,
+            &query,
+            json!({
                 "id": provider.id,
                 "name": provider.label,
                 "activation": "auto",
                 "package": "",
-            }
-        }))
-        .into_response(),
+            }),
+        ),
         None => not_found(format!("provider not found: {provider_id}")).into_response(),
     }
 }
@@ -470,7 +500,10 @@ pub(crate) async fn config_shells_handler(State(_state): State<ServerState>) -> 
     Json(json!(shells)).into_response()
 }
 
-pub(crate) async fn flag_get_handler(State(_state): State<ServerState>) -> Response {
+pub(crate) async fn flag_get_handler(
+    State(state): State<ServerState>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
     // Upstream FlagHandler reports only `ConfigFlag.ui` flags (clients adapt
     // their UI from them), not the whole flag registry.
     let resolved = stark_config::flags::resolve_env();
@@ -479,7 +512,7 @@ pub(crate) async fn flag_get_handler(State(_state): State<ServerState>) -> Respo
         let enabled = resolved.get(*key).is_some_and(|state| state.enabled);
         out.insert((*key).to_string(), json!(enabled));
     }
-    Json(json!({"data": Value::Object(out)})).into_response()
+    location_json(&state, &query, Value::Object(out))
 }
 
 // ---------------------------------------------------------------------------
@@ -592,7 +625,7 @@ pub(crate) async fn command_list_handler(
             .and_then(Value::as_str)
             .cmp(&b.get("name").and_then(Value::as_str))
     });
-    Json(json!({"data": commands})).into_response()
+    location_json(&state, &query, Value::Array(commands))
 }
 
 // ---------------------------------------------------------------------------
@@ -685,7 +718,7 @@ pub(crate) async fn skill_list_handler(
         }
         out.push(info);
     }
-    Json(json!({"data": out})).into_response()
+    location_json(&state, &query, Value::Array(out))
 }
 
 pub(crate) async fn skill_file_handler(
@@ -1148,7 +1181,7 @@ pub(crate) async fn reference_list_handler(
             info
         })
         .collect();
-    Json(json!({"data": out})).into_response()
+    location_json(&state, &query, Value::Array(out))
 }
 
 pub(crate) async fn server_info_handler(State(_state): State<ServerState>) -> Response {

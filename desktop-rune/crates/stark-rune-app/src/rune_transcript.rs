@@ -4952,11 +4952,14 @@ pub fn poll_shell_follow(s: &mut RuneTranscriptState) -> bool {
             if known.cursor > 0 && !known.running {
                 continue;
             }
-            let Ok(page) = crate::transport::get_json(
+            let page = crate::transport::get_json(
                 &api_host,
                 api_port,
                 &format!("/api/shell/{id}/output?cursor={}&limit=65536", known.cursor),
-            ) else {
+            )
+            .ok()
+            .map(|page| page.get("data").cloned().unwrap_or(page));
+            let Some(page) = page else {
                 continue;
             };
             let text = page
@@ -4980,6 +4983,7 @@ pub fn poll_shell_follow(s: &mut RuneTranscriptState) -> bool {
                 if let Ok(record) =
                     crate::transport::get_json(&api_host, api_port, &format!("/api/shell/{id}"))
                 {
+                    let record = record.get("data").cloned().unwrap_or(record);
                     let running =
                         record.get("status").and_then(serde_json::Value::as_str) == Some("running");
                     if running != entry.running {

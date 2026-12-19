@@ -359,11 +359,11 @@ pub fn present_stream(
         };
     }
 
-    let mut final_text = if safe_segments.is_empty() {
-        strip_retry_notices(fallback_text.trim())
-    } else {
-        String::new()
-    };
+    // The stored body is the assistant's final text whenever the timeline
+    // has no trailing text run of its own. Legacy rows (and the server's
+    // merged assistant+agent records) carry `thinking` without `liveTimeline`;
+    // starting from an empty string here hid the reply behind the Thought row.
+    let mut final_text = strip_retry_notices(fallback_text.trim());
     let mut activity = safe_segments;
 
     // The final answer is the last contiguous text run, and only when it is

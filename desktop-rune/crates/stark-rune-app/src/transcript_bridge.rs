@@ -829,25 +829,21 @@ fn run_parts(
         }
     }
     let final_text = final_text.trim();
+    let fallback = first_nonempty(&[final_text, &row.body, &row.raw_body]);
     // Settled rows carry the final answer separately from activity; timeline
     // fallback rows may still end with it as a text segment — never twice.
     let trailing_is_final = parts.last().is_some_and(|part| {
         part.get("type").and_then(Value::as_str) == Some("text")
-            && part.get("text").and_then(Value::as_str) == Some(final_text)
+            && part.get("text").and_then(Value::as_str) == Some(fallback)
     });
-    if !final_text.is_empty() && !trailing_is_final {
+    if !fallback.is_empty() && !trailing_is_final {
         // Multi-run turns: each run's answer is final for its run, never
         // commentary for the next (canonical phase precedence).
-        let mut part = json!({ "type": "text", "text": final_text });
+        let mut part = json!({ "type": "text", "text": fallback });
         if multi_run {
             part["native"] = json!({ "phase": "final_answer" });
         }
         parts.push(part);
-    } else if parts.is_empty() {
-        let body = first_nonempty(&[final_text, &row.body, &row.raw_body]);
-        if !body.trim().is_empty() {
-            parts.push(json!({ "type": "text", "text": body }));
-        }
     }
     parts
 }

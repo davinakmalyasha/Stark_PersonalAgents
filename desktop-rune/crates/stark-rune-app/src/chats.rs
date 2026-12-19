@@ -1688,11 +1688,58 @@ mod tests {
         assert_eq!(row.event, "aborted");
         assert_eq!(row.timeline.len(), 1);
         assert_eq!(row.activity.len(), 1);
-        // The reference UI's timeline is authoritative: a thinking-only timeline has no
-        // trailing text run, so the flattened content is not shown.
-        assert_eq!(row.final_text, "");
-        assert!(row.hide_body);
+        // A thinking-only timeline still owns the stored body as the final
+        // reply; the Thought row must never hide the assistant's answer.
+        assert_eq!(row.final_text, "partial");
+        assert!(!row.hide_body);
         assert!(row.show_trace);
+    }
+
+    #[test]
+    fn legacy_merged_agent_row_keeps_its_reply_after_reload() {
+        // Exact shape persisted by master.63: server merges the assistant row
+        // (`thinking`) into the agent row (`duration`/usage) without adding
+        // `liveTimeline`. Reloading must still show the assistant reply.
+        let payload = serde_json::json!({"messages": [{
+            "id": "merged-agent",
+            "role": "agent",
+            "content": "Idle and ready — what would you like to do?",
+            "timestamp": "2026-12-19T13:43:22.353Z",
+            "metadata": {
+                "isTrace": true,
+                "steps": [],
+                "thinking": "Trivial liveness probe; answer briefly.",
+                "duration": "4s",
+                "usage": {
+                    "total_input_tokens": 8990,
+                    "total_output_tokens": 48
+                }
+            }
+        }]});
+        let rows = parse_messages(&payload);
+        let row = &rows[0];
+        assert_eq!(
+            row.final_text,
+            "Idle and ready — what would you like to do?"
+        );
+        assert!(!row.hide_body);
+        assert_eq!(row.activity.len(), 1, "thinking stays in Worked for");
+        let mut state = crate::rune_transcript::RuneTranscriptState::new_empty();
+        state.rows = crate::rune_canvas::rows_from_chat(&rows);
+        let transcript = crate::transcript_bridge::build_transcript(&state);
+        let opencode_kit::model::Message::Assistant(assistant) = &transcript.messages[0] else {
+            panic!("merged legacy row must bridge to an assistant step");
+        };
+        let kinds: Vec<&str> = assistant
+            .parts
+            .iter()
+            .map(|part| match part {
+                opencode_kit::model::Part::Reasoning { .. } => "reasoning",
+                opencode_kit::model::Part::Text { .. } => "text",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(kinds, vec!["reasoning", "text"]);
     }
 
     #[test]

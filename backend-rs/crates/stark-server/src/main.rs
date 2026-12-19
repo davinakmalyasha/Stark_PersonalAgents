@@ -14208,7 +14208,6 @@ async fn mcp_list_upstream_handler(
     if !std::path::Path::new(&directory).is_dir() {
         return permissions::location_not_found(&directory);
     }
-    let project = permissions::location_project(&state, &directory);
     let data: Vec<Value> = stark_tools::McpManager::global()
         .map(|manager| {
             manager
@@ -14219,7 +14218,7 @@ async fn mcp_list_upstream_handler(
         })
         .unwrap_or_default();
     Json(json!({
-        "location": {"directory": directory, "project": project},
+        "location": {"directory": directory},
         "data": data,
     }))
     .into_response()
@@ -23335,7 +23334,8 @@ mod tests {
             value["location"]["directory"],
             dir.path().to_string_lossy().to_string()
         );
-        assert!(value["location"]["project"]["id"].is_string(), "{value}");
+        assert_eq!(value["location"].as_object().map(|o| o.len()), Some(1));
+        assert!(value["location"].get("project").is_none(), "{value}");
         assert!(value["data"].is_array(), "{value}");
 
         // PUT with a bogus config type: tagged InvalidRequestError.

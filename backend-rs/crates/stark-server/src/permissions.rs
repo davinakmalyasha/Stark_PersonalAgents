@@ -844,7 +844,6 @@ pub(crate) async fn form_list_handler(
     if !std::path::Path::new(&directory).is_dir() {
         return location_not_found(&directory);
     }
-    let project = location_project(&state, &directory);
     let forms: Vec<Value> = state
         .forms
         .list(None)
@@ -853,7 +852,7 @@ pub(crate) async fn form_list_handler(
         .map(stark_core::FormInfo::to_json)
         .collect();
     Json(json!({
-        "location": {"directory": directory, "project": project},
+        "location": {"directory": directory},
         "data": forms,
     }))
     .into_response()
@@ -903,8 +902,8 @@ fn plugin_envelope(
     data: Value,
 ) -> Response {
     match plugin_location(state, query) {
-        Ok((directory, project)) => Json(json!({
-            "location": {"directory": directory, "project": project},
+        Ok((directory, _project)) => Json(json!({
+            "location": {"directory": directory},
             "data": data,
         }))
         .into_response(),
@@ -1469,7 +1468,7 @@ pub(crate) async fn plugin_gui_handler(
     let Some(id) = query.get("id") else {
         return bad_request("id is required".to_string()).into_response();
     };
-    let (directory, project) = match plugin_location(&state, &query) {
+    let (directory, _project) = match plugin_location(&state, &query) {
         Ok(resolved) => resolved,
         Err(response) => return *response,
     };
@@ -1484,7 +1483,7 @@ pub(crate) async fn plugin_gui_handler(
         .any(|plugin| plugin["id"] == *id && plugin["state"]["status"] == "active");
     if listed_active && let Some(bundle) = stark_js_host::lookup_gui_bundle(id) {
         return Json(json!({
-            "location": {"directory": directory, "project": project},
+            "location": {"directory": directory},
             "data": {
                 "directory": bundle.directory,
                 "manifest": bundle.manifest,
@@ -1523,7 +1522,7 @@ pub(crate) async fn plugin_check_handler(
             None => return bad_request("target must be a string".to_string()).into_response(),
         },
     };
-    let (directory, project) = match plugin_location(&state, &query) {
+    let (directory, _project) = match plugin_location(&state, &query) {
         Ok(resolved) => resolved,
         Err(response) => return *response,
     };
@@ -1572,7 +1571,7 @@ pub(crate) async fn plugin_check_handler(
     .await
     .unwrap_or_default();
     Json(json!({
-        "location": {"directory": directory, "project": project},
+        "location": {"directory": directory},
         "data": Value::Array(inventory),
     }))
     .into_response()
@@ -3347,7 +3346,6 @@ pub(crate) async fn permission_request_list_handler(
     if !std::path::Path::new(&directory).is_dir() {
         return location_not_found(&directory);
     }
-    let project = location_project(&state, &directory);
     let requests: Vec<Value> = state
         .permissions
         .list()
@@ -3356,7 +3354,7 @@ pub(crate) async fn permission_request_list_handler(
         .map(stark_core::PermissionRequest::to_json)
         .collect();
     Json(json!({
-        "location": {"directory": directory, "project": project},
+        "location": {"directory": directory},
         "data": requests,
     }))
     .into_response()

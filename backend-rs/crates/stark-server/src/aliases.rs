@@ -222,7 +222,15 @@ pub(crate) async fn agent_get_handler(
     let registry = agent_registry(&state);
     match registry.get(&agent_id) {
         Some(agent) => location_json(&state, &query, agent_info(agent)),
-        None => not_found(format!("agent not found: {agent_id}")).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "_tag": "AgentNotFoundError",
+                "agentID": agent_id,
+                "message": format!("Agent not found: {agent_id}"),
+            })),
+        )
+            .into_response(),
     }
 }
 
@@ -287,7 +295,11 @@ pub(crate) async fn model_list_handler(
         if !MODEL_TYPES.contains(&kind.as_str()) {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(json!({"error": format!("invalid model type: {kind}"), "field": "types"})),
+                Json(json!({
+                    "_tag": "InvalidRequestError",
+                    "message": format!("invalid model type: {kind}"),
+                    "field": "types",
+                })),
             )
                 .into_response();
         }
@@ -351,7 +363,15 @@ pub(crate) async fn provider_get_handler(
                 "package": "",
             }),
         ),
-        None => not_found(format!("provider not found: {provider_id}")).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "_tag": "ProviderNotFoundError",
+                "providerID": provider_id,
+                "message": format!("Provider not found: {provider_id}"),
+            })),
+        )
+            .into_response(),
     }
 }
 

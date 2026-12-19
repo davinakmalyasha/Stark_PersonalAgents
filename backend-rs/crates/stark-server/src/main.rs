@@ -25552,6 +25552,35 @@ mod tests {
         for key in stark_config::flags::UI_FLAGS {
             assert!(value["data"][*key].is_boolean(), "missing UI flag {key}");
         }
+
+        let missing_agent = aliases::agent_get_handler(
+            State(state.clone()),
+            Path("missing".to_string()),
+            Query(query.clone()),
+        )
+        .await;
+        assert_eq!(missing_agent.status(), StatusCode::NOT_FOUND);
+        let body = axum::body::to_bytes(missing_agent.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["_tag"], "AgentNotFoundError");
+        assert_eq!(value["agentID"], "missing");
+        assert!(value.get("error").is_none(), "{value}");
+
+        let missing_provider = aliases::provider_get_handler(
+            State(state.clone()),
+            Path("missing".to_string()),
+            Query(query.clone()),
+        )
+        .await;
+        assert_eq!(missing_provider.status(), StatusCode::NOT_FOUND);
+        let body = axum::body::to_bytes(missing_provider.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["_tag"], "ProviderNotFoundError");
+        assert_eq!(value["providerID"], "missing");
     }
 
     #[tokio::test]

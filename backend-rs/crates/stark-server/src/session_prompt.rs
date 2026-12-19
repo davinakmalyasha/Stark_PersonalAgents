@@ -717,8 +717,16 @@ pub(crate) async fn session_prompt_handler(
             state.runs.emit(
                 &session_id,
                 ServerEvent::new(
-                    "inbox.enqueued",
-                    json!({"chat_id": session_id, "inbox_id": id, "delivery": delivery.as_str()}),
+                    "session.inbox.enqueued",
+                    json!({
+                        "sessionID": session_id,
+                        "inboxID": id,
+                        "item": {
+                            "type": "user",
+                            "payload": {"text": text},
+                            "delivery": delivery.as_str(),
+                        },
+                    }),
                 ),
             );
         }

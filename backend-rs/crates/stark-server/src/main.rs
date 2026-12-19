@@ -12449,11 +12449,15 @@ async fn session_skill_handler(
                     state.runs.emit(
                         &session_id,
                         ServerEvent::new(
-                            "inbox.enqueued",
+                            "session.inbox.enqueued",
                             json!({
-                                "chat_id": session_id,
-                                "inbox_id": input.id,
-                                "delivery": "queue",
+                                "sessionID": session_id,
+                                "inboxID": input.id,
+                                "item": {
+                                    "type": "user",
+                                    "payload": {"text": input.text},
+                                    "delivery": "queue",
+                                },
                             }),
                         ),
                     );
@@ -19477,8 +19481,16 @@ async fn admit_chat_input_with_metadata(
             state.runs.emit(
                 chat_id,
                 ServerEvent::new(
-                    "inbox.enqueued",
-                    json!({"chat_id": chat_id, "inbox_id": id, "delivery": delivery.as_str()}),
+                    "session.inbox.enqueued",
+                    json!({
+                        "sessionID": chat_id,
+                        "inboxID": id,
+                        "item": {
+                            "type": "user",
+                            "payload": {"text": text},
+                            "delivery": delivery.as_str(),
+                        },
+                    }),
                 ),
             );
         }
@@ -19537,8 +19549,8 @@ async fn cancel_inbox_handler(
         state.runs.emit(
             &chat_id,
             ServerEvent::new(
-                "inbox.cancelled",
-                json!({"chat_id": chat_id, "inbox_id": item}),
+                "session.inbox.cancelled",
+                json!({"sessionID": chat_id, "inboxID": item}),
             ),
         );
         stark_core::plugins::goal_reconcile(&state.store, &chat_id).await;

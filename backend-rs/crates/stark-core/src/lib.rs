@@ -2330,8 +2330,8 @@ async fn run_agent_inner(
             )
             .await;
             ctx.emit(
-                "inbox.delivered",
-                json!({"chat_id": ctx.chat_id, "inbox_id": user_message_id, "delivery": "opening"}),
+                "session.inbox.delivered",
+                json!({"sessionID": ctx.chat_id, "inboxID": user_message_id}),
             );
         }
     } else if let Some(prompt_id) = prompt_id.as_deref() {
@@ -2697,8 +2697,8 @@ async fn run_agent_inner(
                 )
                 .await;
                 ctx.emit(
-                    "inbox.delivered",
-                    json!({"chat_id": ctx.chat_id, "inbox_id": input.id, "delivery": "steer"}),
+                    "session.inbox.delivered",
+                    json!({"sessionID": ctx.chat_id, "inboxID": input.id}),
                 );
             }
             crate::history::push_origin_notice(&mut messages, delivered_origin.as_deref());
@@ -3841,8 +3841,8 @@ async fn run_agent_inner(
                     )
                     .await;
                     ctx.emit(
-                        "inbox.delivered",
-                        json!({"chat_id": ctx.chat_id, "inbox_id": input.id, "delivery": "queue"}),
+                        "session.inbox.delivered",
+                        json!({"sessionID": ctx.chat_id, "inboxID": input.id}),
                     );
                 }
                 crate::history::push_origin_notice(&mut messages, delivered_origin.as_deref());
@@ -8828,19 +8828,23 @@ return await tools.read({ file_path: "a.txt" })"#;
 
         // Inbox synthetic deliveries do NOT emit session.synthetic
         // (upstream reserves it for direct publishes); they emit
-        // inbox.delivered like any queued input.
+        // session.inbox.delivered like any queued input.
         let mut synthetic_events = 0;
         let mut queue_deliveries = 0;
         while let Ok(event) = events.try_recv() {
             if event.event == "session.synthetic" {
                 synthetic_events += 1;
             }
-            if event.event == "inbox.delivered" && event.data["delivery"] == "queue" {
+            if event.event == "session.inbox.delivered" {
                 queue_deliveries += 1;
+                assert!(event.data["sessionID"].is_string(), "{:?}", event.data);
+                assert!(event.data["inboxID"].is_string(), "{:?}", event.data);
+                assert!(event.data.get("chat_id").is_none(), "{:?}", event.data);
             }
         }
         assert_eq!(synthetic_events, 0);
-        assert_eq!(queue_deliveries, 2);
+        // Opening prompt + the two queued synthetic follow-ups.
+        assert_eq!(queue_deliveries, 3);
 
         let harness = store.harness_root().to_path_buf();
         let path = stark_store::rollout::find_rollout(&harness, "synthetic-chat").expect("rollout");
@@ -8968,12 +8972,13 @@ return await tools.read({ file_path: "a.txt" })"#;
             if event.event == "session.synthetic" {
                 synthetic_events += 1;
             }
-            if event.event == "inbox.delivered" && event.data["delivery"] == "steer" {
+            if event.event == "session.inbox.delivered" {
                 steer_deliveries += 1;
             }
         }
         assert_eq!(synthetic_events, 0);
-        assert_eq!(steer_deliveries, 1);
+        // Opening prompt + the steered synthetic input.
+        assert_eq!(steer_deliveries, 2);
 
         let harness = store.harness_root().to_path_buf();
         let path =

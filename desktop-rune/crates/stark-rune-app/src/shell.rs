@@ -3342,13 +3342,11 @@ fn poll_thread_ask(thread: &mut RuneTranscriptState, clock: f64, tx: &mut rune::
 fn poll_chats(s: &mut ShellState, clock: f64) -> bool {
     use crate::chats::ChatsMsg;
     let mut changed = false;
-    // Persist finished live messages, then refresh the canonical history.
-    changed |= crate::chats::drain_pending_saves(&mut s.chats, &mut s.transcript);
+    // Refresh canonical history after terminal/abort events.
     changed |= crate::chats::drain_refresh(&mut s.chats, &mut s.transcript);
     let ids: Vec<String> = s.canvas.sessions.threads.keys().cloned().collect();
     for id in ids {
         if let Some(thread) = s.canvas.sessions.threads.get_mut(&id) {
-            changed |= crate::chats::drain_pending_saves(&mut s.chats, thread);
             changed |= crate::chats::drain_refresh(&mut s.chats, thread);
         }
     }

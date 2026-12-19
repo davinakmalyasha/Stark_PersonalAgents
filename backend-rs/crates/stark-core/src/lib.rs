@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use serde_json::{Value, json};
-use stark_contract::{AppState, Delta, RunInput, ServerEvent};
+use stark_contract::{AppState, RunInput, ServerEvent};
 use stark_providers::{
     ChatMessage, EventStream, ImagePart, Provider, ProviderError, ProviderEvent, ProviderSession,
     ToolCall, pricing_for,
@@ -528,6 +528,27 @@ fn canonical_tool_input_value(args: &Value) -> Value {
     }
 }
 
+/// Canonical tool-terminal metadata. Carries Stark's structured child
+/// references in the free-form metadata channel (the canonical event
+/// schema has no top-level `children` field).
+fn tool_result_metadata(outcome: &ToolOutcome) -> Option<Value> {
+    let mut object = match &outcome.metadata {
+        Some(Value::Object(map)) => map.clone(),
+        Some(other) => {
+            let mut map = serde_json::Map::new();
+            map.insert("data".to_string(), other.clone());
+            map
+        }
+        None => serde_json::Map::new(),
+    };
+    if !outcome.children.is_empty() {
+        object
+            .entry("children".to_string())
+            .or_insert_with(|| json!(outcome.children));
+    }
+    (!object.is_empty()).then_some(Value::Object(object))
+}
+
 fn tool_error_type(class: Option<&stark_tools::ToolErrorClass>) -> &'static str {
     // Upstream session-error types for tool failures (to-session-error):
     // local execution failures collapse to tool.execution; permission
@@ -982,19 +1003,6 @@ async fn generate_title_value(
 impl RunContext {
     fn emit(&self, event: impl Into<String>, data: impl serde::Serialize) {
         let _ = self.tx.send(ServerEvent::new(event, data));
-    }
-
-    fn emit_delta(&self, delta: Delta) {
-        // Codex App Server lifecycle: every tool delta also carries an
-        // item_started/item_completed event so clients can render streaming
-        // items without replaying the full log. The `delta` event is kept
-        // byte-identical for existing clients.
-        match delta.kind.as_str() {
-            "tool_started" => self.emit("item_started", &delta),
-            "tool_finished" => self.emit("item_completed", &delta),
-            _ => {}
-        }
-        self.emit("delta", delta);
     }
 
     fn emit_state(&self, state: &mut AppState) {
@@ -2269,6 +2277,7 @@ async fn run_agent_inner(
             &instruction_sources,
             &mut rollout,
             codemode_available,
+            true,
         )
         .await;
     }
@@ -2327,6 +2336,7 @@ async fn run_agent_inner(
                 &prompt,
                 ctx.images.clone(),
                 &delivered,
+                Some(user_message_id),
             )
             .await;
             ctx.emit(
@@ -2588,11 +2598,26 @@ async fn run_agent_inner(
     if let Some(checkpoint) = &ctx.checkpoint {
         tools = tools.with_checkpoint(checkpoint.clone());
     }
+    let progress_call = Arc::new(Mutex::new((String::new(), String::new())));
     {
         let tx = ctx.tx.clone();
-        let agent = agent_label.clone();
+        let chat_id = ctx.chat_id.clone();
+        let progress_call = progress_call.clone();
         tools = tools.with_code_delta(Arc::new(move |delta| {
-            let _ = tx.send(ServerEvent::new("delta", delta.with_agent(agent.clone())));
+            if delta.kind == "tool_progress" {
+                let (message_id, call_id) = progress_call
+                    .lock()
+                    .map(|slot| slot.clone())
+                    .unwrap_or_default();
+                let data = json!({
+                    "sessionID": chat_id,
+                    "assistantMessageID": message_id,
+                    "id": call_id,
+                    "name": delta.tool.unwrap_or_default(),
+                    "metadata": delta.metadata.unwrap_or_else(|| json!({})),
+                });
+                let _ = tx.send(ServerEvent::new("session.tool.progress", data));
+            }
         }));
         // Background `execute` scripts report through the run's job hook so
         // their `<background-result>` arrives as a follow-up turn, exactly
@@ -2694,6 +2719,7 @@ async fn run_agent_inner(
                     &input.text,
                     input_images.clone(),
                     &delivered_kind,
+                    Some(input.id.as_str()),
                 )
                 .await;
                 ctx.emit(
@@ -2970,10 +2996,6 @@ async fn run_agent_inner(
                                 )
                                 .await;
                             }
-                            ctx.emit_delta(
-                                Delta::text(format!("_Reconnecting ({attempt}/{max_attempts})…_"))
-                                    .with_agent(agent_label.clone()),
-                            );
                             step_retry_attempt += 1;
                             ctx.canonical_retry_scheduled(
                                 &step_message_id,
@@ -3119,7 +3141,6 @@ async fn run_agent_inner(
                     );
                     text.push_str(&chunk);
                     text_part_buffer.push_str(&chunk);
-                    ctx.emit_delta(Delta::text(chunk).with_agent(agent_label.clone()));
                 }
                 Ok(ProviderEvent::Reasoning(chunk)) => {
                     timing.record_first_token();
@@ -3145,7 +3166,6 @@ async fn run_agent_inner(
                     );
                     reasoning.push_str(&chunk);
                     reasoning_part_buffer.push_str(&chunk);
-                    ctx.emit_delta(Delta::reasoning(chunk).with_agent(agent_label.clone()));
                 }
                 Ok(ProviderEvent::Usage(usage)) => {
                     let cached = usage.cached_tokens.min(usage.input_tokens);
@@ -3192,7 +3212,6 @@ async fn run_agent_inner(
                     // newest calls for the UI and let totals carry the history.
                     // The rollout keeps the full per-call record.
                     trim_live_usage_calls(&mut state.token_usage.calls);
-                    ctx.emit_delta(Delta::usage(call.to_string()).with_agent(agent_label.clone()));
                     if let Some(writer) = rollout.as_mut() {
                         rollout_trace::record_usage(
                             &ctx.store,
@@ -3411,13 +3430,6 @@ async fn run_agent_inner(
                             )
                             .await;
                         }
-                        ctx.emit_delta(
-                            Delta::text(format!(
-                                "_Reconnecting ({stream_retries}/{stream_budget}) in {}s…_",
-                                delay.as_secs().max(1)
-                            ))
-                            .with_agent(agent_label.clone()),
-                        );
                         step_retry_attempt += 1;
                         ctx.canonical_retry_scheduled(
                             &step_message_id,
@@ -3600,12 +3612,6 @@ async fn run_agent_inner(
                 messages.push(ChatMessage::user(
                     "Your previous response ended with finish_reason=tool_calls but delivered no tool call, so nothing ran. Retry the tool call with valid JSON arguments, or answer in plain text if no tool is needed.",
                 ));
-                ctx.emit_delta(
-                    Delta::text(format!(
-                        "_The provider returned an empty tool-call turn; retrying ({empty_tool_call_retries}/{MAX_EMPTY_TOOL_CALL_RETRIES})…_"
-                    ))
-                    .with_agent(agent_label.clone()),
-                );
                 ctx.canonical_finish_step(
                     &step_message_id,
                     finish_reason.as_deref(),
@@ -3838,6 +3844,7 @@ async fn run_agent_inner(
                         &input.text,
                         input_images.clone(),
                         &delivered_kind,
+                        Some(input.id.as_str()),
                     )
                     .await;
                     ctx.emit(
@@ -3957,12 +3964,6 @@ async fn run_agent_inner(
             messages.push(ChatMessage::user(
                 "Your previous response ended with finish_reason=tool_calls but delivered no tool call, so nothing ran. Retry the tool call with valid JSON arguments, or answer in plain text if no tool is needed.",
             ));
-            ctx.emit_delta(
-                Delta::text(format!(
-                    "_The provider returned an empty tool-call turn; retrying ({empty_tool_call_retries}/{MAX_EMPTY_TOOL_CALL_RETRIES})…_"
-                ))
-                .with_agent(agent_label.clone()),
-            );
             ctx.canonical_finish_step(
                 &step_message_id,
                 finish_reason.as_deref(),
@@ -4128,10 +4129,6 @@ async fn run_agent_inner(
                         }),
                     )
                     .await;
-                ctx.emit_delta(
-                    Delta::tool_finished(&call.function.name, "{}", false, 0, notice)
-                        .with_agent(agent_label.clone()),
-                );
                 ctx.emit(
                     "session.tool.failed",
                     json!({"sessionID": ctx.chat_id, "assistantMessageID": &step_message_id, "id": &call.id, "error": {"type": "tool.input-incomplete", "message": notice}, "executed": false}),
@@ -4166,7 +4163,6 @@ async fn run_agent_inner(
                 });
         // Tool-blocking covers dispatch below. Precomputed parallel results
         // already ran, so their elapsed time is measured from here.
-        let batch_started = Instant::now();
         timing.begin_phase(turn_timing::Phase::ToolBlocking);
         let mut precomputed: Vec<Option<ToolOutcome>> =
             (0..tool_calls.len()).map(|_| None).collect();
@@ -4176,11 +4172,6 @@ async fn run_agent_inner(
                 let args = parsed_arguments[index]
                     .as_ref()
                     .expect("parallel batch requires valid arguments");
-                let args_text = serde_json::to_string(args).unwrap_or_default();
-                ctx.emit_delta(
-                    Delta::tool_started(&call.function.name, &args_text)
-                        .with_agent(agent_label.clone()),
-                );
                 // Called publishes before dispatch (upstream order);
                 // the main loop skips ready calls.
                 ctx.emit(
@@ -4230,6 +4221,9 @@ async fn run_agent_inner(
             // `source` attribution on every gated call in this step.
             ctx.message_id = Some(step_message_id.clone());
             ctx.tool_call_id = Some(call.id.clone());
+            if let Ok(mut slot) = progress_call.lock() {
+                *slot = (step_message_id.clone(), call.id.clone());
+            }
             tools = tools
                 .clone()
                 .with_call_source(step_message_id.clone(), call.id.clone());
@@ -4255,12 +4249,6 @@ async fn run_agent_inner(
                 call.function.arguments.clone()
             };
             let ready = precomputed[call_index].is_some();
-            if !ready {
-                ctx.emit_delta(
-                    Delta::tool_started(&call.function.name, &args_text)
-                        .with_agent(agent_label.clone()),
-                );
-            }
 
             // Repeat guard blocks only this duplicate call and tells the model,
             // instead of killing a long-horizon run.
@@ -4307,16 +4295,6 @@ async fn run_agent_inner(
                                 }),
                             )
                             .await;
-                        ctx.emit_delta(
-                            Delta::tool_finished(
-                                &call.function.name,
-                                &args_text,
-                                false,
-                                0,
-                                &notice,
-                            )
-                            .with_agent(agent_label.clone()),
-                        );
                         ctx.emit(
                             "session.tool.called",
                             json!({"sessionID": ctx.chat_id, "assistantMessageID": &step_message_id, "id": &call.id, "input": canonical_tool_input_value(&args), "executed": false}),
@@ -4341,7 +4319,6 @@ async fn run_agent_inner(
                     json!({"sessionID": ctx.chat_id, "assistantMessageID": &step_message_id, "id": &call.id, "input": canonical_tool_input_value(&args), "executed": false}),
                 );
             }
-            let started = Instant::now();
             let mut outcome = if let Err(error) = args_result {
                 ToolOutcome::err_class(
                     stark_tools::ToolErrorClass::Args,
@@ -4586,38 +4563,16 @@ async fn run_agent_inner(
                 .await;
                 return Ok(());
             }
-            let elapsed = if precomputed[call_index].is_some() {
-                batch_started.elapsed().as_millis() as u64
-            } else {
-                started.elapsed().as_millis() as u64
-            };
-            let preview: String = outcome.content.chars().take(300).collect();
-            let mut delta = Delta::tool_finished(
-                &call.function.name,
-                &args_text,
-                !outcome.is_error,
-                elapsed,
-                preview,
-            )
-            .with_agent(agent_label.clone())
-            .with_children(outcome.children.clone());
-            if let Some(metadata) = &outcome.metadata {
-                delta = delta.with_metadata(metadata.clone());
-            }
-            ctx.emit_delta(delta);
+            let metadata = tool_result_metadata(&outcome);
             if outcome.is_error {
                 let mut data = json!({"sessionID": ctx.chat_id, "assistantMessageID": &step_message_id, "id": &call.id, "error": {"type": if args_ok { tool_error_type(outcome.class.as_ref()) } else { "tool.input-json" }, "message": outcome.content}, "executed": false});
-                if let Some(metadata) = &outcome.metadata
-                    && metadata.is_object()
-                {
+                if let Some(metadata) = &metadata {
                     data["metadata"] = metadata.clone();
                 }
                 ctx.emit("session.tool.failed", data);
             } else {
                 let mut data = json!({"sessionID": ctx.chat_id, "assistantMessageID": &step_message_id, "id": &call.id, "content": [{"type": "text", "text": outcome.content}], "executed": false});
-                if let Some(metadata) = &outcome.metadata
-                    && metadata.is_object()
-                {
+                if let Some(metadata) = &metadata {
                     data["metadata"] = metadata.clone();
                 }
                 ctx.emit("session.tool.success", data);
@@ -4774,6 +4729,7 @@ async fn run_agent_inner(
                     metadata: None,
                     origin: None,
                 },
+                None,
             )
             .await;
             messages.push(ChatMessage::user_with_images(
@@ -4911,7 +4867,7 @@ async fn run_agent_timed(ctx: RunContext, prompt: String) -> Result<(), RunError
         }
     }
     let report = timing.complete();
-    let _ = tx.send(ServerEvent::new("delta", Delta::status(report.as_json())));
+    let _ = tx.send(ServerEvent::new("turn_timing", report.as_json()));
     result
 }
 
@@ -5432,6 +5388,7 @@ async fn record_delivered_message(
     text: &str,
     images: Vec<ImagePart>,
     delivered: &DeliveredKind,
+    message_id: Option<&str>,
 ) {
     if matches!(delivered, DeliveredKind::SkillWake) {
         let seq = entries.last().map(|entry| entry.seq + 1).unwrap_or(1);
@@ -5524,13 +5481,14 @@ async fn record_delivered_message(
         }
         DeliveredKind::User { metadata, origin } => {
             let (stored_images, hashes) = externalize_user_images(&ctx.store, &images).await;
-            let seq = rollout_trace::record_user(
+            let seq = rollout_trace::record_user_with_id(
                 &ctx.store,
                 writer,
                 &ctx.chat_id,
                 text,
                 &stored_images,
                 metadata.clone(),
+                message_id,
             )
             .await as i64;
             if seq > 0
@@ -5749,16 +5707,20 @@ async fn run_compaction_trigger(
     };
     let _guard_active = timing.begin_phase(turn_timing::Phase::Compaction);
     let loaded = loaded_for_compaction(ctx, entries, initial, system_base, tool_specs);
-    let agent_label = ctx.agent_label();
     let started_reason = reason.clone();
+    let started_input = input_id.clone();
+    let started_chat = ctx.chat_id.clone();
     let tx = ctx.tx.clone();
     let started = Arc::new(move || {
-        let _ = tx.send(ServerEvent::new(
-            "delta",
-            Delta::status(json!({ "kind": "compaction_started", "reason": started_reason }))
-                .with_agent(agent_label.clone()),
-        ));
+        let mut data = json!({"sessionID": started_chat, "reason": started_reason});
+        if let Some(input_id) = &started_input {
+            data["inputID"] = json!(input_id);
+        }
+        let _ = tx.send(ServerEvent::new("session.compaction.started", data));
     });
+    if matches!(trigger, compaction::Trigger::Manual { .. }) {
+        started();
+    }
     let outcome = compaction::compact(
         &loaded,
         trigger,
@@ -5790,6 +5752,7 @@ async fn run_compaction_trigger(
                 sources,
                 rollout,
                 _code_mode_enabled,
+                false,
             )
             .await;
             timing.end_phase(turn_timing::Phase::Compaction);
@@ -5804,6 +5767,7 @@ async fn run_compaction_trigger(
                 &failure,
                 outcome.spent,
                 rollout,
+                false,
             )
             .await;
             timing.end_phase(turn_timing::Phase::Compaction);
@@ -5895,6 +5859,7 @@ async fn publish_compaction_completed(
     sources: &[crate::instructions::Source],
     rollout: &mut Option<stark_store::rollout::RolloutWriter>,
     _code_mode_enabled: bool,
+    emit_started: bool,
 ) {
     let (subagents, background) = if compaction::compaction_jobs_enabled() {
         collect_compaction_lists(ctx).await
@@ -5950,7 +5915,9 @@ async fn publish_compaction_completed(
         }
     };
     let _ = seq;
-    emit_compaction_started(ctx, reason, input_id);
+    if emit_started {
+        emit_compaction_started(ctx, reason, input_id);
+    }
     let mut ended = json!({
         "sessionID": ctx.chat_id,
         "reason": reason,
@@ -5992,16 +5959,6 @@ async fn publish_compaction_completed(
             })),
         )
         .await;
-    ctx.emit_delta(
-        Delta::status(json!({
-            "kind": "compaction_completed",
-            "reason": reason,
-            "input_tokens": event_input,
-            "output_tokens": event_output,
-            "summary": payload_summary(&data),
-        }))
-        .with_agent(ctx.agent_label()),
-    );
     // The completed compaction advances the instruction epoch: the current
     // catalog becomes the baseline, and earlier updates retire.
     let _ = ctx.store.advance_instruction_epoch(&ctx.chat_id, seq).await;
@@ -6055,10 +6012,6 @@ async fn publish_compaction_completed(
     *entries = vec![compaction_entry];
 }
 
-fn payload_summary(data: &compaction::ResultData) -> String {
-    data.text.clone()
-}
-
 async fn publish_compaction_failed(
     ctx: &RunContext,
     reason: &str,
@@ -6066,6 +6019,7 @@ async fn publish_compaction_failed(
     failure: &compaction::Failure,
     spent: crate::history::Tokens,
     rollout: &mut Option<stark_store::rollout::RolloutWriter>,
+    emit_started: bool,
 ) {
     let has_spend =
         spent.input + spent.output + spent.reasoning + spent.cache_read + spent.cache_write > 0;
@@ -6117,7 +6071,9 @@ async fn publish_compaction_failed(
         rollout_trace::record_compacted(&ctx.store, writer, &ctx.chat_id, running_payload).await;
         rollout_trace::record_compacted(&ctx.store, writer, &ctx.chat_id, payload).await;
     }
-    emit_compaction_started(ctx, reason, input_id);
+    if emit_started {
+        emit_compaction_started(ctx, reason, input_id);
+    }
     let mut failed = json!({"sessionID": ctx.chat_id, "reason": reason});
     if let Some(input_id) = input_id {
         failed["inputID"] = json!(input_id);
@@ -6148,14 +6104,6 @@ async fn publish_compaction_failed(
             })),
         )
         .await;
-    ctx.emit_delta(
-        Delta::status(json!({
-            "kind": "compaction_failed",
-            "reason": reason,
-            "error": { "type": failure.ty, "message": failure.message },
-        }))
-        .with_agent(ctx.agent_label()),
-    );
 }
 
 /// End-of-turn idle precompute: only the final response of a turn arms the
@@ -6324,7 +6272,6 @@ async fn finish_aborted(
     state.active_node = "aborted".to_string();
     state.error = Some(message.to_string());
     ctx.emit_state(state);
-    ctx.emit_delta(Delta::end("").with_agent(ctx.agent_label()));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6391,7 +6338,6 @@ async fn fail_with_trace(
         .store
         .append_message(&ctx.chat_id, "error", &message, false)
         .await;
-    ctx.emit_delta(Delta::end("").with_agent(ctx.agent_label()));
 }
 
 async fn fail(ctx: &RunContext, state: &mut AppState, message: String) {
@@ -6402,7 +6348,6 @@ async fn fail(ctx: &RunContext, state: &mut AppState, message: String) {
         .store
         .append_message(&ctx.chat_id, "error", &message, false)
         .await;
-    ctx.emit_delta(Delta::end("").with_agent(ctx.agent_label()));
 }
 
 async fn run_subagent_tool(ctx: &RunContext, args: &Value) -> ToolOutcome {
@@ -6996,7 +6941,7 @@ mod tests {
         let turn = counter.fetch_add(1, Ordering::SeqCst);
         let payload = if turn == 0 {
             vec![
-                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"read_file","arguments":"{\"file_path\":\"a.txt\"}"}}]},"finish_reason":null}]}),
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"read","arguments":"{\"path\":\"a.txt\"}"}}]},"finish_reason":null}]}),
                 json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
             ]
         } else {
@@ -7989,6 +7934,42 @@ return await tools.read({ file_path: "a.txt" })"#;
                 .any(|id| id.as_deref() == Some(step_id)),
             "{assistant_ids:?}"
         );
+        // The inbox/message id is also the canonical rollout user id so
+        // workspace history rows keep their rewind/delivery identity.
+        let chat = store
+            .get_chat("canonical-chat")
+            .await
+            .unwrap()
+            .expect("chat row");
+        let user_id = chat["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["role"] == "user")
+            .and_then(|message| message["id"].as_str())
+            .expect("user row id")
+            .to_string();
+        let user_rollout_ids: Vec<Option<String>> = lines
+            .iter()
+            .filter_map(|line| {
+                if let stark_store::rollout::RolloutItem::ResponseItem {
+                    payload: stark_store::rollout::ResponseItemPayload::Message { id, role, .. },
+                    ..
+                } = &line.item
+                    && role == "user"
+                {
+                    Some(id.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert!(
+            user_rollout_ids
+                .iter()
+                .any(|id| id.as_deref() == Some(user_id.as_str())),
+            "{user_rollout_ids:?} expected {user_id}"
+        );
     }
 
     #[tokio::test]
@@ -8047,6 +8028,12 @@ return await tools.read({ file_path: "a.txt" })"#;
         while let Ok(event) = events.try_recv() {
             collected.push(event);
         }
+        assert!(
+            collected.iter().all(|event| event.event != "delta"
+                && event.event != "item_started"
+                && event.event != "item_completed"),
+            "live stream must not carry legacy dual deltas: {collected:?}"
+        );
         let canonical: Vec<ServerEvent> = collected
             .iter()
             .filter(|event| {
@@ -9192,6 +9179,7 @@ return await tools.read({ file_path: "a.txt" })"#;
             &[],
             &mut rollout,
             false,
+            true,
         )
         .await;
         drop(rollout);
@@ -9644,11 +9632,13 @@ return await tools.read({ file_path: "a.txt" })"#;
 
         let mut progress = false;
         while let Ok(event) = rx.try_recv() {
-            if event.event == "delta" && event.data["kind"] == "tool_progress" {
+            if event.event == "session.tool.progress"
+                && event.data["metadata"]["toolCalls"].is_array()
+            {
                 progress = true;
             }
         }
-        assert!(progress, "no tool_progress delta");
+        assert!(progress, "no canonical session.tool.progress");
     }
 
     #[tokio::test]
@@ -10366,16 +10356,26 @@ return await tools.read({ file_path: "a.txt" })"#;
             events.push(event);
         }
         assert!(events.iter().any(|event| event.event == "state"));
-        assert!(events.iter().any(|event| event.event == "delta"));
         assert!(
-            events
-                .iter()
-                .any(|event| { event.event == "delta" && event.data["kind"] == "tool_started" })
+            events.iter().all(|event| event.event != "delta"
+                && event.event != "item_started"
+                && event.event != "item_completed"),
+            "legacy dual delta stream must be gone"
         );
         assert!(
             events
                 .iter()
-                .any(|event| { event.event == "delta" && event.data["kind"] == "tool_finished" })
+                .any(|event| event.event == "session.tool.called")
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| event.event == "session.tool.success"),
+            "{:?}",
+            events
+                .iter()
+                .map(|event| (&event.event, &event.data))
+                .collect::<Vec<_>>()
         );
 
         assert!(
@@ -10504,17 +10504,12 @@ return await tools.read({ file_path: "a.txt" })"#;
         while let Ok(event) = rx.try_recv() {
             events.push(event);
         }
-        let timing = events.iter().find(|event| {
-            event.event == "delta"
-                && event
-                    .data
-                    .get("status")
-                    .and_then(|status| status.get("kind"))
-                    .and_then(Value::as_str)
-                    == Some("turn_timing")
-        });
-        let timing = timing.expect("turn_timing delta");
-        let status = timing.data.get("status").expect("status payload");
+        let timing = events
+            .iter()
+            .find(|event| event.event == "turn_timing")
+            .expect("turn_timing event");
+        let status = &timing.data;
+        assert_eq!(status["kind"], "turn_timing");
         assert!(status.get("sampling_request_count").is_some());
         assert!(status.get("tool_blocking_ms").is_some());
         assert!(status.get("total_ms").is_some());
@@ -11092,9 +11087,8 @@ return await tools.read({ file_path: "a.txt" })"#;
         }
         assert!(
             events.iter().any(|event| {
-                event.event == "delta"
-                    && event.data["kind"] == "tool_finished"
-                    && event.data["text"]
+                event.event == "session.tool.failed"
+                    && event.data["error"]["message"]
                         .as_str()
                         .is_some_and(|text| text.contains("not valid JSON"))
             }),
@@ -11173,9 +11167,8 @@ return await tools.read({ file_path: "a.txt" })"#;
         }
         assert!(
             events.iter().any(|event| {
-                event.event == "delta"
-                    && event.data["kind"] == "tool_finished"
-                    && event.data["text"]
+                event.event == "session.tool.failed"
+                    && event.data["error"]["message"]
                         .as_str()
                         .is_some_and(|text| text.contains("Tools are disabled on the last step."))
             }),

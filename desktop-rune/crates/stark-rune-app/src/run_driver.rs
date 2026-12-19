@@ -98,9 +98,12 @@ impl RunDriver {
         let Some(seq) = frame.seq else {
             return Vec::new();
         };
+        // The canonical durable log closes with `session.execution.*`; the
+        // live feed still ends with the transport `done` envelope.
+        let terminal = frame_terminal_status(frame).or_else(|| canonical_terminal_status(frame));
         self.machine.step(RecoveryEvent::DurableFrame {
             seq: DurableSeq::new(seq),
-            terminal: frame_terminal_status(frame),
+            terminal,
         })
     }
 
@@ -268,6 +271,17 @@ pub(crate) fn frame_terminal_status(frame: &SseFrame) -> Option<RunStatus> {
             }
         }
         "error" => Some(RunStatus::Error),
+        _ => None,
+    }
+}
+
+/// Terminal status carried by canonical durable `session.execution.*`
+/// events in `/api/experimental/session/:id/log`.
+pub(crate) fn canonical_terminal_status(frame: &SseFrame) -> Option<RunStatus> {
+    match frame.event.as_str() {
+        "session.execution.succeeded" => Some(RunStatus::Complete),
+        "session.execution.failed" => Some(RunStatus::Error),
+        "session.execution.interrupted" => Some(RunStatus::Aborted),
         _ => None,
     }
 }

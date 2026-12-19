@@ -968,8 +968,6 @@ pub struct RuneTranscriptState {
     pub run_started_ms: Option<f64>,
     /// Abort requested: deltas are ignored until the terminal frame.
     pub aborting: bool,
-    /// Completed/partial messages waiting for the ChatStore writer.
-    pub pending_saves: Vec<crate::chats::ChatSave>,
     /// Refresh this chat after an aborted turn settles.
     pub refresh_chat: Option<(String, String)>,
     /// Jump-to-latest pill opacity (`on_scroll_offset` writes it live).
@@ -1297,7 +1295,6 @@ impl Clone for RuneTranscriptState {
             chat_ready: self.chat_ready,
             run_started_ms: self.run_started_ms,
             aborting: self.aborting,
-            pending_saves: Vec::new(),
             refresh_chat: self.refresh_chat.clone(),
             scroll_pill: self.scroll_pill.clone(),
             hover: crate::motion::HoverSet::default(),
@@ -1490,7 +1487,6 @@ impl RuneTranscriptState {
             chat_ready: false,
             run_started_ms: None,
             aborting: false,
-            pending_saves: Vec::new(),
             refresh_chat: None,
             scroll_pill: rune::Live::new(0.0),
             hover: crate::motion::HoverSet::default(),
@@ -1623,7 +1619,6 @@ impl RuneTranscriptState {
             chat_ready: false,
             run_started_ms: None,
             aborting: false,
-            pending_saves: Vec::new(),
             refresh_chat: None,
             scroll_pill: rune::Live::new(0.0),
             hover: crate::motion::HoverSet::default(),
@@ -1761,7 +1756,6 @@ impl RuneTranscriptState {
             chat_ready: false,
             run_started_ms: None,
             aborting: false,
-            pending_saves: Vec::new(),
             refresh_chat: None,
             scroll_pill: rune::Live::new(0.0),
             hover: crate::motion::HoverSet::default(),
@@ -2650,7 +2644,7 @@ fn recover_native(
         }
     }
     // Durable catch-up at the machine's cursor, then back to live.
-    let log_base = format!("/api/chats/{chat_id}/log");
+    let log_base = format!("/api/experimental/session/{chat_id}/log");
     if !catch_up_native(
         host,
         port,
@@ -2719,36 +2713,6 @@ fn probe_settled_native(
     true
 }
 
-/// After a durable replay pass, forward the canonical companions
-/// (step identity, tool completions) from the projector-derived session
-/// log so replayed tool rows enrich to full outputs and real call ids
-/// (ledger gap 7, incremental adoption). Best-effort: any failure here
-/// leaves the Stark replay exactly as it was.
-#[cfg(not(target_arch = "wasm32"))]
-fn forward_canonical_enrichment(
-    host: &str,
-    port: u16,
-    chat_id: &str,
-    tx: &std::sync::mpsc::Sender<crate::stream::SseFrame>,
-) {
-    use crate::stream::SseFrame;
-    let path = format!("/api/experimental/session/{chat_id}/log");
-    let mut on_frame = |frame: SseFrame| -> bool {
-        if frame.event == "log.synced" {
-            return false;
-        }
-        if matches!(
-            frame.event.as_str(),
-            "session.step.started" | "session.tool.success" | "session.tool.failed"
-        ) {
-            tx.send(frame).is_ok()
-        } else {
-            true
-        }
-    };
-    let _ = crate::transport::get_sse(host, port, &path, &mut on_frame);
-}
-
 /// Durable catch-up: replay `/log` from the machine's cursor, apply the
 /// durable frames the machine keeps, drain the buffered live handoff, and
 /// reconcile when the machine asks for the final state. Returns false when
@@ -2758,7 +2722,7 @@ fn forward_canonical_enrichment(
 fn catch_up_native(
     host: &str,
     port: u16,
-    chat_id: &str,
+    _chat_id: &str,
     log_base: &str,
     state_path: &str,
     active_path: &str,
@@ -2860,11 +2824,6 @@ fn catch_up_native(
         }
         if stop || driver.is_terminal() {
             return false;
-        }
-        // The replay pass landed (log.synced seen): enrich it with the
-        // canonical companions before any fetch-state/resync/live step.
-        if synced {
-            forward_canonical_enrichment(host, port, chat_id, tx);
         }
         // Interpret the pass's terminal effects before looping.
         let mut saw_fetch_state = false;
@@ -3207,7 +3166,7 @@ async fn recover_wasm(
             return false;
         }
     }
-    let log_base = format!("/api/chats/{chat_id}/log");
+    let log_base = format!("/api/experimental/session/{chat_id}/log");
     if !catch_up_wasm(
         chat_id,
         &log_base,
@@ -3270,32 +3229,6 @@ async fn probe_settled_wasm(
     let _ = driver.reconciled(status);
     let _ = tx.send(run_done_frame(if aborted { "aborted" } else { "complete" }));
     true
-}
-
-/// Wasm twin of the native canonical-enrichment forward (gap 7).
-#[cfg(target_arch = "wasm32")]
-async fn forward_canonical_enrichment_wasm(
-    chat_id: &str,
-    tx: &std::sync::mpsc::Sender<crate::stream::SseFrame>,
-) {
-    use crate::stream::SseFrame;
-    let path = format!("/api/experimental/session/{chat_id}/log");
-    let mut on_frame = |frame: SseFrame| -> bool {
-        if frame.event == "log.synced" {
-            return false;
-        }
-        if matches!(
-            frame.event.as_str(),
-            "session.step.started" | "session.tool.success" | "session.tool.failed"
-        ) {
-            tx.send(frame).is_ok()
-        } else {
-            true
-        }
-    };
-    if let Ok(response) = crate::transport::open_sse(&path).await {
-        let _ = crate::transport::read_sse(response, &mut on_frame).await;
-    }
 }
 
 /// Wasm twin of [`catch_up_native`].
@@ -3399,11 +3332,6 @@ async fn catch_up_wasm(
         }
         if stop || driver.is_terminal() {
             return false;
-        }
-        // The replay pass landed (log.synced seen): enrich it with the
-        // canonical companions before any fetch-state/resync/live step.
-        if synced {
-            forward_canonical_enrichment_wasm(chat_id, tx).await;
         }
         let mut saw_fetch_state = false;
         let mut saw_settle = false;
@@ -3810,31 +3738,14 @@ fn push_error_row(s: &mut RuneTranscriptState, message: &str) -> String {
     key
 }
 
-fn queue_save(
-    s: &mut RuneTranscriptState,
-    role: &str,
-    content: String,
-    metadata: serde_json::Value,
-) {
-    if s.workspace_id.trim().is_empty() || s.chat_id.trim().is_empty() {
-        return;
-    }
-    s.pending_saves.push(crate::chats::ChatSave {
-        workspace_id: s.workspace_id.clone(),
-        chat_id: s.chat_id.clone(),
-        role: role.to_string(),
-        content,
-        metadata,
-    });
-}
-
-/// Freeze the live row into a normal agent row and queue its persistence.
+/// Freeze the live row into a normal agent row. Canonical persistence is
+/// backend-owned (the run records the rollout/session messages); the UI no
+/// longer POSTs duplicate assistant/error rows back to ChatStore.
 ///
-/// - `error`: an inline error follows the partial response (the reference UI's `onError`
-///   path persists the partial first, then the error).
+/// - `error`: an inline error follows the partial response.
 /// - `stopped`: Stop button, `metadata.stopped = true`.
 ///
-/// Returns true when an assistant save was queued.
+/// Returns false: no client persistence was queued.
 pub fn finalize_run(s: &mut RuneTranscriptState, error: Option<String>, stopped: bool) -> bool {
     let Some(index) = s
         .rows
@@ -3843,7 +3754,6 @@ pub fn finalize_run(s: &mut RuneTranscriptState, error: Option<String>, stopped:
     else {
         if let Some(message) = error {
             push_error_row(s, &message);
-            queue_save(s, "error", message, serde_json::Value::Null);
         }
         s.live = false;
         s.run_started_ms = None;
@@ -3924,50 +3834,13 @@ pub fn finalize_run(s: &mut RuneTranscriptState, error: Option<String>, stopped:
         row.accum = None;
     }
 
-    let mut queued = false;
-    if !is_error || has_partial {
-        let mut metadata = serde_json::json!({
-            "isTrace": true,
-            "steps": [],
-        });
-        if has_usage {
-            metadata["usage"] = accum
-                .usage_json
-                .clone()
-                .unwrap_or_else(|| run_usage.to_json());
-        }
-        if let Some(duration) = &duration {
-            metadata["duration"] = serde_json::json!(duration);
-        }
-        if !accum.reasoning.trim().is_empty() {
-            metadata["thinking"] = serde_json::json!(accum.reasoning);
-        }
-        if !accum.segments.is_empty() {
-            metadata["liveTimeline"] = serde_json::Value::Array(
-                accum
-                    .segments
-                    .iter()
-                    .map(crate::stream_accum::segment_to_json)
-                    .collect(),
-            );
-        }
-        if stopped {
-            metadata["stopped"] = serde_json::json!(true);
-        }
-        if let Some(artifacts) = &accum.artifacts {
-            metadata["artifacts"] = artifacts.clone();
-        }
-        queue_save(s, "agent", content, metadata);
-        queued = true;
-    }
     if let Some(message) = error {
         push_error_row(s, &message);
-        queue_save(s, "error", message, serde_json::Value::Null);
     }
     coalesce_agent_turns(&mut s.rows);
     s.live = false;
     s.run_started_ms = None;
-    queued
+    false
 }
 
 /// Shared stop path (composer Stop button): persist the partial immediately
@@ -4306,7 +4179,6 @@ fn detach_live_run(s: &mut RuneTranscriptState) {
     s.live = false;
     s.aborting = false;
     s.run_started_ms = None;
-    s.pending_saves.clear();
     s.refresh_chat = None;
     s.rows
         .retain(|row| !(row.is_streaming || row.accum.is_some()));
@@ -8334,7 +8206,6 @@ mod tests {
         let n = s.rows.len();
         crate::rune_transcript::stage_send_prompt(&mut s, "second".to_string());
         assert_eq!(s.rows.len(), n);
-        assert_eq!(s.pending_saves.len(), 0);
     }
 
     #[test]
@@ -10537,11 +10408,13 @@ mod tests {
                 200,
                 r#"{"active_node":"agent","outputs":{},"token_usage":{}}"#.to_string(),
             ),
-            ("GET", p) if p.starts_with("/api/chats/c1/log") => (
+            ("GET", p) if p.starts_with("/api/experimental/session/c1/log") => (
                 200,
                 concat!(
-                    "data: {\"type\":\"delta\",\"durable\":{\"aggregateID\":\"c1\",\"seq\":6,\"version\":1},\"data\":{\"kind\":\"text\",\"role\":\"assistant\",\"text\":\"recovered\"}}\n\n",
-                    "data: {\"type\":\"log.synced\",\"aggregateID\":\"c1\",\"seq\":6}\n\n"
+                    "data: {\"type\":\"session.step.started\",\"durable\":{\"aggregateID\":\"c1\",\"seq\":6,\"version\":1},\"data\":{\"sessionID\":\"c1\",\"assistantMessageID\":\"step-1\",\"agent\":\"dev\",\"model\":{\"providerID\":\"p\",\"id\":\"m\"},\"started\":1700000000000}}\n\n",
+                    "data: {\"type\":\"session.text.started\",\"durable\":{\"aggregateID\":\"c1\",\"seq\":7,\"version\":1},\"data\":{\"sessionID\":\"c1\",\"assistantMessageID\":\"step-1\",\"ordinal\":0}}\n\n",
+                    "data: {\"type\":\"session.text.ended\",\"durable\":{\"aggregateID\":\"c1\",\"seq\":8,\"version\":1},\"data\":{\"sessionID\":\"c1\",\"assistantMessageID\":\"step-1\",\"ordinal\":0,\"text\":\"recovered\"}}\n\n",
+                    "data: {\"type\":\"log.synced\",\"aggregateID\":\"c1\",\"seq\":8}\n\n"
                 )
                 .to_string(),
             ),
@@ -10564,9 +10437,10 @@ mod tests {
             "recovery must not wipe the live row: {frames:?}"
         );
         assert!(
-            frames.iter().any(|frame| frame.event == "delta"
-                && frame.data["kind"] == serde_json::json!("text_snapshot")
-                && frame.data["text"] == serde_json::json!("recovered")),
+            frames
+                .iter()
+                .any(|frame| frame.event == "session.text.ended"
+                    && frame.data["text"] == serde_json::json!("recovered")),
             "{frames:?}"
         );
         assert_eq!(frames.last().unwrap().event, "done");
@@ -10575,7 +10449,7 @@ mod tests {
         assert!(
             requests
                 .iter()
-                .any(|line| line == "GET /api/chats/c1/log?after=5&follow=1"),
+                .any(|line| line == "GET /api/experimental/session/c1/log?after=5&follow=1"),
             "{requests:?}"
         );
         assert_eq!(
@@ -10590,13 +10464,13 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn dropped_feed_catch_up_forwards_canonical_enrichment() {
+    fn dropped_feed_catch_up_replays_canonical_log_frames() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let events = std::sync::Arc::new(AtomicUsize::new(0));
         let handler_events = events.clone();
         let full = "a".repeat(400);
-        let preview = "a".repeat(300);
+        let expected_full = full.clone();
         let server = MockServer::start(move |method, path, _body| {
             match (method, path) {
             ("POST", "/api/chats/c1/run") => (
@@ -10615,7 +10489,7 @@ mod tests {
                     (
                         200,
                         concat!(
-                            "data: {\"type\":\"server.connected\",\"data\":{\"chat_id\":\"c1\",\"running\":true,\"seq\":6}}\n\n",
+                            "data: {\"type\":\"server.connected\",\"data\":{\"chat_id\":\"c1\",\"running\":true,\"seq\":9}}\n\n",
                             "data: {\"type\":\"done\",\"data\":{\"status\":\"complete\"}}\n\n"
                         )
                         .to_string(),
@@ -10629,16 +10503,14 @@ mod tests {
                 200,
                 r#"{"active_node":"agent","outputs":{},"token_usage":{}}"#.to_string(),
             ),
-            ("GET", p) if p.starts_with("/api/chats/c1/log") => (
-                200,
-                format!(
-                    "data: {{\"type\":\"delta\",\"durable\":{{\"aggregateID\":\"c1\",\"seq\":6,\"version\":1}},\"data\":{{\"kind\":\"tool_finished\",\"role\":\"assistant\",\"tool\":\"read_file\",\"ok\":true,\"ms\":42,\"text\":\"{preview}\"}}}}\n\ndata: {{\"type\":\"log.synced\",\"aggregateID\":\"c1\",\"seq\":6}}\n\n"
-                ),
-            ),
             ("GET", p) if p.starts_with("/api/experimental/session/c1/log") => (
                 200,
                 format!(
-                    "data: {{\"type\":\"session.step.started\",\"data\":{{\"sessionID\":\"c1\",\"assistantMessageID\":\"step-1\",\"agent\":\"dev\",\"model\":{{\"providerID\":\"p\",\"id\":\"m\"}}}}}}\n\ndata: {{\"type\":\"session.tool.success\",\"data\":{{\"sessionID\":\"c1\",\"assistantMessageID\":\"step-1\",\"id\":\"call-42\",\"content\":[{{\"type\":\"text\",\"text\":\"{full}\"}}]}}}}\n\ndata: {{\"type\":\"log.synced\",\"data\":{{}}}}\n\n"
+                    "data: {{\"type\":\"session.step.started\",\"durable\":{{\"aggregateID\":\"c1\",\"seq\":6,\"version\":1}},\"data\":{{\"sessionID\":\"c1\",\"assistantMessageID\":\"step-1\",\"agent\":\"dev\",\"model\":{{\"providerID\":\"p\",\"id\":\"m\"}},\"started\":1700000000000}}}}\n\n\
+                     data: {{\"type\":\"session.tool.input.started\",\"durable\":{{\"aggregateID\":\"c1\",\"seq\":7,\"version\":1}},\"data\":{{\"sessionID\":\"c1\",\"assistantMessageID\":\"step-1\",\"id\":\"call-42\",\"name\":\"read\"}}}}\n\n\
+                     data: {{\"type\":\"session.tool.called\",\"durable\":{{\"aggregateID\":\"c1\",\"seq\":8,\"version\":1}},\"data\":{{\"sessionID\":\"c1\",\"assistantMessageID\":\"step-1\",\"id\":\"call-42\",\"input\":{{\"path\":\"x\"}},\"executed\":false}}}}\n\n\
+                     data: {{\"type\":\"session.tool.success\",\"durable\":{{\"aggregateID\":\"c1\",\"seq\":9,\"version\":2}},\"data\":{{\"sessionID\":\"c1\",\"assistantMessageID\":\"step-1\",\"id\":\"call-42\",\"content\":[{{\"type\":\"text\",\"text\":\"{full}\"}}],\"executed\":false}}}}\n\n\
+                     data: {{\"type\":\"log.synced\",\"aggregateID\":\"c1\",\"seq\":9}}\n\n"
                 ),
             ),
             _ => (404, "{}".to_string()),
@@ -10648,24 +10520,25 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         drive_chat_run_native("127.0.0.1", server.port, "c1", run_request("hello"), tx);
         let frames: Vec<_> = rx.try_iter().collect();
-        let snapshot_at = frames.iter().position(|frame| {
-            frame.event == "delta" && frame.data["kind"] == serde_json::json!("tool_finished")
-        });
-        let enriched_at = frames
+        let step_at = frames
+            .iter()
+            .position(|frame| frame.event == "session.step.started");
+        let tool_at = frames
             .iter()
             .position(|frame| frame.event == "session.tool.success");
-        assert!(
-            snapshot_at.is_some() && enriched_at.is_some() && snapshot_at < enriched_at,
-            "stark snapshot replays first, canonical enrichment follows: {frames:?}"
-        );
-        let enriched = &frames[enriched_at.unwrap()];
+        assert!(step_at.is_some() && tool_at.is_some(), "{frames:?}");
+        let enriched = &frames[tool_at.unwrap()];
         assert_eq!(enriched.data["id"], serde_json::json!("call-42"));
+        assert_eq!(
+            enriched.data["content"][0]["text"],
+            serde_json::json!(expected_full)
+        );
         assert_eq!(frames.last().unwrap().event, "done");
         assert!(
             server
                 .requests()
                 .iter()
-                .any(|line| line == "GET /api/experimental/session/c1/log"),
+                .any(|line| line == "GET /api/experimental/session/c1/log?after=5&follow=1"),
             "{:?}",
             server.requests()
         );
@@ -10719,7 +10592,7 @@ mod tests {
         assert!(!server
             .requests()
             .iter()
-            .any(|line| line.starts_with("GET /api/chats/c1/log")));
+            .any(|line| line.starts_with("GET /api/experimental/session/c1/log")));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -10749,7 +10622,7 @@ mod tests {
             }
             // A steered-onto live run still does the handshake catch-up; the
             // production log always answers (here: nothing new, just synced).
-            ("GET", p) if p.starts_with("/api/chats/c1/log") => (
+            ("GET", p) if p.starts_with("/api/experimental/session/c1/log") => (
                 200,
                 "data: {\"type\":\"log.synced\",\"aggregateID\":\"c1\",\"seq\":9}\n\n".to_string(),
             ),

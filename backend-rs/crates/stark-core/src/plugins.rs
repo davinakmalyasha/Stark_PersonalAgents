@@ -2396,13 +2396,23 @@ mod tests {
         assert!(!round.progress);
         assert!(round.users.is_none());
 
-        rollout_trace::record_user(&store, &mut writer, "chat-round", "stop", &[], None).await;
-        rollout_trace::record_user(
+        rollout_trace::record_user_with_id(
+            &store,
+            &mut writer,
+            "chat-round",
+            "stop",
+            &[],
+            None,
+            None,
+        )
+        .await;
+        rollout_trace::record_user_with_id(
             &store,
             &mut writer,
             "chat-round",
             "Actually, keep going",
             &[],
+            None,
             None,
         )
         .await;

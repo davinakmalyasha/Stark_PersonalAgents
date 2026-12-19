@@ -3884,8 +3884,14 @@ mod tests {
 
         let result = task.await.unwrap();
         assert!(!result.is_error, "{}", result.content);
-        assert!(result.content.contains("[USER ANSWERS]"));
-        assert!(result.content.contains("q1: Yes"));
+        assert_eq!(
+            result.content,
+            "User has answered your questions: \"Continue?\"=\"Yes\". You can now continue with the user's answers in mind."
+        );
+        assert_eq!(
+            result.metadata.as_ref().unwrap()["answers"],
+            json!([["Yes"]])
+        );
     }
 }
 

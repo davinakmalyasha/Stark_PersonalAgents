@@ -5,13 +5,17 @@
 //!   after_seq}` (202) or `already_running` (409).
 //! - `GET /api/chats/{chat_id}/events` is the live-only feed; its first frame
 //!   is `server.connected`.
-//! - `GET /api/chats/{chat_id}/log?after=&follow=1` replays durable snapshots
-//!   and ends its replay with `log.synced`.
+//! - `GET /api/experimental/session/{session_id}/log?after=&follow=1` replays
+//!   canonical `session.*` durable events and ends with `log.synced`.
+//! - Live content uses canonical `session.*` events (`session.step.*`,
+//!   `session.text.*`, `session.reasoning.*`, `session.tool.*`,
+//!   `session.usage.*`, `session.compaction.*`, `session.retry.*`).
 //!
-//! Envelopes are data-only: `{"type":"delta","data":{...}}`. Recorded legacy
-//! streams (`event:` + `data:`) still replay through the same parser.
+//! Envelopes are data-only: `{"type":"session.text.delta","data":{...}}`.
+//! Recorded legacy `delta` streams still replay through the same parser for
+//! old fixtures, but the live backend no longer emits them.
 //!
-//! The delta fold lives in [`crate::stream_accum`]; this module routes frames
+//! The event fold lives in [`crate::stream_accum`]; this module routes frames
 //! and owns the live row's lifecycle.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -20,7 +24,7 @@ use serde_json::Value;
 
 use crate::chats::ChatAttachment;
 use crate::rune_transcript::{RowData, RuneTranscriptState};
-use crate::stream_accum::{Delta, StreamAccum};
+use crate::stream_accum::{Delta, RunUsage, StreamAccum};
 
 /// Command body for `POST /api/chats/{chat_id}/run`. The chat id lives in the
 /// path, never in the body.
@@ -128,6 +132,11 @@ impl SseFrame {
 /// skipped because `/api/state` already carries the run totals; replaying the
 /// usage deltas would double-count Rune's dock totals.
 pub(crate) fn durable_ui_frame(frame: SseFrame) -> Option<SseFrame> {
+    // Canonical durable session events (`/api/experimental/session/:id/log`)
+    // flow through the same fold as live `session.*` frames.
+    if frame.event.starts_with("session.") {
+        return Some(frame);
+    }
     if frame.event != "delta" {
         return None;
     }
@@ -231,6 +240,66 @@ fn sync_live(row: &mut RowData) {
         }
         row.metadata["model"] = model.clone();
     }
+}
+
+fn update_state_usage(state: &mut RuneTranscriptState, old: &RunUsage, new: &RunUsage) {
+    if old == new {
+        return;
+    }
+    state.usage.input = state
+        .usage
+        .input
+        .saturating_sub(old.input)
+        .saturating_add(new.input);
+    state.usage.output = state
+        .usage
+        .output
+        .saturating_sub(old.output)
+        .saturating_add(new.output);
+    state.usage.cache_hit = state
+        .usage
+        .cache_hit
+        .saturating_sub(old.cache_hit)
+        .saturating_add(new.cache_hit);
+    state.usage.cost = (state.usage.cost - old.cost).max(0.0) + new.cost;
+    let input = new.input.saturating_sub(old.input);
+    let output = new.output.saturating_sub(old.output);
+    let hits = new.cache_hit.saturating_sub(old.cache_hit);
+    let cost = (new.cost - old.cost).max(0.0);
+    if input > 0 || output > 0 || hits > 0 || cost > 0.0 {
+        state.usage.calls.push(crate::rune_transcript::UsageCall {
+            agent: "chat".to_string(),
+            model: state.model.clone(),
+            input,
+            output,
+            hits,
+            misses: input.saturating_sub(hits),
+            cost,
+            at: crate::rune_transcript::now_iso(),
+        });
+    }
+    if state.usage.active == 0 {
+        state.usage.active = new.input;
+    }
+}
+
+fn note_text_rate(acc: &mut StreamAccum, chars: usize, now: u64) {
+    if chars == 0 {
+        return;
+    }
+    let mut rate = std::mem::take(&mut acc.rate);
+    if rate.last_ts > 0 {
+        let dt = (now.saturating_sub(rate.last_ts).max(16) as f64) / 1000.0;
+        let r = chars as f64 / 4.0 / dt;
+        rate.ema = if rate.ema == 0.0 {
+            r
+        } else {
+            rate.ema * 0.8 + r * 0.2
+        };
+    }
+    rate.last_ts = now;
+    rate.last_chars = chars;
+    acc.rate = rate;
 }
 
 /// Apply one frame to the transcript. Returns a short human status for tests.
@@ -365,6 +434,7 @@ pub fn apply_frame(state: &mut RuneTranscriptState, frame: &SseFrame) -> &'stati
             if !state.live {
                 return "ignored";
             }
+            let mut usage_change: Option<(RunUsage, RunUsage)> = None;
             {
                 let acc = live_accum(state);
                 if let Some(report) = frame
@@ -376,8 +446,11 @@ pub fn apply_frame(state: &mut RuneTranscriptState, frame: &SseFrame) -> &'stati
                     acc.report = report.to_string();
                 }
                 if let Some(usage) = frame.data.get("token_usage") {
+                    let old = acc.usage.clone();
+                    let new = RunUsage::from_json(usage);
                     acc.usage_json = Some(usage.clone());
-                    acc.usage = crate::stream_accum::RunUsage::from_json(usage);
+                    acc.usage = new.clone();
+                    usage_change = Some((old, new));
                 }
                 if let Some(artifacts) = frame.data.get("artifacts") {
                     acc.artifacts = Some(artifacts.clone());
@@ -385,6 +458,9 @@ pub fn apply_frame(state: &mut RuneTranscriptState, frame: &SseFrame) -> &'stati
                 if let Some(error) = frame.data.get("error").and_then(Value::as_str) {
                     acc.state_error = Some(error.to_string());
                 }
+            }
+            if let Some((old, new)) = usage_change {
+                update_state_usage(state, &old, &new);
             }
             if let Some(error) = frame.data.get("error").and_then(Value::as_str) {
                 crate::rune_transcript::finalize_run(state, Some(error.to_string()), false);
@@ -441,40 +517,192 @@ pub fn apply_frame(state: &mut RuneTranscriptState, frame: &SseFrame) -> &'stati
             crate::rune_transcript::finalize_run(state, Some(msg.to_string()), false);
             "failed"
         }
-        // Canonical companions ride the same stream right behind their
-        // Stark deltas (backend `session.*` events): step identity/model
-        // and full tool outputs the preview-truncated delta cannot carry
-        // (ledger gaps 2/8/9, partial — the Stark delta wire is unchanged).
+        // Canonical upstream session events (`session.*`) are the live
+        // content channel. The fold is idempotent by assistant message/part
+        // ids, so durable log replay after a reconnect updates the same live
+        // row instead of duplicating it.
         "session.step.started" => {
             if !state.live {
                 return "ignored";
             }
+            let step_id = frame
+                .data
+                .get("assistantMessageID")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             let model = frame.data.get("model").cloned();
             let agent = frame
                 .data
                 .get("agent")
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            live_accum(state).note_step_model(model, agent);
+            live_accum(state).canonical_step_started(step_id, model, agent);
             if let Some(row) = state.rows.last_mut() {
                 sync_live(row);
             }
             "step"
         }
+        "session.text.started" | "session.reasoning.started" => {
+            if !state.live {
+                return "ignored";
+            }
+            let is_reasoning = frame.event == "session.reasoning.started";
+            let step_id = frame
+                .data
+                .get("assistantMessageID")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let ordinal = frame
+                .data
+                .get("ordinal")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
+            live_accum(state).canonical_part_started(
+                step_id,
+                is_reasoning,
+                ordinal,
+                crate::clock::now_millis(),
+            );
+            if let Some(row) = state.rows.last_mut() {
+                sync_live(row);
+            }
+            "streaming"
+        }
+        "session.text.delta" | "session.reasoning.delta" => {
+            if !state.live {
+                return "ignored";
+            }
+            let is_reasoning = frame.event == "session.reasoning.delta";
+            let step_id = frame
+                .data
+                .get("assistantMessageID")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let ordinal = frame
+                .data
+                .get("ordinal")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
+            let delta = frame
+                .data
+                .get("delta")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let now = crate::clock::now_millis();
+            let acc = live_accum(state);
+            acc.canonical_part_delta(step_id, is_reasoning, ordinal, delta, now);
+            if !is_reasoning {
+                note_text_rate(acc, delta.chars().count(), now);
+            }
+            if let Some(row) = state.rows.last_mut() {
+                sync_live(row);
+            }
+            "streaming"
+        }
+        "session.text.ended" | "session.reasoning.ended" => {
+            if !state.live {
+                return "ignored";
+            }
+            let is_reasoning = frame.event == "session.reasoning.ended";
+            let step_id = frame
+                .data
+                .get("assistantMessageID")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let ordinal = frame
+                .data
+                .get("ordinal")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
+            let text = frame.data.get("text").and_then(Value::as_str).unwrap_or("");
+            live_accum(state).canonical_part_ended(
+                step_id,
+                is_reasoning,
+                ordinal,
+                text,
+                crate::clock::now_millis(),
+            );
+            if let Some(row) = state.rows.last_mut() {
+                sync_live(row);
+            }
+            "streaming"
+        }
+        "session.tool.input.started" => {
+            if !state.live {
+                return "ignored";
+            }
+            let id = frame.data.get("id").and_then(Value::as_str).unwrap_or("");
+            let name = frame
+                .data
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("tool");
+            live_accum(state).canonical_tool_input_started(id, name);
+            if let Some(row) = state.rows.last_mut() {
+                sync_live(row);
+            }
+            "tool"
+        }
+        "session.tool.input.delta" => {
+            if !state.live {
+                return "ignored";
+            }
+            let id = frame.data.get("id").and_then(Value::as_str).unwrap_or("");
+            let delta = frame
+                .data
+                .get("delta")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            live_accum(state).canonical_tool_input_delta(id, delta);
+            if let Some(row) = state.rows.last_mut() {
+                sync_live(row);
+            }
+            "tool"
+        }
+        "session.tool.input.ended" => {
+            if !state.live {
+                return "ignored";
+            }
+            let id = frame.data.get("id").and_then(Value::as_str).unwrap_or("");
+            let text = frame.data.get("text").and_then(Value::as_str).unwrap_or("");
+            live_accum(state).canonical_tool_input_ended(id, text);
+            if let Some(row) = state.rows.last_mut() {
+                sync_live(row);
+            }
+            "tool"
+        }
+        "session.tool.called" => {
+            if !state.live {
+                return "ignored";
+            }
+            let id = frame.data.get("id").and_then(Value::as_str).unwrap_or("");
+            let input = frame.data.get("input").cloned().unwrap_or(Value::Null);
+            live_accum(state).canonical_tool_called(id, &input);
+            if let Some(row) = state.rows.last_mut() {
+                sync_live(row);
+            }
+            "tool"
+        }
+        "session.tool.progress" => {
+            if !state.live {
+                return "ignored";
+            }
+            let id = frame.data.get("id").and_then(Value::as_str).unwrap_or("");
+            let name = frame.data.get("name").and_then(Value::as_str).unwrap_or("");
+            let metadata = frame.data.get("metadata").cloned().unwrap_or(Value::Null);
+            live_accum(state).canonical_tool_progress(id, name, &metadata);
+            if let Some(row) = state.rows.last_mut() {
+                sync_live(row);
+            }
+            "tool"
+        }
         "session.tool.success" | "session.tool.failed" => {
             if !state.live {
                 return "ignored";
             }
+            let ok = frame.event == "session.tool.success";
             let call_id = frame.data.get("id").and_then(Value::as_str).unwrap_or("");
-            let full_text = if frame.event == "session.tool.failed" {
-                frame
-                    .data
-                    .get("error")
-                    .and_then(|e| e.get("message"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string()
-            } else {
+            let full_text = if ok {
                 frame
                     .data
                     .get("content")
@@ -487,15 +715,122 @@ pub fn apply_frame(state: &mut RuneTranscriptState, frame: &SseFrame) -> &'stati
                             .join("")
                     })
                     .unwrap_or_default()
+            } else {
+                frame
+                    .data
+                    .get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string()
             };
             let metadata = frame.data.get("metadata").cloned();
-            live_accum(state).enrich_tool(call_id, &full_text, metadata);
+            live_accum(state).canonical_tool_finished(call_id, ok, &full_text, metadata.as_ref());
             if let Some(row) = state.rows.last_mut() {
                 sync_live(row);
             }
             "tool"
         }
-        "warning" | "turn_started" | "turn_complete" | "turn_aborted" | "item_started"
+        "session.step.ended" => {
+            if !state.live {
+                return "ignored";
+            }
+            if let Some(tokens) = frame.data.get("tokens") {
+                let full_input = tokens.get("input").and_then(Value::as_u64).unwrap_or(0)
+                    + tokens
+                        .get("cache")
+                        .and_then(|c| c.get("read"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                    + tokens
+                        .get("cache")
+                        .and_then(|c| c.get("write"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                if full_input > 0 {
+                    state.usage.active = full_input;
+                }
+            }
+            let acc = live_accum(state);
+            acc.retry = None;
+            if let Some(row) = state.rows.last_mut() {
+                sync_live(row);
+            }
+            "step"
+        }
+        "session.retry.scheduled" => {
+            if !state.live {
+                return "ignored";
+            }
+            let attempt = frame
+                .data
+                .get("attempt")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let at = frame
+                .data
+                .get("at")
+                .and_then(Value::as_i64)
+                .unwrap_or_else(|| crate::clock::now_millis() as i64);
+            live_accum(state).canonical_retry_scheduled(attempt, at);
+            if let Some(row) = state.rows.last_mut() {
+                sync_live(row);
+            }
+            "status"
+        }
+        "session.compaction.started" | "session.compaction.ended" | "session.compaction.failed" => {
+            if !state.live {
+                return "ignored";
+            }
+            live_accum(state).canonical_compaction(&frame.event, &frame.data);
+            if let Some(row) = state.rows.last_mut() {
+                sync_live(row);
+            }
+            "status"
+        }
+        "session.usage.updated" => {
+            if !state.live {
+                return "ignored";
+            }
+            let cost = frame
+                .data
+                .get("cost")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let tokens = frame.data.get("tokens").cloned().unwrap_or(Value::Null);
+            let (old, new) = {
+                let acc = live_accum(state);
+                let old = acc.usage.clone();
+                acc.canonical_usage_updated(&tokens, cost);
+                (old, acc.usage.clone())
+            };
+            update_state_usage(state, &old, &new);
+            if let Some(row) = state.rows.last_mut() {
+                sync_live(row);
+            }
+            "metered"
+        }
+        "session.step.first-token"
+        | "session.step.streamed"
+        | "session.step.failed"
+        | "session.execution.started"
+        | "session.execution.succeeded"
+        | "session.execution.failed"
+        | "session.execution.interrupted"
+        | "session.inbox.delivered"
+        | "session.inbox.enqueued"
+        | "session.inbox.cancelled"
+        | "session.synthetic"
+        | "session.skill.activated"
+        | "session.shell.started"
+        | "session.shell.ended"
+        | "session.renamed"
+        | "turn_timing"
+        | "warning"
+        | "turn_started"
+        | "turn_complete"
+        | "turn_aborted"
+        | "item_started"
         | "item_completed" => "noted",
         _ => "ignored",
     }
@@ -608,7 +943,7 @@ mod tests {
     }
 
     #[test]
-    fn completion_freezes_timeline_and_queues_metadata() {
+    fn completion_freezes_timeline_without_client_writes() {
         let mut s = state();
         s.run_started_ms = Some(crate::clock::monotonic_millis() - 1250.0);
         s.live = true;
@@ -625,35 +960,29 @@ mod tests {
         assert!(row.has_usage);
         assert_eq!(row.tokens_in, 10);
         assert_eq!(row.tokens_out, 2);
-        assert_eq!(s.pending_saves.len(), 1);
-        let save = &s.pending_saves[0];
-        assert_eq!(save.role, "agent");
-        assert_eq!(save.metadata["duration"], serde_json::json!("1s"));
-        assert_eq!(save.metadata["thinking"], serde_json::json!("think"));
-        assert_eq!(
-            save.metadata["liveTimeline"].as_array().map(Vec::len),
-            Some(3)
-        );
-        assert_eq!(save.metadata["usage"]["total_input_tokens"], 10);
     }
 
     #[test]
     fn persisted_round_trip_matches_the_live_presentation() {
         let mut s = state();
-        s.run_started_ms = Some(crate::clock::monotonic_millis() - 800.0);
+        s.run_started_ms = Some(crate::clock::monotonic_millis() - 1250.0);
         s.live = true;
         replay(
             &mut s,
             "event: delta\ndata: {\"kind\":\"reasoning\",\"text\":\"plan\"}\n\nevent: delta\ndata: {\"kind\":\"tool_started\",\"tool\":\"read\",\"args\":\"{\\\"path\\\":\\\"a.rs\\\"}\"}\n\nevent: delta\ndata: {\"kind\":\"tool_finished\",\"tool\":\"read\",\"ok\":true,\"ms\":3,\"text\":\"ok\"}\n\nevent: delta\ndata: {\"kind\":\"text\",\"text\":\"done\"}\n\nevent: done\ndata: {\"status\":\"complete\"}\n\n",
         );
         let live = s.rows.last().unwrap().clone();
-        let save = s.pending_saves[0].clone();
+        let metadata = serde_json::json!({
+            "liveTimeline": live.timeline.iter().map(crate::stream_accum::segment_to_json).collect::<Vec<_>>(),
+            "duration": live.duration,
+            "usage": live.run_usage.as_ref().map(|u| u.to_json()).unwrap_or(serde_json::json!({})),
+        });
         let payload = serde_json::json!({"messages": [{
             "id": "persisted",
             "role": "assistant",
-            "content": save.content,
+            "content": live.raw_body,
             "timestamp": "2026-11-12T12:00:00Z",
-            "metadata": save.metadata
+            "metadata": metadata
         }]});
         let parsed = crate::chats::parse_messages(&payload);
         assert_eq!(parsed[0].body, live.body);
@@ -665,7 +994,7 @@ mod tests {
     }
 
     #[test]
-    fn error_after_partial_persists_agent_then_error() {
+    fn error_after_partial_keeps_partial_then_error_without_client_writes() {
         let mut s = state();
         s.live = true;
         let statuses = replay(
@@ -675,10 +1004,10 @@ mod tests {
         assert_eq!(statuses.last(), Some(&"failed"));
         assert_eq!(s.rows.last().unwrap().role, "error");
         assert_eq!(s.rows.last().unwrap().body, "boom");
-        assert_eq!(s.pending_saves.len(), 2);
-        assert_eq!(s.pending_saves[0].role, "agent");
-        assert_eq!(s.pending_saves[0].metadata["stopped"], true);
-        assert_eq!(s.pending_saves[1].role, "error");
+        let partial = &s.rows[s.rows.len() - 2];
+        assert_eq!(partial.role, "agent");
+        assert_eq!(partial.body, "partial");
+        assert!(partial.stopped);
     }
 
     #[test]
@@ -739,36 +1068,42 @@ mod tests {
     }
 
     #[test]
-    fn canonical_step_and_tool_events_enrich_the_accumulator() {
-        // Backend companion events (`session.*`) ride the same stream right
-        // behind their Stark deltas: step identity/model, then the full
-        // tool output + call id the 300-char delta preview truncates.
+    fn canonical_step_and_tool_events_fold_like_upstream() {
         let mut s = state();
         s.live = true;
         let full = "a".repeat(400);
-        let preview = "a".repeat(300);
         let sse = format!(
             "event: session.step.started\ndata: {{\"sessionID\":\"c1\",\"assistantMessageID\":\"step-1\",\"agent\":\"dev\",\"model\":{{\"providerID\":\"anthropic\",\"id\":\"claude-sonnet-4-5\"}},\"started\":1700000000000}}\n\n\
-             event: delta\ndata: {{\"kind\":\"tool_started\",\"tool\":\"read_file\",\"args\":\"{{\\\"path\\\":\\\"x\\\"}}\"}}\n\n\
-             event: delta\ndata: {{\"kind\":\"tool_finished\",\"tool\":\"read_file\",\"ok\":true,\"ms\":42,\"text\":\"{preview}\"}}\n\n\
-             event: session.tool.success\ndata: {{\"sessionID\":\"c1\",\"assistantMessageID\":\"step-1\",\"id\":\"call-42\",\"content\":[{{\"type\":\"text\",\"text\":\"{full}\"}}],\"metadata\":{{\"extra\":1}}}}\n\n"
+             event: session.step.first-token\ndata: {{\"sessionID\":\"c1\",\"assistantMessageID\":\"step-1\"}}\n\n\
+             event: session.tool.input.started\ndata: {{\"sessionID\":\"c1\",\"assistantMessageID\":\"step-1\",\"id\":\"call-42\",\"name\":\"read\"}}\n\n\
+             event: session.tool.input.delta\ndata: {{\"sessionID\":\"c1\",\"assistantMessageID\":\"step-1\",\"id\":\"call-42\",\"delta\":\"{{\\\"path\\\":\\\"x\\\"}}\"}}\n\n\
+             event: session.tool.input.ended\ndata: {{\"sessionID\":\"c1\",\"assistantMessageID\":\"step-1\",\"id\":\"call-42\",\"text\":\"{{\\\"path\\\":\\\"x\\\"}}\"}}\n\n\
+             event: session.step.streamed\ndata: {{\"sessionID\":\"c1\",\"assistantMessageID\":\"step-1\"}}\n\n\
+             event: session.tool.called\ndata: {{\"sessionID\":\"c1\",\"assistantMessageID\":\"step-1\",\"id\":\"call-42\",\"input\":{{\"path\":\"x\"}},\"executed\":false}}\n\n\
+             event: session.tool.success\ndata: {{\"sessionID\":\"c1\",\"assistantMessageID\":\"step-1\",\"id\":\"call-42\",\"content\":[{{\"type\":\"text\",\"text\":\"{full}\"}}],\"metadata\":{{\"extra\":1,\"sessionID\":\"child-7\"}},\"executed\":false}}\n\n\
+             event: session.tool.success\ndata: {{\"sessionID\":\"c1\",\"assistantMessageID\":\"step-1\",\"id\":\"call-42\",\"content\":[{{\"type\":\"text\",\"text\":\"{full}\"}}],\"metadata\":{{\"extra\":1,\"sessionID\":\"child-7\"}},\"executed\":false}}\n\n"
         );
         let statuses = replay(&mut s, &sse);
-        assert_eq!(statuses, vec!["step", "tool", "tool", "tool"]);
+        assert_eq!(
+            statuses,
+            vec!["step", "noted", "tool", "tool", "tool", "noted", "tool", "tool", "tool"]
+        );
         let row = s.rows.last().unwrap();
         assert_eq!(row.metadata["model"]["id"], "claude-sonnet-4-5");
         assert_eq!(row.agent_name, "dev");
         let acc = row.accum.as_ref().unwrap();
-        assert_eq!(acc.tool_events.len(), 1);
-        let ev = &acc.tool_events[0];
-        assert_eq!(ev.id, "call-42", "canonical call id replaces the minted id");
         assert_eq!(
-            ev.preview.as_deref(),
-            Some(full.as_str()),
-            "full output wins over the preview"
+            acc.tool_events.len(),
+            1,
+            "duplicate replay must not add a second tool"
         );
+        let ev = &acc.tool_events[0];
+        assert_eq!(ev.id, "call-42");
+        assert_eq!(ev.status, crate::stream_accum::ToolStatus::Completed);
+        assert_eq!(ev.args.as_deref(), Some(r#"{"path":"x"}"#));
+        assert_eq!(ev.preview.as_deref(), Some(full.as_str()));
         assert_eq!(ev.metadata.as_ref().unwrap()["extra"], 1);
-        // The timeline segment copy picks up the enrichment too.
+        assert_eq!(ev.child_session.as_deref(), Some("child-7"));
         let segment_full = acc.segments.iter().any(|seg| match seg {
             crate::stream_accum::StreamSegment::Tool { ev } => {
                 ev.id == "call-42" && ev.preview.as_deref() == Some(full.as_str())
@@ -776,6 +1111,101 @@ mod tests {
             _ => false,
         });
         assert!(segment_full, "segment carries the enriched tool event");
+    }
+
+    #[test]
+    fn canonical_text_parts_are_idempotent_and_usage_is_cumulative() {
+        let mut s = state();
+        s.live = true;
+        let deltas = "event: session.step.started\ndata: {\"sessionID\":\"c1\",\"assistantMessageID\":\"step-1\",\"agent\":\"dev\",\"model\":{\"providerID\":\"p\",\"id\":\"m\"},\"started\":1700000000000}\n\n\
+             event: session.reasoning.started\ndata: {\"sessionID\":\"c1\",\"assistantMessageID\":\"step-1\",\"ordinal\":0}\n\n\
+             event: session.reasoning.delta\ndata: {\"sessionID\":\"c1\",\"assistantMessageID\":\"step-1\",\"ordinal\":0,\"delta\":\"think\"}\n\n\
+             event: session.reasoning.ended\ndata: {\"sessionID\":\"c1\",\"assistantMessageID\":\"step-1\",\"ordinal\":0,\"text\":\"think\"}\n\n\
+             event: session.text.started\ndata: {\"sessionID\":\"c1\",\"assistantMessageID\":\"step-1\",\"ordinal\":0}\n\n\
+             event: session.text.delta\ndata: {\"sessionID\":\"c1\",\"assistantMessageID\":\"step-1\",\"ordinal\":0,\"delta\":\"Hel\"}\n\n\
+             event: session.text.delta\ndata: {\"sessionID\":\"c1\",\"assistantMessageID\":\"step-1\",\"ordinal\":0,\"delta\":\"lo\"}\n\n\
+             event: session.text.ended\ndata: {\"sessionID\":\"c1\",\"assistantMessageID\":\"step-1\",\"ordinal\":0,\"text\":\"Hello\"}\n\n\
+             event: session.step.ended\ndata: {\"sessionID\":\"c1\",\"assistantMessageID\":\"step-1\",\"finish\":\"stop\",\"cost\":0.25,\"tokens\":{\"input\":7,\"output\":2,\"reasoning\":1,\"cache\":{\"read\":3,\"write\":0}}}\n\n\
+             event: session.usage.updated\ndata: {\"sessionID\":\"c1\",\"cost\":0.25,\"tokens\":{\"input\":7,\"output\":2,\"reasoning\":1,\"cache\":{\"read\":3,\"write\":0}}}\n\n";
+        replay(&mut s, deltas);
+        replay(&mut s, deltas);
+        let row = s.rows.last().unwrap();
+        let acc = row.accum.as_ref().unwrap();
+        assert_eq!(acc.text, "Hello");
+        assert_eq!(acc.reasoning, "think");
+        assert_eq!(
+            acc.segments.len(),
+            2,
+            "replay replaces parts, never duplicates"
+        );
+        assert_eq!(acc.usage.input, 10);
+        assert_eq!(acc.usage.output, 3);
+        assert_eq!(acc.usage.cache_hit, 3);
+        assert!((acc.usage.cost - 0.25).abs() < 1e-9);
+        assert_eq!(s.usage.input, 10);
+        assert_eq!(s.usage.output, 3);
+        assert_eq!(s.usage.cache_hit, 3);
+        assert_eq!(s.usage.active, 10);
+        assert_eq!(
+            s.usage.calls.len(),
+            1,
+            "absolute totals update without double counting"
+        );
+    }
+
+    #[test]
+    fn canonical_stream_finalizes_final_text_and_activity() {
+        let mut s = state();
+        s.run_started_ms = Some(crate::clock::monotonic_millis() - 1250.0);
+        s.live = true;
+        let statuses = replay(
+            &mut s,
+            "event: session.step.started\ndata: {\"sessionID\":\"c1\",\"assistantMessageID\":\"step-1\",\"agent\":\"dev\",\"model\":{\"providerID\":\"p\",\"id\":\"m\"},\"started\":1700000000000}\n\n\
+             event: session.reasoning.started\ndata: {\"sessionID\":\"c1\",\"assistantMessageID\":\"step-1\",\"ordinal\":0}\n\n\
+             event: session.reasoning.delta\ndata: {\"sessionID\":\"c1\",\"assistantMessageID\":\"step-1\",\"ordinal\":0,\"delta\":\"think\"}\n\n\
+             event: session.reasoning.ended\ndata: {\"sessionID\":\"c1\",\"assistantMessageID\":\"step-1\",\"ordinal\":0,\"text\":\"think\"}\n\n\
+             event: session.text.started\ndata: {\"sessionID\":\"c1\",\"assistantMessageID\":\"step-1\",\"ordinal\":0}\n\n\
+             event: session.text.delta\ndata: {\"sessionID\":\"c1\",\"assistantMessageID\":\"step-1\",\"ordinal\":0,\"delta\":\"Working\"}\n\n\
+             event: session.text.ended\ndata: {\"sessionID\":\"c1\",\"assistantMessageID\":\"step-1\",\"ordinal\":0,\"text\":\"Working\"}\n\n\
+             event: session.tool.input.started\ndata: {\"sessionID\":\"c1\",\"assistantMessageID\":\"step-1\",\"id\":\"call-1\",\"name\":\"read\"}\n\n\
+             event: session.tool.called\ndata: {\"sessionID\":\"c1\",\"assistantMessageID\":\"step-1\",\"id\":\"call-1\",\"input\":{\"path\":\"a.txt\"},\"executed\":false}\n\n\
+             event: session.tool.success\ndata: {\"sessionID\":\"c1\",\"assistantMessageID\":\"step-1\",\"id\":\"call-1\",\"content\":[{\"type\":\"text\",\"text\":\"hello\"}],\"executed\":false}\n\n\
+             event: session.text.started\ndata: {\"sessionID\":\"c1\",\"assistantMessageID\":\"step-1\",\"ordinal\":1}\n\n\
+             event: session.text.delta\ndata: {\"sessionID\":\"c1\",\"assistantMessageID\":\"step-1\",\"ordinal\":1,\"delta\":\"Done\"}\n\n\
+             event: session.text.ended\ndata: {\"sessionID\":\"c1\",\"assistantMessageID\":\"step-1\",\"ordinal\":1,\"text\":\"Done\"}\n\n\
+             event: session.usage.updated\ndata: {\"sessionID\":\"c1\",\"cost\":0.01,\"tokens\":{\"input\":7,\"output\":2,\"reasoning\":1,\"cache\":{\"read\":3,\"write\":0}}}\n\n\
+             event: done\ndata: {\"status\":\"complete\"}\n\n",
+        );
+        assert_eq!(statuses.last(), Some(&"done"));
+        let row = s.rows.last().unwrap();
+        assert_eq!(row.body, "Done");
+        assert_eq!(row.final_text, "Done");
+        assert!(row.show_trace);
+        assert!(row.has_usage);
+        assert_eq!(row.tokens_in, 10);
+        assert_eq!(row.tokens_out, 3);
+        assert_eq!(row.duration, "1s");
+        assert_eq!(row.timeline.len(), 4, "{:?}", row.timeline);
+        assert_eq!(row.activity.len(), 3, "{:?}", row.activity);
+    }
+
+    #[test]
+    fn canonical_retry_and_compaction_status_fold() {
+        let mut s = state();
+        s.live = true;
+        replay(
+            &mut s,
+            "event: session.retry.scheduled\ndata: {\"sessionID\":\"c1\",\"assistantMessageID\":\"step-1\",\"attempt\":2,\"at\":1700000000123,\"error\":{\"type\":\"provider.transport\",\"message\":\"lost\"}}\n\n\
+             event: session.compaction.started\ndata: {\"sessionID\":\"c1\",\"reason\":\"auto\"}\n\n\
+             event: session.compaction.ended\ndata: {\"sessionID\":\"c1\",\"reason\":\"auto\",\"text\":\"summary\",\"tokens\":{\"input\":4,\"output\":2,\"reasoning\":0,\"cache\":{\"read\":1,\"write\":0}}}\n\n",
+        );
+        let row = s.rows.last().unwrap();
+        assert_eq!(row.retry.as_ref().unwrap().attempt, 2);
+        let status = row.live_status.as_ref().unwrap();
+        assert_eq!(status.kind, "compaction_completed");
+        assert_eq!(status.reason.as_deref(), Some("auto"));
+        assert_eq!(status.input_tokens, Some(4));
+        assert_eq!(status.output_tokens, Some(2));
     }
 
     #[test]
@@ -801,6 +1231,15 @@ mod tests {
         assert_eq!(mapped.data["kind"], serde_json::json!("text_snapshot"));
         assert_eq!(mapped.data["text"], serde_json::json!("answer"));
         assert_eq!(mapped.seq, Some(7));
+
+        let canonical = SseFrame::new(
+            "session.text.ended",
+            serde_json::json!({"sessionID":"c1","assistantMessageID":"m1","ordinal":0,"text":"hi"}),
+        )
+        .with_seq(Some(8));
+        let mapped = durable_ui_frame(canonical).unwrap();
+        assert_eq!(mapped.event, "session.text.ended");
+        assert_eq!(mapped.seq, Some(8));
 
         let tool = SseFrame::new(
             "delta",

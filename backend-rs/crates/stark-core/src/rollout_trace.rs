@@ -46,13 +46,16 @@ pub async fn record(
 /// Records a user message; with images the content becomes a part
 /// array (`text` + pre-built `image` parts, already externalized
 /// by the caller when the media_blob flag is on).
-pub async fn record_user(
+/// `record_user` with the inbox/message id so canonical session history and
+/// rewind boundaries use the same identity as the durable inbox delivery.
+pub async fn record_user_with_id(
     store: &stark_store::ChatStore,
     writer: &mut RolloutWriter,
     chat_id: &str,
     content: &str,
     image_parts: &[Value],
     metadata: Option<Value>,
+    message_id: Option<&str>,
 ) -> u64 {
     let content = if image_parts.is_empty() {
         Value::String(content.to_string())
@@ -70,7 +73,7 @@ pub async fn record_user(
         chat_id,
         RolloutItem::ResponseItem {
             payload: ResponseItemPayload::Message {
-                id: None,
+                id: message_id.map(str::to_string),
                 role: "user".to_string(),
                 content,
                 provider: None,

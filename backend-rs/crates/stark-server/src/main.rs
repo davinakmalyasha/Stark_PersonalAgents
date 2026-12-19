@@ -2615,10 +2615,35 @@ impl StartRunError {
     }
 }
 
+/// Sequence stride for canonical durable events derived from one rollout
+/// line (multiple canonical events per recorded line, ordered by `sub`).
+const CANONICAL_SEQ_STRIDE: u64 = 1_000_000;
+/// Exclusive watermark value covering every mapped event from the line.
+const CANONICAL_SEQ_WATERMARK_SUB: u64 = CANONICAL_SEQ_STRIDE - 1;
+
+/// Latest durable watermark in the canonical event sequence space. The same
+/// coordinate is used by admission (`after_seq`), `server.connected`, and the
+/// canonical `/log` cursor. Legacy `/log` replays convert it back to the
+/// rollout ordinal below.
 fn latest_seq(harness_root: &std::path::Path, chat_id: &str) -> u64 {
     stark_store::rollout::find_rollout(harness_root, chat_id)
         .and_then(|path| stark_store::rollout::latest_ordinal(&path))
+        .map(|ordinal| {
+            ordinal
+                .saturating_mul(CANONICAL_SEQ_STRIDE)
+                .saturating_add(CANONICAL_SEQ_WATERMARK_SUB)
+        })
         .unwrap_or(0)
+}
+
+fn legacy_after_from_watermark(after: Option<u64>) -> Option<u64> {
+    after.map(|value| {
+        if value >= CANONICAL_SEQ_STRIDE {
+            value / CANONICAL_SEQ_STRIDE
+        } else {
+            value
+        }
+    })
 }
 
 /// A prompt/message id when the client did not choose one. OpenCode's inbox
@@ -4766,7 +4791,11 @@ fn spawn_log_values(
     let mut appends = stark_store::rollout::subscribe_appends();
     tokio::spawn(async move {
         let mut path = stark_store::rollout::find_rollout(&harness_root, &chat_id);
-        let mut cursor = after;
+        let mut cursor = if canonical {
+            after
+        } else {
+            legacy_after_from_watermark(after)
+        };
         let lines = load_rollout_lines(path.as_ref()).await;
         let (sent, target) = send_log_values(
             &tx,
@@ -5512,19 +5541,21 @@ fn canonical_log_values(
                     "type": error_type,
                     "message": error_message.clone().unwrap_or_default(),
                 });
-                *cursor = Some(cursor.map_or(seq, |current| current.max(seq)));
-                if types
-                    .as_ref()
-                    .is_none_or(|allowed| allowed.contains("session.step.failed"))
-                {
-                    values.push(canonical_event_value(
-                        chat_id,
-                        seq,
-                        pending_created,
-                        "session.step.failed",
-                        1,
-                        ended_data,
-                    ));
+                if cursor.is_none_or(|current| seq > current) {
+                    *cursor = Some(cursor.map_or(seq, |current| current.max(seq)));
+                    if types
+                        .as_ref()
+                        .is_none_or(|allowed| allowed.contains("session.step.failed"))
+                    {
+                        values.push(canonical_event_value(
+                            chat_id,
+                            seq,
+                            pending_created,
+                            "session.step.failed",
+                            1,
+                            ended_data,
+                        ));
+                    }
                 }
                 let _ = created;
             }
@@ -5540,10 +5571,13 @@ fn canonical_log_values(
             &mut state,
         );
         for (sub, (event_type, version, data)) in events.into_iter().enumerate() {
-            let seq = ordinal * 1_000_000 + sub as u64;
+            let seq = ordinal
+                .saturating_mul(CANONICAL_SEQ_STRIDE)
+                .saturating_add(sub as u64);
             max_seq = Some(max_seq.map_or(seq, |current| current.max(seq)));
             if event_type == "session.step.started"
                 && let Some((pseq, pcreated, ptype, pversion, pdata)) = state.pending_ended.take()
+                && cursor.is_none_or(|current| pseq > current)
             {
                 *cursor = Some(cursor.map_or(pseq, |current| current.max(pseq)));
                 if types
@@ -5556,7 +5590,9 @@ fn canonical_log_values(
                 }
             }
             if event_type == "session.step.ended" {
-                state.pending_ended = Some((seq, created, event_type, version, data));
+                if cursor.is_none_or(|current| seq > current) {
+                    state.pending_ended = Some((seq, created, event_type, version, data));
+                }
                 continue;
             }
             if cursor.is_some_and(|current| seq <= current) {
@@ -5578,7 +5614,9 @@ fn canonical_log_values(
             ));
         }
     }
-    if let Some((pseq, pcreated, ptype, pversion, pdata)) = state.pending_ended.take() {
+    if let Some((pseq, pcreated, ptype, pversion, pdata)) = state.pending_ended.take()
+        && cursor.is_none_or(|current| pseq > current)
+    {
         *cursor = Some(cursor.map_or(pseq, |current| current.max(pseq)));
         if types
             .as_ref()
@@ -9300,6 +9338,406 @@ fn map_rollout_messages_from_lines(
         }
     }
     messages
+}
+
+/// Project the canonical rollout into the legacy workspace-page message
+/// shape (`{id, role, content, timestamp, metadata}`) consumed by the Stark
+/// history loader. Adjacent reasoning-only assistant projections are folded
+/// into the following assistant message (the rollout stores reasoning as its
+/// own item before the step's terminal message).
+fn rollout_chat_messages(harness_root: &std::path::Path, chat_id: &str) -> Option<Vec<Value>> {
+    let path = stark_store::rollout::find_rollout(harness_root, chat_id)?;
+    let lines = stark_store::rollout::read_rollout(&path);
+    let mut messages = map_rollout_messages_from_lines(&lines, chat_id);
+    let mut merged: Vec<Value> = Vec::with_capacity(messages.len());
+    let mut index = 0;
+    while index < messages.len() {
+        let message = messages[index].clone();
+        let reasoning_only = message["type"] == "assistant"
+            && message["content"].as_array().is_some_and(|parts| {
+                !parts.is_empty()
+                    && parts
+                        .iter()
+                        .all(|part| part.get("type").and_then(Value::as_str) == Some("reasoning"))
+            });
+        if reasoning_only
+            && let Some(next) = messages.get_mut(index + 1)
+            && next["type"] == "assistant"
+        {
+            let parts = message["content"].as_array().cloned().unwrap_or_default();
+            if let Some(next_parts) = next["content"].as_array_mut() {
+                let mut combined = parts;
+                combined.append(next_parts);
+                *next_parts = combined;
+            }
+            if message
+                .pointer("/time/created")
+                .and_then(Value::as_i64)
+                .is_some()
+            {
+                next["time"]["created"] = message["time"]["created"].clone();
+            }
+            index += 1;
+            continue;
+        }
+        merged.push(message);
+        index += 1;
+    }
+    Some(
+        merged
+            .iter()
+            .filter_map(canonical_to_chat_message)
+            .collect(),
+    )
+}
+
+/// Merge rollout-projected canonical messages with the legacy `messages`
+/// projection. Rollout entries win for duplicate turn content (they carry
+/// tools/reasoning/usage); handoff or legacy ChatStore-only rows are kept.
+fn merge_chat_history(legacy: Vec<Value>, projected: Vec<Value>) -> Vec<Value> {
+    let fingerprint = |message: &Value| -> (String, String) {
+        let role = message
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let role = match role {
+            "agent" => "assistant",
+            other => other,
+        };
+        (
+            role.to_string(),
+            message
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        )
+    };
+    let mut projected_by_fp: std::collections::HashMap<(String, String), usize> =
+        Default::default();
+    for (index, message) in projected.iter().enumerate() {
+        projected_by_fp.entry(fingerprint(message)).or_insert(index);
+    }
+    let mut merged = projected.clone();
+    for message in legacy {
+        let fp = fingerprint(&message);
+        if let Some(&index) = projected_by_fp.get(&fp) {
+            // Preserve legacy metadata (for example attachment cards) that
+            // the rollout projection may not carry.
+            if let Some(metadata) = message.get("metadata").and_then(Value::as_object).cloned() {
+                let target = &mut merged[index];
+                if target.get("metadata").is_none_or(|v| v.is_null()) {
+                    target["metadata"] = json!(metadata);
+                } else if let Some(existing) = target["metadata"].as_object_mut() {
+                    for (key, value) in metadata {
+                        existing.entry(key).or_insert(value);
+                    }
+                }
+            }
+            continue;
+        }
+        merged.push(message);
+    }
+    let timestamp = |message: &Value| -> Option<i64> {
+        message
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+            .map(|date| date.timestamp_millis())
+    };
+    if merged.iter().all(|message| timestamp(message).is_some()) {
+        merged.sort_by_key(|message| timestamp(message).unwrap_or(i64::MAX));
+    }
+    merged
+}
+
+fn canonical_ms_iso(ms: i64) -> String {
+    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms)
+        .map(|date| date.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        .unwrap_or_default()
+}
+
+fn canonical_attachment(file: &Value) -> Option<Value> {
+    let mime = file
+        .get("mime")
+        .and_then(Value::as_str)
+        .unwrap_or("application/octet-stream");
+    let url = if let Some(data) = file.get("data").and_then(Value::as_str) {
+        format!("data:{mime};base64,{data}")
+    } else {
+        file.get("uri").and_then(Value::as_str)?.to_string()
+    };
+    let name = file
+        .get("name")
+        .and_then(Value::as_str)
+        .or_else(|| file.get("uri").and_then(Value::as_str))
+        .unwrap_or("")
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .to_string();
+    Some(json!({
+        "id": "",
+        "name": name,
+        "type": mime,
+        "size": 0,
+        "path": if url.starts_with("data:") { "" } else { url.as_str() },
+        "isImage": mime.starts_with("image/"),
+        "url": url,
+    }))
+}
+
+fn canonical_tool_segment(part: &Value) -> Option<Value> {
+    let state = part.get("state")?;
+    let status = state
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("completed");
+    let mut ev = json!({
+        "id": part.get("id").cloned().unwrap_or(Value::Null),
+        "name": part.get("name").cloned().unwrap_or(Value::Null),
+        "status": status,
+    });
+    if let Some(input) = state.get("input").filter(|value| !value.is_null()) {
+        let empty = input.as_object().is_some_and(|object| object.is_empty());
+        if !empty && let Ok(encoded) = serde_json::to_string(input) {
+            ev["args"] = json!(encoded);
+        }
+    }
+    let output = if status == "error" {
+        state.get("error")
+    } else {
+        state.get("output")
+    };
+    if let Some(output) = output.filter(|value| !value.is_null()) {
+        let text = output
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| output.to_string());
+        if !text.is_empty() {
+            ev["preview"] = json!(text);
+        }
+    }
+    match status {
+        "completed" => ev["ok"] = json!(true),
+        "error" => ev["ok"] = json!(false),
+        _ => {}
+    }
+    if let Some(metadata) = state.get("metadata").filter(|value| value.is_object()) {
+        ev["metadata"] = metadata.clone();
+        if let Some(session) = metadata.get("sessionID").and_then(Value::as_str) {
+            ev["child_session"] = json!(session);
+        }
+        if let Some(background) = metadata.get("status").and_then(Value::as_str) {
+            ev["background_status"] = json!(background);
+        }
+        if let Some(children) = metadata.get("children").and_then(Value::as_array) {
+            ev["children"] = Value::Array(children.clone());
+        }
+    }
+    Some(json!({"type": "tool", "ev": ev}))
+}
+
+fn canonical_to_chat_message(message: &Value) -> Option<Value> {
+    let kind = message.get("type").and_then(Value::as_str)?;
+    let created = message
+        .pointer("/time/created")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let timestamp = canonical_ms_iso(created);
+    match kind {
+        "user" => {
+            let mut metadata = message
+                .get("metadata")
+                .cloned()
+                .filter(Value::is_object)
+                .unwrap_or_else(|| json!({}));
+            if let Some(files) = message.get("files").and_then(Value::as_array) {
+                let attachments: Vec<Value> =
+                    files.iter().filter_map(canonical_attachment).collect();
+                if !attachments.is_empty() {
+                    metadata["attachments"] = Value::Array(attachments);
+                }
+            }
+            let mut row = json!({
+                "id": message.get("id").cloned().unwrap_or(Value::Null),
+                "role": "user",
+                "content": message.get("text").and_then(Value::as_str).unwrap_or(""),
+                "timestamp": timestamp,
+            });
+            if !metadata.as_object().is_some_and(|object| object.is_empty()) {
+                row["metadata"] = metadata;
+            }
+            Some(row)
+        }
+        "assistant" => {
+            let mut text = String::new();
+            let mut thinking = String::new();
+            let mut segments: Vec<Value> = Vec::new();
+            for part in message
+                .get("content")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                match part.get("type").and_then(Value::as_str) {
+                    Some("text") => {
+                        let content = part.get("text").and_then(Value::as_str).unwrap_or("");
+                        if !content.is_empty() {
+                            text.push_str(content);
+                            segments.push(json!({"type": "text", "text": content}));
+                        }
+                    }
+                    Some("reasoning") => {
+                        let content = part.get("text").and_then(Value::as_str).unwrap_or("");
+                        if !content.is_empty() {
+                            thinking.push_str(content);
+                            let mut segment = json!({"type": "reasoning", "text": content});
+                            if let (Some(started), Some(completed)) = (
+                                part.pointer("/time/created").and_then(Value::as_i64),
+                                part.pointer("/time/completed").and_then(Value::as_i64),
+                            ) && completed >= started
+                            {
+                                segment["ms"] = json!(completed - started);
+                            }
+                            segments.push(segment);
+                        }
+                    }
+                    Some("tool") => {
+                        if let Some(segment) = canonical_tool_segment(part) {
+                            segments.push(segment);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut metadata = message
+                .get("metadata")
+                .cloned()
+                .filter(Value::is_object)
+                .unwrap_or_else(|| json!({}));
+            if !segments.is_empty() {
+                metadata["liveTimeline"] = Value::Array(segments);
+            }
+            if !thinking.is_empty() {
+                metadata["thinking"] = json!(thinking);
+            }
+            if let Some(model) = message.get("model").filter(|value| !value.is_null()) {
+                metadata["model"] = model.clone();
+            }
+            if let Some(tokens) = message.get("tokens").filter(|value| value.is_object()) {
+                let number = |key: &str| tokens.get(key).and_then(Value::as_u64).unwrap_or(0);
+                let cache_read = tokens
+                    .pointer("/cache/read")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let input = number("input");
+                metadata["usage"] = json!({
+                    "calls": [],
+                    "total_input_tokens": input,
+                    "total_output_tokens": number("output"),
+                    "total_cache_hit_tokens": cache_read,
+                    "total_cache_miss_tokens": input.saturating_sub(cache_read),
+                    "total_cost": message.get("cost").and_then(Value::as_f64).unwrap_or(0.0),
+                });
+            }
+            let completed = message
+                .pointer("/time/completed")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            if completed > created {
+                let secs = ((completed - created) as f64 / 1000.0).round() as u64;
+                if secs > 0 {
+                    metadata["duration"] = json!(format!("{secs}s"));
+                }
+            }
+            if message.pointer("/error/type").and_then(Value::as_str) == Some("aborted") {
+                metadata["stopped"] = json!(true);
+            }
+            let mut row = json!({
+                "id": message.get("id").cloned().unwrap_or(Value::Null),
+                "role": "assistant",
+                "content": text,
+                "timestamp": timestamp,
+                "metadata": metadata,
+            });
+            if let Some(agent) = message.get("agent").and_then(Value::as_str)
+                && !agent.is_empty()
+            {
+                row["agentName"] = json!(agent);
+            }
+            Some(row)
+        }
+        "compaction" => {
+            let status = message
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("completed");
+            let mut metadata = json!({
+                "kind": "compaction",
+                "status": status,
+                "reason": message.get("reason").cloned().unwrap_or(Value::Null),
+            });
+            if let Some(summary) = message.get("summary").and_then(Value::as_str) {
+                metadata["summary"] = json!(summary);
+            }
+            if let Some(error) = message.get("error").filter(|value| value.is_object()) {
+                metadata["error"] = error.clone();
+            }
+            if let Some(tokens) = message.get("tokens").filter(|value| value.is_object()) {
+                let number = |key: &str| tokens.get(key).and_then(Value::as_u64).unwrap_or(0);
+                let cache_read = tokens
+                    .pointer("/cache/read")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let cache_write = tokens
+                    .pointer("/cache/write")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                metadata["tokens"] = tokens.clone();
+                metadata["input_tokens"] = json!(number("input") + cache_read + cache_write);
+                metadata["output_tokens"] = json!(number("output") + number("reasoning"));
+            }
+            Some(json!({
+                "id": message.get("id").cloned().unwrap_or(Value::Null),
+                "role": "system",
+                "content": if status == "failed" {
+                    "Session compaction failed"
+                } else {
+                    "Session compacted"
+                },
+                "timestamp": timestamp,
+                "metadata": metadata,
+            }))
+        }
+        "system" => {
+            let metadata = message.get("metadata").cloned().unwrap_or(Value::Null);
+            let notice = metadata.get("notice").and_then(Value::as_str) == Some("instructions");
+            let mut row = json!({
+                "id": message.get("id").cloned().unwrap_or(Value::Null),
+                "role": if notice { "system" } else { "error" },
+                "content": message.get("text").and_then(Value::as_str).unwrap_or(""),
+                "timestamp": timestamp,
+            });
+            if metadata.is_object() {
+                row["metadata"] = metadata;
+            }
+            Some(row)
+        }
+        "synthetic" => {
+            let mut row = json!({
+                "id": message.get("id").cloned().unwrap_or(Value::Null),
+                "role": "system",
+                "content": message.get("text").and_then(Value::as_str).unwrap_or(""),
+                "timestamp": timestamp,
+            });
+            if let Some(metadata) = message.get("metadata").filter(|value| value.is_object()) {
+                row["metadata"] = metadata.clone();
+            }
+            Some(row)
+        }
+        _ => None,
+    }
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -16231,6 +16669,16 @@ async fn chat_handler(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     match state.store.get_chat(&chat_id).await {
         Ok(Some(mut chat)) => {
+            // Canonical persistence: the rollout is the source of truth for
+            // conversation content (tools, reasoning, usage). Project it into
+            // the legacy workspace-page message shape so the Stark renderer
+            // reloads the same turn without client-side assistant writes.
+            if let Some(projected) = rollout_chat_messages(&state.harness_root, &chat_id)
+                && !projected.is_empty()
+            {
+                let existing = chat["messages"].as_array().cloned().unwrap_or_default();
+                chat["messages"] = Value::Array(merge_chat_history(existing, projected));
+            }
             // Interruption is derived, never written: an unfinished TurnStarted
             // without a matching TurnComplete/TurnAborted means the turn did
             // not settle. New chats have no turns, running chats are skipped
@@ -20875,7 +21323,7 @@ mod tests {
         .unwrap();
     }
 
-    async fn group_test_state(root: &std::path::Path, base_url: String) -> ServerState {
+    pub(crate) async fn group_test_state(root: &std::path::Path, base_url: String) -> ServerState {
         write_mock_provider_config(root, &base_url);
         let store = ChatStore::open(root).await.unwrap();
         let provider = Provider::new(ProviderConfig {
@@ -26074,12 +26522,13 @@ mod tests {
         assert!(body.contains("\"log.synced\""), "{body}");
         assert!(body.contains(&chat_id), "{body}");
 
-        // After past the end: only the synced marker remains.
+        // After the canonical watermark: only the synced marker remains.
+        let watermark = latest_seq(dir.path(), &chat_id);
         let response = session_log_handler(
             State(state.clone()),
             Path(chat_id.clone()),
             Query(ChatLogQuery {
-                after: Some(999_999),
+                after: Some(watermark),
                 follow: None,
                 types: None,
             }),
@@ -26087,6 +26536,8 @@ mod tests {
         .await;
         let body = collect(response).await;
         assert!(!body.contains("log probe"), "{body}");
+        assert!(!body.contains("\"session.step.started\""), "{body}");
+        assert!(!body.contains("synthetic probe"), "{body}");
         assert!(body.contains("\"log.synced\""), "{body}");
 
         // Missing session: tagged 404 before streaming.
@@ -26103,6 +26554,77 @@ mod tests {
         let value: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(value["_tag"], "SessionNotFoundError");
         assert_eq!(value["sessionID"], "ses-missing");
+    }
+
+    #[tokio::test]
+    async fn canonical_log_honors_rollout_watermark_and_skips_old_turns() {
+        use stark_store::rollout::{ResponseItemPayload, RolloutItem, RolloutWriter};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer =
+            RolloutWriter::open(dir.path(), "chat-watermark", "ws", dir.path(), "model")
+                .await
+                .unwrap();
+        writer
+            .append(RolloutItem::ResponseItem {
+                payload: ResponseItemPayload::Message {
+                    id: Some("msg_old".to_string()),
+                    role: "assistant".to_string(),
+                    content: json!("old answer"),
+                    provider: Some("mock".to_string()),
+                    model: Some("model".to_string()),
+                    stop_reason: Some("stop".to_string()),
+                },
+                metadata: None,
+            })
+            .await
+            .unwrap();
+        let path = stark_store::rollout::find_rollout(dir.path(), "chat-watermark").unwrap();
+        let lines = stark_store::rollout::read_rollout(&path);
+        let watermark = latest_seq(dir.path(), "chat-watermark");
+        let mut cursor = Some(watermark);
+        let types = Some(Arc::new(
+            CANONICAL_DURABLE_TYPES
+                .iter()
+                .map(|kind| kind.to_string())
+                .collect::<HashSet<String>>(),
+        ));
+        let (values, target) =
+            canonical_log_values("chat-watermark", &mut cursor, &lines, &types, None);
+        assert!(values.is_empty(), "{values:?}");
+        assert!(target.is_some());
+        assert_eq!(cursor, Some(watermark));
+
+        // A newly recorded line is strictly after the old watermark.
+        writer
+            .append(RolloutItem::ResponseItem {
+                payload: ResponseItemPayload::Message {
+                    id: Some("msg_new".to_string()),
+                    role: "assistant".to_string(),
+                    content: json!("new answer"),
+                    provider: Some("mock".to_string()),
+                    model: Some("model".to_string()),
+                    stop_reason: Some("stop".to_string()),
+                },
+                metadata: None,
+            })
+            .await
+            .unwrap();
+        let lines = stark_store::rollout::read_rollout(&path);
+        let (values, _) = canonical_log_values("chat-watermark", &mut cursor, &lines, &types, None);
+        assert!(
+            values
+                .iter()
+                .any(|value| value["type"] == "session.step.started"
+                    && value["durable"]["seq"].as_u64().unwrap() > watermark),
+            "{values:?}"
+        );
+        assert!(
+            values
+                .iter()
+                .all(|value| !value.to_string().contains("msg_old")),
+            "{values:?}"
+        );
     }
 
     #[tokio::test]
@@ -30076,8 +30598,15 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(latest_seq(dir.path(), "chat-seq"), ordinal);
+        assert_eq!(
+            latest_seq(dir.path(), "chat-seq"),
+            ordinal * CANONICAL_SEQ_STRIDE + CANONICAL_SEQ_WATERMARK_SUB
+        );
         assert_eq!(latest_seq(dir.path(), "chat-missing"), 0);
+        assert_eq!(
+            legacy_after_from_watermark(Some(latest_seq(dir.path(), "chat-seq"))),
+            Some(ordinal)
+        );
     }
 
     #[tokio::test]
@@ -30994,5 +31523,235 @@ mod origin_tests {
         assert_eq!(host_only("LOCALHOST:8124"), "localhost");
         assert_eq!(host_only("[::1]:8124"), "::1");
         assert_eq!(host_only("example.com"), "example.com");
+    }
+}
+
+#[cfg(test)]
+mod history_projection_tests {
+    use super::*;
+    use crate::tests::group_test_state;
+    use stark_store::rollout::{
+        EventMsgPayload, ResponseItemPayload, RolloutItem, RolloutWriter, TokenUsagePayload,
+    };
+
+    #[test]
+    fn merge_keeps_rollout_rich_rows_and_legacy_only_rows() {
+        let projected = vec![json!({
+            "id": "msg_a",
+            "role": "assistant",
+            "content": "ready",
+            "timestamp": "2026-01-01T00:00:02.000Z",
+            "metadata": {"liveTimeline": [{"type": "tool", "ev": {"id": "c1"}}]},
+        })];
+        let legacy = vec![
+            json!({
+                "id": "u1",
+                "role": "user",
+                "content": "before",
+                "timestamp": "2026-01-01T00:00:01.000Z",
+            }),
+            json!({
+                "id": "legacy-a",
+                "role": "agent",
+                "content": "ready",
+                "timestamp": "2026-01-01T00:00:02.000Z",
+                "metadata": {"legacy": true},
+            }),
+            json!({
+                "id": "u2",
+                "role": "user",
+                "content": "after",
+                "timestamp": "2026-01-01T00:00:03.000Z",
+            }),
+        ];
+        let merged = merge_chat_history(legacy, projected);
+        assert_eq!(merged.len(), 3, "{merged:?}");
+        assert_eq!(merged[0]["content"], "before");
+        assert_eq!(merged[1]["content"], "ready");
+        assert_eq!(merged[1]["id"], "msg_a");
+        assert!(merged[1]["metadata"]["liveTimeline"].is_array());
+        assert_eq!(merged[1]["metadata"]["legacy"], true);
+        assert_eq!(merged[2]["content"], "after");
+    }
+
+    #[tokio::test]
+    async fn workspace_chat_projects_canonical_rollout_with_tools_and_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = stark_store::ChatStore::open(dir.path()).await.unwrap();
+        let chat = store
+            .create_chat(
+                stark_store::HARNESS_WORKSPACE_ID,
+                dir.path().to_string_lossy().as_ref(),
+                "Projected",
+                "mock",
+            )
+            .await
+            .unwrap();
+        let chat_id = chat["id"].as_str().unwrap().to_string();
+        let mut writer = RolloutWriter::open(
+            dir.path(),
+            &chat_id,
+            stark_store::HARNESS_WORKSPACE_ID,
+            dir.path(),
+            "mock",
+        )
+        .await
+        .unwrap();
+        writer
+            .append(RolloutItem::ResponseItem {
+                payload: ResponseItemPayload::Message {
+                    id: None,
+                    role: "user".to_string(),
+                    content: json!("inspect it"),
+                    provider: None,
+                    model: None,
+                    stop_reason: None,
+                },
+                metadata: None,
+            })
+            .await
+            .unwrap();
+        writer
+            .append(RolloutItem::ResponseItem {
+                payload: ResponseItemPayload::Reasoning {
+                    id: None,
+                    summary: vec![stark_store::rollout::ReasoningSummary {
+                        text: "plan the read".to_string(),
+                    }],
+                    content: Some("plan the read".to_string()),
+                },
+                metadata: None,
+            })
+            .await
+            .unwrap();
+        writer
+            .append(RolloutItem::ResponseItem {
+                payload: ResponseItemPayload::Message {
+                    id: Some("msg_a".to_string()),
+                    role: "assistant".to_string(),
+                    content: json!("final answer"),
+                    provider: Some("mock".to_string()),
+                    model: Some("model".to_string()),
+                    stop_reason: Some("stop".to_string()),
+                },
+                metadata: None,
+            })
+            .await
+            .unwrap();
+        writer
+            .append(RolloutItem::ResponseItem {
+                payload: ResponseItemPayload::FunctionCall {
+                    id: None,
+                    call_id: "call-1".to_string(),
+                    name: "read".to_string(),
+                    arguments: json!({"path": "a.txt"}).to_string(),
+                    custom_header: None,
+                },
+                metadata: None,
+            })
+            .await
+            .unwrap();
+        writer
+            .append(RolloutItem::ResponseItem {
+                payload: ResponseItemPayload::FunctionCallOutput {
+                    call_id: "call-1".to_string(),
+                    name: "read".to_string(),
+                    output: "hello".to_string(),
+                    is_error: false,
+                },
+                metadata: None,
+            })
+            .await
+            .unwrap();
+        writer
+            .append(RolloutItem::TokenUsageRecord {
+                payload: TokenUsagePayload {
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    cached_tokens: Some(3),
+                    reasoning_tokens: Some(1),
+                    total_tokens: Some(15),
+                    cost: Some(0.25),
+                    source: None,
+                },
+            })
+            .await
+            .unwrap();
+        drop(writer);
+
+        let messages = rollout_chat_messages(dir.path(), &chat_id).expect("rollout projection");
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        assert_eq!(messages[0]["role"], "user");
+        assert_eq!(messages[0]["content"], "inspect it");
+        let assistant = &messages[1];
+        assert_eq!(assistant["role"], "assistant");
+        assert_eq!(assistant["id"], "msg_a");
+        assert_eq!(assistant["content"], "final answer");
+        let timeline = assistant["metadata"]["liveTimeline"]
+            .as_array()
+            .expect("liveTimeline");
+        assert_eq!(timeline.len(), 3, "{timeline:?}");
+        assert_eq!(timeline[0]["type"], "reasoning");
+        assert_eq!(timeline[0]["text"], "plan the read");
+        assert_eq!(timeline[1]["type"], "text");
+        assert_eq!(timeline[1]["text"], "final answer");
+        assert_eq!(timeline[2]["type"], "tool");
+        assert_eq!(timeline[2]["ev"]["id"], "call-1");
+        assert_eq!(timeline[2]["ev"]["status"], "completed");
+        assert_eq!(timeline[2]["ev"]["preview"], "hello");
+        assert_eq!(assistant["metadata"]["usage"]["total_input_tokens"], 10);
+        assert_eq!(assistant["metadata"]["usage"]["total_output_tokens"], 5);
+        assert_eq!(assistant["metadata"]["usage"]["total_cache_hit_tokens"], 3);
+    }
+
+    #[tokio::test]
+    async fn chat_handler_keeps_legacy_rows_when_merging_rollout_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = group_test_state(dir.path(), "http://127.0.0.1:1".to_string()).await;
+        let chat = state
+            .store
+            .create_chat(
+                stark_store::HARNESS_WORKSPACE_ID,
+                dir.path().to_string_lossy().as_ref(),
+                "Merge",
+                "mock",
+            )
+            .await
+            .unwrap();
+        let chat_id = chat["id"].as_str().unwrap().to_string();
+        state
+            .store
+            .add_message(&chat_id, "user", "seeded", None)
+            .await
+            .unwrap();
+        let mut writer = RolloutWriter::open(
+            dir.path(),
+            &chat_id,
+            stark_store::HARNESS_WORKSPACE_ID,
+            dir.path(),
+            "mock",
+        )
+        .await
+        .unwrap();
+        writer
+            .append(RolloutItem::EventMsg {
+                payload: EventMsgPayload::Synthetic {
+                    text: "rollout note".to_string(),
+                    description: None,
+                    metadata: None,
+                },
+            })
+            .await
+            .unwrap();
+        drop(writer);
+        let response = chat_handler(
+            State(state),
+            Path((stark_store::HARNESS_WORKSPACE_ID.to_string(), chat_id)),
+        )
+        .await
+        .expect("chat handler");
+        let text = response.0["messages"].to_string();
+        assert!(text.contains("seeded"), "{text}");
+        assert!(text.contains("rollout note"), "{text}");
     }
 }

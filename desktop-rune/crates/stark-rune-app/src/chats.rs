@@ -458,17 +458,6 @@ pub struct ChatMsgRow {
     pub metadata: serde_json::Value,
 }
 
-/// One message ready for `POST …/messages` (assistant completion, partial
-/// stop, or inline error). Draining happens on the shell poll thread.
-#[derive(Debug, Clone)]
-pub struct ChatSave {
-    pub workspace_id: String,
-    pub chat_id: String,
-    pub role: String,
-    pub content: String,
-    pub metadata: serde_json::Value,
-}
-
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ChatSnapshot {
     pub open_tabs: Vec<String>,
@@ -1131,85 +1120,6 @@ fn write_chat(
             let _ = tx.send(ChatsMsg::RefreshNeeded);
         }
     });
-}
-
-/// Write a batch of finished messages, then fetch the chat once. The reference UI does
-/// The same (`finishHouseMessage` posts, then `fetchChat`), so the transcript
-/// settles on the server's canonical ids/timestamps.
-pub fn persist_messages(chats: &mut ChatsState, saves: Vec<ChatSave>) {
-    if saves.is_empty() {
-        return;
-    }
-    let key = format!("{}:{}", saves[0].workspace_id, saves[0].chat_id);
-    let ws = saves[0].workspace_id.clone();
-    let chat = saves[0].chat_id.clone();
-    let tx = ensure_channel(chats);
-    #[cfg(target_arch = "wasm32")]
-    wasm_bindgen_futures::spawn_local(async move {
-        for save in &saves {
-            let path = format!(
-                "/api/workspaces/{}/chats/{}/messages",
-                save.workspace_id, save.chat_id
-            );
-            if crate::transport::fetch_send("POST", &path, Some(&message_body(save)))
-                .await
-                .is_err()
-            {
-                return;
-            }
-        }
-        let path = format!("/api/workspaces/{ws}/chats/{chat}");
-        let Ok(value) = crate::transport::fetch_json(&path).await else {
-            return;
-        };
-        let rows = parse_messages(&value);
-        let _ = tx.send(ChatsMsg::Messages { key, rows });
-    });
-    #[cfg(not(target_arch = "wasm32"))]
-    std::thread::spawn(move || {
-        let host = crate::rune_transcript::api_host();
-        let host = host.as_str();
-        let port = crate::rune_transcript::api_port();
-        for save in &saves {
-            let path = format!(
-                "/api/workspaces/{}/chats/{}/messages",
-                save.workspace_id, save.chat_id
-            );
-            if crate::transport::send_json(host, port, "POST", &path, &message_body(save)).is_err()
-            {
-                // Keep the finalized row visible; a transient write failure
-                // must not blank the transcript.
-                return;
-            }
-        }
-        let path = format!("/api/workspaces/{ws}/chats/{chat}");
-        let Ok(value) = crate::transport::get_json(host, port, &path) else {
-            return;
-        };
-        let rows = parse_messages(&value);
-        let _ = tx.send(ChatsMsg::Messages { key, rows });
-    });
-}
-
-fn message_body(save: &ChatSave) -> serde_json::Value {
-    let mut body = serde_json::json!({"role": save.role, "content": save.content});
-    if !save.metadata.is_null() {
-        body["metadata"] = save.metadata.clone();
-    }
-    body
-}
-
-/// Drain a transcript's queued writes into one POST+GET batch.
-pub fn drain_pending_saves(
-    chats: &mut ChatsState,
-    thread: &mut crate::rune_transcript::RuneTranscriptState,
-) -> bool {
-    if thread.pending_saves.is_empty() {
-        return false;
-    }
-    let saves = std::mem::take(&mut thread.pending_saves);
-    persist_messages(chats, saves);
-    true
 }
 
 /// Refresh a chat after an aborted turn's terminal frame settles.

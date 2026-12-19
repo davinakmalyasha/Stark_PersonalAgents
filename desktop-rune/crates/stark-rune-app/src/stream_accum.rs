@@ -192,6 +192,35 @@ impl RunUsage {
         })
     }
 
+    /// Canonical `TokenUsage.Info` shape: `input` is cache-miss input,
+    /// `cache.read` is cached input, and `output` excludes reasoning.
+    pub fn from_canonical(tokens: &Value, cost: f64) -> Self {
+        let n = |keys: &[&str]| -> u64 {
+            keys.iter()
+                .find_map(|key| tokens.get(*key).and_then(Value::as_u64))
+                .unwrap_or(0)
+        };
+        let cache = tokens.get("cache");
+        let cache_read = cache
+            .and_then(|c| c.get("read"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let cache_write = cache
+            .and_then(|c| c.get("write"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let input = n(&["input"])
+            .saturating_add(cache_read)
+            .saturating_add(cache_write);
+        let output = n(&["output"]).saturating_add(n(&["reasoning"]));
+        Self {
+            input,
+            output,
+            cache_hit: cache_read,
+            cost,
+        }
+    }
+
     pub fn from_json(v: &Value) -> Self {
         let u = |key: &str| v.get(key).and_then(Value::as_u64).unwrap_or(0);
         Self {
@@ -219,6 +248,16 @@ impl RateAccum {
     pub fn rounded(&self) -> f64 {
         self.ema.round()
     }
+}
+
+/// One canonical text/reasoning part mapped onto its rendered segment.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CanonicalPartRef {
+    pub step_id: String,
+    pub is_reasoning: bool,
+    pub ordinal: usize,
+    pub segment: usize,
+    pub started_ms: u64,
 }
 
 /// Full live accumulator (`StreamAccum`).
@@ -253,6 +292,10 @@ pub struct StreamAccum {
     pub artifacts: Option<Value>,
     /// Last backend state error, if any.
     pub state_error: Option<String>,
+    /// Canonical `session.text.*` / `session.reasoning.*` part spans. Makes
+    /// live delivery + durable replay idempotent: replaying the same part
+    /// updates its segment instead of appending a second one.
+    pub canonical_parts: Vec<CanonicalPartRef>,
 }
 
 /// One delta frame, normalized from JSON. `usage` is handled separately by
@@ -269,8 +312,8 @@ pub struct Delta {
     pub children: Vec<ChildRef>,
     pub status: Option<RunStatusNotice>,
     /// Tool-call id (`id`/`call_id`) when the server sent one. Upstream
-    /// `session.tool.called` is keyed by it; Stark's live frames often omit
-    /// it, in which case the accumulator mints one (legacy path).
+    /// `session.tool.called` is keyed by it; legacy live frames omitted it,
+    /// in which case the accumulator minted one.
     pub id: Option<String>,
     /// Durable-only text field (preview). Kept distinct from `text`.
     pub preview: Option<String>,
@@ -510,62 +553,6 @@ impl StreamAccum {
         }
     }
 
-    /// Enrich a settled tool event from its canonical
-    /// `session.tool.success`/`session.tool.failed` counterpart, which
-    /// arrives right after the Stark `tool_finished` delta on the same
-    /// stream carrying the call id and the *full* output (the delta's
-    /// text is a 300-char preview — ledger gap 8). Matching is by call id
-    /// when the delta carried one, else the last settled event whose
-    /// preview is a prefix of the full text (arrival order is sequential
-    /// per call, so that is the same call).
-    pub fn enrich_tool(&mut self, call_id: &str, full_text: &str, metadata: Option<Value>) {
-        let by_id = (!call_id.is_empty())
-            .then(|| self.tool_events.iter().rposition(|ev| ev.id == call_id))
-            .flatten();
-        let index = by_id.or_else(|| {
-            self.tool_events.iter().rposition(|ev| {
-                ev.status.is_done()
-                    && ev
-                        .preview
-                        .as_deref()
-                        .is_some_and(|p| p.is_empty() || full_text.starts_with(p))
-            })
-        });
-        let Some(index) = index else { return };
-        let old_id = self.tool_events[index].id.clone();
-        {
-            let ev = &mut self.tool_events[index];
-            if !call_id.is_empty() {
-                ev.id = call_id.to_string();
-            }
-            if full_text.len() > ev.preview.as_deref().map_or(0, str::len) {
-                ev.preview = Some(full_text.to_string());
-            }
-            match (&mut ev.metadata, metadata) {
-                (slot @ None, incoming) => *slot = incoming,
-                (Some(current), Some(incoming)) => {
-                    if let (Value::Object(cur), Value::Object(inc)) = (&mut *current, &incoming) {
-                        for (key, value) in inc {
-                            cur.entry(key.clone()).or_insert_with(|| value.clone());
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        // The segment copy still carries the pre-enrichment id; re-sync by
-        // either id so the timeline segment picks up the enrichment.
-        let updated = self.tool_events[index].clone();
-        for segment in &mut self.segments {
-            if let StreamSegment::Tool { ev } = segment {
-                if ev.id == old_id || ev.id == updated.id {
-                    **ev = updated.clone();
-                    break;
-                }
-            }
-        }
-    }
-
     fn sync_tool(&mut self, id: &str) {
         let Some(ev) = self.tool_events.iter().find(|e| e.id == id).cloned() else {
             return;
@@ -595,6 +582,391 @@ impl StreamAccum {
         self.retry = None;
         self.status = None;
         self.rate = RateAccum::default();
+        self.canonical_parts.clear();
+    }
+
+    /// Recompute the plain text/reasoning aggregates from canonical segments.
+    fn sync_canonical_aggregates(&mut self) {
+        let mut text = String::new();
+        let mut reasoning = String::new();
+        for segment in &self.segments {
+            match segment {
+                StreamSegment::Text { text: part, .. } => text.push_str(part),
+                StreamSegment::Reasoning { text: part, .. } => reasoning.push_str(part),
+                StreamSegment::Tool { .. } => {}
+            }
+        }
+        self.text = text;
+        self.reasoning = reasoning;
+    }
+
+    fn canonical_part_index(&mut self, step_id: &str, is_reasoning: bool, ordinal: usize) -> usize {
+        if let Some(pos) = self.canonical_parts.iter().position(|part| {
+            part.step_id == step_id && part.is_reasoning == is_reasoning && part.ordinal == ordinal
+        }) {
+            if self.canonical_parts[pos].segment < self.segments.len() {
+                return self.canonical_parts[pos].segment;
+            }
+        }
+        self.canonical_parts.retain(|part| {
+            !(part.step_id == step_id
+                && part.is_reasoning == is_reasoning
+                && part.ordinal == ordinal)
+        });
+        let agent = (!self.agent.is_empty()).then(|| self.agent.clone());
+        let segment = if is_reasoning {
+            StreamSegment::Reasoning {
+                text: String::new(),
+                agent,
+                ms: None,
+            }
+        } else {
+            StreamSegment::Text {
+                text: String::new(),
+                agent,
+            }
+        };
+        let index = self.segments.len();
+        self.segments.push(segment);
+        self.canonical_parts.push(CanonicalPartRef {
+            step_id: step_id.to_string(),
+            is_reasoning,
+            ordinal,
+            segment: index,
+            started_ms: 0,
+        });
+        index
+    }
+
+    /// `session.step.started`: identity and model of the step.
+    pub fn canonical_step_started(
+        &mut self,
+        _step_id: &str,
+        model: Option<Value>,
+        agent: Option<String>,
+    ) {
+        self.note_step_model(model, agent);
+        self.retry = None;
+    }
+
+    /// `session.text.started` / `session.reasoning.started`.
+    pub fn canonical_part_started(
+        &mut self,
+        step_id: &str,
+        is_reasoning: bool,
+        ordinal: usize,
+        now: u64,
+    ) {
+        self.retry = None;
+        if let Some(pos) = self.canonical_parts.iter().position(|part| {
+            part.step_id == step_id && part.is_reasoning == is_reasoning && part.ordinal == ordinal
+        }) {
+            let segment = self.canonical_parts[pos].segment;
+            if segment < self.segments.len() {
+                match &mut self.segments[segment] {
+                    StreamSegment::Text { text, .. } => text.clear(),
+                    StreamSegment::Reasoning { text, ms, .. } => {
+                        text.clear();
+                        *ms = None;
+                    }
+                    StreamSegment::Tool { .. } => {}
+                }
+                self.canonical_parts[pos].started_ms = now;
+                self.sync_canonical_aggregates();
+                if is_reasoning {
+                    self.reasoning_since = Some(now);
+                }
+                return;
+            }
+        }
+        let segment = self.canonical_part_index(step_id, is_reasoning, ordinal);
+        if let Some(part) = self
+            .canonical_parts
+            .iter_mut()
+            .find(|part| part.segment == segment)
+        {
+            part.started_ms = now;
+        }
+        if is_reasoning {
+            self.reasoning_since = Some(now);
+        }
+    }
+
+    /// `session.text.delta` / `session.reasoning.delta`.
+    pub fn canonical_part_delta(
+        &mut self,
+        step_id: &str,
+        is_reasoning: bool,
+        ordinal: usize,
+        delta: &str,
+        now: u64,
+    ) {
+        self.retry = None;
+        let segment = self.canonical_part_index(step_id, is_reasoning, ordinal);
+        if let Some(part) = self
+            .canonical_parts
+            .iter_mut()
+            .find(|part| part.segment == segment && part.started_ms == 0)
+        {
+            part.started_ms = now;
+        }
+        match self.segments.get_mut(segment) {
+            Some(StreamSegment::Text { text, .. }) => {
+                text.push_str(delta);
+                self.text.push_str(delta);
+            }
+            Some(StreamSegment::Reasoning { text, .. }) => {
+                text.push_str(delta);
+                self.reasoning.push_str(delta);
+            }
+            _ => {}
+        }
+        if is_reasoning && self.reasoning_since.is_none() {
+            self.reasoning_since = Some(now);
+        }
+    }
+
+    /// `session.text.ended` / `session.reasoning.ended`: exact part text.
+    pub fn canonical_part_ended(
+        &mut self,
+        step_id: &str,
+        is_reasoning: bool,
+        ordinal: usize,
+        full_text: &str,
+        now: u64,
+    ) {
+        let segment = self.canonical_part_index(step_id, is_reasoning, ordinal);
+        let started = self
+            .canonical_parts
+            .iter()
+            .find(|part| part.segment == segment)
+            .map(|part| part.started_ms)
+            .unwrap_or(0);
+        match self.segments.get_mut(segment) {
+            Some(StreamSegment::Text { text, .. }) => *text = full_text.to_string(),
+            Some(StreamSegment::Reasoning { text, ms, .. }) => {
+                *text = full_text.to_string();
+                if is_reasoning && started > 0 && now > started {
+                    *ms = Some(now - started);
+                }
+            }
+            _ => {}
+        }
+        if is_reasoning {
+            self.reasoning_since = None;
+        }
+        self.sync_canonical_aggregates();
+    }
+
+    fn canonical_tool_index(&mut self, id: &str) -> Option<usize> {
+        self.tool_events
+            .iter()
+            .rposition(|event| !id.is_empty() && event.id == id)
+    }
+
+    fn ensure_canonical_tool(&mut self, id: &str, name: Option<&str>) -> usize {
+        if let Some(index) = self.canonical_tool_index(id) {
+            if let Some(name) = name.filter(|name| !name.is_empty()) {
+                self.tool_events[index].name = name.to_string();
+            }
+            return index;
+        }
+        let now = crate::clock::now_millis();
+        let event = LiveToolEvent {
+            id: if id.is_empty() {
+                next_tool_id(now)
+            } else {
+                id.to_string()
+            },
+            name: name.unwrap_or("tool").to_string(),
+            args: None,
+            status: ToolStatus::Pending,
+            ok: None,
+            ms: None,
+            preview: None,
+            agent: (!self.agent.is_empty()).then(|| self.agent.clone()),
+            children: Vec::new(),
+            child_session: None,
+            background_status: None,
+            metadata: None,
+        };
+        self.push_tool(event);
+        self.tool_events.len() - 1
+    }
+
+    fn canonical_tool_metadata(ev: &mut LiveToolEvent, metadata: &Value) {
+        if !metadata.is_object() {
+            return;
+        }
+        ev.children = metadata
+            .get("children")
+            .and_then(Value::as_array)
+            .map(|rows| rows.iter().filter_map(parse_child).collect())
+            .unwrap_or_default();
+        ev.child_session = metadata
+            .get("sessionID")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| ev.children.first().map(|child| child.chat_id.clone()));
+        ev.background_status = metadata
+            .get("status")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+    }
+
+    /// `session.tool.input.started`.
+    pub fn canonical_tool_input_started(&mut self, id: &str, name: &str) {
+        self.retry = None;
+        let index = self.ensure_canonical_tool(id, Some(name));
+        self.tool_events[index].status = ToolStatus::Pending;
+        let id = self.tool_events[index].id.clone();
+        self.sync_tool(&id);
+    }
+
+    /// `session.tool.input.delta`.
+    pub fn canonical_tool_input_delta(&mut self, id: &str, delta: &str) {
+        let index = self.ensure_canonical_tool(id, None);
+        let event = &mut self.tool_events[index];
+        event.args.get_or_insert_with(String::new).push_str(delta);
+        let id = event.id.clone();
+        self.sync_tool(&id);
+    }
+
+    /// `session.tool.input.ended`.
+    pub fn canonical_tool_input_ended(&mut self, id: &str, text: &str) {
+        let index = self.ensure_canonical_tool(id, None);
+        self.tool_events[index].args = Some(text.to_string());
+        let id = self.tool_events[index].id.clone();
+        self.sync_tool(&id);
+    }
+
+    /// `session.tool.called`.
+    pub fn canonical_tool_called(&mut self, id: &str, input: &Value) {
+        self.retry = None;
+        let index = self.ensure_canonical_tool(id, None);
+        let event = &mut self.tool_events[index];
+        event.status = ToolStatus::Running;
+        let args = if input.is_null() {
+            "{}".to_string()
+        } else {
+            serde_json::to_string(input).unwrap_or_else(|_| "{}".to_string())
+        };
+        event.args = Some(args);
+        let id = event.id.clone();
+        self.sync_tool(&id);
+    }
+
+    /// `session.tool.progress`.
+    pub fn canonical_tool_progress(&mut self, id: &str, name: &str, metadata: &Value) {
+        if !metadata.is_object() {
+            return;
+        }
+        let target = self.canonical_tool_index(id).or_else(|| {
+            (!name.is_empty()).then(|| {
+                self.tool_events
+                    .iter()
+                    .rposition(|event| !event.status.is_done() && event.name == name)
+            })?
+        });
+        let Some(index) = target else { return };
+        let event = &mut self.tool_events[index];
+        match (&mut event.metadata, metadata) {
+            (Some(Value::Object(existing)), Value::Object(progress)) => {
+                for (key, value) in progress {
+                    existing.insert(key.clone(), value.clone());
+                }
+            }
+            (slot, progress) => *slot = Some(progress.clone()),
+        }
+        let id = event.id.clone();
+        self.sync_tool(&id);
+    }
+
+    /// `session.tool.success` / `session.tool.failed`.
+    pub fn canonical_tool_finished(
+        &mut self,
+        id: &str,
+        ok: bool,
+        text: &str,
+        metadata: Option<&Value>,
+    ) {
+        self.retry = None;
+        let index = self.ensure_canonical_tool(id, None);
+        let event = &mut self.tool_events[index];
+        event.status = if ok {
+            ToolStatus::Completed
+        } else {
+            ToolStatus::Error
+        };
+        event.ok = Some(ok);
+        if !text.is_empty() {
+            event.preview = Some(text.to_string());
+        }
+        if let Some(metadata) = metadata.filter(|value| value.is_object()) {
+            event.metadata = Some(metadata.clone());
+            Self::canonical_tool_metadata(event, metadata);
+        }
+        if event.children.is_empty() {
+            event.children = legacy_child_refs(text);
+        }
+        if event.child_session.is_none() {
+            event.child_session = event.children.first().map(|child| child.chat_id.clone());
+        }
+        let id = event.id.clone();
+        self.sync_tool(&id);
+    }
+
+    /// `session.usage.updated`: session-cumulative usage.
+    pub fn canonical_usage_updated(&mut self, tokens: &Value, cost: f64) {
+        let usage = RunUsage::from_canonical(tokens, cost);
+        self.usage_json = Some(usage.to_json());
+        self.usage = usage;
+    }
+
+    /// `session.retry.scheduled`.
+    pub fn canonical_retry_scheduled(&mut self, attempt: u64, at: i64) {
+        self.retry = Some(RetryNotice {
+            attempt,
+            max: 0,
+            at: u64::try_from(at).unwrap_or(0),
+        });
+    }
+
+    /// `session.compaction.{started,ended,failed}`.
+    pub fn canonical_compaction(&mut self, event: &str, data: &Value) {
+        let reason = data
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let tokens = data.get("tokens");
+        let token = |key: &str| {
+            tokens
+                .and_then(|t| t.get(key))
+                .or_else(|| tokens.and_then(|t| t.get("cache")).and_then(|c| c.get(key)))
+                .and_then(Value::as_u64)
+        };
+        let error = data.get("error");
+        self.status = Some(RunStatusNotice {
+            kind: match event {
+                "session.compaction.started" => "compaction_started",
+                "session.compaction.failed" => "compaction_failed",
+                _ => "compaction_completed",
+            }
+            .to_string(),
+            reason,
+            tokens_before: None,
+            tokens_after: None,
+            input_tokens: token("input"),
+            output_tokens: token("output"),
+            error_type: error
+                .and_then(|e| e.get("type"))
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            error_message: error
+                .and_then(|e| e.get("message"))
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        });
     }
 
     /// Append a completed durable item. Unlike a live delta it is neither a
@@ -1125,6 +1497,7 @@ pub fn legacy_child_refs(text: &str) -> Vec<ChildRef> {
 }
 
 /// Serialize one segment back to the persisted `liveTimeline` shape.
+#[cfg(test)]
 pub fn segment_to_json(segment: &StreamSegment) -> Value {
     match segment {
         StreamSegment::Reasoning { text, agent, ms } => {

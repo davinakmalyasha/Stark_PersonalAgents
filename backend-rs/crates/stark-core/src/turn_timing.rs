@@ -3,7 +3,7 @@
 //! Codex records time-to-first-token (TTFT), time-to-first-message (TTFM), and
 //! the sampling / compaction / tool-blocking split for its analytics sink. Stark
 //! has no analytics pipeline, so the same profile is emitted once at the end of
-//! every run as a `delta` event with `kind: "turn_timing"`. It is not
+//! every run as a `turn_timing` event. It is not
 //! model-visible and does not change prompts, tool output, or the tool contract.
 //!
 //! Phase accounting matches Codex: one phase can be active at a time; time
@@ -41,8 +41,8 @@ pub(crate) struct TurnTimingReport {
 }
 
 impl TurnTimingReport {
-    /// Wire shape for `Delta::status`. All fields are additive: clients that do
-    /// not know `turn_timing` ignore the event.
+    /// Wire shape for the `turn_timing` event. All fields are additive:
+    /// clients that do not know `turn_timing` ignore the event.
     pub(crate) fn as_json(&self) -> Value {
         json!({
             "kind": "turn_timing",

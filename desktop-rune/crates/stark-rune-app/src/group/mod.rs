@@ -709,6 +709,50 @@ impl GroupState {
                 }
                 true
             }
+            "session.text.delta" => {
+                if let Some(text) = frame.data.get("delta").and_then(serde_json::Value::as_str) {
+                    if !text.is_empty() {
+                        entry.text.push_str(text);
+                        cap_live_text(&mut entry.text);
+                    }
+                }
+                true
+            }
+            "session.reasoning.delta" => {
+                if let Some(text) = frame.data.get("delta").and_then(serde_json::Value::as_str) {
+                    if !text.is_empty() {
+                        entry.reasoning.push_str(text);
+                        cap_live_text(&mut entry.reasoning);
+                    }
+                }
+                true
+            }
+            "session.text.ended" => {
+                if entry.text.is_empty() {
+                    if let Some(text) = frame.data.get("text").and_then(serde_json::Value::as_str) {
+                        entry.text.push_str(text);
+                    }
+                }
+                true
+            }
+            "session.reasoning.ended" => {
+                if entry.reasoning.is_empty() {
+                    if let Some(text) = frame.data.get("text").and_then(serde_json::Value::as_str) {
+                        entry.reasoning.push_str(text);
+                    }
+                }
+                true
+            }
+            "session.tool.input.started" => {
+                if let Some(tool) = frame.data.get("name").and_then(serde_json::Value::as_str) {
+                    entry.activity = format!("Using {tool}");
+                }
+                true
+            }
+            "session.tool.success" | "session.tool.failed" => {
+                entry.activity.clear();
+                true
+            }
             "done" | "error" | "closed" => {
                 entry.finished = true;
                 true
@@ -1176,6 +1220,46 @@ mod tests {
         let messages = &g.detail.as_ref().unwrap().messages;
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].body, "second");
+    }
+
+    #[test]
+    fn canonical_live_frames_accumulate_and_finish() {
+        let mut g = GroupState::default();
+        let frame = |event: &str, data: serde_json::Value| GroupLiveMsg {
+            chat_id: "chat-live".to_string(),
+            run_id: "run-live".to_string(),
+            label: "Developer".to_string(),
+            started_at: 1.0,
+            frame: crate::stream::SseFrame::new(event, data),
+        };
+        assert!(g.apply_live_frame(frame(
+            "session.reasoning.delta",
+            serde_json::json!({"delta": "Think."})
+        )));
+        assert!(g.apply_live_frame(frame(
+            "session.text.delta",
+            serde_json::json!({"delta": "Working"})
+        )));
+        assert!(g.apply_live_frame(frame(
+            "session.tool.input.started",
+            serde_json::json!({"name": "read"})
+        )));
+        assert!(g.apply_live_frame(frame(
+            "session.tool.success",
+            serde_json::json!({"id": "c1"})
+        )));
+        assert!(g.apply_live_frame(frame(
+            "session.text.delta",
+            serde_json::json!({"delta": " now."})
+        )));
+        let live = g.live.get("chat-live").expect("live draft");
+        assert_eq!(live.reasoning, "Think.");
+        assert_eq!(live.text, "Working now.");
+        assert!(live.activity.is_empty());
+        assert!(g.live_animating());
+        assert!(g.apply_live_frame(frame("done", serde_json::json!({}))));
+        assert!(!g.live_animating());
+        assert!(g.live["chat-live"].finished);
     }
 
     #[test]

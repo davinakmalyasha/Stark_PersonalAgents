@@ -14,6 +14,7 @@ futures-util.workspace = true
 httpdate.workspace = true
 reqwest.workspace = true
 regex.workspace = true
+sha2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 stark-contract = { path = "../stark-contract" }

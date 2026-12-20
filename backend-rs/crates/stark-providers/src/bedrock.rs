@@ -8,9 +8,10 @@
 //! event-stream decoding.
 //!
 //! DIVERGES FROM vendor/opencode:
-//! - SigV4 signing and the AWS default credential chain are not represented by
-//!   Stark's provider config yet; requests authenticate with a bearer token
-//!   from the configured provider key.
+//! - SigV4 signing reads static credentials/region/auth mode from resolved
+//!   model `native` settings and falls back to the environment/shared
+//!   credentials file. Web-identity, container, instance-metadata and SSO
+//!   credential providers are not implemented.
 //! - Stark's `ChatMessage` carries no cache hints or `toolChoice`, so
 //!   `cachePoint` markers and `toolConfig.toolChoice` are omitted. `topP`,
 //!   `topK` and `stopSequences` are not represented by `ProviderSession`.
@@ -22,11 +23,14 @@
 //! - Generated media output events are not represented by `ProviderEvent`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use base64::Engine as _;
+use chrono::{DateTime, Utc};
 use regex::Regex;
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::{
     ChatMessage, ProviderConfig, ProviderError, ProviderEvent, ProviderProtocol, ProviderSession,
@@ -74,13 +78,457 @@ fn encode_uri_component(value: &str) -> String {
 }
 
 pub(crate) fn endpoint(config: &ProviderConfig) -> String {
-    let base = config.base_url.trim_end_matches('/');
+    let options = parse_auth_options(None);
+    endpoint_with_region(config, &resolve_region(&options))
+}
+
+pub(crate) fn endpoint_for(config: &ProviderConfig, native: Option<&Value>) -> String {
+    let options = parse_auth_options(native);
+    endpoint_with_region(config, &resolve_region(&options))
+}
+
+fn endpoint_with_region(config: &ProviderConfig, region: &str) -> String {
+    let configured = config.base_url.trim().trim_end_matches('/');
+    let base = if configured.is_empty() {
+        format!("https://bedrock-runtime.{region}.amazonaws.com")
+    } else {
+        configured
+            .replace("${AWS_REGION}", region)
+            .replace("${AWS_DEFAULT_REGION}", region)
+            .replace("${region}", region)
+    };
     if base.ends_with("/converse-stream") {
-        return base.to_string();
+        return base;
     }
     format!(
         "{base}/model/{}/converse-stream",
         encode_uri_component(config.model.trim())
+    )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StaticCredentials {
+    pub region: Option<String>,
+    pub access_key_id: String,
+    pub secret_access_key: String,
+    pub session_token: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AuthMode {
+    Bearer,
+    SigV4,
+}
+
+#[derive(Clone, Debug, Default)]
+struct AuthOptions {
+    mode: Option<AuthMode>,
+    region: Option<String>,
+    profile: Option<String>,
+    credentials: Option<StaticCredentials>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum RequestAuth {
+    Bearer(String),
+    SigV4 {
+        credentials: StaticCredentials,
+        region: String,
+    },
+}
+
+fn parse_static_credentials(value: &Value) -> Option<StaticCredentials> {
+    let object = value.as_object()?;
+    let access_key_id = object.get("accessKeyId")?.as_str()?.to_string();
+    let secret_access_key = object.get("secretAccessKey")?.as_str()?.to_string();
+    let region = object
+        .get("region")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let session_token = object
+        .get("sessionToken")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    Some(StaticCredentials {
+        region,
+        access_key_id,
+        secret_access_key,
+        session_token,
+    })
+}
+
+fn parse_auth_options(native: Option<&Value>) -> AuthOptions {
+    let mut options = AuthOptions::default();
+    let Some(object) = native.and_then(Value::as_object) else {
+        return options;
+    };
+    options.mode = match object.get("auth").and_then(Value::as_str) {
+        Some("bearer") => Some(AuthMode::Bearer),
+        Some("sigv4") => Some(AuthMode::SigV4),
+        _ => None,
+    };
+    options.region = object
+        .get("region")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    options.profile = object
+        .get("profile")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    options.credentials = object.get("credentials").and_then(parse_static_credentials);
+    options
+}
+
+fn env_nonempty(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn resolve_region(options: &AuthOptions) -> String {
+    if let Some(region) = options
+        .region
+        .as_deref()
+        .filter(|region| !region.is_empty())
+    {
+        return region.to_string();
+    }
+    if let Some(credentials) = &options.credentials
+        && let Some(region) = credentials
+            .region
+            .as_deref()
+            .filter(|region| !region.is_empty())
+    {
+        return region.to_string();
+    }
+    env_nonempty("AWS_REGION")
+        .or_else(|| env_nonempty("AWS_DEFAULT_REGION"))
+        .unwrap_or_else(|| "us-east-1".to_string())
+}
+
+fn home_dir() -> Option<PathBuf> {
+    env_nonempty("HOME")
+        .or_else(|| env_nonempty("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+fn parse_ini_profiles(text: &str) -> HashMap<String, HashMap<String, String>> {
+    let mut profiles: HashMap<String, HashMap<String, String>> = HashMap::new();
+    let mut current: Option<String> = None;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some(section) = line
+            .strip_prefix('[')
+            .and_then(|line| line.strip_suffix(']'))
+        {
+            current = Some(section.trim().to_string());
+            continue;
+        }
+        let Some(section) = &current else {
+            continue;
+        };
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        profiles
+            .entry(section.clone())
+            .or_default()
+            .insert(key.trim().to_ascii_lowercase(), value.trim().to_string());
+    }
+    profiles
+}
+
+fn shared_credentials_from_file(path: &Path, profile: &str) -> Option<StaticCredentials> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let profiles = parse_ini_profiles(&text);
+    let values = profiles
+        .get(profile)
+        .or_else(|| profiles.get(&format!("profile {profile}")))?;
+    let access_key_id = values.get("aws_access_key_id")?.clone();
+    let secret_access_key = values.get("aws_secret_access_key")?.clone();
+    let session_token = values.get("aws_session_token").cloned();
+    Some(StaticCredentials {
+        region: values.get("region").cloned(),
+        access_key_id,
+        secret_access_key,
+        session_token,
+    })
+}
+
+fn default_chain_credentials(
+    options: &AuthOptions,
+    region: &str,
+) -> Result<StaticCredentials, ProviderError> {
+    if let (Some(access_key_id), Some(secret_access_key)) = (
+        env_nonempty("AWS_ACCESS_KEY_ID"),
+        env_nonempty("AWS_SECRET_ACCESS_KEY"),
+    ) {
+        return Ok(StaticCredentials {
+            region: Some(region.to_string()),
+            access_key_id,
+            secret_access_key,
+            session_token: env_nonempty("AWS_SESSION_TOKEN"),
+        });
+    }
+    let profile = options
+        .profile
+        .clone()
+        .or_else(|| env_nonempty("AWS_PROFILE"))
+        .unwrap_or_else(|| "default".to_string());
+    let path = env_nonempty("AWS_SHARED_CREDENTIALS_FILE")
+        .map(PathBuf::from)
+        .or_else(|| home_dir().map(|home| home.join(".aws").join("credentials")));
+    if let Some(path) = path
+        && let Some(mut credentials) = shared_credentials_from_file(&path, &profile)
+    {
+        credentials.region = Some(region.to_string());
+        return Ok(credentials);
+    }
+    Err(ProviderError::HttpStatus {
+        status: 401,
+        body: format!(
+            "AWS default credential chain failed: unable to resolve credentials for profile '{profile}'"
+        ),
+        retry_after: None,
+    })
+}
+
+pub(crate) fn resolve_request_auth(
+    config: &ProviderConfig,
+    native: Option<&Value>,
+) -> Result<RequestAuth, ProviderError> {
+    let options = parse_auth_options(native);
+    let configured_key =
+        (!config.api_key.trim().is_empty()).then(|| config.api_key.trim().to_string());
+    if options.mode == Some(AuthMode::SigV4) && configured_key.is_some() {
+        return Err(ProviderError::HttpStatus {
+            status: 400,
+            body: "Amazon Bedrock SigV4 auth does not accept apiKey".to_string(),
+            retry_after: None,
+        });
+    }
+    let token = if options.mode == Some(AuthMode::SigV4) {
+        None
+    } else {
+        configured_key
+            .clone()
+            .or_else(|| env_nonempty("AWS_BEARER_TOKEN_BEDROCK"))
+    };
+    if let Some(token) = token {
+        return Ok(RequestAuth::Bearer(token));
+    }
+    if options.mode == Some(AuthMode::Bearer) {
+        return Err(ProviderError::HttpStatus {
+            status: 400,
+            body: "Amazon Bedrock bearer auth requires apiKey".to_string(),
+            retry_after: None,
+        });
+    }
+    let region = resolve_region(&options);
+    let credentials = if let Some(mut credentials) = options.credentials.clone() {
+        credentials.region = Some(region.clone());
+        credentials
+    } else {
+        default_chain_credentials(&options, &region)?
+    };
+    Ok(RequestAuth::SigV4 {
+        credentials,
+        region,
+    })
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    let digest = Sha256::digest(data);
+    let mut output = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut output, "{byte:02x}");
+    }
+    output
+}
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    const BLOCK_SIZE: usize = 64;
+    let mut block = [0u8; BLOCK_SIZE];
+    if key.len() > BLOCK_SIZE {
+        let digest = Sha256::digest(key);
+        block[..digest.len()].copy_from_slice(&digest);
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner_pad = [0x36u8; BLOCK_SIZE];
+    let mut outer_pad = [0x5cu8; BLOCK_SIZE];
+    for index in 0..BLOCK_SIZE {
+        inner_pad[index] ^= block[index];
+        outer_pad[index] ^= block[index];
+    }
+    let mut inner = Sha256::new();
+    inner.update(inner_pad);
+    inner.update(data);
+    let inner = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(outer_pad);
+    outer.update(inner);
+    let digest = outer.finalize();
+    let mut output = [0u8; 32];
+    output.copy_from_slice(&digest);
+    output
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut output, "{byte:02x}");
+    }
+    output
+}
+
+fn aws_uri_encode_query_component(value: &str) -> String {
+    let mut output = String::new();
+    for byte in value.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                output.push(*byte as char);
+            }
+            other => output.push_str(&format!("%{other:02X}")),
+        }
+    }
+    output
+}
+
+fn split_url(url: &str) -> (String, String, String) {
+    let rest = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    let (authority, path_query) = match rest.split_once('/') {
+        Some((authority, path)) => (authority.to_string(), format!("/{path}")),
+        None => (rest.to_string(), "/".to_string()),
+    };
+    let (path, query) = match path_query.split_once('?') {
+        Some((path, query)) => (path.to_string(), query.to_string()),
+        None => (path_query, String::new()),
+    };
+    (authority, path, query)
+}
+
+fn canonical_query(query: &str) -> String {
+    if query.is_empty() {
+        return String::new();
+    }
+    let mut pairs: Vec<(String, String)> = query
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| {
+            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+            (
+                aws_uri_encode_query_component(name),
+                aws_uri_encode_query_component(value),
+            )
+        })
+        .collect();
+    pairs.sort();
+    pairs
+        .into_iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+pub(crate) fn sign_request_headers_at(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    payload: &[u8],
+    credentials: &StaticCredentials,
+    region: &str,
+    now: DateTime<Utc>,
+) -> Vec<(String, String)> {
+    let (authority, path, query) = split_url(url);
+    let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
+    let datestamp = now.format("%Y%m%d").to_string();
+    let payload_hash = sha256_hex(payload);
+    let mut canonical_headers: BTreeMap<String, String> = BTreeMap::new();
+    for (name, value) in headers {
+        canonical_headers.insert(name.to_ascii_lowercase(), value.trim().to_string());
+    }
+    canonical_headers.insert("host".to_string(), authority.clone());
+    canonical_headers.insert("x-amz-date".to_string(), amz_date.clone());
+    canonical_headers.insert("x-amz-content-sha256".to_string(), payload_hash.clone());
+    if let Some(token) = &credentials.session_token {
+        canonical_headers.insert("x-amz-security-token".to_string(), token.clone());
+    }
+    let mut canonical_header_text = String::new();
+    for (name, value) in &canonical_headers {
+        canonical_header_text.push_str(name);
+        canonical_header_text.push(':');
+        canonical_header_text.push_str(value);
+        canonical_header_text.push('\n');
+    }
+    let signed_headers = canonical_headers
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(";");
+    let canonical_request = format!(
+        "{method}
+{path}
+{}
+{canonical_header_text}
+{signed_headers}
+{payload_hash}",
+        canonical_query(&query)
+    );
+    let scope = format!("{datestamp}/{region}/bedrock/aws4_request");
+    let string_to_sign = format!(
+        "AWS4-HMAC-SHA256
+{amz_date}
+{scope}
+{}",
+        sha256_hex(canonical_request.as_bytes())
+    );
+    let date_key = hmac_sha256(
+        format!("AWS4{}", credentials.secret_access_key).as_bytes(),
+        datestamp.as_bytes(),
+    );
+    let region_key = hmac_sha256(&date_key, region.as_bytes());
+    let service_key = hmac_sha256(&region_key, b"bedrock");
+    let signing_key = hmac_sha256(&service_key, b"aws4_request");
+    let signature = hex_bytes(&hmac_sha256(&signing_key, string_to_sign.as_bytes()));
+    let authorization = format!(
+        "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={signature}",
+        credentials.access_key_id
+    );
+    let mut output = vec![
+        ("host".to_string(), authority),
+        ("x-amz-date".to_string(), amz_date),
+        ("x-amz-content-sha256".to_string(), payload_hash),
+        ("authorization".to_string(), authorization),
+    ];
+    if let Some(token) = &credentials.session_token {
+        output.push(("x-amz-security-token".to_string(), token.clone()));
+    }
+    output
+}
+
+pub(crate) fn sign_request_headers(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    payload: &[u8],
+    credentials: &StaticCredentials,
+    region: &str,
+) -> Vec<(String, String)> {
+    sign_request_headers_at(
+        method,
+        url,
+        headers,
+        payload,
+        credentials,
+        region,
+        Utc::now(),
     )
 }
 
@@ -260,13 +708,17 @@ fn parse_native_options(native: Option<&Value>) -> Result<ParsedOptions, Provide
     let object = native
         .as_object()
         .ok_or_else(|| invalid_request("Bedrock Converse provider options must be an object"))?;
-    const KNOWN: [&str; 6] = [
+    const KNOWN: [&str; 10] = [
         "thinking",
         "effort",
         "serviceTier",
         "outputFormat",
         "guardrail",
         "requestMetadata",
+        "auth",
+        "region",
+        "profile",
+        "credentials",
     ];
     for (key, value) in object {
         if !KNOWN.contains(&key.as_str()) {
@@ -3380,6 +3832,444 @@ mod tests {
                 "thinking": {"type": "adaptive"},
                 "output_config": {"effort": "high"}
             })
+        );
+    }
+
+    static AWS_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct AwsEnvGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        saved: Vec<(&'static str, Option<String>)>,
+    }
+
+    impl Drop for AwsEnvGuard {
+        fn drop(&mut self) {
+            for (name, value) in &self.saved {
+                match value {
+                    Some(value) => unsafe { std::env::set_var(name, value) },
+                    None => unsafe { std::env::remove_var(name) },
+                }
+            }
+        }
+    }
+
+    fn aws_env(vars: &[(&'static str, Option<&str>)]) -> AwsEnvGuard {
+        let lock = AWS_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let names = [
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "AWS_BEARER_TOKEN_BEDROCK",
+            "AWS_PROFILE",
+            "AWS_REGION",
+            "AWS_DEFAULT_REGION",
+            "AWS_SHARED_CREDENTIALS_FILE",
+            "AWS_CONFIG_FILE",
+        ];
+        let mut saved = Vec::new();
+        for name in names {
+            saved.push((name, std::env::var(name).ok()));
+            unsafe { std::env::remove_var(name) };
+        }
+        for (name, value) in vars {
+            if let Some(value) = value {
+                unsafe { std::env::set_var(name, value) };
+            }
+        }
+        AwsEnvGuard { _lock: lock, saved }
+    }
+
+    #[test]
+    fn sigv4_signs_static_credentials_with_region_override() {
+        let config = ProviderConfig {
+            mode: "amazon-bedrock".to_string(),
+            base_url: "https://bedrock-runtime.test".to_string(),
+            api_key: String::new(),
+            model: "us.anthropic.claude-sonnet-4-6".to_string(),
+        };
+        let native = json!({
+            "auth": "sigv4",
+            "region": "eu-west-1",
+            "credentials": {
+                "region": "us-east-1",
+                "accessKeyId": "AKIAIOSFODNN7EXAMPLE",
+                "secretAccessKey": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+            }
+        });
+        let auth = resolve_request_auth(&config, Some(&native)).unwrap();
+        let RequestAuth::SigV4 {
+            credentials,
+            region,
+        } = auth
+        else {
+            panic!("expected sigv4 auth");
+        };
+        assert_eq!(region, "eu-west-1");
+        assert_eq!(credentials.access_key_id, "AKIAIOSFODNN7EXAMPLE");
+        assert_eq!(credentials.session_token, None);
+        let when = DateTime::parse_from_rfc3339("2026-01-02T03:04:05Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let url =
+            "https://bedrock-runtime.test/model/us.anthropic.claude-sonnet-4-6/converse-stream";
+        let signed = sign_request_headers_at(
+            "POST",
+            url,
+            &[("content-type".to_string(), "application/json".to_string())],
+            br#"{"a":1}"#,
+            &credentials,
+            &region,
+            when,
+        );
+        let header = |name: &str| {
+            signed
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str())
+        };
+        assert_eq!(
+            header("authorization"),
+            Some(
+                "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20260102/eu-west-1/bedrock/aws4_request, SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date, Signature=be2a86db76d7823772554fa249d0bcfc1737bd3a46575cf9c01382b59048c2a1"
+            )
+        );
+        assert_eq!(header("x-amz-date"), Some("20260102T030405Z"));
+        assert_eq!(
+            header("x-amz-content-sha256"),
+            Some("015abd7f5cc57a2dd94b7590f04ad8084273905ee33ec5cebeae62276a97f862")
+        );
+        assert_eq!(header("host"), Some("bedrock-runtime.test"));
+        assert_eq!(header("x-amz-security-token"), None);
+
+        let token_native = json!({
+            "auth": "sigv4",
+            "credentials": {
+                "accessKeyId": "AKID",
+                "secretAccessKey": "SECRET",
+                "sessionToken": "session-token"
+            }
+        });
+        let RequestAuth::SigV4 {
+            credentials,
+            region,
+        } = resolve_request_auth(&config, Some(&token_native)).unwrap()
+        else {
+            panic!("expected sigv4");
+        };
+        assert_eq!(region, "us-east-1");
+        let signed = sign_request_headers_at(
+            "POST",
+            url,
+            &[("content-type".to_string(), "application/json".to_string())],
+            b"{}",
+            &credentials,
+            &region,
+            when,
+        );
+        assert!(
+            signed.iter().any(|(name, value)| {
+                name == "x-amz-security-token" && value == "session-token"
+            })
+        );
+        assert!(signed.iter().any(|(name, value)| {
+            name == "authorization"
+                && value.contains("SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-amz-security-token")
+        }));
+    }
+
+    #[test]
+    fn auth_precedence_modes_and_default_chain() {
+        let config = |api_key: &str| ProviderConfig {
+            mode: "amazon-bedrock".to_string(),
+            base_url: "https://bedrock-runtime.test".to_string(),
+            api_key: api_key.to_string(),
+            model: "m".to_string(),
+        };
+        {
+            let _env = aws_env(&[]);
+            let auth = resolve_request_auth(&config("k"), None).unwrap();
+            assert!(matches!(auth, RequestAuth::Bearer(token) if token == "k"));
+            let error =
+                resolve_request_auth(&config("k"), Some(&json!({"auth": "sigv4"}))).unwrap_err();
+            assert!(
+                error.to_string().contains("does not accept apiKey"),
+                "{error}"
+            );
+            let error =
+                resolve_request_auth(&config(""), Some(&json!({"auth": "bearer"}))).unwrap_err();
+            assert!(
+                error.to_string().contains("bearer auth requires apiKey"),
+                "{error}"
+            );
+            let error = resolve_request_auth(
+                &config(""),
+                Some(&json!({"profile": "opencode-test-missing-profile"})),
+            )
+            .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("AWS default credential chain failed"),
+                "{error}"
+            );
+        }
+        {
+            let _env = aws_env(&[
+                ("AWS_ACCESS_KEY_ID", Some("AKIACHAINEXAMPLE")),
+                ("AWS_SECRET_ACCESS_KEY", Some("chain-secret")),
+                ("AWS_SESSION_TOKEN", Some("chain-session-token")),
+                ("AWS_REGION", Some("us-west-2")),
+            ]);
+            let RequestAuth::SigV4 {
+                credentials,
+                region,
+            } = resolve_request_auth(&config(""), None).unwrap()
+            else {
+                panic!("expected sigv4 chain");
+            };
+            assert_eq!(region, "us-west-2");
+            assert_eq!(credentials.access_key_id, "AKIACHAINEXAMPLE");
+            assert_eq!(
+                credentials.session_token.as_deref(),
+                Some("chain-session-token")
+            );
+            unsafe { std::env::set_var("AWS_ACCESS_KEY_ID", "AKIAROTATEDEXAMPLE") };
+            let RequestAuth::SigV4 { credentials, .. } =
+                resolve_request_auth(&config(""), None).unwrap()
+            else {
+                panic!("expected rotated sigv4 chain");
+            };
+            assert_eq!(credentials.access_key_id, "AKIAROTATEDEXAMPLE");
+        }
+        {
+            let _env = aws_env(&[
+                ("AWS_BEARER_TOKEN_BEDROCK", Some("env-bearer-token")),
+                ("AWS_ACCESS_KEY_ID", Some("AKIACHAINEXAMPLE")),
+                ("AWS_SECRET_ACCESS_KEY", Some("chain-secret")),
+            ]);
+            let auth = resolve_request_auth(&config(""), None).unwrap();
+            assert!(matches!(auth, RequestAuth::Bearer(token) if token == "env-bearer-token"));
+        }
+        {
+            let _env = aws_env(&[
+                ("AWS_BEARER_TOKEN_BEDROCK", Some("env-bearer-token")),
+                ("AWS_REGION", Some("ap-southeast-2")),
+                ("AWS_ACCESS_KEY_ID", Some("AKIACHAINEXAMPLE")),
+                ("AWS_SECRET_ACCESS_KEY", Some("chain-secret")),
+            ]);
+            let RequestAuth::SigV4 {
+                credentials,
+                region,
+            } = resolve_request_auth(&config(""), Some(&json!({"auth": "sigv4"}))).unwrap()
+            else {
+                panic!("expected sigv4");
+            };
+            assert_eq!(region, "ap-southeast-2");
+            assert_eq!(credentials.access_key_id, "AKIACHAINEXAMPLE");
+        }
+    }
+
+    #[test]
+    fn sigv4_reads_shared_credentials_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "stark-bedrock-auth-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("credentials");
+        std::fs::write(
+            &path,
+            "[default]\naws_access_key_id = DEFAULTKEY\naws_secret_access_key = default-secret\n\n[work]\naws_access_key_id = WORKKEY\naws_secret_access_key = work-secret\naws_session_token = work-token\n",
+        )
+        .unwrap();
+        let credentials = shared_credentials_from_file(&path, "work").unwrap();
+        assert_eq!(credentials.access_key_id, "WORKKEY");
+        assert_eq!(credentials.secret_access_key, "work-secret");
+        assert_eq!(credentials.session_token.as_deref(), Some("work-token"));
+        assert!(shared_credentials_from_file(&path, "missing").is_none());
+
+        let config = ProviderConfig {
+            mode: "amazon-bedrock".to_string(),
+            base_url: "https://bedrock-runtime.test".to_string(),
+            api_key: String::new(),
+            model: "m".to_string(),
+        };
+        let _env = aws_env(&[
+            ("AWS_SHARED_CREDENTIALS_FILE", Some(path.to_str().unwrap())),
+            ("AWS_PROFILE", Some("work")),
+            ("AWS_REGION", Some("eu-west-2")),
+        ]);
+        let RequestAuth::SigV4 {
+            credentials,
+            region,
+        } = resolve_request_auth(&config, None).unwrap()
+        else {
+            panic!("expected shared credentials sigv4");
+        };
+        assert_eq!(region, "eu-west-2");
+        assert_eq!(credentials.access_key_id, "WORKKEY");
+        drop(_env);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn endpoint_resolves_region_env_and_placeholders() {
+        let config = |base_url: &str| ProviderConfig {
+            mode: "amazon-bedrock".to_string(),
+            base_url: base_url.to_string(),
+            api_key: "k".to_string(),
+            model: "us.anthropic.claude-sonnet-4-6".to_string(),
+        };
+        let _env = aws_env(&[
+            ("AWS_REGION", Some("eu-central-1")),
+            ("AWS_DEFAULT_REGION", Some("us-gov-west-1")),
+        ]);
+        assert_eq!(
+            endpoint_for(&config(""), None),
+            "https://bedrock-runtime.eu-central-1.amazonaws.com/model/us.anthropic.claude-sonnet-4-6/converse-stream"
+        );
+        let placeholder = config("https://bedrock-runtime.${AWS_REGION}.amazonaws.com");
+        assert_eq!(
+            endpoint_for(&placeholder, None),
+            "https://bedrock-runtime.eu-central-1.amazonaws.com/model/us.anthropic.claude-sonnet-4-6/converse-stream"
+        );
+        let native = json!({"region": "ap-southeast-2"});
+        assert_eq!(
+            endpoint_for(&placeholder, Some(&native)),
+            "https://bedrock-runtime.ap-southeast-2.amazonaws.com/model/us.anthropic.claude-sonnet-4-6/converse-stream"
+        );
+        unsafe { std::env::remove_var("AWS_REGION") };
+        assert_eq!(
+            endpoint_for(&config(""), None),
+            "https://bedrock-runtime.us-gov-west-1.amazonaws.com/model/us.anthropic.claude-sonnet-4-6/converse-stream"
+        );
+    }
+
+    #[tokio::test]
+    async fn sigv4_http_request_signs_and_sends_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        type CapturedAuth = (Vec<(String, String)>, Value);
+        let captured: Arc<Mutex<CapturedAuth>> = Arc::new(Mutex::new((Vec::new(), Value::Null)));
+        let seen = captured.clone();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let separator = [13u8, 10u8, 13, 10];
+            loop {
+                let read = socket.read(&mut chunk).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                buffer.extend_from_slice(&chunk[..read]);
+                let Some(position) = buffer
+                    .windows(separator.len())
+                    .position(|window| window == separator)
+                else {
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&buffer[..position]).to_string();
+                let mut lines = head.lines();
+                let _request_line = lines.next().unwrap_or_default();
+                let headers: Vec<(String, String)> = lines
+                    .filter_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        Some((name.trim().to_ascii_lowercase(), value.trim().to_string()))
+                    })
+                    .collect();
+                let length = headers
+                    .iter()
+                    .find(|(name, _)| name == "content-length")
+                    .and_then(|(_, value)| value.parse::<usize>().ok())
+                    .unwrap_or(0);
+                if buffer.len() < position + separator.len() + length {
+                    continue;
+                }
+                let body = &buffer[position + separator.len()..position + separator.len() + length];
+                *seen.lock().unwrap() =
+                    (headers, serde_json::from_slice(body).unwrap_or(Value::Null));
+                break;
+            }
+            let frames = concat_frames([
+                event_frame("messageStart", &json!({"role": "assistant"})),
+                event_frame(
+                    "contentBlockDelta",
+                    &json!({"contentBlockIndex": 0, "delta": {"text": "Hi"}}),
+                ),
+                event_frame("contentBlockStop", &json!({"contentBlockIndex": 0})),
+                event_frame("messageStop", &json!({"stopReason": "end_turn"})),
+            ]);
+            let mut response = Vec::new();
+            response.extend_from_slice(b"HTTP/1.1 200 OK\r\n");
+            response.extend_from_slice(b"Content-Type: application/vnd.amazon.eventstream\r\n");
+            response
+                .extend_from_slice(format!("Content-Length: {}\r\n\r\n", frames.len()).as_bytes());
+            response.extend_from_slice(&frames);
+            let _ = socket.write_all(&response).await;
+        });
+
+        let provider = Provider::new(ProviderConfig {
+            mode: "amazon-bedrock".to_string(),
+            base_url: format!("http://{address}"),
+            api_key: String::new(),
+            model: "us.anthropic.claude-sonnet-4-6".to_string(),
+        })
+        .unwrap()
+        .with_protocol(ProviderProtocol::BedrockConverse);
+        let native = json!({
+            "auth": "sigv4",
+            "region": "eu-west-1",
+            "credentials": {
+                "region": "us-east-1",
+                "accessKeyId": "AKIAIOSFODNN7EXAMPLE",
+                "secretAccessKey": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+            }
+        });
+        let mut stream = provider
+            .stream_chat_for_session(
+                &[ChatMessage::user("hello")],
+                &[],
+                0.0,
+                ProviderSession {
+                    session_id: "session",
+                    affinity: "affinity",
+                    reasoning_effort: None,
+                    max_tokens: None,
+                    text_verbosity: None,
+                    native: Some(&native),
+                },
+            )
+            .await
+            .unwrap();
+        while let Some(event) = stream.next().await {
+            event.unwrap();
+        }
+        let (headers, body) = captured.lock().unwrap().clone();
+        let header = |name: &str| {
+            headers
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str())
+        };
+        let authorization = header("authorization").expect("authorization");
+        assert!(
+            authorization.starts_with("AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/"),
+            "{authorization}"
+        );
+        assert!(
+            authorization.contains("/eu-west-1/bedrock/aws4_request"),
+            "{authorization}"
+        );
+        assert!(header("x-amz-date").is_some());
+        assert!(header("x-amz-content-sha256").is_some());
+        assert_eq!(header("x-amz-security-token"), None);
+        assert_eq!(body["modelId"], json!("us.anthropic.claude-sonnet-4-6"));
+        assert!(
+            body.get("additionalModelRequestFields").is_none(),
+            "auth settings must not leak into model fields: {body}"
         );
     }
 }

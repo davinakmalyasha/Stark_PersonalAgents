@@ -285,13 +285,20 @@ function-call parts scoped to the producing provider/model/route, and applies
 upstream's `skip_thought_signature_validator` sentinel to unsigned Gemini 3
 function calls while leaving unsigned siblings after a signed parallel call
 unmarked. `amazon-bedrock` (or `bedrock`) speaks Bedrock Converse at
-`/model/{modelId}/converse-stream` with bearer-token auth, binary AWS
+`/model/{modelId}/converse-stream` with bearer-token or SigV4 auth, binary AWS
 event-stream framing (length/CRC validation and split frames), system/message
 lowering, media/documents, tool replay normalization, adaptive and budgeted
 Claude thinking with block-binding beta fields, and reasoning
-signature/redacted replay; SigV4/default credential-chain auth, cachePoint
-markers and toolChoice remain unrepresented. Unknown kinds are reported as
-config issues and fall back to OpenAI Chat.
+signature/redacted replay. Bedrock auth mode, region and static credentials
+resolve from model native settings (`auth`, `region`, `profile`,
+`credentials`) with bearer/credential-chain fallback from
+`AWS_BEARER_TOKEN_BEDROCK`, `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/
+`AWS_SESSION_TOKEN`, `AWS_REGION`/`AWS_DEFAULT_REGION`, and the shared
+credentials file; base URL `${AWS_REGION}` placeholders and the default
+regional endpoint resolve from the same region. CachePoint markers,
+toolChoice, S3 media, and web-identity/SSO/container/IMDS credential providers
+remain unrepresented. Unknown kinds are reported as config issues and fall
+back to OpenAI Chat.
 
 The desktop provider panel manages those saved keys through local-only
 `/api/provider/keys*` routes and reads OpenCode Go allowance from the official

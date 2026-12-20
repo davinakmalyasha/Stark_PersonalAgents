@@ -306,10 +306,7 @@ impl ProviderProtocol {
     }
 
     pub fn uses_bearer(self) -> bool {
-        matches!(
-            self,
-            Self::OpenAiChat | Self::OpenAiResponses | Self::BedrockConverse
-        )
+        matches!(self, Self::OpenAiChat | Self::OpenAiResponses)
     }
 
     /// Request endpoint for this protocol and provider config.
@@ -2750,7 +2747,7 @@ impl Provider {
         temperature: f64,
         session: Option<ProviderSession<'_>>,
     ) -> Result<EventStream, ProviderError> {
-        if !config.has_key() {
+        if !config.has_key() && protocol != ProviderProtocol::BedrockConverse {
             return Err(ProviderError::MissingApiKey);
         }
 
@@ -2872,7 +2869,11 @@ impl Provider {
         };
 
         let headers = protocol.headers(config, &body, session);
-        let endpoint = protocol.endpoint(config);
+        let endpoint = if protocol == ProviderProtocol::BedrockConverse {
+            bedrock::endpoint_for(config, session.and_then(|session| session.native))
+        } else {
+            protocol.endpoint(config)
+        };
         let response = send_provider_request(
             &self.client,
             protocol,
@@ -2881,6 +2882,7 @@ impl Provider {
             &headers,
             &mut body,
             &mut max_output,
+            session.and_then(|session| session.native),
         )
         .await?;
         let gemini_base_body = (protocol == ProviderProtocol::Gemini).then(|| body.clone());
@@ -2989,6 +2991,7 @@ impl Provider {
                             &request_headers,
                             &mut next_body,
                             &mut next_max_output,
+                            None,
                         )
                         .await?;
                         events = next_response.bytes_stream().eventsource();
@@ -3107,6 +3110,7 @@ impl Provider {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_provider_request(
     client: &reqwest::Client,
     protocol: ProviderProtocol,
@@ -3115,6 +3119,7 @@ async fn send_provider_request(
     headers: &[(&'static str, String)],
     body: &mut Value,
     max_output: &mut Option<u64>,
+    native: Option<&Value>,
 ) -> Result<reqwest::Response, ProviderError> {
     let max_attempts = request_max_retries();
     let mut attempt = 0u64;
@@ -3127,7 +3132,39 @@ async fn send_provider_request(
         for (name, value) in headers {
             request = request.header(*name, value);
         }
-        let response = match request.json(&*body).send().await {
+        let send_result = if protocol == ProviderProtocol::BedrockConverse {
+            let payload = serde_json::to_vec(&*body)?;
+            let auth = bedrock::resolve_request_auth(config, native)?;
+            let mut request = request;
+            match auth {
+                bedrock::RequestAuth::Bearer(token) => {
+                    request = request.bearer_auth(token);
+                }
+                bedrock::RequestAuth::SigV4 {
+                    credentials,
+                    region,
+                } => {
+                    let header_values: Vec<(String, String)> = headers
+                        .iter()
+                        .map(|(name, value)| ((*name).to_string(), value.clone()))
+                        .collect();
+                    for (name, value) in bedrock::sign_request_headers(
+                        "POST",
+                        endpoint,
+                        &header_values,
+                        &payload,
+                        &credentials,
+                        &region,
+                    ) {
+                        request = request.header(name, value);
+                    }
+                }
+            }
+            request.body(payload).send().await
+        } else {
+            request.json(&*body).send().await
+        };
+        let response = match send_result {
             Ok(response) => response,
             Err(error) => {
                 let failure = if error.is_timeout() {

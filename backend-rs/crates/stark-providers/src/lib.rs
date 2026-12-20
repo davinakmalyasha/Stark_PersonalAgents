@@ -434,6 +434,10 @@ pub struct ToolCall {
     /// a freeform call. Never sent on the function-tool wire.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_header: Option<String>,
+    /// Provider-native replay state for this call (e.g. Gemini
+    /// `thoughtSignature`). Never serialized on provider tool-call wire shapes.
+    #[serde(skip)]
+    pub native: Option<NativeContent>,
 }
 
 impl ToolCall {
@@ -450,11 +454,17 @@ impl ToolCall {
                 arguments: arguments.into(),
             },
             custom_header: None,
+            native: None,
         }
     }
 
     pub fn with_custom_header(mut self, header: Option<&str>) -> Self {
         self.custom_header = header.map(str::to_string);
+        self
+    }
+
+    pub fn with_native(mut self, native: Option<NativeContent>) -> Self {
+        self.native = native;
         self
     }
 }
@@ -522,6 +532,21 @@ pub struct ReasoningPart {
     pub metadata_key: Option<String>,
 }
 
+fn native_scope_matches(
+    provider: &Option<String>,
+    model: &Option<String>,
+    metadata_key: &Option<String>,
+    config: &ProviderConfig,
+    current_key: &str,
+) -> bool {
+    if let (Some(provider), Some(model)) = (provider, model)
+        && (provider != &config.mode || model != &config.model)
+    {
+        return false;
+    }
+    metadata_key.as_deref().is_none_or(|key| key == current_key)
+}
+
 impl ReasoningPart {
     pub fn new(text: impl Into<String>) -> Self {
         Self {
@@ -552,14 +577,75 @@ impl ReasoningPart {
     }
 
     pub fn can_replay(&self, config: &ProviderConfig, metadata_key: &str) -> bool {
-        if let (Some(provider), Some(model)) = (&self.provider, &self.model)
-            && (provider != &config.mode || model != &config.model)
-        {
-            return false;
+        native_scope_matches(
+            &self.provider,
+            &self.model,
+            &self.metadata_key,
+            config,
+            metadata_key,
+        )
+    }
+
+    pub fn thought_signature(&self, config: &ProviderConfig, metadata_key: &str) -> Option<&str> {
+        if !self.can_replay(config, metadata_key) {
+            return None;
         }
-        self.metadata_key
-            .as_deref()
-            .is_none_or(|key| key == metadata_key)
+        self.native
+            .as_ref()?
+            .get("thoughtSignature")
+            .and_then(Value::as_str)
+    }
+}
+
+/// Provider-native replay state attached to a non-reasoning assistant part
+/// (the flattened text content or one tool call), scoped to the route that
+/// produced it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct NativeContent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_key: Option<String>,
+}
+
+impl NativeContent {
+    pub fn new(
+        native: Value,
+        provider: impl Into<String>,
+        model: impl Into<String>,
+        metadata_key: impl Into<String>,
+    ) -> Self {
+        Self {
+            native: Some(native),
+            provider: Some(provider.into()),
+            model: Some(model.into()),
+            metadata_key: Some(metadata_key.into()),
+        }
+    }
+
+    pub fn can_replay(&self, config: &ProviderConfig, metadata_key: &str) -> bool {
+        self.native.is_some()
+            && native_scope_matches(
+                &self.provider,
+                &self.model,
+                &self.metadata_key,
+                config,
+                metadata_key,
+            )
+    }
+
+    pub fn thought_signature(&self, config: &ProviderConfig, metadata_key: &str) -> Option<&str> {
+        if !self.can_replay(config, metadata_key) {
+            return None;
+        }
+        self.native
+            .as_ref()?
+            .get("thoughtSignature")
+            .and_then(Value::as_str)
     }
 }
 
@@ -582,6 +668,10 @@ pub struct ChatMessage {
     pub images: Vec<ImagePart>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reasoning: Vec<ReasoningPart>,
+    /// Provider-native replay state for the message's flattened text content
+    /// (e.g. Gemini visible-text `thoughtSignature`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_native: Option<NativeContent>,
 }
 
 impl Serialize for ChatMessage {
@@ -671,6 +761,7 @@ impl ChatMessage {
             name: None,
             images: Vec::new(),
             reasoning: Vec::new(),
+            text_native: None,
         }
     }
 
@@ -683,6 +774,7 @@ impl ChatMessage {
             name: None,
             images: Vec::new(),
             reasoning: Vec::new(),
+            text_native: None,
         }
     }
 
@@ -695,6 +787,7 @@ impl ChatMessage {
             name: None,
             images: Vec::new(),
             reasoning: Vec::new(),
+            text_native: None,
         }
     }
 
@@ -707,11 +800,17 @@ impl ChatMessage {
             name: None,
             images,
             reasoning: Vec::new(),
+            text_native: None,
         }
     }
 
     pub fn with_reasoning(mut self, reasoning: Vec<ReasoningPart>) -> Self {
         self.reasoning = reasoning;
+        self
+    }
+
+    pub fn with_text_native(mut self, native: Option<NativeContent>) -> Self {
+        self.text_native = native;
         self
     }
 }
@@ -788,6 +887,22 @@ pub fn pricing_for(model: &str) -> ModelPricing {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProviderEvent {
     Text(String),
+    /// Opens a text part with optional flat provider-native metadata
+    /// (upstream `text-start`).
+    TextStart {
+        native: Option<Value>,
+    },
+    /// Merges native metadata into the active text part (upstream
+    /// `text-delta` native; canonical `session.text.ended` carries it).
+    TextMeta {
+        native: Value,
+    },
+    /// Closes the current text part. `native` merges over the state captured
+    /// while open; `text` is the authoritative complete text when present.
+    TextEnd {
+        native: Option<Value>,
+        text: Option<String>,
+    },
     Reasoning(String),
     /// Opens a reasoning part with optional flat provider-native metadata
     /// (upstream `reasoning-start`, e.g. Anthropic signature/redactedData or
@@ -807,6 +922,12 @@ pub enum ProviderEvent {
         id: Option<String>,
         name: Option<String>,
         arguments: Option<String>,
+    },
+    /// Attaches flat native metadata to the accumulated tool call at `index`
+    /// (upstream `tool-call` native; canonical `session.tool.called` carries it).
+    ToolCallMeta {
+        index: usize,
+        native: Value,
     },
     /// A raw OpenAI custom-tool chunk, flattened into JSON arguments by the
     /// provider's freeform stream adapter.

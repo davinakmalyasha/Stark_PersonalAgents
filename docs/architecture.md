@@ -265,9 +265,14 @@ and are replayed only for the producing provider/model/route (upstream
 `gemini` (or `google`) speaks Google's `:streamGenerateContent?alt=sse` API with
 `x-goog-api-key`, `systemInstruction`, inline media, function declarations and
 responses, Gemini effort `thinkingConfig`, and cumulative `usageMetadata`;
-its stream parser maps thought/text/function-call parts and finish reasons into
-the same provider events. Unknown kinds are reported as config issues and fall
-back to OpenAI Chat.
+its stream parser maps thought/text/function-call parts (including per-part
+`thoughtSignature` metadata) and finish reasons into the same provider events.
+Gemini replay restores `thoughtSignature` on reasoning, visible-text and
+function-call parts scoped to the producing provider/model/route, and applies
+upstream's `skip_thought_signature_validator` sentinel to unsigned Gemini 3
+function calls while leaving unsigned siblings after a signed parallel call
+unmarked. Unknown kinds are reported as config issues and fall back to OpenAI
+Chat.
 
 The desktop provider panel manages those saved keys through local-only
 `/api/provider/keys*` routes and reads OpenCode Go allowance from the official

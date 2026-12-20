@@ -5195,11 +5195,15 @@ fn canonical_step_for_message(
                     1,
                     json!({"assistantMessageID": message_id, "ordinal": ordinal}),
                 ));
-                events.push((
-                    "session.text.ended".into(),
-                    1,
-                    json!({"assistantMessageID": message_id, "ordinal": ordinal, "text": part["text"].as_str().unwrap_or_default()}),
-                ));
+                let mut ended = json!({
+                    "assistantMessageID": message_id,
+                    "ordinal": ordinal,
+                    "text": part["text"].as_str().unwrap_or_default(),
+                });
+                if let Some(native) = part.get("native") {
+                    ended["native"] = native.clone();
+                }
+                events.push(("session.text.ended".into(), 1, ended));
             }
             Some("reasoning") => {
                 let mut started = json!({"assistantMessageID": message_id, "ordinal": ordinal});
@@ -5250,11 +5254,16 @@ fn canonical_step_for_message(
         } else {
             json!({"value": input})
         };
-        events.push((
-            "session.tool.called".into(),
-            1,
-            json!({"assistantMessageID": message_id, "id": call_id, "input": input_value, "executed": false}),
-        ));
+        let mut called = json!({
+            "assistantMessageID": message_id,
+            "id": call_id,
+            "input": input_value,
+            "executed": false,
+        });
+        if let Some(native) = part.get("native") {
+            called["native"] = native.clone();
+        }
+        events.push(("session.tool.called".into(), 1, called));
         match state["status"].as_str() {
             Some("completed") => events.push((
                 "session.tool.success".into(),
@@ -8910,6 +8919,7 @@ fn map_rollout_messages_from_lines(
                         content,
                         provider,
                         model,
+                        native,
                         ..
                     },
                 metadata,
@@ -8946,10 +8956,14 @@ fn map_rollout_messages_from_lines(
                         }
                         message["cost"] = json!(0f64);
                         let text = rollout_content_text(content);
-                        message["content"] = if text.is_empty() {
+                        message["content"] = if text.is_empty() && native.is_none() {
                             json!([])
                         } else {
-                            json!([{"type": "text", "text": text}])
+                            let mut part = json!({"type": "text", "text": text});
+                            if let Some(native) = native {
+                                part["native"] = json!(native.native);
+                            }
+                            json!([part])
                         };
                         messages.push(message);
                         last_assistant = Some(messages.len() - 1);
@@ -9036,6 +9050,7 @@ fn map_rollout_messages_from_lines(
                         call_id,
                         name,
                         arguments,
+                        native,
                         ..
                     },
                 ..
@@ -9050,13 +9065,16 @@ fn map_rollout_messages_from_lines(
                     }
                     None => json!({"status": "running", "input": input}),
                 };
-                let part = json!({
+                let mut part = json!({
                     "type": "tool",
                     "id": call_id,
                     "name": name,
                     "state": state,
                     "time": {"created": created},
                 });
+                if let Some(native) = native {
+                    part["native"] = json!(native.native);
+                }
                 match last_assistant {
                     Some(idx) => {
                         if let Some(content) = messages[idx]["content"].as_array_mut() {
@@ -10989,6 +11007,8 @@ async fn session_import_handler(
                 provider,
                 model: model_id,
                 stop_reason: None,
+
+                native: None,
             },
             metadata: source
                 .get("metadata")
@@ -11077,6 +11097,14 @@ async fn session_import_handler(
                                         arguments: serde_json::to_string(&input)
                                             .unwrap_or_default(),
                                         custom_header: None,
+                                        native: part.get("native").map(|native| {
+                                            stark_store::rollout::ProviderNativePayload {
+                                                native: native.clone(),
+                                                provider: None,
+                                                model: None,
+                                                metadata_key: None,
+                                            }
+                                        }),
                                     },
                                     metadata: None,
                                 })
@@ -22708,6 +22736,8 @@ mod tests {
                     provider: None,
                     model: None,
                     stop_reason: None,
+
+                    native: None,
                 },
                 metadata: None,
             })
@@ -22722,6 +22752,8 @@ mod tests {
                     provider: Some("mock-provider".to_string()),
                     model: Some("mock-model".to_string()),
                     stop_reason: None,
+
+                    native: None,
                 },
                 metadata: None,
             })
@@ -23099,6 +23131,8 @@ mod tests {
                     provider: None,
                     model: None,
                     stop_reason: None,
+
+                    native: None,
                 },
                 metadata: None,
             })
@@ -24613,6 +24647,8 @@ mod tests {
                     provider: Some("mock".to_string()),
                     model: Some("m1".to_string()),
                     stop_reason: None,
+
+                    native: None,
                 },
                 metadata: None,
             })
@@ -25193,6 +25229,8 @@ mod tests {
                     provider: None,
                     model: None,
                     stop_reason: None,
+
+                    native: None,
                 },
                 metadata: Some(json!({"notice": "instructions"})),
             })
@@ -25796,6 +25834,8 @@ mod tests {
                         provider: None,
                         model: None,
                         stop_reason: None,
+
+                        native: None,
                     },
                     metadata: None,
                 })
@@ -26020,6 +26060,8 @@ mod tests {
                         provider: None,
                         model: None,
                         stop_reason: None,
+
+                        native: None,
                     },
                     metadata: None,
                 })
@@ -26036,6 +26078,8 @@ mod tests {
                         provider: None,
                         model: None,
                         stop_reason: None,
+
+                        native: None,
                     },
                     metadata: None,
                 })
@@ -26546,7 +26590,8 @@ mod tests {
                         provider: None,
                         model: None,
                         stop_reason: None,
-                    },
+
+                        native: None,},
                     metadata: None,
                 })
                 .await
@@ -26560,6 +26605,8 @@ mod tests {
                         provider: None,
                         model: None,
                         stop_reason: None,
+
+                        native: None,
                     },
                     metadata: None,
                 })
@@ -26644,6 +26691,8 @@ mod tests {
                         provider: None,
                         model: None,
                         stop_reason: None,
+
+                        native: None,
                     },
                     metadata: None,
                 })
@@ -26668,6 +26717,8 @@ mod tests {
                         provider: Some("stark-rs".to_string()),
                         model: Some("mock".to_string()),
                         stop_reason: Some("stop".to_string()),
+
+                        native: None,
                     },
                     metadata: None,
                 })
@@ -26765,6 +26816,8 @@ mod tests {
                     provider: Some("mock".to_string()),
                     model: Some("model".to_string()),
                     stop_reason: Some("stop".to_string()),
+
+                    native: None,
                 },
                 metadata: None,
             })
@@ -26796,6 +26849,8 @@ mod tests {
                     provider: Some("mock".to_string()),
                     model: Some("model".to_string()),
                     stop_reason: Some("stop".to_string()),
+
+                    native: None,
                 },
                 metadata: None,
             })
@@ -26841,6 +26896,8 @@ mod tests {
                     provider: None,
                     model: None,
                     stop_reason: None,
+
+                    native: None,
                 },
                 metadata: None,
             })
@@ -26879,6 +26936,8 @@ mod tests {
                     provider: Some("anthropic".to_string()),
                     model: Some("claude-opus-5".to_string()),
                     stop_reason: Some("end_turn".to_string()),
+
+                    native: None,
                 },
                 metadata: None,
             })
@@ -26912,6 +26971,105 @@ mod tests {
             json!({"itemId": "rs_1", "reasoningEncryptedContent": "state"})
         );
         assert_eq!(ended["data"]["text"], json!("plan"));
+    }
+
+    #[tokio::test]
+    async fn canonical_log_preserves_text_and_tool_native_metadata() {
+        use stark_store::rollout::{
+            ProviderNativePayload, ResponseItemPayload, RolloutItem, RolloutWriter,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = RolloutWriter::open(
+            dir.path(),
+            "chat-native-parts",
+            "ws",
+            dir.path(),
+            "gemini-3-pro",
+        )
+        .await
+        .unwrap();
+        writer
+            .append(RolloutItem::ResponseItem {
+                payload: ResponseItemPayload::Message {
+                    id: None,
+                    role: "user".to_string(),
+                    content: json!("read"),
+                    provider: None,
+                    model: None,
+                    stop_reason: None,
+                    native: None,
+                },
+                metadata: None,
+            })
+            .await
+            .unwrap();
+        writer
+            .append(RolloutItem::ResponseItem {
+                payload: ResponseItemPayload::Message {
+                    id: Some("msg_1".to_string()),
+                    role: "assistant".to_string(),
+                    content: json!("Looking"),
+                    provider: Some("google".to_string()),
+                    model: Some("gemini-3-pro".to_string()),
+                    stop_reason: Some("STOP".to_string()),
+                    native: Some(ProviderNativePayload {
+                        native: json!({"thoughtSignature": "text_sig"}),
+                        provider: Some("google".to_string()),
+                        model: Some("gemini-3-pro".to_string()),
+                        metadata_key: Some("google".to_string()),
+                    }),
+                },
+                metadata: None,
+            })
+            .await
+            .unwrap();
+        writer
+            .append(RolloutItem::ResponseItem {
+                payload: ResponseItemPayload::FunctionCall {
+                    id: None,
+                    call_id: "call_g1".to_string(),
+                    name: "read".to_string(),
+                    arguments: json!({"file_path": "a.txt"}).to_string(),
+                    custom_header: None,
+                    native: Some(ProviderNativePayload {
+                        native: json!({"thoughtSignature": "tool_sig"}),
+                        provider: Some("google".to_string()),
+                        model: Some("gemini-3-pro".to_string()),
+                        metadata_key: Some("google".to_string()),
+                    }),
+                },
+                metadata: None,
+            })
+            .await
+            .unwrap();
+        let path = stark_store::rollout::find_rollout(dir.path(), "chat-native-parts").unwrap();
+        let lines = stark_store::rollout::read_rollout(&path);
+        let types = Some(Arc::new(
+            CANONICAL_DURABLE_TYPES
+                .iter()
+                .map(|kind| kind.to_string())
+                .collect::<HashSet<String>>(),
+        ));
+        let mut cursor = None;
+        let (values, _) =
+            canonical_log_values("chat-native-parts", &mut cursor, &lines, &types, None);
+        let text_ended = values
+            .iter()
+            .find(|value| value["type"] == "session.text.ended")
+            .expect("text.ended");
+        assert_eq!(
+            text_ended["data"]["native"],
+            json!({"thoughtSignature": "text_sig"})
+        );
+        let tool_called = values
+            .iter()
+            .find(|value| value["type"] == "session.tool.called")
+            .expect("tool.called");
+        assert_eq!(
+            tool_called["data"]["native"],
+            json!({"thoughtSignature": "tool_sig"})
+        );
     }
 
     #[tokio::test]
@@ -26989,6 +27147,8 @@ mod tests {
                         provider: None,
                         model: None,
                         stop_reason: None,
+
+                        native: None,
                     },
                     metadata: None,
                 })
@@ -27253,7 +27413,8 @@ mod tests {
                         provider: None,
                         model: None,
                         stop_reason: None,
-                    },
+
+                        native: None,},
                     metadata: None,
                 })
                 .await
@@ -31893,6 +32054,8 @@ mod history_projection_tests {
                     provider: None,
                     model: None,
                     stop_reason: None,
+
+                    native: None,
                 },
                 metadata: None,
             })
@@ -31925,6 +32088,8 @@ mod history_projection_tests {
                     provider: Some("mock".to_string()),
                     model: Some("model".to_string()),
                     stop_reason: Some("stop".to_string()),
+
+                    native: None,
                 },
                 metadata: None,
             })
@@ -31938,6 +32103,8 @@ mod history_projection_tests {
                     name: "read".to_string(),
                     arguments: json!({"path": "a.txt"}).to_string(),
                     custom_header: None,
+
+                    native: None,
                 },
                 metadata: None,
             })

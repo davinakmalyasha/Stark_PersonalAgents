@@ -1633,6 +1633,7 @@ mod tests {
                     text: "hi".into(),
                     calls: Vec::new(),
                     reasoning: Vec::new(),
+                    text_native: None,
                     tokens: Some(Tokens {
                         input: 90,
                         cache_read: 10,
@@ -1667,8 +1668,10 @@ mod tests {
                         output: Some("file body here".into()),
                         is_error: false,
                         header: None,
+                        native: None,
                     }],
                     reasoning: Vec::new(),
+                    text_native: None,
                     tokens: Some(Tokens {
                         input: 100,
                         cache_read: 10,

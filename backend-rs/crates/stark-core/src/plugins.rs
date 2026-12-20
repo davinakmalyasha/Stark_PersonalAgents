@@ -2424,6 +2424,7 @@ mod tests {
             "read",
             "{}",
             None,
+            None,
         )
         .await;
         let round = goal_round(&store, "chat-round", "g1").await;

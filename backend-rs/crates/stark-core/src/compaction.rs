@@ -2553,6 +2553,7 @@ mod tests {
                 text: text.to_string(),
                 calls: Vec::new(),
                 reasoning: Vec::new(),
+                text_native: None,
                 tokens,
                 model: Some(ModelRef {
                     provider_id: "p1".to_string(),
@@ -2809,6 +2810,8 @@ mod tests {
                     provider: None,
                     model: None,
                     stop_reason: None,
+
+                    native: None,
                 },
                 metadata: None,
             })
@@ -2837,6 +2840,8 @@ mod tests {
                     provider: Some("stark-rs".to_string()),
                     model: Some("mock".to_string()),
                     stop_reason: Some("stop".to_string()),
+
+                    native: None,
                 },
                 metadata: None,
             })

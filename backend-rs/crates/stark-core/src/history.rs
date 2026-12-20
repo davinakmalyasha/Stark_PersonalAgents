@@ -14,7 +14,7 @@
 //! transcript (upstream drops unran calls on a cut tail instead).
 
 use serde_json::Value;
-use stark_providers::{ChatMessage, ImagePart, ReasoningPart, ToolCall};
+use stark_providers::{ChatMessage, ImagePart, NativeContent, ReasoningPart, ToolCall};
 use stark_store::rollout::{
     EventMsgPayload, ResponseItemPayload, RolloutItem, RolloutLine, TokenUsagePayload,
 };
@@ -108,6 +108,31 @@ pub struct Call {
     pub output: Option<String>,
     pub is_error: bool,
     pub header: Option<String>,
+    pub native: Option<NativeContent>,
+}
+
+/// Converts provider-native part state to its rollout representation.
+pub(crate) fn native_payload(
+    native: &NativeContent,
+) -> Option<stark_store::rollout::ProviderNativePayload> {
+    let value = native.native.clone()?;
+    Some(stark_store::rollout::ProviderNativePayload {
+        native: value,
+        provider: native.provider.clone(),
+        model: native.model.clone(),
+        metadata_key: native.metadata_key.clone(),
+    })
+}
+
+pub(crate) fn native_content(
+    payload: &stark_store::rollout::ProviderNativePayload,
+) -> NativeContent {
+    NativeContent {
+        native: Some(payload.native.clone()),
+        provider: payload.provider.clone(),
+        model: payload.model.clone(),
+        metadata_key: payload.metadata_key.clone(),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -148,6 +173,8 @@ pub enum EntryKind {
         calls: Vec<Call>,
         /// Ordered reasoning parts with provider-native replay state.
         reasoning: Vec<ReasoningPart>,
+        /// Native replay state for the flattened text content.
+        text_native: Option<NativeContent>,
         tokens: Option<Tokens>,
         model: Option<ModelRef>,
         agent: Option<String>,
@@ -360,6 +387,7 @@ pub fn entries_from_rollout(lines: &[RolloutLine]) -> Vec<Entry> {
         agent: &Option<String>,
         pending: &mut Option<Tokens>,
         reasoning: &mut Vec<ReasoningPart>,
+        text_native: Option<NativeContent>,
     ) {
         let entry = Entry {
             id: format!("m{seq}"),
@@ -370,6 +398,7 @@ pub fn entries_from_rollout(lines: &[RolloutLine]) -> Vec<Entry> {
                 text: String::new(),
                 calls: Vec::new(),
                 reasoning: std::mem::take(reasoning),
+                text_native,
                 tokens: pending.take(),
                 model,
                 agent: agent.clone(),
@@ -584,9 +613,11 @@ pub fn entries_from_rollout(lines: &[RolloutLine]) -> Vec<Entry> {
                         content,
                         provider,
                         model,
+                        native,
                         ..
                     } => {
                         let text = content_text(content);
+                        let incoming_native = native.as_ref().map(native_content);
                         match role.as_str() {
                             "user" => {
                                 assistant_open = false;
@@ -673,12 +704,14 @@ pub fn entries_from_rollout(lines: &[RolloutLine]) -> Vec<Entry> {
                                         &current_agent,
                                         &mut pending_usage,
                                         &mut pending_reasoning,
+                                        incoming_native.clone(),
                                     );
                                     assistant_open = true;
                                 }
                                 if let EntryKind::Assistant {
                                     text: entry_text,
                                     model: entry_model,
+                                    text_native: entry_text_native,
                                     ..
                                 } = &mut entries.last_mut().expect("assistant").kind
                                 {
@@ -690,6 +723,9 @@ pub fn entries_from_rollout(lines: &[RolloutLine]) -> Vec<Entry> {
                                     if entry_model.is_none() {
                                         *entry_model = Some(model_ref);
                                     }
+                                    if entry_text_native.is_none() && incoming_native.is_some() {
+                                        *entry_text_native = incoming_native;
+                                    }
                                 }
                             }
                             _ => {}
@@ -700,6 +736,7 @@ pub fn entries_from_rollout(lines: &[RolloutLine]) -> Vec<Entry> {
                         name,
                         arguments,
                         custom_header,
+                        native,
                         ..
                     } => {
                         let needs_new = !assistant_open
@@ -721,6 +758,7 @@ pub fn entries_from_rollout(lines: &[RolloutLine]) -> Vec<Entry> {
                                 &current_agent,
                                 &mut pending_usage,
                                 &mut pending_reasoning,
+                                None,
                             );
                             assistant_open = true;
                         }
@@ -734,6 +772,7 @@ pub fn entries_from_rollout(lines: &[RolloutLine]) -> Vec<Entry> {
                                 output: None,
                                 is_error: false,
                                 header: custom_header.clone(),
+                                native: native.as_ref().map(native_content),
                             });
                         }
                     }
@@ -836,6 +875,7 @@ fn entry_from_value(value: &Value, seq: i64, tail_index: usize) -> Option<Entry>
                             output: None,
                             is_error: false,
                             header: None,
+                            native: None,
                         });
                     }
                 }
@@ -849,6 +889,7 @@ fn entry_from_value(value: &Value, seq: i64, tail_index: usize) -> Option<Entry>
                     text: content_text(value.get("content").unwrap_or(&Value::Null)),
                     calls,
                     reasoning: Vec::new(),
+                    text_native: None,
                     tokens: None,
                     model: None,
                     agent: None,
@@ -866,6 +907,7 @@ fn entry_from_value(value: &Value, seq: i64, tail_index: usize) -> Option<Entry>
                 kind: EntryKind::Assistant {
                     text: String::new(),
                     reasoning: Vec::new(),
+                    text_native: None,
                     calls: vec![Call {
                         id: call_id,
                         name: value
@@ -880,6 +922,7 @@ fn entry_from_value(value: &Value, seq: i64, tail_index: usize) -> Option<Entry>
                             .and_then(Value::as_bool)
                             .unwrap_or(false),
                         header: None,
+                        native: None,
                     }],
                     tokens: None,
                     model: None,
@@ -1264,6 +1307,7 @@ pub fn to_llm_messages(entries: &[Entry]) -> Vec<ChatMessage> {
                 text,
                 calls,
                 reasoning,
+                text_native,
                 ..
             } => {
                 let reasoning: Vec<ReasoningPart> = reasoning
@@ -1279,17 +1323,23 @@ pub fn to_llm_messages(entries: &[Entry]) -> Vec<ChatMessage> {
                     .map(|call| {
                         ToolCall::function(call.id.clone(), call.name.clone(), call.input.clone())
                             .with_custom_header(call.header.as_deref())
+                            .with_native(call.native.clone())
                     })
                     .collect();
                 if defined.is_empty() {
-                    out.push(ChatMessage::assistant(text.clone()).with_reasoning(reasoning));
+                    out.push(
+                        ChatMessage::assistant(text.clone())
+                            .with_reasoning(reasoning)
+                            .with_text_native(text_native.clone()),
+                    );
                 } else {
                     out.push(
                         ChatMessage::assistant_tool_calls(
                             (!text.is_empty()).then(|| text.clone()),
                             defined,
                         )
-                        .with_reasoning(reasoning),
+                        .with_reasoning(reasoning)
+                        .with_text_native(text_native.clone()),
                     );
                     for call in calls {
                         if let Some(output) = &call.output {
@@ -1391,6 +1441,8 @@ mod tests {
                 provider: None,
                 model: None,
                 stop_reason: None,
+
+                native: None,
             },
             metadata: None,
         })
@@ -1404,6 +1456,8 @@ mod tests {
                 name: "read".to_string(),
                 arguments: "{}".to_string(),
                 custom_header: None,
+
+                native: None,
             },
             metadata: None,
         })
@@ -1516,6 +1570,79 @@ mod tests {
     }
 
     #[test]
+    fn folds_text_and_tool_native_metadata_into_assistant_messages() {
+        let assistant = line(RolloutItem::ResponseItem {
+            payload: ResponseItemPayload::Message {
+                id: None,
+                role: "assistant".to_string(),
+                content: Value::String("looking".to_string()),
+                provider: Some("google".to_string()),
+                model: Some("gemini-3-pro".to_string()),
+                stop_reason: Some("STOP".to_string()),
+                native: Some(stark_store::rollout::ProviderNativePayload {
+                    native: json!({"thoughtSignature": "text_sig"}),
+                    provider: Some("google".to_string()),
+                    model: Some("gemini-3-pro".to_string()),
+                    metadata_key: Some("google".to_string()),
+                }),
+            },
+            metadata: None,
+        });
+        let call = line(RolloutItem::ResponseItem {
+            payload: ResponseItemPayload::FunctionCall {
+                id: None,
+                call_id: "call_1".to_string(),
+                name: "read".to_string(),
+                arguments: r#"{"file_path":"a.txt"}"#.to_string(),
+                custom_header: None,
+                native: Some(stark_store::rollout::ProviderNativePayload {
+                    native: json!({"thoughtSignature": "tool_sig"}),
+                    provider: Some("google".to_string()),
+                    model: Some("gemini-3-pro".to_string()),
+                    metadata_key: Some("google".to_string()),
+                }),
+            },
+            metadata: None,
+        });
+        let entries = entries_from_rollout(&[user("hi"), assistant, call, output("call_1", "ok")]);
+        let EntryKind::Assistant {
+            text_native, calls, ..
+        } = &entries[1].kind
+        else {
+            panic!("expected assistant entry");
+        };
+        assert_eq!(
+            text_native
+                .as_ref()
+                .and_then(|native| native.native.clone()),
+            Some(json!({"thoughtSignature": "text_sig"}))
+        );
+        assert_eq!(
+            calls[0]
+                .native
+                .as_ref()
+                .and_then(|native| native.native.clone()),
+            Some(json!({"thoughtSignature": "tool_sig"}))
+        );
+        let messages = to_llm_messages(&entries);
+        assert_eq!(messages.len(), 3);
+        assert_eq!(
+            messages[1]
+                .text_native
+                .as_ref()
+                .and_then(|native| native.native.clone()),
+            Some(json!({"thoughtSignature": "text_sig"}))
+        );
+        assert_eq!(
+            messages[1].tool_calls.as_ref().unwrap()[0]
+                .native
+                .as_ref()
+                .and_then(|native| native.native.clone()),
+            Some(json!({"thoughtSignature": "tool_sig"}))
+        );
+    }
+
+    #[test]
     fn folds_reasoning_native_metadata_into_assistant_messages() {
         let reasoning = line(RolloutItem::ResponseItem {
             payload: ResponseItemPayload::Reasoning {
@@ -1540,6 +1667,8 @@ mod tests {
                 provider: Some("anthropic".to_string()),
                 model: Some("claude-opus-5".to_string()),
                 stop_reason: Some("end_turn".to_string()),
+
+                native: None,
             },
             metadata: None,
         });
@@ -1610,6 +1739,8 @@ mod tests {
                 provider: None,
                 model: None,
                 stop_reason: None,
+
+                native: None,
             },
             metadata: Some(metadata.clone()),
         });
@@ -1621,6 +1752,8 @@ mod tests {
                 provider: None,
                 model: None,
                 stop_reason: None,
+
+                native: None,
             },
             metadata: Some(metadata),
         });

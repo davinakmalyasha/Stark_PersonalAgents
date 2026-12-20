@@ -1,18 +1,20 @@
 //! Gemini Generate Content protocol: request lowering and SSE stream parser.
 //!
 //! Ports upstream `vendor/opencode/packages/ai/src/protocols/gemini.ts` for
-//! Stark's message/tool surface. Continuation-token request replay, media
-//! output, safety settings and native reasoning/signature replay are not yet
-//! represented by Stark's `ChatMessage`/`ProviderEvent` contract; unsigned
-//! function calls replay with upstream's skip-signature sentinel.
+//! Stark's message/tool surface, including `thoughtSignature` replay on
+//! reasoning, visible-text and function-call parts (with upstream's
+//! skip-signature sentinel for unsigned Gemini 3 calls). Continuation-token
+//! request replay, inline media output, safety settings and native model
+//! generation options are not yet represented by Stark's contract; multiple
+//! visible text blocks are flattened into one assistant text part.
 
 use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value, json};
 
 use crate::{
-    ChatMessage, ImagePart, ProviderConfig, ProviderError, ProviderEvent, Usage, js_json,
-    normalize_reasoning_effort,
+    ChatMessage, ImagePart, ProviderConfig, ProviderError, ProviderEvent, ProviderProtocol, Usage,
+    js_json, normalize_reasoning_effort,
 };
 
 const SKIP_THOUGHT_SIGNATURE_VALIDATOR: &str = "skip_thought_signature_validator";
@@ -103,6 +105,7 @@ fn lower_media(image: &ImagePart) -> Result<Value, ProviderError> {
 
 pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError> {
     let omit_ids = omits_function_call_ids(&input.config.model);
+    let metadata_key = crate::metadata_key(ProviderProtocol::Gemini, input.config);
     let mut contents: Vec<Value> = Vec::new();
     let mut system: Vec<Value> = Vec::new();
     let mut call_names: HashMap<String, String> = HashMap::new();
@@ -159,12 +162,34 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
             }
             "assistant" => {
                 let mut parts = Vec::new();
+                for part in &message.reasoning {
+                    let mut item = Map::new();
+                    item.insert("text".to_string(), json!(part.text));
+                    item.insert("thought".to_string(), json!(true));
+                    if let Some(signature) = part.thought_signature(input.config, &metadata_key) {
+                        item.insert("thoughtSignature".to_string(), json!(signature));
+                    }
+                    parts.push(Value::Object(item));
+                }
                 if let Some(text) = message.content.as_deref()
                     && !text.is_empty()
                 {
-                    parts.push(json!({"text": text}));
+                    let mut item = Map::new();
+                    item.insert("text".to_string(), json!(text));
+                    if let Some(signature) = message
+                        .text_native
+                        .as_ref()
+                        .and_then(|native| native.thought_signature(input.config, &metadata_key))
+                    {
+                        item.insert("thoughtSignature".to_string(), json!(signature));
+                    }
+                    parts.push(Value::Object(item));
                 }
                 if let Some(calls) = &message.tool_calls {
+                    // Parallel Gemini 3 calls may carry one signature on the
+                    // first call; unsigned sibling calls stay unsigned after
+                    // a signed call, otherwise each gets the bypass sentinel.
+                    let mut has_signed_tool_call = false;
                     for call in calls {
                         call_names.insert(call.id.clone(), call.function.name.clone());
                         let raw = call.function.arguments.trim();
@@ -179,10 +204,23 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
                         }
                         function_call.insert("name".to_string(), json!(call.function.name));
                         function_call.insert("args".to_string(), args);
-                        parts.push(json!({
-                            "functionCall": Value::Object(function_call),
-                            "thoughtSignature": SKIP_THOUGHT_SIGNATURE_VALIDATOR,
-                        }));
+                        let signature = call.native.as_ref().and_then(|native| {
+                            native.thought_signature(input.config, &metadata_key)
+                        });
+                        let mut item = Map::new();
+                        item.insert("functionCall".to_string(), Value::Object(function_call));
+                        let emitted = match signature {
+                            Some(signature) => Some(signature),
+                            None if !has_signed_tool_call => Some(SKIP_THOUGHT_SIGNATURE_VALIDATOR),
+                            None => None,
+                        };
+                        if let Some(signature) = emitted {
+                            item.insert("thoughtSignature".to_string(), json!(signature));
+                        }
+                        if signature.is_some() {
+                            has_signed_tool_call = true;
+                        }
+                        parts.push(Value::Object(item));
                     }
                 }
                 contents.push(json!({"role": "model", "parts": parts}));
@@ -298,6 +336,19 @@ fn recoverable_finish(reason: &str) -> bool {
     )
 }
 
+fn thought_signature_native(signature: &str) -> Value {
+    json!({"thoughtSignature": signature})
+}
+
+fn part_signature(part: &Map<String, Value>) -> Result<Option<&str>, ProviderError> {
+    match part.get("thoughtSignature") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) if !value.is_empty() => Ok(Some(value.as_str())),
+        Some(Value::String(_)) => Ok(None),
+        Some(_) => Err(stream_error("Invalid gemini stream event")),
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct GeminiStreamParser {
     finish_reason: Option<String>,
@@ -307,9 +358,37 @@ pub(crate) struct GeminiStreamParser {
     next_tool_index: usize,
     seen_call_ids: HashSet<String>,
     finished: bool,
+    reasoning_open: bool,
+    reasoning_signature: Option<String>,
+    text_open: bool,
+    text_signature: Option<String>,
 }
 
 impl GeminiStreamParser {
+    fn end_reasoning(&mut self, events: &mut Vec<ProviderEvent>) {
+        if !self.reasoning_open {
+            return;
+        }
+        self.reasoning_open = false;
+        let signature = self.reasoning_signature.take();
+        events.push(ProviderEvent::ReasoningEnd {
+            native: signature.map(|signature| thought_signature_native(&signature)),
+            text: None,
+        });
+    }
+
+    fn end_text(&mut self, events: &mut Vec<ProviderEvent>) {
+        if !self.text_open {
+            return;
+        }
+        self.text_open = false;
+        let signature = self.text_signature.take();
+        events.push(ProviderEvent::TextEnd {
+            native: signature.map(|signature| thought_signature_native(&signature)),
+            text: None,
+        });
+    }
+
     pub(crate) fn parse_event(&mut self, data: &str) -> Result<Vec<ProviderEvent>, ProviderError> {
         let value: Value = serde_json::from_str(data)?;
         let event = value
@@ -387,6 +466,16 @@ impl GeminiStreamParser {
                 {
                     continue;
                 }
+                let signature = part_signature(part)?;
+                let has_text = part.contains_key("text");
+                let thought = part.get("thought").and_then(Value::as_bool) == Some(true);
+                if let Some(signature) = signature {
+                    if thought && has_text {
+                        self.reasoning_signature = Some(signature.to_string());
+                    } else if has_text {
+                        self.text_signature = Some(signature.to_string());
+                    }
+                }
                 if part.get("inlineData").is_some() {
                     // Generated inline media is not represented by Stark's
                     // ProviderEvent surface yet.
@@ -396,9 +485,27 @@ impl GeminiStreamParser {
                     if text.is_empty() {
                         continue;
                     }
-                    if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                    if thought {
+                        self.end_text(&mut events);
+                        if !self.reasoning_open {
+                            self.reasoning_open = true;
+                            events.push(ProviderEvent::ReasoningStart {
+                                native: signature.map(thought_signature_native),
+                            });
+                        }
                         events.push(ProviderEvent::Reasoning(text.to_string()));
                     } else {
+                        self.end_reasoning(&mut events);
+                        let native = self
+                            .text_signature
+                            .take()
+                            .map(|signature| thought_signature_native(&signature));
+                        if !self.text_open {
+                            self.text_open = true;
+                            events.push(ProviderEvent::TextStart { native });
+                        } else if let Some(native) = native {
+                            events.push(ProviderEvent::TextMeta { native });
+                        }
                         events.push(ProviderEvent::Text(text.to_string()));
                     }
                     continue;
@@ -428,12 +535,20 @@ impl GeminiStreamParser {
                     let index = self.next_tool_index;
                     self.next_tool_index += 1;
                     self.has_tool_calls = true;
+                    self.end_reasoning(&mut events);
+                    self.end_text(&mut events);
                     events.push(ProviderEvent::ToolCall {
                         index,
                         id: Some(id),
                         name: Some(name),
                         arguments: Some(js_json(&args)),
                     });
+                    if let Some(signature) = signature {
+                        events.push(ProviderEvent::ToolCallMeta {
+                            index,
+                            native: thought_signature_native(signature),
+                        });
+                    }
                     continue;
                 }
                 if part.get("functionResponse").is_some()
@@ -460,6 +575,8 @@ impl GeminiStreamParser {
         }
         self.finished = true;
         let mut events = Vec::new();
+        self.end_reasoning(&mut events);
+        self.end_text(&mut events);
         if let Some(usage) = self.usage.take() {
             events.push(ProviderEvent::Usage(parse_usage(&usage)));
         }
@@ -900,10 +1017,32 @@ mod tests {
             json!(["path"])
         );
 
-        assert!(matches!(&events[0], ProviderEvent::Reasoning(text) if text == "think"));
-        assert!(matches!(&events[1], ProviderEvent::Text(text) if text == "Hi"));
+        assert!(matches!(
+            &events[0],
+            ProviderEvent::ReasoningStart { native: None }
+        ));
+        assert!(matches!(&events[1], ProviderEvent::Reasoning(text) if text == "think"));
         assert!(matches!(
             &events[2],
+            ProviderEvent::ReasoningEnd {
+                native: None,
+                text: None
+            }
+        ));
+        assert!(matches!(
+            &events[3],
+            ProviderEvent::TextStart { native: None }
+        ));
+        assert!(matches!(&events[4], ProviderEvent::Text(text) if text == "Hi"));
+        assert!(matches!(
+            &events[5],
+            ProviderEvent::TextEnd {
+                native: None,
+                text: None
+            }
+        ));
+        assert!(matches!(
+            &events[6],
             ProviderEvent::ToolCall {
                 index: 0,
                 id: Some(id),
@@ -912,7 +1051,12 @@ mod tests {
             } if id == "call_1" && name == "read" && arguments == "{\"path\":\"a.txt\"}"
         ));
         assert!(matches!(
-            &events[3],
+            &events[7],
+            ProviderEvent::ToolCallMeta { index: 0, native }
+                if native == &json!({"thoughtSignature": "sig"})
+        ));
+        assert!(matches!(
+            &events[8],
             ProviderEvent::Usage(usage)
                 if usage.input_tokens == 12
                     && usage.cached_tokens == 3
@@ -921,9 +1065,337 @@ mod tests {
                     && usage.total_tokens == 17
         ));
         assert!(matches!(
-            &events[4],
+            &events[9],
             ProviderEvent::Done { finish_reason: Some(reason) } if reason == "tool-calls"
         ));
-        assert_eq!(events.len(), 5);
+        assert_eq!(events.len(), 10);
+    }
+    #[test]
+    fn lowers_thought_signatures_and_gemini3_call_sentinels() {
+        let config = test_config("google", "gemini-3-pro");
+        let signed_call = ToolCall::function("tool_0", "lookup", r#"{"query":"weather"}"#)
+            .with_native(Some(crate::NativeContent::new(
+                json!({"thoughtSignature": "parallel_signature"}),
+                "google",
+                "gemini-3-pro",
+                "google",
+            )));
+        let messages = vec![
+            ChatMessage::assistant_tool_calls(
+                Some("Working.".to_string()),
+                vec![
+                    signed_call,
+                    ToolCall::function("tool_1", "lookup", r#"{"query":"news"}"#),
+                    ToolCall::function("tool_2", "lookup", r#"{"query":"sports"}"#),
+                ],
+            )
+            .with_reasoning(vec![
+                crate::ReasoningPart::new("plan")
+                    .with_native(json!({"thoughtSignature": "thought_sig"}))
+                    .with_scope("google", "gemini-3-pro", "google"),
+            ])
+            .with_text_native(Some(crate::NativeContent::new(
+                json!({"thoughtSignature": "text_sig"}),
+                "google",
+                "gemini-3-pro",
+                "google",
+            ))),
+        ];
+        let body = build_body(&RequestBody {
+            config: &config,
+            messages: &messages,
+            tools: &[],
+            temperature: 0.0,
+            effort: None,
+            max_output_tokens: None,
+        })
+        .unwrap();
+        assert_eq!(
+            body["contents"][0],
+            json!({
+                "role": "model",
+                "parts": [
+                    {"text": "plan", "thought": true, "thoughtSignature": "thought_sig"},
+                    {"text": "Working.", "thoughtSignature": "text_sig"},
+                    {
+                        "functionCall": {
+                            "id": "tool_0",
+                            "name": "lookup",
+                            "args": {"query": "weather"},
+                        },
+                        "thoughtSignature": "parallel_signature",
+                    },
+                    {
+                        "functionCall": {
+                            "id": "tool_1",
+                            "name": "lookup",
+                            "args": {"query": "news"},
+                        },
+                    },
+                    {
+                        "functionCall": {
+                            "id": "tool_2",
+                            "name": "lookup",
+                            "args": {"query": "sports"},
+                        },
+                    },
+                ],
+            })
+        );
+
+        // Unsigned batches give every call the bypass sentinel.
+        let messages = vec![ChatMessage::assistant_tool_calls(
+            None,
+            vec![
+                ToolCall::function("tool_0", "lookup", r#"{"query":"weather"}"#),
+                ToolCall::function("tool_1", "lookup", r#"{"query":"news"}"#),
+            ],
+        )];
+        let body = build_body(&RequestBody {
+            config: &config,
+            messages: &messages,
+            tools: &[],
+            temperature: 0.0,
+            effort: None,
+            max_output_tokens: None,
+        })
+        .unwrap();
+        assert_eq!(
+            body["contents"][0]["parts"],
+            json!([
+                {
+                    "functionCall": {
+                        "id": "tool_0",
+                        "name": "lookup",
+                        "args": {"query": "weather"},
+                    },
+                    "thoughtSignature": "skip_thought_signature_validator",
+                },
+                {
+                    "functionCall": {
+                        "id": "tool_1",
+                        "name": "lookup",
+                        "args": {"query": "news"},
+                    },
+                    "thoughtSignature": "skip_thought_signature_validator",
+                },
+            ])
+        );
+
+        // Signatures from another route/model are not replayed; the call
+        // becomes an unsigned first call and receives the sentinel.
+        let messages = vec![ChatMessage::assistant_tool_calls(
+            None,
+            vec![
+                ToolCall::function("tool_0", "lookup", "{}").with_native(Some(
+                    crate::NativeContent::new(
+                        json!({"thoughtSignature": "wrong_route"}),
+                        "anthropic",
+                        "claude-opus-5",
+                        "google",
+                    ),
+                )),
+                ToolCall::function("tool_1", "lookup", "{}"),
+            ],
+        )];
+        let body = build_body(&RequestBody {
+            config: &config,
+            messages: &messages,
+            tools: &[],
+            temperature: 0.0,
+            effort: None,
+            max_output_tokens: None,
+        })
+        .unwrap();
+        assert_eq!(
+            body["contents"][0]["parts"][0]["thoughtSignature"],
+            json!("skip_thought_signature_validator")
+        );
+        assert_eq!(
+            body["contents"][0]["parts"][1]["thoughtSignature"],
+            json!("skip_thought_signature_validator")
+        );
+    }
+
+    #[test]
+    fn stream_parser_preserves_thought_signatures_per_part() {
+        let mut parser = GeminiStreamParser::default();
+        let frame = json!({
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        {"text": "thinking", "thought": true},
+                        {"text": "", "thought": true, "thoughtSignature": "thought_sig"},
+                        {
+                            "functionCall": {
+                                "id": "provider_call",
+                                "name": "lookup",
+                                "args": {"query": "weather"},
+                            },
+                            "thoughtSignature": "tool_sig",
+                        },
+                    ],
+                },
+                "finishReason": "STOP",
+            }],
+        });
+        let events = parser.parse_event(&frame.to_string()).unwrap();
+        assert_eq!(
+            events,
+            vec![
+                ProviderEvent::ReasoningStart { native: None },
+                ProviderEvent::Reasoning("thinking".to_string()),
+                ProviderEvent::ReasoningEnd {
+                    native: Some(json!({"thoughtSignature": "thought_sig"})),
+                    text: None,
+                },
+                ProviderEvent::ToolCall {
+                    index: 0,
+                    id: Some("provider_call".to_string()),
+                    name: Some("lookup".to_string()),
+                    arguments: Some("{\"query\":\"weather\"}".to_string()),
+                },
+                ProviderEvent::ToolCallMeta {
+                    index: 0,
+                    native: json!({"thoughtSignature": "tool_sig"}),
+                },
+            ]
+        );
+        let finished = parser.finish();
+        assert!(matches!(
+            &finished[0],
+            ProviderEvent::Done { finish_reason: Some(reason) } if reason == "tool-calls"
+        ));
+    }
+
+    #[test]
+    fn stream_parser_preserves_visible_text_signatures_and_tail_signature() {
+        let mut parser = GeminiStreamParser::default();
+        let visible = json!({
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [{"text": "All done.", "thoughtSignature": "text_sig"}],
+                },
+                "finishReason": "STOP",
+            }],
+        });
+        let events = parser.parse_event(&visible.to_string()).unwrap();
+        assert_eq!(
+            events,
+            vec![
+                ProviderEvent::TextStart {
+                    native: Some(json!({"thoughtSignature": "text_sig"})),
+                },
+                ProviderEvent::Text("All done.".to_string()),
+            ]
+        );
+        let finished = parser.finish();
+        assert!(matches!(
+            &finished[0],
+            ProviderEvent::TextEnd {
+                native: None,
+                text: None
+            }
+        ));
+        assert!(matches!(
+            &finished[1],
+            ProviderEvent::Done { finish_reason: Some(reason) } if reason == "STOP"
+        ));
+
+        let mut parser = GeminiStreamParser::default();
+        let tail = json!({
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        {"text": "Working."},
+                        {"text": "", "thoughtSignature": "tail_sig"},
+                    ],
+                },
+                "finishReason": "STOP",
+            }],
+        });
+        let events = parser.parse_event(&tail.to_string()).unwrap();
+        assert_eq!(
+            events,
+            vec![
+                ProviderEvent::TextStart { native: None },
+                ProviderEvent::Text("Working.".to_string()),
+            ]
+        );
+        let finished = parser.finish();
+        assert_eq!(
+            finished[0],
+            ProviderEvent::TextEnd {
+                native: Some(json!({"thoughtSignature": "tail_sig"})),
+                text: None,
+            }
+        );
+    }
+
+    #[test]
+    fn stream_parser_assigns_signatures_to_separated_reasoning_and_text_blocks() {
+        let mut parser = GeminiStreamParser::default();
+        let chunks = [
+            json!({"candidates":[{"content":{"role":"model","parts":[
+                {"text":"A","thought":true,"thoughtSignature":"reasoning_sig_a"}
+            ]}}]}),
+            json!({"candidates":[{"content":{"role":"model","parts":[
+                {"text":"X","thoughtSignature":"text_sig_x"}
+            ]}}]}),
+            json!({"candidates":[{"content":{"role":"model","parts":[
+                {"text":"B","thought":true,"thoughtSignature":"reasoning_sig_b"}
+            ]}}]}),
+            json!({"candidates":[{"content":{"role":"model","parts":[
+                {"text":"Y","thoughtSignature":"text_sig_y"}
+            ]},"finishReason":"STOP"}]}),
+        ];
+        let mut events = Vec::new();
+        for chunk in chunks {
+            events.extend(parser.parse_event(&chunk.to_string()).unwrap());
+        }
+        events.extend(parser.finish());
+        assert_eq!(
+            events,
+            vec![
+                ProviderEvent::ReasoningStart {
+                    native: Some(json!({"thoughtSignature": "reasoning_sig_a"})),
+                },
+                ProviderEvent::Reasoning("A".to_string()),
+                ProviderEvent::ReasoningEnd {
+                    native: Some(json!({"thoughtSignature": "reasoning_sig_a"})),
+                    text: None,
+                },
+                ProviderEvent::TextStart {
+                    native: Some(json!({"thoughtSignature": "text_sig_x"})),
+                },
+                ProviderEvent::Text("X".to_string()),
+                ProviderEvent::TextEnd {
+                    native: None,
+                    text: None
+                },
+                ProviderEvent::ReasoningStart {
+                    native: Some(json!({"thoughtSignature": "reasoning_sig_b"})),
+                },
+                ProviderEvent::Reasoning("B".to_string()),
+                ProviderEvent::ReasoningEnd {
+                    native: Some(json!({"thoughtSignature": "reasoning_sig_b"})),
+                    text: None,
+                },
+                ProviderEvent::TextStart {
+                    native: Some(json!({"thoughtSignature": "text_sig_y"})),
+                },
+                ProviderEvent::Text("Y".to_string()),
+                ProviderEvent::TextEnd {
+                    native: None,
+                    text: None
+                },
+                ProviderEvent::Done {
+                    finish_reason: Some("STOP".to_string()),
+                },
+            ]
+        );
     }
 }

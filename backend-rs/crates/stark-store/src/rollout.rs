@@ -67,6 +67,19 @@ pub struct ReasoningSummary {
     pub text: String,
 }
 
+/// Scoped provider-native replay state for a non-reasoning assistant part
+/// (visible text or one tool call).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProviderNativePayload {
+    pub native: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_key: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ResponseItemPayload {
@@ -81,6 +94,9 @@ pub enum ResponseItemPayload {
         model: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stop_reason: Option<String>,
+        /// Native replay state for the message's flattened text content.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        native: Option<ProviderNativePayload>,
     },
     Reasoning {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -114,6 +130,9 @@ pub enum ResponseItemPayload {
         arguments: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         custom_header: Option<String>,
+        /// Native replay state for this call (e.g. Gemini thoughtSignature).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        native: Option<ProviderNativePayload>,
     },
     FunctionCallOutput {
         call_id: String,
@@ -1049,6 +1068,8 @@ mod tests {
                     provider: None,
                     model: None,
                     stop_reason: None,
+
+                    native: None,
                 },
                 metadata: None,
             },

@@ -79,6 +79,8 @@ pub async fn record_user_with_id(
                 provider: None,
                 model: None,
                 stop_reason: None,
+
+                native: None,
             },
             metadata,
         },
@@ -94,7 +96,17 @@ pub async fn record_assistant(
     model: &str,
     stop_reason: Option<String>,
 ) -> u64 {
-    record_assistant_with_id(store, writer, chat_id, content, model, stop_reason, None).await
+    record_assistant_with_id(
+        store,
+        writer,
+        chat_id,
+        content,
+        model,
+        stop_reason,
+        None,
+        None,
+    )
+    .await
 }
 
 /// `record_assistant` with a caller-minted message id (canonical
@@ -108,6 +120,7 @@ pub async fn record_assistant_with_id(
     model: &str,
     stop_reason: Option<String>,
     message_id: Option<&str>,
+    text_native: Option<&stark_providers::NativeContent>,
 ) -> u64 {
     if content.trim().is_empty() {
         return 0;
@@ -124,6 +137,7 @@ pub async fn record_assistant_with_id(
                 provider: Some("stark-rs".to_string()),
                 model: Some(model.to_string()),
                 stop_reason,
+                native: text_native.and_then(crate::history::native_payload),
             },
             metadata: None,
         },
@@ -166,6 +180,7 @@ pub async fn record_reasoning_parts(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn record_function_call(
     store: &stark_store::ChatStore,
     writer: &mut RolloutWriter,
@@ -174,6 +189,7 @@ pub async fn record_function_call(
     name: &str,
     arguments: &str,
     custom_header: Option<&str>,
+    native: Option<&stark_providers::NativeContent>,
 ) -> u64 {
     record(
         store,
@@ -186,6 +202,7 @@ pub async fn record_function_call(
                 name: name.to_string(),
                 arguments: arguments.to_string(),
                 custom_header: custom_header.map(str::to_string),
+                native: native.and_then(crate::history::native_payload),
             },
             metadata: None,
         },
@@ -300,6 +317,8 @@ pub async fn record_instructions_update(
                 provider: None,
                 model: None,
                 stop_reason: None,
+
+                native: None,
             },
             metadata: Some(json!({
                 "notice": "instructions",
@@ -585,6 +604,8 @@ mod tests {
                         provider: None,
                         model: None,
                         stop_reason: None,
+
+                        native: None,
                     },
                     metadata: None,
                 },
@@ -628,6 +649,8 @@ mod tests {
                         provider: None,
                         model: None,
                         stop_reason: None,
+
+                        native: None,
                     },
                     metadata: None,
                 },
@@ -655,6 +678,8 @@ mod tests {
                         provider: None,
                         model: None,
                         stop_reason: None,
+
+                        native: None,
                     },
                     metadata: None,
                 },
@@ -705,6 +730,8 @@ mod tests {
                     name: "read_file".to_string(),
                     arguments: "{}".to_string(),
                     custom_header: None,
+
+                    native: None,
                 },
                 metadata: None,
             },
@@ -742,6 +769,8 @@ mod tests {
                     name: "read_file".to_string(),
                     arguments: "{}".to_string(),
                     custom_header: None,
+
+                    native: None,
                 },
                 metadata: None,
             },
@@ -773,6 +802,8 @@ mod tests {
                     name: name.to_string(),
                     arguments: "{}".to_string(),
                     custom_header: None,
+
+                    native: None,
                 },
                 metadata: None,
             },

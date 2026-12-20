@@ -1972,6 +1972,8 @@ mod tests {
                     provider: None,
                     model: None,
                     stop_reason: None,
+
+                    native: None,
                 },
                 metadata: None,
             })
@@ -1986,6 +1988,8 @@ mod tests {
                     provider: Some("mock".to_string()),
                     model: Some("mock-1".to_string()),
                     stop_reason: None,
+
+                    native: None,
                 },
                 metadata: None,
             })

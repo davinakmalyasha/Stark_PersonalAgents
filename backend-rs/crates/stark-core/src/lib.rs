@@ -10,8 +10,8 @@ use futures_util::StreamExt;
 use serde_json::{Value, json};
 use stark_contract::{AppState, RunInput, ServerEvent};
 use stark_providers::{
-    ChatMessage, EventStream, ImagePart, Provider, ProviderConfig, ProviderError, ProviderEvent,
-    ProviderSession, ReasoningPart, ToolCall, pricing_for,
+    ChatMessage, EventStream, ImagePart, NativeContent, Provider, ProviderConfig, ProviderError,
+    ProviderEvent, ProviderSession, ReasoningPart, ToolCall, pricing_for,
 };
 use stark_store::{AgentStore, ChatStore, StoreError};
 use stark_tools::{Checkpoint, QuestionBroker, ToolContext, ToolOutcome};
@@ -1080,6 +1080,10 @@ struct CanonicalParts {
     next_reasoning: usize,
     text_buf: String,
     reasoning_buf: String,
+    /// Native state of the open text part (merged from start/meta/end).
+    text_native: Option<Value>,
+    /// Latest native state seen for assistant text, persisted on the message.
+    message_text_native: Option<Value>,
     reasoning_parts: Vec<ReasoningPart>,
     provider: String,
     model: String,
@@ -1094,11 +1098,28 @@ impl CanonicalParts {
             next_reasoning: 0,
             text_buf: String::new(),
             reasoning_buf: String::new(),
+            text_native: None,
+            message_text_native: None,
             reasoning_parts: Vec::new(),
             provider: config.mode.clone(),
             model: config.model.clone(),
             metadata_key,
         }
+    }
+
+    fn native_content(&self, native: Value) -> NativeContent {
+        NativeContent::new(
+            native,
+            self.provider.clone(),
+            self.model.clone(),
+            self.metadata_key.clone(),
+        )
+    }
+
+    fn text_native_content(&self) -> Option<NativeContent> {
+        self.message_text_native
+            .clone()
+            .map(|native| self.native_content(native))
     }
 
     fn new_reasoning_part(&self, native: Option<Value>) -> ReasoningPart {
@@ -1133,15 +1154,16 @@ impl CanonicalParts {
             ctx.emit("session.reasoning.ended", data);
         } else {
             let text = std::mem::take(&mut self.text_buf);
-            ctx.emit(
-                "session.text.ended",
-                json!({
-                    "sessionID": ctx.chat_id,
-                    "assistantMessageID": message_id,
-                    "ordinal": ordinal,
-                    "text": text,
-                }),
-            );
+            let mut data = json!({
+                "sessionID": ctx.chat_id,
+                "assistantMessageID": message_id,
+                "ordinal": ordinal,
+                "text": text,
+            });
+            if let Some(native) = self.text_native.take() {
+                data["native"] = native;
+            }
+            ctx.emit("session.text.ended", data);
         }
     }
 
@@ -1183,8 +1205,12 @@ impl CanonicalParts {
         ordinal
     }
 
-    fn ensure_text(&mut self, ctx: &RunContext, message_id: &str) -> usize {
+    fn ensure_text(&mut self, ctx: &RunContext, message_id: &str, native: Option<Value>) -> usize {
         if let Some((false, ordinal)) = self.open {
+            if let Some(native) = native {
+                merge_native_metadata(&mut self.text_native, Some(native.clone()));
+                merge_native_metadata(&mut self.message_text_native, Some(native));
+            }
             return ordinal;
         }
         if self.open.is_some() {
@@ -1193,6 +1219,10 @@ impl CanonicalParts {
         let ordinal = self.next_text;
         self.next_text += 1;
         self.text_buf.clear();
+        self.text_native = native.clone();
+        if let Some(native) = native {
+            merge_native_metadata(&mut self.message_text_native, Some(native));
+        }
         ctx.emit(
             "session.text.started",
             json!({
@@ -1203,6 +1233,35 @@ impl CanonicalParts {
         );
         self.open = Some((false, ordinal));
         ordinal
+    }
+
+    fn text_meta(&mut self, ctx: &RunContext, message_id: &str, native: Value) {
+        self.ensure_text(ctx, message_id, Some(native));
+    }
+
+    fn end_text(
+        &mut self,
+        ctx: &RunContext,
+        message_id: &str,
+        native: Option<Value>,
+        text: Option<String>,
+        global_text: &mut String,
+    ) {
+        if let Some(native) = native {
+            self.text_meta(ctx, message_id, native);
+        } else if !matches!(self.open, Some((false, _))) {
+            self.ensure_text(ctx, message_id, None);
+        }
+        if let Some(final_text) = text
+            && final_text != self.text_buf
+        {
+            if global_text.ends_with(&self.text_buf) {
+                global_text.truncate(global_text.len() - self.text_buf.len());
+            }
+            global_text.push_str(&final_text);
+            self.text_buf = final_text;
+        }
+        self.close(ctx, message_id);
     }
 
     fn push_text(&mut self, chunk: &str) {
@@ -2394,6 +2453,8 @@ async fn run_agent_inner(
                                 provider: None,
                                 model: None,
                                 stop_reason: None,
+
+                                native: None,
                             },
                             metadata: None,
                         },
@@ -3365,6 +3426,26 @@ async fn run_agent_inner(
                 break;
             };
             match event {
+                Ok(ProviderEvent::TextStart { native }) => {
+                    timing.record_first_token();
+                    if !step_first_token {
+                        step_first_token = true;
+                        ctx.emit(
+                            "session.step.first-token",
+                            json!({"sessionID": ctx.chat_id, "assistantMessageID": &step_message_id}),
+                        );
+                    }
+                    parts.ensure_text(&ctx, &step_message_id, native);
+                }
+                Ok(ProviderEvent::TextMeta { native }) => {
+                    parts.text_meta(&ctx, &step_message_id, native);
+                }
+                Ok(ProviderEvent::TextEnd {
+                    native,
+                    text: final_text,
+                }) => {
+                    parts.end_text(&ctx, &step_message_id, native, final_text, &mut text);
+                }
                 Ok(ProviderEvent::Text(chunk)) => {
                     timing.record_first_token();
                     if !step_first_token {
@@ -3374,7 +3455,7 @@ async fn run_agent_inner(
                             json!({"sessionID": ctx.chat_id, "assistantMessageID": &step_message_id}),
                         );
                     }
-                    let ordinal = parts.ensure_text(&ctx, &step_message_id);
+                    let ordinal = parts.ensure_text(&ctx, &step_message_id, None);
                     ctx.emit(
                         "session.text.delta",
                         json!({"sessionID": ctx.chat_id, "assistantMessageID": &step_message_id, "ordinal": ordinal, "delta": chunk}),
@@ -3562,6 +3643,10 @@ async fn run_agent_inner(
                             json!({"sessionID": ctx.chat_id, "assistantMessageID": &step_message_id, "id": cid, "text": call.arguments}),
                         );
                     }
+                }
+                Ok(ProviderEvent::ToolCallMeta { index, native }) => {
+                    let call = calls.entry(index).or_default();
+                    merge_native_metadata(&mut call.native, Some(native));
                 }
                 Ok(ProviderEvent::ToolCall {
                     index,
@@ -3898,6 +3983,7 @@ async fn run_agent_inner(
             carried_text.clear();
             length_continuations = 0;
             let reasoning_parts = parts.recorded_parts();
+            let text_native = parts.text_native_content();
             if !reasoning_parts.is_empty()
                 && let Some(writer) = rollout.as_mut()
             {
@@ -3947,6 +4033,7 @@ async fn run_agent_inner(
                         &ctx.model,
                         finish_reason.clone(),
                         record_id.as_deref(),
+                        text_native.as_ref(),
                     )
                     .await as i64;
                     if seq > 0 {
@@ -3961,6 +4048,7 @@ async fn run_agent_inner(
                                 text: final_text.clone(),
                                 calls: Vec::new(),
                                 reasoning: reasoning_parts.clone(),
+                                text_native: text_native.clone(),
                                 tokens: step_tokens.take(),
                                 model: Some(model_ref_now.clone()),
                                 agent: Some(ctx.scope.clone()),
@@ -3980,7 +4068,11 @@ async fn run_agent_inner(
                 );
             }
             if !final_text.is_empty() || !reasoning_parts.is_empty() {
-                messages.push(ChatMessage::assistant(&final_text).with_reasoning(reasoning_parts));
+                messages.push(
+                    ChatMessage::assistant(&final_text)
+                        .with_reasoning(reasoning_parts)
+                        .with_text_native(text_native),
+                );
             }
             // Idle boundary (upstream drain): steers take priority; otherwise
             // exactly one queued item delivers before reevaluating idle.
@@ -4136,12 +4228,14 @@ async fn run_agent_inner(
         let tool_calls: Vec<ToolCall> = calls
             .into_iter()
             .map(|(index, call)| {
+                let call_native = call.native.map(|native| parts.native_content(native));
                 ToolCall::function(
                     call.id.unwrap_or_else(|| format!("call_{index}")),
                     call.name.unwrap_or_default(),
                     call.arguments,
                 )
                 .with_custom_header(call.custom_header.as_deref())
+                .with_native(call_native)
             })
             .collect();
         // Parse arguments once, before any batch planning or dispatch. A
@@ -4212,6 +4306,7 @@ async fn run_agent_inner(
         }
         empty_tool_call_retries = 0;
         let reasoning_parts = parts.recorded_parts();
+        let text_native = parts.text_native_content();
         if !reasoning_parts.is_empty()
             && let Some(writer) = rollout.as_mut()
         {
@@ -4236,6 +4331,7 @@ async fn run_agent_inner(
                 &ctx.model,
                 finish_reason.clone(),
                 record_id.as_deref(),
+                text_native.as_ref(),
             )
             .await as i64;
             if seq > 0 {
@@ -4250,6 +4346,7 @@ async fn run_agent_inner(
                         text: assistant_text.clone(),
                         calls: Vec::new(),
                         reasoning: reasoning_parts.clone(),
+                        text_native: text_native.clone(),
                         tokens: step_tokens.take(),
                         model: Some(model_ref_now.clone()),
                         agent: Some(ctx.scope.clone()),
@@ -4272,7 +4369,9 @@ async fn run_agent_inner(
             );
             if !assistant_text.is_empty() || !reasoning_parts.is_empty() {
                 messages.push(
-                    ChatMessage::assistant(&assistant_text).with_reasoning(reasoning_parts.clone()),
+                    ChatMessage::assistant(&assistant_text)
+                        .with_reasoning(reasoning_parts.clone())
+                        .with_text_native(text_native.clone()),
                 );
             }
         } else {
@@ -4288,7 +4387,8 @@ async fn run_agent_inner(
                     },
                     tool_calls.clone(),
                 )
-                .with_reasoning(reasoning_parts.clone()),
+                .with_reasoning(reasoning_parts.clone())
+                .with_text_native(text_native.clone()),
             );
         }
         for call in &tool_calls {
@@ -4302,6 +4402,7 @@ async fn run_agent_inner(
                     &call.function.name,
                     &call.function.arguments,
                     call.custom_header.as_deref(),
+                    call.native.as_ref(),
                 )
                 .await as i64;
             }
@@ -4419,10 +4520,11 @@ async fn run_agent_inner(
                     .expect("parallel batch requires valid arguments");
                 // Called publishes before dispatch (upstream order);
                 // the main loop skips ready calls.
-                ctx.emit(
-                    "session.tool.called",
-                    json!({"sessionID": ctx.chat_id, "assistantMessageID": &step_message_id, "id": &call.id, "input": canonical_tool_input_value(args), "executed": false}),
-                );
+                let mut called = json!({"sessionID": ctx.chat_id, "assistantMessageID": &step_message_id, "id": &call.id, "input": canonical_tool_input_value(args), "executed": false});
+                if let Some(native) = call.native.as_ref().and_then(|part| part.native.as_ref()) {
+                    called["native"] = native.clone();
+                }
+                ctx.emit("session.tool.called", called);
                 groups
                     .entry(resource_key(&call.function.name, args, index))
                     .or_default()
@@ -4540,10 +4642,13 @@ async fn run_agent_inner(
                                 }),
                             )
                             .await;
-                        ctx.emit(
-                            "session.tool.called",
-                            json!({"sessionID": ctx.chat_id, "assistantMessageID": &step_message_id, "id": &call.id, "input": canonical_tool_input_value(&args), "executed": false}),
-                        );
+                        let mut called = json!({"sessionID": ctx.chat_id, "assistantMessageID": &step_message_id, "id": &call.id, "input": canonical_tool_input_value(&args), "executed": false});
+                        if let Some(native) =
+                            call.native.as_ref().and_then(|part| part.native.as_ref())
+                        {
+                            called["native"] = native.clone();
+                        }
+                        ctx.emit("session.tool.called", called);
                         ctx.emit(
                             "session.tool.failed",
                             json!({"sessionID": ctx.chat_id, "assistantMessageID": &step_message_id, "id": &call.id, "error": {"type": "permission.rejected", "message": notice}, "executed": false}),
@@ -4559,10 +4664,11 @@ async fn run_agent_inner(
             // Called (it fails terminally as tool.input-json below).
             let args_ok = args_result.is_ok();
             if args_ok && !ready {
-                ctx.emit(
-                    "session.tool.called",
-                    json!({"sessionID": ctx.chat_id, "assistantMessageID": &step_message_id, "id": &call.id, "input": canonical_tool_input_value(&args), "executed": false}),
-                );
+                let mut called = json!({"sessionID": ctx.chat_id, "assistantMessageID": &step_message_id, "id": &call.id, "input": canonical_tool_input_value(&args), "executed": false});
+                if let Some(native) = call.native.as_ref().and_then(|part| part.native.as_ref()) {
+                    called["native"] = native.clone();
+                }
+                ctx.emit("session.tool.called", called);
             }
             let mut outcome = if let Err(error) = args_result {
                 ToolOutcome::err_class(
@@ -5905,6 +6011,7 @@ fn entry_add_call(
                 text: String::new(),
                 calls: Vec::new(),
                 reasoning: reasoning.to_vec(),
+                text_native: None,
                 tokens: step_tokens.take(),
                 model: Some(model_ref.clone()),
                 agent: Some(scope.to_string()),
@@ -5929,6 +6036,7 @@ fn entry_add_call(
             output: None,
             is_error: false,
             header: call.custom_header.clone(),
+            native: call.native.clone(),
         });
     }
 }
@@ -6456,6 +6564,7 @@ struct PartialCall {
     name: Option<String>,
     arguments: String,
     custom_header: Option<String>,
+    native: Option<Value>,
 }
 
 async fn finish_aborted(
@@ -7555,6 +7664,75 @@ return await tools.read({ file_path: "a.txt" })"#;
     struct ReplayCaptureState {
         counter: Arc<AtomicUsize>,
         requests: Arc<Mutex<Vec<Value>>>,
+    }
+
+    async fn mock_gemini_native_provider(
+        axum::extract::State(state): axum::extract::State<ReplayCaptureState>,
+        Json(body): Json<Value>,
+    ) -> Response {
+        state.requests.lock().unwrap().push(body);
+        let turn = state.counter.fetch_add(1, Ordering::SeqCst);
+        let chunk = match turn {
+            0 => json!({
+                "candidates": [{
+                    "content": {
+                        "role": "model",
+                        "parts": [
+                            {"text": "plan", "thought": true, "thoughtSignature": "thought_sig"},
+                            {"text": "Looking", "thoughtSignature": "text_sig"},
+                            {
+                                "functionCall": {
+                                    "id": "call_g1",
+                                    "name": "read",
+                                    "args": {"file_path": "a.txt"},
+                                },
+                                "thoughtSignature": "tool_sig",
+                            },
+                        ],
+                    },
+                    "finishReason": "STOP",
+                }],
+                "usageMetadata": {
+                    "promptTokenCount": 10,
+                    "candidatesTokenCount": 5,
+                    "thoughtsTokenCount": 2,
+                    "totalTokenCount": 17,
+                },
+            }),
+            1 => json!({
+                "candidates": [{
+                    "content": {
+                        "role": "model",
+                        "parts": [{"text": "Done"}],
+                    },
+                    "finishReason": "STOP",
+                }],
+                "usageMetadata": {
+                    "promptTokenCount": 12,
+                    "candidatesTokenCount": 2,
+                    "totalTokenCount": 14,
+                },
+            }),
+            _ => json!({
+                "candidates": [{
+                    "content": {
+                        "role": "model",
+                        "parts": [{"text": "Again"}],
+                    },
+                    "finishReason": "STOP",
+                }],
+                "usageMetadata": {
+                    "promptTokenCount": 20,
+                    "candidatesTokenCount": 2,
+                    "totalTokenCount": 22,
+                },
+            }),
+        };
+        let body = format!("data: {chunk}\n\n");
+        Response::builder()
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .body(Body::from(body))
+            .unwrap()
     }
 
     async fn mock_anthropic_reasoning_provider(
@@ -8815,6 +8993,196 @@ return await tools.read({ file_path: "a.txt" })"#;
         assert_eq!(native.1.as_deref(), Some("openai"));
         assert_eq!(native.2.as_deref(), Some("openai"));
         assert_eq!(native.3.as_deref(), Some("gpt-5"));
+    }
+
+    fn gemini_test_context(
+        dir: &tempfile::TempDir,
+        store: ChatStore,
+        provider: Provider,
+        chat_id: &str,
+    ) -> RunContext {
+        let (tx, _rx) = broadcast::channel(512);
+        RunContext {
+            group: None,
+            chat_id: chat_id.to_string(),
+            workspace_id: "ws-harness".to_string(),
+            workspace: dir.path().to_path_buf(),
+            role: Some("General".to_string()),
+            scope: "general".to_string(),
+            depth: 0,
+            file_access: crate::FileAccess::Read,
+            model: "gemini-3-pro".to_string(),
+            temperature: 0.0,
+            images: Vec::new(),
+            provider,
+            store,
+            questions: Arc::new(QuestionBroker::new()),
+            tx,
+            latest: Arc::new(Mutex::new(None)),
+            steering: Arc::new(Mutex::new(VecDeque::new())),
+            follow_up: Arc::new(Mutex::new(VecDeque::new())),
+            checkpoint: None,
+            cancel: CancellationToken::new(),
+            config: None,
+            on_job_done: None,
+            permission_asker: None,
+            message_id: None,
+            tool_call_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn gemini_thought_signatures_replay_across_tool_and_history_reload() {
+        use stark_providers::ProviderProtocol;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let state = ReplayCaptureState {
+            counter: Arc::new(AtomicUsize::new(0)),
+            requests: Arc::new(Mutex::new(Vec::new())),
+        };
+        let app = Router::new()
+            .route(
+                "/models/gemini-3-pro:streamGenerateContent",
+                post(mock_gemini_native_provider),
+            )
+            .with_state(state.clone());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "hello").unwrap();
+        let store = ChatStore::open(dir.path()).await.unwrap();
+        let provider = Provider::new(ProviderConfig {
+            mode: "google".to_string(),
+            base_url: format!("http://{address}"),
+            api_key: "test-key".to_string(),
+            model: "gemini-3-pro".to_string(),
+        })
+        .unwrap()
+        .with_protocol(ProviderProtocol::Gemini);
+        let mut ctx =
+            gemini_test_context(&dir, store.clone(), provider.clone(), "gemini-native-chat");
+        let (events_tx, _) = broadcast::channel(512);
+        ctx.tx = events_tx;
+        let mut events = ctx.tx.subscribe();
+        run_agent(ctx, "read a.txt".to_string()).await.unwrap();
+
+        let expected_model_parts = json!([
+            {"text": "plan", "thought": true, "thoughtSignature": "thought_sig"},
+            {"text": "Looking", "thoughtSignature": "text_sig"},
+            {
+                "functionCall": {
+                    "id": "call_g1",
+                    "name": "read",
+                    "args": {"file_path": "a.txt"},
+                },
+                "thoughtSignature": "tool_sig",
+            },
+        ]);
+        let requests = state.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        let contents = requests[1]["contents"].as_array().expect("contents");
+        let model = contents
+            .iter()
+            .find(|content| content["role"] == json!("model"))
+            .expect("model content");
+        assert_eq!(model["parts"], expected_model_parts, "{model}");
+
+        let rollout =
+            stark_store::rollout::find_rollout(store.harness_root(), "gemini-native-chat")
+                .expect("rollout");
+        let lines = stark_store::rollout::read_rollout(&rollout);
+        let reasoning_native = lines
+            .iter()
+            .find_map(|line| match &line.item {
+                stark_store::rollout::RolloutItem::ResponseItem {
+                    payload: stark_store::rollout::ResponseItemPayload::Reasoning { native, .. },
+                    ..
+                } => native.clone(),
+                _ => None,
+            })
+            .expect("reasoning native");
+        assert_eq!(reasoning_native, json!({"thoughtSignature": "thought_sig"}));
+        let message_native =
+            lines
+                .iter()
+                .find_map(|line| match &line.item {
+                    stark_store::rollout::RolloutItem::ResponseItem {
+                        payload:
+                            stark_store::rollout::ResponseItemPayload::Message { role, native, .. },
+                        ..
+                    } if role == "assistant" => native.clone(),
+                    _ => None,
+                })
+                .expect("message native");
+        assert_eq!(
+            message_native.native,
+            json!({"thoughtSignature": "text_sig"})
+        );
+        assert_eq!(message_native.provider.as_deref(), Some("google"));
+        assert_eq!(message_native.model.as_deref(), Some("gemini-3-pro"));
+        assert_eq!(message_native.metadata_key.as_deref(), Some("google"));
+        let call_native = lines
+            .iter()
+            .find_map(|line| match &line.item {
+                stark_store::rollout::RolloutItem::ResponseItem {
+                    payload: stark_store::rollout::ResponseItemPayload::FunctionCall { native, .. },
+                    ..
+                } => native.clone(),
+                _ => None,
+            })
+            .expect("call native");
+        assert_eq!(call_native.native, json!({"thoughtSignature": "tool_sig"}));
+        assert_eq!(call_native.metadata_key.as_deref(), Some("google"));
+
+        let mut collected = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            collected.push(event);
+        }
+        let text_ended = collected
+            .iter()
+            .find(|event| event.event == "session.text.ended")
+            .expect("text ended");
+        assert_eq!(
+            text_ended.data["native"],
+            json!({"thoughtSignature": "text_sig"})
+        );
+        let tool_called = collected
+            .iter()
+            .find(|event| event.event == "session.tool.called")
+            .expect("tool called");
+        assert_eq!(
+            tool_called.data["native"],
+            json!({"thoughtSignature": "tool_sig"})
+        );
+        let reasoning_ended = collected
+            .iter()
+            .find(|event| event.event == "session.reasoning.ended")
+            .expect("reasoning ended");
+        assert_eq!(
+            reasoning_ended.data["native"],
+            json!({"thoughtSignature": "thought_sig"})
+        );
+
+        // A second run reloads history from the rollout and must replay all
+        // three signatures on the historical assistant turn.
+        let ctx2 = gemini_test_context(&dir, store, provider, "gemini-native-chat");
+        run_agent(ctx2, "again".to_string()).await.unwrap();
+        let requests = state.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        let contents = requests[2]["contents"].as_array().expect("contents");
+        let models: Vec<&Value> = contents
+            .iter()
+            .filter(|content| content["role"] == json!("model"))
+            .collect();
+        assert!(
+            models
+                .iter()
+                .any(|model| model["parts"] == expected_model_parts),
+            "history replay lost signatures: {models:?}"
+        );
     }
 
     #[tokio::test]

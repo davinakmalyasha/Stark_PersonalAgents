@@ -694,22 +694,27 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
     Ok(Value::Object(body))
 }
 
-fn responses_hosted_tool_name(item_type: &str) -> Option<&'static str> {
+fn responses_hosted_tool_name(item_type: &str, xai: bool) -> Option<&'static str> {
     Some(match item_type {
         "web_search_call" => "web_search",
         "file_search_call" => "file_search",
         "code_interpreter_call" => "code_interpreter",
         "mcp_call" => "mcp",
-        "web_search_preview_call" => "web_search_preview",
-        "computer_call" => "computer_use",
         "image_generation_call" => "image_generation",
+        "x_search_call" if xai => "x_search",
+        "web_search_preview_call" if !xai => "web_search_preview",
+        "computer_call" if !xai => "computer_use",
         "video_metadata_call"
         | "video_metadata_call_output"
         | "video_read_call"
-        | "video_read_call_output" => "video_read",
-        "reasoning_deadline" => "reasoning_deadline",
-        "current_time_reminder" => "current_time_reminder",
-        "clock_call" | "clock_call_output" => "clock",
+        | "video_read_call_output"
+            if !xai =>
+        {
+            "video_read"
+        }
+        "reasoning_deadline" if !xai => "reasoning_deadline",
+        "current_time_reminder" if !xai => "current_time_reminder",
+        "clock_call" | "clock_call_output" if !xai => "clock",
         _ => return None,
     })
 }
@@ -723,7 +728,7 @@ fn insert_if_present(output: &mut Map<String, Value>, key: &str, item: &Map<Stri
 fn responses_hosted_tool_input(item_type: &str, item: &Map<String, Value>) -> Value {
     let mut output = Map::new();
     match item_type {
-        "web_search_call" | "web_search_preview_call" | "computer_call" => {
+        "web_search_call" | "web_search_preview_call" | "computer_call" | "x_search_call" => {
             return item
                 .get("action")
                 .cloned()
@@ -782,25 +787,17 @@ fn hosted_image_generation_result(
         message: "OpenAI Responses returned a malformed image_generation_call item".to_string(),
         status: Some(200),
     };
-    if let Some(status) = item.get("status")
-        && !status.is_string()
-    {
-        return Err(malformed());
-    }
-    if let Some(format) = item.get("output_format")
-        && !matches!(format.as_str(), Some("png" | "jpeg" | "webp"))
-    {
-        return Err(malformed());
-    }
-    if let Some(revised) = item.get("revised_prompt")
-        && !revised.is_null()
-        && !revised.is_string()
-    {
-        return Err(malformed());
-    }
+    // Upstream `ImageGenerationCallItem`: result/output_format are optional
+    // nullable strings; unknown fields (status, revised_prompt, ...) are
+    // ignored by the struct schema.
     let result = match item.get("result") {
         None | Some(Value::Null) => None,
         Some(Value::String(result)) => Some(result.as_str()),
+        Some(_) => return Err(malformed()),
+    };
+    let output_format = match item.get("output_format") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(format)) => Some(format.as_str()),
         Some(_) => return Err(malformed()),
     };
     if let Some(result) = result.filter(|result| !result.is_empty()) {
@@ -810,10 +807,7 @@ fn hosted_image_generation_result(
                 message: "OpenAI Responses returned invalid image base64".to_string(),
                 status: Some(200),
             })?;
-        let format = item
-            .get("output_format")
-            .and_then(Value::as_str)
-            .unwrap_or("png");
+        let format = output_format.unwrap_or("png");
         let content = json!([{
             "type": "file",
             "uri": format!("data:image/{format};base64,{result}"),
@@ -827,25 +821,134 @@ fn hosted_image_generation_result(
     Ok((Value::Object(item.clone()), false, None))
 }
 
-fn is_known_responses_hosted_item(item_type: &str) -> bool {
-    matches!(
-        item_type,
-        "web_search_call"
-            | "file_search_call"
-            | "code_interpreter_call"
-            | "mcp_call"
-            | "web_search_preview_call"
-            | "computer_call"
-            | "image_generation_call"
-            | "video_metadata_call"
-            | "video_metadata_call_output"
-            | "video_read_call"
-            | "video_read_call_output"
-            | "reasoning_deadline"
-            | "current_time_reminder"
-            | "clock_call"
-            | "clock_call_output"
-    )
+fn optional_string_field(item: &Map<String, Value>, key: &str) -> bool {
+    item.get(key).is_none_or(Value::is_string)
+}
+
+fn optional_null_string_field(item: &Map<String, Value>, key: &str) -> bool {
+    item.get(key)
+        .is_none_or(|value| value.is_null() || value.is_string())
+}
+
+fn optional_null_object_field(item: &Map<String, Value>, key: &str) -> bool {
+    item.get(key)
+        .is_none_or(|value| value.is_null() || value.is_object())
+}
+
+fn optional_array_strings_field(item: &Map<String, Value>, key: &str) -> bool {
+    item.get(key).is_none_or(|value| {
+        value
+            .as_array()
+            .is_some_and(|items| items.iter().all(Value::is_string))
+    })
+}
+
+fn optional_array_objects_field(item: &Map<String, Value>, key: &str) -> bool {
+    item.get(key).is_none_or(|value| {
+        value
+            .as_array()
+            .is_some_and(|items| items.iter().all(Value::is_object))
+    })
+}
+
+fn optional_null_array_objects_field(item: &Map<String, Value>, key: &str) -> bool {
+    item.get(key).is_none_or(|value| {
+        value.is_null()
+            || value
+                .as_array()
+                .is_some_and(|items| items.iter().all(Value::is_object))
+    })
+}
+
+fn required_string_field(item: &Map<String, Value>, key: &str) -> bool {
+    item.get(key).is_some_and(Value::is_string)
+}
+
+fn is_valid_common_hosted_item(item_type: &str, item: &Map<String, Value>) -> bool {
+    match item_type {
+        "web_search_call" => {
+            optional_string_field(item, "status") && optional_null_object_field(item, "action")
+        }
+        "file_search_call" => {
+            optional_string_field(item, "status")
+                && optional_array_strings_field(item, "queries")
+                && optional_null_array_objects_field(item, "results")
+        }
+        "code_interpreter_call" => {
+            optional_string_field(item, "status")
+                && optional_null_string_field(item, "code")
+                && optional_null_string_field(item, "container_id")
+                && optional_null_array_objects_field(item, "outputs")
+        }
+        "mcp_call" => {
+            optional_string_field(item, "status")
+                && optional_string_field(item, "server_label")
+                && optional_string_field(item, "name")
+                && optional_string_field(item, "arguments")
+                && optional_null_string_field(item, "output")
+        }
+        _ => false,
+    }
+}
+
+fn is_valid_openai_hosted_extension(item_type: &str, item: &Map<String, Value>) -> bool {
+    match item_type {
+        "reasoning_deadline" => required_string_field(item, "deadline"),
+        "current_time_reminder" => required_string_field(item, "current_time"),
+        "clock_call" | "clock_call_output" => required_string_field(item, "call_id"),
+        "video_metadata_call"
+        | "video_metadata_call_output"
+        | "video_read_call"
+        | "video_read_call_output" => required_string_field(item, "call_id"),
+        "computer_call" => {
+            optional_string_field(item, "status")
+                && optional_string_field(item, "call_id")
+                && optional_null_object_field(item, "action")
+                && optional_array_objects_field(item, "pending_safety_checks")
+        }
+        "web_search_preview_call" => {
+            optional_string_field(item, "status") && optional_null_object_field(item, "action")
+        }
+        "image_generation_call" => {
+            optional_string_field(item, "status")
+                && optional_null_string_field(item, "result")
+                && item
+                    .get("output_format")
+                    .is_none_or(|format| matches!(format.as_str(), Some("png" | "jpeg" | "webp")))
+                && optional_null_string_field(item, "revised_prompt")
+        }
+        _ => false,
+    }
+}
+
+fn is_valid_xai_hosted_extension(item_type: &str, item: &Map<String, Value>) -> bool {
+    match item_type {
+        "x_search_call" => {
+            optional_string_field(item, "status") && optional_null_object_field(item, "action")
+        }
+        "image_generation_call" => optional_string_field(item, "status"),
+        _ => false,
+    }
+}
+
+fn is_replayable_responses_hosted_item(
+    item_type: &str,
+    item: &Map<String, Value>,
+    xai: bool,
+) -> bool {
+    if is_valid_common_hosted_item(item_type, item) {
+        return true;
+    }
+    if xai {
+        is_valid_xai_hosted_extension(item_type, item)
+    } else {
+        is_valid_openai_hosted_extension(item_type, item)
+    }
+}
+
+fn valid_responses_hosted_item_id(id: &str) -> bool {
+    id.find('_')
+        .is_some_and(|index| index > 0 && index < id.len() - 1)
 }
 
 fn hosted_tool_result_text(result: &HostedToolResult) -> String {
@@ -939,16 +1042,19 @@ fn lower_hosted_tool_call(
         .native
         .as_ref()
         .and_then(|native| native.get("itemId"))
-        .and_then(Value::as_str);
+        .and_then(Value::as_str)
+        .filter(|id| valid_responses_hosted_item_id(id));
+    let current_key = crate::metadata_key(ProviderProtocol::OpenAiResponses, input.config);
+    let xai = is_xai_responses(input.config);
     if result.result_type.is_none()
         && !result.is_error
-        && input.config.mode.eq_ignore_ascii_case("openai")
+        && result.metadata_key.as_deref() == Some(current_key.as_str())
         && let Some(item) = result.content.as_object()
+        && item.get("id").and_then(Value::as_str) == expected_id
         && item
             .get("type")
             .and_then(Value::as_str)
-            .is_some_and(is_known_responses_hosted_item)
-        && item.get("id").and_then(Value::as_str) == expected_id
+            .is_some_and(|item_type| is_replayable_responses_hosted_item(item_type, item, xai))
     {
         items.push(Value::Object(item.clone()));
         return Ok(());
@@ -1082,6 +1188,7 @@ struct ToolState {
 
 #[derive(Default)]
 pub(crate) struct ResponsesStreamParser {
+    xai: bool,
     output_items: HashMap<u64, String>,
     tools: HashMap<String, ToolState>,
     next_tool_index: usize,
@@ -1095,6 +1202,13 @@ pub(crate) struct ResponsesStreamParser {
 }
 
 impl ResponsesStreamParser {
+    pub(crate) fn for_config(config: &ProviderConfig) -> Self {
+        Self {
+            xai: is_xai_responses(config),
+            ..Self::default()
+        }
+    }
+
     fn mint_id(&mut self, prefix: &str) -> String {
         self.next_fallback_id += 1;
         format!("{prefix}_{}", self.next_fallback_id)
@@ -1395,6 +1509,9 @@ impl ResponsesStreamParser {
         item: &Map<String, Value>,
     ) -> Result<Vec<ProviderEvent>, ProviderError> {
         let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
+        if responses_hosted_tool_name(item_type, self.xai).is_some() {
+            return self.finish_hosted_item(item);
+        }
         match item_type {
             "message" => {
                 let mut text = String::new();
@@ -1433,21 +1550,6 @@ impl ResponsesStreamParser {
                 Ok(events)
             }
             "function_call" | "custom_tool_call" => Ok(self.finish_tool_item(resolved, item)),
-            "web_search_call"
-            | "file_search_call"
-            | "code_interpreter_call"
-            | "mcp_call"
-            | "web_search_preview_call"
-            | "computer_call"
-            | "image_generation_call"
-            | "video_metadata_call"
-            | "video_metadata_call_output"
-            | "video_read_call"
-            | "video_read_call_output"
-            | "reasoning_deadline"
-            | "current_time_reminder"
-            | "clock_call"
-            | "clock_call_output" => self.finish_hosted_item(item),
             "reasoning" => {
                 let opened = self.reasoning_ids.remove(resolved);
                 let streamed = self.reasoning_streamed.remove(resolved);
@@ -1488,21 +1590,28 @@ impl ResponsesStreamParser {
             return Ok(Vec::new());
         };
         let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
-        let Some(name) = responses_hosted_tool_name(item_type) else {
+        let Some(name) = responses_hosted_tool_name(item_type, self.xai) else {
             return Ok(Vec::new());
         };
         let input = responses_hosted_tool_input(item_type, item);
         let index = self.next_tool_index;
         self.next_tool_index += 1;
         let native = json!({"itemId": id});
-        let mut events = vec![ProviderEvent::ToolCall {
-            index,
-            id: Some(id.to_string()),
-            name: Some(name.to_string()),
-            arguments: Some(js_json(&input)),
-            provider_executed: true,
-        }];
-        let (content, is_error, result_type) = if item_type == "image_generation_call" {
+        let mut events = vec![
+            ProviderEvent::ToolCall {
+                index,
+                id: Some(id.to_string()),
+                name: Some(name.to_string()),
+                arguments: Some(js_json(&input)),
+                provider_executed: true,
+            },
+            ProviderEvent::ToolCallMeta {
+                index,
+                native: native.clone(),
+            },
+        ];
+        let (content, is_error, result_type) = if item_type == "image_generation_call" && !self.xai
+        {
             hosted_image_generation_result(item)?
         } else if let Some(error) = item.get("error").filter(|error| !error.is_null()) {
             (error.clone(), true, None)
@@ -2999,7 +3108,7 @@ mod tests {
         let events = parser
             .parse_event(&json!({"type": "response.output_item.done", "item": item}).to_string())
             .unwrap();
-        assert_eq!(events.len(), 2);
+        assert_eq!(events.len(), 3);
         match &events[0] {
             ProviderEvent::ToolCall {
                 index: 0,
@@ -3019,6 +3128,11 @@ mod tests {
         }
         assert!(matches!(
             &events[1],
+            ProviderEvent::ToolCallMeta { index: 0, native }
+                if native == &json!({"itemId": "ws_1"})
+        ));
+        assert!(matches!(
+            &events[2],
             ProviderEvent::ToolResult {
                 id,
                 name,
@@ -3046,6 +3160,11 @@ mod tests {
             .unwrap();
         assert!(matches!(
             &events[1],
+            ProviderEvent::ToolCallMeta { native, .. }
+                if native == &json!({"itemId": "ig_1"})
+        ));
+        assert!(matches!(
+            &events[2],
             ProviderEvent::ToolResult { id, name, content, is_error: false, result_type: Some(result_type), native: Some(native) }
                 if id == "ig_1"
                     && name == "image_generation"
@@ -3096,12 +3215,13 @@ mod tests {
         );
     }
 
-    fn hosted_call(
+    fn hosted_call_scoped(
         id: &str,
         name: &str,
         content: Value,
         is_error: bool,
         result_type: Option<&str>,
+        metadata_key: &str,
     ) -> ToolCall {
         ToolCall::function(id, name, "{}")
             .with_provider_executed(true)
@@ -3109,8 +3229,19 @@ mod tests {
                 content,
                 is_error,
                 result_type: result_type.map(str::to_string),
+                metadata_key: Some(metadata_key.to_string()),
                 native: Some(json!({"itemId": id})),
             }))
+    }
+
+    fn hosted_call(
+        id: &str,
+        name: &str,
+        content: Value,
+        is_error: bool,
+        result_type: Option<&str>,
+    ) -> ToolCall {
+        hosted_call_scoped(id, name, content, is_error, result_type, "openai")
     }
 
     fn hosted_body(config: &ProviderConfig, messages: &[ChatMessage], store: bool) -> Value {
@@ -3438,5 +3569,235 @@ mod tests {
                 ],
             }])
         );
+    }
+
+    #[test]
+    fn stream_parser_scopes_xai_hosted_tools_and_schema_parity() {
+        let mut xai = ResponsesStreamParser::for_config(&test_config("xai", "grok-4.5"));
+        let search = json!({
+            "type": "x_search_call",
+            "id": "x_search_1",
+            "status": "completed",
+            "action": {"query": "news"},
+        });
+        let events = xai
+            .parse_event(&json!({"type": "response.output_item.done", "item": search}).to_string())
+            .unwrap();
+        assert!(matches!(
+            &events[0],
+            ProviderEvent::ToolCall { id: Some(id), name: Some(name), arguments: Some(arguments), provider_executed: true, .. }
+                if id == "x_search_1"
+                    && name == "x_search"
+                    && serde_json::from_str::<Value>(arguments).unwrap() == json!({"query": "news"})
+        ));
+        assert!(matches!(
+            &events[1],
+            ProviderEvent::ToolCallMeta { native, .. }
+                if native == &json!({"itemId": "x_search_1"})
+        ));
+        assert!(matches!(
+            &events[2],
+            ProviderEvent::ToolResult { id, name, content, is_error: false, result_type: None, native: Some(native) }
+                if id == "x_search_1"
+                    && name == "x_search"
+                    && content.as_ref() == &search
+                    && native.as_ref() == &json!({"itemId": "x_search_1"})
+        ));
+
+        let image = json!({
+            "type": "image_generation_call",
+            "id": "ig_1",
+            "status": "completed",
+            "result": "AQID",
+        });
+        let events = xai
+            .parse_event(&json!({"type": "response.output_item.done", "item": image}).to_string())
+            .unwrap();
+        assert!(matches!(
+            &events[2],
+            ProviderEvent::ToolResult { id, name, content, is_error: false, result_type: None, .. }
+                if id == "ig_1" && name == "image_generation" && content.as_ref() == &image
+        ));
+        // OpenAI extensions are not xAI hosted tools.
+        let openai_only = json!({
+            "type": "computer_call",
+            "id": "computer_1",
+            "status": "completed",
+        });
+        assert!(
+            xai.parse_event(
+                &json!({"type": "response.output_item.done", "item": openai_only}).to_string()
+            )
+            .unwrap()
+            .is_empty()
+        );
+
+        let mut openai = ResponsesStreamParser::default();
+        assert!(
+            openai
+                .parse_event(
+                    &json!({"type": "response.output_item.done", "item": search}).to_string()
+                )
+                .unwrap()
+                .is_empty()
+        );
+        let odd = openai
+            .parse_event(
+                &json!({
+                    "type": "response.output_item.done",
+                    "item": {
+                        "type": "image_generation_call",
+                        "id": "ig_gif",
+                        "status": 7,
+                        "result": "AQID",
+                        "output_format": "gif",
+                    },
+                })
+                .to_string(),
+            )
+            .unwrap();
+        assert!(matches!(
+            &odd[2],
+            ProviderEvent::ToolResult { content, result_type: Some(result_type), .. }
+                if result_type == "content"
+                    && content.as_ref() == &json!([{
+                        "type": "file",
+                        "uri": "data:image/gif;base64,AQID",
+                        "mime": "image/gif",
+                    }])
+        ));
+    }
+
+    #[test]
+    fn replays_hosted_tools_only_for_matching_route_metadata_and_shape() {
+        let xai = test_config("xai", "grok-4.5");
+        let x_search = json!({
+            "type": "x_search_call",
+            "id": "x_search_1",
+            "status": "completed",
+            "action": {"query": "news"},
+        });
+        let web = json!({"type": "web_search_call", "id": "ws_1", "status": "completed"});
+        let image = json!({
+            "type": "image_generation_call",
+            "id": "ig_1",
+            "status": "completed",
+            "result": "AQID",
+        });
+        let computer = json!({
+            "type": "computer_call",
+            "id": "computer_1",
+            "status": "completed",
+        });
+        let messages = vec![
+            ChatMessage::assistant_tool_calls(
+                None,
+                vec![hosted_call_scoped(
+                    "x_search_1",
+                    "x_search",
+                    x_search.clone(),
+                    false,
+                    None,
+                    "xai",
+                )],
+            ),
+            ChatMessage::assistant_tool_calls(
+                None,
+                vec![hosted_call_scoped(
+                    "ws_1",
+                    "web_search",
+                    web.clone(),
+                    false,
+                    None,
+                    "xai",
+                )],
+            ),
+            ChatMessage::assistant_tool_calls(
+                None,
+                vec![hosted_call_scoped(
+                    "ig_1",
+                    "image_generation",
+                    image.clone(),
+                    false,
+                    None,
+                    "xai",
+                )],
+            ),
+            ChatMessage::assistant_tool_calls(
+                None,
+                vec![hosted_call_scoped(
+                    "computer_1",
+                    "computer_use",
+                    computer.clone(),
+                    false,
+                    None,
+                    "xai",
+                )],
+            ),
+        ];
+        let body = hosted_body(&xai, &messages, true);
+        assert_eq!(
+            body["input"],
+            json!([
+                x_search,
+                web,
+                image,
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{
+                        "type": "input_text",
+                        "text": serde_json::to_string(&computer).unwrap(),
+                    }],
+                },
+            ])
+        );
+
+        // Wrong metadata key, invalid id, and malformed item shape fall back.
+        let openai = test_config("openai", "gpt-5.6");
+        let bad_key = ChatMessage::assistant_tool_calls(
+            None,
+            vec![hosted_call_scoped(
+                "x_search_1",
+                "x_search",
+                x_search.clone(),
+                false,
+                None,
+                "xai",
+            )],
+        );
+        let body = hosted_body(&openai, &[bad_key], true);
+        assert_eq!(body["input"][0]["content"][0]["type"], json!("input_text"));
+
+        let bad_id_item =
+            json!({"type": "web_search_call", "id": "bad ref", "status": "completed"});
+        let bad_id = ChatMessage::assistant_tool_calls(
+            None,
+            vec![hosted_call_scoped(
+                "bad ref",
+                "web_search",
+                bad_id_item.clone(),
+                false,
+                None,
+                "openai",
+            )],
+        );
+        let body = hosted_body(&openai, &[bad_id], true);
+        assert_eq!(body["input"][0]["content"][0]["type"], json!("input_text"));
+
+        let bad_shape = json!({"type": "web_search_call", "id": "ws_1", "action": "search"});
+        let malformed = ChatMessage::assistant_tool_calls(
+            None,
+            vec![hosted_call_scoped(
+                "ws_1",
+                "web_search",
+                bad_shape.clone(),
+                false,
+                None,
+                "openai",
+            )],
+        );
+        let body = hosted_body(&openai, &[malformed], true);
+        assert_eq!(body["input"][0]["content"][0]["type"], json!("input_text"));
     }
 }

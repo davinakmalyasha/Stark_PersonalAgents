@@ -294,8 +294,10 @@ service-tier, reasoning mode/context/summary, allowed-tools choice, context
 management and persistent-reasoning body shape), request generation options
 (`top_p`, `presence_penalty`, `frequency_penalty`) and `toolChoice` from model
 native settings, provider-executed hosted tool items (web search, file search,
-code interpreter, MCP, computer use, image generation and hosted clock helpers)
-with native item replay or portable content fallback, upstream media lowering
+code interpreter, MCP, computer use, image generation and hosted clock helpers,
+route-scoped to OpenAI Responses or xAI Responses with metadata-key and schema
+validation on replay) with native item replay or portable content fallback,
+upstream media lowering
 (`input_image`, `input_file`/`file_url`, `input_audio` including PCM format,
 `input_video`, declared MIME/raw-base64 decoding, filename defaults and native
 `detail` metadata, plus xAI video file lowering), generated assistant media

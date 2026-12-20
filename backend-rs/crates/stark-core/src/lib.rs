@@ -3735,6 +3735,7 @@ async fn run_agent_inner(
                     *content,
                     is_error,
                     result_type,
+                    &parts.metadata_key,
                     native.map(|native| *native),
                 ),
                 Ok(ProviderEvent::Compaction { provider, text }) => {
@@ -6738,6 +6739,7 @@ struct PartialCall {
     hosted_result: Option<Box<HostedToolResult>>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn attach_hosted_tool_result(
     calls: &mut BTreeMap<usize, PartialCall>,
     id: String,
@@ -6745,12 +6747,14 @@ fn attach_hosted_tool_result(
     content: Value,
     is_error: bool,
     result_type: Option<String>,
+    metadata_key: &str,
     native: Option<Value>,
 ) {
     let hosted_result = Box::new(HostedToolResult {
         content,
         is_error,
         result_type,
+        metadata_key: Some(metadata_key.to_string()),
         native,
     });
     if let Some(call) = calls
@@ -13368,6 +13372,7 @@ return await tools.read({ file_path: "a.txt" })"#;
             json!([{"type": "web_search_result", "url": "https://example.com", "title": "Example"}])
         );
         assert!(!hosted.is_error);
+        assert_eq!(hosted.metadata_key.as_deref(), Some("claude"));
         assert_eq!(
             hosted.native,
             Some(json!({

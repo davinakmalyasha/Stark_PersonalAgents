@@ -813,6 +813,10 @@ pub struct HostedToolResult {
     /// Upstream `ToolResultValue.type` when it is not `json`/`error`
     /// (e.g. Responses hosted image results use `content`).
     pub result_type: Option<String>,
+    /// Route metadata key that produced the hosted result (upstream
+    /// `NativeMetadata` key, e.g. `openai`/`xai`). Replay only matches the
+    /// same route key.
+    pub metadata_key: Option<String>,
     /// Irreducible replay metadata (upstream `ToolResultPart.native`, e.g.
     /// Anthropic `{blockType, result}` or Responses `{itemId}`).
     pub native: Option<Value>,
@@ -3759,12 +3763,13 @@ impl Provider {
             })
         } else {
             let events = response.bytes_stream().eventsource();
+            let responses_parser = responses::ResponsesStreamParser::for_config(config);
             Box::pin(async_stream::try_stream! {
                 let mut events = Box::pin(events);
                 let mut saw_done = false;
                 let mut anthropic_parser =
                     anthropic::AnthropicStreamParser::new(anthropic_provider.clone());
-                let mut responses_parser = responses::ResponsesStreamParser::default();
+                let mut responses_parser = responses_parser;
                 loop {
                     // A stalled connection must surface as an error, not a hang.
                     let next = match tokio::time::timeout(idle, events.next()).await

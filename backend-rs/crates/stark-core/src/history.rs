@@ -792,6 +792,7 @@ pub fn entries_from_rollout(lines: &[RolloutLine]) -> Vec<Entry> {
                                         content: result.content.clone(),
                                         is_error: result.is_error,
                                         result_type: result.result_type.clone(),
+                                        metadata_key: result.metadata_key.clone(),
                                         native: result.native.clone(),
                                     })
                                 }),

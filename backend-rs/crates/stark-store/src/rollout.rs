@@ -81,6 +81,8 @@ pub struct HostedToolResultPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native: Option<Value>,
 }
 

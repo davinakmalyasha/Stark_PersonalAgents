@@ -523,6 +523,15 @@ impl SettingsState {
         crate::prefs::save(&self.live);
     }
 
+    /// Set the reduce-motion preference and persist.
+    pub fn set_reduce_motion(&mut self, motion: crate::prefs::ReduceMotion) {
+        if self.live.reduce_motion == motion {
+            return;
+        }
+        self.live.reduce_motion = motion;
+        crate::prefs::save(&self.live);
+    }
+
     /// Set the follow-up delivery preference and persist immediately.
     pub fn set_follow_up(&mut self, follow_up: crate::prefs::FollowUp) {
         if self.live.follow_up == follow_up {
@@ -1347,6 +1356,36 @@ fn language_row<S: SettingsHost + 'static>(_live: &crate::prefs::LivePrefs) -> E
         )
 }
 
+/// Reduce-motion row (upstream `settings.appearance.row.reduceMotion`): the
+/// whole card cycles System → On → Off, with the current choice trailing.
+fn reduce_motion_row<S: SettingsHost + 'static>(live: &crate::prefs::LivePrefs) -> El {
+    let current = live.reduce_motion;
+    row_card("settings-reduce-motion")
+        .items_center()
+        .on_press(|s: &mut S, tx: &mut rune::Tx| {
+            let next = s.settings().live.reduce_motion.toggled();
+            s.settings_mut().set_reduce_motion(next);
+            tx.instant();
+        })
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .child(heading(opencode_i18n::t!(
+                    "settings.appearance.row.reduceMotion.title"
+                )))
+                .child(muted(opencode_i18n::t!(
+                    "settings.appearance.row.reduceMotion.description"
+                ))),
+        )
+        .child(
+            text(current.label().to_string())
+                .key("settings-reduce-motion-select")
+                .font(text_style(11.0, 500.0))
+                .color(ink("#3ddc97")),
+        )
+}
+
 /// Follow-up behavior row (upstream `settings.general.row.followUpBehavior`):
 /// the whole card cycles Steer ↔ Queue, with the description naming the
 /// alternate chord from the canonical keymap.
@@ -1992,6 +2031,13 @@ pub fn settings_sheet<S: SettingsHost + 'static>(s: &SettingsState, width: f32, 
             },
         ));
 
+    let appearance = section("settings-section-appearance")
+        .child(section_head(
+            "Appearance",
+            icon_settings(13.0, ink("#71717a")),
+        ))
+        .child(reduce_motion_row::<S>(&s.live));
+
     // App updates (upstream `action.ts` + the `plugin.updater` stores).
     let updates = section("settings-section-updates")
         .child(section_head(
@@ -2354,6 +2400,7 @@ pub fn settings_sheet<S: SettingsHost + 'static>(s: &SettingsState, width: f32, 
             stick_bottom: false,
         })
         .child(preferences)
+        .child(appearance)
         .child(live)
         .child(updates)
         .child(backup)
@@ -2534,6 +2581,9 @@ mod tests {
             "settings-follow-up-behavior",
             "settings-pinch-zoom",
             "settings-spellcheck",
+            "settings-section-appearance",
+            "settings-reduce-motion",
+            "settings-reduce-motion-select",
         ] {
             assert!(rt.find(key).is_some(), "{key} mounted");
         }
@@ -2550,6 +2600,27 @@ mod tests {
         assert_eq!(rt.state.settings.live.language, None);
         assert!(rt.state.settings.live.pinch_zoom);
         assert!(!rt.state.settings.live.spellcheck);
+    }
+
+    #[test]
+    fn reduce_motion_row_renders_current_choice() {
+        let mut host = host(1280.0, 900.0);
+        host.settings.live.reduce_motion = crate::prefs::ReduceMotion::Off;
+        let env = Env::new(true, 1.0);
+        let mut rt = Runtime::new(host, view, (1280.0, 900.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("settings-reduce-motion").is_some());
+        let label = rt
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("settings-reduce-motion-select"))
+            .and_then(|element| element.text);
+        assert_eq!(
+            label.as_deref(),
+            Some(opencode_i18n::t!(
+                "settings.appearance.row.reduceMotion.off"
+            ))
+        );
     }
 
     #[test]

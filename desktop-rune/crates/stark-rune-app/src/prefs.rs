@@ -40,6 +40,69 @@ impl FollowUp {
     }
 }
 
+/// Motion preference (`settings.appearance.row.reduceMotion`): follow the
+/// system, or force motion on/off.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReduceMotion {
+    #[default]
+    System,
+    On,
+    Off,
+}
+
+impl<'de> Deserialize<'de> for ReduceMotion {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = Option::<String>::deserialize(deserializer)?;
+        Ok(Self::parse(name.as_deref().unwrap_or_default()))
+    }
+}
+
+impl ReduceMotion {
+    pub fn parse(name: &str) -> Self {
+        match name {
+            "on" => Self::On,
+            "off" => Self::Off,
+            _ => Self::System,
+        }
+    }
+
+    /// The stored pref name (upstream `ReduceMotion.name()`).
+    #[allow(dead_code)]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => opencode_i18n::t!("settings.appearance.row.reduceMotion.system"),
+            Self::On => opencode_i18n::t!("settings.appearance.row.reduceMotion.on"),
+            Self::Off => opencode_i18n::t!("settings.appearance.row.reduceMotion.off"),
+        }
+    }
+
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::System => Self::On,
+            Self::On => Self::Off,
+            Self::Off => Self::System,
+        }
+    }
+
+    /// The effective reduced-motion answer for a platform preference.
+    pub fn effective(self, system_reduced_motion: bool) -> bool {
+        match self {
+            Self::System => system_reduced_motion,
+            Self::On => true,
+            Self::Off => false,
+        }
+    }
+}
+
 /// Hex's Parakeet vocabulary limits, mirrored so the app saves a list the
 /// server can use without silently dropping most of it.
 pub const MAX_VOCABULARY_TERMS: usize = 500;
@@ -171,6 +234,9 @@ pub struct LivePrefs {
     /// default).
     #[serde(default = "default_spellcheck")]
     pub spellcheck: bool,
+    /// Reduce motion (`settings/appearance`: System, On or Off; System follows
+    /// the OS preference).
+    pub reduce_motion: ReduceMotion,
 }
 
 fn default_spellcheck() -> bool {
@@ -206,6 +272,7 @@ impl Default for LivePrefs {
             language: None,
             pinch_zoom: false,
             spellcheck: true,
+            reduce_motion: ReduceMotion::System,
         }
     }
 }
@@ -552,7 +619,7 @@ pub fn save(prefs: &LivePrefs) {
 
 #[cfg(test)]
 mod tests {
-    use super::{LivePrefs, TextReplacement, VocabularyBoost, VocabularyEntry};
+    use super::{LivePrefs, ReduceMotion, TextReplacement, VocabularyBoost, VocabularyEntry};
 
     #[test]
     fn defaults_show_the_island_and_stage_voice_drafts() {
@@ -767,5 +834,27 @@ mod tests {
         assert_eq!(round.language.as_deref(), Some("de"));
         assert!(round.pinch_zoom);
         assert!(!round.spellcheck);
+    }
+    #[test]
+    fn reduce_motion_pref_maps_and_round_trips() {
+        assert_eq!(ReduceMotion::default(), ReduceMotion::System);
+        assert_eq!(ReduceMotion::parse("on"), ReduceMotion::On);
+        assert_eq!(ReduceMotion::parse("off"), ReduceMotion::Off);
+        assert_eq!(ReduceMotion::parse("unknown"), ReduceMotion::System);
+        assert_eq!(ReduceMotion::System.name(), "system");
+        assert_eq!(ReduceMotion::System.toggled(), ReduceMotion::On);
+        assert_eq!(ReduceMotion::On.toggled(), ReduceMotion::Off);
+        assert_eq!(ReduceMotion::Off.toggled(), ReduceMotion::System);
+        assert!(ReduceMotion::On.effective(false));
+        assert!(!ReduceMotion::Off.effective(true));
+        assert!(ReduceMotion::System.effective(true));
+        assert!(!ReduceMotion::System.effective(false));
+        let parsed: LivePrefs = serde_json::from_str(r#"{"reduce_motion":"off"}"#).unwrap();
+        assert_eq!(parsed.reduce_motion, ReduceMotion::Off);
+        let legacy: LivePrefs = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.reduce_motion, ReduceMotion::System);
+        let round: LivePrefs =
+            serde_json::from_str(&serde_json::to_string(&parsed).unwrap()).unwrap();
+        assert_eq!(round.reduce_motion, ReduceMotion::Off);
     }
 }

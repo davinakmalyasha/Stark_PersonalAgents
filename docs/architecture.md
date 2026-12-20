@@ -127,10 +127,11 @@ The native app is also a background desktop surface:
 - **Preferences** (`prefs.rs`) live in `.deep_agents/desktop.json`: island
   visibility, auto-send, capture exclusion, Start with Windows, the shared
   Parakeet vocabulary (one term per line, optional `|` sounds-like spellings)
-  with its boost, follow-up behavior, display language, pinch to zoom and
-  spellcheck. Settings › Preferences renders the local General rows and applies
-  the language locale plus root magnify/spellcheck wiring. The file is local
-  and is not part of chat exports.
+  with its boost, follow-up behavior, display language, pinch to zoom,
+  spellcheck and reduce-motion mode. Settings › Preferences renders the local
+  General and Appearance rows and applies the language locale, root
+  magnify/spellcheck wiring and system/on/off reduced-motion policy. The file
+  is local and is not part of chat exports.
 - The browser build keeps the in-page voice dialog; native-only overlays, tray
   and global shortcuts are compiled out on wasm.
 

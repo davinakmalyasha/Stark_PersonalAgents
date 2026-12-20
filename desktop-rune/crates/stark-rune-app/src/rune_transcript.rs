@@ -3988,6 +3988,12 @@ impl crate::settings::SettingsHost for RuneTranscriptState {
 
 pub fn transcript_view(s: &RuneTranscriptState, cx: &mut Cx<RuneTranscriptState>) -> El {
     cx.press_on_return();
+    cx.reduced_motion(
+        s.settings
+            .live
+            .reduce_motion
+            .effective(cx.system_reduced_motion()),
+    );
     crate::video_fullscreen::observe_window_full_screen(s, cx.is_full_screen());
     let (w, h) = cx
         .window_layout("stark-transcript")

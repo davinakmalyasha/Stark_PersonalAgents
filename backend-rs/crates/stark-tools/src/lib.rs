@@ -3395,7 +3395,8 @@ mod tests {
 
         let general = tool_specs_for_scope("build", "general");
         let names = tool_names(&general);
-        assert_eq!(names.len(), 40);
+        assert_eq!(names.len(), 41);
+        assert!(names.contains(&"spawn_agent"));
         assert!(names.contains(&"shell"));
         assert!(names.contains(&"read"));
         assert!(names.contains(&"glob"));
@@ -3414,7 +3415,8 @@ mod tests {
 
         let dfd = tool_specs_for_scope("build", "dfd");
         let names = tool_names(&dfd);
-        assert_eq!(names.len(), 31);
+        assert_eq!(names.len(), 32);
+        assert!(names.contains(&"spawn_agent"));
         assert!(names.contains(&"workspace"));
         assert!(names.contains(&"dfd_bridge"));
         assert!(names.contains(&"create_client"));
@@ -3424,7 +3426,8 @@ mod tests {
 
         let house = tool_specs_for_scope("build", "house");
         let names = tool_names(&house);
-        assert_eq!(names.len(), 29);
+        assert_eq!(names.len(), 30);
+        assert!(names.contains(&"spawn_agent"));
         assert!(names.contains(&"personal_os"));
         assert!(names.contains(&"shell"));
         assert!(!names.contains(&"run_command"));

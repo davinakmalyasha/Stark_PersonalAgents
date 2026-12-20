@@ -1419,7 +1419,38 @@ mod tests {
                 .unwrap()
                 .contains(&"personal_os".to_string())
         );
+        assert!(
+            house
+                .tools
+                .as_ref()
+                .unwrap()
+                .contains(&"spawn_agent".to_string())
+        );
         assert!(!house.tools.as_ref().unwrap().contains(&"edit".to_string()));
+        for key in ["developer", "general", "house", "dfd", "ui"] {
+            let agent = registry.get(key).unwrap();
+            assert!(agent.can_spawn, "{key}");
+            assert!(
+                agent
+                    .tools
+                    .as_ref()
+                    .unwrap()
+                    .contains(&"spawn_agent".to_string()),
+                "{key} exposes subagent"
+            );
+        }
+        for key in ["orchestrator", "devops", "explore"] {
+            let agent = registry.get(key).unwrap();
+            assert!(!agent.can_spawn, "{key}");
+            assert!(
+                !agent
+                    .tools
+                    .as_ref()
+                    .unwrap()
+                    .contains(&"spawn_agent".to_string()),
+                "{key} hides subagent"
+            );
+        }
     }
 
     #[test]

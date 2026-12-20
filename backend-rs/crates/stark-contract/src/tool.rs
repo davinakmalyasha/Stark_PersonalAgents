@@ -188,13 +188,25 @@ mod tests {
 
         assert_eq!(file.scope_map["developer"].len(), 41);
         assert!(file.scope_map["developer"].contains(&"execute".to_string()));
-        assert_eq!(file.scope_map["general"].len(), 41);
-        assert_eq!(file.scope_map["house"].len(), 30);
-        assert_eq!(file.scope_map["dfd"].len(), 32);
+        assert_eq!(file.scope_map["general"].len(), 42);
+        assert_eq!(file.scope_map["house"].len(), 31);
+        assert_eq!(file.scope_map["dfd"].len(), 33);
         assert_eq!(file.scope_map["orchestrator"].len(), 39);
         assert_eq!(file.scope_map["devops"].len(), 31);
         assert_eq!(file.scope_map["explore"].len(), 28);
-        assert_eq!(file.scope_map["ui"].len(), 34);
+        assert_eq!(file.scope_map["ui"].len(), 35);
+        for scope in ["developer", "general", "house", "dfd", "ui"] {
+            assert!(
+                file.scope_map[scope].contains(&"spawn_agent".to_string()),
+                "{scope} can spawn subagents"
+            );
+        }
+        for scope in ["orchestrator", "devops", "explore"] {
+            assert!(
+                !file.scope_map[scope].contains(&"spawn_agent".to_string()),
+                "{scope} cannot spawn subagents"
+            );
+        }
 
         assert_eq!(
             file.tool("read").unwrap().required,

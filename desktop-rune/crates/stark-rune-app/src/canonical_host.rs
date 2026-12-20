@@ -316,6 +316,21 @@ impl SvTimelineHost for RuneTranscriptState {
     fn clock(&self) -> f64 {
         frame_clock_secs()
     }
+    fn render_tier(&self) -> Option<rune::RenderTier> {
+        opencode_ui::style::render_tier()
+    }
+    fn reduced_motion(&self) -> bool {
+        crate::motion::frame_reduced_motion()
+    }
+    fn smooth_timeline(&self) -> bool {
+        self.settings
+            .live
+            .effective_smooth_timeline(<Self as SvTimelineHost>::is_settled_software(self))
+            && !<Self as SvTimelineHost>::reduced_motion(self)
+    }
+    fn smooth_scroll(&self) -> bool {
+        <Self as SvTimelineHost>::smooth_timeline(self)
+    }
     fn now_ms(&self) -> i64 {
         wall_now_ms()
     }
@@ -3366,6 +3381,21 @@ impl SvTimelineHost for ShellState {
     fn clock(&self) -> f64 {
         frame_clock_secs()
     }
+    fn render_tier(&self) -> Option<rune::RenderTier> {
+        opencode_ui::style::render_tier()
+    }
+    fn reduced_motion(&self) -> bool {
+        crate::motion::frame_reduced_motion()
+    }
+    fn smooth_timeline(&self) -> bool {
+        self.settings
+            .live
+            .effective_smooth_timeline(<Self as SvTimelineHost>::is_settled_software(self))
+            && !<Self as SvTimelineHost>::reduced_motion(self)
+    }
+    fn smooth_scroll(&self) -> bool {
+        <Self as SvTimelineHost>::smooth_timeline(self)
+    }
     fn now_ms(&self) -> i64 {
         wall_now_ms()
     }
@@ -3834,6 +3864,23 @@ impl SvTimelineHost for CanvasState {
     }
     fn clock(&self) -> f64 {
         frame_clock_secs()
+    }
+    fn render_tier(&self) -> Option<rune::RenderTier> {
+        opencode_ui::style::render_tier()
+    }
+    fn reduced_motion(&self) -> bool {
+        crate::motion::frame_reduced_motion()
+    }
+    fn smooth_timeline(&self) -> bool {
+        let settled = <Self as SvTimelineHost>::is_settled_software(self);
+        let smooth = self
+            .sheet_thread()
+            .map(|thread| thread.settings.live.effective_smooth_timeline(settled))
+            .unwrap_or(!settled);
+        smooth && !<Self as SvTimelineHost>::reduced_motion(self)
+    }
+    fn smooth_scroll(&self) -> bool {
+        <Self as SvTimelineHost>::smooth_timeline(self)
     }
     fn now_ms(&self) -> i64 {
         wall_now_ms()

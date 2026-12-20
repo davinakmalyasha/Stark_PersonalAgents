@@ -128,9 +128,11 @@ The native app is also a background desktop surface:
   visibility, auto-send, capture exclusion, Start with Windows, the shared
   Parakeet vocabulary (one term per line, optional `|` sounds-like spellings)
   with its boost, follow-up behavior, display language, pinch to zoom,
-  spellcheck and reduce-motion mode. Settings › Preferences renders the local
-  General and Appearance rows and applies the language locale, root
-  magnify/spellcheck wiring and system/on/off reduced-motion policy. The file
+  spellcheck, reduce-motion mode and smooth-timeline preference. Settings ›
+  Preferences renders the local General and Appearance rows and applies the
+  language locale, root magnify/spellcheck wiring, system/on/off reduced-motion
+  policy and renderer-aware smooth timeline state (timeline hosts publish frame
+  reduce motion and the window render tier to session-view animations). The file
   is local and is not part of chat exports.
 - The browser build keeps the in-page voice dialog; native-only overlays, tray
   and global shortcuts are compiled out on wasm.

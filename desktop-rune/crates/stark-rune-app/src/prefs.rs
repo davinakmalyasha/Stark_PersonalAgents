@@ -237,6 +237,11 @@ pub struct LivePrefs {
     /// Reduce motion (`settings/appearance`: System, On or Off; System follows
     /// the OS preference).
     pub reduce_motion: ReduceMotion,
+    /// Smooth timeline motion (`smoothTimelineV2`). `None` follows the renderer:
+    /// on by default, off on a settled software renderer (upstream
+    /// `effective_smooth_timeline`).
+    #[serde(default)]
+    pub smooth_timeline: Option<bool>,
 }
 
 fn default_spellcheck() -> bool {
@@ -273,6 +278,7 @@ impl Default for LivePrefs {
             pinch_zoom: false,
             spellcheck: true,
             reduce_motion: ReduceMotion::System,
+            smooth_timeline: None,
         }
     }
 }
@@ -346,6 +352,19 @@ pub fn ui_direction() -> rune::Direction {
 }
 
 impl LivePrefs {
+    /// Raw smooth-timeline preference (`smoothTimelineV2`): on unless turned off.
+    #[allow(dead_code)]
+    pub fn smooth_timeline(&self) -> bool {
+        self.smooth_timeline.unwrap_or(true)
+    }
+
+    /// Effective smooth-timeline state for a window on `settled_software`:
+    /// honors an explicit preference, adapts an unset default to off on settled
+    /// software, and keeps it on for hardware GPUs and pending handover frames.
+    pub fn effective_smooth_timeline(&self, settled_software: bool) -> bool {
+        self.smooth_timeline.unwrap_or(!settled_software)
+    }
+
     /// Effective auto-accept for one workspace: its override when present,
     /// otherwise the global default. An empty workspace id always inherits.
     pub fn auto_accept_for(&self, workspace_id: &str) -> bool {
@@ -856,5 +875,21 @@ mod tests {
         let round: LivePrefs =
             serde_json::from_str(&serde_json::to_string(&parsed).unwrap()).unwrap();
         assert_eq!(round.reduce_motion, ReduceMotion::Off);
+    }
+    #[test]
+    fn smooth_timeline_pref_follows_renderer_and_round_trips() {
+        let defaults = LivePrefs::default();
+        assert_eq!(defaults.smooth_timeline, None);
+        assert!(defaults.smooth_timeline());
+        assert!(defaults.effective_smooth_timeline(false));
+        assert!(!defaults.effective_smooth_timeline(true));
+        let off: LivePrefs = serde_json::from_str(r#"{"smooth_timeline":false}"#).unwrap();
+        assert!(!off.smooth_timeline());
+        assert!(!off.effective_smooth_timeline(false));
+        let on: LivePrefs = serde_json::from_str(r#"{"smooth_timeline":true}"#).unwrap();
+        assert!(on.smooth_timeline());
+        assert!(on.effective_smooth_timeline(true));
+        let round: LivePrefs = serde_json::from_str(&serde_json::to_string(&off).unwrap()).unwrap();
+        assert_eq!(round.smooth_timeline, Some(false));
     }
 }

@@ -3988,12 +3988,14 @@ impl crate::settings::SettingsHost for RuneTranscriptState {
 
 pub fn transcript_view(s: &RuneTranscriptState, cx: &mut Cx<RuneTranscriptState>) -> El {
     cx.press_on_return();
-    cx.reduced_motion(
-        s.settings
-            .live
-            .reduce_motion
-            .effective(cx.system_reduced_motion()),
-    );
+    let reduced_motion = s
+        .settings
+        .live
+        .reduce_motion
+        .effective(cx.system_reduced_motion());
+    cx.reduced_motion(reduced_motion);
+    crate::motion::set_frame_reduced_motion(reduced_motion);
+    let _render_tier = opencode_ui::style::enter_render_tier(cx.render_tier());
     crate::video_fullscreen::observe_window_full_screen(s, cx.is_full_screen());
     let (w, h) = cx
         .window_layout("stark-transcript")

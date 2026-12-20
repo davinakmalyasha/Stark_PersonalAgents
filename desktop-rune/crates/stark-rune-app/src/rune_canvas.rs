@@ -4244,6 +4244,19 @@ fn add_row<S: 'static>(
 
 pub fn canvas_view(s: &CanvasState, cx: &mut Cx<CanvasState>) -> El {
     cx.press_on_return();
+    let reduced_motion = s
+        .sheet_thread()
+        .map(|thread| {
+            thread
+                .settings
+                .live
+                .reduce_motion
+                .effective(cx.system_reduced_motion())
+        })
+        .unwrap_or_else(|| cx.system_reduced_motion());
+    cx.reduced_motion(reduced_motion);
+    crate::motion::set_frame_reduced_motion(reduced_motion);
+    let _render_tier = opencode_ui::style::enter_render_tier(cx.render_tier());
     crate::video_fullscreen::observe_window_full_screen(s, cx.is_full_screen());
     let pal = session_view::palette::pal(true);
     let mut root = canvas_body::<CanvasState>(s).children(session_view::overlays(s, &pal, cx));

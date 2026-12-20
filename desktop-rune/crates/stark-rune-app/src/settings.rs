@@ -532,6 +532,16 @@ impl SettingsState {
         crate::prefs::save(&self.live);
     }
 
+    /// Set smooth timeline motion (`smoothTimelineV2`) and persist; toggling
+    /// stores an explicit preference (`Some`) so it survives renderer changes.
+    pub fn set_smooth_timeline(&mut self, on: bool) {
+        if self.live.smooth_timeline == Some(on) {
+            return;
+        }
+        self.live.smooth_timeline = Some(on);
+        crate::prefs::save(&self.live);
+    }
+
     /// Set the follow-up delivery preference and persist immediately.
     pub fn set_follow_up(&mut self, follow_up: crate::prefs::FollowUp) {
         if self.live.follow_up == follow_up {
@@ -2036,7 +2046,19 @@ pub fn settings_sheet<S: SettingsHost + 'static>(s: &SettingsState, width: f32, 
             "Appearance",
             icon_settings(13.0, ink("#71717a")),
         ))
-        .child(reduce_motion_row::<S>(&s.live));
+        .child(reduce_motion_row::<S>(&s.live))
+        .child(toggle_row::<S>(
+            "settings-smooth-timeline",
+            opencode_i18n::t!("rune.settings.experimental.row.smoothTimeline.title"),
+            opencode_i18n::t!("rune.settings.experimental.row.smoothTimeline.description"),
+            s.live
+                .effective_smooth_timeline(opencode_ui::style::settled_software()),
+            |s: &mut S, _tx: &mut rune::Tx| {
+                let settled = opencode_ui::style::settled_software();
+                let next = !s.settings().live.effective_smooth_timeline(settled);
+                s.settings_mut().set_smooth_timeline(next);
+            },
+        ));
 
     // App updates (upstream `action.ts` + the `plugin.updater` stores).
     let updates = section("settings-section-updates")
@@ -2584,6 +2606,7 @@ mod tests {
             "settings-section-appearance",
             "settings-reduce-motion",
             "settings-reduce-motion-select",
+            "settings-smooth-timeline",
         ] {
             assert!(rt.find(key).is_some(), "{key} mounted");
         }

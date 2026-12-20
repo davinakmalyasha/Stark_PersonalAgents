@@ -26,10 +26,28 @@
 
 #![allow(dead_code)] // later motion passes consume the unused tokens
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use rune::{color, Color, Curve, Easing, El, Live, Spring, SpringPair, Transition};
+
+thread_local! {
+    /// Effective Reduce Motion for the frame currently building a view,
+    /// published by the top-level view entry points for `TimelineHost`.
+    static FRAME_REDUCED_MOTION: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Publish this frame's effective Reduce Motion state (System/On/Off resolved
+/// against the OS preference) for hosts that cannot read `Cx`.
+pub fn set_frame_reduced_motion(on: bool) {
+    FRAME_REDUCED_MOTION.with(|flag| flag.set(on));
+}
+
+/// This frame's effective Reduce Motion state.
+pub fn frame_reduced_motion() -> bool {
+    FRAME_REDUCED_MOTION.with(Cell::get)
+}
 
 /// `transition-colors` / `transition-all` on interactive controls.
 pub const HOVER: Curve = Curve::tween(0.15, Easing::cubic(0.4, 0.0, 0.2, 1.0));

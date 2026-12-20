@@ -784,6 +784,9 @@ impl session_view::composer::ComposerHost for RuneTranscriptState {
             crate::rune_transcript::stage_send(self);
         }
     }
+    fn composer_on_key(&mut self, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
+        crate::rune_transcript::composer_on_key(self, ev, tx)
+    }
     fn composer_stop(&mut self, _tx: &mut Tx) {
         crate::rune_transcript::stage_abort(self);
     }
@@ -935,8 +938,17 @@ impl session_view::composer::ComposerHost for ShellState {
     }
     fn composer_send(&mut self, _tx: &mut Tx) {
         if !self.commit_staged_revert(crate::rune_transcript::Thread::Open) {
-            crate::rune_transcript::stage_send(shell_dock_thread_mut(self));
+            let follow_up = self.settings.live.follow_up;
+            let thread = shell_dock_thread_mut(self);
+            thread.settings.live.follow_up = follow_up;
+            crate::rune_transcript::stage_send(thread);
         }
+    }
+    fn composer_on_key(&mut self, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
+        let follow_up = self.settings.live.follow_up;
+        let thread = shell_dock_thread_mut(self);
+        thread.settings.live.follow_up = follow_up;
+        crate::rune_transcript::composer_on_key_with_follow_up(thread, ev, tx, follow_up)
     }
     fn composer_stop(&mut self, _tx: &mut Tx) {
         crate::rune_transcript::stage_abort(shell_dock_thread_mut(self));

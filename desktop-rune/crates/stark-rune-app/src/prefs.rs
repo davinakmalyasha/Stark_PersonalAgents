@@ -6,6 +6,40 @@
 
 use serde::{Deserialize, Serialize};
 
+/// What Enter does while the agent works (`general.followUpBehavior`);
+/// the alternate chord does the other. Queue waits for the turn to finish,
+/// Steer joins it at the next step boundary.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FollowUp {
+    Queue,
+    #[default]
+    Steer,
+}
+
+impl<'de> Deserialize<'de> for FollowUp {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = Option::<String>::deserialize(deserializer)?;
+        Ok(Self::parse(name.as_deref().unwrap_or_default()))
+    }
+}
+
+impl FollowUp {
+    pub fn parse(name: &str) -> Self {
+        match name {
+            "queue" => Self::Queue,
+            _ => Self::Steer,
+        }
+    }
+
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::Queue => Self::Steer,
+            Self::Steer => Self::Queue,
+        }
+    }
+}
+
 /// Hex's Parakeet vocabulary limits, mirrored so the app saves a list the
 /// server can use without silently dropping most of it.
 pub const MAX_VOCABULARY_TERMS: usize = 500;
@@ -119,6 +153,10 @@ pub struct LivePrefs {
     /// (upstream Experimental › Sources, default off).
     #[serde(default)]
     pub sources: bool,
+    /// Follow-up delivery while a run is active (upstream
+    /// `general.followUpBehavior`, default Steer).
+    #[serde(default)]
+    pub follow_up: FollowUp,
     /// Preview Find matches on hover over the match count
     /// (upstream Experimental › Find previews, default off).
     #[serde(default)]
@@ -150,6 +188,7 @@ impl Default for LivePrefs {
             auto_accept_by_workspace: std::collections::BTreeMap::new(),
             sources: false,
             find_previews: false,
+            follow_up: FollowUp::Steer,
         }
     }
 }
@@ -606,5 +645,20 @@ mod tests {
             serde_json::from_str(r#"{"auto_accept_permissions":true}"#).unwrap();
         assert!(legacy.auto_accept_permissions);
         assert!(legacy.auto_accept_by_workspace.is_empty());
+    }
+
+    #[test]
+    fn follow_up_behavior_defaults_to_steer_and_round_trips() {
+        let prefs = LivePrefs::default();
+        assert_eq!(prefs.follow_up, super::FollowUp::Steer);
+        assert_eq!(super::FollowUp::parse("queue"), super::FollowUp::Queue);
+        assert_eq!(super::FollowUp::parse("unknown"), super::FollowUp::Steer);
+        let parsed: LivePrefs = serde_json::from_str(r#"{"follow_up":"queue"}"#).unwrap();
+        assert_eq!(parsed.follow_up, super::FollowUp::Queue);
+        let legacy: LivePrefs = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.follow_up, super::FollowUp::Steer);
+        let round: LivePrefs =
+            serde_json::from_str(&serde_json::to_string(&parsed).unwrap()).unwrap();
+        assert_eq!(round.follow_up, super::FollowUp::Queue);
     }
 }

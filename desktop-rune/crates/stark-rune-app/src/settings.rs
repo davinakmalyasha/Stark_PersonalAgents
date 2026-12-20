@@ -486,6 +486,15 @@ impl SettingsState {
         crate::prefs::save(&self.live);
     }
 
+    /// Set the follow-up delivery preference and persist immediately.
+    pub fn set_follow_up(&mut self, follow_up: crate::prefs::FollowUp) {
+        if self.live.follow_up == follow_up {
+            return;
+        }
+        self.live.follow_up = follow_up;
+        crate::prefs::save(&self.live);
+    }
+
     /// Set the canonical timeline width pref and persist immediately.
     pub fn set_timeline_width(&mut self, width: &str) {
         self.live.timeline_width = width.to_string();
@@ -1260,6 +1269,54 @@ fn timeline_width_choice<S: SettingsHost + 'static>(
     )
 }
 
+/// Follow-up behavior row (upstream `settings.general.row.followUpBehavior`):
+/// the whole card cycles Steer ↔ Queue, with the description naming the
+/// alternate chord from the canonical keymap.
+fn follow_up_row<S: SettingsHost + 'static>(live: &crate::prefs::LivePrefs) -> El {
+    let current = match live.follow_up {
+        crate::prefs::FollowUp::Queue => {
+            opencode_i18n::t!("settings.general.row.followUpBehavior.queue")
+        }
+        crate::prefs::FollowUp::Steer => {
+            opencode_i18n::t!("settings.general.row.followUpBehavior.steer")
+        }
+    };
+    let description = {
+        let strokes = opencode_ui::keymap::Bind::SubmitAlternate.strokes();
+        if strokes.is_empty() {
+            opencode_i18n::t!("rune.settings.followUp.unbound").to_string()
+        } else {
+            let alternate = opencode_ui::keymap::sequence::sentence(&strokes);
+            opencode_i18n::t!(
+                "settings.general.row.followUpBehavior.description",
+                keybind = alternate
+            )
+            .to_string()
+        }
+    };
+    row_card("settings-follow-up-behavior")
+        .items_center()
+        .on_press(|s: &mut S, _tx: &mut rune::Tx| {
+            let next = s.settings().live.follow_up.toggled();
+            s.settings_mut().set_follow_up(next);
+        })
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .child(heading(opencode_i18n::t!(
+                    "settings.general.row.followUpBehavior.title"
+                )))
+                .child(muted(&description)),
+        )
+        .child(
+            text(current.to_string())
+                .key("settings-follow-up-behavior-select")
+                .font(text_style(11.0, 500.0))
+                .color(ink("#3ddc97")),
+        )
+}
+
 /// One per-workspace auto-accept override row (upstream
 /// `project.settings.autoAccept`): the whole card cycles
 /// inherit → on → off → inherit, and the trailing label names the state.
@@ -1716,6 +1773,7 @@ pub fn settings_sheet<S: SettingsHost + 'static>(s: &SettingsState, width: f32, 
                 s.settings_mut().set_island_capture_exclusion(next);
             },
         ))
+        .child(follow_up_row::<S>(&s.live))
         .child(heading(opencode_i18n::t!(
             "settings.timeline.row.width.title"
         )))
@@ -2350,6 +2408,28 @@ mod tests {
             h,
             reduced: false,
         }
+    }
+
+    #[test]
+    fn follow_up_behavior_row_renders_current_choice() {
+        let mut host = host(1280.0, 900.0);
+        host.settings.live.follow_up = crate::prefs::FollowUp::Queue;
+        let env = Env::new(true, 1.0);
+        let mut rt = Runtime::new(host, view, (1280.0, 900.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("settings-follow-up-behavior").is_some());
+        let label = rt
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("settings-follow-up-behavior-select"))
+            .and_then(|element| element.text);
+        assert!(
+            label.as_deref().is_some_and(|text| {
+                text == opencode_i18n::t!("settings.general.row.followUpBehavior.queue")
+            }),
+            "queue label rendered: {:?}",
+            label
+        );
     }
 
     #[test]

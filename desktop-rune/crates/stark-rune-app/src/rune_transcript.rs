@@ -2135,7 +2135,15 @@ pub fn stage_send(s: &mut RuneTranscriptState) -> bool {
 /// Stark-owned UI note: modifier wiring (Mod/Alt+Enter) is not yet exposed by
 /// every composer surface, so callers pass `Default` unless they know the mode.
 pub fn stage_send_with_mode(s: &mut RuneTranscriptState, mode: crate::stream::SubmitMode) -> bool {
-    use crate::stream::SubmitMode;
+    let follow_up = s.settings.live.follow_up;
+    stage_send_with_mode_follow_up(s, mode, follow_up)
+}
+
+pub(crate) fn stage_send_with_mode_follow_up(
+    s: &mut RuneTranscriptState,
+    mode: crate::stream::SubmitMode,
+    follow_up: crate::prefs::FollowUp,
+) -> bool {
     let prompt = s.edit.text.trim().to_string();
     if s.aborting || (prompt.is_empty() && s.draft_attachments.is_empty()) {
         return false;
@@ -2157,13 +2165,9 @@ pub fn stage_send_with_mode(s: &mut RuneTranscriptState, mode: crate::stream::Su
             return false;
         }
         // Follows `send.rs:220`: `QueueFirst` always queues while busy;
-        // otherwise the follow-up preference (Stark default `steer`) decides,
-        // with `Alternate` flipping it.
-        let delivery = match mode {
-            SubmitMode::QueueFirst => "queue",
-            SubmitMode::Alternate => "queue",
-            SubmitMode::Default | SubmitMode::InPlace => "steer",
-        };
+        // otherwise the follow-up preference decides, with `Alternate`
+        // flipping it.
+        let delivery = submit_delivery(mode, follow_up, true);
         if prompt.is_empty()
             || !crate::session_history::start_queue_send_with_delivery(s, prompt, delivery)
         {
@@ -3513,6 +3517,71 @@ fn admit_busy_prompt(
     crate::session_history::start_queue_send_with_delivery(s, prompt, delivery)
 }
 
+/// Inbox delivery for a submit mode while busy, matching
+/// `send.rs:425-426` (`queue = queue_first || ((alternate != (follow_up == Queue)) && busy)`).
+pub(crate) fn submit_delivery(
+    mode: crate::stream::SubmitMode,
+    follow_up: crate::prefs::FollowUp,
+    busy: bool,
+) -> &'static str {
+    use crate::prefs::FollowUp;
+    use crate::stream::SubmitMode;
+    let alternate = mode == SubmitMode::Alternate;
+    let queue_first = mode == SubmitMode::QueueFirst && busy;
+    let queue = queue_first || ((alternate != (follow_up == FollowUp::Queue)) && busy);
+    if queue {
+        "queue"
+    } else {
+        "steer"
+    }
+}
+
+/// The submit mode a canonical prompt binding invokes (`keys.rs:16-47`).
+pub(crate) fn prompt_submit_mode(
+    bind: opencode_ui::keymap::Bind,
+) -> Option<crate::stream::SubmitMode> {
+    use crate::stream::SubmitMode;
+    match bind {
+        opencode_ui::keymap::Bind::SubmitFirst => Some(SubmitMode::QueueFirst),
+        opencode_ui::keymap::Bind::SubmitInPlace => Some(SubmitMode::InPlace),
+        opencode_ui::keymap::Bind::SubmitAlternate => Some(SubmitMode::Alternate),
+        opencode_ui::keymap::Bind::Submit => Some(SubmitMode::Default),
+        _ => None,
+    }
+}
+
+/// Composer key handling for the prompt shortcuts (`keys.rs`). Newline is left
+/// to the editor's normal handler.
+pub fn composer_on_key_with_follow_up(
+    s: &mut RuneTranscriptState,
+    ev: &rune::KeyEvent,
+    tx: &mut rune::Tx,
+    follow_up: crate::prefs::FollowUp,
+) -> bool {
+    let Some(bind) = opencode_ui::keymap::Bind::PROMPT
+        .into_iter()
+        .find(|bind| bind.matches_tx(ev, tx))
+    else {
+        return false;
+    };
+    let Some(mode) = prompt_submit_mode(bind) else {
+        return false;
+    };
+    if !tx.key_repeat() {
+        stage_send_with_mode_follow_up(s, mode, follow_up);
+    }
+    true
+}
+
+pub fn composer_on_key(
+    s: &mut RuneTranscriptState,
+    ev: &rune::KeyEvent,
+    tx: &mut rune::Tx,
+) -> bool {
+    let follow_up = s.settings.live.follow_up;
+    composer_on_key_with_follow_up(s, ev, tx, follow_up)
+}
+
 /// Byte-identical submit-mode entry point for dock sends.
 /// Follows `vendor/opencode/packages/desktop/apps/desktop/src/session/inbox/send.rs:9-22,218-220`:
 /// `Default` follows the follow-up preference (Stark default `steer`),
@@ -3526,7 +3595,17 @@ pub fn stage_send_with_mode_and_attachments(
     attachments: Vec<ChatAttachment>,
     mode: crate::stream::SubmitMode,
 ) -> bool {
-    use crate::stream::SubmitMode;
+    let follow_up = s.settings.live.follow_up;
+    stage_send_with_mode_and_attachments_follow_up(s, prompt, attachments, mode, follow_up)
+}
+
+pub(crate) fn stage_send_with_mode_and_attachments_follow_up(
+    s: &mut RuneTranscriptState,
+    prompt: String,
+    attachments: Vec<ChatAttachment>,
+    mode: crate::stream::SubmitMode,
+    follow_up: crate::prefs::FollowUp,
+) -> bool {
     let prompt = prompt.trim().to_string();
     if (prompt.is_empty() && attachments.is_empty()) || s.aborting {
         return false;
@@ -3536,16 +3615,8 @@ pub fn stage_send_with_mode_and_attachments(
     // `send.rs:226`. No second live bubble, no second driver: the live run's
     // step loop picks the row up (`stark-core/src/lib.rs` steer intake top of
     // `turn_loop`, follow-up at turn end — mirrors `SessionInbox.plan`).
-    // DIVERGES FROM vendor/opencode/packages/desktop (apps/desktop/src/session/inbox/send.rs):
-    // Stark has no follow-up preference UI yet, so `Default` while busy is
-    // always `steer`; `Alternate` flips to `queue`. The preference itself is
-    // Stark-owned UI to be added later.
     if s.live {
-        let delivery = match mode {
-            SubmitMode::QueueFirst => "queue",
-            SubmitMode::Alternate => "queue",
-            SubmitMode::Default | SubmitMode::InPlace => "steer",
-        };
+        let delivery = submit_delivery(mode, follow_up, true);
         return admit_busy_prompt(s, prompt, attachments, delivery);
     }
     // Idle path below (unchanged): full driver with `steer` delivery.
@@ -10789,5 +10860,47 @@ mod tests {
                 .any(|row| row.role == "error" && row.body == "Run aborted."),
             "the red error notice survives"
         );
+    }
+
+    #[test]
+    fn follow_up_behavior_drives_busy_submit_delivery() {
+        use crate::prefs::FollowUp;
+        use crate::stream::SubmitMode;
+        for (mode, follow_up, busy, expected) in [
+            (SubmitMode::Default, FollowUp::Steer, true, "steer"),
+            (SubmitMode::Default, FollowUp::Queue, true, "queue"),
+            (SubmitMode::Alternate, FollowUp::Steer, true, "queue"),
+            (SubmitMode::Alternate, FollowUp::Queue, true, "steer"),
+            (SubmitMode::InPlace, FollowUp::Steer, true, "steer"),
+            (SubmitMode::InPlace, FollowUp::Queue, true, "queue"),
+            (SubmitMode::QueueFirst, FollowUp::Steer, true, "queue"),
+            (SubmitMode::QueueFirst, FollowUp::Queue, true, "queue"),
+            (SubmitMode::Default, FollowUp::Queue, false, "steer"),
+            (SubmitMode::Alternate, FollowUp::Steer, false, "steer"),
+        ] {
+            assert_eq!(
+                super::submit_delivery(mode, follow_up, busy),
+                expected,
+                "{mode:?} {follow_up:?} busy={busy}"
+            );
+        }
+        use opencode_ui::keymap::Bind;
+        assert_eq!(
+            super::prompt_submit_mode(Bind::Submit),
+            Some(SubmitMode::Default)
+        );
+        assert_eq!(
+            super::prompt_submit_mode(Bind::SubmitAlternate),
+            Some(SubmitMode::Alternate)
+        );
+        assert_eq!(
+            super::prompt_submit_mode(Bind::SubmitFirst),
+            Some(SubmitMode::QueueFirst)
+        );
+        assert_eq!(
+            super::prompt_submit_mode(Bind::SubmitInPlace),
+            Some(SubmitMode::InPlace)
+        );
+        assert_eq!(super::prompt_submit_mode(Bind::Newline), None);
     }
 }

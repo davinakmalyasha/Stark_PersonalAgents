@@ -3,15 +3,18 @@
 //! Ports upstream `vendor/opencode/packages/ai/src/protocols/open-responses.ts`
 //! and the OpenAI-compatible surface in `openai-responses.ts` for Stark's
 //! message/tool contract, including stateless (`store: false`) encrypted
-//! reasoning replay (`include: ["reasoning.encrypted_content"]`). Hosted
-//! tools, namespaces, async tools, persistent reasoning and compaction
-//! checkpoints are not yet represented by Stark's `ChatMessage`; everything
-//! else follows upstream lowering and stream event normalization.
+//! reasoning replay (`include: ["reasoning.encrypted_content"]`), request-level
+//! prompt-cache TTL options (`prompt_cache_options` / `prompt_cache_retention`)
+//! and session-affinity `prompt_cache_key` routing. Hosted tools, namespaces,
+//! async tools, persistent reasoning and compaction checkpoints are not yet
+//! represented by Stark's `ChatMessage`; everything else follows upstream
+//! lowering and stream event normalization.
 
 use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value, json};
 
+use crate::cache::CacheSetting;
 use crate::{
     ChatMessage, FreeformCustom, ProviderConfig, ProviderError, ProviderEvent, ProviderProtocol,
     Usage, js_json, normalize_reasoning_effort,
@@ -40,6 +43,10 @@ pub(crate) struct RequestBody<'a> {
     pub effort: Option<&'a str>,
     pub verbosity: Option<&'a str>,
     pub max_output_tokens: Option<u64>,
+    /// Request-level cache policy (upstream `request.cache`).
+    pub cache: CacheSetting,
+    /// Session affinity used for the body-level `prompt_cache_key` routing hint.
+    pub affinity: Option<&'a str>,
 }
 
 /// Lower projected model-facing tools to OpenAI Responses tools. Calls the
@@ -143,6 +150,13 @@ fn lower_reasoning(
 }
 
 pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError> {
+    let policy = crate::cache::validate(&input.cache, "OpenAI Responses").map_err(|message| {
+        ProviderError::HttpStatus {
+            status: 400,
+            body: message,
+            retry_after: None,
+        }
+    })?;
     let mut items: Vec<Value> = Vec::new();
     let mut custom_calls: HashMap<String, bool> = HashMap::new();
     for (index, message) in input.messages.iter().enumerate() {
@@ -288,6 +302,19 @@ pub(crate) fn build_body(input: &RequestBody<'_>) -> Result<Value, ProviderError
     }
     if let Some(verbosity) = input.verbosity {
         body.insert("text".to_string(), json!({"verbosity": verbosity}));
+    }
+    if !matches!(input.cache, CacheSetting::None)
+        && let Some(affinity) = input.affinity
+    {
+        let key: String = affinity.chars().take(64).collect();
+        body.insert("prompt_cache_key".to_string(), json!(key));
+    }
+    if let Some(ttl) = policy.ttl.as_deref() {
+        if ttl == "24h" {
+            body.insert("prompt_cache_retention".to_string(), json!(ttl));
+        } else {
+            body.insert("prompt_cache_options".to_string(), json!({"ttl": ttl}));
+        }
     }
     if !input.tools.is_empty() {
         body.insert("tools".to_string(), Value::Array(input.tools.to_vec()));
@@ -1263,6 +1290,8 @@ mod tests {
             effort: Some("high"),
             verbosity: Some("low"),
             max_output_tokens: Some(1024),
+            cache: CacheSetting::None,
+            affinity: None,
         })
         .unwrap();
         assert_eq!(
@@ -1326,6 +1355,8 @@ mod tests {
             effort: None,
             verbosity: None,
             max_output_tokens: None,
+            cache: CacheSetting::None,
+            affinity: None,
         })
         .unwrap();
         assert_eq!(
@@ -1378,6 +1409,8 @@ mod tests {
             effort: None,
             verbosity: None,
             max_output_tokens: None,
+            cache: CacheSetting::None,
+            affinity: None,
         })
         .unwrap();
         assert_eq!(
@@ -1586,6 +1619,9 @@ mod tests {
         assert_eq!(body["temperature"], json!(0.2));
         assert_eq!(body["reasoning"], json!({"effort": "high"}));
         assert_eq!(body["text"], json!({"verbosity": "low"}));
+        assert_eq!(body["prompt_cache_key"], json!("affinity-1"));
+        assert!(body.get("prompt_cache_options").is_none());
+        assert!(body.get("prompt_cache_retention").is_none());
         assert!(body.get("max_output_tokens").is_none());
         assert_eq!(
             body["input"][0],
@@ -1742,6 +1778,8 @@ mod tests {
             effort: None,
             verbosity: None,
             max_output_tokens: None,
+            cache: CacheSetting::None,
+            affinity: None,
         })
         .unwrap();
         assert_eq!(
@@ -1835,5 +1873,65 @@ mod tests {
             &events[3],
             ProviderEvent::Done { finish_reason: Some(reason) } if reason == "stop"
         ));
+    }
+
+    fn cache_body(cache: CacheSetting, affinity: Option<&str>) -> Result<Value, ProviderError> {
+        let config = test_config("openai", "gpt-5.6");
+        let customs = HashMap::new();
+        build_body(&RequestBody {
+            config: &config,
+            messages: &[ChatMessage::user("hi")],
+            tools: &[],
+            customs: &customs,
+            temperature: 0.0,
+            effort: None,
+            verbosity: None,
+            max_output_tokens: None,
+            cache,
+            affinity,
+        })
+    }
+
+    #[test]
+    fn sends_prompt_cache_key_and_request_ttl_like_upstream() {
+        let keyed = cache_body(CacheSetting::Auto, Some("session_123")).unwrap();
+        assert_eq!(keyed["prompt_cache_key"], json!("session_123"));
+        assert!(keyed.get("prompt_cache_options").is_none());
+        assert!(keyed.get("prompt_cache_retention").is_none());
+
+        let options = cache_body(CacheSetting::from_ttl(Some("30m")), Some("session_123")).unwrap();
+        assert_eq!(options["prompt_cache_options"], json!({"ttl": "30m"}));
+        assert!(options.get("prompt_cache_retention").is_none());
+
+        let retention =
+            cache_body(CacheSetting::from_ttl(Some("24h")), Some("session_123")).unwrap();
+        assert_eq!(retention["prompt_cache_retention"], json!("24h"));
+        assert!(retention.get("prompt_cache_options").is_none());
+
+        let unset = cache_body(CacheSetting::Auto, None).unwrap();
+        assert!(unset.get("prompt_cache_key").is_none());
+        assert!(unset.get("prompt_cache_options").is_none());
+        assert!(unset.get("prompt_cache_retention").is_none());
+
+        let disabled = cache_body(CacheSetting::None, Some("session_123")).unwrap();
+        assert!(disabled.get("prompt_cache_key").is_none());
+
+        let long = "é".repeat(70);
+        let clamped = cache_body(CacheSetting::Auto, Some(&long)).unwrap();
+        assert_eq!(
+            clamped["prompt_cache_key"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count(),
+            64
+        );
+
+        let error = cache_body(
+            CacheSetting::from_ttl(Some("future-ttl")),
+            Some("session_123"),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("cache.ttl"), "{error}");
     }
 }

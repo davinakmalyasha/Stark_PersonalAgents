@@ -2810,6 +2810,10 @@ impl Provider {
                     effort: session.and_then(|session| session.reasoning_effort),
                     verbosity: session.and_then(|session| session.text_verbosity),
                     max_output_tokens: max_output,
+                    cache: cache::CacheSetting::from_ttl(
+                        session.and_then(|session| session.cache_ttl),
+                    ),
+                    affinity: session.map(|session| session.affinity),
                 })?
             }
             ProviderProtocol::Gemini => gemini::build_body(&gemini::RequestBody {

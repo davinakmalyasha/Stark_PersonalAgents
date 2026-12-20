@@ -273,7 +273,9 @@ lowering uses developer messages for system text,
 assistant/function_call/custom_tool_call items and
 function_call_output/custom_tool_call_output results, `strict:false` function
 tools, shared freeform/custom tool parsing, stateless (`store:false`)
-`reasoning.encrypted_content` replay, effort/verbosity options, and maps
+`reasoning.encrypted_content` replay, effort/verbosity options, request-level
+prompt-cache TTL options (`prompt_cache_options` / `prompt_cache_retention`)
+and affinity-based `prompt_cache_key`, and maps
 `response.*` item and tool-argument deltas, merged usage, errors and
 completed/incomplete stop reasons into the same canonical events. Reasoning
 parts persist their flat provider-native replay state in rollouts and history
